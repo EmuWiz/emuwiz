@@ -628,7 +628,10 @@ pub fn prepare_organisation_catalogue_with_platforms(
             );
         }
     }
-    crate::database::organisation_paths::bind(&mut transaction, database)?;
+    crate::dat::rename_apply::journal::timed(
+        crate::dat::rename_apply::journal::Phase::Bind,
+        || crate::database::organisation_paths::bind(&mut transaction, database),
+    )?;
     // The first transaction entry for each source, as `iter().find` gave.
     let mut bound_by_source: std::collections::HashMap<&Path, &TransactionEntry> =
         std::collections::HashMap::with_capacity(transaction.entries.len());
@@ -655,7 +658,9 @@ pub fn bind_organisation_transaction(
     transaction: &mut RenameTransaction,
     database: &crate::Database,
 ) -> Result<(), String> {
-    crate::database::organisation_paths::bind(transaction, database)
+    crate::dat::rename_apply::journal::timed(crate::dat::rename_apply::journal::Phase::Bind, || {
+        crate::database::organisation_paths::bind(transaction, database)
+    })
 }
 
 /// For a Rename Games batch whose previews read no file: now that building
@@ -695,8 +700,11 @@ pub fn apply_organisation_transaction(
             "organisation has already started; use recovery or Undo".into(),
         ));
     }
-    crate::database::organisation_paths::validate_bound(transaction, database)
-        .map_err(ApplyError::Journal)?;
+    crate::dat::rename_apply::journal::timed(
+        crate::dat::rename_apply::journal::Phase::ValidateBound,
+        || crate::database::organisation_paths::validate_bound(transaction, database),
+    )
+    .map_err(ApplyError::Journal)?;
     // Disc-set checks still current at their files right before the move
     // (metadata only); only these may follow a complete Apply.
     let disc_checks =

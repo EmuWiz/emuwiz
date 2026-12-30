@@ -469,6 +469,9 @@ pub struct Progress {
     /// The step under way (1-based) and the steps in all.
     pub step: usize,
     pub of: usize,
+    /// The step (1-based) that ends the block this step belongs to: a Stop
+    /// asked now takes effect after it, never before, so no ring is half done.
+    pub block_end: usize,
     /// Games that already have their final names.
     pub games_done: usize,
     pub games_total: usize,
@@ -695,11 +698,17 @@ fn apply_rings_in_operation(
         let parking = batch
             .first()
             .is_some_and(|hop| hop.to.to_string_lossy().contains("(swapping"));
+        let block_end = batches[number..]
+            .iter()
+            .take_while(|(later, _)| later == block)
+            .count()
+            + number;
         let mut say = |stage, games_done| {
             progress(&Progress {
                 stage,
                 step: number + 1,
                 of: total,
+                block_end,
                 games_done,
                 games_total,
             });
@@ -913,6 +922,12 @@ fn one_batch(
         write_seconds,
         write_bytes,
         process_bytes_read().saturating_sub(read_before) / 1_000_000
+    );
+    log::info!(
+        "swap rename step {} of {}: seconds by part of the apply ({})",
+        group.step,
+        group.of,
+        crate::dat::rename_apply::journal::take_phase_report()
     );
     log::info!(
         "swap rename step {} of {}: {} moves, {:.1} s making each move's preview, {:.1} s applying",

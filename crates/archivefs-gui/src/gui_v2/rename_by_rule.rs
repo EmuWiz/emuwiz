@@ -362,6 +362,7 @@ fn apply_swaps(
                 control.swaps_began.get_or_init(std::time::Instant::now);
                 control.steps.store(now.of, Relaxed);
                 control.step.store(now.step, Relaxed);
+                control.block_end.store(now.block_end, Relaxed);
                 control.renamed_now.store(now.games_done, Relaxed);
                 control.phase.store(
                     match now.stage {
