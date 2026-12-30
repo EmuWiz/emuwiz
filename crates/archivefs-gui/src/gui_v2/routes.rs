@@ -1164,6 +1164,7 @@ impl Route {
 const SIDEBAR_NAMED: &[&str] = &[
     "duplicates",
     "dat-catalogues",
+    "sources-providers",
     "storage",
     "import-export",
     "repair",

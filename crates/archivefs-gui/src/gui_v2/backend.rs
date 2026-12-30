@@ -59,6 +59,19 @@ pub(super) struct Preferences {
     /// pass. Off unless switched on; the default is not written.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_identify_remote: bool,
+    /// The person's standing setting to read games in local archive
+    /// collections (archive mounts proven to serve archives on local
+    /// storage) in background identification and in checks of many games.
+    /// On unless switched off; the default is not written.
+    #[serde(
+        default = "default_auto_identify",
+        skip_serializing_if = "is_default_auto_identify"
+    )]
+    pub auto_identify_local_archives: bool,
+    /// Games that finish arriving in a game folder while EmuWiz is open are
+    /// listed. Off unless switched on; the default is not written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub list_new_games: bool,
     #[serde(default)]
     pub document_roots: Vec<PathBuf>,
     #[serde(default)]
@@ -128,6 +141,8 @@ impl Default for Preferences {
             amiga_display: Default::default(),
             auto_identify: true,
             auto_identify_remote: false,
+            auto_identify_local_archives: true,
+            list_new_games: false,
             document_roots: Vec::new(),
             document_associations: BTreeMap::new(),
             document_reading: BTreeMap::new(),
@@ -1665,6 +1680,8 @@ pub(super) fn execute(
             );
             // The cards remembered from the last complete list, when it was
             // written for the library exactly as it is now.
+            super::installed_look::file_cd32_installs(&path);
+            super::installed_look::file_xbox_360_discs(&path);
             let looked = Instant::now();
             let stamp = Database::open_read_only(&path)
                 .ok()
@@ -2667,7 +2684,7 @@ pub(super) fn scan_warning_text(summary: &archivefs_core::ScanPersistSummary) ->
     let changed = &summary.changed_during_scan;
     if let Some(first) = changed.first() {
         parts.push(format!(
-            "{} game{} changed while the scan ran (renamed or moved meanwhile) and {} left as {} {}; everything else was saved and nothing was marked missing in {} folder. Scan again to include {}. {}{}",
+            "{} game{} changed while the scan ran (renamed, moved, or still being downloaded or copied) and {} left as {} {}; everything else was saved and nothing was marked missing in {} folder. Scan again to include {}. {}{}",
             changed.len(),
             if changed.len() == 1 { "" } else { "s" },
             if changed.len() == 1 { "was" } else { "were" },
@@ -3155,43 +3172,48 @@ pub(super) fn library_add_the_rest(
 ) -> Result<(), String> {
     let LibraryRest {
         database,
-        gate,
+        mut gate,
         start,
         recorded,
         configured,
     } = rest;
+    // A disk that is only busy (or asleep) is waited for: the rows are on
+    // screen and say "Checking storage…" and "checking" meanwhile. One slow
+    // look otherwise had the whole library said to be not answering, and
+    // every saved match on it unproven. One time limit for all of it.
+    // (Old-location rows split below through the gate as it was are held
+    // back at most, and judged again by the next load.)
+    use archivefs_core::bounded_paths::{LOCAL_PATIENCE, PathGate};
     // The checked renames (each folder looked at once, bounded). A journal
-    // held back (redirected, or its drive did not answer) no longer hides
-    // its rows: the split is made again from the checked answer.
+    // held back (its folder is redirected) no longer hides its rows: the
+    // split is made again from the checked answer. A drive that did not
+    // answer in time changes nothing.
     let checked = path
         .parent()
         .map(|dir| {
-            let read =
-                archivefs_core::dat::rename_apply::journal::display_read::DisplayRead::begin();
-            let renames = archivefs_core::catalogue_supersession::applied_renames_from_journals(
+            archivefs_core::catalogue_supersession::applied_renames_shown(
                 &dir.join(archivefs_core::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY),
-            );
-            log::debug!(
-                "gui_v2 library: renames checked, {} folders looked at",
-                read.folders_looked_at()
-            );
-            renames
+            )
         })
         .unwrap_or_default();
-    if checked.as_slice() != recorded.for_display() {
+    if checked != recorded {
         log::info!(
             "gui_v2 library: {} recorded renames, {} after checking; the list is split again",
             recorded.for_display().len(),
-            checked.len()
+            checked.for_display().len()
         );
         let looks = super::old_location_looks::OldLocationLooks::new(&gate);
-        library.split_again(&checked, Some(&configured), |path| looks.is_absent(path));
+        library.split_again(checked.for_display(), Some(&configured), |path| {
+            looks.is_absent(path)
+        });
     }
     // First, and whatever follows: a later failure still knows its storage.
     let looked = Instant::now();
-    library.set_storage(
-        &archivefs_core::catalogue_health::storage_findings_or_unconfirmed(&database, &gate),
-    );
+    let until = Instant::now() + LOCAL_PATIENCE;
+    let findings = gate.asked_again(until, PathGate::new, |gate| {
+        archivefs_core::catalogue_health::storage_findings_or_unconfirmed(&database, gate)
+    });
+    library.set_storage(&findings);
     log::debug!(
         "gui_v2 library: storage looked at after the first rows, {} ms",
         looked.elapsed().as_millis()
@@ -3229,8 +3251,10 @@ pub(super) fn library_add_the_rest(
     library.saved_media_sets = std::sync::Arc::new(saved_media_sets);
     library.saved_disc_files = std::sync::Arc::new(saved_disc_files);
     library.confirmed_orders_problem = confirmed_orders_problem;
-    let dat_evidence = database
-        .current_library_dat_evidence_within(sources, &gate)
+    let dat_evidence = gate
+        .asked_again(until, PathGate::new, |gate| {
+            database.current_library_dat_evidence_within(sources, gate)
+        })
         .map_err(|error| error.to_string())?;
     // Descriptions and pictures only: a table that cannot be read leaves
     // them out and never holds back verification.
@@ -3271,6 +3295,8 @@ pub(super) fn library_add_the_rest(
             library.games[index].weak_storage = Some(found);
         }
     }
+    // After the exact matches and the recorded ones are both in: copies go by either.
+    library.group_identical_copies();
     for (archive_id, hashes) in dat_evidence.current_hashes {
         if let Some(index) = library.by_id.get(&archive_id).copied() {
             library.games[index].saved_hashes = Some(hashes);

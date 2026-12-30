@@ -89,7 +89,9 @@ pub const MAX_LOOSE_ROM_WARNINGS: usize = 16;
 pub const MAX_LOOSE_ROM_METADATA_TOKENS: usize = 16;
 
 const ISO_SECTOR_SIZE: u64 = 2_048;
-const DOLPHIN_HEADER_BYTES: usize = 0x20;
+const DOLPHIN_HEADER_BYTES: usize = 0x60;
+/// The disc title's 64-byte text field in the disc header (0x20..0x60).
+const DOLPHIN_TITLE_OFFSET: usize = 0x20;
 const WII_MAGIC_OFFSET: usize = 0x18;
 const GAMECUBE_MAGIC_OFFSET: usize = 0x1c;
 const WII_MAGIC: [u8; 4] = [0x5d, 0x1c, 0x9e, 0xa3];
@@ -241,6 +243,9 @@ pub enum IdentityKind {
     DolphinRevision,
     DolphinDiscNumber,
     DolphinRegion,
+    /// The disc's own title text from its header. Always a candidate: it is
+    /// what the disc says about itself, never a catalogue match.
+    DolphinDiscTitle,
     LooseRomSha256,
     /// SHA-256 of the byte-order-normalized (canonical `Z64`) image - only
     /// ever emitted for a platform with a tested, reversible representation
@@ -333,6 +338,7 @@ impl fmt::Display for IdentityKind {
             Self::DolphinRevision => "Dolphin revision",
             Self::DolphinDiscNumber => "Dolphin disc number",
             Self::DolphinRegion => "Dolphin region code",
+            Self::DolphinDiscTitle => "Disc title from its header",
             Self::LooseRomSha256 => "Local ROM SHA-256",
             Self::LooseRomCanonicalSha256 => "Canonical byte-order-normalized ROM SHA-256",
             Self::LooseRomFormat => "Loose ROM format",
@@ -5795,6 +5801,29 @@ fn inspect_dolphin_header(
             "Wii outer-header revision is not promoted because Dolphin may use the game-partition header"
         },
     );
+    let title_bytes = &header[DOLPHIN_TITLE_OFFSET..DOLPHIN_HEADER_BYTES];
+    let title_end = title_bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(title_bytes.len());
+    let title = &title_bytes[..title_end];
+    if !title.is_empty()
+        && title
+            .iter()
+            .all(|byte| byte.is_ascii_graphic() || *byte == b' ')
+    {
+        push_with_source(
+            report,
+            IdentityKind::DolphinDiscTitle,
+            IdentityStatus::Candidate,
+            Some(String::from_utf8_lossy(title).trim().to_owned()),
+            IdentityConfidence::StructuredMetadata,
+            member_path.clone(),
+            member_index,
+            "disc-header title text, bytes 0x20..0x60",
+            "the disc's own title text; not checked against any catalogue, so never verified",
+        );
+    }
     push_with_source(
         report,
         IdentityKind::DolphinRegion,
@@ -9020,6 +9049,179 @@ mod tests {
         iso
     }
 
+    /// What a scan of `library` lists: name below it, system, how it is known.
+    fn scanned(
+        library: &Path,
+        known: &[(i64, crate::ScanFingerprint)],
+    ) -> Vec<(String, Option<String>, Option<crate::PlatformProvenance>)> {
+        let config = crate::Config {
+            configured_source_roots: None,
+            source_folders: vec![library.to_path_buf()],
+            mount_root: library.join("mnt"),
+            ratarmount_bin: "ratarmount".into(),
+            master_rom_root: None,
+        };
+        let mut rows: Vec<_> = crate::ArchiveScanner::new(&config)
+            .scan_archives_with_cache(known)
+            .unwrap()
+            .archives
+            .into_iter()
+            .map(|row| {
+                let name = row.path.strip_prefix(library).unwrap();
+                (
+                    name.to_string_lossy().into_owned(),
+                    row.identity.platform,
+                    row.identity.platform_provenance,
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    }
+
+    /// A PSP disc that a PS3 downloader put below a `ps3` folder is a PSP
+    /// game, by its own content; anything else there stays a PS3 one. Also
+    /// when `ps3` is a link to another drive.
+    #[test]
+    #[cfg(unix)]
+    fn a_psp_disc_in_a_ps3_folder_is_listed_as_psp() {
+        let drive = FixtureDir::new("psp-below-ps3-drive");
+        let library = FixtureDir::new("psp-below-ps3-library");
+        let discs = drive.0.join("ps3/pspemu/ISO");
+        fs::create_dir_all(&discs).unwrap();
+        fs::write(discs.join("Made Up.iso"), psp_iso(b"ULUS10000", true)).unwrap();
+        fs::write(discs.join("No Marker.iso"), psp_iso(b"ULUS10001", false)).unwrap();
+        let expected = |at: &str| {
+            use crate::PlatformProvenance::{FolderAlias, HeaderIdentity};
+            vec![
+                (
+                    format!("{at}/Made Up.iso"),
+                    Some("PSP".to_string()),
+                    Some(HeaderIdentity),
+                ),
+                (
+                    format!("{at}/No Marker.iso"),
+                    Some("PS3".to_string()),
+                    Some(FolderAlias),
+                ),
+            ]
+        };
+        assert_eq!(scanned(&drive.0, &[]), expected("ps3/pspemu/ISO"));
+        std::os::unix::fs::symlink(drive.0.join("ps3"), library.0.join("ps3")).unwrap();
+        assert_eq!(scanned(&library.0, &[]), expected("ps3/pspemu/ISO"));
+    }
+
+    /// A row listed as PS3 before this check existed is looked at again,
+    /// though its file did not change.
+    #[test]
+    fn a_psp_package_in_a_ps3_folder_is_listed_as_psp() {
+        let library = FixtureDir::new("psp-package-below-ps3");
+        let packages = library.0.join("ps3/packages");
+        fs::create_dir_all(&packages).unwrap();
+        let mut package = vec![0_u8; 0x300];
+        package[..8].copy_from_slice(b"\x7fPKG\x80\0\0\x02");
+        package[8..12].copy_from_slice(&0x280_u32.to_be_bytes());
+        package[12..16].copy_from_slice(&1_u32.to_be_bytes());
+        package[0x30..0x54].copy_from_slice(b"UP0000-NPUH00001_00-MADEUPMADEUP0000");
+        for (at, value) in [2_u32, 4, 0x07].into_iter().enumerate() {
+            package[0x280 + at * 4..0x284 + at * 4].copy_from_slice(&value.to_be_bytes());
+        }
+        fs::write(packages.join("Made Up.pkg"), &package).unwrap();
+        package[7] = 1;
+        fs::write(packages.join("Of the PS3.pkg"), &package).unwrap();
+        let systems: Vec<_> = scanned(&library.0, &[])
+            .into_iter()
+            .map(|(path, platform, _)| (path, platform.unwrap()))
+            .collect();
+        assert_eq!(
+            systems,
+            [
+                ("ps3/packages/Made Up.pkg".to_string(), "PSP".to_string()),
+                ("ps3/packages/Of the PS3.pkg".into(), "PS3".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_psp_program_is_named_by_its_folder() {
+        let library = FixtureDir::new("psp-eboot-name");
+        let game = library.0.join("psp/GAME/Made Up Game");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("EBOOT.PBP"), b"\0PBP").unwrap();
+        fs::write(library.0.join("EBOOT.PBP"), b"\0PBP").unwrap();
+        let name = |path: &Path| {
+            crate::Archive::from_path_in_root(path, &library.0)
+                .unwrap()
+                .identity
+                .display_name
+        };
+        assert_eq!(name(&game.join("EBOOT.PBP")), "Made Up Game");
+        assert_eq!(name(&library.0.join("EBOOT.PBP")), "EBOOT");
+    }
+
+    #[test]
+    fn a_psp_disc_already_listed_as_ps3_is_corrected_by_the_next_scan() {
+        let library = FixtureDir::new("psp-listed-as-ps3");
+        fs::create_dir_all(library.0.join("ps3")).unwrap();
+        let disc = library.0.join("ps3/Made Up.iso");
+        fs::write(&disc, psp_iso(b"ULUS10000", true)).unwrap();
+        let metadata = fs::metadata(&disc).unwrap();
+        let known = crate::ScanFingerprint {
+            relative_path: "ps3/Made Up.iso".into(),
+            size_bytes: metadata.len(),
+            modified_time_ns: metadata
+                .modified()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as i128,
+            archive_kind: crate::ArchiveKind::DirectGameImage,
+            normalized_name: "made up".into(),
+            display_name: "Made Up".into(),
+            platform: Some("PS3".into()),
+            platform_provenance: Some(crate::PlatformProvenance::FolderAlias),
+            scanner_version: crate::SCANNER_VERSION.into(),
+            parser_version: crate::ARCHIVE_PARSER_VERSION.into(),
+            cache_version: crate::SCAN_CACHE_VERSION,
+            ingestion: None,
+            non_archive_kind: None,
+        };
+        let rows = scanned(&library.0, &[(1, known)]);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1.as_deref(), Some("PSP"));
+    }
+
+    /// An unpacked Vita game (`app/<title ID>`) is one Vita game, wherever it
+    /// lies; a folder of Vita saves has the same layout and is no game.
+    #[test]
+    fn an_unpacked_vita_game_in_a_ps3_folder_is_listed_as_one_vita_game() {
+        let library = FixtureDir::new("vita-below-ps3");
+        let folder = |place: &str, id: &str, category: &str| {
+            let root = library.0.join("ps3").join(place).join(id);
+            fs::create_dir_all(&root).unwrap();
+            ps4_folder(
+                &root,
+                &ps4_sfo(&[
+                    ("CATEGORY", category),
+                    ("TITLE", "Made Up"),
+                    ("TITLE_ID", id),
+                ]),
+            );
+            fs::write(root.join("eboot.bin"), b"made up").unwrap();
+        };
+        folder("app", "PCSE00001", "gd");
+        folder("savedata", "PCSE00002", "sd");
+        let rows = scanned(&library.0, &[]);
+        assert_eq!(
+            rows,
+            vec![(
+                "ps3/app/PCSE00001".to_string(),
+                Some("PlayStation Vita".to_string()),
+                Some(crate::PlatformProvenance::HeaderIdentity),
+            )]
+        );
+    }
+
     fn psp_standalone_sfo(disc_id: &[u8]) -> Vec<u8> {
         let entries = [
             ("DISC_ID", disc_id.to_vec(), 0x0204_u16),
@@ -9708,6 +9910,24 @@ mod tests {
         assert!(report.bytes_read > DOLPHIN_HEADER_BYTES as u64);
         assert!(report.bytes_read < 128 * 1024);
         assert!(report.complete);
+    }
+
+    #[test]
+    fn a_disc_header_title_is_only_ever_a_candidate() {
+        let directory = FixtureDir::new("wbfs-title");
+        let mut image = wbfs_fixture(b"SMNE01", 1);
+        let title = b"New Super Mario Bros. Wii";
+        // The WBFS slot's stored disc-header copy starts at the disc-info
+        // sector (512 bytes in the fixture).
+        image[512 + DOLPHIN_TITLE_OFFSET..][..title.len()].copy_from_slice(title);
+        let path = write_fixture(&directory, "game.wbfs", &image);
+        let report = inspect_catalogued_game_identity(&path, Some("Wii"));
+        assert!(report.evidence.iter().any(|item| {
+            item.kind == IdentityKind::DolphinDiscTitle
+                && item.status == IdentityStatus::Candidate
+                && item.value.as_deref() == Some("New Super Mario Bros. Wii")
+        }));
+        assert_eq!(report.verified_value(IdentityKind::DolphinDiscTitle), None);
     }
 
     #[test]

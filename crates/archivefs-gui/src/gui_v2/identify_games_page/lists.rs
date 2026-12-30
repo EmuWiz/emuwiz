@@ -384,6 +384,34 @@ impl App {
 
     /// The titles that still wait: those of the count, without the ones saved
     /// since it was made.
+    /// How many titles are open, counted without copying the list (the page
+    /// asks every frame; the list holds one entry per game that needs a choice).
+    pub(in crate::gui_v2) fn open_title_count(&self) -> usize {
+        let Some(counts) = &self.auto_identify.counts else {
+            return 0;
+        };
+        let since = self
+            .identify_games
+            .titles_saved
+            .as_ref()
+            .filter(|(made, saved)| *made == self.auto_identify.counts_made && !saved.undone)
+            .map(|(_, saved)| saved.done.as_slice())
+            .unwrap_or_default();
+        if since.is_empty() {
+            return counts.decisions.titles.len();
+        }
+        counts
+            .decisions
+            .titles
+            .iter()
+            .filter(|open| {
+                !since
+                    .iter()
+                    .any(|saved| saved.archive_id == open.archive_id)
+            })
+            .count()
+    }
+
     pub(super) fn open_titles(&self) -> Vec<OpenTitle> {
         let Some(counts) = &self.auto_identify.counts else {
             return Vec::new();
@@ -423,7 +451,7 @@ impl App {
     /// "What is left": each number with the button that opens its games. No
     /// number is shown before the games were counted.
     pub(in crate::gui_v2) fn identify_what_is_left(&mut self, ui: &mut egui::Ui) {
-        let titles = self.open_titles().len();
+        let titles = self.open_title_count();
         let Some(counts) = &self.auto_identify.counts else {
             if !self.library.games.is_empty() {
                 ui.label("Checking\u{2026} What is left for you appears here when your games are counted.");

@@ -10,7 +10,7 @@ use archivefs_core::amiga_cd_evidence::AmigaCdMachine;
 use archivefs_core::amiga_game_readiness::{
     AmigaCheckKind, AmigaCheckState, AmigaDiskSetFacts, AmigaEnvironmentFacts, AmigaFixRoute,
     AmigaGameReadiness, AmigaMediaKind, assess_amiga_game, machine_for_platform, machine_label,
-    observe_amiga_environment,
+    observe_amiga_environment, system_that_starts,
 };
 use archivefs_core::patch_manager::AmigaProfileDiscoveryRoots;
 use eframe::egui::{self, RichText};
@@ -20,7 +20,10 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, Mutex};
 
 pub(super) fn machine(game: &Game) -> Option<AmigaCdMachine> {
-    machine_for_platform(&game.platform)
+    machine_for_platform(system_that_starts(
+        &game.platform,
+        &game.archive.absolute_path,
+    ))
 }
 
 #[derive(Default)]

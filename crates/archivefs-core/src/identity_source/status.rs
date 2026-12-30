@@ -16,9 +16,30 @@ use super::cache::{
 };
 /// Where a stopped read of RomM's list leaves its resume point, beside the cache.
 const CHECKPOINT_FILE: &str = "romm-import-checkpoint.json";
+/// The records of that resume point, one per line, only ever added to.
+const CHECKPOINT_RECORDS_FILE: &str = "romm-import-checkpoint-records.jsonl";
+/// The small file naming a resume point. Records written before the split sit in
+/// `records`; newer ones are counted here and kept in the records file.
+#[derive(Serialize, serde::Deserialize)]
+struct CheckpointHeader {
+    server_id: String,
+    source_fingerprint: String,
+    names_only: bool,
+    imported_at: i64,
+    next_offset: u32,
+    page_size: u32,
+    server_total: Option<u64>,
+    #[serde(default)]
+    record_count: Option<usize>,
+    #[serde(default)]
+    record_bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    records: Vec<ExternalIdentityRecord>,
+}
 /// A resume point older than this is not used: the list has probably moved on.
 const CHECKPOINT_MAX_AGE_SECONDS: i64 = 24 * 60 * 60;
 
+use super::earlier_checksums::EarlierChecksums;
 use super::hashing::LocalHashCache;
 use super::matching::{IdentityGroup, LocalFileFacts, PathClaims, build_groups, match_record};
 use super::model::{ExternalIdentityRecord, IdentityImportCounts, IdentityProvider};
@@ -27,8 +48,10 @@ use super::romm::client::{RommClient, RommRequestError, RommTransport};
 use super::romm::config::{RommSourceConfig, ValidatedRommSource};
 use super::romm::import::{
     CheckpointView, ImportCheckpoint, ImportFailure, ImportOutcome, ImportPlan, ImportScope,
-    ResumeState, carry_file_detail, import_identity_planned,
+    ResumeState, carry_file_detail, import_identity_planned, import_identity_walk,
+    source_fingerprint,
 };
+use super::romm::updated::{OVERLAP_SECONDS, format_utc, newest_update};
 
 /// Where a source is in its lifecycle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -243,13 +266,21 @@ impl IdentitySourceApi {
         } else {
             None
         };
-        let mut save = |view: &CheckpointView<'_>| self.save_checkpoint(view);
+        // What saving resume points cost, counted for the log line at the end.
+        let checkpoint_records = std::cell::Cell::new(0usize);
+        let checkpoint_seconds = std::cell::Cell::new(0.0f64);
+        let mut save = |view: &CheckpointView<'_>| {
+            let began = std::time::Instant::now();
+            checkpoint_records.set(checkpoint_records.get() + self.save_checkpoint(view));
+            checkpoint_seconds.set(checkpoint_seconds.get() + began.elapsed().as_secs_f64());
+        };
         let ImportOutcome {
             mut cache,
             progress,
             normalisation,
             adaptive,
             resume: resume_state,
+            timing,
         } = import_identity_planned(
             source,
             transport,
@@ -292,7 +323,28 @@ impl IdentitySourceApi {
             .map_err(|_| ImportFailure::Cancelled)?;
         cache.sort_deterministically();
 
+        let publishing = std::time::Instant::now();
+        // What RomM read at places this import no longer lists goes on its own
+        // file first: it is the only proof of what was there.
+        if let Ok(previous) = load_cache(&self.location, None)
+            && let Err(error) =
+                EarlierChecksums::of(&self.location).keep_before_replacing(&previous, &cache)
+        {
+            on_note(&format!(
+                "The checksums of files that have moved could not be kept: {error}"
+            ));
+        }
         let path = publish_cache(&self.location, &cache).map_err(ImportFailure::Publish)?;
+        let timing = RefreshTiming {
+            requests: timing.requests,
+            records_fetched: timing.records_fetched,
+            records_written: checkpoint_records.get() + cache.records.len(),
+            milliseconds_fetching: (timing.seconds_fetching * 1000.0) as u64,
+            milliseconds_waiting: (timing.seconds_waiting * 1000.0) as u64,
+            milliseconds_writing: ((checkpoint_seconds.get() + publishing.elapsed().as_secs_f64())
+                * 1000.0) as u64,
+        };
+        log::info!(target: "romm_timing", "{}", timing.log_line());
         // Only after a successful publication is it safe to tidy up.
         let _ = super::cache::clean_temporary_files(&self.location);
         self.drop_checkpoint();
@@ -310,34 +362,298 @@ impl IdentitySourceApi {
             groups: build_groups(&cache.records),
             progress,
             adaptive,
+            timing,
+            incremental: false,
+            changed_game_ids: Vec::new(),
         })
     }
 
-    fn checkpoint_path(&self) -> PathBuf {
+    /// Reads only what RomM changed since the newest update the held list knows,
+    /// merges it into that list and publishes the result once.
+    ///
+    /// Every verdict already reached stays: only the records read again are
+    /// matched afresh. Two guards keep it honest. A server that ignores
+    /// `updated_after` would answer with everything, so the filtered total must
+    /// be smaller than the unfiltered one or nothing is read this way. And a
+    /// change filter cannot see a game removed from RomM, so when the server
+    /// lists fewer games than are held, that is said and the held games are not
+    /// dropped: a full refresh is what checks for removals.
+    pub fn refresh_changes_with_notes<T: RommTransport>(
+        &self,
+        request: RefreshRequest<'_, T>,
+        names_only: bool,
+        facts_for: impl FnMut(&ExternalIdentityRecord) -> LocalFileFacts,
+        on_progress: impl FnMut(super::romm::import::ImportProgress),
+        on_note: &mut dyn FnMut(&str),
+    ) -> Result<IncrementalRefresh, ImportFailure> {
+        let RefreshRequest {
+            source,
+            transport,
+            scope,
+            capability,
+            hashes,
+            page_size,
+            cancel,
+            import_timeout,
+        } = request;
+        let not_possible = |why: &str| Ok(IncrementalRefresh::NotPossible(why.to_string()));
+        if !matches!(scope, ImportScope::Full) {
+            return not_possible("only a whole list can be refreshed by its changes");
+        }
+        if let Some(reason) = capability.api.blocking_reason() {
+            return Err(ImportFailure::NotCapable { detail: reason });
+        }
+        let Ok(mut cache) = load_cache(&self.location, None) else {
+            return not_possible("there is no earlier list to start from");
+        };
+        if cache.server_id != source.server_id()
+            || cache.source_fingerprint != source_fingerprint(source)
+            || cache.records.is_empty()
+        {
+            return not_possible("the earlier list is from another server or other settings");
+        }
+        let Some(newest) = newest_update(&cache.records) else {
+            return not_possible("the earlier list carries no update times");
+        };
+        let after = format_utc(newest - OVERLAP_SECONDS);
+
+        // Two one-record questions settle whether the filter does anything.
+        let client = RommClient::new(source, transport);
+        let asking = std::time::Instant::now();
+        let unfiltered = client
+            .roms_page_query(1, 0, false, None, cancel)
+            .map_err(ImportFailure::Request)?
+            .total;
+        let narrowed = match client.roms_page_query(1, 0, false, Some(&after), cancel) {
+            Ok(page) => page.total,
+            // An older RomM that rejects the question outright is not an error
+            // of this refresh: the whole list is read instead.
+            Err(super::romm::client::RommRequestError::HttpStatus { .. }) => {
+                return not_possible("this RomM did not accept a question about what changed");
+            }
+            Err(error) => return Err(ImportFailure::Request(error)),
+        };
+        let probing = asking.elapsed().as_secs_f64();
+        if unfiltered > 1 && narrowed >= unfiltered {
+            return not_possible(
+                "RomM did not narrow its answer to what changed, so the whole list is read",
+            );
+        }
+
+        let mut outcome = import_identity_walk(
+            source,
+            transport,
+            ImportScope::Full,
+            capability,
+            page_size,
+            ImportPlan {
+                names_only,
+                resume: None,
+                on_checkpoint: None,
+            },
+            on_progress,
+            cancel,
+            import_timeout,
+            Some(&after),
+        )?;
+        let mut fresh = std::mem::take(&mut outcome.cache.records);
+        if names_only {
+            carry_file_detail(&mut fresh, &cache);
+        }
+        let changed_game_ids: Vec<String> = fresh
+            .iter()
+            .map(|record| record.provider_game_id.clone())
+            .collect();
+        let read_again: std::collections::HashSet<(String, Option<String>)> = fresh
+            .iter()
+            .map(|record| {
+                (
+                    record.provider_game_id.clone(),
+                    record.provider_file_id.clone(),
+                )
+            })
+            .collect();
+        cache.records.retain(|record| {
+            !read_again.contains(&(
+                record.provider_game_id.clone(),
+                record.provider_file_id.clone(),
+            ))
+        });
+        let kept = cache.records.len();
+        cache.records.extend(fresh);
+        super::matching::match_from(&mut cache.records, kept, hashes, facts_for, cancel)
+            .map_err(|_| ImportFailure::Cancelled)?;
+        cache.platforms = outcome.cache.platforms;
+        cache.server_version = outcome.cache.server_version;
+        cache.imported_at_unix_seconds = outcome.cache.imported_at_unix_seconds;
+        cache.server_reported_total = Some(unfiltered);
+        for hash in outcome.cache.rejected_hashes {
+            if !cache.rejected_hashes.contains(&hash) {
+                cache.rejected_hashes.push(hash);
+            }
+        }
+        for platform in outcome.cache.unknown_platforms {
+            if !cache.unknown_platforms.contains(&platform) {
+                cache.unknown_platforms.push(platform);
+            }
+        }
+        cache.sort_deterministically();
+
+        let held = cache.records.len() as u64;
+        if unfiltered < held {
+            on_note(&format!(
+                "RomM now lists {unfiltered} games and {held} are held here, so some may have been \
+                 removed from RomM. A full refresh checks for that; nothing was dropped."
+            ));
+        }
+        on_note(&format!(
+            "Read only what RomM changed: {} game(s) were read again of {unfiltered}.",
+            changed_game_ids.len()
+        ));
+
+        let publishing = std::time::Instant::now();
+        let path = publish_cache(&self.location, &cache).map_err(ImportFailure::Publish)?;
+        let _ = super::cache::clean_temporary_files(&self.location);
+        let timing = RefreshTiming {
+            requests: outcome.timing.requests + 2,
+            records_fetched: outcome.timing.records_fetched,
+            records_written: cache.records.len(),
+            milliseconds_fetching: ((outcome.timing.seconds_fetching + probing) * 1000.0) as u64,
+            milliseconds_waiting: (outcome.timing.seconds_waiting * 1000.0) as u64,
+            milliseconds_writing: (publishing.elapsed().as_secs_f64() * 1000.0) as u64,
+        };
+        log::info!(target: "romm_timing", "{} incremental=true", timing.log_line());
+        Ok(IncrementalRefresh::Done(Box::new(RefreshSummary {
+            cache_path: path,
+            counts: cache.counts(),
+            platforms: cache.platforms.len(),
+            records: cache.records.len(),
+            invalid_hashes: outcome.normalisation.rejected_hashes.len(),
+            unknown_platforms: outcome.normalisation.unknown_platforms.len(),
+            game_information_failed: outcome.normalisation.skipped_records,
+            groups: build_groups(&cache.records),
+            progress: outcome.progress,
+            adaptive: outcome.adaptive,
+            timing,
+            incremental: true,
+            changed_game_ids,
+        })))
+    }
+
+    pub(crate) fn checkpoint_path(&self) -> PathBuf {
         self.location.directory().join(CHECKPOINT_FILE)
     }
 
     /// A saved, still usable resume point, if there is one.
-    fn load_checkpoint(&self) -> Option<ImportCheckpoint> {
+    ///
+    /// The small header file names the resume point; the records themselves are
+    /// in an append-only file beside it, of which the header says how many lines
+    /// (and bytes) belong to it. A header from before that split carried the
+    /// records itself and is still read.
+    pub(crate) fn load_checkpoint(&self) -> Option<ImportCheckpoint> {
+        use std::io::BufRead;
         let bytes = std::fs::read(self.checkpoint_path()).ok()?;
-        let saved: ImportCheckpoint = serde_json::from_slice(&bytes).ok()?;
-        let age = super::romm::import::now_unix_seconds() - saved.imported_at;
-        (0..=CHECKPOINT_MAX_AGE_SECONDS)
-            .contains(&age)
-            .then_some(saved)
+        let header: CheckpointHeader = serde_json::from_slice(&bytes).ok()?;
+        let age = super::romm::import::now_unix_seconds() - header.imported_at;
+        if !(0..=CHECKPOINT_MAX_AGE_SECONDS).contains(&age) {
+            return None;
+        }
+        let records = match header.record_count {
+            None => header.records,
+            Some(count) => {
+                let file = std::fs::File::open(self.checkpoint_records_path()).ok()?;
+                let mut records = Vec::with_capacity(count);
+                for line in std::io::BufReader::new(file).lines().take(count) {
+                    records.push(serde_json::from_str(&line.ok()?).ok()?);
+                }
+                if records.len() != count {
+                    return None;
+                }
+                records
+            }
+        };
+        Some(ImportCheckpoint {
+            server_id: header.server_id,
+            source_fingerprint: header.source_fingerprint,
+            names_only: header.names_only,
+            imported_at: header.imported_at,
+            next_offset: header.next_offset,
+            page_size: header.page_size,
+            server_total: header.server_total,
+            records,
+        })
+    }
+
+    pub(crate) fn checkpoint_records_path(&self) -> PathBuf {
+        self.location.directory().join(CHECKPOINT_RECORDS_FILE)
     }
 
     /// Best effort: a checkpoint that cannot be written only means a stopped read
     /// starts again from the first record, as it always did.
-    fn save_checkpoint(&self, view: &CheckpointView<'_>) {
-        use std::io::Write;
-        let Ok(bytes) = serde_json::to_vec(view) else {
-            return;
-        };
+    ///
+    /// Writes only the records the last checkpoint of the same read did not
+    /// already hold, so the bytes written over a whole read are the size of the
+    /// list once, not once per checkpoint. Returns how many records it wrote.
+    pub(crate) fn save_checkpoint(&self, view: &CheckpointView<'_>) -> usize {
+        use std::io::{Seek, SeekFrom, Write};
         let directory = self.location.directory();
         if std::fs::create_dir_all(directory).is_err() {
-            return;
+            return 0;
         }
+        // What the last checkpoint of this same read already holds.
+        let (already, already_bytes) = std::fs::read(self.checkpoint_path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<CheckpointHeader>(&bytes).ok())
+            .filter(|old| {
+                old.server_id == view.server_id
+                    && old.source_fingerprint == view.source_fingerprint
+                    && old.names_only == view.names_only
+                    && old.imported_at == view.imported_at
+            })
+            .and_then(|old| old.record_count.map(|count| (count, old.record_bytes)))
+            .filter(|(count, _)| *count <= view.records.len())
+            .unwrap_or((0, 0));
+        let mut batch: Vec<u8> = Vec::new();
+        for record in &view.records[already..] {
+            if serde_json::to_writer(&mut batch, record).is_err() {
+                return 0;
+            }
+            batch.push(b'\n');
+        }
+        let appended = (|| -> std::io::Result<()> {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(self.checkpoint_records_path())?;
+            // Anything past the last header's bytes is an unfinished earlier
+            // write and is cut off before this one is added.
+            file.set_len(already_bytes)?;
+            file.seek(SeekFrom::Start(already_bytes))?;
+            file.write_all(&batch)?;
+            file.sync_all()
+        })();
+        if appended.is_err() {
+            return 0;
+        }
+        let header = CheckpointHeader {
+            server_id: view.server_id.to_string(),
+            source_fingerprint: view.source_fingerprint.to_string(),
+            names_only: view.names_only,
+            imported_at: view.imported_at,
+            next_offset: view.next_offset,
+            page_size: view.page_size,
+            server_total: view.server_total,
+            record_count: Some(view.records.len()),
+            record_bytes: already_bytes + batch.len() as u64,
+            records: Vec::new(),
+        };
+        let Ok(bytes) = serde_json::to_vec(&header) else {
+            return 0;
+        };
         let temporary = directory.join(format!(
             ".romm-import-checkpoint-{}.tmp",
             std::process::id()
@@ -357,11 +673,14 @@ impl IdentitySourceApi {
         })();
         if written.is_err() {
             let _ = std::fs::remove_file(&temporary);
+            return 0;
         }
+        view.records.len() - already
     }
 
     fn drop_checkpoint(&self) {
         let _ = std::fs::remove_file(self.checkpoint_path());
+        let _ = std::fs::remove_file(self.checkpoint_records_path());
     }
 
     /// Opens the published cache. Makes no network request, which is what offline
@@ -549,4 +868,54 @@ pub struct RefreshSummary {
     pub progress: super::romm::import::ImportProgress,
     /// What adaptive paging had to do to get through the catalogue.
     pub adaptive: super::romm::import::AdaptivePagination,
+    /// What the refresh cost, as it was logged.
+    pub timing: RefreshTiming,
+    /// Whether only what RomM changed was read and merged into the list held.
+    pub incremental: bool,
+    /// The games that were read again, when `incremental`: the only ones whose
+    /// platform enrichment has anything new to say.
+    pub changed_game_ids: Vec<String>,
+}
+
+/// What asking for only the changes came to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IncrementalRefresh {
+    /// The changes were read and merged, and the list published.
+    Done(Box<RefreshSummary>),
+    /// Reading only the changes was not safe or not possible, and nothing was
+    /// changed: the reason, in a sentence, for the caller to say before it
+    /// reads the whole list instead.
+    NotPossible(String),
+}
+
+/// What one refresh cost, so a real refresh can be measured instead of guessed
+/// at. Only counts and seconds: nothing about the server or its records.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct RefreshTiming {
+    /// Requests made while reading the list.
+    pub requests: u32,
+    pub records_fetched: usize,
+    /// Records written to disk: resume points plus the published list.
+    pub records_written: usize,
+    pub milliseconds_fetching: u64,
+    /// Time given to a person at the window between pages.
+    pub milliseconds_waiting: u64,
+    /// Time writing resume points and the published list.
+    pub milliseconds_writing: u64,
+}
+
+impl RefreshTiming {
+    /// The one line a refresh logs when it ends.
+    pub fn log_line(&self) -> String {
+        format!(
+            "romm refresh requests={} records_fetched={} records_written={} \
+             seconds_fetching={:.1} seconds_waiting={:.1} seconds_writing={:.1}",
+            self.requests,
+            self.records_fetched,
+            self.records_written,
+            self.milliseconds_fetching as f64 / 1000.0,
+            self.milliseconds_waiting as f64 / 1000.0,
+            self.milliseconds_writing as f64 / 1000.0
+        )
+    }
 }

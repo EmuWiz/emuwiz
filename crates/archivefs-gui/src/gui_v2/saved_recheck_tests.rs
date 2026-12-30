@@ -41,6 +41,7 @@ fn plan(games: usize, blocked: usize, current: usize) -> ReauditPlan {
                     })
                     .collect(),
                 pool: Vec::new(),
+                chosen_only: false,
             }]
         },
         blocked: (0..blocked)

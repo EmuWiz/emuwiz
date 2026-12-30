@@ -2044,6 +2044,30 @@ fn blocked_only_by_an_installable_component(plan: &LaunchPlan, other: &LaunchCan
         })
 }
 
+/// FS-UAE's IPF plugin: the install (confirmed, with Undo) and its Undo are
+/// the same card the legacy page has, shown here where the person is told the
+/// plugin is missing. Offered only for a game that needs it.
+fn show_ipf_plugin_install(ui: &mut egui::Ui, summary: &GameReadinessSummary) {
+    let Some(emulator) = &summary.emulator else {
+        return;
+    };
+    if !emulator.profile.starts_with("FsUae") {
+        return;
+    }
+    let needed = summary
+        .findings
+        .iter()
+        .any(|finding| finding.title == diagnosis::AMIGA_IPF_PLUGIN_TITLE);
+    if let Some(plugins) = crate::launch_readiness_page::component_repair::plugins_dir_for_profile(
+        ui,
+        &emulator.profile,
+    ) {
+        crate::launch_readiness_page::component_repair::show_fsuae_plugin_repair_if(
+            ui, &plugins, needed,
+        );
+    }
+}
+
 /// A save-folder finding comes from the last RetroArch scan; offer the
 /// refresh that re-checks it (owner decision 2026-11-13).
 pub(crate) fn offers_retroarch_refresh(summary: &GameReadinessSummary) -> bool {
@@ -2667,6 +2691,7 @@ pub(crate) fn show(
         if offers_retroarch_refresh(summary) && ui.small_button("Refresh RetroArch").clicked() {
             action = Some(ReadinessAction::RecheckReadiness);
         }
+        show_ipf_plugin_install(ui, summary);
         ui.collapsing("Readiness details", |ui| {
             if tucked
                 && ui

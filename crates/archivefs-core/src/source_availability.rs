@@ -93,8 +93,21 @@ pub enum Availability {
     Available,
     /// The data answered, but slowly: playable, expect waits.
     Slow,
-    /// Nothing is there, or the storage itself gave no answer or an error.
+    /// The file is listed but reading it failed, or the reader could not
+    /// say anything usable. Not proof that the file is missing or damaged.
     Unavailable,
+    /// The storage did not answer in time. Never proof of anything about
+    /// the file: it is asked again ([`crate::storage_state`]).
+    TimedOut,
+    /// The storage or collection the file is on is not there: the folder
+    /// holding it is gone or empty (an unmounted collection leaves an empty
+    /// mount point), or the mount stopped answering (ENOTCONN, ENODEV).
+    Offline,
+    /// The storage answered and refused EmuWiz access to the file.
+    Denied,
+    /// The folder holding the file answered with its other contents, and
+    /// the file is not among them.
+    Missing,
     /// The file is still listed but its data is not delivered: the mark of
     /// remote content that has aged out and has to be fetched again.
     AgedOut,
@@ -109,6 +122,10 @@ impl Availability {
             Self::Available => "Available",
             Self::Slow => "Available, slow",
             Self::Unavailable => "Unavailable",
+            Self::TimedOut => "Did not answer in time",
+            Self::Offline => "Storage not connected",
+            Self::Denied => "Access refused",
+            Self::Missing => "File not there",
             Self::AgedOut => "Listed, not delivering",
             Self::NotChecked => "Not checked",
         }
@@ -861,7 +878,7 @@ impl SourceProber {
                 )
             } else {
                 refuse(
-                    Availability::Unavailable,
+                    Availability::TimedOut,
                     run.reader_ended,
                     "The storage did not answer in time.",
                 )
@@ -915,8 +932,13 @@ impl SourceProber {
                 size: bytes.len() as u64,
                 max: max_bytes,
             }),
+            None if said.absent && said.collection_gone => Err(refuse(
+                Availability::Offline,
+                true,
+                "The folder that holds the file is gone or empty: its drive or collection is not connected.",
+            )),
             None if said.absent => Err(refuse(
-                Availability::Unavailable,
+                Availability::Missing,
                 true,
                 "The file is not there.",
             )),
@@ -1618,6 +1640,12 @@ struct Said {
     folder: bool,
     empty: bool,
     absent: bool,
+    /// With `absent`: the folder holding it is gone or empty too.
+    collection_gone: bool,
+    /// The storage refused access.
+    denied: bool,
+    /// The storage is not connected (ENOTCONN, ENODEV, ENXIO, ESTALE).
+    offline: bool,
     read: Option<u64>,
     too_large: Option<u64>,
     /// The length the reader listed a regular file at.
@@ -1706,6 +1734,20 @@ fn said(bytes: &[u8]) -> Said {
             // Listed, but not a regular file: no length to hold it to.
             None if word == "stream" => said.listed = true,
             None if word == "absent" => said.absent = true,
+            None if word == "absent-collection" => {
+                said.absent = true;
+                said.collection_gone = true;
+            }
+            // Also a failure, as before, for every question that only
+            // knows "answered" or not.
+            None if word == "denied" => {
+                said.denied = true;
+                said.failed = true;
+            }
+            None if word == "offline" => {
+                said.offline = true;
+                said.failed = true;
+            }
             None if word == "more" => said.more = true,
             None if word == "not-that" => said.not_that = true,
             _ => said.failed = true,
@@ -1766,7 +1808,7 @@ fn classify(
             )
         } else {
             (
-                Availability::Unavailable,
+                Availability::TimedOut,
                 0,
                 "The storage did not answer in time.",
             )
@@ -1799,7 +1841,26 @@ fn classify(
             0,
             "The file is listed, but reading it failed.",
         ),
-        Said { absent: true, .. } => (Availability::Unavailable, 0, "The file is not there."),
+        Said {
+            absent: true,
+            collection_gone: true,
+            ..
+        } => (
+            Availability::Offline,
+            0,
+            "The folder that holds the file is gone or empty: its drive or collection is not connected.",
+        ),
+        Said { absent: true, .. } => (Availability::Missing, 0, "The file is not there."),
+        Said { denied: true, .. } => (
+            Availability::Denied,
+            0,
+            "The storage refused EmuWiz access to the file.",
+        ),
+        Said { offline: true, .. } => (
+            Availability::Offline,
+            0,
+            "The storage holding the file is not connected.",
+        ),
         _ => (
             Availability::Unavailable,
             0,
@@ -1870,8 +1931,7 @@ pub fn run_helper(arguments: &[OsString]) -> Result<(), String> {
     };
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return say("absent"),
-        Err(_) => return say("unreadable"),
+        Err(error) => return say(error_word(Path::new(path), &error)),
     };
     if metadata.is_dir() {
         return say("folder");
@@ -1895,7 +1955,22 @@ pub fn run_helper(arguments: &[OsString]) -> Result<(), String> {
     match read {
         Ok(()) => say(&format!("read {got}")),
         Err(_) if got > 0 => say(&format!("read {got}")),
-        Err(_) => say("unreadable"),
+        Err(error) => say(error_word(Path::new(path), &error)),
+    }
+}
+
+/// The reader's word for an error looking at `path`. "absent" only when
+/// the folder holding it answered with other contents; a folder that is
+/// gone or empty (an unmounted collection leaves an empty mount point)
+/// says the collection is away, not that the file is.
+fn error_word(path: &Path, error: &io::Error) -> &'static str {
+    use crate::storage_state::ErrorKind;
+    match crate::storage_state::error_kind(path, error) {
+        ErrorKind::Missing => "absent",
+        ErrorKind::CollectionAway => "absent-collection",
+        ErrorKind::Denied => "denied",
+        ErrorKind::Offline => "offline",
+        ErrorKind::Other => "unreadable",
     }
 }
 
@@ -1927,8 +2002,7 @@ fn say_facts(path: &Path, follow: bool) -> Result<(), String> {
     };
     let facts = match metadata {
         Ok(metadata) => FileFacts::of(&metadata),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return say("absent"),
-        Err(_) => return say("unreadable"),
+        Err(error) => return say(error_word(path, &error)),
     };
     let kind = match facts.kind {
         FileKind::File => "file",
@@ -1948,7 +2022,9 @@ fn say_names(path: &Path, max: usize) -> Result<(), String> {
     use std::os::unix::ffi::OsStrExt;
     let entries = match std::fs::read_dir(path) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return say("absent"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return say(error_word(path, &error));
+        }
         Err(error) if error.kind() == io::ErrorKind::NotADirectory => return say("not-that"),
         Err(_) => return say("unreadable"),
     };
@@ -1976,7 +2052,7 @@ fn say_link(path: &Path) -> Result<(), String> {
             say_content(target.as_os_str().as_bytes())
         }
         Ok(_) => say("unreadable"),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => say("absent"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => say(error_word(path, &error)),
         Err(error) if error.kind() == io::ErrorKind::InvalidInput => say("not-that"),
         Err(_) => say("unreadable"),
     }
@@ -1985,8 +2061,7 @@ fn say_link(path: &Path) -> Result<(), String> {
 fn say_prefix(path: &Path, max: usize) -> Result<(), String> {
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return say("absent"),
-        Err(_) => return say("unreadable"),
+        Err(error) => return say(error_word(path, &error)),
     };
     if metadata.is_dir() {
         return say("folder");
@@ -2093,8 +2168,7 @@ fn hashes_job(path: &Path, trusted: crate::safe_read::TrustedRoots) -> Result<Ve
 fn run_job(name: &str, arguments: &[&str], path: &Path) -> Result<(), String> {
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return say("absent"),
-        Err(_) => return say("unreadable"),
+        Err(error) => return say(error_word(path, &error)),
     };
     say(&format!(
         "listed {}",
@@ -2123,7 +2197,9 @@ fn hand_over(path: &Path, max: usize) -> Result<(), String> {
         || {},
     )?;
     let (bytes, state) = match whole {
-        Whole::Absent => return say("absent"),
+        Whole::Absent => {
+            return say(error_word(path, &io::Error::from(io::ErrorKind::NotFound)));
+        }
         Whole::Unreadable | Whole::NotRegular => return say("unreadable"),
         Whole::Folder => return say("folder"),
         Whole::TooLarge(size) => return say(&format!("too-large {size}")),
@@ -2465,7 +2541,8 @@ mod tests {
             Availability::Available
         );
         let missing = prober.probe_as(&dir.path().join("gone"), Storage::Remote);
-        assert_eq!(missing.availability, Availability::Unavailable);
+        // The folder answered without it: missing, not "unavailable".
+        assert_eq!(missing.availability, Availability::Missing);
         assert_eq!(missing.detail, "The file is not there.");
     }
 
@@ -2515,7 +2592,8 @@ mod tests {
         prober.deadline = Duration::from_millis(400);
         let started = Instant::now();
         let result = prober.probe_as(Path::new("/x"), Storage::Remote);
-        assert_eq!(result.availability, Availability::Unavailable, "{result:?}");
+        // No answer in time is its own answer, never "missing".
+        assert_eq!(result.availability, Availability::TimedOut, "{result:?}");
         assert_eq!(result.detail, "The storage did not answer in time.");
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(result.reader_ended);
@@ -2557,7 +2635,8 @@ mod tests {
             probe(&(line("listed 9000") + &line("read 9000"))),
             Availability::Unavailable
         );
-        assert_eq!(probe(&line("absent")), Availability::Unavailable);
+        assert_eq!(probe(&line("absent")), Availability::Missing);
+        assert_eq!(probe(&line("absent-collection")), Availability::Offline);
         assert_eq!(probe(""), Availability::Unavailable);
         assert_eq!(probe("read 900\n"), Availability::Unavailable);
 

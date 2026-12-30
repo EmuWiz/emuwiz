@@ -105,3 +105,59 @@ fn background_reading_of_remote_storage_is_off_until_chosen_and_is_remembered() 
     assert!(text.contains("never made verified"), "{text}");
     assert!(remote_offer_text(12, false).contains("only read when you ask"));
 }
+
+/// Games in local archive collections are read in the background unless the
+/// person switched that off; the choice is kept across restarts, only a
+/// change from the default is written, and switching it drops plans made
+/// with the other choice.
+#[test]
+fn local_archive_collections_are_read_until_switched_off_and_the_choice_is_kept() {
+    use super::auto_identify::{LOCAL_ARCHIVES_TOGGLE, State};
+    assert!(State::default().include_local_archives);
+    let preferences = super::backend::Preferences::default();
+    assert!(preferences.auto_identify_local_archives);
+    let saved = serde_json::to_string(&preferences).unwrap();
+    assert!(
+        !saved.contains("auto_identify_local_archives"),
+        "default not written"
+    );
+    let older: super::backend::Preferences = serde_json::from_str("{}").unwrap();
+    assert!(older.auto_identify_local_archives, "absent means on");
+    let off = super::backend::Preferences {
+        auto_identify_local_archives: false,
+        ..preferences
+    };
+    let round: super::backend::Preferences =
+        serde_json::from_str(&serde_json::to_string(&off).unwrap()).unwrap();
+    assert!(!round.auto_identify_local_archives);
+    let mut state = State::default();
+    let now = std::time::Instant::now();
+    state.set_include_local_archives(false, now);
+    assert!(!state.include_local_archives);
+    state.set_include_local_archives(true, now);
+    assert!(state.include_local_archives);
+    assert_eq!(
+        LOCAL_ARCHIVES_TOGGLE,
+        "Include games in local archive collections in background identification"
+    );
+}
+
+/// The click on "Identify my games" builds the list to read on the window
+/// thread; for a 60,000-game library that must stay far under the owner's
+/// one-second limit (r8 froze 7.3 s on 32,522 records, mostly copying them).
+#[test]
+fn listing_what_to_identify_stays_fast_on_a_large_library() {
+    let rows: Vec<_> = (0..60_000)
+        .map(|id| {
+            let mut row = archive(id, &format!("Game {id}"), Some("NES"));
+            row.platform_source = None;
+            row
+        })
+        .collect();
+    let library = Library::new(rows);
+    let started = std::time::Instant::now();
+    let listed = candidates_of(&library.games);
+    let took = started.elapsed();
+    assert_eq!(listed.len(), 60_000);
+    assert!(took < std::time::Duration::from_secs(1), "took {took:?}");
+}

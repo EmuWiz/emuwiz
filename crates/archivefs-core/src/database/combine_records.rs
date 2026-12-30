@@ -26,6 +26,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rusqlite::{OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
+use crate::dat::rename_apply::applied_moves::RecordedFile;
+use crate::library_cleanup::relocation::Basis;
+use crate::library_cleanup::romm_checksums::RommChecksums;
+
 use super::forget_missing::{ReceiptState, TableSnapshot, decode_blob, dump, to_sql};
 use super::{ArchiveFsError, Database, Result, db_error, now_utc_string};
 
@@ -67,11 +71,8 @@ fn child_tables() -> impl Iterator<Item = &'static str> {
 pub struct CombinePair {
     pub old: i64,
     pub twin: i64,
-    /// A probable match whose two records carry different file dates.
-    pub date_may_differ: bool,
-    /// EmuWiz's rename history moved the old path to the twin's path: the
-    /// names differ, and the history is checked again when combining.
-    pub renamed: bool,
+    /// Why the two are one game: what is checked again when combining.
+    pub basis: Basis,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -271,6 +272,8 @@ fn still_a_pair(
     tx: &Transaction<'_>,
     pair: CombinePair,
     moves: &crate::catalogue_supersession::RenameMoves<'_>,
+    files: &HashMap<PathBuf, RecordedFile>,
+    read: &RommChecksums,
 ) -> Result<()> {
     // A stored checksum that differs shows two different files: never combine.
     let hashes = |id: i64| -> Result<(String, String)> {
@@ -318,27 +321,17 @@ fn still_a_pair(
     if !twin.3 {
         return Err(stale("a source was taken out of the library"));
     }
-    if pair.renamed {
-        let path = |id: i64| -> Result<PathBuf> {
-            tx.query_row(
-                "SELECT absolute_path_cached FROM archives WHERE id=?1",
-                [id],
-                |r| r.get::<_, Vec<u8>>(0),
-            )
-            .map(|bytes| {
-                PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&bytes))
-            })
-            .map_err(|e| db_error("read a record's path", e))
-        };
-        if old.1 != twin.1 {
-            return Err(stale("a moved pair no longer has the same size"));
-        }
-        if !moves.leads_to(&path(pair.old)?, &path(pair.twin)?) {
-            return Err(stale("EmuWiz's rename history no longer records that move"));
-        }
-    } else if old.1 != twin.1 || old.2 != twin.2 {
-        return Err(stale("a pair no longer has the same name and size"));
-    }
+    let path = |id: i64| -> Result<PathBuf> {
+        tx.query_row(
+            "SELECT absolute_path_cached FROM archives WHERE id=?1",
+            [id],
+            |r| r.get::<_, Vec<u8>>(0),
+        )
+        .map(|bytes| {
+            PathBuf::from(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(&bytes))
+        })
+        .map_err(|e| db_error("read a record's path", e))
+    };
     let modified = |id: i64| -> Result<Option<i64>> {
         tx.query_row(
             "SELECT modified_time_unix_seconds FROM archives WHERE id=?1",
@@ -347,8 +340,54 @@ fn still_a_pair(
         )
         .map_err(|e| db_error("read a modification date", e))
     };
-    if !pair.date_may_differ && !pair.renamed && modified(pair.old)? != modified(pair.twin)? {
-        return Err(stale("a pair no longer has the same date"));
+    if old.1 != twin.1 {
+        return Err(stale("a pair no longer has the same size"));
+    }
+    let same_date = || Ok::<bool, ArchiveFsError>(modified(pair.old)? == modified(pair.twin)?);
+    // The history is about this record's file only when the size and date it
+    // recorded are those of both records.
+    let described = || -> Result<bool> {
+        let size = old.1.and_then(|size| u64::try_from(size).ok());
+        let date = modified(pair.old)?;
+        Ok(same_date()?
+            && files.get(&path(pair.old)?).is_some_and(|file| {
+                crate::library_cleanup::describes_recorded_file(file, size, date)
+            }))
+    };
+    match pair.basis {
+        Basis::RenamedByEmuWiz => {
+            if !moves.leads_to(&path(pair.old)?, &path(pair.twin)?) || !described()? {
+                return Err(stale("EmuWiz's rename history no longer records that move"));
+            }
+        }
+        Basis::SameRecordedFile => {
+            if !described()? {
+                return Err(stale(
+                    "EmuWiz's rename history no longer describes that file",
+                ));
+            }
+        }
+        Basis::SameContentsByRomm => {
+            let size = old.1.and_then(|size| u64::try_from(size).ok());
+            let audited = super::reconciliation::row_hashes_where(tx, "= ?1", &[pair.twin])?
+                .remove(&pair.twin)
+                .unwrap_or_default();
+            let (was, now) = (path(pair.old)?, path(pair.twin)?);
+            if !same_date()?
+                || !size.is_some_and(|size| read.same_contents(&was, &now, size, &audited))
+            {
+                return Err(stale("RomM's checksums no longer show the same contents"));
+            }
+        }
+        // The matching checksums were compared above, whatever the dates.
+        Basis::SameChecksum | Basis::NameSizeSystem | Basis::NameSizeDate => {
+            if old.2 != twin.2 {
+                return Err(stale("a pair no longer has the same name and size"));
+            }
+            if pair.basis == Basis::NameSizeDate && !same_date()? {
+                return Err(stale("a pair no longer has the same date"));
+            }
+        }
     }
     if old.4 == "installed_game" || twin.4 == "installed_game" {
         return Err(stale("an installed game is never combined"));
@@ -563,6 +602,11 @@ impl Database {
         let set_by_the_person = super::library_titles::titles_set_by_the_person(&self.path);
         let renames = crate::catalogue_supersession::rename_history(&self.path);
         let moves = crate::catalogue_supersession::RenameMoves::new(&renames);
+        let files = crate::catalogue_supersession::recorded_files(&self.path);
+        let by_romm = pairs
+            .iter()
+            .any(|pair| pair.basis == Basis::SameContentsByRomm);
+        let read = RommChecksums::load(&self.path, |_| by_romm);
         let (mut combined, mut carried, mut cancelled) = (0, 0, false);
         for chunk in pairs.chunks(chunk_size) {
             if cancel.load(Ordering::Relaxed) {
@@ -615,7 +659,7 @@ impl Database {
                     has.insert(table, ids);
                 }
                 for pair in chunk {
-                    still_a_pair(&tx, *pair, &moves)?;
+                    still_a_pair(&tx, *pair, &moves, &files, &read)?;
                     for table in COPIED_WHEN_TWIN_LACKS {
                         for rowid in copy_rows(&tx, table, *pair, false, &mut has)? {
                             copied.push((table.to_string(), rowid));

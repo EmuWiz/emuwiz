@@ -381,17 +381,30 @@ impl App {
         if losses.is_empty() {
             return;
         }
+        let known: Vec<SuddenLoss> = losses
+            .iter()
+            .filter(|loss| loss.place != archivefs_core::catalogue_health::LossPlace::NotAnswered)
+            .cloned()
+            .collect();
         egui::Frame::group(ui.style()).show(ui, |ui| {
             // Only a drive that is away or unproven is asked about; a folder
             // gone from a connected drive was renamed, moved or removed.
-            let maybe_away = losses.iter().any(SuddenLoss::maybe_not_connected);
-            ui.strong(if maybe_away {
+            // One whose drive did not answer in time is not asked about at all:
+            // nobody can say yet whether its games are there.
+            let maybe_away = known.iter().any(SuddenLoss::maybe_not_connected);
+            ui.strong(if known.is_empty() {
+                "A drive is busy"
+            } else if maybe_away {
                 STORAGE_CONNECTED_HEADING
             } else {
                 FOLDERS_CHANGED_HEADING
             });
             for loss in losses {
                 ui.label(format!("{}.", loss.describe()));
+            }
+            if known.is_empty() {
+                ui.label("Nothing is known about these games yet, so nothing is offered for them. Look again in a moment.");
+                return;
             }
             ui.label(if maybe_away {
                 "EmuWiz keeps these games in your list and offers no removal for them. Connect the storage and scan the folder again: the games come back by themselves."
@@ -421,7 +434,7 @@ impl App {
                     }
                     if ui.button("Yes, they are gone").clicked() {
                         self.missing.confirm_gone = false;
-                        self.start_confirm_gone(losses.to_vec(), Vec::new());
+                        self.start_confirm_gone(known.clone(), Vec::new());
                     }
                 });
         }
@@ -726,8 +739,17 @@ impl App {
                 "Forgot {}. No files were deleted.",
                 plural(result.forgotten)
             ),
-            None => "Nothing to forget.".into(),
+            None if result.not_checked.is_empty() => "Nothing to forget.".into(),
+            None => "Nothing was forgotten.".into(),
         });
+        if !result.not_checked.is_empty()
+            && let Some(said) = &mut self.missing.result
+        {
+            said.push_str(&format!(
+                " Left as they were, because their drive gave no clear answer: {}.",
+                plural(result.not_checked.len())
+            ));
+        }
         // "Nothing to forget" wrote no receipt: the earlier one is still the
         // one that can be undone.
         if let Some(receipt) = result.receipt_path {
@@ -1065,6 +1087,7 @@ mod tests {
             forgotten,
             archive_ids: Vec::new(),
             removed: Default::default(),
+            not_checked: Vec::new(),
             receipt_path: receipt,
         }
     }

@@ -18,11 +18,9 @@ use crate::bulk_confirmation::{bulk_action_confirm_enabled, bulk_action_requires
 use crate::ui::platform_artwork::*;
 
 #[test]
-fn gui_version_line_matches_the_workspace_package_version() {
-    assert_eq!(
-        gui_version_line(),
-        format!("emuwiz {}", env!("CARGO_PKG_VERSION"))
-    );
+fn gui_version_line_is_the_shared_build_line() {
+    assert_eq!(gui_version_line(), crate::build_identity::version_line());
+    assert!(gui_version_line().starts_with("EmuWiz "));
 }
 
 #[test]

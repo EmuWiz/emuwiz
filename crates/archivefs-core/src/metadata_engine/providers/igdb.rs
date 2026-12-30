@@ -384,6 +384,13 @@ impl<'a> Igdb<'a> {
         Ok(value)
     }
 
+    /// The smallest check of the person's own credentials: a sign-in and one
+    /// tiny query. The refusal says which part failed and holds no secret.
+    pub fn check_key(&self, now_unix_seconds: u64) -> Result<(), ScrapeOutcome> {
+        self.games("fields name; limit 1;", now_unix_seconds)
+            .map(|_| ())
+    }
+
     /// One query to the games endpoint.
     fn games(&self, query: &str, now: u64) -> Result<Vec<Game>, ScrapeOutcome> {
         let token = self.token(now)?;

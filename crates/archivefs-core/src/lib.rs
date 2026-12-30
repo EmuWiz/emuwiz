@@ -81,6 +81,7 @@ pub mod bios_folder;
 pub mod bios_last_check;
 pub mod bios_projection;
 pub mod bounded_paths;
+pub mod build_identity;
 pub mod catalogue_health;
 pub mod catalogue_reconciliation;
 pub mod catalogue_supersession;
@@ -144,6 +145,7 @@ mod http_agent;
 pub mod lock_note;
 pub(crate) mod only_owner_writes;
 pub mod phase_log;
+pub mod plain_reason;
 pub mod release_feed;
 pub mod research_launch;
 pub mod research_launch_mame;
@@ -248,28 +250,29 @@ pub use database::{
     AssignmentBinding as PlatformAssignmentBinding, AutomaticPlatformDetails,
     BulkPlatformAssignmentResult, CONFIRMED_FOLDER_SOURCE, CUSTOM_FOLDER_ALIAS_SOURCE,
     CatalogueStats, CompletedScanSummary, CueDiscCatalogue, CueDiscRevalidation,
-    CurrentLibraryDatEvidence, DAT_ROMM_AGREEMENT_SOURCE, DatDiscOrderOutcome, DatRecheckAttempt,
-    Database, DatabaseCheckOutcome, DatabaseCheckStatus, DatabaseDiagnostic,
-    DatabaseDiagnosticCode, DatabaseDiagnosticSeverity, DatabaseFileFinding, DatabaseHealth,
-    DatabaseHealthReport, DatabaseOpenOutcome, DatabaseRestorePlan, DatabaseRestoreReceipt,
-    DatabaseRestoreResult, DatabaseRestoreState, DatabaseSidecarFinding, DatabaseSidecarKind,
-    DatabaseUpgradeReport, DiscoveryDetailFilter, DiscoveryDetailRecord, DiscoveryDetailsPage,
-    DiscoveryRunId, DiscoveryRunStatus, FOLDER_NAME_AUTO_SOURCE, GameScanDisposition,
-    InterruptedWrite, JournalRecoveryCheck, JournalRecoveryReceipt, JournalRecoveryState,
-    JournalRecoveryUndo, LibraryAbsence, LibraryDatState, MANUAL_PLATFORM_SOURCE,
-    MAX_RETAINED_DISCOVERY_RUNS, ManualPlatformChoice, MissingArchiveRemovalResult,
-    PersistedArchive, PersistedSetAuditDependency, PersistedSetAuditResult, PlacedFile,
-    PlatformAlias, PlatformAssignmentChange, PlatformCorrectionCandidate, PlatformCorrectionGroup,
-    PlatformCorrectionPreview, PlatformCorrectionReceiptSummary, PlatformCorrectionRecordSummary,
-    PlatformCorrectionRefusal, PlatformCorrectionReview, PlatformCorrections,
-    PlatformCorrectionsApplied, PlatformCorrectionsUndone, PlatformIdentityApplyOutcome,
-    PlatformIdentityConflictDetail, PlatformIdentityEnrichmentSummary, PlatformProvenanceClass,
-    PlatformProvenanceDetails, PlatformRefusalCounts, PlatformReviewItem, PreservedFile,
-    RECOVERY_NEEDS_ROOM, ROMM_PLATFORM_SOURCE, RecentScanAdditions, RegisteredSourceFolder,
-    RommPlatformSuggestion, SOFTWARE_LIST_NAMES_NO_FILE, SOURCE_PLATFORM_ASSIGNMENT_SOURCE,
-    SavedDatEvidenceRow, SavedDatEvidenceStatus, ScanPersistSummary, ScanRunCounts,
-    ScummVmScanReport, SourceFolderRecord, SourceRole, SourceScanStatus, TopologyPersistOutcome,
-    UNDO_COPY_DAMAGED, UNDO_NEEDS_ROOM, UNDO_REFUSED_CHANGED_SINCE_REPAIR, UpgradeBackupInspection,
+    CurrentLibraryDatEvidence, DAT_ROMM_AGREEMENT_SOURCE, DISC_LAYOUT_PLATFORM_SOURCE,
+    DatDiscOrderOutcome, DatRecheckAttempt, Database, DatabaseCheckOutcome, DatabaseCheckStatus,
+    DatabaseDiagnostic, DatabaseDiagnosticCode, DatabaseDiagnosticSeverity, DatabaseFileFinding,
+    DatabaseHealth, DatabaseHealthReport, DatabaseOpenOutcome, DatabaseRestorePlan,
+    DatabaseRestoreReceipt, DatabaseRestoreResult, DatabaseRestoreState, DatabaseSidecarFinding,
+    DatabaseSidecarKind, DatabaseUpgradeReport, DiscoveryDetailFilter, DiscoveryDetailRecord,
+    DiscoveryDetailsPage, DiscoveryRunId, DiscoveryRunStatus, FOLDER_NAME_AUTO_SOURCE,
+    GameScanDisposition, InterruptedWrite, JournalRecoveryCheck, JournalRecoveryReceipt,
+    JournalRecoveryState, JournalRecoveryUndo, LibraryAbsence, LibraryDatState,
+    MANUAL_PLATFORM_SOURCE, MAX_RETAINED_DISCOVERY_RUNS, ManualPlatformChoice,
+    MissingArchiveRemovalResult, PersistedArchive, PersistedSetAuditDependency,
+    PersistedSetAuditResult, PlacedFile, PlatformAlias, PlatformAssignmentChange,
+    PlatformCorrectionCandidate, PlatformCorrectionGroup, PlatformCorrectionPreview,
+    PlatformCorrectionReceiptSummary, PlatformCorrectionRecordSummary, PlatformCorrectionRefusal,
+    PlatformCorrectionReview, PlatformCorrections, PlatformCorrectionsApplied,
+    PlatformCorrectionsUndone, PlatformIdentityApplyOutcome, PlatformIdentityConflictDetail,
+    PlatformIdentityEnrichmentSummary, PlatformProvenanceClass, PlatformProvenanceDetails,
+    PlatformRefusalCounts, PlatformReviewItem, PreservedFile, RECOVERY_NEEDS_ROOM,
+    ROMM_PLATFORM_SOURCE, RecentScanAdditions, RegisteredSourceFolder, RommPlatformSuggestion,
+    SOFTWARE_LIST_NAMES_NO_FILE, SOURCE_PLATFORM_ASSIGNMENT_SOURCE, SavedDatEvidenceRow,
+    SavedDatEvidenceStatus, ScanPersistSummary, ScanRunCounts, ScummVmScanReport,
+    SourceFolderRecord, SourceRole, SourceScanStatus, TopologyPersistOutcome, UNDO_COPY_DAMAGED,
+    UNDO_NEEDS_ROOM, UNDO_REFUSED_CHANGED_SINCE_REPAIR, UpgradeBackupInspection,
     UpgradeBackupSpace, UpgradeBackupState, VERIFIED_DAT_PLATFORM_SOURCE, VerifiedDatEvidence,
     VerifiedDatName, VerifiedSystem, WeakStorageMatch, WeakStorageOutcome, WhenSomeChanged,
     apply_journal_recovery, changed_since_journal_recovery, check_database_health,
@@ -288,6 +291,7 @@ pub use database::{
     archive_older_backups, delete_backup, list_backups, make_room_for_upgrade_backup,
     restore_archived, verify_backup,
 };
+pub use database::{Arrived, list_arrivals_at, list_arrivals_at_start};
 pub use database::{
     CollectionItemKey, CollectionReanchor, DiscoveryImportExclusion, DiscoveryImportItem,
     DiscoveryImportOperation, DiscoveryImportUndoPreview, DiscoveryImportUndoResult,
@@ -338,6 +342,7 @@ pub mod zip_cartridge_select;
 pub mod zip_converter;
 pub(crate) mod zip_member_name;
 pub mod zip_open;
+pub mod zipped_disc;
 pub use archive_member_resolver::{
     ArchiveMemberResolution, MAX_PREPARE_CANDIDATES, MAX_PREPARE_MEMBER_COMPONENTS,
     MAX_PREPARE_MEMBER_PATH_BYTES, PreparedMemberCandidate, prepared_member_path,
@@ -356,6 +361,8 @@ pub mod game_identity;
 pub mod ipf_info;
 pub mod scan_links;
 pub mod scummvm_detection;
+pub mod storage_class;
+pub mod storage_state;
 pub mod text_damage;
 pub mod zip_cartridge_stage;
 pub mod zip_disc_set;
@@ -631,6 +638,7 @@ pub mod psp_pbp_evidence;
 
 /// Pure, read-only PS3 boot/layout evidence (`PS3_GAME/` + `PARAM.SFO` +
 /// SELF magic).
+pub mod folder_watch;
 pub mod package_kind;
 pub mod ps3_boot_evidence;
 
@@ -5536,6 +5544,7 @@ impl Archive {
             kind,
             identity: {
                 let mut identity = ArchiveIdentity::from_path(path, source_root, metadata.as_ref());
+                let folder_system = identity.platform.clone();
                 if kind == ArchiveKind::DirectGameImage && metadata.is_some() {
                     let (header, problems) = detect_direct_image_header_platform(path);
                     identity.inspection_problems.extend(problems);
@@ -5552,6 +5561,15 @@ impl Archive {
                         .is_some()
                 {
                     identity.platform = Some(XBOX_PLATFORM.into());
+                    identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
+                }
+                // A PS3 folder also holds what a PS3 downloader fetched for
+                // the PSP and the Vita: the file's own header says so.
+                if kind == ArchiveKind::DirectGameImage
+                    && metadata.is_some()
+                    && let Some(platform) = other_sony_system(path, identity.platform.as_deref())
+                {
+                    identity.platform = Some(platform.into());
                     identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
                 }
                 // Folder and registry evidence outrank the header; the header
@@ -5589,7 +5607,17 @@ impl Archive {
                 {
                     match amiga_disk::inspect_amiga_image(path) {
                         Ok(_) => {
-                            identity.platform = Some("Amiga".into());
+                            let cd32 = folder_system.as_deref()
+                                == Some(amiga_cd_evidence::AMIGA_CD32_PLATFORM_ID)
+                                && names_cd32_install(path);
+                            identity.platform = Some(
+                                if cd32 {
+                                    amiga_cd_evidence::AMIGA_CD32_PLATFORM_ID
+                                } else {
+                                    amiga_cd_evidence::AMIGA_PLATFORM_ID
+                                }
+                                .into(),
+                            );
                             identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
                         }
                         Err(amiga_disk::DiskError::Io(problem)) => {
@@ -5612,6 +5640,20 @@ impl Archive {
                         Ok(None) => {}
                         Err(problem) => identity.inspection_problems.push(problem.to_string()),
                     }
+                }
+                // Every PSP game folder calls its program EBOOT.PBP: the
+                // folder has the name.
+                if path
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("eboot.pbp"))
+                    && let Some(folder) = path
+                        .parent()
+                        .filter(|folder| *folder != identity.source_root)
+                        .and_then(Path::file_name)
+                {
+                    identity.display_name = folder.to_string_lossy().into_owned();
+                    identity.normalized_name =
+                        safe_mount_name(&identity.display_name).to_lowercase();
                 }
                 // The same inspectors accepted these in `archive_kind_in_root`.
                 if let Some((platform, name)) = pocket_program(path) {
@@ -5855,6 +5897,35 @@ fn in_amiga_folder(path: &Path, source_root: &Path) -> bool {
             .and_then(|name| name.to_str())
             .and_then(folder_platform_alias)
             == Some("Amiga")
+}
+
+/// Whether a hard-disk image's own name says it is the CD32 edition of a game
+/// installed for WHDLoad (`Game_v1.0_CD32.hdf`). The image itself only proves
+/// an Amiga disk, and a folder alone proves nothing, so a CD32 game needs all
+/// three: a readable Amiga image, this name and a folder named for the CD32.
+/// Which emulator setup starts it is a separate question:
+/// [`amiga_game_readiness::system_that_starts`].
+fn names_cd32_install(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| {
+            stem.split('_')
+                .skip(1)
+                .any(|part| part.eq_ignore_ascii_case("CD32"))
+        })
+}
+
+/// Whether the name and the folder of a hard-disk image both say CD32. The
+/// third part of the rule, a readable Amiga image, is the caller's.
+fn is_cd32_install(path: &Path, source_root: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("hdf") || extension.eq_ignore_ascii_case("hdfx")
+        })
+        && names_cd32_install(path)
+        && detect_platform_from_folder_alias_with_match(path, source_root)
+            .is_some_and(|(platform, _)| platform == amiga_cd_evidence::AMIGA_CD32_PLATFORM_ID)
 }
 
 /// Whether the nearest folder (or the source root) names a platform whose
@@ -8392,7 +8463,12 @@ impl<'a> ArchiveScanner<'a> {
                 );
             }
             if let Some(platform) = game_marker
-                && let Some(game) = recognise_game_folder(&directory, platform)
+                && let Some(game) = recognise_game_folder(&directory, platform).or_else(|| {
+                    // The Vita lays its games out like the PS4.
+                    (platform == "PS4")
+                        .then(|| package_kind::vita_game_folder(&directory))
+                        .flatten()
+                })
             {
                 // One game: the folder itself. Nothing inside it is a game,
                 // and nothing below it is walked.
@@ -8692,6 +8768,7 @@ impl<'a> ArchiveScanner<'a> {
             if fingerprint.non_archive_kind.is_none()
                 && !platform_assignment_needs_re_evaluation(path, fingerprint)
                 && !row_predates_amiga_media_checks(path, source_root, fingerprint)
+                && !row_predates_sony_system_check(path, fingerprint)
                 && fingerprint.cache_version == SCAN_CACHE_VERSION
                 && fingerprint.scanner_version == SCANNER_VERSION
                 && fingerprint.parser_version == ARCHIVE_PARSER_VERSION
@@ -8908,6 +8985,10 @@ fn row_predates_amiga_media_checks(
     };
     match extension.as_str() {
         "ipf" => fingerprint.platform_provenance != Some(PlatformProvenance::HeaderIdentity),
+        "hdf" | "hdfx" => {
+            fingerprint.platform.as_deref() == Some(amiga_cd_evidence::AMIGA_PLATFORM_ID)
+                && is_cd32_install(path, source_root)
+        }
         "zip" => {
             path.file_name()
                 .and_then(|name| name.to_str())
@@ -8915,6 +8996,36 @@ fn row_predates_amiga_media_checks(
                 && in_amiga_folder(path, source_root)
         }
         _ => false,
+    }
+}
+
+/// A file listed as PS3 by its folder alone may predate the check for PSP
+/// discs and Vita packages ([`other_sony_system`]). One that really is PS3 is
+/// looked at again on every scan, which costs a few small reads.
+fn row_predates_sony_system_check(path: &Path, fingerprint: &ScanFingerprint) -> bool {
+    fingerprint.platform.as_deref() == Some("PS3")
+        && fingerprint.platform_provenance != Some(PlatformProvenance::HeaderIdentity)
+        && path
+            .extension()
+            .and_then(|value| value.to_str())
+            .is_some_and(|value| {
+                value.eq_ignore_ascii_case("iso") || value.eq_ignore_ascii_case("pkg")
+            })
+}
+
+/// The PSP or the Vita, when a file its folder calls PS3 (or a package no
+/// folder names a system for) is really one of theirs: a disc with the PSP's
+/// own `UMD_DATA.BIN` and a verified disc ID, or a package whose header says
+/// that it is for the PSP, or has the Vita content type and a Vita title ID.
+fn other_sony_system(path: &Path, platform: Option<&str>) -> Option<&'static str> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    match (extension.as_str(), platform) {
+        ("iso", Some("PS3")) => game_identity::inspect_library_game_identity(path, Some("PSP"))
+            .verified_psp_disc_id()
+            .is_some()
+            .then_some("PSP"),
+        ("pkg", Some("PS3") | None) => package_kind::psp_or_vita_package(path),
+        _ => None,
     }
 }
 
@@ -9188,6 +9299,35 @@ pub(crate) fn revalidate_archive_within(
     archive: &Archive,
     area: Option<(&Path, (u64, u64), u64, bool)>,
 ) -> Result<()> {
+    match recheck_archive_within(archive, area)? {
+        ArchiveRecheck::Same => Ok(()),
+        ArchiveRecheck::StillWritten => Err(changed_after_scan(archive)),
+    }
+}
+
+fn changed_after_scan(archive: &Archive) -> ArchiveFsError {
+    ArchiveFsError::Scanner(format!(
+        "archive changed after scan: {}",
+        archive.path.display()
+    ))
+}
+
+/// What a listed archive looks like just before it is saved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArchiveRecheck {
+    Same,
+    /// The very same file or folder (same storage, same file number, still
+    /// bound to its unchanged root), but its size or time moved on: something
+    /// is still writing it, a download for example.
+    StillWritten,
+}
+
+/// [`revalidate_archive_within`], telling a file that is still being written
+/// apart from one that was replaced. Everything else is an error, as there.
+pub(crate) fn recheck_archive_within(
+    archive: &Archive,
+    area: Option<(&Path, (u64, u64), u64, bool)>,
+) -> Result<ArchiveRecheck> {
     let source_identity = validate_source_root(&archive.identity.source_root)?;
     if archive.identity.source_filesystem_device != Some(source_identity.device)
         || archive.identity.source_filesystem_inode != Some(source_identity.inode)
@@ -9278,16 +9418,19 @@ pub(crate) fn revalidate_archive_within(
     // only by its number.
     let number_can_change = area
         .is_some_and(|(path, _, _, archive_mount)| archive_mount && archive.path.starts_with(path));
+    let same_number = archive.identity.filesystem_inode == Some(identity.inode);
     if !expected_shape
         || archive.identity.filesystem_device != Some(identity.device)
-        || (!number_can_change && archive.identity.filesystem_inode != Some(identity.inode))
-        || archive.identity.size_bytes != Some(metadata.len())
-        || archive.identity.modified_time != metadata.modified().ok()
+        || (!number_can_change && !same_number)
     {
-        return Err(ArchiveFsError::Scanner(format!(
-            "archive changed after scan: {}",
-            archive.path.display()
-        )));
+        return Err(changed_after_scan(archive));
+    }
+    let same_content = archive.identity.size_bytes == Some(metadata.len())
+        && archive.identity.modified_time == metadata.modified().ok();
+    // Without its number a file cannot be told from another one put in its
+    // place, so it is then never called "still being written".
+    if !same_content && !same_number {
+        return Err(changed_after_scan(archive));
     }
     if !root.current() {
         return Err(ArchiveFsError::Scanner(format!(
@@ -9295,7 +9438,11 @@ pub(crate) fn revalidate_archive_within(
             archive.identity.source_root.display()
         )));
     }
-    Ok(())
+    Ok(if same_content {
+        ArchiveRecheck::Same
+    } else {
+        ArchiveRecheck::StillWritten
+    })
 }
 
 pub fn plan_mounts(archives: &[Archive], mount_root: impl AsRef<Path>) -> Vec<MountPlan> {
@@ -12743,17 +12890,18 @@ mod tests {
             .unwrap()
     }
 
-    /// Registration makes `.wud`/`.wux` discoverable and nothing more: the
+    /// Registration makes `.wud`/`.wux`/`.wua` discoverable and nothing more: the
     /// platform comes from the registry, and the bounded inspector alone says
     /// whether a file is really a disc.
     #[test]
-    fn wud_and_wux_are_catalogued_but_never_gain_verified_identity_from_the_extension() {
+    fn wii_u_media_is_catalogued_but_never_gains_verified_identity_from_the_extension() {
         let root = test_root("wiiu-media-registration").join("wiiu");
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("Good Game.wux"), synthetic_wux()).unwrap();
         fs::write(root.join("Bad Game.wux"), b"WUX0 not really").unwrap();
         fs::write(root.join("Bad Disc.wud"), vec![0_u8; 4096]).unwrap();
         fs::write(root.join("UPPER.WUX"), synthetic_wux()).unwrap();
+        fs::write(root.join("Packed Game.wua"), b"packed").unwrap();
         fs::write(root.join("Game.key"), b"companion").unwrap();
         fs::write(root.join("Game.rpx"), b"not media").unwrap();
 
@@ -12764,7 +12912,13 @@ mod tests {
                 .iter()
                 .find(|archive| archive.path.ends_with(name))
         };
-        for name in ["Good Game.wux", "Bad Game.wux", "Bad Disc.wud", "UPPER.WUX"] {
+        for name in [
+            "Good Game.wux",
+            "Bad Game.wux",
+            "Bad Disc.wud",
+            "UPPER.WUX",
+            "Packed Game.wua",
+        ] {
             let archive = found(name).unwrap_or_else(|| panic!("{name} must be catalogued"));
             assert_eq!(archive.kind, ArchiveKind::DirectGameImage, "{name}");
             // Platform evidence is registry-derived (here the `wiiu` folder alias)...
@@ -12777,7 +12931,7 @@ mod tests {
             );
         }
         assert!(found("Game.key").is_none() && found("Game.rpx").is_none());
-        assert_eq!(discovery.archives.len(), 4);
+        assert_eq!(discovery.archives.len(), 5);
 
         // The inspector, not the extension, decides validity.
         assert!(
@@ -12794,14 +12948,13 @@ mod tests {
 
     #[test]
     fn wii_u_extensions_follow_the_existing_case_policy_and_stay_unresolved_without_evidence() {
-        for name in ["Game.wud", "Game.WUD", "Game.wux", "Game.WuX"] {
+        for name in ["Game.wud", "Game.WUD", "Game.wux", "Game.WuX", "Game.wua"] {
             assert_eq!(
                 archive_kind(Path::new(name)),
                 Some(ArchiveKind::DirectGameImage),
                 "{name}"
             );
         }
-        assert_eq!(archive_kind(Path::new("Game.wua")), None);
         // An unrelated extension is untouched.
         assert_eq!(archive_kind(Path::new("Game.xyz")), None);
         // Outside a recognised folder, a malformed file is catalogued as media

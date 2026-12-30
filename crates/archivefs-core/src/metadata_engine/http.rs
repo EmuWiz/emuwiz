@@ -149,14 +149,17 @@ impl Default for UreqEngineTransport {
     }
 }
 
+/// The error of a request that never reached the provider.
+pub(crate) const NO_CONNECTION: &str = "no connection could be made (check your network)";
+
 /// What a failed request is called, without the address.
 fn transport_error(error: ureq::Error) -> String {
     match error {
         ureq::Error::Timeout(_) => "the request timed out".to_string(),
-        ureq::Error::ConnectionFailed => "the connection failed".to_string(),
-        ureq::Error::HostNotFound => "the host could not be found".to_string(),
-        ureq::Error::Io(io) => format!("an I/O error occurred ({})", io.kind()),
-        ureq::Error::Tls(_) => "the TLS handshake failed".to_string(),
+        ureq::Error::Io(_) | ureq::Error::ConnectionFailed | ureq::Error::HostNotFound => {
+            NO_CONNECTION.to_string()
+        }
+        ureq::Error::Tls(_) => "the secure connection could not be set up".to_string(),
         _ => "an unexpected transport error occurred".to_string(),
     }
 }
@@ -200,14 +203,7 @@ impl EngineTransport for UreqEngineTransport {
                 builder = builder.header("If-Range", validator);
             }
         }
-        let response = builder.call().map_err(|error| match error {
-            ureq::Error::Timeout(_) => "the request timed out".to_string(),
-            ureq::Error::ConnectionFailed => "the connection failed".to_string(),
-            ureq::Error::HostNotFound => "the host could not be found".to_string(),
-            ureq::Error::Io(io) => format!("an I/O error occurred ({})", io.kind()),
-            ureq::Error::Tls(_) => "the TLS handshake failed".to_string(),
-            _ => "an unexpected transport error occurred".to_string(),
-        })?;
+        let response = builder.call().map_err(transport_error)?;
         let status = response.status().as_u16();
         let retry_after_seconds = response
             .headers()

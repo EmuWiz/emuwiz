@@ -100,6 +100,10 @@ pub(super) struct NativeWorkflows {
     romm_title_token_draft: Option<String>,
     native_romm: native_romm::State,
     steamgriddb_panel: super::steamgriddb_panel::State,
+    igdb_panel: super::igdb_panel::State,
+    catch_up_panel: super::catch_up_panel::State,
+    thegamesdb_panel: super::thegamesdb_panel::State,
+    provider_order: super::provider_order::State,
     interrupted_installs: interrupted_installs::State,
     selected: Option<PathBuf>,
     catalogue_identity_report: Option<archivefs_core::game_identity::GameIdentityReport>,
@@ -770,6 +774,24 @@ impl NativeWorkflows {
         }
     }
 
+    /// Whether the PS3 package box is about this file: a package listed
+    /// under the PS3 (or nothing yet) that is not one of the PSP or Vita.
+    fn is_ps3_package(&self, path: &Path) -> bool {
+        use crate::emulator_setup::media_checks::{self, Checked};
+        use launch_readiness_summary::known_unplayable::KnownUnplayable;
+        crate::launch_readiness_page::ps3_package::is_package(path)
+            && self
+                .filed_system(path)
+                .is_none_or(|system| system.eq_ignore_ascii_case("PS3"))
+            && match media_checks::unplayable(path) {
+                Checked::Known(kind) => kind != Some(KnownUnplayable::PspVitaPackage),
+                // Not shown before the file has answered; a box already
+                // open for it stays (it may be following an install).
+                Checked::Checking => self.app.emulator_readiness.ps3_package.is_about(path),
+                Checked::Failed(_) => true,
+            }
+    }
+
     /// The system the library lists `path` under, as last handed over.
     fn filed_system(&self, path: &Path) -> Option<&str> {
         self.app
@@ -784,10 +806,11 @@ impl NativeWorkflows {
     pub(super) fn note_catalogue_row(&mut self, archive: &archivefs_core::PersistedArchive) {
         let scummvm = archive.archive_kind == "scummvm_directory";
         self.app.catalogued_scummvm_folder = scummvm.then(|| archive.clone());
-        let platform_hint = archive
-            .platform
-            .clone()
-            .map(|platform| (archive.absolute_path.clone(), platform));
+        let platform_hint = archive.platform.as_deref().map(|platform| {
+            let path = &archive.absolute_path;
+            let starts = archivefs_core::amiga_game_readiness::system_that_starts(platform, path);
+            (path.clone(), starts.to_owned())
+        });
         let platform_source = archive
             .platform_source
             .clone()
@@ -893,6 +916,10 @@ impl NativeWorkflows {
             interrupted_installs: Default::default(),
             native_romm: native_romm::State::default(),
             steamgriddb_panel: Default::default(),
+            igdb_panel: Default::default(),
+            catch_up_panel: Default::default(),
+            thegamesdb_panel: Default::default(),
+            provider_order: Default::default(),
             selected: None,
             catalogue_identity_report: None,
             selected_game: None,
@@ -1257,7 +1284,11 @@ impl NativeWorkflows {
         self.app.launch_standalone.focus_dosbox_game(Some(path));
         self.app.emulator_readiness.flycast_gdi.show(ui, Some(path));
         self.app.emulator_readiness.vice.show(ui, Some(path));
-        self.app.emulator_readiness.ps3_package.show(ui, Some(path));
+        let ps3_package = self.is_ps3_package(path).then_some(path);
+        self.app
+            .emulator_readiness
+            .ps3_package
+            .show(ui, ps3_package);
         self.app
             .emulator_readiness
             .xroar_cassette
@@ -1771,7 +1802,11 @@ impl NativeWorkflows {
     ) -> Option<Route> {
         self.app.emulator_readiness.flycast_gdi.show(ui, Some(path));
         self.app.emulator_readiness.vice.show(ui, Some(path));
-        self.app.emulator_readiness.ps3_package.show(ui, Some(path));
+        let ps3_package = self.is_ps3_package(path).then_some(path);
+        self.app
+            .emulator_readiness
+            .ps3_package
+            .show(ui, ps3_package);
         self.app
             .emulator_readiness
             .xroar_cassette
@@ -4366,12 +4401,20 @@ impl NativeWorkflows {
         };
         // Loose ADF trainers are exact-image previews, never WHDLoad CUSTOM
         // options or a generic RetroArch install. Keep the current launch choice.
-        if crate::cheats_mods::adf_trainer::is_candidate(&game.archive.absolute_path) {
+        let library_says_amiga =
+            archivefs_core::canonical_platform_for_alias(game.system_name()) == Some("Amiga");
+        if crate::cheats_mods::adf_trainer::is_candidate(&game.archive.absolute_path)
+            || crate::cheats_mods::adf_trainer::is_ipf_candidate(
+                &game.archive.absolute_path,
+                library_says_amiga,
+            )
+        {
             if let Some(workflow) = self.app.cheat_workflow.as_mut() {
                 crate::cheats_mods::adf_trainer::show(
                     ui,
                     &game.archive.absolute_path,
                     &workflow.display_name,
+                    library_says_amiga,
                     &mut workflow.adf_trainer,
                 );
             }
@@ -5375,7 +5418,8 @@ impl NativeWorkflows {
             egui::CollapsingHeader::new(
                 "ScreenScraper: enter your credentials, test them and see the status",
             )
-            .default_open(!self.app.screenscraper_page.is_configured())
+            // Closed: open, its long form hid the providers below it.
+            .default_open(false)
             .show(ui, |ui| {
                 crate::screenscraper_page::show_screen_scraper_settings(
                     ui,
@@ -5386,6 +5430,10 @@ impl NativeWorkflows {
         });
         ui.add_space(8.0);
         self.steamgriddb_panel.show(ui);
+        self.igdb_panel.show(ui);
+        self.thegamesdb_panel.show(ui);
+        self.provider_order.show(ui);
+        self.catch_up_panel.show(ui);
         if self.native_romm.is_open() && self.app.romm_ui.config_draft.is_some() {
             if let Some(request) = self.app.show_romm_configuration_window(ui.ctx()) {
                 self.app.handle_romm_config_request(ui.ctx(), request);

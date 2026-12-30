@@ -326,6 +326,7 @@ impl App {
         self.hold_exit_during_undo(context);
         self.recording_integrity.retain_route(&self.router.current);
         self.game_enhancements.retain_route(&self.router.current);
+        super::frame_watch::checkpoint("shell: exit holds and route retain");
         // Presentation only: a no-op unless the Simple v1 preference changed.
         if self.simple.apply_zoom_shortcuts(context) {
             self.preferences_dirty = Some(std::time::Instant::now());
@@ -333,10 +334,13 @@ impl App {
         self.simple.sync_style(context);
         // Database status's upgrade may finish while another page is shown.
         self.tools.database.settle(context);
+        super::frame_watch::checkpoint("shell: database settle");
         self.poll_library_upgrade(context);
+        super::frame_watch::checkpoint("shell: library upgrade poll");
         // The saved emulator-maintenance schedule, whichever page is open (on
         // the one path every frame takes, so tests reach it too).
         self.tick_emulator_maintenance(context);
+        super::frame_watch::checkpoint("shell: emulator maintenance tick");
         // Blue's folder scan and database upgrade write the catalogue; the
         // native Sources page must not start its own writer meanwhile. Set
         // here, on the one path every frame takes (eframe and tests alike).
@@ -360,21 +364,27 @@ impl App {
         if self.library_reload_due(asked) {
             self.load(false);
         }
+        super::frame_watch::checkpoint("shell: library reload check");
         super::simple_shell::prepare_keyboard_reveal(context);
+        super::frame_watch::checkpoint("shell: keyboard reveal");
         // Before anything is drawn: a file chosen for a page the person has
         // left is dropped, not handed to the page now showing.
         crate::ui::picker::set_page(context, format!("{:?}", self.router.current));
         if self.show_manual_viewer(context) || self.show_text_guide_viewer(context) {
             return;
         }
+        super::frame_watch::checkpoint("shell: manual and guide viewers");
         if self.show_big_picture(context) {
             return;
         }
         self.drive_pad_shell(context);
+        super::frame_watch::checkpoint("shell: controller shell");
         crate::ui::picker::show(context);
+        super::frame_watch::checkpoint("shell: file picker");
         // Escape and Alt+Left, after the viewers, Big Picture and the
         // controller keyboard above have had their keys.
         self.apply_back_keys(context);
+        super::frame_watch::checkpoint("shell: back keys");
         if context.input(|input| input.modifiers.alt && input.key_pressed(egui::Key::Home)) {
             self.go(Route::Home);
         }
@@ -403,9 +413,10 @@ impl App {
                     if let Some(note) = note {
                         ui.label(note);
                         context.request_repaint_after(std::time::Duration::from_secs(31));
-                    } else if let Some(line) = self.library_work_line() {
-                        // Moves, an Undo or another change to the library are
-                        // running: never "Ready" then.
+                    } else if let Some(line) = self.unlisted_work().into_iter().next() {
+                        // Moves, an Undo, a rename preview, another change to
+                        // the library or the collection count are running:
+                        // never "Ready" then. Activity reads the same list.
                         super::busy_symbol::show(ui);
                         ui.label(line);
                         context.request_repaint_after(std::time::Duration::from_millis(500));
@@ -1032,7 +1043,8 @@ impl App {
                 }
             }
             Route::Section(Section::Activity) => {
-                context.evidence.jobs_running = Some(self.activity.running());
+                // Work with no job card counts too: the status bar reads the same list.
+                context.evidence.jobs_running = Some(self.running_work_count());
             }
             Route::CheatFinder(_) => super::guidance::add_cheat_finder(&mut context),
             _ => {}
@@ -2645,14 +2657,19 @@ impl App {
                 self.identify_list(ui, listed);
                 return;
             }
+            super::frame_watch::checkpoint("Identify Games: header");
             self.identify_wizzy(ui);
+            super::frame_watch::checkpoint("Identify Games: Mr Wizzy line");
             self.identify_what_is_left(ui);
+            super::frame_watch::checkpoint("Identify Games: what is left");
             // Saved results that stopped counting, and the way to check
             // those games again. Shows nothing when there are none.
             self.show_auto_identify(ui);
+            super::frame_watch::checkpoint("Identify Games: the identify card");
             if self.saved_recheck.show(ui) {
                 self.go(Route::Section(Section::Home));
             }
+            super::frame_watch::checkpoint("Identify Games: saved checks");
             self.identify_read_only_note(ui);
             // The systems come first where there is little height: the
             // optional online step must not push them all below the window.
@@ -2662,6 +2679,7 @@ impl App {
             }
             ui.add_space(8.0);
             self.identify_system_cards(ui);
+            super::frame_watch::checkpoint("Identify Games: the system cards");
             if systems_first {
                 self.identify_online_entry(ui);
             }
@@ -2672,7 +2690,7 @@ impl App {
             "{} games",
             archivefs_core::platform::display_name_for(&platform)
         )));
-        let tally = self.system_tally(&platform);
+        let tally = self.system_tally(&platform, ui.ctx());
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.label(
@@ -3296,6 +3314,8 @@ impl App {
                             // Here rather than beside Play: its pages need the width.
                             super::pico_book::show(ui, game);
                             self.detail_body(ui, game, &key);
+                            // This layout returns early, so it draws it too.
+                            self.detail_online_artwork(ui, game);
                         },
                     )
                     .response
@@ -3430,14 +3450,26 @@ impl App {
             self.classic_trainers.show(ui, game);
             self.detail_cheats(ui, game);
             self.detail_cheats_link(ui, game);
-            if self.steamgriddb_pictures.show(ui, game) {
-                self.refresh_artwork_index();
-            }
+            self.detail_online_artwork(ui, game);
             ui.add_space(theme::SPACE_MD);
             ui.collapsing("Advanced details", |ui| {
                 self.detail_advanced(ui, &library, game, &key);
             });
         });
+    }
+
+    /// "Get or choose artwork", for both layouts of the game page.
+    fn detail_online_artwork(&mut self, ui: &mut egui::Ui, game: &Game) {
+        let screenscraper = self.native_workflows.as_mut().and_then(|workflows| {
+            workflows.app.screenscraper_page.poll();
+            workflows.app.screenscraper_page.credentials()
+        });
+        if self
+            .steamgriddb_pictures
+            .show(ui, game, self.artwork.index.as_deref(), screenscraper)
+        {
+            self.refresh_artwork_index();
+        }
     }
 
     /// Title, platform and (only when another game shares the title) a hint
@@ -3759,6 +3791,7 @@ impl App {
             }
         }
         ui.add_space(theme::SPACE_SM);
+        self.updates_and_dlc_panel(ui, game);
         self.editions_panel(ui, game);
         // Amiga format, machine and readiness; links only, never Play.
         if super::amiga_game::machine(game).is_some() {
@@ -4053,12 +4086,8 @@ impl App {
             Some(super::hasheous_check::Request::Cancel) => self.hasheous_check.cancel(game),
             None => {}
         }
-        // RetroAchievements: only an explicit click contacts the service.
-        ui.add_space(theme::SPACE_MD);
-        ui.label(theme::section_title("Achievements"));
-        self.retroachievements.show(ui, game);
-        // Everything below is reference material, closed by default and
-        // always last so it never pushes the useful parts down.
+        // Reference material, closed by default, after the useful parts so it
+        // never pushes them down.
         if super::dreamcast_ipbin::applies(game)
             || super::wiiu_disc::applies(game)
             || super::saturn_manifest::applies(game)
@@ -4076,6 +4105,11 @@ impl App {
                 });
             self.open_patched_copy(ui.ctx());
         }
+        // RetroAchievements: only an explicit click contacts the service.
+        // After the page's own evidence, whose last lines it would push down.
+        ui.add_space(theme::SPACE_MD);
+        ui.label(theme::section_title("Achievements"));
+        self.retroachievements.show(ui, game);
         // Closed by default and last, so it never moves anything above it.
         self.show_game_doctor(ui, game);
     }
@@ -5091,7 +5125,20 @@ impl App {
                 self.show_auto_identify(ui);
             });
         self.show_unlisted_catalogues(ui);
+        // Work with no job card, as the status bar names it.
+        let unlisted = self.unlisted_work();
+        for line in &unlisted {
+            ui.horizontal(|ui| {
+                super::busy_symbol::show(ui);
+                ui.label(line);
+            });
+        }
+        if !unlisted.is_empty() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(500));
+        }
         if self.activity.jobs.is_empty()
+            && unlisted.is_empty()
             && empty_state(
                 ui,
                 &mut self.imagery,

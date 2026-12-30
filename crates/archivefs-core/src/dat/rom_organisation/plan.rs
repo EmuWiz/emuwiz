@@ -814,18 +814,30 @@ fn detect_collisions_with(
                 }
                 let right_destination = right.destination_path.to_string_lossy().into_owned();
                 if left_destination == right_destination {
-                    mark_conflict(entries, left_index, "two plans target the same destination");
+                    mark_conflict(
+                        entries,
+                        left_index,
+                        "two games would get the same name in this folder",
+                    );
                     mark_conflict(
                         entries,
                         right_index,
-                        "two plans target the same destination",
+                        "two games would get the same name in this folder",
                     );
                 }
                 if left_destination.eq_ignore_ascii_case(&right_destination)
                     && left_destination != right_destination
                 {
-                    mark_conflict(entries, left_index, "two plans differ only by case");
-                    mark_conflict(entries, right_index, "two plans differ only by case");
+                    mark_conflict(
+                        entries,
+                        left_index,
+                        "two games would get names that differ only in capital letters",
+                    );
+                    mark_conflict(
+                        entries,
+                        right_index,
+                        "two games would get names that differ only in capital letters",
+                    );
                 }
             }
         }
@@ -908,19 +920,16 @@ fn detect_collisions_with(
             .or_insert_with(|| super::run_cache::folder_names(parent));
         if let Some(names) = names {
             let own = own_name_in(&entries[index], parent);
-            let collision = crate::dat::rename_apply::preflight::folder_ignores_case(parent)
-                && names
-                    .get(&file_name.to_ascii_lowercase())
-                    .is_some_and(|same| {
-                        same.iter()
-                            .any(|name| *name != file_name && Some(name) != own.as_ref())
-                    });
-            if collision {
-                mark_conflict(
-                    entries,
-                    index,
-                    "a file differing from the destination only by case exists",
-                );
+            let existing = names
+                .get(&file_name.to_ascii_lowercase())
+                .and_then(|same| {
+                    same.iter()
+                        .find(|name| **name != file_name && Some(*name) != own.as_ref())
+                })
+                .filter(|_| crate::dat::rename_apply::preflight::folder_ignores_case(parent))
+                .cloned();
+            if let Some(existing) = existing {
+                mark_conflict(entries, index, &differs_in_capitals(file_name, existing));
             }
         }
     }
@@ -964,18 +973,30 @@ pub(crate) fn detect_collisions_pairwise(
             }
             let right_destination = right.destination_path.to_string_lossy().into_owned();
             if left_destination == right_destination {
-                mark_conflict(entries, left_index, "two plans target the same destination");
+                mark_conflict(
+                    entries,
+                    left_index,
+                    "two games would get the same name in this folder",
+                );
                 mark_conflict(
                     entries,
                     right_index,
-                    "two plans target the same destination",
+                    "two games would get the same name in this folder",
                 );
             }
             if left_destination.eq_ignore_ascii_case(&right_destination)
                 && left_destination != right_destination
             {
-                mark_conflict(entries, left_index, "two plans differ only by case");
-                mark_conflict(entries, right_index, "two plans differ only by case");
+                mark_conflict(
+                    entries,
+                    left_index,
+                    "two games would get names that differ only in capital letters",
+                );
+                mark_conflict(
+                    entries,
+                    right_index,
+                    "two games would get names that differ only in capital letters",
+                );
             }
         }
     }
@@ -1052,23 +1073,30 @@ pub(crate) fn detect_collisions_pairwise(
             && let Ok(dir_entries) = std::fs::read_dir(parent)
         {
             let own = own_name_in(&entries[index], parent);
-            let collision = dir_entries.flatten().any(|dir_entry| {
+            let existing = dir_entries.flatten().find_map(|dir_entry| {
                 let name = dir_entry.file_name().to_string_lossy().into_owned();
-                name.eq_ignore_ascii_case(&file_name)
+                (name.eq_ignore_ascii_case(&file_name)
                     && name != file_name
-                    && Some(&name) != own.as_ref()
+                    && Some(&name) != own.as_ref())
+                .then_some(name)
             });
-            if collision {
-                mark_conflict(
-                    entries,
-                    index,
-                    "a file differing from the destination only by case exists",
-                );
+            if let Some(existing) = existing {
+                mark_conflict(entries, index, &differs_in_capitals(file_name, existing));
             }
         }
     }
 
     let _ = master_root;
+}
+
+/// The reason for a new name that differs from a file already there only in
+/// capital letters: the same words before a rename and during one.
+fn differs_in_capitals(wanted: String, existing: String) -> String {
+    crate::dat::rename_apply::preflight::PreflightFailure::DestinationCaseCollision {
+        wanted,
+        existing,
+    }
+    .reason()
 }
 
 /// The source file's own name when it sits in `folder`: a case-only rename

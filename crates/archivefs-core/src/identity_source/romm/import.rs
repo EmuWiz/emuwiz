@@ -416,6 +416,22 @@ pub struct ImportOutcome {
     pub adaptive: AdaptivePagination,
     /// Whether this read began from a saved checkpoint.
     pub resume: ResumeState,
+    /// What the walk itself cost: requests, time fetching, time waiting.
+    pub timing: ImportTiming,
+}
+
+/// What a walk of RomM's list cost, for the one line a refresh logs at its end.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ImportTiming {
+    /// Requests the walk made: the platform list and every page attempt,
+    /// retries at a smaller page size included.
+    pub requests: u32,
+    /// Records the pages carried, before duplicates or gaps were dropped.
+    pub records_fetched: usize,
+    /// Time inside the page requests.
+    pub seconds_fetching: f64,
+    /// Time spent giving way to a person at the window between pages.
+    pub seconds_waiting: f64,
 }
 
 /// How much of the catalogue to take. A bounded sample is what a person should
@@ -605,10 +621,40 @@ pub(crate) fn import_identity_planned<T: RommTransport>(
     scope: ImportScope,
     capability: &RommCapabilityReport,
     configured_page_size: u32,
+    plan: ImportPlan<'_>,
+    on_progress: impl FnMut(ImportProgress),
+    cancel: Option<&AtomicBool>,
+    deadline: Duration,
+) -> Result<ImportOutcome, ImportFailure> {
+    import_identity_walk(
+        source,
+        transport,
+        scope,
+        capability,
+        configured_page_size,
+        plan,
+        on_progress,
+        cancel,
+        deadline,
+        None,
+    )
+}
+
+/// [`import_identity_planned`], optionally only the games RomM changed after
+/// `updated_after`. The walk, its paging, limits and normalisation are the same;
+/// the outcome then holds only what changed, for the caller to merge.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn import_identity_walk<T: RommTransport>(
+    source: &ValidatedRommSource,
+    transport: &T,
+    scope: ImportScope,
+    capability: &RommCapabilityReport,
+    configured_page_size: u32,
     mut plan: ImportPlan<'_>,
     mut on_progress: impl FnMut(ImportProgress),
     cancel: Option<&AtomicBool>,
     deadline: Duration,
+    updated_after: Option<&str>,
 ) -> Result<ImportOutcome, ImportFailure> {
     if let Some(reason) = capability.api.blocking_reason() {
         return Err(ImportFailure::NotCapable { detail: reason });
@@ -631,6 +677,10 @@ pub(crate) fn import_identity_planned<T: RommTransport>(
 
     // Platforms first: a small, single request, and it is what the ROM records'
     // platform ids refer to.
+    let mut timing = ImportTiming {
+        requests: 1,
+        ..ImportTiming::default()
+    };
     let platforms = client
         .platforms(cancel)
         .map_err(ImportFailure::Request)?
@@ -678,6 +728,11 @@ pub(crate) fn import_identity_planned<T: RommTransport>(
     // page, including the pages of a retry, so a total that changes mid-import
     // affects nothing but the progress fraction.
     let mut server_total: Option<u64> = None;
+
+    // While a person is at the window the walk works at a quarter of its pace
+    // between pages, so a refresh never makes the window feel slow.
+    let mut last_page_done = Instant::now();
+    let never_cancelled = AtomicBool::new(false);
 
     loop {
         if cancelled(cancel) {
@@ -731,7 +786,12 @@ pub(crate) fn import_identity_planned<T: RommTransport>(
                     reported_total: progress.reported_total,
                 });
             }
-            match client.roms_page_detail(page_size, offset, with_files, cancel) {
+            timing.requests += 1;
+            let asked_at = Instant::now();
+            let answer =
+                client.roms_page_query(page_size, offset, with_files, updated_after, cancel);
+            timing.seconds_fetching += asked_at.elapsed().as_secs_f64();
+            match answer {
                 Ok(page) => break page,
                 Err(RommRequestError::ResponseTooLarge { limit }) => {
                     adaptive.oversized_retries += 1;
@@ -865,6 +925,7 @@ pub(crate) fn import_identity_planned<T: RommTransport>(
         progress.pages_fetched += 1;
 
         let received = page.items.len();
+        timing.records_fetched += received;
         for item in &page.items {
             match normalise_rom(
                 item,
@@ -985,6 +1046,11 @@ pub(crate) fn import_identity_planned<T: RommTransport>(
                 records: &records,
             });
         }
+        timing.seconds_waiting += crate::dat::auto_identify::pace_for_a_person_lightly(
+            &mut last_page_done,
+            cancel.unwrap_or(&never_cancelled),
+        )
+        .as_secs_f64();
     }
 
     // A final guard for the case where the walk ended on a short page before the
@@ -1022,6 +1088,7 @@ pub(crate) fn import_identity_planned<T: RommTransport>(
         normalisation: report,
         adaptive,
         resume: resume_state,
+        timing,
     })
 }
 

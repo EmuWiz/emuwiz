@@ -667,3 +667,37 @@ fn another_emulator_that_can_run_the_game_never_hides_a_broken_choice() {
         .unwrap();
     assert_eq!(emulator.state, Ready);
 }
+
+/// A CD32 game on a hard-disk image starts as the Amiga hard disk it is; a
+/// CD32 disc, and every other game, starts as what it is listed as.
+#[test]
+fn only_a_cd32_hard_disk_install_starts_as_an_amiga() {
+    for (listed, file, starts) in [
+        ("AmigaCD32", "/g/Game_v1.0_CD32.hdf", "Amiga"),
+        ("Amiga CD32", "/g/Game_v1.0_CD32.HDF", "Amiga"),
+        ("AmigaCD32", "/g/Game.cue", "AmigaCD32"),
+        ("AmigaCD32", "/g/Game.zip", "AmigaCD32"),
+        ("Commodore CDTV", "/g/Game.hdf", "Commodore CDTV"),
+        ("Amiga", "/g/Game.hdf", "Amiga"),
+        ("X68000", "/g/Game.hdf", "X68000"),
+    ] {
+        assert_eq!(
+            system_that_starts(listed, Path::new(file)),
+            starts,
+            "{file}"
+        );
+    }
+}
+
+#[test]
+fn the_zip_note_names_both_emulators_and_the_fsuae_menu_not_one_core_only() {
+    assert!(ZIP_DISKS_NOTE.contains("With RetroArch (PUAE)"));
+    assert!(ZIP_DISKS_NOTE.contains("With FS-UAE the first disk starts in the drive"));
+    assert!(ZIP_DISKS_NOTE.contains("press F12"));
+    // Not said of every emulator: only RetroArch starts every disk in a drive.
+    assert!(
+        !ZIP_DISKS_NOTE.starts_with(
+            "Play copies this game's disks to a private temporary folder for RetroArch"
+        )
+    );
+}

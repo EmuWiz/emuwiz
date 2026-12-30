@@ -33,6 +33,10 @@ pub enum TitleOrigin {
     /// A catalogue name the person accepted without it being proved against
     /// the file. A title only: it never makes the game's identity verified.
     SuggestedCatalogue(String),
+    /// A title EmuWiz read from the game itself (a disc header, a detector)
+    /// that the person chose to use. Not checked against any catalogue: a
+    /// title only, it never makes the game's identity verified.
+    DetectedFromFile(String),
     /// Typed, or made by the person's own rename rule.
     Manual,
 }

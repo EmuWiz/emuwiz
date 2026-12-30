@@ -84,6 +84,7 @@ use archivefs_core::{
 };
 use serde::Serialize;
 
+mod amiga_trainer_run;
 mod bsfree;
 mod cheat_finder;
 mod cheat_reconcile;
@@ -226,6 +227,7 @@ fn is_read_only_invocation(cli: &CliArgs) -> bool {
             | "saves"
             | "memory-cards"
             | "metadata"
+            | "amiga-trainer-run"
             | "cheat-finder"
             | "recovery"
             | "continuity"
@@ -628,6 +630,7 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
             platform_artwork::run(args.collect())?;
         }
         "metadata" => metadata::run(args.collect())?,
+        "amiga-trainer-run" => amiga_trainer_run::run(args.collect())?,
         "cheat-source" => {
             let input_args = args.collect::<Vec<_>>();
             cheat_source::run(input_args)?;
@@ -3884,7 +3887,7 @@ struct LibraryScanReport {
     /// catalogued twice, never counted as unsupported.
     skipped_identical_copies: Option<u64>,
     folder_errors: Vec<FolderErrorView>,
-    /// Games gone when their folder was saved (renamed or moved meanwhile):
+    /// Games gone when their folder was saved (renamed or moved meanwhile) or still being written:
     /// left as they were; scan again to include them. Written only when
     /// there are some, so the usual JSON keeps its fields.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -5406,14 +5409,18 @@ fn run_library_forget_missing_with(
                 )
             })
             .unwrap_or_default();
+        let left = match result.not_checked.len() {
+            0 => String::new(),
+            n => format!("Left, because their storage gave no clear answer: {n}.\n"),
+        };
         return Ok(match &result.receipt_path {
             Some(receipt) => format!(
-                "EmuWiz Library Forget Missing\nForgotten: {} catalogue entr{}.\nNo archive files were deleted.\n{backup_line}Undo receipt: {}\n",
+                "EmuWiz Library Forget Missing\nForgotten: {} catalogue entr{}.\n{left}No archive files were deleted.\n{backup_line}Undo receipt: {}\n",
                 result.forgotten,
                 if result.forgotten == 1 { "y" } else { "ies" },
                 receipt.display()
             ),
-            None => "EmuWiz Library Forget Missing\nNothing to forget.\n".to_string(),
+            None => format!("EmuWiz Library Forget Missing\nNothing to forget.\n{left}"),
         });
     }
     if token.is_some() {
@@ -6657,7 +6664,11 @@ fn format_statuses_json(statuses: &[ArchiveStatus]) -> Result<String, serde_json
 /// invokes git, parses tags, reads a file at runtime, or duplicates the
 /// version as a separate literal anywhere in this source.
 fn version_line() -> String {
-    format!("emuwiz-cli {}", env!("CARGO_PKG_VERSION"))
+    archivefs_core::build_identity::version_text(
+        "emuwiz-cli",
+        option_env!("EMUWIZ_BUILD_LABEL"),
+        option_env!("EMUWIZ_BUILD_COMMIT"),
+    )
 }
 
 fn print_version() {
@@ -8352,8 +8363,12 @@ mod tests {
     }
 
     #[test]
-    fn version_line_contains_the_cargo_package_version() {
-        assert!(version_line().contains(env!("CARGO_PKG_VERSION")));
+    fn version_line_names_the_build_commit() {
+        let line = version_line();
+        match option_env!("EMUWIZ_BUILD_COMMIT") {
+            Some(commit) if commit.len() >= 8 => assert!(line.contains(&commit[..8]), "{line}"),
+            _ => assert!(line.contains("commit"), "{line}"),
+        }
     }
 
     #[test]
@@ -8361,7 +8376,7 @@ mod tests {
         let line = version_line();
 
         assert!(!line.contains('\n'));
-        assert_eq!(line, format!("emuwiz-cli {}", env!("CARGO_PKG_VERSION")));
+        assert!(line.starts_with("emuwiz-cli "), "{line}");
     }
 
     #[test]

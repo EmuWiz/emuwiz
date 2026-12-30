@@ -16,7 +16,7 @@ use sparse::{base_metadata, provider_status};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     time::Instant,
 };
 
@@ -488,17 +488,23 @@ impl MediaIndex {
         }
     }
     pub fn discover(library: &Library) -> Self {
-        Self::discover_impl(library, false)
+        Self::discover_until(library, &AtomicBool::new(false))
+    }
+
+    /// [`Self::discover`] that ends early, incomplete, once `stop` is set:
+    /// the library was read again and this answer is no longer wanted.
+    pub(super) fn discover_until(library: &Library, stop: &AtomicBool) -> Self {
+        Self::discover_impl(library, false, stop)
     }
 
     /// Same result as [`Self::discover`], plus the provider-side near-miss
     /// statistics used by the developer report (extra work, never on the GUI's
     /// normal indexing path).
     pub fn discover_with_stats(library: &Library) -> Self {
-        Self::discover_impl(library, true)
+        Self::discover_impl(library, true, &AtomicBool::new(false))
     }
 
-    fn discover_impl(library: &Library, collect_stats: bool) -> Self {
+    fn discover_impl(library: &Library, collect_stats: bool, stop: &AtomicBool) -> Self {
         let start = Instant::now();
         let mut index = Self::default();
         log::debug!(
@@ -732,11 +738,13 @@ impl MediaIndex {
         // Preparing artwork goes through every game of the library: while a
         // person is at the window it works at a quarter of its pace, in the
         // gaps between small steps, and at full pace by itself otherwise.
-        let never = std::sync::atomic::AtomicBool::new(false);
         let mut since = Instant::now();
         for (position, game) in library.games.iter().enumerate() {
             if position % PACE_EVERY == 0 {
-                archivefs_core::dat::auto_identify::pace_for_a_person(&mut since, &never);
+                archivefs_core::dat::auto_identify::pace_for_a_person(&mut since, stop);
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return index;
+                }
             }
             let id = game.archive.id;
             let path = &game.archive.absolute_path;
@@ -1211,6 +1219,16 @@ impl MediaIndex {
                 )
             });
         }
+        // The same file in two places (loose, and inside a mounted collection) is two
+        // records but one picture: a record with no cover borrows the cover of a
+        // record proven to be the same file. Nothing is requested or overwritten.
+        share_covers_between_identical_files(
+            library
+                .games
+                .iter()
+                .map(|game| (game.archive.id, super::library::copy_key(game))),
+            &mut index.covers,
+        );
         let mut counted_entries = HashSet::<String>::new();
         for provider in esde_collections.iter().filter(|_| collect_stats) {
             for provider_index in &provider.indexes {
@@ -2289,5 +2307,116 @@ mod separate_rom_root_tests {
         assert!(safe_existing(&folder));
         assert!(!custom_esde_overrides_default(&provider, &[folder]));
         assert_eq!(custom_esde_rom_roots(&provider, None, None), vec![None]);
+    }
+}
+
+/// What proves two records are the same file: the SHA-1 of an exact catalogue match and the file's
+/// size. A title, a file name or a platform label is never enough.
+pub(super) fn exact_file_key(
+    hashes: Option<&archivefs_core::dat::library_identity_summary::LibraryItemHashes>,
+) -> Option<(String, u64)> {
+    let hashes = hashes?;
+    let sha1 = hashes.sha1.as_deref()?.trim().to_ascii_lowercase();
+    (sha1.len() == 40 && sha1.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some((sha1, hashes.size_bytes?))
+}
+
+/// A record without a cover takes the cover of the lowest-numbered record that has one and is the
+/// same file (same key). Covers a record already has are never replaced, records with different
+/// keys never share, and nothing is read from disk or requested. Returns how many were shared.
+pub(super) fn share_covers_between_identical_files(
+    records: impl Iterator<Item = (i64, Option<(String, u64)>)>,
+    covers: &mut HashMap<i64, Source>,
+) -> usize {
+    let mut by_file: HashMap<(String, u64), Vec<i64>> = HashMap::new();
+    for (id, key) in records {
+        if let Some(key) = key {
+            by_file.entry(key).or_default().push(id);
+        }
+    }
+    let mut shared = 0;
+    for mut ids in by_file.into_values().filter(|ids| ids.len() > 1) {
+        ids.sort_unstable();
+        let Some(donor) = ids.iter().find_map(|id| covers.get(id).cloned()) else {
+            continue;
+        };
+        for id in ids {
+            if let std::collections::hash_map::Entry::Vacant(slot) = covers.entry(id) {
+                slot.insert(donor.clone());
+                shared += 1;
+            }
+        }
+    }
+    shared
+}
+
+#[cfg(test)]
+mod same_file_cover_tests {
+    use super::*;
+
+    fn key(sha: &str, size: u64) -> Option<(String, u64)> {
+        Some((sha.repeat(40)[..40].to_string(), size))
+    }
+
+    /// The shapes of "007 - NightFire (NA)" on GBA: the loose file and the same ROM inside a
+    /// mounted collection (same exact match), a stale old-path record, and a ZIP pack of a
+    /// different file. Fixture data only.
+    #[test]
+    fn a_record_without_a_cover_borrows_one_from_the_same_file_and_only_from_it() {
+        let mut covers = HashMap::new();
+        covers.insert(10, Source::Local("loose.png".into()));
+        covers.insert(40, Source::Local("other-game.png".into()));
+        let records = vec![
+            (10, key("a", 8_388_608)),
+            (20, key("a", 8_388_608)),
+            (30, key("b", 8_388_608)),
+            (40, key("c", 8_388_608)),
+            (50, None),
+        ];
+        let shared = share_covers_between_identical_files(records.into_iter(), &mut covers);
+        assert_eq!(shared, 1);
+        assert!(matches!(covers.get(&20), Some(Source::Local(p)) if p.ends_with("loose.png")));
+        assert!(!covers.contains_key(&30), "a different file never borrows");
+        assert!(!covers.contains_key(&50), "no proof, no sharing");
+        assert!(matches!(covers.get(&40), Some(Source::Local(p)) if p.ends_with("other-game.png")));
+    }
+
+    #[test]
+    fn an_existing_cover_is_never_replaced() {
+        let mut covers = HashMap::new();
+        covers.insert(1, Source::Local("one.png".into()));
+        covers.insert(2, Source::Local("two.png".into()));
+        let records = vec![(1, key("d", 4)), (2, key("d", 4))];
+        assert_eq!(
+            share_covers_between_identical_files(records.into_iter(), &mut covers),
+            0
+        );
+        assert!(matches!(covers.get(&2), Some(Source::Local(p)) if p.ends_with("two.png")));
+    }
+
+    #[test]
+    fn only_an_exact_forty_digit_sha1_with_a_size_is_a_key() {
+        use archivefs_core::dat::library_identity_summary::LibraryItemHashes;
+        let good = LibraryItemHashes {
+            size_bytes: Some(8),
+            sha1: Some("F4363923181B71448DDD6E28AC72D30B3ECFC019".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            exact_file_key(Some(&good)),
+            Some(("f4363923181b71448ddd6e28ac72d30b3ecfc019".to_string(), 8))
+        );
+        let no_size = LibraryItemHashes {
+            sha1: good.sha1.clone(),
+            ..Default::default()
+        };
+        assert_eq!(exact_file_key(Some(&no_size)), None);
+        let short = LibraryItemHashes {
+            size_bytes: Some(8),
+            sha1: Some("abc".into()),
+            ..Default::default()
+        };
+        assert_eq!(exact_file_key(Some(&short)), None);
+        assert_eq!(exact_file_key(None), None);
     }
 }

@@ -180,6 +180,12 @@ pub const MEDIA_FORMATS: &[MediaFormat] = &[
         extension: "wux",
         kind: ArchiveKind::DirectGameImage,
     },
+    // A Wii U game packed into one file for Cemu: listed, not started from
+    // here yet, and its page says so.
+    MediaFormat {
+        extension: "wua",
+        kind: ArchiveKind::DirectGameImage,
+    },
     MediaFormat {
         extension: "xiso",
         kind: ArchiveKind::DirectGameImage,
@@ -890,7 +896,7 @@ mod tests {
 
     #[test]
     fn wii_u_disc_containers_are_direct_game_images_and_siblings_are_unchanged() {
-        for extension in ["wud", "wux"] {
+        for extension in ["wud", "wux", "wua"] {
             assert_eq!(
                 kind_for_extension(extension),
                 Some(ArchiveKind::DirectGameImage),
@@ -899,7 +905,7 @@ mod tests {
             assert!(is_watch_relevant_extension(extension));
         }
         // Registration is per extension: companions and other Wii U files are not swept in.
-        for extension in ["wua", "rpx", "key", "wup"] {
+        for extension in ["rpx", "key", "wup"] {
             assert_eq!(kind_for_extension(extension), None, ".{extension}");
         }
     }

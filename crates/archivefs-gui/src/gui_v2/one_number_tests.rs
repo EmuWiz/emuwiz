@@ -231,6 +231,93 @@ fn every_page_names_the_same_number_of_games() {
     assert_eq!(app.library.all_of(&system), "9, including 1 missing");
 }
 
+/// A Wii U update or DLC is shown under its game, never as a game of its own,
+/// and stays listed when its game is not in the list.
+#[test]
+fn wii_u_updates_and_dlc_are_shown_under_their_game() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let here = root.join("here");
+    fill(
+        &here.join("wiiu"),
+        &[
+            "Made Up Game [000500001011AA00].7z",
+            "Made Up Game [0005000E1011AA00] [UPDATE v16].7z",
+            "Made Up Game [0005000C1011AA00] [DLC].7z",
+            "Alone [0005000E1022BB00] [UPDATE v16].7z",
+            "Other Game [000500001033CC00].7z",
+        ],
+    );
+    let path = root.join("library.sqlite3");
+    let mut db = Database::open_or_create(&path).unwrap();
+    let config = Config {
+        configured_source_roots: None,
+        source_folders: vec![here],
+        mount_root: root.join("mounts"),
+        ratarmount_bin: "ratarmount".into(),
+        master_rom_root: None,
+    };
+    scan_and_persist(&mut db, &config, "test").unwrap();
+    drop(db);
+    let library = super::backend::load_library_with_catalogues(&path, &Default::default()).unwrap();
+    assert_eq!((library.games.len(), library.total()), (5, 2));
+    assert_eq!(library.updates_and_dlc(None, false), 3);
+    app.library = std::sync::Arc::new(library);
+    let titles = |app: &mut super::App| -> Vec<String> {
+        let all = app.browse_play_indices();
+        let rows = app.updates_under_their_game(all);
+        let again = app.browse_play_indices();
+        assert!(std::sync::Arc::ptr_eq(
+            &rows,
+            &app.updates_under_their_game(again)
+        ));
+        rows.iter()
+            .map(|at| app.library.games[*at].shown_title())
+            .collect()
+    };
+    let mut listed = titles(&mut app);
+    listed.sort();
+    assert_eq!(
+        listed,
+        ["Alone \u{b7} Update", "Made Up Game", "Other Game"]
+    );
+    // Searched for by itself, it is there: nothing disappears.
+    app.filter.search = "[DLC]".into();
+    assert_eq!(titles(&mut app), ["Made Up Game \u{b7} DLC"]);
+    app.filter.search.clear();
+
+    let mut page = |title: &str, end: &str| {
+        let library = app.library.clone();
+        let game = library
+            .games
+            .iter()
+            .find(|game| game.title.starts_with(title) && game.list_title().ends_with(end))
+            .unwrap();
+        let output = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| app.updates_and_dlc_panel(ui, game));
+        });
+        let mut said = String::new();
+        for shape in &output.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                said.push_str(text.galley.text());
+                said.push('\n');
+            }
+        }
+        said
+    };
+    let base = page("Made Up Game", "AA00]");
+    assert!(base.contains("Updates and DLC"), "{base}");
+    assert!(
+        base.contains("\u{b7} Update") && base.contains("\u{b7} DLC"),
+        "{base}"
+    );
+    assert!(page("Made Up Game", "DLC").contains("It belongs to:"));
+    assert!(page("Alone", "Update").contains("is not in your library"));
+    assert_eq!(page("Other Game", "]"), "");
+}
+
 /// Switch updates and DLC are in the lists, marked, and in no number of games:
 /// the pages and the catalogue count leave out the same ones and say so.
 #[test]

@@ -299,6 +299,9 @@ pub(super) fn system_source_note(source: Option<&str>) -> &'static str {
         Some("archive_member_structure") => {
             "Detected from bounded structure inside the ZIP; this does not identify the game or verify a catalogue match."
         }
+        Some(archivefs_core::DISC_LAYOUT_PLATFORM_SOURCE) => {
+            "Filed by the layout of the disc image in the ZIP: it is an Xbox 360 one. This does not verify the game."
+        }
         Some("verified_dat") | Some("verified_dat+romm") => {
             "Established by a verified catalogue match."
         }
@@ -842,7 +845,9 @@ fn show_state(
                 (Some(source), _) => {
                     format!("Evidence: trusted hash match · Reference source: {source}")
                 }
-                (None, true) => "Evidence: the file's own contents".to_string(),
+                (None, true) => {
+                    "Evidence: the file itself (not checked against a catalogue)".to_string()
+                }
                 (None, false) => "Evidence: trusted identification data".to_string(),
             });
             let saved = knowledge.and_then(|known| known.saved.as_deref());

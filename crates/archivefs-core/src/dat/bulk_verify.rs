@@ -580,6 +580,9 @@ fn waiting_verdict(wait: &FirstMatchWait) -> GameVerdict {
         FirstMatchWait::RemoteStorage => GameVerdict::NotChecked {
             reason: "the file is on network storage and was not read".into(),
         },
+        FirstMatchWait::StorageNotAnswering => GameVerdict::NotChecked {
+            reason: "its storage did not answer in time (the drive may be busy); it is tried again next time and nothing about the file was changed".into(),
+        },
     }
 }
 

@@ -11,109 +11,36 @@
 /// The published release version (the package version shared by every build of the line).
 pub(crate) const RELEASE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn is_hex(s: &str) -> bool {
-    !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 /// The full source commit recorded at build time, if one was available and well-formed.
 pub(crate) fn build_commit() -> Option<&'static str> {
     valid_commit(option_env!("EMUWIZ_BUILD_COMMIT"))
 }
 
-/// The build label recorded at build time, if any.
+/// The build label recorded at build time (for example `dev.10.8-r10`), if any.
 pub(crate) fn build_label() -> Option<&'static str> {
     valid_label(option_env!("EMUWIZ_BUILD_LABEL"))
 }
 
-/// Accepts only a hexadecimal commit id (7 to 64 characters); anything else is treated as unknown so a
-/// malformed value is never shown as if it were a real commit.
 fn valid_commit(raw: Option<&str>) -> Option<&str> {
-    let c = raw?.trim();
-    ((7..=64).contains(&c.len()) && is_hex(c)).then_some(c)
+    archivefs_core::build_identity::valid_commit(raw)
 }
 
-/// Accepts a short plain label such as `dev.10.4` or `v0.10.3-12-gc37d91c2`. A bare commit id is not a
-/// label (the commit is shown on its own), and anything with spaces or odd characters is dropped.
 fn valid_label(raw: Option<&str>) -> Option<&str> {
-    let l = raw?.trim();
-    let plain = !l.is_empty()
-        && l.len() <= 48
-        && l.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'));
-    (plain && !is_hex(l)).then_some(l)
+    archivefs_core::build_identity::valid_label(raw)
 }
 
-fn short(commit: &str) -> &str {
-    &commit[..commit.len().min(8)]
+/// "EmuWiz dev.10.8-r10 (commit c37d91c2)": the one line the window title, `--version` and About share.
+pub(crate) fn version_line() -> String {
+    archivefs_core::build_identity::version_text("EmuWiz", build_label(), build_commit())
 }
 
-/// "dev.10.4 · commit c37d91c2"; "development build · commit c37d91c2" without a label;
-/// "development build (commit unknown)" when nothing was recorded.
-pub(crate) fn build_summary_for(label: Option<&str>, commit: Option<&str>) -> String {
-    let label = valid_label(label).unwrap_or("development build");
-    match valid_commit(commit) {
-        Some(c) => format!("{label} · commit {}", short(c)),
-        None if valid_label(Some(label)).is_some() => format!("{label} · commit unknown"),
-        None => format!("{label} (commit unknown)"),
-    }
-}
-
-pub(crate) fn build_summary() -> String {
-    build_summary_for(build_label(), build_commit())
+pub(crate) fn window_title() -> String {
+    version_line()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const FULL: &str = "c37d91c26cacd12ab0e919a9bb90662a9da4b715";
-
-    #[test]
-    fn a_label_and_commit_are_shown_together() {
-        assert_eq!(
-            build_summary_for(Some("dev.10.4"), Some(FULL)),
-            "dev.10.4 · commit c37d91c2"
-        );
-        assert_eq!(
-            build_summary_for(Some("v0.10.3-12-gc37d91c2"), Some(FULL)),
-            "v0.10.3-12-gc37d91c2 · commit c37d91c2"
-        );
-    }
-
-    #[test]
-    fn no_label_falls_back_to_development_build() {
-        for none in [
-            None,
-            Some(""),
-            Some("  "),
-            Some("c37d91c2"),
-            Some("has space"),
-            Some("semi;colon"),
-        ] {
-            assert_eq!(
-                build_summary_for(none, Some(FULL)),
-                "development build · commit c37d91c2",
-                "{none:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn nothing_recorded_says_unknown_never_a_guess() {
-        assert_eq!(
-            build_summary_for(None, None),
-            "development build (commit unknown)"
-        );
-        for bad in [
-            Some(""),
-            Some("not-a-commit"),
-            Some("abc12"),
-            Some("g37d91c2f"),
-        ] {
-            let text = build_summary_for(Some("dev.10.4"), bad);
-            assert_eq!(text, "dev.10.4 · commit unknown", "{bad:?}");
-        }
-    }
 
     #[test]
     fn an_over_long_label_is_dropped() {
@@ -123,12 +50,18 @@ mod tests {
     }
 
     #[test]
-    fn release_version_stays_separate_from_the_build_summary() {
-        let summary = build_summary();
-        assert!(
-            !summary.contains(RELEASE_VERSION)
-                || build_label().is_some_and(|l| l.contains(RELEASE_VERSION))
-        );
+    fn the_shown_version_contains_the_build_commit() {
+        let line = version_line();
+        assert!(line.starts_with("EmuWiz "), "{line}");
+        match build_commit() {
+            Some(commit) => assert!(line.contains(&commit[..8.min(commit.len())]), "{line}"),
+            None => assert!(line.contains("commit unknown"), "{line}"),
+        }
+        assert_eq!(window_title(), line);
+    }
+
+    #[test]
+    fn release_version_stays_separate_from_the_build_line() {
         assert_eq!(RELEASE_VERSION, env!("CARGO_PKG_VERSION"));
     }
 }

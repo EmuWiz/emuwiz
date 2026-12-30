@@ -407,6 +407,9 @@ enum Message {
 
 #[derive(Default)]
 pub(super) struct State {
+    /// This run's entry in Activity, so the status bar and the Activity page
+    /// say it is running while a hand-started "Identify my games" works.
+    activity_job: Option<u64>,
     /// What this page looks at and why the rest is left out, for the loaded
     /// library (keyed so it is counted once, not every frame).
     scope_cache: Option<((usize, usize, usize, usize), Scope)>,
@@ -782,8 +785,9 @@ impl App {
                 if self.folder_check.ran && !self.folder_check.has_more() {
                     self.folder_check.ran = false;
                 }
-                let games = self.library.games.clone();
-                self.folder_check.start(&games);
+                // No copy of the library on the click: it is shared and only read.
+                let library = self.library.clone();
+                self.folder_check.start(&library.games);
             }
             if busy && ui.button("Cancel").clicked() {
                 self.folder_check.cancel();
@@ -1464,5 +1468,38 @@ fn human_bytes(bytes: u64) -> String {
         format!("{:.1} MiB", b / MIB)
     } else {
         format!("{bytes} bytes")
+    }
+}
+
+impl App {
+    /// Shows a running "Identify my games" in Activity and the status bar, and
+    /// settles that entry when the run ends (finished or stopped).
+    pub(super) fn sync_folder_check_activity(&mut self) {
+        let busy = self.folder_check.busy();
+        match (busy, self.folder_check.activity_job) {
+            (true, None) => {
+                let id = self.activity.queue(
+                    "Identifying your games",
+                    super::routes::Route::Section(super::routes::Section::Check),
+                    false,
+                );
+                self.activity.start(id);
+                self.folder_check.activity_job = Some(id);
+            }
+            (false, Some(id)) => {
+                let summary = if self.folder_check.stopped_early {
+                    "Stopped. What was checked is kept; continue any time.".to_string()
+                } else {
+                    format!(
+                        "Checked {} of {} games. Your files were only read.",
+                        self.folder_check.checked,
+                        self.folder_check.total()
+                    )
+                };
+                self.activity.finish(id, summary, None);
+                self.folder_check.activity_job = None;
+            }
+            _ => {}
+        }
     }
 }

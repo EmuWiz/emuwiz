@@ -15,6 +15,16 @@ use super::model::{EntryState, RenameTransaction, TransactionOperation};
 
 type Moves = Vec<(PathBuf, PathBuf)>;
 
+/// A file as a journal describes it: its own number on its drive, its size
+/// and its date in whole seconds. A move within the drive changes none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RecordedFile {
+    /// 0 when the journal does not say.
+    pub(crate) inode: u64,
+    pub(crate) size: u64,
+    pub(crate) modified: i64,
+}
+
 /// A journal file as it was when it was read. Every write replaces the file.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Stamp([i64; 7]);
@@ -47,6 +57,8 @@ struct Kept {
     stamp: Stamp,
     transaction_id: String,
     moves: Moves,
+    /// The files it moved, each under its old and its new path.
+    files: Vec<(PathBuf, RecordedFile)>,
     /// The folders its moves went between, for the check at every call.
     folders: Vec<PathBuf>,
 }
@@ -70,15 +82,83 @@ fn moves_of(transaction: &RenameTransaction) -> Moves {
         .collect()
 }
 
+/// The regular files an applied transaction moved, by both paths.
+fn files_of(transaction: &RenameTransaction) -> Vec<(PathBuf, RecordedFile)> {
+    #[cfg(unix)]
+    {
+        transaction
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.state == EntryState::Applied
+                    && matches!(entry.operation, TransactionOperation::RenameMove)
+                    && entry.identity.kind == super::model::ObjectKind::RegularFile
+            })
+            .flat_map(|entry| {
+                let file = RecordedFile {
+                    inode: entry.identity.ino,
+                    size: entry.identity.size_bytes,
+                    modified: entry.identity.modified_unix,
+                };
+                [
+                    (entry.source_path.clone(), file),
+                    (entry.destination_path.clone(), file),
+                ]
+            })
+            .collect()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = transaction;
+        Vec::new()
+    }
+}
+
 /// The `(old path, new path)` of every applied move in `dir`, in the order of
 /// [`list_journals`]. A journal that cannot be read, or whose folders are
 /// redirected now or do not answer, is left out, as it is there.
 pub(crate) fn applied_moves(dir: &Path) -> Moves {
+    kept_journals(dir)
+        .iter()
+        .flat_map(|kept| kept.moves.iter().cloned())
+        .collect()
+}
+
+/// The files the journals of `dirs` describe, by path. A path two different
+/// files had at different times describes neither.
+pub(crate) fn recorded_files(dirs: &[PathBuf]) -> HashMap<PathBuf, RecordedFile> {
+    let mut out: HashMap<PathBuf, Option<RecordedFile>> = HashMap::new();
+    for kept in dirs.iter().flat_map(|dir| kept_journals(dir)) {
+        for (path, file) in &kept.files {
+            out.entry(path.clone())
+                .and_modify(|known| *known = known.filter(|known| known == file))
+                .or_insert(Some(*file));
+        }
+    }
+    out.into_iter()
+        .filter_map(|(path, file)| Some((path, file?)))
+        .collect()
+}
+
+/// The journals of `dir` that can be trusted now, as they were read.
+fn kept_journals(dir: &Path) -> Vec<Arc<Kept>> {
     // A folder with compact records has readers of its own, and what they
     // answer does not depend on the journal file alone.
     #[cfg(target_os = "linux")]
     if super::compact_recovery::discovery_path(dir).is_some() {
-        return list_journals(dir).0.iter().flat_map(moves_of).collect();
+        return list_journals(dir)
+            .0
+            .iter()
+            .map(|transaction| {
+                Arc::new(Kept {
+                    stamp: Stamp([0; 7]),
+                    transaction_id: transaction.transaction_id.clone(),
+                    moves: moves_of(transaction),
+                    files: files_of(transaction),
+                    folders: Vec::new(),
+                })
+            })
+            .collect();
     }
     let (files, _problems) = journal_files(dir);
     let mut answers: HashMap<PathBuf, bool> = HashMap::new();
@@ -119,6 +199,7 @@ pub(crate) fn applied_moves(dir: &Path) -> Moves {
             folders: folders.into_iter().map(Path::to_path_buf).collect(),
             transaction_id: transaction.transaction_id.clone(),
             moves,
+            files: files_of(&transaction),
         });
         // Kept only when the file read is the file looked at, and only for an
         // ordinary record: the others are proved against the disk each time.
@@ -135,9 +216,6 @@ pub(crate) fn applied_moves(dir: &Path) -> Moves {
         .retain(|path, _| path.parent() != Some(dir) || files.binary_search(path).is_ok());
     found.sort_by(|a, b| a.transaction_id.cmp(&b.transaction_id));
     found
-        .iter()
-        .flat_map(|kept| kept.moves.iter().cloned())
-        .collect()
 }
 
 fn is_ordinary(dir: &Path, transaction: &RenameTransaction) -> bool {

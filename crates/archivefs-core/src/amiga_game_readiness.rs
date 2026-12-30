@@ -113,6 +113,20 @@ pub fn machine_for_platform(platform_id: &str) -> Option<AmigaCdMachine> {
     }
 }
 
+/// The system whose emulator setup starts `path`, for a game listed under
+/// `platform`. A CD32 game installed on a hard-disk image is a CD32 game in the
+/// library, but no disc is started: it runs on an Amiga with that hard disk,
+/// like every other WHDLoad install. Any other game starts as what it is
+/// listed as.
+pub fn system_that_starts<'a>(platform: &'a str, path: &Path) -> &'a str {
+    let installed = AmigaMediaKind::from_path(path) == AmigaMediaKind::HardDisk;
+    if installed && machine_for_platform(platform) == Some(AmigaCdMachine::Cd32) {
+        AMIGA_PLATFORM_ID
+    } else {
+        platform
+    }
+}
+
 pub fn machine_label(machine: AmigaCdMachine) -> &'static str {
     match machine {
         AmigaCdMachine::OrdinaryAmiga => "Amiga",
@@ -798,7 +812,7 @@ fn play_noun(machine: AmigaCdMachine, media: AmigaMediaKind) -> String {
 
 /// Honest explanations of HDF / IPF media, shared with the identity wording.
 pub const HARD_DISK_NOTE: &str = "RetroArch (PUAE) starts it from a private working copy, so the game can save without changing your library file; its contents are not proof of a complete game.";
-pub const ZIP_DISKS_NOTE: &str = "Play copies this game's disks to a private temporary folder for RetroArch (PUAE) and removes them afterwards; the ZIP is never changed. The ZIP must hold only one game's IPF disks, and IPF needs the CAPS/SPS plugin. Games with up to four disks start with every disk in a drive. Games with more than four disks have not been tested.";
+pub const ZIP_DISKS_NOTE: &str = "Play copies this game's disks to a private temporary folder and removes them afterwards; the ZIP is never changed. The ZIP must hold only one game's IPF disks, and IPF needs the CAPS/SPS plugin. With RetroArch (PUAE), games with up to four disks start with every disk in a drive. FS-UAE starts the Amiga model set in your own FS-UAE settings (an A500 if none is set), so a game that needs more memory or a newer model needs it chosen there. With FS-UAE the first disk starts in the drive; change disks and save or load a state from FS-UAE's own menu (press F12). Games with more than four disks have not been tested.";
 pub const IPF_NOTE: &str = "IPF needs the CAPS/SPS plugin (capsimg.so) in RetroArch's system folder; Play checks for it before starting.";
 
 fn media_check(machine: AmigaCdMachine, media: AmigaMediaKind) -> (AmigaCheckState, String) {

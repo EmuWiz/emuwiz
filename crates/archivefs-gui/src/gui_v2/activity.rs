@@ -94,6 +94,9 @@ pub(super) struct Job {
     /// identification waits for it. Only display work (pictures, setup and
     /// readiness checks) is marked otherwise.
     pub library_work: bool,
+    /// Library work only for so long after it started (see
+    /// [`Activity::library_work_at_most`]).
+    pub library_work_for: Option<Duration>,
 }
 
 impl Job {
@@ -254,6 +257,7 @@ impl Activity {
                 started: None,
                 finished: None,
                 library_work: true,
+                library_work_for: None,
             },
         );
         self.next
@@ -480,9 +484,22 @@ impl Activity {
 
     /// Whether any queued or running job reads or changes the library.
     pub fn library_work_active(&self) -> bool {
-        self.jobs
-            .values()
-            .any(|job| job.active() && job.library_work)
+        self.jobs.values().any(|job| {
+            job.active()
+                && job.library_work
+                && job
+                    .library_work_for
+                    .is_none_or(|limit| job.elapsed() < limit)
+        })
+    }
+
+    /// Other library work waits for `id` no longer than `limit` after it
+    /// started: for work that is better done first, but that must not hold
+    /// everything else up when a drive never answers it.
+    pub fn library_work_at_most(&mut self, id: u64, limit: Duration) {
+        if let Some(job) = self.jobs.get_mut(&id) {
+            job.library_work_for = Some(limit);
+        }
     }
 }
 
@@ -530,6 +547,19 @@ mod grouped_artwork_tests {
 #[cfg(test)]
 mod look_again_tests {
     use super::*;
+
+    #[test]
+    fn work_that_never_ends_holds_other_library_work_up_only_for_its_limit() {
+        let mut activity = Activity::default();
+        let id = activity.queue("Preparing artwork", Route::BrowsePlay, false);
+        activity.library_work_at_most(id, Duration::from_secs(300));
+        activity.start(id);
+        assert!(activity.library_work_active());
+        activity.jobs.get_mut(&id).unwrap().started =
+            Instant::now().checked_sub(Duration::from_secs(301));
+        assert!(!activity.library_work_active());
+        assert!(activity.jobs[&id].active(), "it goes on, and still shows");
+    }
 
     #[test]
     fn a_job_is_followed_closely_at_first_and_calmly_once_it_is_long() {

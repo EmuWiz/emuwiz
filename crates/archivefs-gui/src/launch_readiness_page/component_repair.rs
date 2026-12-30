@@ -65,6 +65,44 @@ fn state_id(root: &Path) -> egui::Id {
 /// FS-UAE's IPF plugin for `plugins_dir`: the install offer while it is
 /// missing, and Undo for an install EmuWiz made.
 pub(super) fn show_fsuae_plugin_repair(ui: &mut egui::Ui, plugins_dir: &Path) {
+    show_fsuae_plugin_repair_if(ui, plugins_dir, true);
+}
+
+/// The plugins folder FS-UAE uses for the readiness `profile` (its profile id
+/// as the card names it), read from the person's own FS-UAE settings.
+/// Cached for a few seconds: this runs every frame the card is open.
+pub(crate) fn plugins_dir_for_profile(ui: &egui::Ui, profile: &str) -> Option<PathBuf> {
+    let id = egui::Id::new(("fsuae-plugins-dir", profile.to_string()));
+    let cached: Option<(std::time::Instant, Option<PathBuf>)> = ui.data(|d| d.get_temp(id));
+    if let Some((at, found)) = cached
+        && at.elapsed() < std::time::Duration::from_secs(3)
+    {
+        return found;
+    }
+    use archivefs_core::patch_manager::{
+        AmigaEmulatorKind, AmigaProfileDiscoveryRoots, discover_amiga_profiles,
+    };
+    let found = AmigaProfileDiscoveryRoots::from_environment().and_then(|roots| {
+        let discovery = discover_amiga_profiles(&roots);
+        let fsuae = || {
+            discovery
+                .profiles
+                .iter()
+                .filter(|p| p.emulator == AmigaEmulatorKind::FsUae)
+        };
+        let chosen = fsuae()
+            .find(|p| p.profile_id == profile)
+            .or_else(|| fsuae().next())?;
+        let config = chosen.global_config_path.as_ref()?;
+        Some(archivefs_core::launch::amiga_caps_plugin::fsuae_plugins_dir(config, &roots.home))
+    });
+    ui.data_mut(|d| d.insert_temp(id, (std::time::Instant::now(), found.clone())));
+    found
+}
+
+/// As [`show_fsuae_plugin_repair`]; with `offer` false a missing plugin is not
+/// offered (the game needs none), but an install EmuWiz made can still be undone.
+pub(crate) fn show_fsuae_plugin_repair_if(ui: &mut egui::Ui, plugins_dir: &Path, offer: bool) {
     let Some(receipts) = component_install::default_receipts_folder() else {
         return;
     };
@@ -74,7 +112,7 @@ pub(super) fn show_fsuae_plugin_repair(ui: &mut egui::Ui, plugins_dir: &Path) {
         archivefs_core::launch::amiga_caps_plugin::require_fsuae_caps_plugin(plugins_dir).is_err();
     let mut next = None;
     ui.group(|ui| match &state {
-        RepairState::Idle if missing => {
+        RepairState::Idle if missing && offer => {
             ui.label("FS-UAE needs its IPF plugin to start this game.");
             if ui.button("Install missing plugin").clicked() {
                 next = Some(

@@ -82,7 +82,7 @@ pub fn advice_for(platform: &str, extension: &str) -> String {
         ("Amiga", "adf") => {
             Some("A TOSEC \"Commodore Amiga - Games - [ADF]\" catalogue lists floppy images.")
         }
-        ("Amiga", "hdf") => Some(
+        ("Amiga" | "AmigaCD32", "hdf") => Some(
             "No public catalogue lists Amiga hard-disk images (.hdf), so these cannot be verified by catalogue.",
         ),
         ("NES", "fds") => Some(

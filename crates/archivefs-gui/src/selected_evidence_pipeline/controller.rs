@@ -646,6 +646,9 @@ pub(crate) fn selected_hasheous_sha1(
     allowed: impl Fn(&std::path::Path) -> Result<(), String>,
 ) -> Option<String> {
     let sha1 = cached?;
+    if crate::gui_v2::hasheous_check::unsupported_format(path).is_some() {
+        return None;
+    }
     allowed(path).ok()?;
     Some(sha1.to_string())
 }
@@ -653,6 +656,18 @@ pub(crate) fn selected_hasheous_sha1(
 #[cfg(test)]
 mod selected_hasheous_tests {
     use super::selected_hasheous_sha1;
+
+    #[test]
+    fn a_compressed_images_own_fingerprint_is_never_sent() {
+        for name in ["Disc.chd", "Disc.rvz", "Set.7z"] {
+            let sent = selected_hasheous_sha1(
+                std::path::Path::new(name),
+                Some("0123456789abcdef0123456789abcdef01234567"),
+                |_| Ok(()),
+            );
+            assert_eq!(sent, None, "{name}");
+        }
+    }
     use archivefs_core::scan_links::{OnlineLinkGrants, may_go_online_with};
     use std::cell::RefCell;
     use std::os::unix::fs::symlink;

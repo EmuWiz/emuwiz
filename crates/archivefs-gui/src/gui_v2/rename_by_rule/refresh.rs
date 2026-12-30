@@ -339,6 +339,7 @@ impl RuleState {
                     &theirs,
                     &mut |made| {
                         super::titles::read_package_kinds(&made);
+                        super::titles::probe_read_only(&made);
                         let _ = rows.send(Msg::Rows(made));
                     },
                 );

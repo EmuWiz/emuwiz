@@ -20,6 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 use crate::catalogue_reconciliation::StrongHash;
+use crate::dat::rename_apply::applied_moves::RecordedFile;
 
 /// What the classification needs to know about one catalogue record.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,9 +57,28 @@ pub enum Basis {
     /// EmuWiz's own rename history moved this file to the twin's path, and
     /// the sizes agree. Proof of a move, not of the content.
     RenamedByEmuWiz,
+    /// An earlier RomM import read, at the old path, a file of the same size
+    /// and SHA-1 as the twin's, whose date is the old record's. Proof of the
+    /// content.
+    SameContentsByRomm,
+    /// EmuWiz's rename history describes this very file (its number on the
+    /// drive, size and date), and it is the twin's file now. Proof of a
+    /// move, not of the content.
+    SameRecordedFile,
 }
 
 impl Basis {
+    /// Whether it shows that the game moved; the others are probable only.
+    pub const fn is_proof(self) -> bool {
+        matches!(
+            self,
+            Self::SameChecksum
+                | Self::RenamedByEmuWiz
+                | Self::SameRecordedFile
+                | Self::SameContentsByRomm
+        )
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::SameChecksum => "same checksum",
@@ -69,6 +89,12 @@ impl Basis {
                 "probable: same file name, size and system (dates differ), not content-checked"
             }
             Self::RenamedByEmuWiz => "moved: EmuWiz's own rename history records the move",
+            Self::SameContentsByRomm => {
+                "same contents: the checksum RomM read at the old place is this file's"
+            }
+            Self::SameRecordedFile => {
+                "moved: the same file on the drive, by the number EmuWiz recorded when it renamed it"
+            }
         }
     }
 }
@@ -92,6 +118,18 @@ pub struct Relocation {
     pub no_twin: Vec<i64>,
     /// Pairs a stored checksum shows to be different files.
     pub contradicted: usize,
+}
+
+impl Relocation {
+    /// Puts `matches` in place of whatever was found for their old records.
+    pub(crate) fn replace_with(&mut self, mut matches: Vec<Match>) {
+        let added: HashSet<i64> = matches.iter().map(|m| m.old).collect();
+        self.clear.retain(|m| !added.contains(&m.old));
+        self.clear.append(&mut matches);
+        self.ambiguous.retain(|(old, _)| !added.contains(old));
+        self.name_size_only.retain(|(old, _)| !added.contains(old));
+        self.no_twin.retain(|old| !added.contains(old));
+    }
 }
 
 pub(crate) fn same_hash(a: &[StrongHash], b: &[StrongHash]) -> Option<bool> {
@@ -123,16 +161,20 @@ fn same_system(old: &Row, twin: &Row) -> bool {
 /// Twins are present records in an `active` source; a record never twins
 /// itself.
 pub fn classify(rows: &[Row], active: &HashSet<i64>) -> Relocation {
-    classify_with_renames(rows, active, &[])
+    classify_with_renames(rows, active, &[], &HashMap::new())
 }
 
 /// [`classify`], with EmuWiz's own rename history first: a missing record
 /// whose path the history moves to a present record of the same size is a
-/// proven move, whatever the names (unless stored checksums disagree).
-pub fn classify_with_renames(
+/// proven move, whatever the names (unless stored checksums disagree). The
+/// history must be about this record's file: a path can hold another game of
+/// the same size later, so the size and date it recorded must be those of
+/// both records.
+pub(crate) fn classify_with_renames(
     rows: &[Row],
     active: &HashSet<i64>,
     renames: &[(PathBuf, PathBuf)],
+    files: &HashMap<PathBuf, RecordedFile>,
 ) -> Relocation {
     let moves = crate::catalogue_supersession::RenameMoves::new(renames);
     let mut present: HashMap<(&std::ffi::OsStr, u64), Vec<&Row>> = HashMap::new();
@@ -164,6 +206,10 @@ pub fn classify_with_renames(
             && twin.id != old.id
             && old.size.is_some()
             && twin.size == old.size
+            && twin.modified == old.modified
+            && files
+                .get(&old.path)
+                .is_some_and(|file| super::describes_recorded_file(file, old.size, old.modified))
             && same_hash(&old.hashes, &twin.hashes) != Some(false)
         {
             out.clear.push(Match {

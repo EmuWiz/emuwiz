@@ -1635,6 +1635,33 @@ pub(crate) fn show_identity_evidence(ui: &mut egui::Ui, report: &SelectedEvidenc
         }
     }
 
+    // What the disc says about itself, never a catalogue match: shown as
+    // "likely", beside (not instead of) the verified facts.
+    let likely_titles = report
+        .game_identity_report
+        .evidence
+        .iter()
+        .filter(|evidence| {
+            evidence.kind == archivefs_core::game_identity::IdentityKind::DolphinDiscTitle
+                && evidence.status == archivefs_core::game_identity::IdentityStatus::Candidate
+                && evidence.value.is_some()
+        })
+        .collect::<Vec<_>>();
+    if !likely_titles.is_empty() {
+        widgets::section_header(ui, "Likely identity (not verified)", None);
+        for evidence in &likely_titles {
+            ui.horizontal(|ui| {
+                ui.label(evidence.kind.to_string());
+                widgets::status_badge(ui, "Likely", widgets::StatusTone::Info);
+                ui.label(evidence.value.as_deref().unwrap_or_default());
+            });
+        }
+        ui.small(
+            "Read from the disc's own header. No catalogue has confirmed it, so the game stays \
+             not verified.",
+        );
+    }
+
     match &report.enrichment {
         SelectedEvidenceEnrichmentStatus::Pending => {
             ui.horizontal(|ui| {
@@ -1900,7 +1927,9 @@ fn show_ready_report(
 
     // Hasheous - explicit button only.
     widgets::section_header(ui, "Hasheous", Some("Never called automatically."));
-    let has_sha1 = report.hashes.is_some();
+    // A compressed image's or disc list's own checksum is not the game's.
+    let not_the_games = crate::gui_v2::hasheous_check::unsupported_format(&report.path);
+    let has_sha1 = report.hashes.is_some() && not_the_games.is_none();
     // Whether it may go online is found off this thread; asked ahead so a
     // click finds the answer ready.
     let _ = crate::online_permission::online_answer(&report.path);
@@ -1916,7 +1945,9 @@ fn show_ready_report(
             {
                 *action = Some(SelectedEvidenceAction::CheckHasheous);
             }
-            if !has_sha1 {
+            if let Some(reason) = not_the_games {
+                ui.label(reason);
+            } else if !has_sha1 {
                 let reason = match &report.enrichment {
                     SelectedEvidenceEnrichmentStatus::SkippedArchive => {
                         "Hasheous is unavailable because whole-archive hashing is not started automatically."

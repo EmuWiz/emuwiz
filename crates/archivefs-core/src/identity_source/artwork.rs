@@ -695,10 +695,12 @@ impl ArtworkCache {
         let index = self.load_index(server_id);
         let entry = index.entries.iter().find(|entry| entry.key == key)?;
         let path = self.thumbnail_path(key);
-        let bytes = fs::read(&path).ok();
-        let valid = bytes
-            .as_deref()
-            .is_some_and(|bytes| detect_format(bytes) == Some(ImageFormat::Png));
+        let valid = match fs::read(&path) {
+            Ok(bytes) => detect_format(&bytes) == Some(ImageFormat::Png),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            // A read that failed says nothing about the picture: keep it.
+            Err(_) => return None,
+        };
         if !valid && !repair {
             return None;
         }

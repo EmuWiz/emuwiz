@@ -89,6 +89,10 @@ pub struct GameRecord {
     /// When each provider last answered "not found".
     #[serde(default)]
     pub not_found: BTreeMap<Provider, u64>,
+    /// The verified identity the providers were last asked about. When it
+    /// changes, what was held or not found is looked at again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub looked_up_as: Option<String>,
     /// Other providers' ids for this game, learned from a hash lookup.
     #[serde(default)]
     pub provider_ids: BTreeMap<Provider, String>,
@@ -169,6 +173,7 @@ impl GameRecord {
             key,
             providers: BTreeMap::new(),
             not_found: BTreeMap::new(),
+            looked_up_as: None,
             provider_ids: BTreeMap::new(),
             dismissed_provider_ids: BTreeMap::new(),
             manual_fields: BTreeMap::new(),
@@ -646,6 +651,38 @@ impl MetadataStore {
             }
         }
         names
+    }
+
+    /// Which of `paths` something is stored for: a correction, a chosen
+    /// picture, a provider's answer. An error when any of the store cannot be
+    /// read, as then nothing can be said of the others either.
+    pub(crate) fn paths_stored<'p>(
+        &self,
+        paths: impl IntoIterator<Item = &'p Path>,
+    ) -> std::io::Result<std::collections::HashSet<&'p Path>> {
+        let mut names = std::collections::HashSet::new();
+        let shards = match std::fs::read_dir(&self.root) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(std::collections::HashSet::new());
+            }
+            shards => shards?,
+        };
+        for shard in shards {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() {
+                continue;
+            }
+            for entry in std::fs::read_dir(shard.path())? {
+                let name = entry?.file_name();
+                if let Some((name, _)) = name.to_str().and_then(|name| name.split_once('.')) {
+                    names.insert(name.to_string());
+                }
+            }
+        }
+        Ok(paths
+            .into_iter()
+            .filter(|path| names.contains(GameKey::from_path(path).as_str()))
+            .collect())
     }
 
     /// Brings the record a game had under its path into its record under

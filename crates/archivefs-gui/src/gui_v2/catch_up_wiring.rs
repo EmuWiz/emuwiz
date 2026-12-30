@@ -1,0 +1,113 @@
+//! A game that has just become verified gets its held artwork and metadata matches looked at
+//! again, from the answers already stored, with no new request. The work is
+//! `get_artwork::catch_up`; this is only the window's side of it: which games, on a worker, and a
+//! refresh of the artwork index when something was found.
+
+use super::get_artwork::{catch_up, held};
+use super::library::Game;
+use super::{App, library::Library};
+use archivefs_core::PersistedArchive;
+use std::collections::HashSet;
+use std::sync::atomic::Ordering;
+
+/// The games that have an exact catalogue match now and had none in the library before.
+pub(super) fn newly_exact(was_exact: &HashSet<i64>, games: &[Game]) -> Vec<usize> {
+    games
+        .iter()
+        .enumerate()
+        .filter(|(_, game)| {
+            game.dat_exact_hashes.is_some() && !was_exact.contains(&game.archive.id)
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// The games of `library` that have an exact catalogue match, by id.
+pub(super) fn exact_ids(library: &Library) -> HashSet<i64> {
+    library
+        .games
+        .iter()
+        .filter(|game| game.dat_exact_hashes.is_some())
+        .map(|game| game.archive.id)
+        .collect()
+}
+
+impl App {
+    /// Called once a new library is in and before the artwork index of the old one is dropped (the
+    /// index is what says what is already held). Does nothing when no game became verified.
+    pub(super) fn catch_up_newly_verified(&mut self, was_exact: &HashSet<i64>) {
+        let due: Vec<(PersistedArchive, _)> = newly_exact(was_exact, &self.library.games)
+            .into_iter()
+            .map(|index| {
+                let game = &self.library.games[index];
+                (
+                    game.archive.clone(),
+                    held(self.artwork.index.as_deref(), game),
+                )
+            })
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        let done = self.catch_up_done.clone();
+        let wake = self.catch_up_context.clone();
+        std::thread::spawn(move || match catch_up(due) {
+            Ok(worked) if worked > 0 => {
+                done.store(true, Ordering::Release);
+                wake.request_repaint();
+            }
+            Ok(_) => {}
+            Err(error) => log::warn!("held artwork matches were not looked at again: {error}"),
+        });
+    }
+
+    /// The worker found something: the artwork index is made again.
+    pub(super) fn catch_up_refresh_if_found(&mut self) {
+        // "Resume" on the catch-up panel: every verified game is looked at.
+        // Kept until the library is in, so that it is not lost on an empty one.
+        if self.loaded && self.library.settled() && super::catch_up_panel::take_resume() {
+            self.catch_up_newly_verified(&HashSet::new());
+        }
+        if self.catch_up_done.swap(false, Ordering::AcqRel) {
+            self.refresh_artwork_index();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use archivefs_core::dat::library_identity_summary::LibraryItemHashes;
+
+    fn game(id: i64, exact: bool) -> Game {
+        let mut archive = archivefs_core::PersistedArchive {
+            id,
+            source_folder_id: 1,
+            relative_path: "a.gba".into(),
+            absolute_path: "/fixture/a.gba".into(),
+            archive_kind: "direct_game_image".into(),
+            display_name: "A".into(),
+            normalized_name: "a".into(),
+            size_bytes: Some(1),
+            modified_time_unix_seconds: Some(1),
+            platform: Some("Game Boy Advance".into()),
+            platform_source: Some("fixture".into()),
+            last_known_health: "pending".into(),
+            last_seen_at: "fixture".into(),
+            last_verified_missing_at: None,
+            identity_report: None,
+        };
+        archive.id = id;
+        let mut game = Game::from_archive(archive);
+        game.dat_exact_hashes = exact.then(LibraryItemHashes::default);
+        game
+    }
+
+    #[test]
+    fn only_games_that_became_verified_since_the_last_library_are_passed_on() {
+        let before: HashSet<i64> = [1].into_iter().collect();
+        let games = vec![game(1, true), game(2, true), game(3, false)];
+        assert_eq!(newly_exact(&before, &games), vec![1]);
+        assert!(newly_exact(&HashSet::from([1, 2]), &games).is_empty());
+    }
+}

@@ -202,6 +202,36 @@ pub struct WeakStorageMatch {
     pub outcome: WeakStorageOutcome,
     /// When the check behind the outcome read the content.
     pub checked_at: String,
+    /// The SHA-1 and size this file was recorded with, for a game whose outcome is
+    /// `PreviouslyMatched` or `VerifiedThisSession` and whose saved rows all agree. Hashes only:
+    /// the library uses them to show that two records are the same file, never as proof.
+    pub recorded: Option<crate::dat::library_identity_summary::LibraryItemHashes>,
+}
+
+/// The recorded SHA-1 and size when every saved row about this content agrees on the size and is
+/// about one file (a disc's sheet is not one file). `None` otherwise.
+fn recorded_hashes(
+    about: &[&(
+        String,
+        std::sync::Arc<crate::dat::library_identity_summary::PersistedLibraryDatIdentity>,
+    )],
+    sha1: &str,
+) -> Option<crate::dat::library_identity_summary::LibraryItemHashes> {
+    let mut size = None;
+    for (_, row) in about {
+        if !row.disc_members.is_empty() {
+            return None;
+        }
+        let this = row.audited_hashes.size_bytes?;
+        if *size.get_or_insert(this) != this {
+            return None;
+        }
+    }
+    Some(crate::dat::library_identity_summary::LibraryItemHashes {
+        size_bytes: size,
+        sha1: Some(sha1.to_ascii_lowercase()),
+        ..Default::default()
+    })
 }
 
 /// The rule for [`CurrentLibraryDatEvidence::weak_storage`]. The content last
@@ -263,6 +293,7 @@ fn weak_storage_match(
         return Some(WeakStorageMatch {
             outcome: WeakStorageOutcome::NeedsReview,
             checked_at,
+            recorded: None,
         });
     }
     // A disc is more than the one file read here (its sheet).
@@ -283,9 +314,16 @@ fn weak_storage_match(
             last(|state| matches!(state, DatVerificationState::NoMatch))?,
         ),
     };
+    let recorded = matches!(
+        outcome,
+        WeakStorageOutcome::PreviouslyMatched | WeakStorageOutcome::VerifiedThisSession
+    )
+    .then(|| recorded_hashes(&about, &sha1))
+    .flatten();
     Some(WeakStorageMatch {
         outcome,
         checked_at,
+        recorded,
     })
 }
 

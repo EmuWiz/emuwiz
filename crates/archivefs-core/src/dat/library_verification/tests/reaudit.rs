@@ -601,6 +601,32 @@ fn missing_files_symlinks_and_unknown_systems_are_never_checked_or_changed() {
     }
 }
 
+/// A game link to a file elsewhere on this computer is checked through it
+/// and its result saved under the link; a link pointed elsewhere after the
+/// check was planned is a changed file.
+#[test]
+fn a_link_to_a_game_file_elsewhere_on_this_computer_is_checked_through_it() {
+    let f = Fixture::legacy_library(2);
+    let elsewhere = f.dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::rename(f.root.join("g0001.tap"), elsewhere.join("g0001.tap")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.join("g0001.tap"), f.root.join("g0001.tap")).unwrap();
+    let plan = plan_reaudit(&f.db, &f.configured()).unwrap();
+    assert_eq!(plan.games(), 2, "{:?}", plan.blocked);
+    let report = f
+        .reaudit_with(&plan, 10, &AtomicBool::new(false), &|_| {})
+        .unwrap();
+    assert!(report.not_checked.is_empty(), "{:?}", report.not_checked);
+    assert_eq!((report.verified, report.saved), (2, 2));
+    assert_eq!(
+        f.statuses()
+            .values()
+            .filter(|s| **s == Status::MissingProof)
+            .count(),
+        0
+    );
+}
+
 #[test]
 fn an_unavailable_catalogue_blocks_its_rows_instead_of_guessing() {
     let f = Fixture::legacy_library(2);
@@ -3846,6 +3872,82 @@ mod first_matching {
             drop(conn);
             let plan = c.plan();
             assert_eq!(plan.not_listed, 0, "the record is for another system");
+        }
+
+        /// Owner r11 catalogue selector: trying one chosen list on the
+        /// games no list matched notes that list as tried, and leaves the
+        /// system's own "listed in no catalogue" record as it was; nothing
+        /// starts while a rename runs.
+        #[test]
+        fn a_trial_of_a_chosen_list_notes_it_tried_and_keeps_the_systems_record() {
+            use crate::dat::catalogue_trial::{
+                QueueReason, TrialPlan, TrialRequest, TrialScope, plan_trial,
+            };
+            let c = c64();
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            let before = c.not_listed_rows();
+            assert_eq!(before.len(), 1, "one game no list holds");
+            let registry = c.registry();
+            let inputs = inputs_for(&registry, &c.f);
+            let configured = crate::dat::configured_catalogues::configured_catalogues(inputs);
+            // Two of the system's four lists: tried together.
+            let chosen = [c.dats[0].0.clone(), c.dats[1].0.clone()];
+            let request = TrialRequest {
+                platform: C64.into(),
+                source_ids: chosen.to_vec(),
+                scope: TrialScope::Unmatched,
+            };
+            assert!(matches!(
+                plan_trial(&c.f.db, &configured, inputs, &request, true),
+                Ok(TrialPlan::Queued(QueueReason::RenameRunning))
+            ));
+            let result = plan_trial(&c.f.db, &configured, inputs, &request, false);
+            let Ok(TrialPlan::Ready(plan)) = result else {
+                panic!("the unlisted game is planned for the chosen list: {result:?}");
+            };
+            let planned: Vec<i64> = plan
+                .plan
+                .groups
+                .iter()
+                .flat_map(|g| g.items.iter().map(|i| i.archive_id))
+                .collect();
+            assert_eq!(planned, vec![before[0].0], "only the unmatched game");
+            assert!(plan.plan.groups.iter().all(|g| g.chosen_only));
+            assert!(
+                plan.plan
+                    .groups
+                    .iter()
+                    .flat_map(|g| &g.pool)
+                    .all(|one| chosen.contains(&one.source_id)),
+                "only the chosen lists are asked"
+            );
+            let rows_before = c.identity_rows();
+            c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
+            assert_eq!(c.not_listed_rows(), before, "the system's record is kept");
+            assert_eq!(
+                c.identity_rows(),
+                rows_before,
+                "no result saved, none changed"
+            );
+            let notes = c.f.notes();
+            for list in &chosen {
+                assert!(
+                    notes.iter().any(|n| n.archive_id == before[0].0
+                        && &n.dat_source_id == list
+                        && n.reason == crate::dat::reaudit::TRIED_NOT_LISTED),
+                    "{notes:?}"
+                );
+            }
+            // The selector shows the list as tried, with the game unmatched.
+            let db = crate::Database::open_read_only(&c.f.db).unwrap();
+            let choices =
+                crate::dat::catalogue_trial::catalogue_choices(&db, inputs, &configured, C64)
+                    .unwrap();
+            let row = choices
+                .iter()
+                .find(|one| one.source_id == chosen[0])
+                .unwrap();
+            assert!(row.counts.unmatched >= 1, "{row:?}");
         }
 
         #[test]

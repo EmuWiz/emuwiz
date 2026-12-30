@@ -228,10 +228,11 @@ pub enum RuntimeStep {
         width: AmigaMemoryWidth,
         value: u32,
     },
-    /// Keep the value in place (the debugger's watchpoint with the freeze
-    /// flag), for a cheat that must hold every frame.
-    Freeze {
-        watchpoint: u32,
+    /// Keep the value in place: the same write, repeated about every 20 ms
+    /// while the game runs (a cheat that must hold every frame). This is the
+    /// route shown working in a jailed run; the debugger's freeze flag is not
+    /// used.
+    Hold {
         address: u32,
         width: AmigaMemoryWidth,
         value: u32,
@@ -239,27 +240,24 @@ pub enum RuntimeStep {
 }
 
 impl RuntimeStep {
-    /// The Amiberry control-socket line.
+    /// The Amiberry control-socket line: one line, fields separated by a tab,
+    /// numbers in decimal (Amiberry refuses hex text).
     #[must_use]
     pub fn amiberry_line(&self) -> String {
         match *self {
             Self::Guard { address, width, .. } => {
-                format!("READ_MEM {address:#010x} {}", width.bytes())
+                format!("READ_MEM\t{address}\t{}", width.bytes())
             }
             Self::Write {
                 address,
                 width,
                 value,
-            } => format!("WRITE_MEM {address:#010x} {} {value:#x}", width.bytes()),
-            Self::Freeze {
-                watchpoint,
+            }
+            | Self::Hold {
                 address,
                 width,
                 value,
-            } => format!(
-                "MONITOR w {watchpoint} {address:#010x} {} W F V{value:#x}",
-                width.bytes()
-            ),
+            } => format!("WRITE_MEM\t{address}\t{}\t{value}", width.bytes()),
         }
     }
 }
@@ -272,7 +270,7 @@ pub struct StartScript {
     pub included: Vec<usize>,
 }
 
-fn steps_for(trainer: &AmigaTrainer, next_watchpoint: &mut u32) -> Vec<RuntimeStep> {
+fn steps_for(trainer: &AmigaTrainer) -> Vec<RuntimeStep> {
     let mut steps = Vec::new();
     for write in &trainer.writes {
         let AmigaMemoryWrite {
@@ -290,13 +288,11 @@ fn steps_for(trainer: &AmigaTrainer, next_watchpoint: &mut u32) -> Vec<RuntimeSt
             });
         }
         if timing == AmigaTrainerTiming::EveryFrame {
-            steps.push(RuntimeStep::Freeze {
-                watchpoint: *next_watchpoint,
+            steps.push(RuntimeStep::Hold {
                 address,
                 width,
                 value,
             });
-            *next_watchpoint += 1;
         } else {
             steps.push(RuntimeStep::Write {
                 address,
@@ -321,7 +317,6 @@ pub fn build_start(
     let disk = plan.media_sha256.as_str();
     let mut standings = Vec::new();
     let mut script = StartScript::default();
-    let mut watchpoint = 0u32;
     for trainer in trainers {
         let key = trainer_key(trainer);
         let assessment = plan.assessment(trainer.index);
@@ -360,7 +355,7 @@ pub fn build_start(
             && not_for_this_version.is_none()
             && unsupported_reason.is_none()
         {
-            for step in steps_for(trainer, &mut watchpoint) {
+            for step in steps_for(trainer) {
                 script.steps.push((trainer.index, step));
             }
             script.included.push(trainer.index);
@@ -417,25 +412,15 @@ mod tests {
     }
 
     #[test]
-    fn the_lines_are_fixed_forms_with_numbers_only() {
-        let mut next = 0;
-        let lines: Vec<String> = steps_for(
-            &trainer(0, AmigaTrainerTiming::AfterBoot, Some(3)),
-            &mut next,
-        )
-        .iter()
-        .map(RuntimeStep::amiberry_line)
-        .collect();
-        assert_eq!(
-            lines,
-            ["READ_MEM 0x00012345 1", "WRITE_MEM 0x00012345 1 0x9"]
-        );
-        let frozen: Vec<String> =
-            steps_for(&trainer(1, AmigaTrainerTiming::EveryFrame, None), &mut next)
-                .iter()
-                .map(RuntimeStep::amiberry_line)
-                .collect();
-        assert_eq!(frozen, ["MONITOR w 0 0x00012345 1 W F V0x9"]);
+    fn the_lines_are_tab_separated_decimal_forms_with_numbers_only() {
+        let lines: Vec<String> = steps_for(&trainer(0, AmigaTrainerTiming::AfterBoot, Some(3)))
+            .iter()
+            .map(RuntimeStep::amiberry_line)
+            .collect();
+        assert_eq!(lines, ["READ_MEM\t74565\t1", "WRITE_MEM\t74565\t1\t9"]);
+        let held = steps_for(&trainer(1, AmigaTrainerTiming::EveryFrame, None));
+        assert!(matches!(held[0], RuntimeStep::Hold { .. }));
+        assert_eq!(held[0].amiberry_line(), "WRITE_MEM\t74565\t1\t9");
     }
 
     #[test]

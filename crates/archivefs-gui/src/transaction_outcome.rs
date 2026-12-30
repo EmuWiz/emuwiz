@@ -172,12 +172,13 @@ pub(crate) fn held_back_lines(transaction: &RenameTransaction) -> Vec<String> {
         .take(3)
         .map(|(entry, why)| {
             format!(
-                "Not renamed: {}. {why}",
+                "Not renamed: {}. {}",
                 entry
                     .source_path
                     .file_name()
                     .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default()
+                    .unwrap_or_default(),
+                archivefs_core::plain_reason::Reason::read(why).said
             )
         })
         .collect();

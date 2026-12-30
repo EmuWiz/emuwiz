@@ -19,7 +19,7 @@
 //!
 //! The limiter makes no request itself and holds no credential.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -39,6 +39,7 @@ const MAX_STATE_BYTES: u64 = 256 * 1024;
 const DAY_SECONDS: u64 = 24 * 60 * 60;
 const MINUTE_SECONDS: u64 = 60;
 const DEFAULT_PAUSE_SECONDS: u64 = 60;
+const AUTOMATIC_LIMIT: &str = "the daily limit for automatic artwork is reached";
 const UNREADABLE_STATE_HOLD_SECONDS: u64 = 60;
 /// What a held request without a known time is told to wait: short, because
 /// the hold is ours (a slot, the person) and not the provider's.
@@ -137,6 +138,8 @@ pub enum RequestOutcome {
     },
     /// A network or server failure.
     Failed,
+    /// The provider was never reached: nothing of its allowance was used.
+    NotReached,
     /// The provider refused the key or the sign-in (401, 403).
     SignInRefused,
 }
@@ -416,6 +419,9 @@ impl Shared {
         entry.in_flight = entry.in_flight.saturating_sub(1);
         match outcome {
             RequestOutcome::Failed => {}
+            RequestOutcome::NotReached => {
+                entry.saved.used_today = entry.saved.used_today.saturating_sub(1);
+            }
             RequestOutcome::Success => {
                 // A usable answer from a key-based provider. ScreenScraper
                 // can answer 200 with an error in the body, so it is marked
@@ -449,11 +455,20 @@ pub struct Permit {
     shared: Arc<Shared>,
     provider: Provider,
     done: bool,
+    refused: Option<Refused>,
 }
 
 impl Permit {
     pub fn finish(mut self, outcome: RequestOutcome) {
         self.done = true;
+        if outcome == RequestOutcome::SignInRefused
+            && let Some(refused) = &self.refused
+        {
+            refused
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(self.provider);
+        }
         self.shared.settle(self.provider, outcome);
     }
 }
@@ -503,7 +518,13 @@ impl Drop for WaitingInteractive {
 #[derive(Clone)]
 pub struct RequestLimiter {
     shared: Arc<Shared>,
+    /// For one run only: the providers that refused the key or sign-in in it.
+    refused: Option<Refused>,
+    /// For one run only: the person's daily limits for automatic work.
+    background_limits: Arc<BTreeMap<Provider, u32>>,
 }
+
+type Refused = Arc<Mutex<BTreeSet<Provider>>>;
 
 static SHARED: OnceLock<RequestLimiter> = OnceLock::new();
 
@@ -539,6 +560,8 @@ impl RequestLimiter {
 
     pub fn with_clock(clock: Arc<dyn Clock>, state_file: Option<PathBuf>) -> Self {
         Self {
+            refused: None,
+            background_limits: Arc::default(),
             shared: Arc::new(Shared {
                 inner: Mutex::new(Inner {
                     clock,
@@ -549,6 +572,32 @@ impl RequestLimiter {
                 }),
             }),
         }
+    }
+
+    /// The same counters, for one run: once a provider refuses the key or
+    /// sign-in (401, 403), nothing more is sent to it through this handle or
+    /// its clones.
+    pub fn for_one_run(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+            refused: Some(Refused::default()),
+            background_limits: Arc::clone(&self.background_limits),
+        }
+    }
+
+    /// The same counters, with daily limits that hold background requests
+    /// made through this handle. The person's own requests are not affected.
+    pub fn with_background_limits(mut self, limits: BTreeMap<Provider, u32>) -> Self {
+        self.background_limits = Arc::new(limits);
+        self
+    }
+
+    fn over_background_limit(&self, provider: Provider, priority: Priority) -> bool {
+        priority == Priority::Background
+            && self
+                .background_limits
+                .get(&provider)
+                .is_some_and(|limit| self.status(provider).used_today >= *limit)
     }
 
     /// Sets what the provider allows (from its own account answer or from
@@ -594,6 +643,18 @@ impl RequestLimiter {
 
     /// Takes a slot if every limit allows it right now. Never waits.
     pub fn try_acquire(&self, provider: Provider, priority: Priority) -> Result<Permit, Held> {
+        let refused = self.refused.as_ref().is_some_and(|refused| {
+            refused
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(&provider)
+        });
+        if refused {
+            // Held like a slow-down, so every caller already handles it.
+            return Err(Held::Paused {
+                resume_at: self.now() + DEFAULT_PAUSE_SECONDS,
+            });
+        }
         let mut inner = self.shared.lock();
         let now = inner.evaluate(provider, priority)?;
         let entry = inner
@@ -609,6 +670,7 @@ impl RequestLimiter {
             shared: Arc::clone(&self.shared),
             provider,
             done: false,
+            refused: self.refused.clone(),
         })
     }
 
@@ -779,6 +841,14 @@ impl<T> LimitedHasheousTransport<T> {
         call: impl FnOnce() -> Result<R, HasheousRequestError>,
         status_of: impl FnOnce(&Result<R, HasheousRequestError>) -> RequestOutcome,
     ) -> Result<R, HasheousRequestError> {
+        if self
+            .limiter
+            .over_background_limit(Provider::Hasheous, self.priority)
+        {
+            return Err(HasheousRequestError::Network {
+                detail: AUTOMATIC_LIMIT.to_string(),
+            });
+        }
         let permit = match self
             .limiter
             .acquire(Provider::Hasheous, self.priority, None)
@@ -815,6 +885,10 @@ fn hasheous_outcome<R>(
         Err(HasheousRequestError::Authentication { .. })
         | Err(HasheousRequestError::PermissionDenied { .. }) => RequestOutcome::SignInRefused,
         Err(HasheousRequestError::HttpStatus { .. }) => RequestOutcome::Unsuccessful,
+        // A detail that begins with the status is an answer that broke off.
+        Err(HasheousRequestError::Network { detail }) if !detail.starts_with("HTTP ") => {
+            RequestOutcome::NotReached
+        }
         Err(_) => RequestOutcome::Failed,
     }
 }
@@ -1066,7 +1140,8 @@ pub fn seconds_until_day_end(now: u64) -> u64 {
     (now / DAY_SECONDS + 1) * DAY_SECONDS - now
 }
 
-fn outcome_for_status(status: u16, retry_after_seconds: Option<u64>) -> RequestOutcome {
+/// What an HTTP status means for the allowance.
+pub fn outcome_for_status(status: u16, retry_after_seconds: Option<u64>) -> RequestOutcome {
     match status {
         200..=299 => RequestOutcome::Success,
         429 => RequestOutcome::RateLimited {
@@ -1130,6 +1205,11 @@ fn limited_call(
     priority: Priority,
     call: impl FnOnce() -> Result<HttpReply, String>,
 ) -> Result<HttpReply, String> {
+    if limiter.over_background_limit(provider, priority) {
+        // Not answered as a slow-down: that would pause the provider for the
+        // person's own requests too.
+        return Err(AUTOMATIC_LIMIT.to_string());
+    }
     match limiter.acquire(provider, priority, None) {
         Ok(permit) => settle_reply(permit, call()),
         Err(held) => {
@@ -1153,7 +1233,11 @@ fn limited_call(
 fn settle_reply(permit: Permit, result: Result<HttpReply, String>) -> Result<HttpReply, String> {
     match result {
         Err(error) => {
-            permit.finish(RequestOutcome::Failed);
+            permit.finish(if error == super::http::NO_CONNECTION {
+                RequestOutcome::NotReached
+            } else {
+                RequestOutcome::Failed
+            });
             Err(error)
         }
         Ok(mut reply) => {
@@ -2106,5 +2190,57 @@ mod tests {
     fn seconds_until_day_end_counts_to_utc_midnight() {
         assert_eq!(seconds_until_day_end(DAY_SECONDS * 3), DAY_SECONDS);
         assert_eq!(seconds_until_day_end(DAY_SECONDS * 3 + 86_399), 1);
+    }
+
+    #[test]
+    fn a_request_that_never_reached_the_provider_is_not_counted() {
+        let (limiter, _) = limiter(limits(2));
+        let permit = limiter.try_acquire(P, Priority::Background).unwrap();
+        permit.finish(RequestOutcome::NotReached);
+        assert_eq!(limiter.status(P).used_today, 0);
+        let permit = limiter.try_acquire(P, Priority::Background).unwrap();
+        permit.finish(RequestOutcome::Failed);
+        assert_eq!(limiter.status(P).used_today, 1);
+    }
+
+    #[test]
+    fn a_provider_that_refused_the_key_is_asked_no_more_in_that_run() {
+        let (limiter, _) = limiter(limits(2));
+        let run = limiter.for_one_run();
+        for status in [401, 403] {
+            let run = limiter.for_one_run();
+            let permit = run.try_acquire(P, Priority::Background).unwrap();
+            permit.finish(outcome_for_status(status, None));
+            assert!(run.clone().try_acquire(P, Priority::Background).is_err());
+        }
+        // Another provider, and another run, are not affected.
+        let permit = run.try_acquire(P, Priority::Background).unwrap();
+        permit.finish(RequestOutcome::SignInRefused);
+        assert!(
+            run.try_acquire(Provider::Hasheous, Priority::Background)
+                .is_ok()
+        );
+        assert!(limiter.try_acquire(P, Priority::Background).is_ok());
+    }
+
+    #[test]
+    fn a_daily_limit_holds_automatic_requests_and_not_the_persons() {
+        let (limiter, _) = limiter(limits(2));
+        let run = limiter
+            .for_one_run()
+            .with_background_limits(BTreeMap::from([(P, 1)]));
+        assert!(!run.over_background_limit(P, Priority::Background));
+        run.try_acquire(P, Priority::Background)
+            .unwrap()
+            .finish(RequestOutcome::Success);
+        assert!(run.over_background_limit(P, Priority::Background));
+        assert!(!run.over_background_limit(P, Priority::Foreground));
+        assert!(!limiter.over_background_limit(P, Priority::Background));
+        let none = limiter
+            .clone()
+            .with_background_limits(BTreeMap::from([(P, 0)]));
+        assert!(none.over_background_limit(P, Priority::Background));
+        // Nothing is paused for anyone.
+        assert!(limiter.try_acquire(P, Priority::Foreground).is_ok());
     }
 }

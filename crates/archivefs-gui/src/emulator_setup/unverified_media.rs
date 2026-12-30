@@ -105,6 +105,7 @@ fn source_is_media_evidence(source: &str) -> bool {
         source,
         "header_identity"
             | "archive_member_structure"
+            | archivefs_core::DISC_LAYOUT_PLATFORM_SOURCE
             | archivefs_core::ROMM_PLATFORM_SOURCE
             | archivefs_core::VERIFIED_DAT_PLATFORM_SOURCE
             | archivefs_core::DAT_ROMM_AGREEMENT_SOURCE
@@ -660,6 +661,20 @@ const STANDALONE_TRUSTS_CALLER_IDENTITY: &[&str] = &[
     "amiberry", "azahar", "cemu", "fuse", "hatari", "sameboy", "tsugaru", "xroar",
 ];
 
+/// A standalone route that re-derives the file's launch-only key from the
+/// file itself when Play is pressed (openMSX: `StandaloneLaunchRequest::OpenMsx`
+/// recomputes it with `platform_media_identity_fresh`), so it is warned like
+/// RetroArch instead of blocked.
+pub(crate) fn rechecks_key_at_play(candidate: &archivefs_core::launch::LaunchCandidate) -> bool {
+    matches!(
+        &candidate.target,
+        archivefs_core::launch::LaunchTarget::Standalone {
+            adapter_id: "openmsx",
+            ..
+        }
+    )
+}
+
 /// Why a standalone route is blocked for a system this lane resolved.
 /// `retroarch_usable` says whether the plan has a usable RetroArch candidate
 /// to point to; no other route is promised.
@@ -792,6 +807,24 @@ mod tests {
             remembered,
             Established::default(),
         )
+    }
+
+    #[test]
+    fn an_msx_cartridge_chosen_by_the_person_is_allowed_on_the_unverified_lane() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Game (Japan).mx1");
+        std::fs::write(
+            &path,
+            vec![0x41u8, 0x42, 0, 0, 0, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0],
+        )
+        .unwrap();
+        for (source, what) in [(MANUAL, "chosen"), (FOLDER, "folder")] {
+            let outcome = resolve5(&path, "MSX", source, None, None);
+            assert!(
+                matches!(outcome, Outcome::Allowed(..)),
+                "{what}: {outcome:?}"
+            );
+        }
     }
 
     const FOLDER: Option<&str> = Some("folder_alias");
@@ -1905,6 +1938,35 @@ mod tests {
                 .iter()
                 .any(|w| w.kind == LaunchWarningKind::IdentityUnverified)
         );
+    }
+
+    /// An MSX zip whose system a verified catalogue match confirmed: the
+    /// openMSX route re-derives its key at Play, so it is warned, not blocked
+    /// as "this emulator starts only a game its own check identifies".
+    #[test]
+    fn an_openmsx_route_is_warned_not_blocked_for_a_resolved_msx_zip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = write(&dir, "Game.zip", &[0u8; 64]);
+        let mut openmsx = standalone_candidate(&path);
+        openmsx.target = archivefs_core::launch::LaunchTarget::Standalone {
+            adapter_id: "openmsx",
+            profile_id: "o".into(),
+            profile_path: None,
+        };
+        let mut plan = plan_with(vec![standalone_candidate(&path), openmsx]);
+        plan.platform_id = Some("MSX".into());
+        apply_warning_except(
+            &mut plan,
+            SystemBasis::Verified,
+            Some(&path),
+            &|candidate| rechecks_key_at_play(candidate),
+        );
+        assert_eq!(plan.candidates[0].readiness, LaunchReadiness::Blocked);
+        assert_eq!(
+            plan.candidates[1].readiness,
+            LaunchReadiness::ReadyWithWarnings
+        );
+        assert!(plan.candidates[1].blockers.is_empty());
     }
 
     /// A manual system choice saved after "Try once" was pressed wins over

@@ -348,3 +348,12 @@ fn all_results_render_the_current_available_and_last_checked_information() {
         assert!(text.contains(status_message(status)));
     }
 }
+
+#[test]
+fn the_about_card_names_the_installed_build_not_only_the_release_line() {
+    let text = installed_build_text_for("EmuWiz dev.10.8-r10 (commit dc77ce94)", "0.10.2");
+    assert!(text.contains("dev.10.8-r10"));
+    assert!(text.contains("commit dc77ce94"));
+    assert!(text.contains("0.10.2"));
+    assert!(installed_build_text().contains(current_emuwiz_version()));
+}
