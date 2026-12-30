@@ -3727,9 +3727,10 @@ fn run_locked(
                 report.ambiguous += totals.ambiguous;
                 report.saved += totals.saved;
                 report.sets_saved += 1;
-                report
-                    .finished
-                    .extend(set.iter().map(|item| (group.source_id.clone(), item.archive_id)));
+                report.finished.extend(
+                    set.iter()
+                        .map(|item| (group.source_id.clone(), item.archive_id)),
+                );
                 for finding in &totals.findings {
                     if let Some(item) = by_path.get(finding.path.as_path())
                         && item.saved_verdict == "verified_single_match"
