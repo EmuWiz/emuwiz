@@ -142,6 +142,86 @@ pub fn note_of(journal_dir: &Path, history_id: &str) -> Option<WaitingNote> {
     serde_json::from_slice(&std::fs::read(mark(journal_dir, history_id)).ok()?).ok()
 }
 
+/// What a failed try depended on: the file or folder the reason names (its
+/// size and time), whether the reason was already over, and the mark itself
+/// (rewritten when the reason changes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Dependence {
+    path: Option<(bool, u64, Option<std::time::SystemTime>)>,
+    over: bool,
+    mark: Option<(u64, Option<std::time::SystemTime>)>,
+}
+
+fn stat_of(path: &Path) -> (bool, u64, Option<std::time::SystemTime>) {
+    match std::fs::metadata(path) {
+        Ok(meta) => (true, meta.len(), meta.modified().ok()),
+        Err(_) => (false, 0, None),
+    }
+}
+
+fn dependence(journal_dir: &Path, history_id: &str, why: Option<&Waiting>) -> Dependence {
+    let path = match why {
+        Some(Waiting::Folder(path) | Waiting::List(path) | Waiting::Artwork(path)) => {
+            Some(stat_of(path))
+        }
+        _ => None,
+    };
+    let mark = std::fs::metadata(mark(journal_dir, history_id))
+        .ok()
+        .map(|meta| (meta.len(), meta.modified().ok()));
+    Dependence {
+        path,
+        over: why.is_some_and(Waiting::is_over),
+        mark,
+    }
+}
+
+/// Failed tries this run, by journal and id: what they depended on.
+static FAILED: std::sync::Mutex<BTreeMap<(PathBuf, String), Dependence>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn failed() -> std::sync::MutexGuard<'static, BTreeMap<(PathBuf, String), Dependence>> {
+    FAILED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Remembers that trying to finish `history_id` just failed, with what the
+/// failure depended on. It is not tried again by itself until that changes.
+pub fn remember_failure(journal_dir: &Path, history_id: &str) {
+    let why = note_of(journal_dir, history_id).map(|note| note.why);
+    failed().insert(
+        (journal_dir.to_path_buf(), history_id.to_string()),
+        dependence(journal_dir, history_id, why.as_ref()),
+    );
+}
+
+/// Whether `history_id` failed before and nothing it depended on has changed.
+fn failure_unchanged(journal_dir: &Path, history_id: &str) -> bool {
+    let remembered = failed()
+        .get(&(journal_dir.to_path_buf(), history_id.to_string()))
+        .cloned();
+    remembered.is_some_and(|before| {
+        let why = note_of(journal_dir, history_id).map(|note| note.why);
+        before == dependence(journal_dir, history_id, why.as_ref())
+    })
+}
+
+/// Whether any waiting rename of this journal has a remembered failure that
+/// has not changed (the waiting line says EmuWiz is not trying again by
+/// itself).
+pub fn has_remembered_failure(journal_dir: &Path) -> bool {
+    super::playlist_follow::pending_follows(journal_dir)
+        .iter()
+        .any(|id| failure_unchanged(journal_dir, id))
+}
+
+/// The person asked to try now: every remembered failure of this journal is
+/// forgotten.
+pub fn forget_failures(journal_dir: &Path) {
+    failed().retain(|(journal, _), _| journal != journal_dir);
+}
+
 /// The waiting renames worth trying now: those whose reason is over, and with
 /// `starting` also those only a new try can settle. One that waits for an app
 /// that is still open, or for a folder that still may not be changed, is left
@@ -150,6 +230,8 @@ pub fn due(journal_dir: &Path, starting: bool) -> Vec<String> {
     let mut over: BTreeMap<Waiting, bool> = BTreeMap::new();
     super::playlist_follow::pending_follows(journal_dir)
         .into_iter()
+        // A try that failed is not repeated until what it depended on changes.
+        .filter(|id| !failure_unchanged(journal_dir, id))
         .filter(|id| match note_of(journal_dir, id) {
             Some(note) => {
                 let over = *over
@@ -316,6 +398,12 @@ pub fn waiting_words(journal_dir: &Path) -> String {
             why.words()
         ));
     }
+    if has_remembered_failure(journal_dir) {
+        said.push(
+            "EmuWiz tried and it did not work. It tries again when that changes; press the button to try now."
+                .to_string(),
+        );
+    }
     said.join(" ")
 }
 
@@ -420,5 +508,47 @@ mod tests {
         );
         assert!(places.meets(&BTreeSet::from(["zxs".to_string()])));
         assert!(!places.meets(&BTreeSet::from(["atari2600".to_string()])));
+    }
+
+    #[test]
+    fn a_failed_try_is_not_repeated_until_what_it_depended_on_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal");
+        let list = dir.path().join("games.lpl");
+        std::fs::write(&list, b"old").unwrap();
+        mark_follow_pending(&journal, "one");
+        note(&journal, "one", &Waiting::List(list.clone()), &moves());
+        // First start: tried.
+        assert_eq!(due(&journal, true), ["one"]);
+        remember_failure(&journal, "one");
+        // The next ticks, at start or not: not tried again.
+        assert!(due(&journal, true).is_empty());
+        assert!(due(&journal, false).is_empty());
+        assert!(waiting_words(&journal).contains("tries again when that changes"));
+        // The blocking list changes: tried again.
+        std::fs::write(&list, b"a different, longer list").unwrap();
+        assert_eq!(due(&journal, true), ["one"]);
+        assert!(!waiting_words(&journal).contains("tries again when that changes"));
+        // Failed again, then the person asks: tried at once.
+        remember_failure(&journal, "one");
+        assert!(due(&journal, true).is_empty());
+        forget_failures(&journal);
+        assert_eq!(due(&journal, true), ["one"]);
+    }
+
+    #[test]
+    fn a_failure_in_one_journal_does_not_hold_another() {
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let (a, b) = (first.path().join("j"), second.path().join("j"));
+        for journal in [&a, &b] {
+            mark_follow_pending(journal, "one");
+            note(journal, "one", &Waiting::DriveAway, &moves());
+        }
+        remember_failure(&a, "one");
+        assert!(due(&a, true).is_empty());
+        assert_eq!(due(&b, true), ["one"]);
+        forget_failures(&a);
+        assert_eq!(due(&a, true), ["one"]);
     }
 }

@@ -224,6 +224,8 @@ impl RuleState {
         };
         let home = (!cfg!(test)).then(follow::home_folder).flatten();
         let (sender, receiver) = channel();
+        // The person asked: whatever failed before is tried again now.
+        follow_waiting::forget_failures(&journal);
         let places = self.permissions.finishing_places.clone();
         *places
             .lock()
@@ -234,6 +236,11 @@ impl RuleState {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some(follow_waiting::pending_places(&journal));
             let line = follow::finish_follows(home.as_deref(), &journal, None);
+            // Still waiting after this try: not repeated by itself until
+            // what it depended on changes (the button tries again).
+            for id in follow::pending_follow_ids(&journal) {
+                follow_waiting::remember_failure(&journal, &id);
+            }
             let (pending, words) = waiting_now(&journal);
             let _ = sender.send((line, pending, words));
         });

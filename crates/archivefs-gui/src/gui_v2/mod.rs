@@ -432,13 +432,22 @@ fn finish_waiting_follows_when_possible() {
 
 fn catch_up_follows(only: Option<Vec<String>>) -> std::io::Result<std::thread::JoinHandle<()>> {
     std::thread::Builder::new().spawn(move || {
-        use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+        use archivefs_core::dat::rom_organisation::{follow_waiting, playlist_follow as follow};
         if let Ok(journal) =
             archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
-            && let Some(line) =
-                follow::finish_follows(follow::home_folder().as_deref(), &journal, only.as_deref())
         {
-            eprintln!("EmuWiz: {line}");
+            if let Some(line) =
+                follow::finish_follows(follow::home_folder().as_deref(), &journal, only.as_deref())
+            {
+                eprintln!("EmuWiz: {line}");
+            }
+            // What is still waiting after this try failed: it is not tried
+            // again by itself until what it depended on changes.
+            let still: std::collections::BTreeSet<String> =
+                follow::pending_follow_ids(&journal).into_iter().collect();
+            for id in only.iter().flatten().filter(|id| still.contains(*id)) {
+                follow_waiting::remember_failure(&journal, id);
+            }
         }
     })
 }
