@@ -1081,18 +1081,14 @@ pub fn clean_up_everything(
             .intersection(&shown.1)
             .copied()
             .collect();
-        let hold: Vec<i64> = again
-            .plan
-            .narrowed(&hold)
-            .removable()
-            .map(|entry| entry.archive_id)
-            .collect();
+        let narrowed = again.plan.narrowed(&hold);
+        let hold: Vec<i64> = narrowed.removable().map(|e| e.archive_id).collect();
         left = shown.0 + shown.1.len() - combine.len() - hold.len();
         if combine.is_empty() && hold.is_empty() && empty.is_empty() {
             return Err(changed());
         }
         if !hold.is_empty() {
-            plan = Some(again.plan.narrowed(&hold));
+            plan = Some(narrowed.narrowed(&hold));
         }
     }
     if cancel.load(Ordering::Relaxed) {
