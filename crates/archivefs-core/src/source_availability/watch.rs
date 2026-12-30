@@ -194,6 +194,10 @@ struct State {
     /// Each file's own last probe, and when it finished.
     probes: HashMap<PathBuf, (ProbeResult, Instant)>,
     probing: HashSet<PathBuf>,
+    /// Files found inside a local archive collection by their last probe.
+    local_archive: HashSet<PathBuf>,
+    /// When to ask again about a file whose last answer was temporary.
+    backoff: HashMap<PathBuf, crate::storage_state::Backoff>,
     /// Second disks: the one thread each has, and what waits for it.
     own: HashMap<u64, OwnDisk>,
     waker: Option<Waker>,
@@ -454,6 +458,7 @@ impl StorageWatch {
         state.facts.retain(|(held, _), _| held != path);
         state.found.retain(|(_, held), _| held != path);
         state.probes.remove(path);
+        state.backoff.remove(path);
     }
 
     /// Forgets every held answer of one kind of look, for a change that
@@ -482,9 +487,12 @@ impl StorageWatch {
     /// Whether the storage is delivering the file `path`: its own small
     /// probe, asked off this thread, once, and held. `since`: an answer
     /// that finished before then is asked again (a Play press takes one
-    /// from the press). Nothing is refreshed behind the person's back; a
-    /// mount remembered as not answering is said at once, with no reader
-    /// started.
+    /// from the press). An answer that is not temporary is held until a
+    /// Recheck; a temporary one (no answer in time, busy, collection away)
+    /// is asked again by itself after a growing wait
+    /// ([`crate::storage_state::Backoff`]), one reader at a time, so the
+    /// game recovers when its storage answers. A mount remembered as not
+    /// answering is said at once, with no reader started.
     pub fn probe(&self, path: &Path, since: Option<Instant>) -> Held<ProbeResult> {
         let place = self.place(path);
         if in_place(&place) {
@@ -492,16 +500,27 @@ impl StorageWatch {
         }
         if let MountState::Stalled { detail, .. } = self.0.prober.mount_state_at(&place) {
             return Held::Known(ProbeResult {
-                availability: Availability::Unavailable,
+                availability: Availability::TimedOut,
                 detail,
                 ..not_probed(place.storage)
             });
         }
         let mut state = self.state();
+        let mut held = None;
         if let Some((result, at)) = state.probes.get(path)
             && since.is_none_or(|since| *at >= since)
         {
-            return Held::Known(result.clone());
+            // A temporary answer (no answer in time, a busy or away
+            // collection) is asked again by itself after a backoff, so the
+            // game recovers without a Recheck; meanwhile it is said as it is.
+            let local = state.local_archive.contains(path);
+            let temporary =
+                crate::storage_state::StorageState::from_probe(result, local).temporary();
+            let wait = state.backoff.get(path).copied().unwrap_or_default().wait();
+            if !temporary || at.elapsed() < wait || state.probing.contains(path) {
+                return Held::Known(result.clone());
+            }
+            held = Some(result.clone());
         }
         if state.probing.insert(path.to_path_buf()) {
             drop(state);
@@ -511,12 +530,70 @@ impl StorageWatch {
                     .0
                     .prober
                     .probe_on(&path, place.storage, place.mount_id);
+                // Read from /proc only: which mounts are collections of
+                // archives on this computer's own disks.
+                let local = crate::storage_state::in_local_archive_collection(&path);
                 watch.note_probe(&path, &result);
-                watch.state().probing.remove(&path);
+                {
+                    let mut state = watch.state();
+                    state.probing.remove(&path);
+                    if local {
+                        state.local_archive.insert(path.clone());
+                    } else {
+                        state.local_archive.remove(&path);
+                    }
+                    let now = crate::storage_state::StorageState::from_probe(&result, local);
+                    let next = state
+                        .backoff
+                        .get(&path)
+                        .copied()
+                        .unwrap_or_default()
+                        .after(now);
+                    if now.temporary() {
+                        state.backoff.insert(path.clone(), next);
+                    } else {
+                        state.backoff.remove(&path);
+                    }
+                }
                 watch.wake();
             }));
         }
-        Held::Pending
+        match held {
+            Some(result) => Held::Known(result),
+            None => Held::Pending,
+        }
+    }
+
+    /// Where `path`'s file stands now, in the owner's eight states, from
+    /// this watch's own probe of it: [`StorageState::Checking`] while one
+    /// is asked and none is held. Asks nothing; call [`Self::probe`] to ask.
+    ///
+    /// [`StorageState::Checking`]: crate::storage_state::StorageState::Checking
+    pub fn storage_state(&self, path: &Path) -> Option<crate::storage_state::StorageState> {
+        let state = self.state();
+        match state.probes.get(path) {
+            Some((result, _)) => Some(crate::storage_state::StorageState::from_probe(
+                result,
+                state.local_archive.contains(path),
+            )),
+            None if state.probing.contains(path) => {
+                Some(crate::storage_state::StorageState::Checking)
+            }
+            None => None,
+        }
+    }
+
+    /// How long until a file in a temporary state is asked again by
+    /// itself: for a page to look again then (nothing else wakes it).
+    pub fn next_try_in(&self, path: &Path) -> Option<Duration> {
+        let state = self.state();
+        let (result, at) = state.probes.get(path)?;
+        let local = state.local_archive.contains(path);
+        if !crate::storage_state::StorageState::from_probe(result, local).temporary() {
+            return None;
+        }
+        let wait = state.backoff.get(path).copied().unwrap_or_default().wait();
+        Some(wait.saturating_sub(at.elapsed()))
     }
 
     /// [`probe`](Self::probe) for a worker thread that may wait (a launch
@@ -529,7 +606,7 @@ impl StorageWatch {
         }
         if let MountState::Stalled { detail, .. } = self.0.prober.mount_state_at(&place) {
             return ProbeResult {
-                availability: Availability::Unavailable,
+                availability: Availability::TimedOut,
                 detail,
                 ..not_probed(place.storage)
             };

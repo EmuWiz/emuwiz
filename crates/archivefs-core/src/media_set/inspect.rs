@@ -160,7 +160,20 @@ pub fn inspect_paths(
                 if let Some(target) = reference.resolved {
                     companions.insert(target.clone());
                     if open_bounded_read(&target, trusted).is_err() {
-                        record.availability = MediaAvailability::Missing;
+                        // Missing only when its folder answered without it;
+                        // a read error or an away drive proves nothing.
+                        let gone = match std::fs::symlink_metadata(&target) {
+                            Ok(_) => false,
+                            Err(error) => {
+                                crate::storage_state::error_kind(&target, &error)
+                                    == crate::storage_state::ErrorKind::Missing
+                            }
+                        };
+                        if gone {
+                            record.availability = MediaAvailability::Missing;
+                        } else if record.availability != MediaAvailability::Missing {
+                            record.availability = MediaAvailability::Unverified;
+                        }
                         record
                             .warnings
                             .push(format!("CUE companion unavailable: {}", reference.raw));

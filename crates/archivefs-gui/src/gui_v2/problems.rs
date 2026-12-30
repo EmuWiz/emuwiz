@@ -270,6 +270,12 @@ impl ProblemSummary {
                     game.archive.last_known_health.as_str(),
                     "missing" | "corrupt" | "damaged" | "error"
                 )
+                // As the scan saves them (ArchiveHealth's own names): an
+                // archive found damaged or with parts missing.
+                || matches!(
+                    game.archive.last_known_health.as_str(),
+                    "Corrupt" | "MissingParts"
+                )
             {
                 problems.push(file_problem(game));
             } else if game.dat_exact.is_some() {
@@ -443,12 +449,27 @@ fn path_is_present(game: &Game) -> bool {
     // Storage that may stop answering is not asked game by game, and never
     // from here: only a file on this computer's own disks is looked at.
     if !crate::storage_gate::in_place(&game.archive.absolute_path) {
-        return !game.storage.is_some_and(FolderState::holds_nothing);
+        return !game.storage.is_some_and(FolderState::cannot_be_reached);
     }
-    if archivefs_core::archive_kind_is_directory_item(&game.archive.archive_kind) {
-        game.archive.absolute_path.is_dir()
-    } else {
-        game.archive.absolute_path.is_file()
+    let directory = archivefs_core::archive_kind_is_directory_item(&game.archive.archive_kind);
+    match std::fs::metadata(&game.archive.absolute_path) {
+        Ok(metadata) => {
+            if directory {
+                metadata.is_dir()
+            } else {
+                metadata.is_file()
+            }
+        }
+        // Not found (its folder answered without it, or the folder or drive
+        // is away) is decided below, from the folder. A read error (a
+        // failing disk, a timeout, refused access) proves nothing: the game
+        // is offered a fresh check, never listed as missing.
+        Err(error) => !matches!(
+            archivefs_core::storage_state::error_kind(&game.archive.absolute_path, &error),
+            archivefs_core::storage_state::ErrorKind::Missing
+                | archivefs_core::storage_state::ErrorKind::CollectionAway
+                | archivefs_core::storage_state::ErrorKind::Offline
+        ),
     }
 }
 
@@ -457,7 +478,21 @@ fn file_problem(game: &Game) -> Problem {
     let mame = proves_mame(game);
     // A missing file whose folder is also gone usually means a drive that is not
     // connected; a missing file in a folder that is there is a file that moved.
+    // A folder that is there but empty, or gone, is an away collection (an
+    // unmounted one leaves an empty mount point), never a file that moved.
+    let collection_away = !present
+        && crate::storage_gate::in_place(&game.archive.absolute_path)
+        && std::fs::metadata(&game.archive.absolute_path)
+            .err()
+            .is_some_and(|error| {
+                matches!(
+                    archivefs_core::storage_state::error_kind(&game.archive.absolute_path, &error),
+                    archivefs_core::storage_state::ErrorKind::CollectionAway
+                        | archivefs_core::storage_state::ErrorKind::Offline
+                )
+            });
     let folder_reachable = !game.storage_away()
+        && !collection_away
         && game
             .archive
             .absolute_path
@@ -934,6 +969,52 @@ pub(in crate::gui_v2) mod tests {
     }
 
     #[test]
+    fn a_file_that_cannot_be_read_is_never_called_missing() {
+        // On this computer's own disk: a folder that answers with other files.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("other.zip"), b"x").unwrap();
+        if !crate::storage_gate::in_place(dir.path()) {
+            eprintln!("NOT RUN: the temporary folder is not on a local disk here");
+            return;
+        }
+        let at = |path: std::path::PathBuf| {
+            let mut found = game(7, "Game", true, true);
+            found.archive.absolute_path = path;
+            // A read failed last time, so the game is listed either way.
+            found.archive.last_known_health = "error".into();
+            let mut library = Library::new(Vec::new());
+            library.games = vec![found];
+            ProblemSummary::from_library(&library, None).problems[0].kind
+        };
+        // Not there, in a folder that answered: missing.
+        assert_eq!(at(dir.path().join("gone.zip")), ProblemKind::FileMissing);
+        // In an empty folder (the mount point of a collection that is not
+        // mounted): its storage is away, not a file that moved.
+        let empty = dir.path().join("empty-mount-point");
+        std::fs::create_dir(&empty).unwrap();
+        assert_eq!(
+            at(empty.join("gone.zip")),
+            ProblemKind::FileFolderUnavailable
+        );
+        // An error that proves nothing (here a name too long to look up):
+        // offered a fresh check, never "missing".
+        let unreadable = dir.path().join(format!("{}.zip", "n".repeat(300)));
+        assert_eq!(at(unreadable), ProblemKind::FileUnhealthy);
+
+        // An archive the scan found damaged is listed, under the name the
+        // scan saves it with, and is not called missing.
+        let damaged = dir.path().join("other.zip");
+        let mut found = game(8, "Damaged", true, false);
+        found.archive.absolute_path = damaged;
+        found.archive.last_known_health = archivefs_core::ArchiveHealth::Corrupt.to_string();
+        let mut library = Library::new(Vec::new());
+        library.games = vec![found];
+        let problems = ProblemSummary::from_library(&library, None).problems;
+        assert_eq!(problems.len(), 1, "a damaged archive is listed");
+        assert_eq!(problems[0].kind, ProblemKind::FileUnhealthy);
+    }
+
+    #[test]
     fn missing_file_uses_last_recorded_path_instead_of_claiming_current_path() {
         let mut library = Library::new(Vec::new());
         library.games = vec![game(4, "Missing", true, true)];
@@ -1310,6 +1391,9 @@ pub(in crate::gui_v2) mod tests {
         };
         let mut missing_in_reachable_folder = game(1, "Gone", true, true);
         missing_in_reachable_folder.archive.absolute_path = dir.path().join("gone.zip");
+        // A reachable folder holds something: an empty one is a collection
+        // that is not mounted, never a file that went missing.
+        std::fs::write(dir.path().join("still-here.zip"), b"x").unwrap();
         let mut unhealthy = game(2, "Broken", true, false);
         unhealthy.archive.last_known_health = "corrupt".into();
         let plain = game(3, "Plain", true, false);

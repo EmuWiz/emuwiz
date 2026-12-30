@@ -138,6 +138,15 @@ impl ArchiveMounts {
             .any(|mount| path.starts_with(&mount.point))
     }
 
+    /// Whether `path` is inside an archive mount whose archives are on this
+    /// computer's own disks, answering or not: when it is slow, the drive
+    /// under it is busy; it is not remote storage. No probe needed.
+    pub fn local(&self, path: &Path) -> bool {
+        self.mounts
+            .iter()
+            .any(|mount| path.starts_with(&mount.point) && mount.local_backing)
+    }
+
     /// Whether background identification may read `path`: inside an archive
     /// mount whose archives are on local storage, and the mount answered its
     /// quick look. Call [`Self::probe`] first.

@@ -82,7 +82,12 @@ pub fn health_label(result: &ProbeResult) -> &'static str {
     match result.availability {
         Availability::Available => "Answering",
         Availability::Slow => "Answering slowly",
-        Availability::Unavailable | Availability::AgedOut => "Not answering",
+        Availability::Unavailable | Availability::AgedOut | Availability::TimedOut => {
+            "Not answering"
+        }
+        Availability::Offline => "Not mounted",
+        Availability::Denied => "Access refused",
+        Availability::Missing => "Not there",
         Availability::NotChecked => "Not checked",
     }
 }

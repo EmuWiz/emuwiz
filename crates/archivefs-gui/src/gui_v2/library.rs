@@ -648,7 +648,7 @@ impl Game {
     pub fn unavailable(&self) -> bool {
         !self.known_missing()
             && self.storage.is_some_and(|state| {
-                state.holds_nothing() || self.archive.last_verified_missing_at.is_some()
+                state.cannot_be_reached() || self.archive.last_verified_missing_at.is_some()
             })
     }
     /// The short mark for the card and the game page, in the shared

@@ -69,7 +69,17 @@ pub struct ReauditGroup {
     pub platform: String,
     pub items: Vec<ReauditItem>,
     pub pool: Vec<PoolCatalogue>,
+    /// The person chose these catalogues out of the system's lists (the
+    /// catalogue selector, [`crate::dat::catalogue_trial`]). A game none of
+    /// them lists is noted as tried with each ([`TRIED_NOT_LISTED`]), never
+    /// saved as "listed in no catalogue" of the system: the lists left out
+    /// were not asked.
+    pub chosen_only: bool,
 }
+
+/// The re-check note for a game a catalogue the person chose to try does
+/// not list.
+pub const TRIED_NOT_LISTED: &str = "Tried with this catalogue: not listed in it";
 
 /// One catalogue of a system's catalogue set, as planned.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -536,6 +546,7 @@ fn plan_from_rows(
             platform,
             items,
             pool: Vec::new(),
+            chosen_only: false,
         })
         .collect();
     Ok(plan)
@@ -560,6 +571,10 @@ pub enum FirstMatchWait {
     CatalogueUnusable(String),
     /// The file is missing or its storage is not connected.
     FileUnavailable,
+    /// Looking at the file got no answer in time, or an error that proves
+    /// nothing (the drive is busy or not answering). Never "missing": it is
+    /// planned again next time.
+    StorageNotAnswering,
     /// The file is on network or archive-mounted storage, which a check of
     /// many games does not read unless the person includes such games.
     RemoteStorage,
@@ -586,6 +601,10 @@ pub struct FirstMatchScope<'a> {
     pub archive_mounts: bool,
     /// Raised to give planning up (it then fails with [`PLANNING_STOPPED`]).
     pub stop: Option<&'a std::sync::atomic::AtomicBool>,
+    /// Only these catalogues (source IDs) of each system, chosen by the
+    /// person in the catalogue selector; the others are left out, not
+    /// counted as unusable. `None`: every catalogue of the system.
+    pub sources: Option<&'a BTreeSet<String>>,
 }
 
 /// What a planning call that was asked to stop answers. Nothing was saved.
@@ -905,6 +924,9 @@ pub fn plan_first_matching_in(
     let zip_kinds = super::zip_kinds::SaveAtEnd(super::zip_kinds::ZipKinds::beside(database_path));
     // The archives behind each local archive collection, looked at once.
     let mut backings: HashMap<Vec<PathBuf>, Option<u64>> = HashMap::new();
+    // Every look at a game's file is bounded: a collection mount that stops
+    // answering makes its games wait, never stops planning.
+    let gate = crate::bounded_paths::PathGate::new();
     let mut choice: BTreeMap<&'static str, Result<Choice, FirstMatchWait>> = BTreeMap::new();
     let mut groups: BTreeMap<(String, &'static str), PlannedGroup> = BTreeMap::new();
     let mut waiting: BTreeMap<(Option<String>, FirstMatchWait), usize> = BTreeMap::new();
@@ -946,6 +968,7 @@ pub fn plan_first_matching_in(
                 resolve,
                 &mut first.not_eligible,
                 scope.stop,
+                scope.sources,
             )
         });
         if fresh {
@@ -989,13 +1012,42 @@ pub fn plan_first_matching_in(
         // Disconnected storage, a deleted file, or a row the last scan found
         // missing: nothing can be read now.
         let at = std::time::Instant::now();
-        let on_disk = std::fs::symlink_metadata(&archive.absolute_path).ok();
+        // The look and, for a file not found, the look at its folder that
+        // tells missing from away both run inside the bounded look: a
+        // collection that stops answering makes the game wait, and Stop
+        // still works.
+        let looked = {
+            let path = archive.absolute_path.clone();
+            gate.ask(&archive.absolute_path, move || {
+                std::fs::symlink_metadata(&path)
+                    .map_err(|error| crate::storage_state::error_kind(&path, &error))
+            })
+        };
         spent.looks += at.elapsed();
         spent.looked += 1;
-        if archive.last_verified_missing_at.is_some() || on_disk.is_none() {
+        if archive.last_verified_missing_at.is_some() {
             wait((Some(platform.to_string()), FirstMatchWait::FileUnavailable));
             continue;
         }
+        let on_disk = match looked {
+            Some(Ok(metadata)) => Some(metadata),
+            Some(Err(
+                crate::storage_state::ErrorKind::Missing
+                | crate::storage_state::ErrorKind::CollectionAway
+                | crate::storage_state::ErrorKind::Offline,
+            )) => {
+                wait((Some(platform.to_string()), FirstMatchWait::FileUnavailable));
+                continue;
+            }
+            // No answer in time, or an error that proves nothing.
+            _ => {
+                wait((
+                    Some(platform.to_string()),
+                    FirstMatchWait::StorageNotAnswering,
+                ));
+                continue;
+            }
+        };
         // Nothing is read when no installed catalogue of the system could
         // match this kind of file (a hard-disk image or an Amiga archive when
         // the lists hold floppy images only): it waits as 'no catalogue
@@ -1101,6 +1153,7 @@ pub fn plan_first_matching_in(
                 platform: platform.to_string(),
                 items,
                 pool,
+                chosen_only: false,
             },
         )
         .collect();
@@ -1210,6 +1263,7 @@ fn catalogues_for(
     resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
     not_eligible: &mut Vec<(String, String, String)>,
     stop: Option<&std::sync::atomic::AtomicBool>,
+    sources: Option<&BTreeSet<String>>,
 ) -> Result<Choice, FirstMatchWait> {
     let unbindable = || {
         FirstMatchWait::CatalogueUnusable(
@@ -1286,6 +1340,12 @@ fn catalogues_for(
         let configured = catalogues
             .values()
             .find(|c| c.reference == candidate.reference);
+        // Left out by the person's choice: not asked, and not a fault.
+        if let (Some(only), Some(one)) = (sources, configured)
+            && !only.contains(&one.source_id)
+        {
+            continue;
+        }
         let Some((source_id, name, sha256)) =
             configured.and_then(|c| bindable(&c.source_id, catalogues))
         else {
@@ -2458,6 +2518,7 @@ pub fn current_choice(catalogues: &ReauditCatalogues, platform: &str) -> Option<
         &|id| catalogues.resolve_in(&configured, id),
         &mut Vec::new(),
         None,
+        None,
     )
     .ok()?;
     Some((chosen.source_id, chosen.sha256))
@@ -3137,6 +3198,40 @@ fn screen_pool(
     Ok(screen)
 }
 
+/// For a trial of catalogues the person chose: each game none of them
+/// lists gets a re-check note per catalogue tried, so the selector can say
+/// it was tried. A note is an explanation, never a result.
+fn note_tried_not_listed(
+    database_path: &Path,
+    group: &ReauditGroup,
+    not_listed: &[(i64, PathBuf, PersistedLibraryDatIdentity)],
+    totals: &mut VerificationTotals,
+) {
+    if not_listed.is_empty() {
+        return;
+    }
+    let notes: Vec<(i64, PathBuf, String)> = not_listed
+        .iter()
+        .map(|(id, path, _)| (*id, path.clone(), TRIED_NOT_LISTED.to_string()))
+        .collect();
+    let saved = Database::open_existing(database_path).and_then(|mut db| {
+        for catalogue in &group.pool {
+            db.record_dat_recheck_attempts(&catalogue.source_id, None, &notes)?;
+        }
+        Ok(())
+    });
+    if let Err(error) = saved {
+        for (_, path, _) in not_listed {
+            totals.unchecked.push(VerificationExclusion {
+                path: path.clone(),
+                reason: format!(
+                    "That the chosen catalogues do not list it could not be noted: {error}"
+                ),
+            });
+        }
+    }
+}
+
 /// One set read against every catalogue of its system's set, settled per
 /// game ([`settle`]) and saved:
 /// - one identity the catalogues agree on: the ordinary verification is run
@@ -3420,6 +3515,12 @@ fn run_pool_set(
     totals.verified = verified.len();
     let verified_ids: Vec<i64> = verified.iter().copied().collect();
     let not_listed = if stopped { Vec::new() } else { not_listed };
+    let not_listed = if group.chosen_only {
+        note_tried_not_listed(database_path, group, &not_listed, &mut totals);
+        Vec::new()
+    } else {
+        not_listed
+    };
     if !not_listed.is_empty() || !verified_ids.is_empty() {
         match Database::open_existing(database_path).and_then(|mut db| {
             let written =

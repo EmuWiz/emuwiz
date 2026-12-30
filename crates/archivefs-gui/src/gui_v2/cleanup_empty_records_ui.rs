@@ -5,7 +5,8 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use archivefs_core::library_cleanup::empty_records::{EmptyGroup, EmptyRecords};
+use archivefs_core::library_cleanup::empty_records::{EmptyGroup, EmptyRecords, NotJudged};
+use archivefs_core::storage_state::StorageState;
 use eframe::egui;
 
 /// The folders ticked beforehand: those whose drive is known to be there.
@@ -26,6 +27,20 @@ fn group_line(group: &EmptyGroup) -> String {
         ""
     };
     format!("{}{removed}: {}", group.folder.display(), group.count())
+}
+
+/// Why the records of a folder have no tick.
+fn not_judged_line(group: &NotJudged) -> String {
+    let why = match group.state {
+        StorageState::Offline => "its storage is not connected",
+        StorageState::PermissionDenied => "its storage refused EmuWiz access",
+        _ => "its storage did not give an answer in time",
+    };
+    format!(
+        "{}, taken out of your settings: {} cannot be judged: {why}",
+        group.folder.display(),
+        group.count
+    )
 }
 
 /// What is known of the records of a folder.
@@ -107,6 +122,12 @@ pub(super) fn card(ui: &mut egui::Ui, offer: &EmptyRecords, chosen: &mut BTreeSe
                     });
             });
         }
+        for group in &offer.not_judged {
+            ui.add_enabled(
+                false,
+                egui::Checkbox::new(&mut false, not_judged_line(group)),
+            );
+        }
         for line in staying(offer) {
             ui.label(line);
         }
@@ -164,5 +185,28 @@ mod tests {
         let stay = staying(&offer);
         assert_eq!(stay.len(), 2);
         assert!(stay[0].starts_with("3 stay") && stay[1].starts_with("1 stay"));
+    }
+
+    #[test]
+    fn records_that_cannot_be_judged_say_why_and_are_never_ticked_or_counted() {
+        let away = NotJudged {
+            folder: "/games/old".into(),
+            state: StorageState::Offline,
+            count: 4,
+        };
+        assert!(
+            not_judged_line(&away).ends_with("4 cannot be judged: its storage is not connected")
+        );
+        let slow = NotJudged {
+            state: StorageState::TimedOut,
+            ..away.clone()
+        };
+        assert!(not_judged_line(&slow).ends_with("did not give an answer in time"));
+        let offer = EmptyRecords {
+            not_judged: vec![away.clone(), slow],
+            ..EmptyRecords::default()
+        };
+        assert!(ticked_first(&offer).is_empty());
+        assert_eq!(offer.count_in(&BTreeSet::from([away.folder])), 0);
     }
 }

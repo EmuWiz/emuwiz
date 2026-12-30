@@ -18,6 +18,7 @@ use crate::bounded_paths::PathGate;
 use crate::catalogue_health::SourceRootBinding;
 use crate::metadata_engine::ENGINE_DIRECTORY_NAME;
 use crate::metadata_engine::store::MetadataStore;
+use crate::storage_state::{StorageState, look_for_all};
 use crate::{Database, Result};
 
 /// So many paths are shown as examples of one group.
@@ -25,9 +26,6 @@ const EXAMPLES: usize = 5;
 
 /// A file's size and date, as far as the record has them.
 type SizeAndDate = (Option<u64>, Option<i64>);
-/// The names in a folder, as [`alike`] gives them; `Err(false)` when it is not there, `Err(true)` when
-/// nothing can be said.
-type Names = std::result::Result<HashSet<String>, bool>;
 
 /// One record a clean-up could retire once a person says so.
 #[derive(Debug, Clone)]
@@ -81,6 +79,34 @@ pub struct EmptyRecords {
     pub holds_something: usize,
     /// The drive did not answer, or it was not shown that the file has gone.
     pub not_shown: usize,
+    /// Records of folders taken out of the settings that cannot be judged now.
+    /// Shown, never offered: an unplugged drive and an unmounted collection
+    /// look exactly like deleted files.
+    pub not_judged: Vec<NotJudged>,
+}
+
+/// Old records of one folder whose storage gave no clear answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotJudged {
+    pub folder: PathBuf,
+    pub state: StorageState,
+    pub count: usize,
+}
+
+/// One line for each folder and each reason.
+pub(super) fn not_judged(found: impl Iterator<Item = (PathBuf, StorageState)>) -> Vec<NotJudged> {
+    let mut counts: BTreeMap<(PathBuf, &str), NotJudged> = BTreeMap::new();
+    for (folder, state) in found {
+        counts
+            .entry((folder.clone(), state.label()))
+            .or_insert(NotJudged {
+                folder,
+                state,
+                count: 0,
+            })
+            .count += 1;
+    }
+    counts.into_values().collect()
 }
 
 impl EmptyRecords {
@@ -162,22 +188,19 @@ pub(super) fn sort(
         let root = folder.clone();
         let paths: Vec<PathBuf> = candidates.iter().map(|c| c.path.clone()).collect();
         let had_binding = recorded.is_some();
-        let gone = gate
+        let removed = candidates.iter().any(|c| c.removed);
+        // Forget found every mount inside a folder of the settings present;
+        // of a folder taken out nobody looked at them.
+        let states = gate
             .ask_while_progressing(&folder, move |progress| {
-                let is_there = |recorded: &SourceRootBinding| {
-                    SourceRootBinding::inspect(&root).is_some_and(|now| now.same_storage(recorded))
-                };
-                if recorded
-                    .as_ref()
-                    .is_some_and(|recorded| !is_there(recorded))
-                {
-                    return Vec::new();
-                }
-                gone_from(&root, &paths, &mut || progress.tick())
+                look_for_all(&root, recorded.as_ref(), !removed, &paths, &mut || {
+                    progress.tick()
+                })
+                .states
             })
             .unwrap_or_default();
         let mut group = EmptyGroup {
-            removed: candidates.iter().any(|c| c.removed),
+            removed,
             drive_known: had_binding,
             folder,
             likely_elsewhere: 0,
@@ -185,9 +208,8 @@ pub(super) fn sort(
             examples: Vec::new(),
             ids: Vec::new(),
         };
-        let gone: HashSet<usize> = gone.into_iter().collect();
         for (at, candidate) in candidates.into_iter().enumerate() {
-            if !gone.contains(&at) {
+            if !states.get(at).is_some_and(|state| state.confirmed_gone()) {
                 out.not_shown += 1;
                 continue;
             }
@@ -217,84 +239,6 @@ pub(super) fn sort(
         }
     }
     Ok(out)
-}
-
-/// Which of `paths` (by position) are not there: the nearest folder above
-/// that is there was listed, on the drive of `root`, and does not name the
-/// rest. An empty `root` may be where a drive goes, and shows nothing.
-#[cfg(unix)]
-fn gone_from(root: &Path, paths: &[PathBuf], tick: &mut dyn FnMut()) -> Vec<usize> {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(top) = fs::symlink_metadata(root) else {
-        return Vec::new();
-    };
-    if !top.is_dir() || crate::bounded_paths::holds_nothing(root).unwrap_or(true) {
-        return Vec::new();
-    }
-    let mut known: HashMap<PathBuf, Names> = HashMap::new();
-    let mut out = Vec::new();
-    for (at, path) in paths.iter().enumerate() {
-        // A path that goes back up says nothing about this folder.
-        if path
-            .components()
-            .any(|part| part == std::path::Component::ParentDir)
-        {
-            continue;
-        }
-        let mut child = path.as_path();
-        while let Some(folder) = child.parent().filter(|folder| folder.starts_with(root)) {
-            tick();
-            if !known.contains_key(folder) {
-                let names = match fs::symlink_metadata(folder) {
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(false),
-                    Ok(meta) if meta.is_dir() && meta.dev() == top.dev() => {
-                        names_in(folder, tick).ok_or(true)
-                    }
-                    _ => Err(true),
-                };
-                known.insert(folder.to_path_buf(), names);
-            }
-            match &known[folder] {
-                Err(false) => child = folder,
-                Ok(names)
-                    if child
-                        .file_name()
-                        .is_some_and(|name| !names.contains(&alike(name))) =>
-                {
-                    out.push(at);
-                    break;
-                }
-                _ => break,
-            }
-        }
-    }
-    out
-}
-
-#[cfg(not(unix))]
-fn gone_from(_: &Path, _: &[PathBuf], _: &mut dyn FnMut()) -> Vec<usize> {
-    Vec::new()
-}
-
-/// A name as drives compare it that take upper and lower case, or two ways of
-/// writing an accent, for the same.
-fn alike(name: &OsStr) -> String {
-    use unicode_normalization::UnicodeNormalization;
-    name.to_string_lossy()
-        .nfc()
-        .collect::<String>()
-        .to_lowercase()
-}
-
-/// All the names in `folder`, or `None` when it was not read to the end.
-fn names_in(folder: &Path, tick: &mut dyn FnMut()) -> Option<HashSet<String>> {
-    fs::read_dir(folder)
-        .ok()?
-        .map(|entry| {
-            tick();
-            Some(alike(&entry.ok()?.file_name()))
-        })
-        .collect()
 }
 
 /// Folders beside the library that name files without keeping anything for

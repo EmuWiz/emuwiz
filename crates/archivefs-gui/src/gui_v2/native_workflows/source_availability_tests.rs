@@ -462,7 +462,7 @@ fn storage_that_does_not_answer_says_not_available_with_recheck_and_recovers() {
     let until = Instant::now() + Duration::from_secs(10);
     loop {
         let summary = project(&mut workflows, &context, &path);
-        assert_ne!(summary.headline, "Not available right now");
+        assert!(!refused(&summary.headline), "{}", summary.headline);
         if !evidence_untouched(&workflows) {
             break;
         }
@@ -520,7 +520,7 @@ fn storage_that_stops_after_a_good_answer_closes_the_card_and_starts_no_reader()
     // A reader elsewhere finds the mount no longer answers.
     MOUNT_STOPPED.set(true);
     let summary = project(&mut workflows, &context, &path);
-    assert_eq!(summary.headline, "Not available right now");
+    assert_eq!(summary.headline, "Check timed out, retrying");
     assert_eq!(
         summary.primary_action,
         Some(ReadinessAction::RecheckReadiness)
@@ -553,7 +553,7 @@ fn storage_that_stops_after_a_good_answer_closes_the_card_and_starts_no_reader()
     loop {
         let summary = project(&mut workflows, &context, &path);
         if summary.headline != "Checking the game's storage" {
-            assert_ne!(summary.headline, "Not available right now");
+            assert!(!refused(&summary.headline), "{}", summary.headline);
             break;
         }
         assert!(Instant::now() < until);
@@ -893,4 +893,24 @@ fn a_playstation_zip_press_leaves_a_waiting_one_time_xemu_choice() {
         workflows.app.emulator_readiness.launch_choices.once,
         Some(once)
     );
+}
+
+/// Whether `headline` is one of the card's refusals of Play (any storage
+/// answer that is not a usable file), so a recovered card is told apart
+/// from every one of them, not only from one wording.
+fn refused(headline: &str) -> bool {
+    use archivefs_core::source_availability::Availability;
+    [
+        Availability::AgedOut,
+        Availability::NotChecked,
+        Availability::Unavailable,
+        Availability::TimedOut,
+        Availability::Offline,
+        Availability::Denied,
+        Availability::Missing,
+    ]
+    .into_iter()
+    .any(|availability| {
+        launch_readiness_summary::source_availability::refusal(availability).0 == headline
+    })
 }
