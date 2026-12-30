@@ -333,11 +333,22 @@ pub(super) fn placed(journal_dir: &Path, operation: &str) -> BTreeSet<PathBuf> {
 
 fn copy_new(from: &Path, to: &Path) -> std::io::Result<()> {
     let partial = with_suffix(to, PASSING);
-    let mut out = std::fs::File::options()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&partial)?;
+    // Never through anything already there. Only the cut-short start of this
+    // very copy is cleared away.
+    let mut fresh = std::fs::File::options();
+    fresh.write(true).create_new(true);
+    let mut out = match fresh.open(&partial) {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let ours = std::fs::symlink_metadata(&partial)?.is_file()
+                && std::fs::read(from)?.starts_with(&std::fs::read(&partial)?);
+            if !ours {
+                return Err(error);
+            }
+            std::fs::remove_file(&partial)?;
+            fresh.open(&partial)?
+        }
+        opened => opened?,
+    };
     std::io::copy(&mut std::fs::File::open(from)?, &mut out)?;
     out.sync_all()?;
     rename_noreplace(&partial, to).map_err(std::io::Error::other)
@@ -488,9 +499,11 @@ pub fn repair(
     save(journal_dir, &plan)?;
     let report = carry_out(&plan);
     if report.failed.is_empty() {
+        // Settled first: cut short here, the next run resumes this repair and
+        // settles again.
+        settle::settle(journal_dir, &plan)?;
         plan.finished = true;
         save(journal_dir, &plan)?;
-        settle::settle(journal_dir, &plan)?;
     }
     Ok(report)
 }

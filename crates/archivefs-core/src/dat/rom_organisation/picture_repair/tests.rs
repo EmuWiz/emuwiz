@@ -197,3 +197,18 @@ fn a_second_repair_has_its_own_undo_and_an_unchanged_one_does_nothing() {
     assert_eq!(names(), ["b.png", "x.png"]);
     assert_eq!(placed(&journal, "two"), [covers.join("x.png")].into());
 }
+
+#[test]
+fn a_copy_never_writes_through_a_link_planted_at_its_partial_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = write(dir.path(), "a.png", "picture");
+    let victim = write(dir.path(), "victim", "keep me");
+    let to = dir.path().join("b.png");
+    std::os::unix::fs::symlink(&victim, with_suffix(&to, PASSING)).unwrap();
+    assert!(copy_new(&from, &to).is_err());
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+    std::fs::remove_file(with_suffix(&to, PASSING)).unwrap();
+    write(dir.path(), "b.png.repairing", "pic");
+    copy_new(&from, &to).unwrap();
+    assert_eq!(std::fs::read_to_string(&to).unwrap(), "picture");
+}

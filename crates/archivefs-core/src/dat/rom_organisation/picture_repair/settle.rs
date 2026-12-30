@@ -72,7 +72,10 @@ pub(super) fn settle(journal_dir: &Path, plan: &RepairPlan) -> Result<usize, Str
         std::fs::File::open(record_folder(journal_dir))
             .and_then(|folder| folder.sync_all())
             .map_err(fail)?;
-        std::fs::remove_file(file(journal_dir, &id, "pending")).map_err(fail)?;
+        match std::fs::remove_file(file(journal_dir, &id, "pending")) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(fail(error)),
+            _ => {}
+        }
         settled += 1;
     }
     Ok(settled)
