@@ -711,6 +711,11 @@ pub(super) struct App {
     environment_shown: u64,
     /// The next load is the start-up check's reload, not the person's.
     quiet_reload: bool,
+    /// After an interrupted swap was settled: 1 = the library reload is
+    /// asked for, 2 = it is running. When it ends the Rename preview is made
+    /// again, because one started earlier judged the names before the
+    /// settling.
+    swap_reload: u8,
     /// The load whose first rows are shown: its finish completes them in
     /// place instead of replacing the library a second time.
     first_rows_of: Option<u64>,
@@ -993,6 +998,7 @@ impl App {
             catalogue_verdicts_seen: crate::dat_catalogue_picker::startup_verdicts_generation(),
             environment_shown: 0,
             quiet_reload: false,
+            swap_reload: 0,
             first_rows_of: None,
             duplicates_after_checks: false,
             big_picture: None,
@@ -5085,6 +5091,7 @@ impl eframe::App for App {
         {
             self.send(0, Command::LoadRepairHistory);
             reasons.push("an interrupted swap of names was settled");
+            self.swap_reload = 1;
         }
         if self.load_job.is_none() && std::mem::take(&mut self.game_rename.reload_pending) {
             reasons.push("games renamed");
@@ -5152,6 +5159,16 @@ impl eframe::App for App {
             self.load(false);
         } else if self.library_reload_wanted {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
+        match self.swap_reload {
+            1 if self.load_job.is_some() => self.swap_reload = 2,
+            2 if self.load_job.is_none() => {
+                self.swap_reload = 0;
+                if self.rename_rule.has_preview() {
+                    self.start_rule_preview();
+                }
+            }
+            _ => {}
         }
         if reload_artwork {
             self.refresh_artwork_index();

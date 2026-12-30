@@ -451,6 +451,9 @@ fn undo_status_of(transaction: &RenameTransaction, source: Source) -> UndoStatus
 }
 
 fn summary_of(transaction: &RenameTransaction, source: Source) -> String {
+    let netted =
+        archivefs_core::dat::rom_organisation::swap_groups::netted_for_display(transaction);
+    let transaction = &*netted;
     let count = transaction.entries.len();
     match source {
         Source::Recompression => {
@@ -619,6 +622,9 @@ fn family_of(transaction: &RenameTransaction, source: Source) -> Family {
 }
 
 fn target_of(transaction: &RenameTransaction, source: Source) -> Option<String> {
+    let netted =
+        archivefs_core::dat::rom_organisation::swap_groups::netted_for_display(transaction);
+    let transaction = &*netted;
     let first = transaction.entries.first()?;
     Some(match source {
         Source::PlayingLibrary => transaction.source_scan_root.clone(),
@@ -742,6 +748,9 @@ fn advanced_of(
     transaction: &RenameTransaction,
     journal_dir: Option<&Path>,
 ) -> Vec<(String, String)> {
+    let netted =
+        archivefs_core::dat::rom_organisation::swap_groups::netted_for_display(transaction);
+    let transaction = &*netted;
     let mut rows = vec![
         ("Transaction ID".into(), transaction.transaction_id.clone()),
         (
@@ -1756,7 +1765,11 @@ fn identity_still_matches(expected: &ObjectIdentity, path: &Path) -> bool {
         && metadata.dev() == expected.dev
 }
 
-fn check_entry(entry: &TransactionEntry, blockers: &mut Vec<Blocker>) {
+fn check_entry(
+    entry: &TransactionEntry,
+    traded: &std::collections::HashSet<&Path>,
+    blockers: &mut Vec<Blocker>,
+) {
     let name = file_name(&entry.destination_path);
     match &entry.operation {
         TransactionOperation::RenameMove | TransactionOperation::ReplaceExisting { .. } => {
@@ -1778,7 +1791,10 @@ fn check_entry(entry: &TransactionEntry, blockers: &mut Vec<Blocker>) {
                 );
                 return;
             }
+            // In a swap of names the old name now holds another game of the
+            // same swap, which Undo moves back first.
             if matches!(entry.operation, TransactionOperation::RenameMove)
+                && !traded.contains(entry.source_path.as_path())
                 && std::fs::symlink_metadata(&entry.source_path).is_ok()
             {
                 blockers.push(Blocker::OriginalPathOccupied(file_name(&entry.source_path)));
@@ -1834,7 +1850,11 @@ const STAY_RENAMED: &str = "cannot be put back now and will stay renamed";
 pub(super) fn check_undo_safety(entry: &HistoryEntry) -> UndoPreview {
     use archivefs_core::dat::rom_organisation::game_rename::rename_group_of;
     // Undo itself starts with the numbers the drives have now.
-    let transaction = &*archivefs_core::dat::rename_apply::with_numbers_now(&entry.transaction);
+    // A ring of swapped names is shown as the renames it amounts to; Undo
+    // itself reads the journal as written and goes last step first.
+    let netted =
+        archivefs_core::dat::rom_organisation::swap_groups::netted_for_display(&entry.transaction);
+    let transaction = &*archivefs_core::dat::rename_apply::with_numbers_now(&netted);
     let mut blockers = Vec::new();
     let known_owned = transaction
         .unknown
@@ -1859,6 +1879,15 @@ pub(super) fn check_undo_safety(entry: &HistoryEntry) -> UndoPreview {
         ))),
         Ok(false) => {}
     }
+    let traded: std::collections::HashSet<&Path> = if matches!(netted, std::borrow::Cow::Owned(_)) {
+        transaction
+            .entries
+            .iter()
+            .map(|item| item.destination_path.as_path())
+            .collect()
+    } else {
+        Default::default()
+    };
     let mut checked = 0;
     for item in transaction
         .entries
@@ -1872,7 +1901,7 @@ pub(super) fn check_undo_safety(entry: &HistoryEntry) -> UndoPreview {
         })
         .take(MAX_EVIDENCE_ENTRIES)
     {
-        check_entry(item, &mut blockers);
+        check_entry(item, &traded, &mut blockers);
         checked += 1;
     }
     let applied = if entry.source == Source::DuplicateQuarantine {

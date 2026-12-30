@@ -126,6 +126,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         catalogue_verdicts_seen: 0,
         environment_shown: 0,
         quiet_reload: false,
+        swap_reload: 0,
         first_rows_of: None,
         duplicates_after_checks: false,
         big_picture: None,
@@ -12916,6 +12917,67 @@ mod history_page {
         assert_eq!(app.problem_summary.is_none(), true);
         assert_eq!(app.router.current, Route::Section(Section::History));
         let _ = route_before;
+    }
+
+    /// The shape DA VINCI saw in the window: three rings of three games are
+    /// twelve journal steps through three temporary names. History says nine
+    /// games, shows no temporary name, and the Undo preview says every game
+    /// goes back (its old name is held by another game of the same swap).
+    #[test]
+    fn a_swap_of_names_reads_as_its_games_and_the_undo_preview_puts_all_back() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut entries = Vec::new();
+        let group = serde_json::json!({"id": "g", "step": 1, "of": 1, "games": 9});
+        let stamp = |path: &std::path::Path, entry: &mut TransactionEntry| {
+            let meta = std::fs::metadata(path).unwrap();
+            entry.identity.size_bytes = meta.len();
+            entry.identity.modified_unix = meta.mtime();
+            entry.identity.ino = meta.ino();
+            entry.identity.dev = meta.dev();
+        };
+        for ring in 0..3 {
+            let name = |n: u32| dir.path().join(format!("R{ring} [a{n}].nes"));
+            let tmp = dir.path().join(format!("R{ring} [a] (swapping).nes"));
+            // After the rings: the file that was n1 is now n2, n2 is n3, n3 is n1.
+            for n in 1..=3 {
+                std::fs::write(name(n), format!("{ring} {n}")).unwrap();
+            }
+            let step =
+                |from: std::path::PathBuf, to: std::path::PathBuf, holds: std::path::PathBuf| {
+                    let mut entry = item(
+                        &from.to_string_lossy(),
+                        &to.to_string_lossy(),
+                        EntryState::Applied,
+                    );
+                    stamp(&holds, &mut entry);
+                    entry.unknown.insert(
+                        archivefs_core::dat::rom_organisation::game_rename::RENAME_GROUP_KEY.into(),
+                        group.clone(),
+                    );
+                    entry
+                };
+            entries.push(step(name(1), tmp.clone(), name(2)));
+            entries.push(step(name(3), name(1), name(1)));
+            entries.push(step(name(2), name(3), name(3)));
+            entries.push(step(tmp, name(2), name(2)));
+        }
+        let mut app = app_with(vec![tx("swap", TransactionState::Applied, entries)]);
+        let _ = page_text(&mut app);
+        let model = app.history_view.entries[0].clone();
+        assert!(model.summary.contains("9 "), "{}", model.summary);
+        let said = format!("{} {:?}", model.summary, model.target);
+        assert!(!said.contains("swapping"), "{said}");
+        let preview = crate::gui_v2::history_view::check_undo_safety(&model);
+        assert!(preview.blockers.is_empty(), "{:?}", preview.blockers);
+        assert!(
+            !preview
+                .warnings
+                .iter()
+                .any(|w| w.contains("cannot be put back")),
+            "{:?}",
+            preview.warnings
+        );
     }
 
     #[test]
