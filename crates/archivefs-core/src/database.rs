@@ -8114,10 +8114,10 @@ impl Database {
             .map_err(|error| db_error("failed to prepare the path lookup by id", error))?;
         let mut paths = Vec::with_capacity(ids.len());
         for id in ids {
-            let found: Option<Vec<u8>> = stmt
-                .query_row(params![id], |row| row.get(0))
-                .optional()
-                .map_err(|error| db_error("failed to read a path by id", error))?;
+            let found: Option<Vec<u8>> =
+                stmt.query_row(params![id], |row| row.get(0))
+                    .optional()
+                    .map_err(|error| db_error("failed to read a path by id", error))?;
             if let Some(bytes) = found {
                 paths.push(PathBuf::from(std::ffi::OsString::from_vec(bytes)));
             }
