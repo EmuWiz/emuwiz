@@ -65,6 +65,7 @@ fn pass_backing_up(
             busy,
             include_remote: false,
             include_local_archives: true,
+            planning_stop: None,
         },
         limits,
         cancel,
@@ -210,6 +211,7 @@ fn pass_reusing(
             busy,
             include_remote: false,
             include_local_archives: true,
+            planning_stop: None,
         },
         limits,
         &AtomicBool::new(false),
@@ -312,6 +314,150 @@ fn a_pass_after_a_count_does_not_plan_again() {
     let one = configured.keys().next().unwrap().clone();
     configured.remove(&one);
     assert!(AutoPassPlans::from_count(&f.db, &configured, planned, &never).is_none());
+}
+
+/// Other work beginning while a pass plans (the window raises `cancel`)
+/// no longer throws the plan away: planning finishes, nothing is read, the
+/// plan is kept, and the next pass reads from it without planning again
+/// (the owner's r10 log: 168 passes, each planning the whole library for
+/// about 71 s). Only the person's own stop ends planning.
+#[test]
+fn a_pass_stopped_by_other_work_while_planning_resumes_without_planning_again() {
+    use std::sync::atomic::AtomicUsize;
+    let f = world();
+    f.sized();
+    let registry = f.registry();
+    let inputs = inputs_for(&registry, &f);
+    let configured = crate::dat::configured_catalogues::configured_catalogues(inputs);
+    let lookups = AtomicUsize::new(0);
+    let cancel = AtomicBool::new(false);
+    let person_stop = AtomicBool::new(false);
+    let run = |plans: &mut Option<AutoPassPlans>, during_planning: bool| {
+        run_background_pass_reusing(
+            &f.db,
+            &AutoPassInputs {
+                configured: &configured,
+                for_platform: &|platform| {
+                    lookups.fetch_add(1, Ordering::Relaxed);
+                    if during_planning {
+                        // Other work begins while the pass plans.
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                    crate::dat::catalogue_selection::resolve_catalogue_for_platform(
+                        platform, inputs,
+                    )
+                },
+                resolve: &|id| {
+                    crate::dat::configured_catalogues::resolve_configured_catalogue(id, inputs)
+                },
+                trusted: &TrustedRoots::none(),
+                gate: &|| Ok(()),
+                make_backup: &real_backup,
+                busy: &|| false,
+                include_remote: false,
+                include_local_archives: true,
+                planning_stop: Some(&person_stop),
+            },
+            limits(100, 2),
+            &cancel,
+            &|_| {},
+            plans,
+        )
+        .unwrap()
+    };
+    let before = rows(&f);
+    let mut plans = None;
+    let stopped = run(&mut plans, true);
+    assert_eq!(stopped.held, Some(AutoPassHeld::Cancelled), "{stopped:#?}");
+    assert_eq!(stopped.read(), 0);
+    assert_eq!(rows(&f), before, "nothing read or saved");
+    assert!(stopped.plan_kept && plans.is_some(), "the plan is kept");
+    assert!(stopped.end_line.contains("stopped"), "{}", stopped.end_line);
+    let planned = lookups.load(Ordering::Relaxed);
+    assert!(planned > 0);
+
+    cancel.store(false, Ordering::Relaxed);
+    let resumed = run(&mut plans, false);
+    assert_eq!(
+        lookups.load(Ordering::Relaxed),
+        planned,
+        "not planned again"
+    );
+    assert!(resumed.read() > 0, "{resumed:#?}");
+    let g = world();
+    while pass(&g, limits(100, 2)).more_to_do() {}
+    assert_eq!(rows(&f), rows(&g), "the same end as a pass that planned");
+}
+
+/// A kept game whose file was renamed or moved since is taken out before
+/// anything is read: never read at a dead path, never called missing.
+#[test]
+fn a_kept_plan_drops_a_game_that_moved_without_reading_it() {
+    use std::sync::atomic::AtomicUsize;
+    let f = world();
+    let lookups = AtomicUsize::new(0);
+    let mut plans = None;
+    let first = pass_reusing(&f, limits(1, 1), &|| false, &mut plans, &lookups);
+    assert!(first.plan_kept, "{first:#?}");
+    let kept = plans.as_ref().unwrap().games();
+    // Rename every remaining game's file away from where the plan says.
+    let conn = rusqlite::Connection::open(&f.db).unwrap();
+    let mut moved = 0;
+    for (path,) in conn
+        .prepare("SELECT absolute_path_cached FROM archives")
+        .unwrap()
+        .query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?,)))
+        .unwrap()
+        .map(Result::unwrap)
+    {
+        let path = PathBuf::from(String::from_utf8(path).unwrap());
+        if path.exists() && std::fs::rename(&path, path.with_extension("moved")).is_ok() {
+            moved += 1;
+        }
+    }
+    assert!(moved > 0 && kept > 0);
+    let next = pass_reusing(&f, limits(100, 1), &|| false, &mut plans, &lookups);
+    assert_eq!(next.read(), 0, "nothing read at a dead path: {next:#?}");
+    assert!(plans.is_none(), "every kept game moved");
+}
+
+/// Every pass says how it ended, also when held before planning.
+#[test]
+fn a_held_pass_logs_how_it_ended() {
+    let f = world();
+    let busy = pass_with(
+        &f,
+        limits(100, 2),
+        &AtomicBool::new(false),
+        &|| Ok(()),
+        &|| true,
+        &|_| {},
+    );
+    assert!(
+        busy.end_line
+            .starts_with("pass: ended before planning: held: other library work"),
+        "{}",
+        busy.end_line
+    );
+    let gate = pass_with(
+        &f,
+        limits(100, 2),
+        &AtomicBool::new(false),
+        &|| Err("a rename is running".into()),
+        &|| false,
+        &|_| {},
+    );
+    assert!(
+        gate.end_line.contains("a rename is running"),
+        "{}",
+        gate.end_line
+    );
+    let done = pass(&f, limits(100, 2));
+    assert!(
+        done.end_line.contains("finished; read "),
+        "{}",
+        done.end_line
+    );
 }
 
 #[test]
@@ -1003,6 +1149,7 @@ fn a_pause_while_getting_ready_stops_there_and_resume_does_the_whole_work() {
             busy: &|| false,
             include_remote: false,
             include_local_archives: true,
+            planning_stop: None,
         },
         limits(100, 100),
         &cancel,

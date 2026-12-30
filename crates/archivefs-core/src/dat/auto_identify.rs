@@ -92,6 +92,12 @@ pub struct AutoPassInputs<'a> {
     /// in local archive collections: archive mounts proven to serve archives
     /// on local storage, and answering. Off, they wait like remote games.
     pub include_local_archives: bool,
+    /// What stops PLANNING, when not `cancel`: the person's own stop. Other
+    /// work beginning raises `cancel` only; planning (reading the library
+    /// database and file details, at low priority) then finishes, the pass
+    /// reads nothing, and the plan is kept for the next pass, so the next
+    /// pass does not plan the whole library again.
+    pub planning_stop: Option<&'a AtomicBool>,
 }
 
 /// Which half of a pass is running.
@@ -147,6 +153,9 @@ pub struct AutoPassReport {
     /// An update of the catalogues arrived during the pass: what it planned
     /// is out of date, so the next pass plans afresh (set by the caller).
     pub catalogues_changed: bool,
+    /// The line logged when the pass ended: why, what it read and settled,
+    /// and whether its plan was kept.
+    pub end_line: String,
 }
 
 impl AutoPassReport {
@@ -266,6 +275,64 @@ impl AutoPassPlans {
         })
     }
 
+    /// Takes out the games whose sets a stopped pass saved.
+    fn without_finished(mut self, finished: &std::collections::HashSet<(String, i64)>) -> Self {
+        for group in &mut self.recheck.groups {
+            let source = group.source_id.clone();
+            group
+                .items
+                .retain(|item| !finished.contains(&(source.clone(), item.archive_id)));
+        }
+        self.recheck.groups.retain(|group| !group.items.is_empty());
+        let matched: std::collections::HashSet<i64> = finished.iter().map(|(_, id)| *id).collect();
+        for group in &mut self.first.plan.groups {
+            group
+                .items
+                .retain(|item| !matched.contains(&item.archive_id));
+        }
+        self.first
+            .plan
+            .groups
+            .retain(|group| !group.items.is_empty());
+        self.first.retry.retain(|id| !matched.contains(id));
+        self
+    }
+
+    /// Takes out kept games whose file is not where the plan says any more
+    /// (renamed, moved, or its storage away): one bounded look each, nothing
+    /// read. Such a game is never read at a dead path or called missing
+    /// here; the next fresh plan finds it where it is now.
+    fn without_moved(mut self) -> Self {
+        let gate = crate::bounded_paths::PathGate::new();
+        let mut there = |path: &Path| {
+            let owned = path.to_path_buf();
+            matches!(
+                gate.ask(path, move || std::fs::symlink_metadata(&owned).is_ok()),
+                Some(true)
+            )
+        };
+        for group in &mut self.recheck.groups {
+            group.items.retain(|item| there(&item.path));
+        }
+        self.recheck.groups.retain(|group| !group.items.is_empty());
+        let mut gone = std::collections::HashSet::new();
+        for group in &mut self.first.plan.groups {
+            group.items.retain(|item| {
+                let keep = there(&item.path);
+                if !keep {
+                    gone.insert(item.archive_id);
+                }
+                keep
+            });
+        }
+        self.first
+            .plan
+            .groups
+            .retain(|group| !group.items.is_empty());
+        self.first.retry.retain(|id| !gone.contains(id));
+        self
+    }
+
     /// Games still to read.
     pub fn games(&self) -> usize {
         self.recheck.games() + self.first.plan.games()
@@ -309,6 +376,7 @@ fn plan_run(
     inputs: &AutoPassInputs<'_>,
     cancel: &AtomicBool,
 ) -> Result<AutoPassPlans, String> {
+    let cancel = inputs.planning_stop.unwrap_or(cancel);
     AutoPassPlans::with_first(database_path, inputs.configured, cancel, || {
         plan_first_matching_in(
             database_path,
@@ -354,23 +422,37 @@ pub fn run_background_pass_reusing(
 ) -> Result<AutoPassReport, String> {
     let mut report = AutoPassReport::default();
     if let Some(why) = held(database_path, inputs, cancel) {
+        // Nothing planned or read: a kept plan stays kept.
         report.held = Some(why);
+        report.plan_kept = plans.is_some();
+        log_end(&mut report, "before planning");
         return Ok(report);
     }
+    let reused = plans.is_some();
     let all = match plans.take() {
-        Some(kept) => kept,
+        Some(kept) => kept.without_moved(),
         None => match plan_run(database_path, inputs, cancel) {
             Ok(planned) => planned,
-            // Paused while getting ready: nothing was read or saved, and the
-            // next pass plans afresh.
-            Err(_) if cancel.load(Ordering::Relaxed) => {
+            // Stopped by the person while getting ready: nothing was read or
+            // saved, and the next pass plans afresh.
+            Err(_)
+                if inputs
+                    .planning_stop
+                    .unwrap_or(cancel)
+                    .load(Ordering::Relaxed) =>
+            {
                 report.held = Some(AutoPassHeld::Cancelled);
+                log_end(&mut report, "while planning");
                 return Ok(report);
             }
             Err(error) => return Err(error),
         },
     };
-    crate::phase_log::mark("pass: plans ready (the games to read are chosen)");
+    crate::phase_log::mark(if reused {
+        "pass: plans kept from the last pass, games moved since taken out"
+    } else {
+        "pass: plans ready (the games to read are chosen)"
+    });
     report.settled_before = all.settled_before;
     report.retry_later = all.retry_later;
     log::info!(
@@ -385,59 +467,93 @@ pub fn run_background_pass_reusing(
         .truncated(limits.games_per_pass.saturating_sub(recheck.games()));
     report.left_for_later = left_out(&recheck) + first.left_out();
     if recheck.games() + first.plan.games() == 0 {
+        log_end(&mut report, "nothing to read");
         return Ok(report);
     }
-    match ensure_first_run_backup(database_path, inputs.make_backup) {
-        Ok(taken) => report.backup_taken = taken,
-        Err(why) => {
-            // Nothing was read: the plans still hold.
-            *plans = Some(all);
-            report.held = Some(if cancel.load(Ordering::Relaxed) {
-                // Stopped during the copy, which is removed and not recorded.
-                AutoPassHeld::Cancelled
-            } else {
-                why
-            });
-            return Ok(report);
-        }
-    }
-
-    if recheck.games() > 0 {
-        progress(AutoPassProgress::Phase {
-            phase: AutoPhase::Recheck,
-            games: recheck.games(),
-        });
-        let (run, why) = guarded(database_path, &recheck, inputs, limits, cancel, progress);
-        report.recheck = Some(run?);
-        if why.is_some() {
-            report.held = why;
-            return Ok(report);
-        }
-    }
-    if first.plan.games() > 0 {
+    'reading: {
+        // Other work began while planning: read nothing now, keep the plan.
         if let Some(why) = held(database_path, inputs, cancel) {
             report.held = Some(why);
-            return Ok(report);
+            break 'reading;
         }
-        progress(AutoPassProgress::Phase {
-            phase: AutoPhase::FirstMatch,
-            games: first.plan.games(),
-        });
-        let (run, why) = guarded(database_path, &first.plan, inputs, limits, cancel, progress);
-        report.first_match = Some(run?);
-        report.held = why;
-    }
-    if report.held.is_none()
-        && report.left_for_later > 0
-        && report.reports().all(|r| r.stopped.is_none())
-    {
-        let rest = all.without(&recheck, &first.plan);
-        if rest.games() > 0 {
-            report.plan_kept = true;
-            *plans = Some(rest);
+        match ensure_first_run_backup(database_path, inputs.make_backup) {
+            Ok(taken) => report.backup_taken = taken,
+            Err(why) => {
+                report.held = Some(if cancel.load(Ordering::Relaxed) {
+                    // Stopped during the copy, which is removed and not recorded.
+                    AutoPassHeld::Cancelled
+                } else {
+                    why
+                });
+                break 'reading;
+            }
+        }
+        if recheck.games() > 0 {
+            progress(AutoPassProgress::Phase {
+                phase: AutoPhase::Recheck,
+                games: recheck.games(),
+            });
+            let (run, why) = guarded(database_path, &recheck, inputs, limits, cancel, progress);
+            report.recheck = Some(run?);
+            if why.is_some() {
+                report.held = why;
+                break 'reading;
+            }
+        }
+        if first.plan.games() > 0 {
+            if let Some(why) = held(database_path, inputs, cancel) {
+                report.held = Some(why);
+                break 'reading;
+            }
+            progress(AutoPassProgress::Phase {
+                phase: AutoPhase::FirstMatch,
+                games: first.plan.games(),
+            });
+            let (run, why) = guarded(database_path, &first.plan, inputs, limits, cancel, progress);
+            report.first_match = Some(run?);
+            report.held = why;
         }
     }
+    // What is left is kept for the next pass, held or not: a pass stopped by
+    // other work resumes where it stopped instead of planning again. Sets
+    // already saved are taken out; when the pass finished its sets, every
+    // game it planned is.
+    let finished_all = report.held.is_none() && report.reports().all(|r| r.stopped.is_none());
+    let rest = if finished_all {
+        all.without(&recheck, &first.plan)
+    } else {
+        let finished: std::collections::HashSet<(String, i64)> = report
+            .reports()
+            .flat_map(|r| r.finished.iter().cloned())
+            .collect();
+        all.without_finished(&finished)
+    };
+    if rest.games() > 0 {
+        report.plan_kept = true;
+        *plans = Some(rest);
+    }
+    log_end(&mut report, "after reading");
     Ok(report)
+}
+
+/// One line for how a pass ended: why it stopped, what it read and
+/// settled, and whether its plan was kept.
+fn log_end(report: &mut AutoPassReport, when: &str) {
+    let ended = match &report.held {
+        None => "finished".to_string(),
+        Some(AutoPassHeld::Gate(why)) => format!("held by the journal writer ({why})"),
+        Some(AutoPassHeld::Busy) => "held: other library work".to_string(),
+        Some(AutoPassHeld::Cancelled) => "stopped".to_string(),
+        Some(AutoPassHeld::Backup(why)) => format!("held: library backup ({why})"),
+    };
+    report.end_line = format!(
+        "pass: ended {when}: {ended}; read {}, verified {}, settled before {}, plan kept {}",
+        report.read(),
+        report.verified(),
+        report.settled_before,
+        report.plan_kept
+    );
+    log::info!("{}", report.end_line);
 }
 
 /// The `purpose` of the backup taken before the first automatic pass.

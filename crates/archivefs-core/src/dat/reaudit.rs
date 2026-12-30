@@ -1713,6 +1713,9 @@ pub struct ReauditReport {
     pub contradictions: Vec<ReauditContradiction>,
     /// Planned games the run never reached because it stopped.
     pub not_reached: usize,
+    /// (catalogue, game) of every set whose results were saved: what a
+    /// stopped run need not read again.
+    pub finished: Vec<(String, i64)>,
     pub stopped: Option<ReauditStop>,
     /// The one disc-order refresh after the last saved set.
     pub disc_order: Option<Result<crate::DatDiscOrderOutcome, String>>,
@@ -3724,6 +3727,9 @@ fn run_locked(
                 report.ambiguous += totals.ambiguous;
                 report.saved += totals.saved;
                 report.sets_saved += 1;
+                report
+                    .finished
+                    .extend(set.iter().map(|item| (group.source_id.clone(), item.archive_id)));
                 for finding in &totals.findings {
                     if let Some(item) = by_path.get(finding.path.as_path())
                         && item.saved_verdict == "verified_single_match"

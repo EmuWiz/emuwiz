@@ -172,6 +172,9 @@ pub(super) struct State {
     /// Told to the worker every frame; the core pass reads it between sets
     /// and from its watcher while a set is read.
     others_busy: Arc<AtomicBool>,
+    /// The person's own stop for the running pass: the only thing that stops
+    /// its planning (other work only keeps it from reading).
+    person_stop: Arc<AtomicBool>,
     /// What the passes of this run still have to read, so that a run of many
     /// passes plans once. Dropped whenever the library is read again for any
     /// other reason than this run's own results.
@@ -291,6 +294,7 @@ impl Default for State {
             receiver: None,
             cancel: None,
             others_busy: Arc::new(AtomicBool::new(false)),
+            person_stop: Arc::default(),
             plans: Arc::default(),
             set_saved: false,
             results_moved: Arc::new(AtomicBool::new(false)),
@@ -598,6 +602,12 @@ impl State {
         }
     }
 
+    /// A fresh "the person stopped it" flag for the pass about to start.
+    pub(super) fn person_stop_for_pass(&mut self) -> Arc<AtomicBool> {
+        self.person_stop = Arc::default();
+        self.person_stop.clone()
+    }
+
     /// The plans kept for the next pass, shared with its worker.
     pub(super) fn plans(&self) -> Arc<Mutex<KeptPlans>> {
         self.plans.clone()
@@ -645,6 +655,7 @@ impl State {
     /// saved) and starts no other until EmuWiz is opened again.
     pub(super) fn stop_for_session(&mut self) {
         self.stopped_for_session = true;
+        self.person_stop.store(true, Ordering::Relaxed);
         self.request_stop();
         if let Some(cancel) = &self.counts_cancel {
             cancel.store(true, Ordering::Relaxed);
@@ -1850,6 +1861,7 @@ fn production_pass(
     others: &AtomicBool,
     progress: &dyn Fn(AutoPassProgress),
     plans: &Mutex<KeptPlans>,
+    person_stop: &AtomicBool,
     include_remote: bool,
     include_local_archives: bool,
 ) -> Result<AutoPassReport, String> {
@@ -1900,6 +1912,7 @@ fn production_pass(
             busy: &|| others.load(Ordering::Relaxed),
             include_remote,
             include_local_archives,
+            planning_stop: Some(person_stop),
         },
         AutoPassLimits::default(),
         cancel,
@@ -2172,6 +2185,7 @@ impl super::App {
         // Tests never read the person's library: they start passes explicitly.
         if self.auto_identify.tick(now, frame) && !cfg!(test) {
             let plans = self.auto_identify.plans();
+            let person_stop = self.auto_identify.person_stop_for_pass();
             let include_remote = self.auto_identify.include_remote;
             let include_local_archives = self.auto_identify.include_local_archives;
             self.auto_identify
@@ -2181,6 +2195,7 @@ impl super::App {
                         others,
                         progress,
                         &plans,
+                        &person_stop,
                         include_remote,
                         include_local_archives,
                     )
