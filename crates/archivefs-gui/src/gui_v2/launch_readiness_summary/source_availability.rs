@@ -57,6 +57,8 @@ pub(crate) struct SourceCheck {
     generation: u64,
     /// The answer and when its probe finished.
     result: Option<(ProbeResult, Instant)>,
+    /// When to ask again by itself while the answer is temporary.
+    backoff: archivefs_core::storage_state::Backoff,
     /// The generation a worker is out for.
     in_flight: Option<u64>,
     /// The mount that worker is asking.
@@ -120,6 +122,7 @@ impl SourceCheck {
             storage: Storage::Local,
             generation: 0,
             result: None,
+            backoff: Default::default(),
             in_flight: None,
             in_flight_mount: None,
             mount_of: |_| None,
@@ -166,7 +169,8 @@ impl SourceCheck {
             result => {
                 *result = Some((
                     ProbeResult {
-                        availability: Availability::Unavailable,
+                        // No answer in time: never proof the file is gone.
+                        availability: Availability::TimedOut,
                         storage: self.storage,
                         elapsed: Duration::ZERO,
                         bytes_read: 0,
@@ -209,6 +213,8 @@ impl SourceCheck {
                 self.in_flight = None;
             }
             if generation == self.generation {
+                let now = self.state_of(&result);
+                self.backoff = self.backoff.after(now);
                 self.result = Some((result, finished));
             }
         }
@@ -226,10 +232,28 @@ impl SourceCheck {
         if self.path.as_deref() != Some(path) {
             self.generation += 1;
             self.result = None;
+            self.backoff = Default::default();
             // Asked again by the next look at this game, if it wants one.
             self.queued = None;
             self.storage = (self.classify)(path);
             self.path = Some(path.to_path_buf());
+        }
+    }
+
+    /// Where the file stands in the owner's eight states.
+    fn state_of(&self, result: &ProbeResult) -> archivefs_core::storage_state::StorageState {
+        let local = self
+            .path
+            .as_deref()
+            .is_some_and(archivefs_core::storage_state::in_local_archive_collection);
+        archivefs_core::storage_state::StorageState::from_probe(result, local)
+    }
+
+    /// The card's answer in the owner's eight states: Checking while asked.
+    pub(crate) fn storage_state(&self) -> archivefs_core::storage_state::StorageState {
+        match &self.result {
+            Some((result, _)) => self.state_of(result),
+            None => archivefs_core::storage_state::StorageState::Checking,
         }
     }
 
@@ -295,6 +319,19 @@ impl SourceCheck {
         }
         self.note_mount();
         match (&self.result, repaint) {
+            // A temporary answer is asked again by itself after the
+            // backoff, and shown as it is meanwhile; the page is woken
+            // for it, as nothing else would.
+            (Some((result, at)), Some(repaint)) if self.state_of(result).temporary() => {
+                let result = result.clone();
+                let left = self.backoff.wait().saturating_sub(at.elapsed());
+                if left.is_zero() {
+                    self.start(repaint);
+                } else {
+                    repaint.request_repaint_after(left);
+                }
+                Answer::Known(result)
+            }
             (Some((result, _)), _) => Answer::Known(result.clone()),
             (None, Some(repaint)) => {
                 self.start(repaint);
@@ -344,6 +381,7 @@ impl SourceCheck {
     pub(crate) fn forget(&mut self) {
         self.generation += 1;
         self.result = None;
+        self.backoff = Default::default();
         if self.shared
             && let Some(path) = &self.path
         {
@@ -397,10 +435,25 @@ pub(crate) fn refusal(availability: Availability) -> (&'static str, &'static str
             "Storage not checked yet",
             "EmuWiz did not check this game's storage this time: earlier checks are still waiting for storage that stopped answering, and no more are started until they end. Games on other storage are checked as usual. Nothing was started or changed. Recheck readiness in a little while.",
         ),
-        _ => (
-            "Not available right now",
-            "This game's storage did not answer, or the file is not there right now. Check that the storage is connected, then Recheck readiness to try again. Nothing was changed.",
+        Availability::TimedOut | Availability::Unavailable => (
+            "Check timed out, retrying",
+            "This game's storage did not answer in time; the drive may be busy with other work. That does not mean the file is missing or damaged. EmuWiz tries again by itself, or Check again now. Nothing was changed.",
         ),
+        Availability::Offline => (
+            "Collection offline",
+            "The drive or collection that holds this game is not connected or not mounted. Connect it and the game comes back by itself. Nothing was changed.",
+        ),
+        Availability::Denied => (
+            "Permission denied",
+            "The storage refused EmuWiz access to this game's file. Check its permissions, then Check again. Nothing was changed.",
+        ),
+        Availability::Missing => (
+            "The game file is missing",
+            "The game's folder answered, and the file is not in it: it was moved or deleted. Nothing was changed.",
+        ),
+        Availability::Available | Availability::Slow => {
+            ("Available", "The game's storage answered.")
+        }
     }
 }
 
