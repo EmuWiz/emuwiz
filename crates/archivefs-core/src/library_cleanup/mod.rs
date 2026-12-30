@@ -242,6 +242,59 @@ pub struct CleanupProgress {
     pub step: &'static str,
 }
 
+/// Follows a long look: says what it is doing and how far it is, ends it when
+/// the person stops it, and remembers how long each step took.
+pub(crate) struct Follow<'a> {
+    cancel: &'a AtomicBool,
+    say: &'a dyn Fn(CleanupProgress),
+    now: std::cell::Cell<Option<(&'static str, std::time::Instant)>>,
+    took: std::cell::RefCell<Vec<(&'static str, u128)>>,
+}
+
+impl<'a> Follow<'a> {
+    pub(crate) fn new(cancel: &'a AtomicBool, say: &'a dyn Fn(CleanupProgress)) -> Self {
+        Self {
+            cancel,
+            say,
+            now: std::cell::Cell::new(None),
+            took: std::cell::RefCell::default(),
+        }
+    }
+
+    pub(crate) fn at(&self, step: &'static str, done: usize, total: usize) -> Result<()> {
+        if self.cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(ArchiveFsError::Config(
+                "Stopped. Nothing was changed.".into(),
+            ));
+        }
+        if self.now.get().is_none_or(|(before, _)| before != step) {
+            self.end_step();
+            self.now.set(Some((step, std::time::Instant::now())));
+        }
+        (self.say)(CleanupProgress { done, total, step });
+        Ok(())
+    }
+
+    fn end_step(&self) {
+        if let Some((step, since)) = self.now.take() {
+            self.took
+                .borrow_mut()
+                .push((step, since.elapsed().as_millis()));
+        }
+    }
+
+    /// Each step with how long it took, for the log.
+    pub(crate) fn times(&self) -> String {
+        self.end_step();
+        self.took
+            .borrow()
+            .iter()
+            .map(|(step, ms)| format!("{step} {ms} ms"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CleanupReceipt {
     pub path: PathBuf,
@@ -547,7 +600,8 @@ fn pairs_among(
                 .into(),
         ));
     }
-    let looked = classified(db, gate, only)?;
+    let never = AtomicBool::new(false);
+    let looked = classified(db, gate, only, &Follow::new(&never, &|_| {}))?;
     let by_id: std::collections::HashMap<i64, &relocation::Row> =
         looked.rows.iter().map(|row| (row.id, row)).collect();
     let wanted_checked = group == CleanupGroup::RelocatedClear;
@@ -584,7 +638,13 @@ struct Classified {
 }
 
 /// Every match among the records (or the given ones), proven or probable.
-fn classified(db: &Database, gate: &PathGate, only: Option<&[i64]>) -> Result<Classified> {
+fn classified(
+    db: &Database,
+    gate: &PathGate,
+    only: Option<&[i64]>,
+    follow: &Follow,
+) -> Result<Classified> {
+    follow.at("Reading your library's records", 0, 0)?;
     let (rows, active, roots) = match only {
         None => relocation::load_rows(db)?,
         Some(ids) => relocation::load_rows_by_id(db, ids)?,
@@ -596,11 +656,14 @@ fn classified(db: &Database, gate: &PathGate, only: Option<&[i64]>) -> Result<Cl
         &renames,
         &crate::catalogue_supersession::recorded_files(db.path()),
     );
+    follow.at("Following EmuWiz's rename history", 0, 0)?;
     recorded_files::add_proven(db, gate, &rows, &active, &roots, &mut found)?;
+    follow.at("Comparing the checksums RomM read", 0, 0)?;
     romm_checksums::add_proven(db, &rows, &active, &mut found)?;
     drop_unproven_removed(&mut found, &rows, &active, &roots, gate);
     let by_id: std::collections::HashMap<i64, &relocation::Row> =
         rows.iter().map(|row| (row.id, row)).collect();
+    follow.at("Looking whether the drives are there", 0, 0)?;
     // A pair with either side on storage that is away is never offered.
     let away: Vec<PathBuf> = crate::catalogue_health::storage_findings(db, gate)?
         .into_iter()

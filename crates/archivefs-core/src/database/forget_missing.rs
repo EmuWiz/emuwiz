@@ -41,7 +41,7 @@ use super::catalogue_health::{assert_missing_authority, latest_actual_attempt};
 use super::{ArchiveFsError, Database, Result, db_error, now_utc_string};
 use crate::catalogue_health::{
     BoundRoot, CatalogueHealth, ScanCoverageState, SourceHealthState, SourceRootBinding,
-    observe_owned, preview_catalogue_health, source_root_identity,
+    observe_owned, preview_catalogue_health_told, source_root_identity,
 };
 use crate::emulator_environment::FsProbe;
 
@@ -260,6 +260,19 @@ impl ForgetMissingPlan {
         })
     }
 
+    /// This plan for `ids` only, all of them chosen in it: the same records,
+    /// judged the same, without looking at everything again. Applying it looks
+    /// again, and refuses when any of them would now be judged otherwise.
+    pub(crate) fn narrowed(mut self, ids: &[i64]) -> Self {
+        let ids: BTreeSet<i64> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.selection.as_ref().is_none_or(|all| all.contains(id)))
+            .collect();
+        self.selection = Some(ids);
+        self
+    }
+
     /// The archive ids this plan was narrowed to, when it was.
     pub fn selection(&self) -> Option<&BTreeSet<i64>> {
         self.selection.as_ref()
@@ -327,7 +340,10 @@ pub struct ForgetMissingResult {
     pub forgotten: usize,
     pub archive_ids: Vec<i64>,
     pub removed: RelatedRows,
-    /// `None` when there was nothing to forget.
+    /// Records left in the library because their storage gave no clear answer
+    /// (a timeout, a read error, no permission) at the last look.
+    pub not_checked: Vec<i64>,
+    /// `None` when nothing was forgotten.
     pub receipt_path: Option<PathBuf>,
 }
 
@@ -468,6 +484,7 @@ impl Database {
             true,
             archive_ids.map(|ids| ids.iter().copied().collect()),
             false,
+            &mut |_, _, _| Ok(()),
         )
     }
 
@@ -485,6 +502,7 @@ impl Database {
             false,
             selection,
             false,
+            &mut |_, _, _| Ok(()),
         )
     }
 
@@ -500,6 +518,21 @@ impl Database {
         configured_roots: &[PathBuf],
         archive_ids: &[i64],
     ) -> Result<ForgetMissingPlan> {
+        self.preview_retire_chosen_records_told(
+            configured_roots,
+            archive_ids,
+            &mut |_, _, _| Ok(()),
+        )
+    }
+
+    /// [`Self::preview_retire_chosen_records`] that says what it is doing and
+    /// how far it is. An error from `tell` ends it.
+    pub(crate) fn preview_retire_chosen_records_told(
+        &self,
+        configured_roots: &[PathBuf],
+        archive_ids: &[i64],
+        tell: &mut dyn FnMut(&'static str, usize, usize) -> Result<()>,
+    ) -> Result<ForgetMissingPlan> {
         self.preview_forget_missing_options(
             configured_roots,
             None,
@@ -507,9 +540,11 @@ impl Database {
             false,
             Some(archive_ids.iter().copied().collect()),
             true,
+            tell,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn preview_forget_missing_options(
         &self,
         configured_roots: &[PathBuf],
@@ -518,8 +553,11 @@ impl Database {
         set_members: bool,
         selection: Option<BTreeSet<i64>>,
         retire_moves: bool,
+        tell: &mut dyn FnMut(&'static str, usize, usize) -> Result<()>,
     ) -> Result<ForgetMissingPlan> {
-        let report = preview_catalogue_health(self, configured_roots)?;
+        let report = preview_catalogue_health_told(self, configured_roots, &mut |done, total| {
+            tell("Looking whether each game is still there", done, total)
+        })?;
         let epoch = report.epoch.ok_or_else(|| {
             ArchiveFsError::Database(
                 "catalogue authority is unavailable on this schema; nothing can be forgotten"
@@ -590,6 +628,7 @@ impl Database {
             .iter()
             .map(|row| (row.archive.id, row.archive.absolute_path.clone()))
             .collect();
+        tell("Comparing old records with the games you have", 0, 0)?;
         let successors = {
             let archives: Vec<crate::PersistedArchive> =
                 report.rows.iter().map(|row| row.archive.clone()).collect();
@@ -623,7 +662,10 @@ impl Database {
                 )
             })
             .collect();
-        for row in &report.rows {
+        for (at, row) in report.rows.iter().enumerate() {
+            if at % 1024 == 0 {
+                tell("Sorting the old records", at, report.rows.len())?;
+            }
             let a = &row.archive;
             let auth = authority.get(&a.source_folder_id);
             let mut replaced_by = None;
@@ -1183,7 +1225,9 @@ impl Database {
         })
     }
 
-    /// Applies exactly the reviewed `plan`: all confirmed rows or nothing.
+    /// Applies exactly the reviewed `plan`: all confirmed rows or nothing,
+    /// except that a record of a removed folder whose storage gives no clear
+    /// answer at the last look is left and named in the result.
     /// Any difference from a fresh preview is refused as a stale plan, then the
     /// authority is checked again inside the write transaction.
     pub fn apply_forget_confirmed_missing(
@@ -1195,12 +1239,12 @@ impl Database {
                 "plan belongs to another database".into(),
             ));
         }
-        let selected: Vec<&ForgetMissingEntry> = plan.removable().collect();
-        if selected.is_empty() {
+        if plan.removable().next().is_none() {
             return Ok(ForgetMissingResult {
                 forgotten: 0,
                 archive_ids: Vec::new(),
                 removed: RelatedRows::default(),
+                not_checked: Vec::new(),
                 receipt_path: None,
             });
         }
@@ -1211,51 +1255,79 @@ impl Database {
             plan.set_members,
             plan.selection.clone(),
             plan.retire_moves,
+            &mut |_, _, _| Ok(()),
         )?;
         if fresh.epoch != plan.epoch || fresh.token() != plan.token() {
             return Err(stale(
                 "the library changed since the preview; preview again",
             ));
         }
-        let ids: Vec<i64> = selected.iter().map(|e| e.archive_id).collect();
-        let snapshot = self.snapshot_rows(&ids)?;
-        let receipt_path = write_new_receipt(&self.path, &plan.token(), &snapshot)?;
-
-        let outcome = self.forget_in_transaction(plan, &selected, &ids);
-        match outcome {
-            Ok(()) => {
-                // A failure to mark the receipt is harmless: undo accepts an
-                // unmarked receipt whose rows are all absent.
-                let _ = set_receipt_state(&receipt_path, ReceiptState::Applied);
-                let mut removed = RelatedRows::default();
-                for e in &selected {
-                    removed.platform_assignments += e.removes.platform_assignments;
-                    removed.scan_observations += e.removes.scan_observations;
-                    removed.dat_identities += e.removes.dat_identities;
-                    removed.verified_identity_facts += e.removes.verified_identity_facts;
-                    removed.screenscraper_enrichments += e.removes.screenscraper_enrichments;
-                }
-                Ok(ForgetMissingResult {
-                    forgotten: ids.len(),
-                    archive_ids: ids,
-                    removed,
-                    receipt_path: Some(receipt_path),
-                })
-            }
-            Err(error) => {
-                // Rolled back: nothing was removed, so the journal is void.
-                let _ = fs::remove_file(&receipt_path);
-                Err(error)
-            }
-        }
+        self.forget_reviewed(plan)
     }
 
+    /// Removes the rows of a plan just found to be current. Undo's receipt
+    /// names exactly what is removed, so when a record cannot be checked
+    /// nothing is written, and the rest is started again without it.
+    pub(crate) fn forget_reviewed(
+        &mut self,
+        plan: &ForgetMissingPlan,
+    ) -> Result<ForgetMissingResult> {
+        let mut selected: Vec<&ForgetMissingEntry> = plan.removable().collect();
+        let mut not_checked: Vec<i64> = Vec::new();
+        while !selected.is_empty() {
+            let ids: Vec<i64> = selected.iter().map(|e| e.archive_id).collect();
+            let snapshot = self.snapshot_rows(&ids)?;
+            let receipt_path = write_new_receipt(&self.path, &plan.token(), &snapshot)?;
+            let unclear = match self.forget_in_transaction(plan, &selected, &ids) {
+                Ok(unclear) => unclear,
+                Err(error) => {
+                    // Rolled back: nothing was removed, so the journal is void.
+                    let _ = fs::remove_file(&receipt_path);
+                    return Err(error);
+                }
+            };
+            if !unclear.is_empty() {
+                let _ = fs::remove_file(&receipt_path);
+                selected.retain(|e| !unclear.contains(&e.archive_id));
+                not_checked.extend(unclear);
+                continue;
+            }
+            // A failure to mark the receipt is harmless: undo accepts an
+            // unmarked receipt whose rows are all absent.
+            let _ = set_receipt_state(&receipt_path, ReceiptState::Applied);
+            let mut removed = RelatedRows::default();
+            for e in &selected {
+                removed.platform_assignments += e.removes.platform_assignments;
+                removed.scan_observations += e.removes.scan_observations;
+                removed.dat_identities += e.removes.dat_identities;
+                removed.verified_identity_facts += e.removes.verified_identity_facts;
+                removed.screenscraper_enrichments += e.removes.screenscraper_enrichments;
+            }
+            return Ok(ForgetMissingResult {
+                forgotten: ids.len(),
+                archive_ids: ids,
+                removed,
+                not_checked,
+                receipt_path: Some(receipt_path),
+            });
+        }
+        Ok(ForgetMissingResult {
+            forgotten: 0,
+            archive_ids: Vec::new(),
+            removed: RelatedRows::default(),
+            not_checked,
+            receipt_path: None,
+        })
+    }
+
+    /// Removes `selected` in one transaction, or returns the records whose
+    /// storage gave no clear answer, with nothing removed.
     fn forget_in_transaction(
         &mut self,
         plan: &ForgetMissingPlan,
         selected: &[&ForgetMissingEntry],
         ids: &[i64],
-    ) -> Result<()> {
+    ) -> Result<BTreeSet<i64>> {
         let tx = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
@@ -1271,9 +1343,12 @@ impl Database {
             return Err(stale("the catalogue changed since the preview"));
         }
         let mut checked = HashSet::new();
+        let mut unclear = BTreeSet::new();
         for e in selected {
             if e.classification == MissingClassification::RemovedSourceAbsent {
-                recheck_removed_source_row(&tx, e, &plan.configured_roots)?;
+                if !recheck_removed_source_row(&tx, e, &plan.configured_roots)? {
+                    unclear.insert(e.archive_id);
+                }
                 continue;
             }
             if e.classification == MissingClassification::SubsumedBySet {
@@ -1358,6 +1433,9 @@ impl Database {
                 }
             }
         }
+        if !unclear.is_empty() {
+            return Ok(unclear);
+        }
         for id in ids {
             for table in CHILD_TABLES {
                 tx.execute(&format!("DELETE FROM {table} WHERE archive_id=?1"), [id])
@@ -1382,7 +1460,8 @@ impl Database {
             }
         }
         tx.commit()
-            .map_err(|e| db_error("commit forget missing", e))
+            .map_err(|e| db_error("commit forget missing", e))?;
+        Ok(unclear)
     }
 
     pub(super) fn snapshot_rows(&self, ids: &[i64]) -> Result<Vec<TableSnapshot>> {
@@ -1531,14 +1610,25 @@ const CHILD_TABLES: [&str; 5] = [
     "archive_scan_observations",
 ];
 
+/// Whether something is at `path`. Only "not found" says there is not; a
+/// timeout, a read error or a refusal says nothing (`None`).
+fn is_there(path: &Path) -> Option<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Some(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
 /// In-transaction re-check of a removed source's record: unchanged, its
 /// source still removed, still absent at the old path and at every mapped
 /// path (or the likely new location unchanged and present), no kept state.
+/// False when the storage gave no clear answer: nobody can say it is absent.
 fn recheck_removed_source_row(
     tx: &rusqlite::Transaction<'_>,
     e: &ForgetMissingEntry,
     configured_roots: &[PathBuf],
-) -> Result<()> {
+) -> Result<bool> {
     let current: Option<(Vec<u8>, Vec<u8>, i64, bool)> = tx
         .query_row(
             "SELECT a.absolute_path_cached, CAST(a.relative_path AS BLOB), a.source_folder_id, \
@@ -1555,8 +1645,10 @@ fn recheck_removed_source_row(
     if path != e.absolute_path.as_os_str().as_bytes() || source != e.source_folder_id || !removed {
         return Err(stale("an entry changed since the preview"));
     }
-    if fs::symlink_metadata(&e.absolute_path).is_ok() {
-        return Err(stale("a file reappeared since the preview"));
+    match is_there(&e.absolute_path) {
+        Some(true) => return Err(stale("a file reappeared since the preview")),
+        Some(false) => {}
+        None => return Ok(false),
     }
     let relative = PathBuf::from(std::ffi::OsString::from_vec(relative));
     for root in configured_roots {
@@ -1565,8 +1657,10 @@ fn recheck_removed_source_row(
             .replaced_by
             .as_ref()
             .is_some_and(|by| by.absolute_path == mapped);
-        if fs::symlink_metadata(&mapped).is_ok() != listed {
-            return Err(stale("a file at a mapped path changed since the preview"));
+        match is_there(&mapped) {
+            Some(there) if there == listed => {}
+            Some(_) => return Err(stale("a file at a mapped path changed since the preview")),
+            None => return Ok(false),
         }
     }
     if let Some(by) = &e.replaced_by {
@@ -1590,7 +1684,7 @@ fn recheck_removed_source_row(
             return Err(stale(&format!("an entry now carries {what}")));
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 fn classify_absent(
