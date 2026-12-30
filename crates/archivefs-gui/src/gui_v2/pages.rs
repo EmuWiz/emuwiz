@@ -4542,6 +4542,33 @@ impl App {
             .bios_projection_page
             .information()
             .set_installed(readiness.emulator_inventory_page.inventory.as_ref());
+        {
+            use crate::emulator_setup::RetroArchProfilesState;
+            use archivefs_core::emulator_environment::retroarch::{PathPurpose, ResolutionState};
+            let dirs: Vec<std::path::PathBuf> = match &readiness.retroarch_profiles {
+                RetroArchProfilesState::Ready(discovery) => discovery
+                    .environment
+                    .profiles
+                    .iter()
+                    .filter_map(|profile| {
+                        profile
+                            .paths
+                            .iter()
+                            .find(|path| {
+                                path.purpose == PathPurpose::System
+                                    && path.resolution == ResolutionState::ConfiguredResolved
+                            })
+                            .and_then(|path| path.resolved_path.as_ref())
+                            .filter(|path| !path.lossy)
+                            .map(|path| std::path::PathBuf::from(&path.display))
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            readiness
+                .bios_projection_page
+                .set_retroarch_system_dirs(dirs);
+        }
         let panel = setup_game.as_ref().and_then(|game| {
             if let Some(key) = super::setup_for_game::firmware_key(&game.platform) {
                 readiness
