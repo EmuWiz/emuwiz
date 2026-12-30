@@ -1931,7 +1931,7 @@ pub fn run_helper(arguments: &[OsString]) -> Result<(), String> {
     };
     let metadata = match std::fs::metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) => return say(error_word(path, &error)),
+        Err(error) => return say(error_word(Path::new(path), &error)),
     };
     if metadata.is_dir() {
         return say("folder");
@@ -1955,7 +1955,7 @@ pub fn run_helper(arguments: &[OsString]) -> Result<(), String> {
     match read {
         Ok(()) => say(&format!("read {got}")),
         Err(_) if got > 0 => say(&format!("read {got}")),
-        Err(error) => say(error_word(path, &error)),
+        Err(error) => say(error_word(Path::new(path), &error)),
     }
 }
 
