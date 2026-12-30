@@ -349,6 +349,7 @@ pub fn list_pictures(journal_dir: &Path, operation: &str) -> PictureListing {
             }
         }
     }
+    one_claim_each(&mut out);
     // A renamed game may now carry that stem and bring its own picture: the
     // shared original, copied for all who had it, makes way for it.
     for line in &mut out.lines {
@@ -391,6 +392,41 @@ pub fn list_pictures(journal_dir: &Path, operation: &str) -> PictureListing {
     out
 }
 
+/// One picture is found once, however many ways it is reached, and a name has
+/// one picture. Where two different pictures claim one name (two formats of a
+/// title), a proven claim beats one taken from a file name; equal claims are
+/// all conflicts, for the person to choose.
+fn one_claim_each(out: &mut PictureListing) {
+    let mut seen = BTreeSet::new();
+    out.lines.retain(|line| {
+        line.action != Action::Move || seen.insert((line.from.clone(), line.to.clone()))
+    });
+    let mut claims: BTreeMap<PathBuf, Vec<bool>> = BTreeMap::new();
+    for line in &out.lines {
+        if let (Action::Move, Some(to)) = (line.action, &line.to) {
+            claims
+                .entry(to.clone())
+                .or_default()
+                .push(line.evidence == Evidence::Proven);
+        }
+    }
+    let mut refused = BTreeSet::new();
+    for line in &mut out.lines {
+        let (Action::Move, Some(to)) = (line.action, &line.to) else {
+            continue;
+        };
+        let all = &claims[to];
+        let proven = line.evidence == Evidence::Proven;
+        if all.len() > 1 && !(proven && all.iter().filter(|p| **p).count() == 1) {
+            line.action = Action::Conflict;
+            refused.insert((line.from.clone(), to.clone()));
+        }
+    }
+    let mut kept = BTreeSet::new();
+    out.moves
+        .retain(|one| !refused.contains(one) && kept.insert(one.clone()));
+}
+
 /// Whether the file at `path` was last written before `unix_seconds`.
 fn written_before(path: &Path, unix_seconds: u64) -> bool {
     std::fs::symlink_metadata(path)
@@ -407,5 +443,38 @@ fn same_bytes(a: &Path, b: &Path) -> bool {
             matches!((std::fs::read(a), std::fs::read(b)), (Ok(x), Ok(y)) if x == y)
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod claim_tests {
+    use super::*;
+
+    fn claim(out: &mut PictureListing, from: &str, to: &str, evidence: Evidence) {
+        out.lines.push(Line {
+            action: Action::Move,
+            from: from.into(),
+            to: Some(to.into()),
+            evidence,
+        });
+        out.moves.push((from.into(), to.into()));
+    }
+
+    #[test]
+    fn a_name_has_one_picture_and_equal_claims_are_left_to_the_person() {
+        let mut out = PictureListing::default();
+        claim(&mut out, "a", "x", Evidence::Proven);
+        claim(&mut out, "a", "x", Evidence::Proven);
+        claim(&mut out, "b", "x", Evidence::Inferred);
+        claim(&mut out, "c", "y", Evidence::Proven);
+        claim(&mut out, "d", "y", Evidence::Proven);
+        one_claim_each(&mut out);
+        assert_eq!(out.moves, [(PathBuf::from("a"), PathBuf::from("x"))]);
+        let conflicts = out
+            .lines
+            .iter()
+            .filter(|line| line.action == Action::Conflict)
+            .count();
+        assert_eq!((out.lines.len(), conflicts), (4, 3));
     }
 }
