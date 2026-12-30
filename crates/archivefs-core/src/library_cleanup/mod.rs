@@ -594,6 +594,31 @@ fn drop_unproven_old_places(
     Ok(())
 }
 
+/// The pairs whose old file is still seen to be gone.
+fn still_gone(
+    db: &Database,
+    gate: &PathGate,
+    pairs: Vec<crate::database::combine_records::CombinePair>,
+) -> Result<Vec<crate::database::combine_records::CombinePair>> {
+    let ids: Vec<i64> = pairs.iter().map(|pair| pair.old).collect();
+    let (rows, active, roots) = relocation::load_rows_by_id(db, &ids)?;
+    let mut found = relocation::Relocation::default();
+    found.clear = pairs
+        .iter()
+        .map(|pair| relocation::Match {
+            old: pair.old,
+            twin: pair.twin,
+            basis: pair.basis,
+        })
+        .collect();
+    drop_unproven_old_places(db, &mut found, &rows, &active, &roots, gate)?;
+    let gone: std::collections::HashSet<i64> = found.clear.iter().map(|m| m.old).collect();
+    Ok(pairs
+        .into_iter()
+        .filter(|pair| gone.contains(&pair.old))
+        .collect())
+}
+
 fn pair_of(found: &relocation::Match) -> crate::database::combine_records::CombinePair {
     crate::database::combine_records::CombinePair {
         old: found.old,
@@ -809,6 +834,11 @@ pub fn apply_cleanup(
         },
         cancel,
     )?;
+    if result.combined == 0 && result.changed > 0 {
+        return Err(ArchiveFsError::Config(
+            "The library changed since you looked. Nothing was changed; look again.".into(),
+        ));
+    }
     // A failure or a cancel after some chunks still returns the receipt, so
     // what was done can be undone.
     let stopped = result.failed.clone().or_else(|| {

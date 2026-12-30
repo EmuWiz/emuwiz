@@ -5279,7 +5279,7 @@ pub fn says_scan_was_not_saved(message: &str) -> bool {
     message.contains(SCAN_COMMIT_FAILED) && says_library_is_busy(message)
 }
 
-fn db_error(context: &str, error: rusqlite::Error) -> ArchiveFsError {
+pub(crate) fn db_error(context: &str, error: rusqlite::Error) -> ArchiveFsError {
     if let Some(message) = busy_message(context, &error) {
         return ArchiveFsError::Database(message);
     }

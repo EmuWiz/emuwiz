@@ -260,6 +260,75 @@ pub(super) fn sort(
     Ok((out, kept))
 }
 
+/// Which of `records` (id and path) are still old records with nothing on them
+/// that are not the only trace of a game: asked inside the transaction that
+/// removes them, as [`sort`] asked before. Whether the file is still gone is
+/// asked there too.
+pub(crate) fn still_empty(
+    connection: &rusqlite::Connection,
+    database: &Path,
+    records: &[(i64, &Path)],
+) -> Result<HashSet<i64>> {
+    let paths: HashSet<&Path> = records.iter().map(|(_, path)| *path).collect();
+    let stored = database.parent().and_then(|data| {
+        MetadataStore::new(&data.join(ENGINE_DIRECTORY_NAME))
+            .paths_stored(paths.iter().copied())
+            .ok()
+    });
+    let (Some(named), Some(stored)) = (named_in_history(database, &paths), stored) else {
+        return Ok(HashSet::new());
+    };
+    let stored: HashSet<PathBuf> = stored.into_iter().map(Path::to_path_buf).collect();
+    let marked = crate::database::forget_missing::marked_records(connection)?;
+    let read = |error| crate::database::db_error("look at old records again", error);
+    let mut statement = connection
+        .prepare(
+            "SELECT a.id, a.absolute_path_cached, a.size_bytes, a.display_name, \
+             a.last_verified_missing_at IS NULL AND s.removed_from_config_at IS NULL \
+             AND lower(s.source_role)='games' \
+             FROM archives a JOIN source_folders s ON s.id=a.source_folder_id \
+             WHERE a.archive_kind <> 'installed_game'",
+        )
+        .map_err(read)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, bool>(4)?,
+            ))
+        })
+        .map_err(read)?;
+    let asked: HashMap<i64, &Path> = records.iter().copied().collect();
+    let mut present: HashSet<(std::ffi::OsString, i64)> = HashSet::new();
+    let mut old: Vec<(i64, std::ffi::OsString, i64)> = Vec::new();
+    for row in rows {
+        let (id, path, size, title, is_present) = row.map_err(read)?;
+        let path =
+            PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(path));
+        let (Some(name), Some(size)) = (path.file_name(), size) else {
+            continue;
+        };
+        if is_present {
+            present.insert((name.to_os_string(), size));
+        } else if asked.get(&id) == Some(&path.as_path())
+            && !marked.contains(&id)
+            && !named.contains(&path)
+            && !stored.contains(&path)
+            && crate::database::forget_missing::title_from_scan(&title, &path)
+        {
+            old.push((id, name.to_os_string(), size));
+        }
+    }
+    Ok(old
+        .into_iter()
+        .filter(|(_, name, size)| present.contains(&(name.clone(), *size)))
+        .map(|(id, _, _)| id)
+        .collect())
+}
+
 /// Folders beside the library that name files without keeping anything for
 /// them: what was downloaded or worked out again, programs, and the journals
 /// of moves, whose Undo needs no library record. `metadata-engine` names its

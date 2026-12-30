@@ -73,10 +73,13 @@ impl Database {
     pub(crate) fn seen_present_in_one_scan(&self, a: i64, b: i64) -> Result<bool> {
         self.connection
             .query_row(
+                // Read by record on both sides: by scan, SQLite goes through
+                // every game of each scan, for every old record.
                 "SELECT EXISTS (SELECT 1 FROM archive_scan_observations x \
-                 JOIN archive_scan_observations y ON y.scan_run_id = x.scan_run_id \
-                 WHERE x.archive_id = ?1 AND y.archive_id = ?2 \
-                 AND x.observation <> 'missing' AND y.observation <> 'missing')",
+                 WHERE x.archive_id = ?1 AND x.observation <> 'missing' \
+                 AND +x.scan_run_id IN (SELECT y.scan_run_id \
+                 FROM archive_scan_observations y \
+                 WHERE y.archive_id = ?2 AND y.observation <> 'missing'))",
                 [a, b],
                 |row| row.get(0),
             )

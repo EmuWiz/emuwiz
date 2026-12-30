@@ -27,6 +27,7 @@ use rusqlite::{OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 
 use crate::dat::rename_apply::applied_moves::RecordedFile;
+use crate::library_cleanup::one_copy;
 use crate::library_cleanup::relocation::Basis;
 use crate::library_cleanup::romm_checksums::RommChecksums;
 
@@ -78,6 +79,8 @@ pub struct CombinePair {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CombineResult {
     pub combined: usize,
+    /// Pairs left as they were: a record changed since they were shown.
+    pub changed: usize,
     /// Child rows copied to a twin.
     pub carried: usize,
     /// Stopped between chunks by the caller; what was applied is in the receipt.
@@ -271,14 +274,14 @@ type PairRow = (Option<String>, Option<i64>, Vec<u8>, bool, String);
 
 /// Re-reads both records inside the transaction: the old one still marked
 /// missing, the twin present, both in a source that is in the library, with
-/// the same file name and size.
+/// the same file name and size. `Some`: why the pair no longer holds.
 fn still_a_pair(
     tx: &Transaction<'_>,
     pair: CombinePair,
     moves: &crate::catalogue_supersession::RenameMoves<'_>,
     files: &HashMap<PathBuf, RecordedFile>,
     read: &RommChecksums,
-) -> Result<()> {
+) -> Result<Option<&'static str>> {
     // A stored checksum that differs shows two different files: never combine.
     let hashes = |id: i64| -> Result<(String, String)> {
         tx.query_row(
@@ -291,10 +294,7 @@ fn still_a_pair(
     let (old_hashes, twin_hashes) = (hashes(pair.old)?, hashes(pair.twin)?);
     let differs = |a: &str, b: &str| !a.is_empty() && !b.is_empty() && a != b;
     if differs(&old_hashes.0, &twin_hashes.0) || differs(&old_hashes.1, &twin_hashes.1) {
-        return Err(error(
-            "combine",
-            "a pair has different stored checksums, so it is not the same file; preview again",
-        ));
+        return Ok(Some("the two have different stored checksums"));
     }
     let row = |id: i64| -> Result<Option<PairRow>> {
         tx.query_row(
@@ -307,25 +307,19 @@ fn still_a_pair(
         .optional()
         .map_err(|e| db_error("revalidate a combine pair", e))
     };
-    let stale = |what: &str| {
-        error(
-            "combine",
-            format!("the library changed: {what}; preview again"),
-        )
-    };
     let (Some(old), Some(twin)) = (row(pair.old)?, row(pair.twin)?) else {
-        return Err(stale("a record is gone"));
+        return Ok(Some("a record is gone"));
     };
     // No scan looks for the files of a folder taken out of the settings: the
     // look just before this one did.
     if old.0.is_none() && old.3 {
-        return Err(stale("an old record is no longer marked missing"));
+        return Ok(Some("an old record is no longer marked missing"));
     }
     if twin.0.is_some() {
-        return Err(stale("a twin is no longer present"));
+        return Ok(Some("a twin is no longer present"));
     }
     if !twin.3 {
-        return Err(stale("a source was taken out of the library"));
+        return Ok(Some("a source was taken out of the library"));
     }
     let path = |id: i64| -> Result<PathBuf> {
         tx.query_row(
@@ -347,7 +341,7 @@ fn still_a_pair(
         .map_err(|e| db_error("read a modification date", e))
     };
     if old.1 != twin.1 {
-        return Err(stale("a pair no longer has the same size"));
+        return Ok(Some("a pair no longer has the same size"));
     }
     let same_date = || Ok::<bool, ArchiveFsError>(modified(pair.old)? == modified(pair.twin)?);
     // The history is about this record's file only when the size and date it
@@ -363,12 +357,12 @@ fn still_a_pair(
     match pair.basis {
         Basis::RenamedByEmuWiz => {
             if !moves.leads_to(&path(pair.old)?, &path(pair.twin)?) || !described()? {
-                return Err(stale("EmuWiz's rename history no longer records that move"));
+                return Ok(Some("EmuWiz's rename history no longer records that move"));
             }
         }
         Basis::SameRecordedFile => {
             if !described()? {
-                return Err(stale(
+                return Ok(Some(
                     "EmuWiz's rename history no longer describes that file",
                 ));
             }
@@ -382,23 +376,106 @@ fn still_a_pair(
             if !same_date()?
                 || !size.is_some_and(|size| read.same_contents(&was, &now, size, &audited))
             {
-                return Err(stale("RomM's checksums no longer show the same contents"));
+                return Ok(Some("RomM's checksums no longer show the same contents"));
             }
         }
-        // The matching checksums were compared above, whatever the dates.
+        // That the contents match, and that no other copy has them, is
+        // looked at for the whole chunk (`still_one_copy`).
         Basis::SameChecksum | Basis::NameSizeSystem | Basis::NameSizeDate => {
             if old.2 != twin.2 {
-                return Err(stale("a pair no longer has the same name and size"));
+                return Ok(Some("a pair no longer has the same name and size"));
             }
             if pair.basis == Basis::NameSizeDate && !same_date()? {
-                return Err(stale("a pair no longer has the same date"));
+                return Ok(Some("a pair no longer has the same date"));
             }
         }
     }
     if old.4 == "installed_game" || twin.4 == "installed_game" {
-        return Err(stale("an installed game is never combined"));
+        return Ok(Some("an installed game is never combined"));
     }
-    Ok(())
+    Ok(None)
+}
+
+/// Which present records have the contents of the old records matched by
+/// contents, as the library was at `version` ([`Database::data_version`]).
+struct OneCopy {
+    version: i64,
+    holders: HashMap<i64, HashSet<i64>>,
+}
+
+/// Looks for a second copy again inside the transaction: the look before it
+/// was made before the backup, and a scan may have added one since. The
+/// library is read again only when somebody else has written to it. Returns
+/// the old records of `chunk` that are not one game that moved any more.
+fn still_one_copy(
+    tx: &Transaction<'_>,
+    pairs: &[CombinePair],
+    chunk: &[CombinePair],
+    read: &RommChecksums,
+    known: &mut Option<OneCopy>,
+) -> Result<HashSet<i64>> {
+    let by_contents =
+        |pair: &&CombinePair| matches!(pair.basis, Basis::SameChecksum | Basis::SameContentsByRomm);
+    if !chunk.iter().any(|pair| by_contents(&pair)) {
+        return Ok(HashSet::new());
+    }
+    let version = tx
+        .query_row("PRAGMA data_version", [], |row| row.get(0))
+        .map_err(|e| db_error("look whether the library changed", e))?;
+    if known.as_ref().is_none_or(|known| known.version != version) {
+        let mut hashes = super::reconciliation::row_hashes_where(tx, "", &[])?;
+        let olds: HashSet<i64> = pairs.iter().filter(by_contents).map(|p| p.old).collect();
+        let (mut old_hashes, mut present) = (Vec::new(), Vec::new());
+        let mut stmt = tx
+            .prepare(
+                "SELECT a.id, a.absolute_path_cached, a.size_bytes, \
+                 a.last_verified_missing_at IS NULL AND s.removed_from_config_at IS NULL \
+                 AND lower(s.source_role)='games' AND a.archive_kind <> 'installed_game' \
+                 FROM archives a JOIN source_folders s ON s.id=a.source_folder_id",
+            )
+            .map_err(|e| db_error("look for a second copy", e))?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            })
+            .map_err(|e| db_error("look for a second copy", e))?;
+        for row in rows {
+            let (id, path, size, is_present) =
+                row.map_err(|e| db_error("look for a second copy", e))?;
+            let path = PathBuf::from(
+                <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(path),
+            );
+            let size = size.and_then(|size| u64::try_from(size).ok());
+            let stored = hashes.remove(&id).unwrap_or_default();
+            if olds.contains(&id) {
+                let was = size.and_then(|size| read.at_old_place(&path, size));
+                old_hashes.push((id, one_copy::with_romm(stored, was)));
+            } else if is_present {
+                present.push((id, path, size, stored));
+            }
+        }
+        let present = present
+            .iter()
+            .map(|(id, path, size, stored)| (*id, path.as_path(), *size, stored.clone()));
+        let holders = one_copy::holders(&old_hashes, present, read);
+        *known = Some(OneCopy { version, holders });
+    }
+    let holders = known.as_ref().map(|known| &known.holders);
+    let only_the_twin = |pair: &CombinePair| {
+        holders
+            .and_then(|holders| holders.get(&pair.old))
+            .is_some_and(|ids| ids.len() == 1 && ids.contains(&pair.twin))
+    };
+    Ok(chunk
+        .iter()
+        .filter(|pair| by_contents(pair) && !only_the_twin(pair))
+        .map(|pair| pair.old)
+        .collect())
 }
 
 /// Copies `table`'s rows of `old` to `twin`. Returns the new rowids.
@@ -542,9 +619,9 @@ impl Database {
 
     /// Combines `pairs` (old record, twin). `backup` is the verified backup
     /// the caller took first. Chunks of pairs are applied one transaction
-    /// each; `cancel` is looked at between chunks. A pair that no longer
-    /// holds refuses its whole chunk (everything before it stays applied and
-    /// is in the receipt).
+    /// each; `cancel` is looked at between chunks. Every pair is proven again
+    /// inside the transaction that changes it: one that no longer holds is
+    /// left as it is and counted, and the others go on.
     pub fn combine_records(
         &mut self,
         pairs: &[CombinePair],
@@ -610,50 +687,67 @@ impl Database {
         let renames = crate::catalogue_supersession::rename_history(&self.path);
         let moves = crate::catalogue_supersession::RenameMoves::new(&renames);
         let files = crate::catalogue_supersession::recorded_files(&self.path);
-        let by_romm = pairs
+        let by_contents = pairs
             .iter()
-            .any(|pair| pair.basis == Basis::SameContentsByRomm);
-        let read = RommChecksums::load(&self.path, None, |_| by_romm);
-        let (mut combined, mut carried, mut cancelled) = (0, 0, false);
+            .any(|pair| matches!(pair.basis, Basis::SameChecksum | Basis::SameContentsByRomm));
+        let read = RommChecksums::load(&self.path, None, |_| by_contents);
+        let mut one_copy = None;
+        let (mut combined, mut changed, mut carried, mut cancelled) = (0, 0, 0, false);
         for chunk in pairs.chunks(chunk_size) {
             if cancel.load(Ordering::Relaxed) {
                 cancelled = true;
                 break;
             }
-            // The old rows go to the receipt before they are touched.
-            let ids = chunk
-                .iter()
-                .map(|p| p.old.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            let mut snapshot = vec![dump(&self.connection, "archives", "id", &ids)?];
-            for table in child_tables() {
-                snapshot.push(dump(&self.connection, table, "archive_id", &ids)?);
-            }
             let kept = receipt.clone();
-            for table in snapshot {
-                match receipt.tables.iter_mut().find(|t| t.table == table.table) {
-                    Some(existing) => existing.rows.extend(table.rows),
-                    None => receipt.tables.push(table),
-                }
-            }
-            receipt.pairs.extend(chunk.iter().map(|p| (p.old, p.twin)));
-            let proof = |p: &CombinePair| (p.old, p.basis.label().to_string());
-            receipt.proofs.extend(chunk.iter().map(proof));
-            let titles = title_carries(&self.connection, chunk, &set_by_the_person)?;
-            receipt.titles.extend(titles.iter().cloned());
-            receipt.pending = Some(PendingChunk {
-                olds: chunk.iter().map(|p| p.old).collect(),
-                twins: chunk.iter().map(|p| p.twin).collect(),
-                twin_rows: twin_rows_before(&self.connection, chunk)?,
-            });
-            write_receipt(&receipt_path, &receipt)?;
-
-            let outcome = (|| -> Result<Vec<(String, i64)>> {
+            let outcome = (|| -> Result<(Vec<(String, i64)>, usize)> {
                 let tx = self
                     .connection
                     .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                     .map_err(|e| db_error("begin combine records", e))?;
+                let copied_since = still_one_copy(&tx, pairs, chunk, &read, &mut one_copy)?;
+                let mut holds = Vec::with_capacity(chunk.len());
+                for pair in chunk {
+                    let why = if copied_since.contains(&pair.old) {
+                        Some("the game has another copy now, so it did not simply move")
+                    } else {
+                        still_a_pair(&tx, *pair, &moves, &files, &read)?
+                    };
+                    match why {
+                        Some(why) => log::info!("combine: record {} is left: {why}", pair.old),
+                        None => holds.push(*pair),
+                    }
+                }
+                let chunk = holds.as_slice();
+                if chunk.is_empty() {
+                    return Ok((Vec::new(), 0));
+                }
+                // The old rows go to the receipt before they are touched.
+                let ids = chunk
+                    .iter()
+                    .map(|p| p.old.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let mut snapshot = vec![dump(&tx, "archives", "id", &ids)?];
+                for table in child_tables() {
+                    snapshot.push(dump(&tx, table, "archive_id", &ids)?);
+                }
+                for table in snapshot {
+                    match receipt.tables.iter_mut().find(|t| t.table == table.table) {
+                        Some(existing) => existing.rows.extend(table.rows),
+                        None => receipt.tables.push(table),
+                    }
+                }
+                receipt.pairs.extend(chunk.iter().map(|p| (p.old, p.twin)));
+                let proof = |p: &CombinePair| (p.old, p.basis.label().to_string());
+                receipt.proofs.extend(chunk.iter().map(proof));
+                let titles = title_carries(&tx, chunk, &set_by_the_person)?;
+                receipt.titles.extend(titles.iter().cloned());
+                receipt.pending = Some(PendingChunk {
+                    olds: chunk.iter().map(|p| p.old).collect(),
+                    twins: chunk.iter().map(|p| p.twin).collect(),
+                    twin_rows: twin_rows_before(&tx, chunk)?,
+                });
+                write_receipt(&receipt_path, &receipt)?;
                 let mut copied = Vec::new();
                 // Which records have rows in each table, read once for the chunk.
                 let mut has: HashMap<&'static str, HashSet<i64>> = HashMap::new();
@@ -668,7 +762,6 @@ impl Database {
                     has.insert(table, ids);
                 }
                 for pair in chunk {
-                    still_a_pair(&tx, *pair, &moves, &files, &read)?;
                     for table in COPIED_WHEN_TWIN_LACKS {
                         for rowid in copy_rows(&tx, table, *pair, false, &mut has)? {
                             copied.push((table.to_string(), rowid));
@@ -704,12 +797,18 @@ impl Database {
                 }
                 tx.commit()
                     .map_err(|e| db_error("commit combine records", e))?;
-                Ok(copied)
+                Ok((copied, chunk.len()))
             })();
             match outcome {
-                Ok(copied) => {
+                Ok((copied, held)) => {
                     carried += copied.len();
-                    combined += chunk.len();
+                    combined += held;
+                    changed += chunk.len() - held;
+                    if held == 0 {
+                        receipt = kept;
+                        progress(combined, pairs.len());
+                        continue;
+                    }
                     receipt.copied.extend(copied);
                     receipt.pending = None;
                     receipt.state = ReceiptState::Applied;
@@ -728,6 +827,7 @@ impl Database {
                     write_receipt(&receipt_path, &kept)?;
                     return Ok(CombineResult {
                         combined,
+                        changed,
                         carried,
                         cancelled: false,
                         failed: Some(format!(
@@ -744,6 +844,7 @@ impl Database {
         }
         Ok(CombineResult {
             combined,
+            changed,
             carried,
             cancelled,
             failed: None,

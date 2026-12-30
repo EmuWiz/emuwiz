@@ -580,6 +580,115 @@ fn a_file_that_came_back_since_the_look_keeps_its_record() {
     scan_and_persist(&mut lib.db, &lib.config, "third").unwrap();
 }
 
+/// The plan is made, and then, before the write, another program puts a game
+/// in a collection, gives one a title, and drops the present file one of them
+/// was like. Those three stay and are counted; the fourth goes; Undo fits.
+#[test]
+fn records_that_changed_after_the_plan_are_left_and_counted() {
+    let mut lib = library();
+    let id = |lib: &Library, name: &str, old: bool| -> i64 {
+        let not = if old { "NOT" } else { "" };
+        lib.db
+            .connection_for_tests()
+            .query_row(
+                &format!(
+                    "SELECT id FROM archives WHERE CAST(relative_path AS TEXT) LIKE ?1 \
+                     AND last_verified_missing_at IS {not} NULL"
+                ),
+                [format!("%{name}")],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+    let chosen: Vec<i64> = (0..4)
+        .map(|number| id(&lib, &format!("game {number}.zip"), true))
+        .collect();
+    let roots = lib.places().library_roots;
+    let plan = lib
+        .db
+        .preview_retire_chosen_records(&roots, &chosen)
+        .unwrap();
+    assert_eq!(plan.removable().count(), 4, "{plan:#?}");
+
+    let twin = id(&lib, "game 2.zip", false);
+    let other = rusqlite::Connection::open(lib.db.path()).unwrap();
+    other
+        .execute(
+            "INSERT OR IGNORE INTO game_collections (id,kind,name,name_key,created_at,updated_at) \
+             VALUES (1,'favourites','Favourites','favourites','t','t')",
+            [],
+        )
+        .unwrap();
+    other
+        .execute(
+            "INSERT INTO game_collection_items (collection_id,archive_id,archive_created_at,\
+             source_folder_id,relative_path,absolute_path,size_bytes,title,platform,added_at) \
+             SELECT 1,id,created_at,source_folder_id,relative_path,absolute_path_cached,\
+             size_bytes,'T',NULL,'t' FROM archives WHERE id=?1",
+            [chosen[0]],
+        )
+        .unwrap();
+    other
+        .execute(
+            "UPDATE archives SET display_name='Mine' WHERE id=?1",
+            [chosen[1]],
+        )
+        .unwrap();
+    other
+        .execute("UPDATE archives SET size_bytes=999 WHERE id=?1", [twin])
+        .unwrap();
+    drop(other);
+    let before = lib.everything();
+
+    let (result, changed) = lib.db.retire_still_empty(&plan).unwrap();
+    assert_eq!((result.forgotten, changed), (1, 3));
+    assert_eq!(result.archive_ids, [chosen[3]]);
+    lib.db
+        .undo_forget_missing(&result.receipt_path.unwrap())
+        .unwrap();
+    assert_eq!(lib.everything(), before);
+
+    // When none of them holds any more, nothing is written at all.
+    let none = plan.narrowed(&chosen[..3]);
+    let (result, changed) = lib.db.retire_still_empty(&none).unwrap();
+    assert_eq!((result.forgotten, changed), (0, 3));
+    assert_eq!(result.receipt_path, None);
+    assert_eq!(lib.everything(), before);
+}
+
+/// The same through Clean Up Everything: the change comes while the safe copy
+/// is made, after the last look at the whole library.
+#[test]
+fn a_change_during_the_safe_copy_is_seen_before_anything_is_removed() {
+    let mut lib = library();
+    let list = lib.look();
+    let (places, chosen) = (lib.places(), BTreeSet::from([lib.root.join("games")]));
+    let path = lib.db.path().to_path_buf();
+    let done = retire_empty_records(
+        &mut lib.db,
+        &PathGate::new(),
+        &places,
+        &list,
+        &chosen,
+        &mut |now| {
+            if now.step.starts_with("Making a safe copy") {
+                rusqlite::Connection::open(&path)
+                    .unwrap()
+                    .execute(
+                        "UPDATE archives SET display_name='Mine' \
+                         WHERE CAST(relative_path AS TEXT)='old/game 1.zip'",
+                        [],
+                    )
+                    .unwrap();
+            }
+        },
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert_eq!((done.retired, done.changed), (3, 1), "{done:?}");
+    assert_eq!(done.stopped, None);
+}
+
 /// The step in which every game is looked for: the long one.
 const EVERY_GAME: &str = "Looking whether each game is still there";
 

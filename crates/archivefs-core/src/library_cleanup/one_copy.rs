@@ -6,16 +6,41 @@
 //! that is there is checked for every match, on its own.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use super::relocation::{self, Basis, Relocation, Row};
 use super::romm_checksums::RommChecksums;
 use crate::catalogue_reconciliation::{StrongHash, StrongHashAlgorithm};
 use crate::{Database, Result};
 
-fn hashes_of(row: &Row, romm: Option<&str>) -> Vec<StrongHash> {
-    let mut out = row.hashes.clone();
+pub(crate) fn with_romm(mut out: Vec<StrongHash>, romm: Option<&str>) -> Vec<StrongHash> {
     out.extend(romm.and_then(|hex| StrongHash::new(StrongHashAlgorithm::Sha1, hex)));
     out
+}
+
+/// The present records with one of the contents of `olds`, by old record.
+/// `present`: id, path, size and stored checksums of each present game file.
+pub(crate) fn holders<'a>(
+    olds: &[(i64, Vec<StrongHash>)],
+    present: impl Iterator<Item = (i64, &'a Path, Option<u64>, Vec<StrongHash>)>,
+    read: &RommChecksums,
+) -> HashMap<i64, HashSet<i64>> {
+    let wanted: HashSet<&StrongHash> = olds.iter().flat_map(|(_, hashes)| hashes).collect();
+    let mut by_hash: HashMap<StrongHash, HashSet<i64>> = HashMap::new();
+    for (id, path, size, hashes) in present {
+        let now = size.and_then(|size| read.now_at(path, size));
+        for hash in with_romm(hashes, now) {
+            if wanted.contains(&hash) {
+                by_hash.entry(hash).or_default().insert(id);
+            }
+        }
+    }
+    olds.iter()
+        .map(|(old, hashes)| {
+            let held = hashes.iter().filter_map(|hash| by_hash.get(hash));
+            (*old, held.flatten().copied().collect())
+        })
+        .collect()
 }
 
 /// Takes out of `found.clear` every match by contents of which there are
@@ -40,7 +65,7 @@ pub(crate) fn keep_single_copies(
         .filter(|row| row.is_old(active) && !moved.contains(&row.id))
         .map(|row| {
             let was = row.size.and_then(|size| read.at_old_place(&row.path, size));
-            (row.id, hashes_of(row, was))
+            (row.id, with_romm(row.hashes.clone(), was))
         })
         .filter(|(_, hashes)| !hashes.is_empty())
         .collect();
@@ -55,31 +80,14 @@ pub(crate) fn keep_single_copies(
     let (rows, active) = whole.as_ref().map_or((rows, active), |(rows, active, _)| {
         (rows.as_slice(), active)
     });
-    let wanted: HashSet<&StrongHash> = olds.iter().flat_map(|(_, hashes)| hashes).collect();
-    let mut present: HashMap<StrongHash, HashSet<i64>> = HashMap::new();
-    for row in rows
+    let present = rows
         .iter()
         .filter(|row| !row.missing && !row.installed && active.contains(&row.source_id))
-    {
-        let now = row.size.and_then(|size| read.now_at(&row.path, size));
-        for hash in hashes_of(row, now) {
-            if wanted.contains(&hash) {
-                present.entry(hash).or_default().insert(row.id);
-            }
-        }
-    }
-    let several: HashSet<i64> = olds
-        .iter()
-        .filter(|(_, hashes)| {
-            let copies: HashSet<i64> = hashes
-                .iter()
-                .filter_map(|hash| present.get(hash))
-                .flatten()
-                .copied()
-                .collect();
-            copies.len() > 1
-        })
-        .map(|(id, _)| *id)
+        .map(|row| (row.id, row.path.as_path(), row.size, row.hashes.clone()));
+    let several: HashSet<i64> = holders(&olds, present, read)
+        .into_iter()
+        .filter(|(_, copies)| copies.len() > 1)
+        .map(|(id, _)| id)
         .collect();
     let (out, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut found.clear)
         .into_iter()

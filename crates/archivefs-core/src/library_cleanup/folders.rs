@@ -1098,6 +1098,7 @@ pub fn clean_up_everything(
     }
     run_parts(
         db,
+        gate,
         places,
         folders.into_iter().collect(),
         combine,
@@ -1109,7 +1110,7 @@ pub fn clean_up_everything(
         cancel,
     )
     .map(|done| FolderCleanup {
-        changed: left,
+        changed: left + done.changed,
         ..done
     })
 }
@@ -1186,6 +1187,7 @@ fn clean_up_rows(
     let folders = picked.iter().map(|row| row.folder.clone()).collect();
     run_parts(
         db,
+        gate,
         places,
         folders,
         combine,
@@ -1204,9 +1206,10 @@ fn clean_up_rows(
 #[allow(clippy::too_many_arguments)]
 fn run_parts(
     db: &mut Database,
+    gate: &PathGate,
     places: &Places,
     folders: Vec<PathBuf>,
-    combine: Vec<Pair>,
+    mut combine: Vec<Pair>,
     retire_plan: Option<crate::catalogue_health::ForgetMissingPlan>,
     empty: Vec<EmptyFolder>,
     automatic: bool,
@@ -1234,6 +1237,14 @@ fn run_parts(
     } else {
         None
     };
+    let shown = combine.len();
+    // The safe copy of a large library takes a while: an old file that came
+    // back meanwhile, or whose drive went, is no move any more.
+    let mut came_back = 0;
+    if backup.is_some() && !combine.is_empty() {
+        combine = super::still_gone(db, gate, combine)?;
+        came_back = shown - combine.len();
+    }
     let id = empty_folders::new_removal_id();
     let name = db
         .path()
@@ -1268,7 +1279,7 @@ fn run_parts(
         combined: 0,
         retired: 0,
         not_checked: 0,
-        changed: 0,
+        changed: came_back,
         folders_removed: 0,
         folders_left: Vec::new(),
         stopped: None,
@@ -1293,12 +1304,25 @@ fn run_parts(
             None => db.combine_records_part_of(&combine, &id, &mut step, cancel)?,
         };
         done.combined = result.combined;
+        done.changed += result.changed;
+        if done.combined == 0 && result.failed.is_none() && !result.cancelled {
+            // Every one of them changed meanwhile: there is nothing to undo.
+            receipt.combine = None;
+            if retire_plan.is_none() && empty.is_empty() {
+                let _ = fs::remove_file(&receipt_path);
+                return Err(ArchiveFsError::Config(
+                    "The library changed since you looked. Nothing was changed; look again.".into(),
+                ));
+            }
+        }
         let state = if result.combined == total {
             PartState::Done
         } else {
             PartState::Partly
         };
-        receipt.combine = Some((state, Some(result.receipt_path.clone()), result.combined));
+        if receipt.combine.is_some() {
+            receipt.combine = Some((state, Some(result.receipt_path.clone()), result.combined));
+        }
         write_receipt(&receipt_path, &receipt)?;
         if let Some(why) = result.failed {
             stop(&mut receipt, &mut done, why)?;
@@ -1327,26 +1351,32 @@ fn run_parts(
             total: retiring,
             step: "Removing old records (kept in the receipt for Undo)",
         });
-        // Combining changed the library, so the plan made before it is out
-        // of date: plan the very same records again, and go on only if that
-        // removes exactly them (anything else: nothing is removed).
-        if done.combined > 0 {
-            let chosen: Vec<i64> = plan.removable().map(|e| e.archive_id).collect();
+        // The plan was made before the safe copy, and combining changed the
+        // library: the very same records are planned again.
+        if everything || done.combined > 0 {
+            let removes = |plan: &crate::catalogue_health::ForgetMissingPlan| -> Vec<_> {
+                let rows = plan.removable();
+                rows.map(|e| (e.archive_id, e.removes.clone())).collect()
+            };
+            let before = removes(&plan);
+            let chosen: Vec<i64> = before.iter().map(|(id, _)| *id).collect();
             let again = db
                 .preview_retire_chosen_records(&places.library_roots, &chosen)
                 .map_err(|e| e.to_string())
                 .and_then(|again| {
-                    let same = again
-                        .removable()
-                        .map(|e| e.archive_id)
-                        .collect::<BTreeSet<_>>()
-                        == chosen.iter().copied().collect();
-                    same.then_some(again).ok_or_else(|| {
-                        "the library changed while combining; look again".to_string()
-                    })
+                    // Of old records with nothing on them, those that changed
+                    // are left out one by one; anything else only as shown.
+                    (everything || removes(&again) == before)
+                        .then_some(again)
+                        .ok_or_else(|| {
+                            "the library changed while combining; look again".to_string()
+                        })
                 });
             match again {
-                Ok(again) => plan = again,
+                Ok(again) => {
+                    done.changed += before.len() - again.removable().count();
+                    plan = again;
+                }
                 Err(why) => {
                     stop(
                         &mut receipt,
@@ -1357,7 +1387,17 @@ fn run_parts(
                 }
             }
         }
-        match db.apply_forget_confirmed_missing(&plan) {
+        let retired = if everything {
+            db.retire_still_empty(&plan)
+        } else {
+            db.apply_forget_confirmed_missing(&plan)
+                .map(|result| (result, 0))
+        };
+        let retired = retired.map(|(result, changed)| {
+            done.changed += changed;
+            result
+        });
+        match retired {
             Ok(result) if result.receipt_path.is_none() && !result.not_checked.is_empty() => {
                 done.not_checked = result.not_checked.len();
                 stop(
@@ -1368,6 +1408,11 @@ fn run_parts(
                         .into(),
                 )?;
                 return Ok(done);
+            }
+            Ok(result) if result.receipt_path.is_none() => {
+                // All of them changed: they stay, and there is nothing to undo.
+                receipt.retire = None;
+                write_receipt(&receipt_path, &receipt)?;
             }
             Ok(result) => {
                 done.retired = result.forgotten;
@@ -1493,6 +1538,7 @@ pub fn reconcile_proven_moves_after_scan(
     }
     run_parts(
         db,
+        gate,
         places,
         folders.into_iter().collect(),
         kept,

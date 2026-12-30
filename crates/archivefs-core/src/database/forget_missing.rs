@@ -1157,6 +1157,7 @@ impl Database {
         &self,
         plan: &ForgetMissingPlan,
         selected: &[&ForgetMissingEntry],
+        mut came_back: Option<&mut BTreeSet<i64>>,
     ) -> Result<BTreeSet<i64>> {
         let rows: Vec<&ForgetMissingEntry> = selected
             .iter()
@@ -1175,7 +1176,10 @@ impl Database {
         for e in &rows {
             match now.get(&e.archive_id) {
                 Some(place) if place.state == StorageState::Available => {
-                    return Err(stale("a file reappeared since the preview"));
+                    match came_back.as_deref_mut() {
+                        Some(back) => back.insert(e.archive_id),
+                        None => return Err(stale("a file reappeared since the preview")),
+                    };
                 }
                 Some(place) if place.gone(e.drive_unrecorded) => {}
                 _ => {
@@ -1217,7 +1221,14 @@ impl Database {
                 match there {
                     Some(there) if there == listed => {}
                     Some(_) => {
-                        return Err(stale("a file at a mapped path changed since the preview"));
+                        match came_back.as_deref_mut() {
+                            Some(back) => back.insert(e.archive_id),
+                            None => {
+                                return Err(stale(
+                                    "a file at a mapped path changed since the preview",
+                                ));
+                            }
+                        };
                     }
                     None => {
                         unclear.insert(e.archive_id);
@@ -1357,24 +1368,7 @@ impl Database {
     /// The records with something of their own: what [`KEPT_STATE`] names, a
     /// checksum, an identity report, a check result, an installation.
     pub(crate) fn records_with_marks(&self) -> Result<HashSet<i64>> {
-        let mut statement = self
-            .connection
-            .prepare(
-                "SELECT id FROM archives WHERE coalesce(content_hash,'')<>'' \
-                 OR coalesce(archive_hash,'')<>'' OR identity_report_json IS NOT NULL \
-                 OR archive_kind='installed_game' \
-                 UNION SELECT archive_id FROM dat_set_audit_results WHERE archive_id IS NOT NULL \
-                 UNION SELECT archive_id FROM installed_games WHERE archive_id IS NOT NULL",
-            )
-            .map_err(|e| db_error("read what records hold", e))?;
-        let mut marked: HashSet<i64> = statement
-            .query_map([], |r| r.get(0))
-            .and_then(Iterator::collect)
-            .map_err(|e| db_error("read what records hold", e))?;
-        for (_, sql) in KEPT_STATE {
-            marked.extend(ids_with(&self.connection, sql)?);
-        }
-        Ok(marked)
+        marked_records(&self.connection)
     }
 
     /// Applies exactly the reviewed `plan`: all confirmed rows or nothing,
@@ -1417,6 +1411,18 @@ impl Database {
         self.forget_reviewed(plan)
     }
 
+    /// Retires the records of `plan`, all of them old records with nothing on
+    /// them. Every one is looked at again inside the transaction that removes
+    /// it: what is on it now, its title, whether a present file still has its
+    /// name and size, its place and its file. One that changed is left as it
+    /// is; how many were is the second value.
+    pub(crate) fn retire_still_empty(
+        &mut self,
+        plan: &ForgetMissingPlan,
+    ) -> Result<(ForgetMissingResult, usize)> {
+        self.forget_rows(plan, true)
+    }
+
     /// Removes the rows of a plan just found to be current. A record whose
     /// drive gives no clear answer at the last look is left out before
     /// anything is written, so Undo's receipt names exactly what is removed.
@@ -1424,30 +1430,39 @@ impl Database {
         &mut self,
         plan: &ForgetMissingPlan,
     ) -> Result<ForgetMissingResult> {
+        self.forget_rows(plan, false).map(|(result, _)| result)
+    }
+
+    /// `only_empty`: see [`Self::retire_still_empty`]; else a record that
+    /// changed refuses the whole plan.
+    fn forget_rows(
+        &mut self,
+        plan: &ForgetMissingPlan,
+        only_empty: bool,
+    ) -> Result<(ForgetMissingResult, usize)> {
         let mut selected: Vec<&ForgetMissingEntry> = plan.removable().collect();
-        let unclear = self.unclear_removed_rows(plan, &selected)?;
-        selected.retain(|e| !unclear.contains(&e.archive_id));
-        let not_checked: Vec<i64> = unclear.into_iter().collect();
-        if selected.is_empty() {
-            return Ok(ForgetMissingResult {
-                forgotten: 0,
-                archive_ids: Vec::new(),
-                removed: RelatedRows::default(),
-                not_checked,
-                receipt_path: None,
-            });
-        }
-        let ids: Vec<i64> = selected.iter().map(|e| e.archive_id).collect();
-        let snapshot = self.snapshot_rows(&ids)?;
-        let receipt_path = write_new_receipt(&self.path, &plan.token(), &snapshot)?;
-        if let Err(error) = self.forget_in_transaction(plan, &selected, &ids) {
+        let shown = selected.len();
+        let mut came_back = BTreeSet::new();
+        let unclear =
+            self.unclear_removed_rows(plan, &selected, only_empty.then_some(&mut came_back))?;
+        selected.retain(|e| !unclear.contains(&e.archive_id) && !came_back.contains(&e.archive_id));
+        let not_checked: Vec<i64> = unclear.difference(&came_back).copied().collect();
+        let mut receipt_path = None;
+        if !selected.is_empty()
+            && let Err(error) =
+                self.forget_in_transaction(plan, &mut selected, only_empty, &mut receipt_path)
+        {
             // Rolled back: nothing was removed, so the journal is void.
-            let _ = fs::remove_file(&receipt_path);
+            if let Some(path) = &receipt_path {
+                let _ = fs::remove_file(path);
+            }
             return Err(error);
         }
         // A failure to mark the receipt is harmless: undo accepts an
         // unmarked receipt whose rows are all absent.
-        let _ = set_receipt_state(&receipt_path, ReceiptState::Applied);
+        if let Some(path) = &receipt_path {
+            let _ = set_receipt_state(path, ReceiptState::Applied);
+        }
         let mut removed = RelatedRows::default();
         for e in &selected {
             removed.platform_assignments += e.removes.platform_assignments;
@@ -1456,20 +1471,25 @@ impl Database {
             removed.verified_identity_facts += e.removes.verified_identity_facts;
             removed.screenscraper_enrichments += e.removes.screenscraper_enrichments;
         }
-        Ok(ForgetMissingResult {
-            forgotten: ids.len(),
-            archive_ids: ids,
+        let changed = shown - selected.len() - not_checked.len();
+        let result = ForgetMissingResult {
+            forgotten: selected.len(),
+            archive_ids: selected.iter().map(|e| e.archive_id).collect(),
             removed,
             not_checked,
-            receipt_path: Some(receipt_path),
-        })
+            receipt_path,
+        };
+        Ok((result, changed))
     }
 
+    /// Removes `selected`, less what `only_empty` leaves out, and names the
+    /// receipt it wrote before the first removal in `receipt`.
     fn forget_in_transaction(
         &mut self,
         plan: &ForgetMissingPlan,
-        selected: &[&ForgetMissingEntry],
-        ids: &[i64],
+        selected: &mut Vec<&ForgetMissingEntry>,
+        only_empty: bool,
+        receipt: &mut Option<PathBuf>,
     ) -> Result<()> {
         let tx = self
             .connection
@@ -1482,98 +1502,38 @@ impl Database {
                 |r| r.get(0),
             )
             .map_err(|e| db_error("revalidate plan epoch", e))?;
-        if epoch != plan.epoch {
+        if !only_empty && epoch != plan.epoch {
             return Err(stale("the catalogue changed since the preview"));
         }
+        if only_empty {
+            let asked: Vec<(i64, &Path)> = selected
+                .iter()
+                .map(|e| (e.archive_id, e.absolute_path.as_path()))
+                .collect();
+            let empty =
+                crate::library_cleanup::empty_records::still_empty(&tx, &self.path, &asked)?;
+            selected.retain(|e| empty.contains(&e.archive_id));
+        }
         let mut checked = HashSet::new();
-        for e in selected {
-            if e.classification == MissingClassification::RemovedSourceAbsent {
-                recheck_removed_source_row(&tx, e)?;
-                continue;
-            }
-            if e.classification == MissingClassification::SubsumedBySet {
-                recheck_set_member_row(&tx, e)?;
-                continue;
-            }
-            let ev = e.evidence.as_ref().expect("confirmed rows carry evidence");
-            if checked.insert(e.source_folder_id) {
-                let binding = SourceRootBinding::inspect(&e.source_path)
-                    .ok_or_else(|| stale("a source can no longer be inspected"))?;
-                assert_missing_authority(
-                    &tx,
-                    e.source_folder_id,
-                    ev.scan_run_id,
-                    e.source_path.as_os_str().as_bytes(),
-                    &binding,
-                )
-                .map_err(|error| stale(&error.to_string()))?;
-            }
-            let current: Option<(Vec<u8>, i64, Option<String>, String)> = tx
-                .query_row(
-                    "SELECT absolute_path_cached,source_folder_id,last_verified_missing_at,archive_kind FROM archives WHERE id=?1",
-                    [e.archive_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                )
-                .optional()
-                .map_err(|e| db_error("revalidate forget row", e))?;
-            let Some((path, source, flag, kind)) = current else {
-                return Err(stale("an entry no longer exists"));
-            };
-            if path != e.absolute_path.as_os_str().as_bytes()
-                || source != e.source_folder_id
-                || flag.as_deref() != Some(ev.missing_recorded_at.as_str())
-            {
-                return Err(stale("an entry changed since the preview"));
-            }
-            let still_absent = observe_owned(
-                &e.source_path,
-                source_root_identity(&e.source_path),
-                &e.absolute_path,
-                crate::archive_kind_is_directory_item(&kind),
-            )
-            .probe
-                == FsProbe::Missing;
-            if !still_absent {
-                return Err(stale("a file reappeared since the preview"));
-            }
-            if let Some(by) = &e.replaced_by {
-                // The file must still be listed, present, at the same path.
-                let replacement: Option<(Vec<u8>, Option<String>, String)> = tx
-                    .query_row(
-                        "SELECT absolute_path_cached,last_verified_missing_at,archive_kind FROM archives WHERE id=?1",
-                        [by.archive_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )
-                    .optional()
-                    .map_err(|e| db_error("revalidate replacement row", e))?;
-                let Some((path, flag, kind)) = replacement else {
-                    return Err(stale("a replacement row no longer exists"));
-                };
-                if path != by.absolute_path.as_os_str().as_bytes() || flag.is_some() {
-                    return Err(stale("a replacement row changed since the preview"));
+        let mut held = Vec::with_capacity(selected.len());
+        for e in selected.iter().copied() {
+            match recheck_row(&tx, e, &mut checked) {
+                Ok(()) => held.push(e),
+                Err(error) if only_empty => {
+                    log::info!("retire: record {} is left: {error}", e.archive_id);
                 }
-                let probe = std::fs::symlink_metadata(&by.absolute_path);
-                let present = probe.is_ok_and(|m| {
-                    if crate::archive_kind_is_directory_item(&kind) {
-                        m.is_dir()
-                    } else {
-                        m.is_file()
-                    }
-                });
-                if !present {
-                    return Err(stale("a replacement file is no longer present"));
-                }
-                for (what, sql) in KEPT_STATE {
-                    let n: i64 = tx
-                        .query_row(sql, [e.archive_id], |r| r.get(0))
-                        .map_err(|e| db_error("revalidate kept state", e))?;
-                    if n > 0 {
-                        return Err(stale(&format!("an entry now carries {what}")));
-                    }
-                }
+                Err(error) => return Err(error),
             }
         }
-        for id in ids {
+        *selected = held;
+        if selected.is_empty() {
+            return Ok(());
+        }
+        // The old rows go to the receipt before they are touched.
+        let ids: Vec<i64> = selected.iter().map(|e| e.archive_id).collect();
+        let snapshot = snapshot_of(&tx, &ids)?;
+        *receipt = Some(write_new_receipt(&self.path, &plan.token(), &snapshot)?);
+        for id in &ids {
             for table in CHILD_TABLES {
                 tx.execute(&format!("DELETE FROM {table} WHERE archive_id=?1"), [id])
                     .map_err(|e| db_error("remove related catalogue rows", e))?;
@@ -1586,7 +1546,7 @@ impl Database {
             }
         }
         // Last look before commit: sources must still be what the plan used.
-        for e in selected {
+        for e in selected.iter() {
             if e.classification == MissingClassification::RemovedSourceAbsent {
                 continue;
             }
@@ -1601,12 +1561,7 @@ impl Database {
     }
 
     pub(super) fn snapshot_rows(&self, ids: &[i64]) -> Result<Vec<TableSnapshot>> {
-        let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
-        let mut out = vec![dump(&self.connection, "archives", "id", &list)?];
-        for table in CHILD_TABLES {
-            out.push(dump(&self.connection, table, "archive_id", &list)?);
-        }
-        Ok(out)
+        snapshot_of(&self.connection, ids)
     }
 
     /// Restores a forgotten batch from its receipt, all or nothing. Refuses if
@@ -1693,6 +1648,130 @@ impl Database {
         let _ = write_receipt_state(receipt_path, &receipt);
         Ok(restored)
     }
+}
+
+fn snapshot_of(connection: &rusqlite::Connection, ids: &[i64]) -> Result<Vec<TableSnapshot>> {
+    let list = ids.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
+    let mut out = vec![dump(connection, "archives", "id", &list)?];
+    for table in CHILD_TABLES {
+        out.push(dump(connection, table, "archive_id", &list)?);
+    }
+    Ok(out)
+}
+
+/// Inside the forget transaction: a record is still what the preview saw, and
+/// its file is still not there. `checked`: sources found to be as they were.
+fn recheck_row(
+    tx: &rusqlite::Transaction<'_>,
+    e: &ForgetMissingEntry,
+    checked: &mut HashSet<i64>,
+) -> Result<()> {
+    if e.classification == MissingClassification::RemovedSourceAbsent {
+        return recheck_removed_source_row(tx, e);
+    }
+    if e.classification == MissingClassification::SubsumedBySet {
+        return recheck_set_member_row(tx, e);
+    }
+    let ev = e.evidence.as_ref().expect("confirmed rows carry evidence");
+    if !checked.contains(&e.source_folder_id) {
+        let binding = SourceRootBinding::inspect(&e.source_path)
+            .ok_or_else(|| stale("a source can no longer be inspected"))?;
+        assert_missing_authority(
+            tx,
+            e.source_folder_id,
+            ev.scan_run_id,
+            e.source_path.as_os_str().as_bytes(),
+            &binding,
+        )
+        .map_err(|error| stale(&error.to_string()))?;
+        checked.insert(e.source_folder_id);
+    }
+    let current: Option<(Vec<u8>, i64, Option<String>, String)> = tx
+                .query_row(
+                    "SELECT absolute_path_cached,source_folder_id,last_verified_missing_at,archive_kind FROM archives WHERE id=?1",
+                    [e.archive_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()
+                .map_err(|e| db_error("revalidate forget row", e))?;
+    let Some((path, source, flag, kind)) = current else {
+        return Err(stale("an entry no longer exists"));
+    };
+    if path != e.absolute_path.as_os_str().as_bytes()
+        || source != e.source_folder_id
+        || flag.as_deref() != Some(ev.missing_recorded_at.as_str())
+    {
+        return Err(stale("an entry changed since the preview"));
+    }
+    let still_absent = observe_owned(
+        &e.source_path,
+        source_root_identity(&e.source_path),
+        &e.absolute_path,
+        crate::archive_kind_is_directory_item(&kind),
+    )
+    .probe
+        == FsProbe::Missing;
+    if !still_absent {
+        return Err(stale("a file reappeared since the preview"));
+    }
+    if let Some(by) = &e.replaced_by {
+        // The file must still be listed, present, at the same path.
+        let replacement: Option<(Vec<u8>, Option<String>, String)> = tx
+                    .query_row(
+                        "SELECT absolute_path_cached,last_verified_missing_at,archive_kind FROM archives WHERE id=?1",
+                        [by.archive_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()
+                    .map_err(|e| db_error("revalidate replacement row", e))?;
+        let Some((path, flag, kind)) = replacement else {
+            return Err(stale("a replacement row no longer exists"));
+        };
+        if path != by.absolute_path.as_os_str().as_bytes() || flag.is_some() {
+            return Err(stale("a replacement row changed since the preview"));
+        }
+        let probe = std::fs::symlink_metadata(&by.absolute_path);
+        let present = probe.is_ok_and(|m| {
+            if crate::archive_kind_is_directory_item(&kind) {
+                m.is_dir()
+            } else {
+                m.is_file()
+            }
+        });
+        if !present {
+            return Err(stale("a replacement file is no longer present"));
+        }
+        for (what, sql) in KEPT_STATE {
+            let n: i64 = tx
+                .query_row(sql, [e.archive_id], |r| r.get(0))
+                .map_err(|e| db_error("revalidate kept state", e))?;
+            if n > 0 {
+                return Err(stale(&format!("an entry now carries {what}")));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// See [`Database::records_with_marks`].
+pub(crate) fn marked_records(connection: &rusqlite::Connection) -> Result<HashSet<i64>> {
+    let mut statement = connection
+        .prepare(
+            "SELECT id FROM archives WHERE coalesce(content_hash,'')<>'' \
+                 OR coalesce(archive_hash,'')<>'' OR identity_report_json IS NOT NULL \
+                 OR archive_kind='installed_game' \
+                 UNION SELECT archive_id FROM dat_set_audit_results WHERE archive_id IS NOT NULL \
+                 UNION SELECT archive_id FROM installed_games WHERE archive_id IS NOT NULL",
+        )
+        .map_err(|e| db_error("read what records hold", e))?;
+    let mut marked: HashSet<i64> = statement
+        .query_map([], |r| r.get(0))
+        .and_then(Iterator::collect)
+        .map_err(|e| db_error("read what records hold", e))?;
+    for (_, sql) in KEPT_STATE {
+        marked.extend(ids_with(connection, sql)?);
+    }
+    Ok(marked)
 }
 
 /// The records a [`KEPT_STATE`] question finds something for.
