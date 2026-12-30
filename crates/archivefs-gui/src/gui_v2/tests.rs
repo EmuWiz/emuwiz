@@ -5813,8 +5813,7 @@ fn activity_and_the_status_bar_name_the_same_unlisted_work() {
     app.router.current = Route::Section(Section::Activity);
     assert!(app.unlisted_work().is_empty());
     assert_eq!(app.running_work_count(), 0);
-    let (_sender, receiver) = std::sync::mpsc::channel();
-    app.auto_identify.counts_receiver = Some(receiver);
+    let _counting = app.auto_identify.pretend_counting_for_test();
     assert_eq!(app.unlisted_work(), ["Counting your collection…"]);
     assert_eq!(app.running_work_count(), 1);
     let strings = text(&pump_imagery(&context, &mut app, [1280.0, 720.0]));
