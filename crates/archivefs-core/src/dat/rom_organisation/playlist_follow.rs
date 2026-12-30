@@ -1673,6 +1673,20 @@ pub fn summarise(events: &[PlaylistEvent], lines: &[String]) -> Option<String> {
     (!said.is_empty()).then(|| format!("{}{details}", said.join(" ")))
 }
 
+/// [`what_still_waits`] for another module (the picture repair): `None` says
+/// nothing of the rename's lists or pictures is left to do, read now and
+/// changing nothing. Games that trade names are judged by the paths no move
+/// leads to, as the follow itself does.
+pub(super) fn still_waits(
+    home: Option<&Path>,
+    journal_dir: &Path,
+    history_ids: &[&str],
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) -> Option<Waiting> {
+    what_still_waits(home, journal_dir, history_ids, kind, moves)
+}
+
 /// What is left to do for `moves`, if anything: a list held by an open app, or
 /// a file or gamelist beside the games that still has the other name.
 fn what_still_waits(
