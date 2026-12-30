@@ -186,7 +186,7 @@ fn apply_message(
             text.push_str(details);
         }
     } else if done.games > 0 {
-        text.push_str(" \"Undo this rename\" on this page puts them all back.");
+        text.push_str(" The Undo button on this page puts them all back.");
     }
     text
 }

@@ -1286,6 +1286,15 @@ pub fn finish_follows(
             );
             continue;
         };
+        // A ring of games that trade names moves a file through a free name:
+        // after it, a step's old or new name is held by another game's file,
+        // which "where the files are now" reads as not put back or not
+        // settled. The journal says what each step did, so for a whole ring
+        // that is finished (or wholly put back) the steps' own moves stand.
+        let (forward, back, unsettled_here) = match ring_moves(transaction, &journals) {
+            Some((forward, back)) => (forward, back, None),
+            None => (forward, back, unsettled_here),
+        };
         if let Some(why) = unsettled_here {
             unsettled.push((id.as_str(), why));
         } else if forward.is_empty() && back.is_empty() {
@@ -1372,6 +1381,78 @@ pub fn finish_follows(
         };
     }
     (!lines.is_empty()).then(|| lines.join(" "))
+}
+
+/// The moves of one step of a ring of games that trade names, when the whole
+/// ring is finished or wholly put back: `(forward, back)`, each straight from
+/// the journal. `None` for any other rename, or a ring part-way (the files
+/// then say where things are).
+pub(super) fn ring_moves(
+    transaction: &RenameTransaction,
+    journals: &[RenameTransaction],
+) -> Option<(BTreeMap<PathBuf, PathBuf>, BTreeMap<PathBuf, PathBuf>)> {
+    let group = super::game_rename::rename_group_of(transaction)?;
+    let steps: Vec<&RenameTransaction> = journals
+        .iter()
+        .filter(|journal| {
+            super::game_rename::rename_group_of(journal).is_some_and(|other| other.id == group.id)
+        })
+        .collect();
+    let through_free_name = steps.iter().any(|journal| {
+        journal.entries.iter().any(|entry| {
+            entry
+                .destination_path
+                .to_string_lossy()
+                .contains(" (swapping")
+        })
+    });
+    if !through_free_name {
+        return None;
+    }
+    let moves = |state: EntryState| -> Vec<(&PathBuf, &PathBuf)> {
+        transaction
+            .entries
+            .iter()
+            .filter(|entry| entry.state == state)
+            .filter(|entry| {
+                matches!(
+                    entry.operation,
+                    crate::dat::rename_apply::model::TransactionOperation::RenameMove
+                )
+            })
+            .filter(|entry| entry.source_path != entry.destination_path)
+            .map(|entry| (&entry.source_path, &entry.destination_path))
+            .collect()
+    };
+    let every = |state: EntryState| {
+        steps.iter().all(|journal| {
+            journal
+                .entries
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        entry.operation,
+                        crate::dat::rename_apply::model::TransactionOperation::RenameMove
+                    )
+                })
+                .all(|entry| entry.state == state)
+        })
+    };
+    if every(EntryState::RolledBack) {
+        let back = moves(EntryState::RolledBack)
+            .into_iter()
+            .map(|(old, new)| (new.clone(), old.clone()))
+            .collect();
+        Some((BTreeMap::new(), back))
+    } else if every(EntryState::Applied) {
+        let forward = moves(EntryState::Applied)
+            .into_iter()
+            .map(|(old, new)| (old.clone(), new.clone()))
+            .collect();
+        Some((forward, BTreeMap::new()))
+    } else {
+        None
+    }
 }
 
 /// A batch whose lists follow later: history id, (group, step), moves.

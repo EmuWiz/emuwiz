@@ -789,3 +789,28 @@ fn history_and_the_page_undo_the_same_whole_apply_from_any_of_its_journals() {
         );
     }
 }
+
+#[test]
+fn the_artwork_of_a_ring_follows_each_step_forward_and_back_whatever_files_hold_the_names() {
+    use crate::dat::rom_organisation::playlist_follow::ring_moves;
+    let names = ["A [a].nes", "A [b].nes"];
+    let lib = Ring::new(&names);
+    let ids = lib.apply(&lib.previews(&names)).unwrap();
+    let journals = crate::dat::rename_apply::journal::list_journals(&lib.journal()).0;
+    // Finished: every step's own move forward, although the files at the
+    // names say otherwise (each name holds the other game's file).
+    let forward: Vec<_> = journals
+        .iter()
+        .map(|journal| ring_moves(journal, &journals).unwrap().0.len())
+        .collect();
+    assert_eq!(forward, vec![1, 1, 1], "{forward:?}");
+    undo_rename_group(&lib.journal(), &ids[0], &AtomicBool::new(false)).unwrap();
+    let journals = crate::dat::rename_apply::journal::list_journals(&lib.journal()).0;
+    // Put back: every step's own move back, not only the one whose new name
+    // is gone (the others' names hold the originals again).
+    let back: Vec<_> = journals
+        .iter()
+        .map(|journal| ring_moves(journal, &journals).unwrap().1.len())
+        .collect();
+    assert_eq!(back, vec![1, 1, 1], "{back:?}");
+}
