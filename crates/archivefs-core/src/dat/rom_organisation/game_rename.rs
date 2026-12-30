@@ -207,6 +207,10 @@ impl ApprovalSurface {
 }
 
 /// Journal marker on a save entry carried with its game (for History wording).
+/// Part of the reason a rename is refused because its save's new name is one
+/// another game would use for its own saves.
+pub const SAVE_NAME_SHARED: &str = "would use for its saves too";
+
 pub const SAVE_ENTRY_KEY: &str = crate::database::organisation_paths::SAVE_KEY;
 
 /// Journal marker on every renamed game: which surface approved it.
@@ -4915,7 +4919,7 @@ fn plan_save_renames_sorting(
                 claimed_by_another_game(&new_others, &new_stem, &file_name_of(&destination))
             {
                 return Err(format!(
-                    "{} is a name {} would use for its saves too, so the renamed save would be shared with it. Rename refused. Nothing was changed.",
+                    "{} is a name {} {SAVE_NAME_SHARED}, so the renamed save would be shared with it. Rename refused. Nothing was changed.",
                     destination.display(),
                     other.display()
                 ));

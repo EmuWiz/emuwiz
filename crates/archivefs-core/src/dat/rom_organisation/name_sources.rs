@@ -525,6 +525,89 @@ pub const NAME_OPEN: &str = "The catalogues do not settle this game's name. Choo
 /// Starts the reason for the second of two games that would get one name.
 pub const SAME_NAME_IN_LIST: &str = "Another game in this list would also be named";
 
+/// Why a row of the Rename page is not renamed, as a kind the page can group
+/// and count ("212 already exist under the catalogue name"). Read from the
+/// row's reason, which is always made from the same constants, so the kind
+/// and the words cannot drift apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SkipKind {
+    /// The file already has the name the rule gives it.
+    AlreadyNamed,
+    /// No current, proved catalogue match: never checked, or something
+    /// changed since. A check (or a suggestion) is what helps.
+    NoVerifiedName,
+    /// Checked, and no catalogue of its system could settle it.
+    NoCatalogueListsIt,
+    /// The catalogues disagree about the name: the person chooses one.
+    NameOpen,
+    /// Another file already has the new name (often a correctly named copy
+    /// of the same game: a duplicate). Nothing is overwritten.
+    DestinationExists,
+    /// A file whose name differs from the new name only by case exists.
+    CaseOnly,
+    /// Another game in the same list would get the same name.
+    SameNameInList,
+    /// The renamed save would take a name another game uses for its saves.
+    SaveNameTaken,
+    /// A 7z or RAR file: only its title changes for now.
+    ArchiveTitleOnly,
+    /// Any other reason.
+    Other,
+}
+
+impl SkipKind {
+    /// The kind of a reason a row gives for not being renamed.
+    pub fn of_reason(reason: &str) -> SkipKind {
+        use super::game_rename::SAVE_NAME_SHARED;
+        use super::plan::{CASE_ONLY_EXISTS, DESTINATION_EXISTS};
+        if reason == NAME_UNCHANGED {
+            SkipKind::AlreadyNamed
+        } else if reason.starts_with(NO_VERIFIED_NAME) {
+            SkipKind::NoVerifiedName
+        } else if reason.starts_with(CHECKED_NO_ANSWER) {
+            SkipKind::NoCatalogueListsIt
+        } else if reason.starts_with(NAME_OPEN) {
+            SkipKind::NameOpen
+        } else if reason.starts_with(SAME_NAME_IN_LIST) {
+            SkipKind::SameNameInList
+        } else if reason.contains(DESTINATION_EXISTS) {
+            SkipKind::DestinationExists
+        } else if reason.contains(CASE_ONLY_EXISTS) {
+            SkipKind::CaseOnly
+        } else if reason.contains(SAVE_NAME_SHARED) {
+            SkipKind::SaveNameTaken
+        } else if reason.starts_with(KEEPS_ITS_NAME_ROW)
+            || reason.contains(crate::dat::rename_policy::KEEPS_ITS_NAME_WHY)
+        {
+            SkipKind::ArchiveTitleOnly
+        } else {
+            SkipKind::Other
+        }
+    }
+}
+
+impl RuleRow {
+    /// Why this row is not renamed; `None` when it can be.
+    pub fn skip_kind(&self) -> Option<SkipKind> {
+        self.preview
+            .as_ref()
+            .err()
+            .map(|reason| SkipKind::of_reason(reason))
+    }
+}
+
+/// How many rows are not renamed, by kind, most first (then by kind). Pure:
+/// call it once on the worker.
+pub fn group_skips<'a>(rows: impl IntoIterator<Item = &'a RuleRow>) -> Vec<(SkipKind, usize)> {
+    let mut counts: HashMap<SkipKind, usize> = HashMap::new();
+    for kind in rows.into_iter().filter_map(RuleRow::skip_kind) {
+        *counts.entry(kind).or_default() += 1;
+    }
+    let mut out: Vec<_> = counts.into_iter().collect();
+    out.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    out
+}
+
 /// A game offered to a rule.
 #[derive(Debug, Clone)]
 pub struct RuleGame {
@@ -1269,6 +1352,70 @@ pub fn apply_by_rule_detailed(
 
 #[cfg(test)]
 mod tests {
+    /// Every reason the Rename page gives is grouped under its own kind, and
+    /// rows that can be renamed are not counted.
+    #[test]
+    fn each_skip_reason_has_its_kind_and_groups_count_them() {
+        use super::super::plan::{CASE_ONLY_EXISTS, DESTINATION_EXISTS};
+        let cases = [
+            (NAME_UNCHANGED.to_string(), SkipKind::AlreadyNamed),
+            (NO_VERIFIED_NAME.to_string(), SkipKind::NoVerifiedName),
+            (
+                checked_no_answer("2026-12-15"),
+                SkipKind::NoCatalogueListsIt,
+            ),
+            (
+                checked_not_listed("2026-12-15"),
+                SkipKind::NoCatalogueListsIt,
+            ),
+            (format!("{NAME_OPEN} (3 names)"), SkipKind::NameOpen),
+            (format!("{SAME_NAME_IN_LIST} X."), SkipKind::SameNameInList),
+            (
+                format!("This rename cannot be done: {DESTINATION_EXISTS}. Nothing was changed."),
+                SkipKind::DestinationExists,
+            ),
+            (
+                format!("This rename cannot be done: {CASE_ONLY_EXISTS}. Nothing was changed."),
+                SkipKind::CaseOnly,
+            ),
+            (
+                format!(
+                    "/s/a.srm is a name /g/b.z64 {} , so …",
+                    super::super::game_rename::SAVE_NAME_SHARED
+                ),
+                SkipKind::SaveNameTaken,
+            ),
+            (KEEPS_ITS_NAME_ROW.to_string(), SkipKind::ArchiveTitleOnly),
+            ("something new".to_string(), SkipKind::Other),
+        ];
+        for (reason, kind) in &cases {
+            assert_eq!(SkipKind::of_reason(reason), *kind, "{reason}");
+        }
+        let row = |preview: Result<super::super::game_rename::GameRenamePreview, String>| RuleRow {
+            source: "/g/a.z64".into(),
+            title: "a".into(),
+            current: "a.z64".into(),
+            proposed: None,
+            candidates: Vec::new(),
+            agreed: None,
+            preview,
+        };
+        let rows = vec![
+            row(Err(NAME_UNCHANGED.into())),
+            row(Err(NO_VERIFIED_NAME.into())),
+            row(Err(NAME_UNCHANGED.into())),
+            row(Err(format!("x {DESTINATION_EXISTS} y"))),
+        ];
+        assert_eq!(
+            group_skips(&rows),
+            vec![
+                (SkipKind::AlreadyNamed, 2),
+                (SkipKind::NoVerifiedName, 1),
+                (SkipKind::DestinationExists, 1),
+            ]
+        );
+    }
+
     use super::*;
 
     fn input<'a>(path: &'a Path, position: usize) -> NameInput<'a> {

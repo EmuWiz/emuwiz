@@ -16,6 +16,13 @@
 
 use std::path::{Path, PathBuf};
 
+/// A plan's reason when a file already has the new name. The Rename page
+/// groups its rows by these words ([`super::name_sources::SkipKind`]).
+pub const DESTINATION_EXISTS: &str = "the destination already exists; nothing is overwritten";
+
+/// A plan's reason when a file differing from the new name only by case exists.
+pub const CASE_ONLY_EXISTS: &str = "a file differing from the destination only by case exists";
+
 use crate::dat::classification::{
     ContentEligibility, ContentSelectionPolicy, DatContentClassification, DatOriginalMetadata,
 };
@@ -884,7 +891,7 @@ fn detect_collisions_with(
                     &entries[index].destination_path,
                 )
             } else {
-                "the destination already exists; nothing is overwritten"
+                DESTINATION_EXISTS
             };
             mark_conflict(entries, index, reason);
             continue;
@@ -915,11 +922,7 @@ fn detect_collisions_with(
                         .any(|name| *name != file_name && Some(name) != own.as_ref())
                 });
             if collision {
-                mark_conflict(
-                    entries,
-                    index,
-                    "a file differing from the destination only by case exists",
-                );
+                mark_conflict(entries, index, CASE_ONLY_EXISTS);
             }
         }
     }
@@ -1031,7 +1034,7 @@ pub(crate) fn detect_collisions_pairwise(
                     &entries[index].destination_path,
                 )
             } else {
-                "the destination already exists; nothing is overwritten"
+                DESTINATION_EXISTS
             };
             mark_conflict(entries, index, reason);
             continue;
@@ -1056,11 +1059,7 @@ pub(crate) fn detect_collisions_pairwise(
                     && Some(&name) != own.as_ref()
             });
             if collision {
-                mark_conflict(
-                    entries,
-                    index,
-                    "a file differing from the destination only by case exists",
-                );
+                mark_conflict(entries, index, CASE_ONLY_EXISTS);
             }
         }
     }
