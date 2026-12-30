@@ -134,7 +134,7 @@ where
         "About EmuWiz",
         Some("Check only when you ask. Results stay in this session; no installation or restart."),
     );
-    ui.label(format!("Current version: {}", current_emuwiz_version()));
+    ui.label(installed_build_text());
     ui.label(
         "Compares published version tags; local Git commits and binary identity are not compared.",
     );
@@ -194,6 +194,19 @@ where
     ui.label(format!("Official source: {EMUWIZ_OFFICIAL_REPOSITORY}"));
     ui.add_space(theme::SECTION_GAP);
     response
+}
+
+/// What the About card says is installed: the build label and source commit first (they change with
+/// every development revision), then the release line they belong to, which does not.
+fn installed_build_text() -> String {
+    installed_build_text_for(
+        &crate::build_identity::version_line(),
+        current_emuwiz_version(),
+    )
+}
+
+fn installed_build_text_for(build_line: &str, release_line: &str) -> String {
+    format!("Installed build: {build_line} (release line {release_line})")
 }
 
 #[cfg(test)]
