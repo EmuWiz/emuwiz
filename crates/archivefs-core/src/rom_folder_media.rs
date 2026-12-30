@@ -306,10 +306,10 @@ pub fn plan(moves: &BTreeMap<PathBuf, PathBuf>) -> MediaPlan {
             };
             for file in files {
                 let mut name = new_name.clone();
-                if let Some(own) = stem(&file) {
-                    if own != old_name {
-                        name.push(without_alternative(&own).1);
-                    }
+                if let Some(own) = stem(&file)
+                    && own != old_name
+                {
+                    name.push(without_alternative(&own).1);
                 }
                 if let Some(extension) = file.extension() {
                     name.push(".");
