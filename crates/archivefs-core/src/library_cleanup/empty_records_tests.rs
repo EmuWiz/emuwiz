@@ -247,7 +247,7 @@ fn an_empty_or_missing_folder_with_no_recorded_drive_cannot_be_judged_or_chosen(
 fn an_emptied_folder_is_judged_only_when_it_is_the_recorded_one() {
     let lib = library();
     fs::remove_file(lib.root.join("before/another file.txt")).unwrap();
-    fs::remove_dir(lib.root.join("before/a")).unwrap();
+    fs::remove_dir_all(lib.root.join("before/a")).unwrap();
     let offer = lib.look().empty_records;
     // The very folder recorded is there, so its drive is, and it is empty.
     assert_eq!((offer.groups.len(), offer.not_shown), (2, 0), "{offer:#?}");
