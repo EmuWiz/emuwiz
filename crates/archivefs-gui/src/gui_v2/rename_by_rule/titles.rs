@@ -43,11 +43,21 @@ pub(super) fn inside_collection_archive(path: &Path) -> bool {
 }
 
 /// Whether the file is a 7z or RAR archive on disk: it keeps its file name
-/// (owner decision 26 Nov 2026) and only its library title can change. By
-/// name alone: no file is opened.
+/// and only its library title can change. By name alone: no file is opened.
+/// One whole archive is not held by its name: its row says whether it may be
+/// renamed ([`row_title_only`]).
 pub(super) fn keeps_its_file_name(path: &Path) -> bool {
     archivefs_core::dat::rename_policy::name_policy_by_name(path)
         == archivefs_core::dat::rename_policy::NamePolicy::KeepsItsName
+        && !archivefs_core::dat::single_archive_rename::may_ask(path)
+}
+
+/// [`title_only`] for a row, which also knows of its 7z or RAR: one that gets
+/// no new file name is offered a new title.
+pub(super) fn row_title_only(row: &RuleRow) -> bool {
+    title_only(&row.source)
+        || (row.preview.is_err()
+            && archivefs_core::dat::single_archive_rename::may_ask(&row.source))
 }
 
 /// Whether the row is offered a new title and never a new file name: a game
@@ -411,7 +421,7 @@ pub(super) fn new_title(row: &RuleRow, kind: RuleKind, titles: &Titles) -> Optio
         let new = NewTitle::Typed(title.clone());
         return (new.text() != row.title).then_some(new);
     }
-    if !title_only(&row.source) {
+    if !row_title_only(row) {
         return None;
     }
     // A catalogue candidate carries its audit; a rule's result does not.
@@ -526,7 +536,7 @@ impl RuleState {
     /// This read-only game has a new library title ready (verified, made by
     /// the rule, typed, or a suggestion the person accepted).
     pub(super) fn title_ready(&self, row: &RuleRow) -> bool {
-        title_only(&row.source)
+        row_title_only(row)
             && !self.excluded.contains(&row.source)
             && new_title(row, self.effective_kind(), &self.titles).is_some()
     }
@@ -729,7 +739,7 @@ pub(super) fn controls(ui: &mut egui::Ui, state: &mut RuleState, busy: bool) {
             .rows
             .iter()
             .filter(|row| {
-                title_only(&row.source)
+                row_title_only(row)
                     && !state.excluded.contains(&row.source)
                     && !state.titles.detected.is_accepted(&row.source)
                     && new_title(row, state.effective_kind(), &state.titles).is_none()

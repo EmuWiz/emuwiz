@@ -106,7 +106,7 @@ fn kept_files_line(kept: &[(std::path::PathBuf, String)]) -> String {
     let why = match reasons.as_slice() {
         [one] => format!(": {one}"),
         [] => String::new(),
-        _ => ": EmuWiz does not rename 7z and RAR files yet, and some files could not be read right now".to_string(),
+        many => format!(". Why: {}", many.join("; ")),
     };
     format!("{} kept their file name{why}.", kept.len())
 }
@@ -462,15 +462,41 @@ fn apply_parts(
         let (kept, batch): (Vec<_>, Vec<_>) = batch.iter().partition(|preview| {
             preview.name_policy() == archivefs_core::dat::rename_policy::NamePolicy::KeepsItsName
         });
+        let mut keep =
+            |preview: &archivefs_core::dat::rom_organisation::game_rename::GameRenamePreview,
+             why: &str| {
+                done.push((
+                    preview.source.clone(),
+                    Err(format!("{KEPT_NAME}{KEPT_MARK}{why}")),
+                ));
+            };
         for preview in &kept {
             let why = preview
                 .keeps_its_name()
                 .unwrap_or(archivefs_core::dat::rename_policy::KEEPS_ITS_NAME_WHY);
-            done.push((
-                preview.source.clone(),
-                Err(format!("{KEPT_NAME}{KEPT_MARK}{why}")),
-            ));
+            keep(preview, why);
         }
+        // Each remaining 7z or RAR is looked into now, so that one that may
+        // not be renamed after all does not stop the others.
+        let mounts = if batch.iter().any(|preview| preview.is_single_archive()) {
+            archivefs_core::dat::archive_mounts::ArchiveMounts::load()
+        } else {
+            Default::default()
+        };
+        let batch: Vec<_> = batch
+            .into_iter()
+            .filter(
+                |preview| match preview.archive_refusal(db, &mounts, &control.cancel) {
+                    Ok(None) => true,
+                    Ok(Some(why)) => {
+                        keep(preview, why.why());
+                        false
+                    }
+                    // The rename itself says what is wrong with the library.
+                    Err(_) => true,
+                },
+            )
+            .collect();
         if batch.is_empty() {
             continue;
         }
@@ -2678,6 +2704,10 @@ mod split_gone_tests {
 
 /// The file keeps its name, which is no fault and asks nothing of the person.
 fn keeps_name(row: &RuleRow) -> bool {
+    use archivefs_core::dat::rom_organisation::game_rename::RefusalKind;
+    if matches!(row.refusal, Some(RefusalKind::TitleOnly(_))) {
+        return row.preview.is_err();
+    }
     row.preview.as_ref().err().is_some_and(|why| {
         archivefs_core::dat::rom_organisation::name_sources::keeps_its_file_name(why)
     })
@@ -3065,8 +3095,8 @@ mod tests {
         assert_eq!(receipts[0].state, TitleState::Applied);
     }
 
-    /// Owner decision 26 Nov 2026: a 7z or RAR keeps its file name in Rename
-    /// by rule; its title (only) changes, with its own Undo. A loose file of
+    /// A 7z or RAR nobody has checked keeps its file name in Rename by rule;
+    /// its title (only) changes, with its own Undo. A loose file of
     /// the same rule is still renamed.
     #[test]
     fn a_7z_and_a_rar_keep_their_file_names_and_only_their_titles_change() {
@@ -3088,8 +3118,8 @@ mod tests {
         for archive in [&seven, &rar] {
             let row = state.rows.iter().find(|r| &r.source == archive).unwrap();
             assert_eq!(
-                row.preview.as_ref().err().map(String::as_str),
-                Some(archivefs_core::dat::rom_organisation::name_sources::KEEPS_ITS_NAME_ROW),
+                row.preview.as_ref().err(),
+                Some(&archivefs_core::dat::single_archive_rename::TitleOnly::NotIdentified.row()),
                 "no file rename is offered for {archive:?}"
             );
         }
@@ -4084,22 +4114,25 @@ mod tests {
         }
     }
 
-    /// A 7z or RAR never gets a file name, but what is still asked of the
-    /// person (check it, or choose between names) stays to be read.
+    /// What the preview says of one 7z stays to be read, whatever it is; a
+    /// part of a split one has the reason its name gives.
     #[test]
     fn a_7z_whose_name_is_open_still_asks_for_the_choice() {
         use archivefs_core::dat::rom_organisation::name_sources as names;
-        let shown = |why: &str| {
+        let shown_for = |name: &str, why: &str| {
             let mut row = synthetic_row(1, Vec::new());
-            row.source = "/library/game 1.7z".into();
+            row.source = std::path::Path::new("/library").join(name);
             row.preview = Err(why.into());
             titles::hold_back_file_rename(&mut row);
             row.preview.unwrap_err()
         };
+        let shown = |why: &str| shown_for("game 1.7z", why);
         let open = format!("{} (two names)", names::NAME_OPEN);
         assert_eq!(shown(&open), open);
         assert_eq!(shown(names::NO_VERIFIED_NAME), names::NO_VERIFIED_NAME);
-        assert_eq!(shown("anything else"), names::KEEPS_ITS_NAME_ROW);
+        assert_eq!(shown("anything else"), "anything else");
+        let part = shown_for("game 1.7z.001", "anything else");
+        assert_eq!(part, names::KEEPS_ITS_NAME_ROW);
         // An extracted game's program file keeps its name for its own reason.
         let mut row = synthetic_row(1, Vec::new());
         row.source = "/library/xbox/Made Up Game/default.xbe".into();
@@ -4218,12 +4251,16 @@ mod tests {
         );
     }
 
-    /// The owner's decision for 7z and RAR is no fault of the file either.
+    /// A 7z or RAR that may not be renamed is no fault of the file either.
     #[test]
     fn a_7z_or_rar_that_keeps_its_name_needs_no_review() {
         let mut rows: Vec<RuleRow> = (0..2).map(|n| synthetic_row(n, Vec::new())).collect();
         for (row, kind) in rows.iter_mut().zip(["7z", "rar"]) {
+            use archivefs_core::dat::rom_organisation::game_rename::RefusalKind;
+            let why = archivefs_core::dat::single_archive_rename::TitleOnly::NotIdentified;
             row.source.set_extension(kind);
+            row.preview = Err(why.row());
+            row.refusal = Some(RefusalKind::TitleOnly(why));
             titles::hold_back_file_rename(row);
         }
         let mut state = RuleState {
@@ -4240,6 +4277,7 @@ mod tests {
         // One that still waits for its check goes on saying so.
         state.rows[0].preview =
             Err(archivefs_core::dat::rom_organisation::name_sources::NO_VERIFIED_NAME.into());
+        state.rows[0].refusal = None;
         assert!(needs_review(&state.rows[0]) && !needs_review(&state.rows[1]));
     }
 

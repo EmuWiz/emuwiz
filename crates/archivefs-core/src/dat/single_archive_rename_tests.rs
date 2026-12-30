@@ -139,3 +139,257 @@ fn an_archive_nobody_checked_or_that_is_mounted_keeps_its_name() {
         Err(TitleOnly::Mounted)
     );
 }
+
+/// Renames through the one-game rename, whose Apply every list uses.
+mod renamed {
+    use super::super::super::library_identity_summary as saved;
+    use super::*;
+    use crate::dat::rom_organisation::game_rename::{
+        ApprovalSurface, GameRenamePreview, Refusal, RefusalKind, RetroArchSaveLocations,
+        apply_game_rename, approve_preview, preview_rename_refusal, undo_rename_by_id,
+    };
+    use crate::identity_source::hashing::FileFingerprint;
+    use crate::recovery::prepared_media::{FILESYSTEM_OVERRIDE, Filesystem};
+    use sha2::{Digest, Sha256};
+
+    /// Folders for temporary files say nothing of their drive on some hosts.
+    struct OrdinaryDisk;
+    impl OrdinaryDisk {
+        fn pretend() -> Self {
+            let disk = |_: &Path| {
+                Some(Filesystem {
+                    device: 1,
+                    id: Some(42),
+                })
+            };
+            FILESYSTEM_OVERRIDE.with(|hook| *hook.borrow_mut() = Some(Box::new(disk)));
+            Self
+        }
+    }
+    impl Drop for OrdinaryDisk {
+        fn drop(&mut self) {
+            FILESYSTEM_OVERRIDE.with(|hook| *hook.borrow_mut() = None);
+        }
+    }
+
+    struct Lib {
+        _disk: OrdinaryDisk,
+        _dir: tempfile::TempDir,
+        root: PathBuf,
+        db: Database,
+        id: i64,
+        game: PathBuf,
+    }
+
+    /// A 7z of `files` in the library, on `platform`, matched by `Game.sfc`.
+    fn library(files: &[&str], platform: &str) -> Lib {
+        let disk = OrdinaryDisk::pretend();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let games = root.join("games");
+        fs::create_dir_all(&games).unwrap();
+        let game = games.join("Old Name.7z");
+        seven_zip(&game, files);
+        let mut db = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        db.register_source_folders(std::slice::from_ref(&games))
+            .unwrap();
+        let folder = db.list_source_folders().unwrap()[0].id;
+        let archive = crate::Archive::from_path_in_root(&game, &games).unwrap();
+        let id = db
+            .upsert_archive(folder, &games, &archive)
+            .unwrap()
+            .archive_id;
+        db.set_manual_platform(id, platform).unwrap();
+        let mut lib = Lib {
+            _disk: disk,
+            _dir: dir,
+            root,
+            db,
+            id,
+            game,
+        };
+        lib.checked();
+        lib
+    }
+
+    impl Lib {
+        /// The file as it is now was matched to one game.
+        fn checked(&mut self) {
+            let sha1 = "a94a8fe5ccb19ba61c4c0873d391e987982fbbd3".to_string();
+            let row = saved::PersistedLibraryDatIdentity {
+                verification_state: DatVerificationState::VerifiedSingleMatch {
+                    algorithm: "SHA-1".into(),
+                },
+                source: saved::DatSourceProvenance {
+                    source_id: "src".into(),
+                    source_name: "Made Up".into(),
+                    ecosystem: None,
+                    variant: None,
+                    source_revision: Some("v1".into()),
+                    catalogue_sha256: Some("aa11".into()),
+                    author: None,
+                    configured_platform: Some("SNES".into()),
+                    catalogue_names: vec!["cat".into()],
+                    dat_path: "/dats/src.dat".into(),
+                },
+                canonical: saved::DatCanonicalIdentity {
+                    canonical_dat_name: Some("Made Up Game (USA)".into()),
+                    canonical_rom_name: Some("Made Up Game (USA).sfc".into()),
+                    region: None,
+                    revision: None,
+                },
+                hash_evidence: saved::DatHashEvidenceSummary {
+                    matched_algorithm: Some("SHA-1".into()),
+                    matched_value: Some(sha1.clone()),
+                    available_algorithms: vec!["SHA-1".into()],
+                },
+                ambiguous_candidates: Vec::new(),
+                candidate_provenance: Vec::new(),
+                matched_entries: vec![saved::DurableDatEntryRef {
+                    source_id: "src".into(),
+                    game_name: "Made Up Game (USA)".into(),
+                    rom_name: Some("Made Up Game (USA).sfc".into()),
+                    checksums: vec![("SHA-1".into(), sha1.clone())],
+                }],
+                audited_hashes: saved::LibraryItemHashes {
+                    size_bytes: Some(fs::metadata(&self.game).unwrap().len()),
+                    crc32: None,
+                    md5: None,
+                    sha1: Some(sha1),
+                    sha256: None,
+                },
+                audited_at: "2026-06-01T00:00:00Z".into(),
+                completeness: saved::DatAuditCompleteness::Exhaustive,
+                archive_member: Some(saved::ArchiveMemberProvenance {
+                    member_name: "Game.sfc".into(),
+                    member_index: 0,
+                    archive_format: "7z".into(),
+                    algorithm: "SHA-1".into(),
+                    cue_sheet_differs: false,
+                }),
+                disc_members: Vec::new(),
+                disc_member_hashes: Vec::new(),
+                audit_file: FileFingerprint::observe(&self.game),
+                raw_disks_as_dim: false,
+                also_listed_as: Vec::new(),
+                person_choice: None,
+            };
+            self.db.persist_library_dat_identity(self.id, &row).unwrap();
+        }
+
+        fn preview(&self, name: &str) -> Result<GameRenamePreview, Refusal> {
+            let saves = RetroArchSaveLocations::default();
+            preview_rename_refusal(&self.db, &self.game, name, 1, &saves, false)
+        }
+
+        fn apply(&self, preview: &GameRenamePreview) -> Result<String, String> {
+            apply_game_rename(
+                preview,
+                &approve_preview(&[preview], ApprovalSurface::RenamePageButton),
+                &self.db,
+                &self.root.join("journal"),
+                &AtomicBool::new(false),
+                &RetroArchSaveLocations::default(),
+            )
+            .map(|outcome| outcome.transaction.transaction_id)
+        }
+
+        fn is_at(&self, path: &Path) -> bool {
+            self.db.find_archive_id_by_absolute_path(path).unwrap() == Some(self.id)
+        }
+    }
+
+    fn sum(path: &Path) -> String {
+        format!("{:x}", Sha256::digest(fs::read(path).unwrap()))
+    }
+
+    fn held(result: Result<GameRenamePreview, Refusal>) -> (Option<RefusalKind>, String) {
+        let refusal = result.map(|_| ()).unwrap_err();
+        (refusal.kind, refusal.reason)
+    }
+
+    #[test]
+    fn one_checked_game_gets_its_name_with_the_same_bytes_and_undo_puts_it_back() {
+        let lib = library(&["Game.sfc", "readme.txt"], "SNES");
+        let before = sum(&lib.game);
+        let preview = lib.preview("Made Up Game (USA)").unwrap();
+        assert!(preview.is_single_archive());
+        assert!(lib.game.exists(), "a preview changes nothing");
+        let id = lib.apply(&preview).unwrap();
+        let new = lib.game.with_file_name("Made Up Game (USA).7z");
+        assert!(!lib.game.exists());
+        assert_eq!(sum(&new), before);
+        assert!(lib.is_at(&new), "the same library entry");
+
+        undo_rename_by_id(&lib.root.join("journal"), &id, &AtomicBool::new(false)).unwrap();
+        assert!(!new.exists());
+        assert_eq!(sum(&lib.game), before);
+        assert!(lib.is_at(&lib.game));
+    }
+
+    #[test]
+    fn what_changed_after_the_preview_is_found_before_the_rename() {
+        // Another archive under the same name.
+        let lib = library(&["Game.sfc"], "SNES");
+        let preview = lib.preview("New Name").unwrap();
+        fs::remove_file(&lib.game).unwrap();
+        seven_zip(&lib.game, &["Game.sfc", "Second.sfc"]);
+        assert!(lib.apply(&preview).is_err());
+        assert!(lib.game.exists());
+        let kind = Some(RefusalKind::TitleOnly(TitleOnly::ChangedSinceCheck));
+        assert_eq!(held(lib.preview("New Name")).0, kind);
+
+        // A later part of a split archive appeared beside it.
+        let lib = library(&["Game.sfc"], "SNES");
+        let preview = lib.preview("New Name").unwrap();
+        fs::write(lib.game.with_file_name("Old Name.7z.002"), b"x").unwrap();
+        let said = lib.apply(&preview).unwrap_err();
+        assert!(said.contains(TitleOnly::Split.why()), "{said}");
+        assert!(lib.game.exists());
+    }
+
+    #[test]
+    fn what_only_the_inside_shows_is_refused_at_apply() {
+        let lib = library(&["Game.sfc", "Second.sfc"], "SNES");
+        let preview = lib.preview("New Name").unwrap();
+        let never = AtomicBool::new(false);
+        let mounts = ArchiveMounts::default();
+        let why = preview.archive_refusal(&lib.db, &mounts, &never).unwrap();
+        assert_eq!(why, Some(TitleOnly::SeveralGames));
+        let said = lib.apply(&preview).unwrap_err();
+        assert!(said.contains(TitleOnly::SeveralGames.why()), "{said}");
+        assert!(lib.game.exists());
+    }
+
+    #[test]
+    fn an_arcade_archive_and_a_plan_without_evidence_keep_their_names() {
+        let lib = library(&["Game.sfc"], "Daphne");
+        assert!(lib.preview("New Name").is_err());
+
+        // A preview of an older build, or of a route that never asked.
+        let lib = library(&["Game.sfc"], "SNES");
+        let mut preview = lib.preview("New Name").unwrap();
+        for entry in &mut preview.plan.entries {
+            entry.deferred_capture.as_mut().unwrap().single_archive = None;
+        }
+        assert!(lib.apply(&preview).is_err());
+        assert!(lib.game.exists());
+    }
+
+    #[test]
+    fn an_archive_nobody_checked_says_so_by_its_kind() {
+        let lib = library(&["Game.sfc"], "SNES");
+        let other = lib.game.with_file_name("Unchecked.7z");
+        seven_zip(&other, &["Game.sfc"]);
+        let games = lib.root.join("games");
+        let mut db = Database::open_or_create(lib.db.path()).unwrap();
+        let folder = db.list_source_folders().unwrap()[0].id;
+        let archive = crate::Archive::from_path_in_root(&other, &games).unwrap();
+        db.upsert_archive(folder, &games, &archive).unwrap();
+        let saves = RetroArchSaveLocations::default();
+        let (kind, said) = held(preview_rename_refusal(&db, &other, "New", 1, &saves, false));
+        let not = TitleOnly::NotIdentified;
+        assert_eq!(kind, Some(RefusalKind::TitleOnly(not)));
+        assert_eq!(said, not.refusal());
+    }
+}

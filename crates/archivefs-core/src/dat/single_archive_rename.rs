@@ -14,6 +14,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+use serde::{Deserialize, Serialize};
+
 use super::archive_mounts::ArchiveMounts;
 use super::library_identity_summary::{DatVerificationState, DiscFileState};
 use crate::Database;
@@ -40,30 +42,82 @@ pub enum TitleOnly {
 }
 
 impl TitleOnly {
-    /// The words shown beside the row, after "Title only".
+    /// Why, as the end of a sentence.
     #[must_use]
     pub fn why(self) -> &'static str {
         match self {
             Self::NotIdentified => {
-                "EmuWiz has not matched this archive to one game yet, so it keeps its file name; check the game first"
+                "EmuWiz has not matched this archive to one game yet; check the game first"
             }
             Self::ChangedSinceCheck => {
-                "this archive has changed since EmuWiz checked it, so it keeps its file name; check the game again"
+                "this archive is not the file EmuWiz checked any more; check the game again"
             }
             Self::SeveralGames => {
-                "this archive holds more than one game, or files EmuWiz cannot place, so it keeps its file name"
+                "this archive holds more than one game, or files EmuWiz cannot place"
             }
             Self::Split => {
                 "this archive comes in several files, which are only found together by their names"
             }
-            Self::Mounted => "this archive is being read in place, so its file name must stay",
+            Self::Mounted => "this archive is being read in place, so its name must stay",
             Self::Remote => {
                 "this archive is on storage where EmuWiz cannot confirm that the file is unchanged"
             }
             Self::ReadOnly => "EmuWiz may not change names in this folder",
-            Self::Unreadable => "EmuWiz could not read what is inside this archive",
+            Self::Unreadable => {
+                "EmuWiz could not read what is inside this archive, or it is not what its name says"
+            }
         }
     }
+
+    /// The words of a row in a list of games.
+    #[must_use]
+    pub fn row(self) -> String {
+        format!("Title only: {}.", self.why())
+    }
+
+    /// The words when one rename is refused.
+    #[must_use]
+    pub fn refusal(self) -> String {
+        format!(
+            "{}: {}. Nothing was changed.",
+            super::rename_policy::KEEPS_ITS_NAME,
+            self.why()
+        )
+    }
+}
+
+/// How far a planned rename of a 7z or RAR has been proved. A plan without
+/// this mark (any other route, an older build) renames none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SingleArchive {
+    /// The library's own records allow it: enough for a preview.
+    Shown,
+    /// Everything was looked at again at Apply ([`may_rename`]).
+    Confirmed,
+}
+
+/// Whether the file at `path` is named like one whole 7z or RAR, so that its
+/// evidence is worth asking for. Decides nothing else.
+#[must_use]
+pub fn may_ask(path: &Path) -> bool {
+    named_as_one_archive(path).is_ok()
+}
+
+/// The archive mounts, for previews: read again after a few seconds, so that
+/// a list of many games does not read them once for each. Apply never uses it.
+pub(crate) fn mounts_for_preview() -> std::sync::Arc<ArchiveMounts> {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+    static KEPT: Mutex<Option<(Instant, Arc<ArchiveMounts>)>> = Mutex::new(None);
+    let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, mounts)) = &*kept
+        && at.elapsed() < Duration::from_secs(5)
+    {
+        return Arc::clone(mounts);
+    }
+    let mounts = Arc::new(ArchiveMounts::load());
+    *kept = Some((Instant::now(), Arc::clone(&mounts)));
+    mounts
 }
 
 /// Files that go with a game and are not one.

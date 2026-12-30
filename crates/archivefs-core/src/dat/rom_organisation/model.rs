@@ -173,6 +173,30 @@ pub struct DeferredCapture {
     /// metadata alone, on storage where every change to a file shows in it,
     /// says Apply reads the file the person was shown.
     pub expected_raw_sha1: Option<String>,
+    /// Rename Games only: a 7z or RAR whose evidence was asked for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub single_archive: Option<crate::dat::single_archive_rename::SingleArchive>,
+}
+
+impl OrganisationPlanEntry {
+    /// Whether this is a 7z or RAR that may get another file name: by what
+    /// the library knows, or (`confirmed`) by the look at Apply. Never on a
+    /// system that finds its games by their file names.
+    pub(crate) fn is_single_archive(&self, confirmed: bool) -> bool {
+        use crate::dat::single_archive_rename::{SingleArchive, may_ask};
+        let mark = self
+            .deferred_capture
+            .as_ref()
+            .and_then(|deferred| deferred.single_archive);
+        let marked = match mark {
+            Some(SingleArchive::Confirmed) => true,
+            Some(SingleArchive::Shown) => !confirmed,
+            None => false,
+        };
+        marked
+            && may_ask(&self.source_path)
+            && !crate::dat::rename_policy::system_keeps_file_names(self.platform.as_deref())
+    }
 }
 
 /// A read-only organisation plan over one batch of candidates.

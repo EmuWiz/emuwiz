@@ -75,7 +75,7 @@ pub(super) fn show_rename_games(
 }
 
 /// What is true of every rename, shown before the first choice.
-pub(super) const KEEP_NAMES_NOTE: &str = "7z and RAR files, and games inside collection archives, keep their file names; only their library title can change.";
+pub(super) const KEEP_NAMES_NOTE: &str = "Games inside collection archives keep their file names, and so do 7z and RAR files that EmuWiz has not matched to one game; their library title can change.";
 
 /// The older rename views and DAT Catalogues, below the page's own work.
 fn show_advanced(ui: &mut egui::Ui) -> Option<RenameAction> {

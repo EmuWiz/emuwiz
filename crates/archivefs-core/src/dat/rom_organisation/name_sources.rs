@@ -478,7 +478,7 @@ pub const IN_COLLECTION_ARCHIVE: &str =
 
 /// Why a 7z or RAR file is not renamed: its file name stays, its title can change.
 pub const KEEPS_ITS_NAME_ROW: &str =
-    "Title only for now: EmuWiz does not rename 7z and RAR files yet.";
+    "Title only: a 7z or RAR archive in several files is only found by the names of its parts.";
 
 /// Why an arcade machine game is not renamed: the emulator finds it by its file name.
 pub const ARCADE_KEEPS_ITS_NAME_ROW: &str =
@@ -635,7 +635,7 @@ pub enum SkipKind {
     SameNameInList,
     /// The renamed save would take a name another game uses for its saves.
     SaveNameTaken,
-    /// A 7z or RAR file: only its title changes for now.
+    /// A 7z or RAR file that keeps its name: only its title changes.
     ArchiveTitleOnly,
     /// Any other reason.
     Other,
@@ -679,6 +679,7 @@ impl RuleRow {
             )) => SkipKind::CaseOnly,
             Some(RefusalKind::Conflict(ConflictKind::SameNameInPlan)) => SkipKind::SameNameInList,
             Some(RefusalKind::SaveNameTaken) => SkipKind::SaveNameTaken,
+            Some(RefusalKind::TitleOnly(_)) => SkipKind::ArchiveTitleOnly,
             // This page's own reasons: its own words, defined beside it.
             None => SkipKind::of_reason(reason),
         })
@@ -1161,7 +1162,12 @@ fn preview_by_rule_streaming_inner(
                 if crate::dat::rename_policy::name_policy_by_name_for(
                     &game.path,
                     Some(&game.platform[..]),
-                ) == crate::dat::rename_policy::NamePolicy::KeepsItsName =>
+                ) == crate::dat::rename_policy::NamePolicy::KeepsItsName
+                    // The preview below asks for the evidence of one archive.
+                    && !(crate::dat::single_archive_rename::may_ask(&game.path)
+                        && !crate::dat::rename_policy::system_keeps_file_names(Some(
+                            &game.platform[..],
+                        ))) =>
             {
                 let why =
                     if crate::dat::rename_policy::system_keeps_file_names(Some(&game.platform[..]))
@@ -1185,7 +1191,10 @@ fn preview_by_rule_streaming_inner(
                     )
                     .map_err(|refusal| {
                         refused.set(refusal.kind);
-                        refusal.reason
+                        match refusal.kind {
+                            Some(super::game_rename::RefusalKind::TitleOnly(why)) => why.row(),
+                            _ => refusal.reason,
+                        }
                     })
                 };
                 // With "also rename the folder": a game that has a folder of

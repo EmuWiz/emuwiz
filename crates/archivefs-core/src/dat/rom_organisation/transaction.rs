@@ -322,9 +322,11 @@ pub const NO_APPROVED_ENTRIES: &str = "no approved Suggested entries in the plan
 pub const BUILD_CANCELLED: &str = "the apply was cancelled before any file was changed";
 
 /// Whether this plan entry would give a 7z or RAR (by name or by content) another
-/// file name: such an entry is never part of a built transaction.
-fn entry_keeps_its_name(entry: &OrganisationPlanEntry) -> bool {
+/// file name: such an entry is never part of a built transaction. One archive
+/// that was `confirmed` (only shown, for a preview) may have it.
+fn entry_keeps_its_name(entry: &OrganisationPlanEntry, confirmed: bool) -> bool {
     entry.destination_path.file_name() != entry.source_path.file_name()
+        && !entry.is_single_archive(confirmed)
         && crate::dat::rename_policy::name_policy_for(&entry.source_path, entry.platform.as_deref())
             == crate::dat::rename_policy::NamePolicy::KeepsItsName
 }
@@ -342,7 +344,7 @@ pub fn kept_file_names(
         .filter(|entry| {
             approved_sources.contains(&entry.source_path.to_string_lossy().into_owned())
         })
-        .filter(|entry| entry_keeps_its_name(entry))
+        .filter(|entry| entry_keeps_its_name(entry, true))
         .map(|entry| entry.source_path.clone())
         .collect()
 }
@@ -394,7 +396,7 @@ fn build_transaction(
         // Forward renames only (never undo or recovery): an old preview or a
         // saved approval renames no 7z or RAR, by name or by content. The
         // other files of the batch go through.
-        if entry_keeps_its_name(entry) {
+        if entry_keeps_its_name(entry, read) {
             continue;
         }
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
@@ -586,6 +588,7 @@ pub fn prepare_organisation_catalogue_with_platforms(
         // many thousands). A 7z or RAR under a plain name is found at Apply.
         if entry.status == OrganisationStatus::Suggested
             && entry.destination_path.file_name() != entry.source_path.file_name()
+            && !entry.is_single_archive(false)
             && let Some(why) = crate::dat::rename_policy::keeps_its_name_by_name_for(
                 &entry.source_path,
                 entry.platform.as_deref(),

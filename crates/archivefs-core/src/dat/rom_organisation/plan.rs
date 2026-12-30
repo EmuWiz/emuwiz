@@ -292,6 +292,7 @@ pub(crate) fn capture_for_preview(
             let deferred = super::model::DeferredCapture {
                 snapshot,
                 expected_raw_sha1: None,
+                single_archive: None,
             };
             return Ok((identity, Some(deferred)));
         }
@@ -344,11 +345,13 @@ fn plan_entry_with(
         SourceCapture::Content => {
             let identity =
                 crate::dat::rename_apply::identity::capture_identity(&candidate.source_path).ok();
-            return plan_entry_from(request, candidate, identity);
+            return plan_entry_from(request, candidate, false, identity);
         }
         SourceCapture::Metadata => {
             let (identity, deferred) = capture_for_preview(&candidate.source_path).ok().unzip();
-            let mut entry = plan_entry_from(request, candidate, identity);
+            // Only Rename Games plans this way, and it asks for the evidence
+            // of a 7z or RAR itself, before and at Apply.
+            let mut entry = plan_entry_from(request, candidate, true, identity);
             if entry.status == OrganisationStatus::Suggested {
                 entry.deferred_capture = deferred.flatten();
             }
@@ -360,7 +363,7 @@ fn plan_entry_with(
         Ok((identity, snapshot)) => (Some(identity), Some(snapshot)),
         Err(_) => (None, None),
     };
-    let mut entry = plan_entry_from(request, candidate, identity);
+    let mut entry = plan_entry_from(request, candidate, false, identity);
     if entry.status == OrganisationStatus::Suggested {
         match (snapshot, raw_sha1.get(&candidate.source_path)) {
             (Some(snapshot), Some(sha1))
@@ -369,6 +372,7 @@ fn plan_entry_with(
                 entry.deferred_capture = Some(super::model::DeferredCapture {
                     snapshot,
                     expected_raw_sha1: Some(sha1.to_ascii_lowercase()),
+                    single_archive: None,
                 });
             }
             _ => {
@@ -385,6 +389,7 @@ fn plan_entry_with(
 fn plan_entry_from(
     request: &OrganisationPlanRequest<'_>,
     candidate: &OrganisationCandidate,
+    archives_asked: bool,
     source_identity: Option<crate::dat::rename_apply::model::ObjectIdentity>,
 ) -> OrganisationPlanEntry {
     let source_basename = candidate
@@ -603,6 +608,7 @@ fn plan_entry_from(
     // A 7z or RAR keeps the file name it has (owner decision 26 Nov 2026):
     // moving it between folders is fine, giving it another name is not.
     if proposed_basename != source_basename
+        && !(archives_asked && crate::dat::single_archive_rename::may_ask(&candidate.source_path))
         && let Some(why) = crate::dat::rename_policy::keeps_its_name_by_name(&candidate.source_path)
     {
         return unsupported(why, Some(platform), &display_name, &platform_source);

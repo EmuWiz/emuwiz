@@ -671,10 +671,14 @@ fn preview_blocked_reason(busy: bool, has_games: bool) -> Option<&'static str> {
 /// What is said once for the games that keep their file names, instead of in
 /// every row, and why. `None` when there is none.
 fn kept_names(state: &RuleState) -> Option<[String; 2]> {
-    use archivefs_core::dat::rom_organisation::name_sources as names;
+    use archivefs_core::dat::rom_organisation::{game_rename::RefusalKind, name_sources as names};
     let mut why = std::collections::BTreeMap::new();
+    let mut archives = std::collections::BTreeSet::new();
     for row in state.rows.iter().filter(|row| keeps_name(row)) {
         let reason = row.preview.as_ref().err().map_or("", String::as_str);
+        if matches!(row.refusal, Some(RefusalKind::TitleOnly(_))) {
+            archives.insert(reason);
+        }
         *why.entry(reason).or_insert(0_usize) += 1;
     }
     let kept: usize = why.values().sum();
@@ -698,10 +702,11 @@ fn kept_names(state: &RuleState) -> Option<[String; 2]> {
         (false, _) => keep,
     };
     let reasons = why.keys().map(|why| match *why {
+        said if archives.contains(said) => said,
         names::IN_COLLECTION_ARCHIVE => {
             "A game inside a collection archive that EmuWiz keeps read-only can\u{2019}t get another file name; its library title can."
         }
-        names::KEEPS_ITS_NAME_ROW => "Title only for now: EmuWiz does not rename 7z and RAR files yet. Their library title can change.",
+        names::KEEPS_ITS_NAME_ROW => "A 7z or RAR archive that comes in several files is only found by the names of its parts. Its library title can change.",
         names::SCUMMVM_ITSELF_ROW | names::SCUMMVM_NAME_MATCH_ROW | names::SCUMMVM_FILES_ROW => {
             "ScummVM games are folders that ScummVM recognises by their files, so only the title EmuWiz shows can change: type one behind \u{201c}\u{2026}\u{201d} or use a rule."
         }
@@ -832,7 +837,7 @@ pub(super) fn exact_names_to_accept(state: &RuleState) -> Vec<(std::path::PathBu
                 && !state.overrides.contains_key(&row.source)
                 && !super::titles::title_only(&row.source)
                 // A game held back as "keeps its file name" (an arcade set, a
-                // 7z or RAR) is never offered a rename, verified or not.
+                // 7z or RAR without evidence) is never offered a rename, verified or not.
                 && !keeps_name(row)
         })
         .filter_map(|row| {
@@ -947,14 +952,11 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
     }
     if state.ready_count() == 0
         && !state.rows.is_empty()
-        && state
-            .rows
-            .iter()
-            .all(|row| super::titles::title_only(&row.source))
+        && state.rows.iter().all(super::titles::row_title_only)
     {
         ui.label(
             egui::RichText::new(
-                "These games cannot be renamed on disk (collection archives, 7z and RAR keep their names). Change their library titles instead.",
+                "These games keep their file names (games in collection archives, and 7z or RAR files that EmuWiz has not matched to one game). Change their library titles instead.",
             )
             .size(page_kit::SMALL)
             .color(blue::SECONDARY_TEXT),
@@ -1122,7 +1124,12 @@ fn table(
         match ask {
             // The person's own choice of this name: a typed name, never a
             // verified one, and not part of any "exact names" bulk action.
-            SuggestionAsk::Accept(path, name) if super::titles::title_only(&path) => {
+            SuggestionAsk::Accept(path, name)
+                if state
+                    .rows
+                    .iter()
+                    .any(|row| row.source == path && super::titles::row_title_only(row)) =>
+            {
                 state.titles.editing = Some((path, name));
             }
             SuggestionAsk::Accept(path, name) => {
@@ -1452,7 +1459,7 @@ fn row(
             )
         );
     // A game in a collection archive offers a new title, never a new file name.
-    let collection = super::titles::title_only(&row.source);
+    let collection = super::titles::row_title_only(row);
     let title = super::titles::new_title(row, state.effective_kind(), &state.titles);
     let new_name = |ui: &mut egui::Ui, asks: &mut RowAsks| {
         if !collection {
@@ -2381,7 +2388,15 @@ mod empty_rule_and_bulk_names_tests {
                 "four_game.zip",
                 Some(name("Four Game", CandidateStatus::SuggestionOnly)),
             ),
-            game("five_game.7z", exact("Five Game")),
+            {
+                // A 7z the rename itself says may not be renamed.
+                use archivefs_core::dat::rom_organisation::game_rename::RefusalKind;
+                let why = archivefs_core::dat::single_archive_rename::TitleOnly::SeveralGames;
+                let mut held = game("five_game.7z", exact("Five Game"));
+                held.preview = Err(why.row());
+                held.refusal = Some(RefusalKind::TitleOnly(why));
+                held
+            },
             game("six_game.zip", None),
             {
                 // A verified arcade-style game the rename policy holds back.
