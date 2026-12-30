@@ -12929,13 +12929,15 @@ mod history_page {
         let dir = tempfile::tempdir().unwrap();
         let mut entries = Vec::new();
         let group = serde_json::json!({"id": "g", "step": 1, "of": 1, "games": 9});
-        let stamp = |path: &std::path::Path, entry: &mut TransactionEntry| {
-            let meta = std::fs::metadata(path).unwrap();
-            entry.identity.size_bytes = meta.len();
-            entry.identity.modified_unix = meta.mtime();
-            entry.identity.ino = meta.ino();
-            entry.identity.dev = meta.dev();
-        };
+        let stamp =
+            |path: &std::path::Path,
+             entry: &mut archivefs_core::dat::rename_apply::model::TransactionEntry| {
+                let meta = std::fs::metadata(path).unwrap();
+                entry.identity.size_bytes = meta.len();
+                entry.identity.modified_unix = meta.mtime();
+                entry.identity.ino = meta.ino();
+                entry.identity.dev = meta.dev();
+            };
         for ring in 0..3 {
             let name = |n: u32| dir.path().join(format!("R{ring} [a{n}].nes"));
             let tmp = dir.path().join(format!("R{ring} [a] (swapping).nes"));
