@@ -341,19 +341,25 @@ fn print_report(
 }
 
 pub(crate) const BREAKDOWN_USAGE: &str = "\
-emuwiz-cli collection breakdown [--database <file>]
+emuwiz-cli collection breakdown [--database <file>] [--rename <system>]...
 
 Read-only. For every system: where the app's own count places each game, and,
 for every saved verified result, whether the app still counts it as current
 and if not, why (file changed, no proof, catalogue changed or not installed,
 file unavailable). Looks at files with metadata calls only, as the count does;
-reads no game content and changes nothing. Output: one JSON object per line.";
+reads no game content and changes nothing. Output: one JSON object per line.
+
+  --rename <system>   also run the Rename page's own preview (catalogue names)
+                      for every game of that system, and count what it would
+                      do and why not (repeatable). Games in FUSE mounts are
+                      skipped and counted.";
 
 /// `collection breakdown`: the app's own count, game by game, and the
 /// saved-evidence judgement behind it.
 fn breakdown(args: Vec<String>) -> Outcome {
     use std::collections::BTreeMap;
     let mut database = None;
+    let mut rename_systems: Vec<String> = Vec::new();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -361,6 +367,7 @@ fn breakdown(args: Vec<String>) -> Outcome {
                 println!("{BREAKDOWN_USAGE}");
                 return Ok(());
             }
+            "--rename" => rename_systems.push(args.next().ok_or("--rename needs a system")?),
             "--database" => {
                 database = Some(absolute(&args.next().ok_or("--database needs a file")?))
             }
@@ -454,5 +461,104 @@ fn breakdown(args: Vec<String>) -> Outcome {
         "{}",
         serde_json::json!({"kind": "count_done", "catalogues_changed": counts.catalogues_changed})
     );
+    if !rename_systems.is_empty() {
+        rename_eligibility(&database, &configured, &rename_systems)?;
+    }
+    Ok(())
+}
+
+/// FUSE mount points, from this process's own mount table.
+fn fuse_mounts() -> Vec<PathBuf> {
+    std::fs::read_to_string("/proc/self/mounts")
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ');
+            let (_, point, kind) = (fields.next()?, fields.next()?, fields.next()?);
+            kind.starts_with("fuse")
+                .then(|| PathBuf::from(point.replace("\\040", " ")))
+        })
+        .collect()
+}
+
+/// The Rename page's own preview, per system: how many games it would
+/// rename, leave as they are, and why it would not rename the rest.
+fn rename_eligibility(
+    database: &Path,
+    configured: &std::collections::HashMap<
+        String,
+        archivefs_core::dat::configured_catalogues::ConfiguredCatalogue,
+    >,
+    systems: &[String],
+) -> Outcome {
+    use archivefs_core::dat::rom_organisation::{game_rename, name_sources};
+    use std::collections::BTreeMap;
+    let db = archivefs_core::Database::open_read_only(database)?;
+    let fuse = fuse_mounts();
+    let archives = db.load_archives()?;
+    let saves = game_rename::RetroArchSaveLocations::discover();
+    for system in systems {
+        let mut skipped_fuse = 0usize;
+        let games: Vec<name_sources::RuleGame> = archives
+            .iter()
+            .filter(|game| game.last_verified_missing_at.is_none())
+            .filter(|game| game.platform.as_deref() == Some(system.as_str()))
+            .filter(|game| {
+                let inside = fuse
+                    .iter()
+                    .any(|point| game.absolute_path.starts_with(point));
+                skipped_fuse += usize::from(inside);
+                !inside
+            })
+            .map(|game| name_sources::RuleGame {
+                path: game.absolute_path.clone(),
+                title: game.display_name.clone(),
+                platform: system.clone(),
+            })
+            .collect();
+        let control = name_sources::PreviewControl {
+            collection_mounts: archivefs_core::dat::archive_mounts::ArchiveMounts::load(),
+            ..Default::default()
+        };
+        let mut outcome: BTreeMap<String, usize> = BTreeMap::new();
+        let started = std::time::Instant::now();
+        name_sources::preview_by_rule_streaming(
+            &db,
+            &games,
+            &name_sources::NameSource::Catalogue,
+            &Default::default(),
+            configured,
+            1,
+            &saves,
+            false,
+            Some(&control),
+            &mut |rows| {
+                for row in rows {
+                    let key = match &row.preview {
+                        Ok(_) => "ready to rename".to_string(),
+                        Err(why) if why == name_sources::NAME_UNCHANGED => {
+                            "already named".to_string()
+                        }
+                        Err(why) => {
+                            let short: String = why.chars().take(140).collect();
+                            format!("not offered: {short}")
+                        }
+                    };
+                    *outcome.entry(key).or_default() += 1;
+                }
+            },
+        );
+        println!(
+            "{}",
+            serde_json::json!({
+                "kind": "rename",
+                "system": system,
+                "games": games.len(),
+                "skipped_in_fuse_mounts": skipped_fuse,
+                "seconds": started.elapsed().as_secs(),
+                "outcome": outcome,
+            })
+        );
+    }
     Ok(())
 }
