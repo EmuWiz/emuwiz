@@ -103,3 +103,19 @@ fn a_damaged_journal_is_left_out_and_looked_at_every_time() {
     assert_eq!(lib.ask(), (known.clone(), 2));
     assert_eq!(lib.ask(), (known, 1));
 }
+
+/// One look asks for the history many times: it is read once, and what comes
+/// after that look is read anew.
+#[test]
+fn one_operation_reads_the_history_once() {
+    let lib = Lib::new();
+    lib.write(&lib.journal("1-0", "a/one", "b/one", "applied"));
+    let one = vec![lib.a_move("a/one", "b/one")];
+    let whole = ReadOnce::start();
+    assert_eq!(lib.ask(), (one.clone(), 1));
+    lib.write(&lib.journal("2-0", "a/two", "b/two", "applied"));
+    drop(ReadOnce::start());
+    assert_eq!(lib.ask(), (one, 0), "one inside another ends nothing");
+    drop(whole);
+    assert_eq!(lib.ask().0.len(), 2);
+}

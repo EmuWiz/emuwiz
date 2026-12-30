@@ -1,6 +1,6 @@
 //! "Old records with nothing on them" in Clean Up Library: what can be
-//! retired in one batch, by folder, and what stays and why. Nothing happens
-//! from here; the window asks again before it does.
+//! retired in one batch, by folder, and what stays and why. It is part of
+//! Clean Up Everything, which asks before anything happens.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -98,7 +98,7 @@ pub(super) fn card(ui: &mut egui::Ui, offer: &EmptyRecords, chosen: &mut BTreeSe
         ui.strong("Old records with nothing on them");
         ui.label(
             "Their files are gone, and nothing proves where the games went. They hold no identity, \
-             details, saves, collection or choice of yours. They are only removed if you ask.",
+             details, saves, collection or choice of yours. Clean Up Everything removes the ticked ones.",
         );
         for group in &offer.groups {
             let mut ticked = chosen.contains(&group.folder);
@@ -132,42 +132,6 @@ pub(super) fn card(ui: &mut egui::Ui, offer: &EmptyRecords, chosen: &mut BTreeSe
             ui.label(line);
         }
     });
-}
-
-/// "Remove empty old records (n)…". True when it is asked for.
-pub(super) fn button(ui: &mut egui::Ui, offer: &EmptyRecords, chosen: &BTreeSet<PathBuf>) -> bool {
-    let count = offer.count_in(chosen);
-    !offer.groups.is_empty()
-        && ui
-            .add_enabled(
-                count > 0,
-                egui::Button::new(format!("Remove empty old records ({count})\u{2026}")),
-            )
-            .clicked()
-}
-
-/// The question before anything is changed.
-pub(super) fn confirm(ui: &mut egui::Ui, offer: &EmptyRecords, chosen: &BTreeSet<PathBuf>) {
-    ui.strong("Remove these old records?");
-    ui.add_space(4.0);
-    for group in offer
-        .groups
-        .iter()
-        .filter(|group| chosen.contains(&group.folder))
-    {
-        ui.label(format!("\u{2022} {}", group_line(group)));
-        for line in details(group) {
-            ui.weak(format!("  {line}"));
-        }
-    }
-    ui.add_space(6.0);
-    ui.label(
-        "First everything is looked at again: if a file is back or a drive does not answer, nothing is changed. \
-         Then EmuWiz makes a safe copy of the library database and removes the records in one step.",
-    );
-    ui.strong(
-        "No game file is deleted, moved or changed. Undo in History puts every record back as it was.",
-    );
 }
 
 #[cfg(test)]

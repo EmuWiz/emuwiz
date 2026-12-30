@@ -261,26 +261,32 @@ fn everything_certain_is_cleaned_up_in_one_run_and_possible_moves_stay() {
         folder_list_everywhere(db, &gate, places, &cancel, &|_| {}).unwrap()
     };
     let list = look(&lib.db, &lib.places);
-    let totals = list.everything(true);
+    let totals = list.everything(true, &BTreeSet::new());
     assert_eq!(
         totals,
         EverythingTotals {
             combine: 1,
-            missing: 2,
-            obsolete: 0,
+            proofs: Proofs {
+                renamed: 1,
+                ..Proofs::default()
+            },
+            retire: 0,
             // Not `empty`, which is directly in the game folder.
             empty_folders: list.rows.iter().filter(|row| left_empty(row)).count(),
-            left_for_review: 3,
+            stays: 5,
+            copies: 0,
             not_connected: 0,
             drive_busy: 0,
             kept: KeptReasons {
                 same_name_size_date: 3,
+                // Gone, and no game here has their name: their only trace.
+                nothing_like_it: 2,
                 ..KeptReasons::default()
             },
         }
     );
     assert!(totals.empty_folders >= 1);
-    assert_eq!(list.everything(false).empty_folders, 0);
+    assert_eq!(list.everything(false, &BTreeSet::new()).empty_folders, 0);
 
     // Records only.
     let mut steps = Vec::new();
@@ -289,6 +295,7 @@ fn everything_certain_is_cleaned_up_in_one_run_and_possible_moves_stay() {
         &gate,
         &lib.places,
         &list,
+        &BTreeSet::new(),
         false,
         &mut |p| steps.push((p.step, p.done, p.total)),
         &cancel,
@@ -297,14 +304,14 @@ fn everything_certain_is_cleaned_up_in_one_run_and_possible_moves_stay() {
     assert_eq!(done.stopped, None);
     assert_eq!(
         (done.combined, done.retired, done.folders_removed),
-        (1, 2, 0)
+        (1, 0, 0)
     );
     assert!(
         steps
             .iter()
             .any(|(_, done, total)| done == total && *total == 1)
     );
-    assert_eq!(records(&lib.db), 14);
+    assert_eq!(records(&lib.db), 16);
     assert_eq!(files_under(&lib.games), files_before);
     assert!(lib.games.join("kept").join("left empty").is_dir());
     let runs = folder_cleanups(lib.db.path());
@@ -313,14 +320,15 @@ fn everything_certain_is_cleaned_up_in_one_run_and_possible_moves_stay() {
 
     // The possible moves are still there to look at, and are never "certain".
     let left = look(&lib.db, &lib.places);
-    let now = left.everything(false);
-    assert_eq!((now.records(), now.left_for_review), (0, 3));
+    let now = left.everything(false, &BTreeSet::new());
+    assert_eq!((now.records(), now.stays), (0, 5));
     assert!(now.nothing_to_do());
     let refused = clean_up_everything(
         &mut lib.db,
         &gate,
         &lib.places,
         &left,
+        &BTreeSet::new(),
         false,
         &mut |_| {},
         &cancel,
@@ -333,6 +341,7 @@ fn everything_certain_is_cleaned_up_in_one_run_and_possible_moves_stay() {
             &gate,
             &lib.places,
             &list,
+            &BTreeSet::new(),
             false,
             &mut |_| {},
             &cancel,
@@ -353,6 +362,7 @@ fn everything_certain_is_cleaned_up_in_one_run_and_possible_moves_stay() {
         &gate,
         &lib.places,
         &list,
+        &BTreeSet::new(),
         true,
         &mut |_| {},
         &cancel,
@@ -417,14 +427,15 @@ fn records_of_a_removed_game_folder_are_never_certain() {
     let removed = row(&list, &elsewhere);
     assert_eq!(removed.kind, FolderKind::RemovedFromSettings);
     assert_eq!((removed.retire_count(), removed.certain().count()), (2, 0));
-    let totals = list.everything(false);
-    assert_eq!((totals.combine, totals.missing, totals.obsolete), (1, 0, 2));
+    let totals = list.everything(false, &BTreeSet::new());
+    assert_eq!((totals.combine, totals.retire, totals.stays), (1, 0, 5));
     let before = records(&lib.db);
     let done = clean_up_everything(
         &mut lib.db,
         &gate,
         &lib.places,
         &list,
+        &BTreeSet::new(),
         false,
         &mut |_| {},
         &cancel,
@@ -511,7 +522,7 @@ fn a_folder_whose_storage_is_not_connected_is_shown_and_never_cleaned_up() {
         ..lib.places.clone()
     };
     let list = folder_list_everywhere(&lib.db, &gate, &places, &cancel, &|_| {}).unwrap();
-    assert_eq!(list.everything(true).not_connected, 1);
+    assert_eq!(list.everything(true, &BTreeSet::new()).not_connected, 1);
     let away: Vec<&FolderRow> = list
         .rows
         .iter()
@@ -940,8 +951,8 @@ fn a_folder_gone_at_once_from_a_connected_drive_can_be_cleaned_up_and_undone() {
     // All six left at once: the confirmation says so.
     assert_eq!(gone.retired_whole_folder_loss, 6, "{:?}", gone.why_not);
     // Cleaning up everything certain leaves them for the person.
-    let totals = list.everything(true);
-    assert_eq!((totals.records(), totals.left_for_review), (0, 6));
+    let totals = list.everything(true, &BTreeSet::new());
+    assert_eq!((totals.records(), totals.stays), (0, 6));
     let chosen = BTreeSet::from([gone.key.clone()]);
     let done = clean_up_folders(
         &mut db,

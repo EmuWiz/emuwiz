@@ -24,6 +24,7 @@ pub mod duplicates;
 pub mod empty_records;
 pub mod folders;
 pub mod kept_reasons;
+pub(crate) mod one_copy;
 mod recorded_files;
 pub mod relocation;
 pub(crate) mod romm_checksums;
@@ -318,6 +319,7 @@ pub fn summarize_library_cleanup(
     use std::sync::atomic::Ordering;
 
     let started = std::time::Instant::now();
+    let _once = crate::catalogue_supersession::read_journals_once();
     let mut marks: Vec<(&str, u128)> = Vec::new();
     let mut mark = |what, since: &mut std::time::Instant| {
         marks.push((what, since.elapsed().as_millis()));
@@ -335,7 +337,9 @@ pub fn summarize_library_cleanup(
     );
     mark("matches", &mut since);
     recorded_files::add_proven(db, gate, &rows, &active, &roots, &mut found)?;
-    romm_checksums::add_proven(db, &rows, &active, &mut found)?;
+    let read = romm_checksums::RommChecksums::for_records(db.path(), &rows);
+    romm_checksums::add_proven(db, &rows, &active, &read, &mut found)?;
+    one_copy::keep_single_copies(db, &rows, &active, &read, false, &mut found)?;
     drop_unproven_old_places(db, &mut found, &rows, &active, &roots, gate)?;
     mark("old places", &mut since);
     let by_id: HashMap<i64, &relocation::Row> = rows.iter().map(|row| (row.id, row)).collect();
@@ -653,6 +657,8 @@ struct Classified {
     active: std::collections::HashSet<i64>,
     /// Neither side on storage that is away, and the records do not disagree.
     clear: Vec<relocation::Match>,
+    /// Old records whose contents several present files have: copies.
+    copies: std::collections::HashSet<i64>,
 }
 
 /// Every match among the records (or the given ones), proven or probable.
@@ -677,7 +683,10 @@ fn classified(
     follow.at("Following EmuWiz's rename history", 0, 0)?;
     recorded_files::add_proven(db, gate, &rows, &active, &roots, &mut found)?;
     follow.at("Comparing the checksums RomM read", 0, 0)?;
-    romm_checksums::add_proven(db, &rows, &active, &mut found)?;
+    let read = romm_checksums::RommChecksums::for_records(db.path(), &rows);
+    romm_checksums::add_proven(db, &rows, &active, &read, &mut found)?;
+    let copies =
+        one_copy::keep_single_copies(db, &rows, &active, &read, only.is_some(), &mut found)?;
     drop_unproven_old_places(db, &mut found, &rows, &active, &roots, gate)?;
     let by_id: std::collections::HashMap<i64, &relocation::Row> =
         rows.iter().map(|row| (row.id, row)).collect();
@@ -706,6 +715,7 @@ fn classified(
         rows,
         active,
         clear,
+        copies,
     })
 }
 

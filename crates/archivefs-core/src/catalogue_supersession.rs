@@ -121,6 +121,14 @@ pub fn applied_renames_from_journals(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
         .collect()
 }
 
+/// Until the answer is dropped, this thread reads each folder of rename
+/// journals once and answers from that: for one look or one clean-up, which
+/// asks for the history many times. Every change to a record is still checked
+/// against the library itself when it is written.
+pub(crate) fn read_journals_once() -> crate::dat::rename_apply::applied_moves::ReadOnce {
+    crate::dat::rename_apply::applied_moves::ReadOnce::start()
+}
+
 /// `dir` and, beside the sealed journal folder, the one used before seals
 /// existed: what EmuWiz moved then is still where the files went. Its
 /// journals are only ever read.

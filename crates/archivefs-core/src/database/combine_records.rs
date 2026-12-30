@@ -102,6 +102,10 @@ struct CombineReceipt {
     #[serde(default)]
     part_of: Option<String>,
     pairs: Vec<(i64, i64)>,
+    /// What proved each move, by old record. For the person who reads it:
+    /// Undo does not need it.
+    #[serde(default)]
+    proofs: Vec<(i64, String)>,
     tables: Vec<TableSnapshot>,
     /// `(table, rowid)` of every row copied to a twin.
     copied: Vec<(String, i64)>,
@@ -594,6 +598,7 @@ impl Database {
             backup_path: backup.map(Path::to_path_buf),
             part_of: part_of.map(str::to_string),
             pairs: Vec::new(),
+            proofs: Vec::new(),
             tables: Vec::new(),
             copied: Vec::new(),
             pending: None,
@@ -631,6 +636,8 @@ impl Database {
                 }
             }
             receipt.pairs.extend(chunk.iter().map(|p| (p.old, p.twin)));
+            let proof = |p: &CombinePair| (p.old, p.basis.label().to_string());
+            receipt.proofs.extend(chunk.iter().map(proof));
             let titles = title_carries(&self.connection, chunk, &set_by_the_person)?;
             receipt.titles.extend(titles.iter().cloned());
             receipt.pending = Some(PendingChunk {

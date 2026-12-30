@@ -683,6 +683,14 @@ impl Database {
                 )
             })
             .collect();
+        // What each record holds, read once for all of them.
+        let held = std::cell::OnceCell::new();
+        let held = || -> Result<&Held> {
+            if held.get().is_none() {
+                let _ = held.set(Held::read(&self.connection)?);
+            }
+            Ok(held.get().expect("just set"))
+        };
         for (at, row) in report.rows.iter().enumerate() {
             if at % 1024 == 0 {
                 tell("Sorting the old records", at, report.rows.len())?;
@@ -698,7 +706,7 @@ impl Database {
                     let proof = proof.expect("checked");
                     match present.get(&proof.replaced_by) {
                         Some(by) if by.last_verified_missing_at.is_none() && by.id != a.id => {
-                            let kept = self.kept_state(a.id)?;
+                            let kept = held()?.kept(a.id);
                             match classify_absent(
                                 a.last_verified_missing_at.as_deref(),
                                 true,
@@ -749,7 +757,7 @@ impl Database {
                 CatalogueHealth::PresentVerified | CatalogueHealth::PresentNotVerified
                     if set_members && a.last_verified_missing_at.is_some() =>
                 {
-                    match self.game_folder_holding(a, &present_by_path)? {
+                    match self.game_folder_holding(a, &present_by_path, &held)? {
                         Some((set, kept)) if !kept.is_empty() => (
                             MissingClassification::ReviewRequired,
                             format!(
@@ -823,6 +831,7 @@ impl Database {
                         &present_by_path,
                         old_place,
                         chosen,
+                        held()?,
                     )?;
                     replaced_by = by;
                     drive_unrecorded = classification == MissingClassification::RemovedSourceAbsent
@@ -993,7 +1002,7 @@ impl Database {
             }
             let confirmed = is_removable(classification);
             let removes = if confirmed {
-                self.related_rows(a.id)?
+                held()?.related(a.id)
             } else {
                 RelatedRows::default()
             };
@@ -1058,10 +1067,11 @@ impl Database {
     /// a present, unflagged game of the same source. With it, what `a` keeps
     /// that would be lost with it (kept state, or a title the person set);
     /// only a row that keeps nothing may go.
-    fn game_folder_holding<'p>(
+    fn game_folder_holding<'p, 'h>(
         &self,
         a: &crate::PersistedArchive,
         present_by_path: &HashMap<&Path, &'p crate::PersistedArchive>,
+        held: &dyn Fn() -> Result<&'h Held>,
     ) -> Result<Option<(&'p crate::PersistedArchive, Vec<&'static str>)>> {
         if crate::archive_kind_is_directory_item(&a.archive_kind) {
             return Ok(None);
@@ -1082,7 +1092,7 @@ impl Database {
         if !holds {
             return Ok(None);
         }
-        let mut kept = self.kept_state(a.id)?;
+        let mut kept = held()?.kept(a.id);
         if !title_from_scan(&a.display_name, &a.absolute_path) {
             kept.push("a title you set");
         }
@@ -1231,19 +1241,10 @@ impl Database {
         present_by_path: &HashMap<&Path, &crate::PersistedArchive>,
         old_place: Option<OldPlace>,
         chosen: bool,
+        held: &Held,
     ) -> Result<(MissingClassification, String, Option<ReplacedBy>)> {
         use MissingClassification::{RemovedSourceAbsent, ReviewRequired, SourceUnavailable};
-        let removed: bool = self
-            .connection
-            .query_row(
-                "SELECT removed_from_config_at IS NOT NULL FROM source_folders WHERE id=?1",
-                [a.source_folder_id],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(|e| db_error("read source removal", e))?
-            .unwrap_or(false);
-        if !removed {
+        if !held.removed_sources.contains(&a.source_folder_id) {
             return Ok((
                 SourceUnavailable,
                 "the owning source is no longer configured".into(),
@@ -1280,7 +1281,7 @@ impl Database {
                 ));
             }
         }
-        let kept = self.kept_state(a.id)?;
+        let kept = held.kept(a.id);
         if !kept.is_empty() {
             return Ok((
                 ReviewRequired,
@@ -1353,10 +1354,8 @@ impl Database {
         Ok((RemovedSourceAbsent, reason, likely))
     }
 
-    /// What `id` carries beyond automatic scan state, by plain name. A proven
-    /// duplicate carrying any of it is kept for review, never forgotten.
-    /// The records with something of their own beside what [`Self::kept_state`]
-    /// names: a checksum, an identity report, a check result, an installation.
+    /// The records with something of their own: what [`KEPT_STATE`] names, a
+    /// checksum, an identity report, a check result, an installation.
     pub(crate) fn records_with_marks(&self) -> Result<HashSet<i64>> {
         let mut statement = self
             .connection
@@ -1368,44 +1367,14 @@ impl Database {
                  UNION SELECT archive_id FROM installed_games WHERE archive_id IS NOT NULL",
             )
             .map_err(|e| db_error("read what records hold", e))?;
-        statement
+        let mut marked: HashSet<i64> = statement
             .query_map([], |r| r.get(0))
             .and_then(Iterator::collect)
-            .map_err(|e| db_error("read what records hold", e))
-    }
-
-    fn kept_state(&self, id: i64) -> Result<Vec<&'static str>> {
-        let mut kept = Vec::new();
-        for (what, sql) in KEPT_STATE {
-            let n: i64 = self
-                .connection
-                .query_row(sql, [id], |r| r.get(0))
-                .map_err(|e| db_error("read kept state", e))?;
-            if n > 0 {
-                kept.push(what);
-            }
+            .map_err(|e| db_error("read what records hold", e))?;
+        for (_, sql) in KEPT_STATE {
+            marked.extend(ids_with(&self.connection, sql)?);
         }
-        Ok(kept)
-    }
-
-    fn related_rows(&self, id: i64) -> Result<RelatedRows> {
-        let count = |table: &str| -> Result<usize> {
-            self.connection
-                .query_row(
-                    &format!("SELECT COUNT(*) FROM {table} WHERE archive_id=?1"),
-                    [id],
-                    |r| r.get::<_, i64>(0),
-                )
-                .map(|n| n as usize)
-                .map_err(|e| db_error("count related rows", e))
-        };
-        Ok(RelatedRows {
-            platform_assignments: count("platform_assignments")?,
-            scan_observations: count("archive_scan_observations")?,
-            dat_identities: count("library_dat_identities")?,
-            verified_identity_facts: count("verified_identity_facts")?,
-            screenscraper_enrichments: count("screenscraper_enrichments")?,
-        })
+        Ok(marked)
     }
 
     /// Applies exactly the reviewed `plan`: all confirmed rows or nothing,
@@ -1596,7 +1565,8 @@ impl Database {
                 }
                 for (what, sql) in KEPT_STATE {
                     let n: i64 = tx
-                        .query_row(sql, [e.archive_id], |r| r.get(0))
+                        .prepare_cached(sql)
+                        .and_then(|mut statement| statement.query_row([e.archive_id], |r| r.get(0)))
                         .map_err(|e| db_error("revalidate kept state", e))?;
                     if n > 0 {
                         return Err(stale(&format!("an entry now carries {what}")));
@@ -1726,10 +1696,97 @@ impl Database {
     }
 }
 
+/// The records a [`KEPT_STATE`] question finds something for.
+fn ids_with(connection: &rusqlite::Connection, sql: &str) -> Result<HashSet<i64>> {
+    let all = sql
+        .replace("count(*)", "DISTINCT archive_id")
+        .replace("archive_id=?1", "archive_id IS NOT NULL");
+    connection
+        .prepare(&all)
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |r| r.get(0))
+                .and_then(Iterator::collect)
+        })
+        .map_err(|e| db_error("read kept state", e))
+}
+
+/// What every record holds, read in one go instead of a dozen questions for
+/// each of them: a large library has tens of thousands of old records.
+struct Held {
+    /// Beside each name of [`KEPT_STATE`], the records that have it. A record
+    /// carrying any of it beyond automatic scan state is kept for review.
+    kept: Vec<(&'static str, HashSet<i64>)>,
+    related: HashMap<i64, RelatedRows>,
+    removed_sources: HashSet<i64>,
+}
+
+impl Held {
+    fn read(connection: &rusqlite::Connection) -> Result<Self> {
+        let mut kept = Vec::new();
+        for (what, sql) in KEPT_STATE {
+            kept.push((what, ids_with(connection, sql)?));
+        }
+        type Field = fn(&mut RelatedRows) -> &mut usize;
+        let tables: [(&str, Field); 5] = [
+            ("platform_assignments", |r| &mut r.platform_assignments),
+            ("archive_scan_observations", |r| &mut r.scan_observations),
+            ("library_dat_identities", |r| &mut r.dat_identities),
+            ("verified_identity_facts", |r| {
+                &mut r.verified_identity_facts
+            }),
+            ("screenscraper_enrichments", |r| {
+                &mut r.screenscraper_enrichments
+            }),
+        ];
+        let mut related: HashMap<i64, RelatedRows> = HashMap::new();
+        for (table, field) in tables {
+            let count = |e| db_error("count related rows", e);
+            let mut statement = connection
+                .prepare(&format!(
+                    "SELECT archive_id, COUNT(*) FROM {table} \
+                     WHERE archive_id IS NOT NULL GROUP BY archive_id"
+                ))
+                .map_err(count)?;
+            let mut rows = statement.query([]).map_err(count)?;
+            while let Some(row) = rows.next().map_err(count)? {
+                let id = row.get(0).map_err(count)?;
+                let found: i64 = row.get(1).map_err(count)?;
+                *field(related.entry(id).or_default()) = found as usize;
+            }
+        }
+        let removed_sources = connection
+            .prepare("SELECT id FROM source_folders WHERE removed_from_config_at IS NOT NULL")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |r| r.get(0))
+                    .and_then(Iterator::collect)
+            })
+            .map_err(|e| db_error("read source removal", e))?;
+        Ok(Self {
+            kept,
+            related,
+            removed_sources,
+        })
+    }
+
+    fn kept(&self, id: i64) -> Vec<&'static str> {
+        self.kept
+            .iter()
+            .filter(|(_, ids)| ids.contains(&id))
+            .map(|(what, _)| *what)
+            .collect()
+    }
+
+    fn related(&self, id: i64) -> RelatedRows {
+        self.related.get(&id).cloned().unwrap_or_default()
+    }
+}
+
 /// Tables owned by an archive row; removed with it and restored with it. DAT set
 /// audit verdicts also reference archives but are a separate dataset: an entry
 /// they reference is `ReviewRequired`, never silently stripped.
-/// State a proven duplicate must not carry (see [`Database::kept_state`]).
+/// State a proven duplicate must not carry (see [`Held`]).
 const KEPT_STATE: [(&str, &str); 9] = [
     (
         "a DAT identity",
@@ -1844,7 +1901,8 @@ fn recheck_removed_source_row(
     }
     for (what, sql) in KEPT_STATE {
         let n: i64 = tx
-            .query_row(sql, [e.archive_id], |r| r.get(0))
+            .prepare_cached(sql)
+            .and_then(|mut statement| statement.query_row([e.archive_id], |r| r.get(0)))
             .map_err(|e| db_error("revalidate kept state", e))?;
         if n > 0 {
             return Err(stale(&format!("an entry now carries {what}")));
@@ -2148,7 +2206,8 @@ fn recheck_set_member_row(tx: &rusqlite::Transaction<'_>, e: &ForgetMissingEntry
     }
     for (what, sql) in KEPT_STATE {
         let n: i64 = tx
-            .query_row(sql, [e.archive_id], |r| r.get(0))
+            .prepare_cached(sql)
+            .and_then(|mut statement| statement.query_row([e.archive_id], |r| r.get(0)))
             .map_err(|e| db_error("revalidate kept state", e))?;
         if n > 0 {
             return Err(stale(&format!("an entry now carries {what}")));

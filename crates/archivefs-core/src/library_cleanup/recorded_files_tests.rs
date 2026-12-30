@@ -1,5 +1,6 @@
 //! Old records followed to their file by what the rename journals recorded.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -93,7 +94,7 @@ impl Library {
         scan_and_persist(&mut self.db, &self.config, "again").unwrap();
         let cancel = AtomicBool::new(false);
         let list = folder_list(&self.db, &PathGate::new(), &self.places, &cancel, &|_| {}).unwrap();
-        let totals = list.everything(false);
+        let totals = list.everything(false, &BTreeSet::new());
         (list, totals)
     }
     fn paths(&self) -> Vec<String> {
@@ -124,7 +125,7 @@ fn a_game_moved_by_hand_after_emuwiz_renamed_it_is_followed_and_undo_restores() 
     let now = lib.games.join("second/Another name.zip");
     fs::rename(lib.games.join("first/Pac-Man.zip"), &now).unwrap();
     let (list, totals) = lib.look();
-    assert_eq!((totals.combine, totals.missing), (1, 0), "{list:#?}");
+    assert_eq!((totals.combine, totals.retire), (1, 0), "{list:#?}");
     assert_eq!(totals.kept.total(), 0);
     let before = lib.paths();
     assert_eq!(before.len(), 2);
@@ -135,6 +136,7 @@ fn a_game_moved_by_hand_after_emuwiz_renamed_it_is_followed_and_undo_restores() 
         &gate,
         &lib.places,
         &list,
+        &BTreeSet::new(),
         false,
         &mut |_| {},
         &cancel,

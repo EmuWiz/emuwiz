@@ -1,5 +1,6 @@
 //! Old records followed by the contents RomM read at their old place.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -97,7 +98,7 @@ impl Library {
         let cancel = AtomicBool::new(false);
         let list =
             folder_list(&self.db, &PathGate::new(), &self.places(), &cancel, &|_| {}).unwrap();
-        let totals = list.everything(false);
+        let totals = list.everything(false, &BTreeSet::new());
         (list, totals)
     }
     fn records(&self) -> usize {
@@ -118,6 +119,7 @@ fn the_same_contents_under_another_name_are_reconnected_and_undo_restores() {
         &PathGate::new(),
         &places,
         &list,
+        &BTreeSet::new(),
         false,
         &mut |_| {},
         &cancel,
@@ -151,7 +153,7 @@ fn without_equal_checksums_at_both_places_nothing_is_reconnected() {
 }
 
 #[test]
-fn among_identical_files_only_the_one_of_the_same_name_counts() {
+fn among_identical_files_none_is_taken_for_the_moved_one() {
     let read = |name: &str| {
         let mut lib = library();
         lib.moved_to(&["one.zip", name]);
@@ -161,10 +163,37 @@ fn among_identical_files_only_the_one_of_the_same_name_counts() {
             ("new/one.zip", GAME),
             (&place, GAME),
         ]);
-        lib.look().1.combine
+        let totals = lib.look().1;
+        (totals.combine, totals.copies)
     };
-    assert_eq!(read("two.zip"), 0, "either could be it");
-    assert_eq!(read("game.zip"), 1);
+    assert_eq!(read("two.zip"), (0, 1), "either could be it");
+    assert_eq!(read("game.zip"), (0, 1), "nor does the same name say so");
+}
+
+/// A copy kept in another collection has a date of its own.
+#[test]
+fn a_copy_with_another_name_and_date_keeps_a_match_from_being_a_move() {
+    for copy_read in [GAME, OTHER] {
+        let mut lib = library();
+        lib.moved_to(&["game.zip", "another.zip"]);
+        let another = lib.root.join("games/new/another.zip");
+        let file = fs::File::options().write(true).open(another).unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000))
+            .unwrap();
+        lib.romm_read(&[
+            ("old/game.zip", GAME),
+            ("new/game.zip", GAME),
+            ("new/another.zip", copy_read),
+        ]);
+        let (list, totals) = lib.look();
+        let copies = usize::from(copy_read == GAME);
+        assert_eq!(
+            (totals.combine, totals.proofs.romm, totals.copies),
+            (1 - copies, 1 - copies, copies)
+        );
+        let offered: usize = list.empty_records.groups.iter().map(|g| g.count()).sum();
+        assert_eq!(offered, 0, "its record stays too");
+    }
 }
 
 #[test]

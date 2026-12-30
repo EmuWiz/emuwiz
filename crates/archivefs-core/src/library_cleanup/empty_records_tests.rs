@@ -2,7 +2,8 @@ use std::sync::atomic::AtomicBool;
 
 use super::*;
 use crate::library_cleanup::folders::{
-    FolderList, Places, folder_cleanups, folder_list, retire_empty_records, undo_folder_cleanup,
+    FolderList, Places, clean_up_everything, folder_cleanup_backups, folder_cleanups, folder_list,
+    retire_empty_records, undo_folder_cleanup,
 };
 use crate::{Config, scan_and_persist};
 
@@ -184,6 +185,67 @@ fn empty_records_are_offered_by_place_and_undo_puts_all_of_them_back() {
 
     let (places, cancel) = (lib.places(), AtomicBool::new(false));
     let runs = folder_cleanups(lib.db.path());
+    undo_folder_cleanup(&mut lib.db, &places, &runs[0].receipt, &cancel).unwrap();
+    assert_eq!(lib.everything(), before);
+}
+
+/// Proven moves combined and empty old records removed in one go: one backup,
+/// one entry in History, and one Undo for both.
+#[test]
+fn everything_at_once_has_one_backup_and_one_undo() {
+    let mut lib = library();
+    let folder = lib.root.join("identity/romm/earlier-checksums");
+    fs::create_dir_all(&folder).unwrap();
+    let read = |place: &str| {
+        serde_json::json!({
+            "path": lib.root.join("games").join(place).join("game 0.zip"),
+            "size_bytes": 6, "sha1": "1".repeat(40)
+        })
+    };
+    fs::write(
+        folder.join("import-1-0.json"),
+        serde_json::json!({
+            "format_version": 1, "imported_at_unix_seconds": 1,
+            "checksums": [read("old"), read("new")]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let list = lib.look();
+    // `before` was taken out of the settings; it is not chosen here.
+    let chosen = BTreeSet::from([lib.root.join("games")]);
+    let totals = list.everything(false, &chosen);
+    assert_eq!(
+        (
+            totals.combine,
+            totals.proofs.romm,
+            totals.retire,
+            totals.stays
+        ),
+        (1, 1, 3, 3),
+        "{list:#?}"
+    );
+    let before = lib.everything();
+    let (places, cancel, gate) = (lib.places(), AtomicBool::new(false), PathGate::new());
+    let done = clean_up_everything(
+        &mut lib.db,
+        &gate,
+        &places,
+        &list,
+        &chosen,
+        false,
+        &mut |_| {},
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(
+        (done.combined, done.retired, done.stopped),
+        (1, 3, None),
+        "nothing is asked one by one"
+    );
+    let runs = folder_cleanups(lib.db.path());
+    assert_eq!(runs.len(), 1);
+    assert_eq!(folder_cleanup_backups(lib.db.path()).len(), 1);
     undo_folder_cleanup(&mut lib.db, &places, &runs[0].receipt, &cancel).unwrap();
     assert_eq!(lib.everything(), before);
 }
