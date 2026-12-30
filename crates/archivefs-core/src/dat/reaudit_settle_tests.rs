@@ -281,11 +281,15 @@ fn only_x68000_disagreements_saved_before_the_dim_naming_rule_are_asked_again() 
         .unwrap()
         .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
         .unwrap();
+    let written =
+        crate::format_unix_timestamp_utc(crate::retroachievements::now_unix_seconds() + 3600);
     let note = |platform: &str, reason: String| crate::database::DatRecheckAttempt {
         archive_id: 1,
         dat_source_id: catalogue_set_key(platform),
         path: path.clone(),
-        attempted_at: "2026-12-30T12:00:00Z".into(),
+        // After the file's change time (setting its date just now changed
+        // it), so the file counts as unchanged since the note.
+        attempted_at: written.clone(),
         reason,
         catalogue_sha256: Some(catalogue.clone()),
     };
@@ -293,7 +297,7 @@ fn only_x68000_disagreements_saved_before_the_dim_naming_rule_are_asked_again() 
     let disagree = format!("{CATALOGUES_DISAGREE}A says x; B says y");
     // Written by the old code after any date: still asked again.
     let mut late = note(crate::dat::dim_contents::PLATFORM, disagree.clone());
-    late.attempted_at = "2027-02-01T00:00:00Z".into();
+    late.attempted_at = "2030-02-01T00:00:00Z".into();
     assert_eq!(
         prior_attempt(&late, Some(&catalogue), &path, later),
         Some(PriorAttempt::RetryDue)
