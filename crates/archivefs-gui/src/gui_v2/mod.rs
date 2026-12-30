@@ -2450,7 +2450,6 @@ impl App {
     /// there is one index however many surfaces ask. Browse & Play is a
     /// consumer like any other: nothing needs to visit Museum first.
     fn ensure_artwork_index(&mut self) {
-        self.catch_up_refresh_if_found();
         // Built once from complete rows: ScreenScraper details and pictures
         // are part of the catalogue results still being read.
         if self.loaded
@@ -5118,6 +5117,8 @@ impl eframe::App for App {
         self.poll_rename_recheck();
         self.poll_romm_title();
         self.saved_recheck.poll();
+        // On every page: "Resume" is pressed where no picture is shown.
+        self.catch_up_refresh_if_found();
         self.poll_auto_identify(ui.ctx());
         self.note_quiet(ui.ctx());
         self.sync_organise_lockout();
