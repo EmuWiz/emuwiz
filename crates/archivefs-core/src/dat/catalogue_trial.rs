@@ -590,6 +590,277 @@ pub fn plan_trial(
     Ok(TrialPlan::Ready(Box::new(plan)))
 }
 
+/// The `(...)` and `[...]` tags of a name, lowercased and trimmed, in order.
+fn tags_of(name: &str) -> Vec<String> {
+    let mut tags = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0usize;
+    for ch in name.chars() {
+        match ch {
+            '(' | '[' => {
+                if depth == 0 {
+                    current.clear();
+                }
+                depth += 1;
+            }
+            ')' | ']' if depth > 0 => {
+                depth -= 1;
+                if depth == 0 {
+                    let tag = current.trim().to_lowercase();
+                    if !tag.is_empty() {
+                        tags.push(tag);
+                    }
+                }
+            }
+            _ if depth > 0 => current.push(ch),
+            _ => {}
+        }
+    }
+    tags
+}
+
+/// A catalogue entry name's title key, as [`crate::loose_cartridge::title_key`]
+/// gives a file name's (an entry name has no extension to drop).
+fn entry_title_key(entry_name: &str) -> Option<String> {
+    crate::loose_cartridge::title_key(&format!("{entry_name}.entry"))
+}
+
+/// Whether a tag names a region or language (`JP`, `USA`, `Europe`, `En,Fr`).
+fn is_region(tag: &str) -> bool {
+    const REGIONS: &[&str] = &[
+        "jp",
+        "japan",
+        "us",
+        "usa",
+        "eu",
+        "europe",
+        "world",
+        "uk",
+        "de",
+        "germany",
+        "fr",
+        "france",
+        "es",
+        "spain",
+        "it",
+        "italy",
+        "nl",
+        "se",
+        "au",
+        "australia",
+        "kr",
+        "korea",
+        "cn",
+        "china",
+        "tw",
+        "br",
+        "brazil",
+        "asia",
+        "en",
+        "ja",
+    ];
+    tag.split([',', '-', ' '])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .all(|part| REGIONS.contains(&part))
+}
+
+/// Whether a tag names a revision or version (`Rev 1`, `v1.1`, `Rev A`).
+fn is_revision(tag: &str) -> bool {
+    tag.starts_with("rev ")
+        || (tag.starts_with('v') && tag[1..].starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// The game's extension as it stands (`.zip`, `.d88`), kept on any name
+/// suggested for it.
+fn extension_of(file_name: &str) -> &str {
+    let stem_end = file_name.rfind('.').filter(|at| {
+        let ext = &file_name[at + 1..];
+        !ext.is_empty() && ext.len() <= 5 && !ext.contains([' ', ')', ']'])
+    });
+    stem_end.map_or("", |at| &file_name[at..])
+}
+
+/// How many suggestions one game is shown at most.
+const MOST_SUGGESTIONS: usize = 3;
+
+/// Catalogue entries indexed by title key, for [`suggest`].
+#[derive(Debug, Default)]
+pub struct EntryIndex {
+    by_title: HashMap<String, Vec<(String, String)>>,
+}
+
+impl EntryIndex {
+    /// Adds one catalogue's entry names under `source_id`.
+    pub fn add(&mut self, source_id: &str, names: impl IntoIterator<Item = String>) {
+        for name in names {
+            if let Some(key) = entry_title_key(&name) {
+                self.by_title
+                    .entry(key)
+                    .or_default()
+                    .push((source_id.to_string(), name));
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_title.is_empty()
+    }
+}
+
+/// Likely catalogue entries for one game, from its file name alone: entries
+/// whose title is the game's, ranked by how many of the game's tags (region,
+/// revision, disk, year, publisher) they share. [`Strength::Strong`] only
+/// when exactly one entry has the game's tags and no others; everything
+/// else is [`Strength::Possible`]. Never more than
+/// a suggestion: `why_not_verified` says why the catalogue could not
+/// confirm the contents.
+pub fn suggest(file_name: &str, index: &EntryIndex, why_not_verified: &str) -> Vec<LikelyMatch> {
+    let Some(key) = crate::loose_cartridge::title_key(file_name) else {
+        return Vec::new();
+    };
+    let Some(candidates) = index.by_title.get(&key) else {
+        return Vec::new();
+    };
+    let ours = tags_of(file_name);
+    let extension = extension_of(file_name);
+    let ours_title = file_name
+        .split(['(', '['])
+        .next()
+        .unwrap_or(file_name)
+        .trim()
+        .trim_end_matches(extension)
+        .trim()
+        .to_string();
+    let mut scored: Vec<(usize, bool, &(String, String))> = candidates
+        .iter()
+        .map(|candidate| {
+            let theirs = tags_of(&candidate.1);
+            let shared = ours.iter().filter(|tag| theirs.contains(tag)).count();
+            // Exactly the game's tags, none missing and none more (an
+            // alternative dump `[a]` or another disk has more).
+            (
+                shared,
+                shared == ours.len() && theirs.len() == ours.len(),
+                candidate,
+            )
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then(b.1.cmp(&a.1))
+            .then_with(|| a.2.1.len().cmp(&b.2.1.len()))
+            .then_with(|| a.2.cmp(b.2))
+    });
+    let full = scored.iter().filter(|(_, all, _)| *all).count();
+    scored
+        .into_iter()
+        .take(MOST_SUGGESTIONS)
+        .enumerate()
+        .map(|(rank, (_, all, (source_id, entry_name)))| {
+            let theirs = tags_of(entry_name);
+            let mut evidence = vec![MatchEvidence::Title {
+                ours: ours_title.clone(),
+                theirs: entry_name
+                    .split(['(', '['])
+                    .next()
+                    .unwrap_or(entry_name)
+                    .trim()
+                    .to_string(),
+            }];
+            for tag in ours.iter().filter(|tag| theirs.contains(tag)) {
+                if is_region(tag) {
+                    evidence.push(MatchEvidence::Region { value: tag.clone() });
+                } else if is_revision(tag) {
+                    evidence.push(MatchEvidence::Revision { value: tag.clone() });
+                }
+            }
+            LikelyMatch {
+                source_id: source_id.clone(),
+                entry_name: entry_name.clone(),
+                proposed_name: format!("{entry_name}{extension}"),
+                evidence,
+                strength: if rank == 0 && all && full == 1 {
+                    Strength::Strong
+                } else {
+                    Strength::Possible
+                },
+                why_not_verified: why_not_verified.to_string(),
+            }
+        })
+        .collect()
+}
+
+/// Why a game has no exact catalogue match, from what checks saved about
+/// it: the newest re-check note for it, or the plain reason.
+fn why_not_verified(notes: &[&DatRecheckAttempt]) -> String {
+    notes
+        .iter()
+        .max_by(|a, b| a.attempted_at.cmp(&b.attempted_at))
+        .map_or_else(
+            || {
+                "No catalogue entry has exactly this file's contents (its checksums differ), so the name is a suggestion from the title, not a verified identity.".to_string()
+            },
+            |note| {
+                format!(
+                    "Not verified by the catalogue: {}. The name is a suggestion from the title.",
+                    note.reason
+                )
+            },
+        )
+}
+
+/// Likely catalogue entries for every game of `platform` that no compatible
+/// catalogue matches exactly, from the entry names the catalogues' last
+/// validation stored and each game's file name. Reads no game file and
+/// writes nothing. Games with no likely entry are left out.
+pub fn likely_matches(
+    db: &crate::Database,
+    inputs: crate::dat::catalogue_selection::CatalogueInventoryInputs<'_>,
+    configured: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
+    platform: &str,
+) -> crate::Result<BTreeMap<i64, Vec<LikelyMatch>>> {
+    let compatible = compatible_catalogues(inputs, platform);
+    let mut index = EntryIndex::default();
+    for catalogue in &compatible {
+        index.add(
+            &catalogue.source_id,
+            db.expected_dat_entry_names(&catalogue.source_id)?,
+        );
+    }
+    if index.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let (games, matched, _) = games_of(db, configured, &compatible, platform)?;
+    let wanted: BTreeSet<&str> = compatible.iter().map(|c| c.source_id.as_str()).collect();
+    let attempts = db.dat_recheck_attempts()?;
+    let mut notes: HashMap<i64, Vec<&DatRecheckAttempt>> = HashMap::new();
+    for attempt in &attempts {
+        if wanted.contains(attempt.dat_source_id.as_str()) {
+            notes.entry(attempt.archive_id).or_default().push(attempt);
+        }
+    }
+    let mut found = BTreeMap::new();
+    for game in db.load_archives()? {
+        if !games.contains(&game.id) || matched.contains(&game.id) {
+            continue;
+        }
+        let Some(file_name) = game
+            .absolute_path
+            .file_name()
+            .and_then(|name| name.to_str())
+        else {
+            continue;
+        };
+        let why = why_not_verified(notes.get(&game.id).map_or(&[][..], Vec::as_slice));
+        let likely = suggest(file_name, &index, &why);
+        if !likely.is_empty() {
+            found.insert(game.id, likely);
+        }
+    }
+    Ok(found)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -739,5 +1010,76 @@ mod tests {
     #[test]
     fn strong_suggestions_rank_before_possible_ones() {
         assert!(Strength::Strong > Strength::Possible);
+    }
+
+    fn index(names: &[&str]) -> EntryIndex {
+        let mut index = EntryIndex::default();
+        index.add("tosec-x68000", names.iter().map(|name| name.to_string()));
+        index
+    }
+
+    #[test]
+    fn the_entry_sharing_every_tag_is_a_strong_suggestion_with_the_extension_kept() {
+        let index = index(&[
+            "Bosconian (1988)(Namco)(JP)(Disk 1 of 2)",
+            "Bosconian (1988)(Namco)(JP)(Disk 2 of 2)",
+            "Bosconian (1988)(Namco)(JP)(Disk 1 of 2)[a]",
+            "Galaga (1988)(Namco)(JP)",
+        ]);
+        let likely = suggest(
+            "Bosconian (1988)(Namco)(JP)(Disk 1 of 2).zip",
+            &index,
+            "checksums differ",
+        );
+        assert_eq!(likely.len(), 3);
+        assert_eq!(likely[0].strength, Strength::Strong, "{likely:#?}");
+        assert_eq!(
+            likely[0].proposed_name,
+            "Bosconian (1988)(Namco)(JP)(Disk 1 of 2).zip"
+        );
+        assert!(
+            likely[0]
+                .evidence
+                .contains(&MatchEvidence::Region { value: "jp".into() })
+        );
+        assert_eq!(likely[0].why_not_verified, "checksums differ");
+        // The alternative dump also has every tag: still offered, never strong.
+        assert!(
+            likely[1..]
+                .iter()
+                .all(|other| other.strength == Strength::Possible)
+        );
+        assert!(
+            likely
+                .iter()
+                .all(|one| !one.entry_name.starts_with("Galaga"))
+        );
+    }
+
+    #[test]
+    fn a_title_alone_that_fits_several_entries_is_only_possible() {
+        let index = index(&[
+            "Daimakaimura (1994)(Capcom)(JP)",
+            "Daimakaimura (1994)(Capcom)(JP)(Rev 1)",
+        ]);
+        let likely = suggest("Daimakaimura.dim", &index, "why");
+        assert_eq!(likely.len(), 2);
+        assert!(likely.iter().all(|one| one.strength == Strength::Possible));
+        assert!(likely.iter().all(|one| one.proposed_name.ends_with(".dim")));
+    }
+
+    #[test]
+    fn no_entry_with_the_title_gives_no_suggestion() {
+        let index = index(&["Galaga (1988)(Namco)(JP)"]);
+        assert!(suggest("Bosconian (1988).zip", &index, "why").is_empty());
+        assert!(suggest("(JP).zip", &index, "why").is_empty());
+    }
+
+    #[test]
+    fn a_suggestion_is_never_verification() {
+        let index = index(&["Galaga (1988)(Namco)(JP)"]);
+        let likely = suggest("Galaga (1988)(Namco)(JP).zip", &index, "why").remove(0);
+        assert_eq!(likely.strength, Strength::Strong);
+        assert!(!NameStanding::Suggested(likely).contents_verified());
     }
 }
