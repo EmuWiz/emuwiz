@@ -1558,9 +1558,10 @@ impl CatalogueMove {
         // get one with any scan. One at the free path has no library entry
         // (checked above): a file that is gone left it. [`move_scan_note`]
         // settles both in the commit. A new move drops only the note its
-        // journal holds. A file on disk at the free path is still refused by
-        // the move itself.
-        if !reverse && !recovery {
+        // journal holds. The note of an entry this move exchanges places with is
+        // that entry's, which was just recognised. A file on disk at the free
+        // path is still refused by the move itself.
+        if !reverse && !recovery && leftover.is_none() {
             let there = scan_note(&c, free)?;
             if there.is_some() && there != b.left_note {
                 return Err(Refusal::ChangedSincePreview.say(SCANNED_SINCE));
