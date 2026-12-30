@@ -1391,6 +1391,9 @@ pub(in crate::gui_v2) mod tests {
         };
         let mut missing_in_reachable_folder = game(1, "Gone", true, true);
         missing_in_reachable_folder.archive.absolute_path = dir.path().join("gone.zip");
+        // A reachable folder holds something: an empty one is a collection
+        // that is not mounted, never a file that went missing.
+        std::fs::write(dir.path().join("still-here.zip"), b"x").unwrap();
         let mut unhealthy = game(2, "Broken", true, false);
         unhealthy.archive.last_known_health = "corrupt".into();
         let plain = game(3, "Plain", true, false);
