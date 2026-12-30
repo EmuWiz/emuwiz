@@ -20,7 +20,6 @@ use archivefs_core::dat::library_identity_summary::{
     PersistedLibraryDatIdentity,
 };
 use archivefs_core::ingestion::ArchiveFormat;
-use archivefs_core::safe_read::TrustedRoots;
 use archivefs_core::{
     InspectorEntry, InspectorEntryClassification, InspectorEntryKind, InspectorReport,
     inspect_archive,
@@ -37,6 +36,9 @@ pub(crate) struct ArchiveInspectorTarget {
     pub(crate) path: PathBuf,
     pub(crate) media: String,
     pub(crate) platform: String,
+    /// The size the library recorded for the file: shown before a person
+    /// agrees to read a game that lives on remote storage.
+    pub(crate) stored_size: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -46,6 +48,9 @@ struct ArchiveInspection {
     listed_logical_size: Option<u64>,
     dat_markers: Vec<Option<DatMarker>>,
     physical_zip_listing: bool,
+    /// Read from remote storage because the person agreed: never refreshed
+    /// on its own, so it is never downloaded twice.
+    remote_read: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -67,6 +72,19 @@ enum Status {
         inspection: ArchiveInspection,
         checked_at: Instant,
     },
+    /// Reading a game from remote storage the person agreed to. Cancel stops it.
+    LoadingRemote {
+        target: ArchiveInspectorTarget,
+        receiver: Receiver<Result<ArchiveInspection, Failure>>,
+        cancel: std::sync::Arc<AtomicBool>,
+    },
+    /// The game is a link into remote storage: nothing is read until the
+    /// person agrees, with the size shown first.
+    AskRemote {
+        target: ArchiveInspectorTarget,
+        mount: PathBuf,
+        failure: Failure,
+    },
     Error {
         target: ArchiveInspectorTarget,
         failure: Failure,
@@ -79,6 +97,9 @@ enum Status {
 struct Failure {
     message: String,
     technical: String,
+    /// Set when the game is a link into remote storage that was not read:
+    /// the mount, so the page can offer to read it on the person's say-so.
+    remote: Option<PathBuf>,
 }
 
 impl From<String> for Failure {
@@ -86,6 +107,7 @@ impl From<String> for Failure {
         Self {
             technical: message.clone(),
             message,
+            remote: None,
         }
     }
 }
@@ -96,6 +118,7 @@ impl Failure {
     fn unreadable(raw: String) -> Self {
         Self {
             technical: raw,
+            remote: None,
             message: "EmuWiz could not inspect this archive. Check that its drive is connected and the file is accessible, then try again.".into(),
         }
     }
@@ -114,6 +137,7 @@ fn sevenz_failure(error: &ArchiveMemberSourceError) -> Failure {
     Failure {
         message: message.into(),
         technical: format!("7z inspection refused this archive: {error:?}"),
+        remote: None,
     }
 }
 
@@ -155,6 +179,7 @@ fn rar_failure(error: &RarError) -> Failure {
     Failure {
         message,
         technical: format!("RAR inspection refused this archive: {error:?}"),
+        remote: None,
     }
 }
 
@@ -295,6 +320,7 @@ impl ArchiveInspectorTarget {
             path: game.archive.absolute_path.clone(),
             media: super::library::media_kind_label(&game.archive.archive_kind).to_string(),
             platform: game.platform.clone(),
+            stored_size: game.archive.size_bytes,
         })
     }
 }
@@ -304,6 +330,8 @@ impl ArchiveInspectorPageState {
         match &self.status {
             Status::Idle => None,
             Status::Loading { target, .. }
+            | Status::LoadingRemote { target, .. }
+            | Status::AskRemote { target, .. }
             | Status::Ready { target, .. }
             | Status::Error { target, .. } => Some(target),
         }
@@ -319,6 +347,7 @@ impl ArchiveInspectorPageState {
             if let Status::Ready {
                 target, checked_at, ..
             } = &self.status
+                && !matches!(&self.status, Status::Ready { inspection, .. } if inspection.remote_read)
             {
                 let elapsed = checked_at.elapsed();
                 if elapsed >= Duration::from_secs(5) {
@@ -350,34 +379,80 @@ impl ArchiveInspectorPageState {
         let (sender, receiver) = mpsc::channel();
         let repaint = ctx.clone();
         crate::gui_v2::backend::spawn_worker(move || {
-            let result = inspect_path(&worker_target.path).map(|mut inspection| {
-                if inspection.format == ArchiveFormat::Zip && inspection.physical_zip_listing {
-                    inspection.dat_markers = dat_markers(&worker_target, &inspection.report);
-                }
-                inspection
-            });
+            let result = inspect_path(&worker_target.path, None, &AtomicBool::new(false)).map(
+                |mut inspection| {
+                    if inspection.format == ArchiveFormat::Zip && inspection.physical_zip_listing {
+                        inspection.dat_markers = dat_markers(&worker_target, &inspection.report);
+                    }
+                    inspection
+                },
+            );
             let _ = sender.send(result);
             repaint.request_repaint();
         });
         self.status = Status::Loading { target, receiver };
     }
 
+    /// The person agreed to read this one game from remote storage. Runs on a
+    /// worker, can be cancelled, and is never repeated on its own.
+    fn start_remote(
+        &mut self,
+        target: ArchiveInspectorTarget,
+        mount: PathBuf,
+        ctx: &egui::Context,
+    ) {
+        let path = target.path.clone();
+        let (sender, receiver) = mpsc::channel();
+        let repaint = ctx.clone();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        crate::gui_v2::backend::spawn_worker(move || {
+            let result = inspect_path(&path, Some(&mount), &worker_cancel).map(|mut inspection| {
+                inspection.remote_read = true;
+                inspection
+            });
+            let _ = sender.send(result);
+            repaint.request_repaint();
+        });
+        self.status = Status::LoadingRemote {
+            target,
+            receiver,
+            cancel,
+        };
+    }
+
+    /// Stops a remote read the person started. Nothing was changed.
+    fn cancel_remote(&mut self) {
+        if let Status::LoadingRemote { target, cancel, .. } = &self.status {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+            let target = target.clone();
+            self.status = Status::Error {
+                target,
+                failure: Failure::from(
+                    "The inspection was cancelled. Nothing was changed.".to_string(),
+                ),
+            };
+        }
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         let result = match &self.status {
-            Status::Loading { receiver, .. } => match receiver.try_recv() {
-                Ok(result) => Some(result),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err(Failure::from(
-                    "The archive inspection worker stopped unexpectedly.".to_string(),
-                ))),
-            },
+            Status::Loading { receiver, .. } | Status::LoadingRemote { receiver, .. } => {
+                match receiver.try_recv() {
+                    Ok(result) => Some(result),
+                    Err(TryRecvError::Empty) => None,
+                    Err(TryRecvError::Disconnected) => Some(Err(Failure::from(
+                        "The archive inspection worker stopped unexpectedly.".to_string(),
+                    ))),
+                }
+            }
             _ => None,
         };
         let Some(result) = result else {
             return;
         };
         let target = match &self.status {
-            Status::Loading { target, .. } => target.clone(),
+            Status::Loading { target, .. } | Status::LoadingRemote { target, .. } => target.clone(),
             _ => return,
         };
         self.status = match result {
@@ -386,13 +461,37 @@ impl ArchiveInspectorPageState {
                 inspection,
                 checked_at: Instant::now(),
             },
-            Err(failure) => Status::Error { target, failure },
+            Err(failure) => match failure.remote.clone() {
+                Some(mount) => Status::AskRemote {
+                    target,
+                    mount,
+                    failure,
+                },
+                None => Status::Error { target, failure },
+            },
         };
         ctx.request_repaint();
     }
 }
 
-fn inspect_path(path: &Path) -> Result<ArchiveInspection, Failure> {
+/// `remote_mount` is set only when the person agreed to read this one game
+/// from that remote mount.
+fn inspect_path(
+    path: &Path,
+    remote_mount: Option<&Path>,
+    cancel: &AtomicBool,
+) -> Result<ArchiveInspection, Failure> {
+    let trusted = match remote_mount {
+        Some(mount) => {
+            archivefs_core::scan_links::library_link_roots(path).with_remote_mounts_allowed([mount])
+        }
+        None => archivefs_core::scan_links::library_link_roots(path),
+    };
+    // A library link is judged before anything is opened, for every format:
+    // into unchecked remote storage it is named and offered, never read.
+    if let Some(failure) = library_link_failure(path, &trusted, remote_mount.is_some()) {
+        return Err(failure);
+    }
     let format = archive_format(
         path.extension()
             .and_then(|extension| extension.to_str())
@@ -420,7 +519,7 @@ fn inspect_path(path: &Path) -> Result<ArchiveInspection, Failure> {
                     }
                 }),
         },
-        ArchiveFormat::SevenZip => inspect_sevenz(path, format),
+        ArchiveFormat::SevenZip => inspect_sevenz(path, format, &trusted, cancel),
         ArchiveFormat::Rar => inspect_rar(path, format),
         ArchiveFormat::Tar => unreachable!("TAR is not exposed by archive_format"),
     }
@@ -438,6 +537,7 @@ fn inspection(format: ArchiveFormat, report: InspectorReport) -> ArchiveInspecti
         listed_logical_size,
         dat_markers: Vec::new(),
         physical_zip_listing: false,
+        remote_read: false,
     }
 }
 
@@ -463,6 +563,7 @@ fn inspect_zip_physical(path: &Path) -> Result<InspectorReport, Failure> {
                 ZipPreflightError::Corrupt(_) if reads_to_its_end(&mut file, size) => Failure {
                     message: DAMAGED_ZIP.into(),
                     technical,
+                    remote: None,
                 },
                 _ => Failure::unreadable(technical),
             }
@@ -644,21 +745,61 @@ fn current_exact(
         )
 }
 
-fn inspect_sevenz(path: &Path, format: ArchiveFormat) -> Result<ArchiveInspection, Failure> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| {
-            Failure::from("The 7z archive has no trusted parent directory.".to_string())
-        })?
-        .canonicalize()
-        .map_err(|error| {
-            Failure::from(format!(
-                "could not establish a trusted archive directory: {error}"
-            ))
-        })?;
-    let trusted = TrustedRoots::from_paths([parent]);
-    let cancel = AtomicBool::new(false);
-    let source = SevenZArchiveSource::open(path, &trusted, ArchiveLimits::default(), &cancel)
+/// What a library link says before anything is read: a link into remote
+/// storage that has not been agreed to is named as that (reading it would mean
+/// downloading it) and offered, never reported as unsupported, refused or
+/// damaged. Opens no game file. Runs on the worker only.
+fn library_link_failure(
+    path: &Path,
+    trusted: &archivefs_core::safe_read::TrustedRoots,
+    agreed: bool,
+) -> Option<Failure> {
+    use archivefs_core::scan_links::BrokenLinkCause;
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    let cause = archivefs_core::safe_read::library_link_cause(path, trusted)?;
+    let (message, remote) = match &cause {
+        BrokenLinkCause::NotChecked { mount } if !agreed => (
+            format!(
+                "This game is a link to remote storage ({}). Reading it means downloading it, so EmuWiz does not do that on its own. Nothing was read.",
+                mount.display()
+            ),
+            Some(mount.clone()),
+        ),
+        BrokenLinkCause::StorageUnavailable { .. } => (
+            format!(
+                "The storage this game is linked to is not answering: {}. This is not a damaged or missing file; try again when the storage is back.",
+                cause.label()
+            ),
+            None,
+        ),
+        BrokenLinkCause::TargetMissing => (
+            "This game is a link, and what it points at is not there any more.".into(),
+            None,
+        ),
+        _ => (
+            format!(
+                "This game is a link EmuWiz could not follow: {}.",
+                cause.label()
+            ),
+            None,
+        ),
+    };
+    Some(Failure {
+        message,
+        technical: format!("library link not followed: {}", cause.label()),
+        remote,
+    })
+}
+
+fn inspect_sevenz(
+    path: &Path,
+    format: ArchiveFormat,
+    trusted: &archivefs_core::safe_read::TrustedRoots,
+    cancel: &AtomicBool,
+) -> Result<ArchiveInspection, Failure> {
+    let source = SevenZArchiveSource::open(path, trusted, ArchiveLimits::default(), cancel)
         .map_err(|error| sevenz_failure(&error))?;
     let members: Vec<_> = source.member_metadata().collect();
     let total = members.len();
@@ -723,7 +864,10 @@ fn format_size(size: Option<u64>) -> String {
     if size < 1024 * 1024 {
         return format!("{:.1} KiB", size as f64 / 1024.0);
     }
-    format!("{:.1} MiB", size as f64 / (1024.0 * 1024.0))
+    if size < 1024 * 1024 * 1024 {
+        return format!("{:.1} MiB", size as f64 / (1024.0 * 1024.0));
+    }
+    format!("{:.2} GiB", size as f64 / (1024.0 * 1024.0 * 1024.0))
 }
 
 fn show_entry(ui: &mut egui::Ui, entry: &InspectorEntry, marker: Option<&DatMarker>) {
@@ -780,7 +924,32 @@ pub(crate) fn show(
         }
         ui.add_space(8.0);
         let mut retry = false;
+        let mut agree: Option<PathBuf> = None;
+        let mut cancel = false;
         match &state.status {
+            Status::LoadingRemote { .. } => {
+                ui.spinner();
+                ui.label("Reading this game from remote storage, as you asked…");
+                ui.small("Only this one game is read, in the background. Cancel stops it; nothing is changed.");
+                cancel = ui.button("Cancel").clicked();
+            }
+            Status::AskRemote {
+                target,
+                mount,
+                failure,
+            } => {
+                ui.label(&failure.message);
+                let size = match target.stored_size {
+                    Some(bytes) => format!("It is about {}.", format_size(Some(bytes))),
+                    None => "Its size is not known.".to_string(),
+                };
+                ui.label(format!(
+                    "Inspect anyway? {size} Only this game is read, once, in the background, and you can cancel."
+                ));
+                if ui.button("Inspect anyway").clicked() {
+                    agree = Some(mount.clone());
+                }
+            }
             Status::Loading { .. } => {
                 ui.spinner();
                 ui.label("Inspecting archive metadata in the background…");
@@ -801,6 +970,14 @@ pub(crate) fn show(
         }
         if retry {
             state.retry(ui.ctx());
+        }
+        if cancel {
+            state.cancel_remote();
+        }
+        if let Some(mount) = agree
+            && let Some(target) = state.current_target().cloned()
+        {
+            state.start_remote(target, mount, ui.ctx());
         }
         return;
     }
@@ -1056,6 +1233,7 @@ mod tests {
             path: "/old.zip".into(),
             media: "ZIP".into(),
             platform: "test".into(),
+            stored_size: None,
         };
         let mut state = ArchiveInspectorPageState {
             status: Status::Loading {
@@ -1100,6 +1278,7 @@ mod tests {
                 path: "/synthetic.zip".into(),
                 media: "zip".into(),
                 platform: "QA".into(),
+                stored_size: None,
             },
             receiver,
         };
@@ -1134,6 +1313,7 @@ mod tests {
                 path: "/synthetic.zip".into(),
                 media: "zip".into(),
                 platform: "QA".into(),
+                stored_size: None,
             };
             let mut state = ArchiveInspectorPageState::default();
             state.status = Status::Error {
@@ -1141,6 +1321,7 @@ mod tests {
                 failure: Failure {
                     message: "Could not inspect the archive".into(),
                     technical: "PRIVATE_RAW_ERROR".into(),
+                    remote: None,
                 },
             };
             let output = ctx.run(
@@ -1230,7 +1411,84 @@ mod tests {
             path: PathBuf::from("/nonexistent/broken.7z"),
             media: "Disc".into(),
             platform: "PS1".into(),
+            stored_size: None,
         }
+    }
+
+    #[test]
+    fn a_library_link_is_named_as_a_link_and_never_as_unsupported_or_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let real = elsewhere.path().join("game.7z");
+        std::fs::write(&real, b"x").unwrap();
+        let good = dir.path().join("good.7z");
+        let broken = dir.path().join("broken.7z");
+        let plain = dir.path().join("plain.7z");
+        std::os::unix::fs::symlink(&real, &good).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path().join("gone.7z"), &broken).unwrap();
+        std::fs::write(&plain, b"x").unwrap();
+        let roots = |path: &Path| archivefs_core::scan_links::library_link_roots(path);
+        // A link to a local file elsewhere is followed by the library policy.
+        assert!(library_link_failure(&good, &roots(&good), false).is_none());
+        // A file that is not a link is not this check's business.
+        assert!(library_link_failure(&plain, &roots(&plain), false).is_none());
+        let failure =
+            library_link_failure(&broken, &roots(&broken), false).expect("a broken link is named");
+        assert!(failure.remote.is_none());
+        assert!(failure.message.contains("link"), "{}", failure.message);
+        assert!(!failure.message.contains("unsupported") && !failure.message.contains("damaged"));
+    }
+
+    #[test]
+    fn a_link_to_remote_storage_asks_first_and_a_remote_read_is_never_refreshed_or_unstoppable() {
+        let ctx = egui::Context::default();
+        let mut target = target();
+        target.stored_size = Some(867_720_079);
+        // A refusal that names a remote mount becomes a question, not an error.
+        let (sender, receiver) = mpsc::channel();
+        let mut state = ArchiveInspectorPageState {
+            status: Status::Loading {
+                target: target.clone(),
+                receiver,
+            },
+            rows: None,
+        };
+        sender
+            .send(Err(Failure {
+                message: "link".into(),
+                technical: "t".into(),
+                remote: Some(PathBuf::from("/mnt/remote")),
+            }))
+            .unwrap();
+        state.poll(&ctx);
+        assert!(
+            matches!(&state.status, Status::AskRemote { mount, .. } if mount == Path::new("/mnt/remote"))
+        );
+        assert!(format_size(target.stored_size).contains("MiB"));
+        assert_eq!(format_size(Some(3 << 30)), "3.00 GiB");
+        // Cancelling a remote read stops it and says nothing was changed.
+        let (_sender, receiver) = mpsc::channel();
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        state.status = Status::LoadingRemote {
+            target: target.clone(),
+            receiver,
+            cancel: cancel.clone(),
+        };
+        state.cancel_remote();
+        assert!(cancel.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            matches!(&state.status, Status::Error { failure, .. } if failure.message.contains("Nothing was changed"))
+        );
+        // A finished remote read is not read again after five seconds.
+        let mut done = inspection(ArchiveFormat::Zip, zip_report(&["game.rom"], 1));
+        done.remote_read = true;
+        state.status = Status::Ready {
+            target: target.clone(),
+            inspection: done,
+            checked_at: Instant::now() - Duration::from_secs(60),
+        };
+        state.set_target(Some(target), &ctx);
+        assert!(matches!(state.status, Status::Ready { .. }));
     }
 
     #[test]
