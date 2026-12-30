@@ -9039,7 +9039,7 @@ fn a_disc_changed_after_the_rename_is_not_called_checked() {
 }
 
 /// Adds a library game named `file` next to the others and returns its path.
-fn add_named_game(lib: &Lib, file: &str) -> PathBuf {
+fn add_named_game(lib: &mut Lib, file: &str) -> PathBuf {
     let folder = lib.db.list_source_folders().unwrap()[0].id;
     let path = lib.root.join("nes").join(file);
     std::fs::write(&path, format!("NES\x1a game {file}")).unwrap();
@@ -9054,7 +9054,7 @@ fn add_named_game(lib: &Lib, file: &str) -> PathBuf {
 /// not, and the order is the library's.
 #[test]
 fn scoped_same_name_lookups_match_the_library_query() {
-    let (lib, _, _) = three_games();
+    let (mut lib, _, _) = three_games();
     for file in [
         "Bros.nes",
         "Bros. 3.nes",
@@ -9063,7 +9063,7 @@ fn scoped_same_name_lookups_match_the_library_query() {
         "bros.nes",
         "Bro.nes",
     ] {
-        add_named_game(&lib, file);
+        add_named_game(&mut lib, file);
     }
     for stem in [
         "Bros", "Bros. 3", "bros", "Bro", "B", "Brosx", "Nothing", "",
@@ -9094,21 +9094,25 @@ fn scoped_same_name_lookups_match_the_library_query() {
 /// scope, and a question outside any scope, see a file added since.
 #[test]
 fn scoped_same_name_lookups_are_not_carried_to_the_next_scope() {
-    let (lib, _, _) = three_games();
-    add_named_game(&lib, "Bros.nes");
-    let ask = || super::run_cache::present_paths_named_after(&lib.db, "Bros").unwrap();
+    let (mut lib, _, _) = three_games();
+    add_named_game(&mut lib, "Bros.nes");
+    let ask = |lib: &Lib| super::run_cache::present_paths_named_after(&lib.db, "Bros").unwrap();
     let mut added = None;
     let inside = super::run_cache::scoped(|| {
-        let first = ask();
-        added = Some(add_named_game(&lib, "Bros. 3.nes"));
-        (first, ask())
+        let first = ask(&lib);
+        added = Some(add_named_game(&mut lib, "Bros. 3.nes"));
+        (first, ask(&lib))
     });
     assert_eq!(inside.0.len(), 1);
     assert_eq!(inside.1, inside.0, "one scope reads the names once");
-    let next = super::run_cache::scoped(ask);
+    let next = super::run_cache::scoped(|| ask(&lib));
     assert_eq!(next.len(), 2);
     assert!(next.contains(added.as_ref().unwrap()));
-    assert_eq!(ask(), next, "outside a scope it asks the library directly");
+    assert_eq!(
+        ask(&lib),
+        next,
+        "outside a scope it asks the library directly"
+    );
 }
 
 /// One Apply keeps one file-name index across its batches: a second batch
@@ -9117,9 +9121,9 @@ fn scoped_same_name_lookups_are_not_carried_to_the_next_scope() {
 /// matching the library.
 #[test]
 fn an_operations_name_index_follows_each_batchs_renames() {
-    let (lib, games, _) = three_games();
-    add_named_game(&lib, "Bros.nes");
-    add_named_game(&lib, "Bros. 3.nes");
+    let (mut lib, games, _) = three_games();
+    add_named_game(&mut lib, "Bros.nes");
+    add_named_game(&mut lib, "Bros. 3.nes");
     let (b_path, _, b_id) = games[1].clone();
     let ask = |stem: &str| super::run_cache::present_paths_named_after(&lib.db, stem).unwrap();
     let files = |paths: Vec<PathBuf>| -> Vec<String> {
