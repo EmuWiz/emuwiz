@@ -166,6 +166,7 @@ pub fn plan(moves: &BTreeMap<PathBuf, PathBuf>) -> MediaPlan {
         moves,
         &mut |_, _| {},
         &std::sync::atomic::AtomicBool::new(false),
+        true,
     )
 }
 
