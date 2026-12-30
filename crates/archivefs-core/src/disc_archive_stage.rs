@@ -388,7 +388,7 @@ mod tests {
             c2 += c.len();
             Ok(())
         });
-        let one = archive(temp.path(), &[("Only.iso", 1_000_003)]);
+        let one = self::tests::archive(temp.path(), &[("Only.iso", 1_000_003)]);
         let mut source3 = SevenZArchiveSource::open(
             &one,
             &trusted,
