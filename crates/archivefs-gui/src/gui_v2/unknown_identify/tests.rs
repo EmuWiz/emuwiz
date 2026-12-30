@@ -72,7 +72,7 @@ impl Fake {
                 .answers
                 .lock()
                 .unwrap()
-                .get(sha1)
+                .get(sha1.as_str())
                 .cloned()
                 .unwrap_or(Ok(HasheousHttpResponse {
                     status: 404,

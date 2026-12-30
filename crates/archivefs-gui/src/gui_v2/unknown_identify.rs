@@ -694,7 +694,15 @@ impl Runner<'_> {
                         revision: layout.revision,
                         trainer: layout.trainer_bytes > 0,
                     };
-                    result.answers.extend(self.ask(basis, sha1));
+                    // Asked by the header-free bytes on purpose, and said so.
+                    match archivefs_core::content_checksum::ContentSha1::header_free_payload(&sha1)
+                    {
+                        Ok(content) => result.answers.extend(self.ask(basis, content)),
+                        Err(_) => {
+                            result.nes_note =
+                                Some("The payload could not be fingerprinted.".to_string())
+                        }
+                    }
                 }
                 Err(note) => result.nes_note = Some(note),
             }
@@ -729,7 +737,12 @@ impl Runner<'_> {
     }
 
     /// The cached answer, or one paced request. A failure stops the batch.
-    fn ask(&mut self, basis: HashBasis, sha1: String) -> Option<Answer> {
+    fn ask(
+        &mut self,
+        basis: HashBasis,
+        content: archivefs_core::content_checksum::ContentSha1,
+    ) -> Option<Answer> {
+        let sha1 = content.as_str().to_string();
         let cached = self
             .deps
             .cache
@@ -758,7 +771,7 @@ impl Runner<'_> {
         }
         self.last_request = Some(Instant::now());
         self.totals.requests += 1;
-        let outcome = (self.deps.lookup)(&sha1);
+        let outcome = (self.deps.lookup)(&content);
         match &outcome {
             HasheousCheckOutcome::Found(_) | HasheousCheckOutcome::NoMatch => {
                 self.deps

@@ -1188,7 +1188,7 @@ pub(crate) fn run_hasheous_check<
 >(
     config: &HasheousConfig,
     transport: &T,
-    sha1_hash: &str,
+    sha1_hash: &archivefs_core::content_checksum::ContentSha1,
 ) -> HasheousCheckOutcome {
     run_hasheous_check_keyed(config, transport, sha1_hash, None)
 }
@@ -1201,11 +1201,12 @@ pub(crate) fn run_hasheous_check_keyed<
 >(
     config: &HasheousConfig,
     transport: &T,
-    sha1_hash: &str,
+    sha1_hash: &archivefs_core::content_checksum::ContentSha1,
     key: Option<&archivefs_core::metadata_engine::keys::ProviderKey>,
 ) -> HasheousCheckOutcome {
     let hash_set = HasheousHashSet {
-        sha1: Some(sha1_hash.to_string()),
+        // Only a game's own SHA-1 is ever sent ([`ContentSha1`]).
+        sha1: Some(sha1_hash.as_str().to_string()),
         ..Default::default()
     };
     let cancel: Option<&AtomicBool> = None;
@@ -1251,7 +1252,7 @@ pub(crate) fn run_hasheous_check_keyed<
 /// one place.
 pub(crate) fn run_hasheous_check_live(
     config: &HasheousConfig,
-    sha1_hash: &str,
+    sha1_hash: &archivefs_core::content_checksum::ContentSha1,
 ) -> HasheousCheckOutcome {
     let transport = UreqTransport::new(config.timeout);
     // The person's own key, if the key file exists and is safe. Anonymous
@@ -3071,6 +3072,13 @@ mod tests {
         }
     }
 
+    fn test_sha1() -> archivefs_core::content_checksum::ContentSha1 {
+        archivefs_core::content_checksum::ContentSha1::of_archive_member(
+            "0123456789abcdef0123456789abcdef01234567",
+        )
+        .unwrap()
+    }
+
     fn enabled_config() -> HasheousConfig {
         HasheousConfig {
             enabled: true,
@@ -3094,7 +3102,7 @@ mod tests {
     #[test]
     fn hasheous_check_when_disabled_reports_disabled_not_an_error_state() {
         let transport = ok_transport("{}");
-        let outcome = run_hasheous_check(&disabled_config(), &transport, "abc123");
+        let outcome = run_hasheous_check(&disabled_config(), &transport, &test_sha1());
         assert!(matches!(outcome, HasheousCheckOutcome::Disabled));
     }
 
@@ -3102,7 +3110,7 @@ mod tests {
     fn hasheous_check_found_returns_real_observations() {
         let body = r#"{"signatures":{"NoIntros":[{"game":{"name":"Test Game"}}]}}"#;
         let transport = ok_transport(body);
-        let outcome = run_hasheous_check(&enabled_config(), &transport, "abc123");
+        let outcome = run_hasheous_check(&enabled_config(), &transport, &test_sha1());
         match outcome {
             HasheousCheckOutcome::Found(observations) => {
                 assert!(!observations.is_empty());
@@ -3126,7 +3134,7 @@ mod tests {
                 },
             ),
         };
-        let outcome = run_hasheous_check(&enabled_config(), &transport, "abc123");
+        let outcome = run_hasheous_check(&enabled_config(), &transport, &test_sha1());
         assert!(matches!(outcome, HasheousCheckOutcome::NoMatch));
     }
 
@@ -3135,7 +3143,7 @@ mod tests {
         let transport = FakeTransport {
             response: Err(HasheousRequestError::Timeout),
         };
-        let outcome = run_hasheous_check(&enabled_config(), &transport, "abc123");
+        let outcome = run_hasheous_check(&enabled_config(), &transport, &test_sha1());
         assert!(matches!(outcome, HasheousCheckOutcome::Timeout));
     }
 
@@ -3147,7 +3155,7 @@ mod tests {
                 retry_after_secs: Some(30),
             }),
         };
-        let outcome = run_hasheous_check(&enabled_config(), &transport, "abc123");
+        let outcome = run_hasheous_check(&enabled_config(), &transport, &test_sha1());
         assert!(matches!(
             outcome,
             HasheousCheckOutcome::RateLimited(Some(30))
@@ -3161,7 +3169,7 @@ mod tests {
                 detail: "connection refused".to_string(),
             }),
         };
-        let outcome = run_hasheous_check(&enabled_config(), &transport, "abc123");
+        let outcome = run_hasheous_check(&enabled_config(), &transport, &test_sha1());
         match outcome {
             HasheousCheckOutcome::NetworkError(detail) => {
                 assert!(detail.contains("connection refused"))
