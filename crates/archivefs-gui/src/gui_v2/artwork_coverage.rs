@@ -282,8 +282,8 @@ impl super::App {
     /// One compact strip: the artwork view, the counts and what Get Missing
     /// Artwork would act on.
     pub(super) fn artwork_coverage_strip(&mut self, ui: &mut egui::Ui, shown: usize) {
-        use super::theme;
-        let selected = self.library_selection.len();
+        use crate::ui::theme;
+        let selected = self.library_selection.ids().count();
         let system = (!self.filter.platform.is_empty()).then(|| self.filter.platform.clone());
         let filtered = self.artwork_coverage.view != ArtworkView::Any;
         self.artwork_coverage.ask(ui.ctx(), system.clone());
