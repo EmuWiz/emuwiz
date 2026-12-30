@@ -1183,6 +1183,19 @@ pub(crate) enum HasheousCheckOutcome {
 /// transport with no socket, exactly like the core adapter's own client;
 /// the GUI's real call site (in `main.rs`, inside a `thread::spawn`
 /// worker) constructs a real [`UreqTransport`] and passes it here.
+/// Why this screen's saved checksum is not the game's, if it is not: a
+/// compressed image's or disc list's, or any archive's own (the shared
+/// [`archivefs_core::content_checksum`] rule). Shown on the button, so a
+/// click is never silently ignored.
+pub(crate) fn hasheous_not_the_games(path: &std::path::Path) -> Option<&'static str> {
+    use archivefs_core::content_checksum::{ChecksumOf, stored_file_kind};
+    crate::gui_v2::hasheous_check::unsupported_format(path)
+        .or((stored_file_kind(path) == ChecksumOf::ArchiveFile).then_some(ZIP_OWN_CHECKSUM))
+}
+
+/// Shown for a ZIP on this screen.
+pub(crate) const ZIP_OWN_CHECKSUM: &str = "This screen has only the ZIP's own checksum, which is not the game's, so nothing is sent. Check Hasheous in Game Details reads the ROM inside the ZIP instead.";
+
 pub(crate) fn run_hasheous_check<
     T: archivefs_core::identity_source::hasheous::client::HasheousTransport,
 >(
@@ -1929,7 +1942,7 @@ fn show_ready_report(
     // Hasheous - explicit button only.
     widgets::section_header(ui, "Hasheous", Some("Never called automatically."));
     // A compressed image's or disc list's own checksum is not the game's.
-    let not_the_games = crate::gui_v2::hasheous_check::unsupported_format(&report.path);
+    let not_the_games = hasheous_not_the_games(&report.path);
     let has_sha1 = report.hashes.is_some() && not_the_games.is_none();
     // Whether it may go online is found off this thread; asked ahead so a
     // click finds the answer ready.
@@ -3070,6 +3083,26 @@ mod tests {
             base_url: "https://hasheous.org".to_string(),
             timeout: Duration::from_secs(1),
         }
+    }
+
+    /// A ZIP, another archive or a compressed image gets a plain reason on
+    /// the button; an ordinary ROM gets none.
+    #[test]
+    fn a_container_says_why_hasheous_is_not_offered() {
+        for name in ["/g/Game.zip", "/g/Set.7z", "/g/Disc.chd"] {
+            assert!(
+                hasheous_not_the_games(std::path::Path::new(name)).is_some(),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            hasheous_not_the_games(std::path::Path::new("/g/Game.zip")),
+            Some(ZIP_OWN_CHECKSUM)
+        );
+        assert_eq!(
+            hasheous_not_the_games(std::path::Path::new("/g/Game.gb")),
+            None
+        );
     }
 
     fn test_sha1() -> archivefs_core::content_checksum::ContentSha1 {
