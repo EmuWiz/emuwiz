@@ -2637,7 +2637,7 @@ mod tests {
             proposal
                 .blockers
                 .iter()
-                .any(|b| b.contains("keep the file name"))
+                .any(|b| b.contains(crate::dat::rename_policy::KEEPS_ITS_NAME_WHY))
         );
     }
 
