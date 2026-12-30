@@ -8068,6 +8068,27 @@ impl Database {
             .collect())
     }
 
+    /// Every present library file as `(file name bytes, row id, path bytes)`,
+    /// read in ONE pass, for a run that asks [`Self::present_archive_paths_named_after`]
+    /// for many stems (`file_name_cached` has no index, so each such question
+    /// scans the whole table). Same rows as that query: present files only,
+    /// the name taken as bytes. Read-only.
+    pub fn present_archive_names(&self) -> Result<Vec<(Vec<u8>, i64, Vec<u8>)>> {
+        let mut stmt = self
+            .connection
+            .prepare(
+                "SELECT CAST(file_name_cached AS BLOB), id, absolute_path_cached FROM archives \
+                 WHERE last_verified_missing_at IS NULL AND file_name_cached IS NOT NULL",
+            )
+            .map_err(|error| db_error("failed to prepare the present file names", error))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(|error| db_error("failed to list the present file names", error))?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(|error| db_error("failed to read the present file names", error))?;
+        Ok(rows)
+    }
+
     /// Looks up the current `archives.id` for the archive whose
     /// `absolute_path_cached` exactly matches `path` (exact bytes - never
     /// a lossy display string; see `Path::as_os_str`/`OsStrExt::as_bytes`).

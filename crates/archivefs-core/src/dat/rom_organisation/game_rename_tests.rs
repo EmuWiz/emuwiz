@@ -9037,3 +9037,76 @@ fn a_disc_changed_after_the_rename_is_not_called_checked() {
         serde_json::from_value(saved_facts(&lib, row)["disc_members"].clone()).unwrap();
     assert_ne!(DiscFileState::of(&recorded[0]), DiscFileState::Unchanged);
 }
+
+/// Adds a library game named `file` next to the others and returns its path.
+fn add_named_game(lib: &Lib, file: &str) -> PathBuf {
+    let folder = lib.db.list_source_folders().unwrap()[0].id;
+    let path = lib.root.join("nes").join(file);
+    std::fs::write(&path, format!("NES\x1a game {file}")).unwrap();
+    let archive = crate::Archive::from_path_in_root(&path, &lib.root).unwrap();
+    lib.db.upsert_archive(folder, &lib.root, &archive).unwrap();
+    path
+}
+
+/// The names answered inside a scope (read once, binary search) are exactly
+/// those the library's own query answers: a longer stem that starts with the
+/// shorter one is found, a name that only shares letters or differs in case is
+/// not, and the order is the library's.
+#[test]
+fn scoped_same_name_lookups_match_the_library_query() {
+    let (lib, _, _) = three_games();
+    for file in [
+        "Bros.nes",
+        "Bros. 3.nes",
+        "Bros. 3 (USA).nes",
+        "Brosx.nes",
+        "bros.nes",
+        "Bro.nes",
+    ] {
+        add_named_game(&lib, file);
+    }
+    for stem in [
+        "Bros", "Bros. 3", "bros", "Bro", "B", "Brosx", "Nothing", "",
+    ] {
+        let direct = lib.db.present_archive_paths_named_after(stem).unwrap();
+        let scoped = super::run_cache::scoped(|| {
+            super::run_cache::present_paths_named_after(&lib.db, stem).unwrap()
+        });
+        assert_eq!(direct, scoped, "stem {stem:?}");
+    }
+    let names = |stem: &str| -> Vec<String> {
+        super::run_cache::scoped(|| {
+            super::run_cache::present_paths_named_after(&lib.db, stem).unwrap()
+        })
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect()
+    };
+    assert_eq!(
+        names("Bros"),
+        ["Bros.nes", "Bros. 3.nes", "Bros. 3 (USA).nes"]
+    );
+    assert_eq!(names("Bros. 3"), ["Bros. 3.nes", "Bros. 3 (USA).nes"]);
+    assert_eq!(names("bros"), ["bros.nes"]);
+}
+
+/// A scope answers from the library as it was when the scope began; the next
+/// scope, and a question outside any scope, see a file added since.
+#[test]
+fn scoped_same_name_lookups_are_not_carried_to_the_next_scope() {
+    let (lib, _, _) = three_games();
+    add_named_game(&lib, "Bros.nes");
+    let ask = || super::run_cache::present_paths_named_after(&lib.db, "Bros").unwrap();
+    let mut added = None;
+    let inside = super::run_cache::scoped(|| {
+        let first = ask();
+        added = Some(add_named_game(&lib, "Bros. 3.nes"));
+        (first, ask())
+    });
+    assert_eq!(inside.0.len(), 1);
+    assert_eq!(inside.1, inside.0, "one scope reads the names once");
+    let next = super::run_cache::scoped(ask);
+    assert_eq!(next.len(), 2);
+    assert!(next.contains(added.as_ref().unwrap()));
+    assert_eq!(ask(), next, "outside a scope it asks the library directly");
+}

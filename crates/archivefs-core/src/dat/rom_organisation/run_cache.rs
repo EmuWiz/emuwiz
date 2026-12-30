@@ -23,6 +23,10 @@ type Journals = Rc<(
     Vec<String>,
 )>;
 
+/// Every present library file: `(file name bytes, row id, path bytes)`, sorted
+/// by name bytes, so the files whose name starts with a prefix are one run.
+pub(crate) type NameIndex = Vec<(Vec<u8>, i64, Vec<u8>)>;
+
 /// A folder's names, lowercased name -> names as spelled; `None` when the
 /// folder could not be listed.
 pub(crate) type FolderListing = Option<Rc<HashMap<String, Vec<String>>>>;
@@ -34,6 +38,7 @@ struct RunCache {
     sidecars: HashMap<PathBuf, Result<Sidecars, String>>,
     journals: HashMap<PathBuf, Journals>,
     saves: SaveSearchIndex,
+    present_names: Option<Rc<NameIndex>>,
 }
 
 thread_local! {
@@ -198,4 +203,56 @@ pub(crate) fn with_save_index<T>(work: impl FnOnce(&mut SaveSearchIndex) -> T) -
         }
         None => work(&mut SaveSearchIndex::default()),
     }
+}
+
+/// The paths of `rows` (sorted by name bytes) whose name starts with
+/// `prefix`, in row-id order: byte for byte what
+/// `substr(CAST(file_name_cached AS BLOB), 1, n) = CAST(prefix AS BLOB)` selects.
+pub(crate) fn named_with_prefix(rows: &NameIndex, prefix: &[u8]) -> Vec<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let from = rows.partition_point(|(name, _, _)| name.as_slice() < prefix);
+    let mut found: Vec<&(Vec<u8>, i64, Vec<u8>)> = rows[from..]
+        .iter()
+        .take_while(|(name, _, _)| name.starts_with(prefix))
+        .collect();
+    found.sort_by_key(|(_, id, _)| *id);
+    found
+        .into_iter()
+        .map(|(_, _, path)| PathBuf::from(std::ffi::OsString::from_vec(path.clone())))
+        .collect()
+}
+
+/// [`crate::Database::present_archive_paths_named_after`] (the present library
+/// files named `<stem>.…`). Inside a scope the library's file names are read
+/// once and every question is a binary search; the answers are those at the
+/// start of the scope, which is right because nothing that renames a file or
+/// changes the library runs inside a scope (the next run builds its own).
+/// Outside a scope it asks the library directly, as before.
+pub(crate) fn present_paths_named_after(
+    database: &crate::Database,
+    stem: &str,
+) -> crate::Result<Vec<PathBuf>> {
+    if !active() {
+        return database.present_archive_paths_named_after(stem);
+    }
+    let held = RUN.with(|run| {
+        run.borrow()
+            .as_ref()
+            .and_then(|run| run.present_names.clone())
+    });
+    let index = match held {
+        Some(index) => index,
+        None => {
+            let mut rows = database.present_archive_names()?;
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            let index = Rc::new(rows);
+            RUN.with(|run| {
+                if let Some(run) = run.borrow_mut().as_mut() {
+                    run.present_names = Some(index.clone());
+                }
+            });
+            index
+        }
+    };
+    Ok(named_with_prefix(&index, format!("{stem}.").as_bytes()))
 }
