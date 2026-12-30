@@ -2006,7 +2006,7 @@ impl App {
 
     /// The title each game's own file gave, where its saved identity report
     /// has one (a disc header). Never a catalogue name.
-    fn rule_games_detected(&self) -> std::collections::HashMap<std::path::PathBuf, String> {
+    fn rule_games_detected(&self) -> std::collections::HashMap<std::path::PathBuf, (String, bool)> {
         self.rule_game_ids()
             .into_values()
             .filter_map(|id| self.library.game(id))
@@ -5827,8 +5827,8 @@ mod scummvm_tests {
         assert!(!titles::title_only(&open_game), "a writable game is not");
         titles::set_detected(
             [
-                (game.clone(), "Header Title".to_string()),
-                (open_game.clone(), "Other Title".to_string()),
+                (game.clone(), ("Header Title".to_string(), false)),
+                (open_game.clone(), ("Other Title".to_string(), false)),
             ]
             .into(),
         );
@@ -5886,8 +5886,35 @@ mod scummvm_tests {
         let report =
             archivefs_core::game_identity::inspect_catalogued_game_identity(&path, Some("Wii"));
         assert_eq!(
-            titles::detected_from_report(&report).as_deref(),
-            Some("My Title")
+            titles::detected_from_report(&report),
+            Some(("My Title".to_string(), false))
+        );
+    }
+
+    #[test]
+    fn a_raw_n64_name_is_offered_only_where_the_title_is_still_the_file_name() {
+        let bare = std::path::PathBuf::from("/games-n64-test/Star Fox 64.z64");
+        let named = std::path::PathBuf::from("/games-n64-test/Zelda.z64");
+        titles::set_detected(
+            [
+                (bare.clone(), ("STARFOX64".to_string(), true)),
+                (named.clone(), ("ZELDA".to_string(), true)),
+            ]
+            .into(),
+        );
+        let bare_row = plain_row(&bare, "Star Fox 64");
+        let mut named_row = plain_row(&named, "The Legend of Zelda: Ocarina of Time");
+        named_row.current = "Zelda".into();
+        assert_eq!(
+            titles::detected_title(&bare_row).as_deref(),
+            Some("STARFOX64")
+        );
+        assert_eq!(titles::detected_title(&named_row), None);
+        // A header read as ordinary text (a disc) is not held back.
+        titles::set_detected([(named.clone(), ("Zelda Disc".to_string(), false))].into());
+        assert_eq!(
+            titles::detected_title(&named_row).as_deref(),
+            Some("Zelda Disc")
         );
     }
 }

@@ -156,24 +156,40 @@ pub(super) fn probe_read_only(rows: &[RuleRow]) {
 
 /// Title text each game's own file gave (a disc header). Set when a preview
 /// starts, from the library's saved identity report. Never a catalogue name.
-static DETECTED: std::sync::RwLock<Option<HashMap<PathBuf, String>>> = std::sync::RwLock::new(None);
+/// The bool is true for a raw header name (upper case, cut short): offered
+/// only where the game still has just its file name for a title.
+static DETECTED: std::sync::RwLock<Option<HashMap<PathBuf, (String, bool)>>> =
+    std::sync::RwLock::new(None);
 
-pub(super) fn set_detected(titles: HashMap<PathBuf, String>) {
+pub(super) fn set_detected(titles: HashMap<PathBuf, (String, bool)>) {
     *DETECTED.write().unwrap_or_else(|e| e.into_inner()) = Some(titles);
 }
 
-pub(super) fn detected_title(path: &Path) -> Option<String> {
-    DETECTED
+/// The detected title to offer for this game: a raw header name only while
+/// the library title is still the bare file name (or empty), never against a
+/// catalogue name or a title the person typed.
+pub(super) fn detected_title(row: &RuleRow) -> Option<String> {
+    let (title, raw) = DETECTED
         .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .and_then(|titles| titles.get(path).cloned())
+        .and_then(|titles| titles.get(&row.source).cloned())?;
+    if !raw {
+        return Some(title);
+    }
+    let stem = row
+        .source
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let bare = row.title.trim().is_empty() || row.title == stem || row.title == row.current;
+    bare.then_some(title)
 }
 
 /// The title a game's saved identity report read from the file itself.
 pub(super) fn detected_from_report(
     report: &archivefs_core::game_identity::GameIdentityReport,
-) -> Option<String> {
+) -> Option<(String, bool)> {
     use archivefs_core::game_identity::IdentityKind;
     report
         .evidence
@@ -184,8 +200,10 @@ pub(super) fn detected_from_report(
                 IdentityKind::DolphinDiscTitle | IdentityKind::N64ImageName
             )
         })
-        .filter_map(|item| item.value.as_deref())
-        .find_map(|text| clean_new_title(text).ok())
+        .find_map(|item| {
+            let title = clean_new_title(item.value.as_deref()?).ok()?;
+            Some((title, item.kind == IdentityKind::N64ImageName))
+        })
 }
 
 /// Which games the person chose to give their detected title. The one place
@@ -412,7 +430,7 @@ pub(super) fn new_title(row: &RuleRow, kind: RuleKind, titles: &Titles) -> Optio
         // name, or one the person typed or made with their own rule.
         NewTitle::Suggested(suggestion(row)?.clone())
     } else if titles.detected.is_accepted(&row.source) {
-        NewTitle::Detected(detected_title(&row.source)?)
+        NewTitle::Detected(detected_title(row)?)
     } else {
         return None;
     };
@@ -715,7 +733,7 @@ pub(super) fn controls(ui: &mut egui::Ui, state: &mut RuleState, busy: bool) {
                     && !state.excluded.contains(&row.source)
                     && !state.titles.detected.is_accepted(&row.source)
                     && new_title(row, state.effective_kind(), &state.titles).is_none()
-                    && detected_title(&row.source).is_some_and(|title| title != row.title)
+                    && detected_title(row).is_some_and(|title| title != row.title)
             })
             .map(|row| row.source.clone())
             .collect()
