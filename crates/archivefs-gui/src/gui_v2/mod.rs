@@ -75,7 +75,7 @@ mod glyph_coverage_tests;
 mod graphics_page;
 mod guidance;
 mod hackhash;
-mod hasheous_check;
+pub(crate) mod hasheous_check;
 mod hdf_contents;
 pub(crate) mod hero_panel;
 mod hex_view;

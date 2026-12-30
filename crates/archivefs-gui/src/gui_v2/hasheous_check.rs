@@ -170,7 +170,7 @@ pub(super) fn zip_refusal(platform: &str) -> Option<&'static str> {
 }
 
 /// Files whose own bytes are not what a catalogue lists.
-pub(super) fn unsupported_format(path: &Path) -> Option<&'static str> {
+pub(crate) fn unsupported_format(path: &Path) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     match extension.as_str() {
         "7z" | "rar" | "gz" | "tgz" | "xz" | "bz2" | "zst" | "lha" | "lzh" | "tar" => Some(ARCHIVE),
