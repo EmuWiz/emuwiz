@@ -220,7 +220,7 @@ fn an_incomplete_inspection_withdraws_verified_in_the_blue_library_until_a_resca
     assert!(!has(&strings, "Verified"), "{strings:?}");
     assert!(has(&strings, "Rescan"), "{strings:?}");
 
-    // 3. The retry completes: the same file, read in full, is Verified again
+    // 3. The retry completes: the same file, read in full, is identified again
     //    from the retained report.
     profile.scan("stale-inspection-retry");
     let restored = profile.row();
@@ -232,9 +232,15 @@ fn an_incomplete_inspection_withdraws_verified_in_the_blue_library_until_a_resca
     let library = profile.library();
     let game = &library.games[0];
     assert!(game.identified);
-    assert_eq!(game.identity_summary(), "Verified");
+    assert_eq!(
+        game.identity_summary(),
+        super::library::IDENTIFIED_FROM_FILE_ONLY
+    );
     let strings = painted_library(library);
-    assert!(has(&strings, "Verified"), "{strings:?}");
+    assert!(
+        has(&strings, "Identified from the file itself"),
+        "{strings:?}"
+    );
     // The stale-inspection warning is gone. The Library's own "Search for Games"
     // action button is always there and is not that warning.
     assert!(
