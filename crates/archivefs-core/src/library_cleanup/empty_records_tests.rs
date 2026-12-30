@@ -243,7 +243,7 @@ fn a_system_folder_gone_from_a_folder_taken_out_is_judged_as_one() {
         carry(&from, &root.join(format!("drive/pc88/{name}.zip")));
     }
     fs::write(
-        root.join("drive/pc88/other version.zip"),
+        root.join("drive/more/other version.zip"),
         "longer than it was",
     )
     .unwrap();
@@ -568,7 +568,7 @@ fn a_file_that_came_back_since_the_look_keeps_its_record() {
     )
     .unwrap();
     assert_eq!((done.retired, done.changed), (3, 1));
-    let game_1 = "SELECT count(*) FROM archives WHERE relative_path='old/game 1.zip'";
+    let game_1 = "SELECT count(*) FROM archives WHERE CAST(relative_path AS TEXT)='old/game 1.zip'";
     let count: i64 = lib
         .db
         .connection_for_tests()

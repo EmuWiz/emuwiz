@@ -1368,12 +1368,12 @@ mod everything_tests {
         assert!(lines[1].starts_with("Remove old records with nothing on them: 680."));
         assert!(lines[2].starts_with("Keep: 25.") && lines[3].ends_with("left as they are: 12"));
         assert!(lines[4].ends_with("below: 3"), "{lines:?}");
-        assert!(lines[3].starts_with("  12: ") && lines[3].contains("copies"));
-        assert!(lines[4].starts_with("  9: ") && lines[4].contains("not be connected"));
-        assert_eq!(lines.len(), 5, "a busy drive only when there is one");
+        assert!(lines[5].contains("stay, 12: ") && lines[5].contains("copies"));
+        assert!(lines[6].contains("stay, 9: ") && lines[6].contains("not be connected"));
+        assert_eq!(lines.len(), 7, "a busy drive only when there is one");
         assert_eq!(totals.records(), 683);
         let zero = everything_lines(&backend::EverythingTotals::default());
-        assert_eq!(zero.len(), 3);
+        assert_eq!(zero.len(), 4, "nothing waits for a tick");
         assert!(
             zero[0].starts_with("Combine moved games: 0."),
             "zero is said"
