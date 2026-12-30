@@ -589,6 +589,14 @@ fn start_prepares_a_zipped_game_as_a_plain_file_and_sends_that_file() {
     assert!(zip_path.is_file());
 }
 
+/// The "Run" part of the Research Centre drawn on its own, so its text is not cut off by the page's scroll area.
+fn controls_text(app: &mut super::App, context: &egui::Context) -> String {
+    let output = context.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| app.research_controls(ui, ctx));
+    });
+    shown_text(&output)
+}
+
 #[test]
 fn pressing_start_with_nothing_ticked_shows_the_reason_on_the_research_centre() {
     let dir = tempfile::tempdir().unwrap();
@@ -596,13 +604,13 @@ fn pressing_start_with_nothing_ticked_shows_the_reason_on_the_research_centre() 
     let mut app = fixture(&context);
     app.rosetta.bridge = Ok(fake_bridge(dir.path()));
     // Before the click the page already says what is missing.
-    let before = research_page(&mut app, &context, Vec::new());
+    let before = controls_text(&mut app, &context);
     assert!(
         before.contains("Before you start: tick at least one game"),
         "{before}"
     );
     app.start_research(&context);
-    let after = research_page(&mut app, &context, Vec::new());
+    let after = controls_text(&mut app, &context);
     assert!(
         after.contains("Tick at least one game first."),
         "the note is drawn: {after}"
@@ -619,11 +627,11 @@ fn with_a_game_but_no_model_the_page_names_the_documented_way_out() {
         .research
         .manual
         .push(std::path::PathBuf::from("/x/game.md"));
-    let text = research_page(&mut app, &context, Vec::new());
+    let text = controls_text(&mut app, &context);
     assert!(text.contains("choose an AI model above"), "{text}");
     assert!(text.contains("Previously documented discoveries"), "{text}");
     app.rosetta.research.mode = "documented".into();
-    let text = research_page(&mut app, &context, Vec::new());
+    let text = controls_text(&mut app, &context);
     assert!(!text.contains("Before you start"), "{text}");
 }
 

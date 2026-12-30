@@ -539,7 +539,7 @@ impl App {
         }
     }
 
-    fn research_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    pub(super) fn research_controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.add_space(kit::GAP);
         kit::section_title(ui, "4 · Run");
         let running = self.rosetta.running();
