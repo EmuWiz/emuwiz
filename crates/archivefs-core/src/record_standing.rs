@@ -16,7 +16,7 @@ use crate::PersistedArchive;
 use crate::catalogue_supersession::{self as supersession, Retirement};
 
 /// Where a library record stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordStanding {
     /// A game of a folder in the settings (or an installed game).
     Current,
@@ -31,7 +31,7 @@ pub enum RecordStanding {
 }
 
 /// Why a record is history.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Obsolete {
     /// A rename or move replaced it with a current record.
     Superseded,
