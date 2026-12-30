@@ -782,6 +782,7 @@ fn run_first_time(
             games: None,
             archive_mounts: false,
             stop: None,
+            sources: None,
         },
     )?;
     if let Some(limit) = limit {
