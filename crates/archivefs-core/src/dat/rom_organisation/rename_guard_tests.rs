@@ -1128,6 +1128,13 @@ fn the_one_pass_platform_lookup_matches_the_per_file_lookup() {
 
 #[test]
 fn grouped_collision_detection_matches_the_all_pairs_version() {
+    grouped_matches_pairwise();
+    // And on a drive that ignores capital letters.
+    let _insensitive = crate::dat::rename_apply::preflight::ForcedCase::insensitive();
+    grouped_matches_pairwise();
+}
+
+fn grouped_matches_pairwise() {
     use super::plan::{detect_collisions, detect_collisions_pairwise};
     let mut lib = Lib::new();
     let source = lib.game("nes", "Source.nes", "nes");
@@ -1272,6 +1279,7 @@ fn catalogue_and_revalidate_phase_profile() {
 
 #[test]
 fn batched_apply_revalidation_decides_exactly_as_the_per_entry_check() {
+    let _insensitive = crate::dat::rename_apply::preflight::ForcedCase::insensitive();
     use super::transaction::{
         revalidate_organisation_plan, revalidate_organisation_plan_per_entry,
     };
