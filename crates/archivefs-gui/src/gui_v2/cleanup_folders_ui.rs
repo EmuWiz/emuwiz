@@ -473,8 +473,18 @@ pub(super) fn everything_lines(totals: &backend::EverythingTotals) -> Vec<String
             "Remove old records with nothing on them: {}. Their files are gone.",
             totals.retire
         ),
-        format!("Leave as they are: {}", totals.stays),
+        format!(
+            "Keep: {}. Something is on them, or they are the only trace of a game.",
+            totals.preserved
+        ),
+        format!("Not certain, so left as they are: {}", totals.uncertain),
     ];
+    if totals.waiting > 0 {
+        lines.push(format!(
+            "Could be removed if you tick their folder below: {}",
+            totals.waiting
+        ));
+    }
     let proven: Vec<String> = [
         (proofs.renamed, "EmuWiz's own rename history"),
         (
@@ -508,7 +518,7 @@ pub(super) fn everything_lines(totals: &backend::EverythingTotals) -> Vec<String
         ),
     ] {
         if count > 0 {
-            lines.push(format!("  {count}: {why}"));
+            lines.push(format!("  Of all that stay, {count}: {why}"));
         }
     }
     lines
@@ -872,6 +882,12 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         ui.label(format!(
                             "{} left as they were: the drive gave no clear answer, so nobody can say the files are gone",
                             plural(done.not_checked, "old record", "old records")
+                        ));
+                    }
+                    if done.changed > 0 {
+                        ui.label(format!(
+                            "{} left as they were: something about them changed since the counts were shown",
+                            plural(done.changed, "old record", "old records")
                         ));
                     }
                     if done.folders_removed > 0 {
@@ -1331,6 +1347,9 @@ mod everything_tests {
             },
             retire: 680,
             stays: 40,
+            preserved: 25,
+            uncertain: 12,
+            waiting: 3,
             copies: 12,
             not_connected: 9,
             kept: KeptReasons {
@@ -1347,7 +1366,8 @@ mod everything_tests {
         assert!(lines[0].starts_with("Combine moved games: 3."), "{lines:?}");
         assert!(lines[0].contains("2 by EmuWiz's own rename history; 1 by a checksum RomM"));
         assert!(lines[1].starts_with("Remove old records with nothing on them: 680."));
-        assert_eq!(lines[2], "Leave as they are: 40");
+        assert!(lines[2].starts_with("Keep: 25.") && lines[3].ends_with("left as they are: 12"));
+        assert!(lines[4].ends_with("below: 3"), "{lines:?}");
         assert!(lines[3].starts_with("  12: ") && lines[3].contains("copies"));
         assert!(lines[4].starts_with("  9: ") && lines[4].contains("not be connected"));
         assert_eq!(lines.len(), 5, "a busy drive only when there is one");

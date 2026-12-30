@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicBool;
 use super::*;
 use crate::library_cleanup::folders::{
     FolderList, Places, clean_up_everything, folder_cleanup_backups, folder_cleanups, folder_list,
-    retire_empty_records, undo_folder_cleanup,
+    undo_folder_cleanup,
 };
 use crate::{Config, scan_and_persist};
 
@@ -12,6 +12,23 @@ struct Library {
     root: PathBuf,
     db: Database,
     config: Config,
+}
+
+/// Only the empty old records of `chosen`, without any proven move.
+fn retire_empty_records(
+    db: &mut Database,
+    gate: &PathGate,
+    places: &Places,
+    list: &FolderList,
+    chosen: &BTreeSet<PathBuf>,
+    progress: &mut dyn FnMut(crate::library_cleanup::CleanupProgress),
+    cancel: &AtomicBool,
+) -> Result<crate::library_cleanup::folders::FolderCleanup> {
+    let list = FolderList {
+        rows: Vec::new(),
+        ..list.clone()
+    };
+    clean_up_everything(db, gate, places, &list, chosen, false, progress, cancel)
 }
 
 /// Copies a game with its date and takes the first one away, as a move from
@@ -194,7 +211,8 @@ fn empty_records_are_offered_by_place_and_undo_puts_all_of_them_back() {
 /// folder of the system these records name is not. No scan ever marked them
 /// missing. What EmuWiz's own history shows to have moved is combined; the
 /// others hold nothing and wait for one tick, however many files here have
-/// their name; the only trace of a game stays.
+/// their name and size; the only trace of a game stays, and so does one whose name
+/// is here with another size only.
 #[test]
 fn a_system_folder_gone_from_a_folder_taken_out_is_judged_as_one() {
     use crate::dat::rename_apply::journal::write_journal;
@@ -205,7 +223,7 @@ fn a_system_folder_gone_from_a_folder_taken_out_is_judged_as_one() {
         fs::create_dir_all(root.join(folder)).unwrap();
     }
     fs::write(root.join("roms/psx/still here.bin"), "x").unwrap();
-    for name in ["moved", "one twin", "two twins", "gone"] {
+    for name in ["moved", "one twin", "two twins", "gone", "other version"] {
         fs::write(root.join(format!("roms/pc88/{name}.zip")), name).unwrap();
     }
     let mut config = Config {
@@ -224,6 +242,11 @@ fn a_system_folder_gone_from_a_folder_taken_out_is_judged_as_one() {
         }
         carry(&from, &root.join(format!("drive/pc88/{name}.zip")));
     }
+    fs::write(
+        root.join("drive/pc88/other version.zip"),
+        "longer than it was",
+    )
+    .unwrap();
     let (from, to) = (
         root.join("roms/pc88/moved.zip"),
         root.join("drive/pc88/Moved (Japan).zip"),
@@ -274,10 +297,17 @@ fn a_system_folder_gone_from_a_folder_taken_out_is_judged_as_one() {
     let group = &offer.groups[0];
     assert_eq!(group.folder, lib.root.join("roms"));
     assert!(group.removed && !group.drive_known, "a person ticks it");
-    assert_eq!((group.count(), offer.only_trace), (2, 1));
+    assert_eq!(
+        (group.count(), offer.only_trace, offer.other_size),
+        (2, 1, 1)
+    );
     assert_eq!(offer.not_judged, []);
     let unticked = list.everything(false, &BTreeSet::new());
     assert_eq!((unticked.combine, unticked.retire), (1, 0));
+    assert_eq!(
+        (unticked.waiting, unticked.preserved, unticked.uncertain),
+        (2, 1, 1)
+    );
     let chosen = BTreeSet::from([lib.root.join("roms")]);
     let totals = list.everything(false, &chosen);
     assert_eq!(
@@ -297,7 +327,33 @@ fn a_system_folder_gone_from_a_folder_taken_out_is_judged_as_one() {
     )
     .unwrap();
     assert_eq!((done.combined, done.retired, done.stopped), (1, 2, None));
+    assert_eq!(done.changed, 0);
+
+    // Once more: what was cleaned up is not offered again, nothing waits, and
+    // the records that stay are still counted for what they are.
+    let again = folder_list(&lib.db, &gate, &places, &cancel, &|_| {}).unwrap();
+    assert_eq!(again.empty_records.groups, []);
+    let totals = again.everything(false, &chosen);
+    assert!(totals.nothing_to_do(), "{totals:#?}");
+    assert_eq!(
+        (totals.waiting, totals.preserved, totals.uncertain),
+        (0, 1, 1)
+    );
     let runs = folder_cleanups(lib.db.path());
+    let kept = lib.everything();
+    clean_up_everything(
+        &mut lib.db,
+        &gate,
+        &places,
+        &again,
+        &chosen,
+        false,
+        &mut |_| {},
+        &cancel,
+    )
+    .expect_err("nothing is left to do");
+    assert_eq!(lib.everything(), kept);
+    assert_eq!((runs.len(), folder_cleanups(lib.db.path()).len()), (1, 1));
     undo_folder_cleanup(&mut lib.db, &places, &runs[0].receipt, &cancel).unwrap();
     assert_eq!(lib.everything(), before);
 
@@ -474,7 +530,7 @@ fn a_record_a_history_names_stays_and_an_unreadable_history_keeps_all() {
     fs::write(history.join("b.json"), "{").unwrap();
     let offer = lib.look().empty_records;
     assert!(offer.groups.is_empty());
-    assert_eq!(offer.holds_something, 7);
+    assert_eq!(offer.not_readable, 7);
 }
 
 #[test]
@@ -492,14 +548,34 @@ fn a_record_with_a_picture_someone_chose_stays() {
 }
 
 #[test]
-fn a_file_that_came_back_since_the_look_changes_nothing() {
+fn a_file_that_came_back_since_the_look_keeps_its_record() {
     let mut lib = library();
     let list = lib.look();
     let before = lib.everything();
+    let (places, chosen) = (lib.places(), BTreeSet::from([lib.root.join("games")]));
+    let (gate, cancel) = (PathGate::new(), AtomicBool::new(false));
     assert_eq!(list.empty_records.groups[1].count(), 4);
     fs::create_dir(lib.root.join("games/old")).unwrap();
     fs::write(lib.root.join("games/old/game 1.zip"), "game 1").unwrap();
-    assert!(lib.retire(&list, "games").is_err());
+    let done = retire_empty_records(
+        &mut lib.db,
+        &gate,
+        &places,
+        &list,
+        &chosen,
+        &mut |_| {},
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!((done.retired, done.changed), (3, 1));
+    let game_1 = "SELECT count(*) FROM archives WHERE relative_path='old/game 1.zip'";
+    let count: i64 = lib
+        .db
+        .connection_for_tests()
+        .query_row(game_1, [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+    undo_folder_cleanup(&mut lib.db, &places, &done.receipt, &cancel).unwrap();
     assert_eq!(lib.everything(), before);
     scan_and_persist(&mut lib.db, &lib.config, "third").unwrap();
 }

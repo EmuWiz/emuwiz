@@ -54,7 +54,7 @@ fn details(group: &EmptyGroup) -> Vec<String> {
     }
     if group.same_name > 0 {
         lines.push(format!(
-            "{}: a game you have has the same name, but another size or date, or several fit",
+            "{}: a game you have has the same name and size, but another date, or several fit",
             group.same_name
         ));
     }
@@ -74,10 +74,18 @@ fn staying(offer: &EmptyRecords) -> Vec<String> {
             offer.only_trace,
             "no game here has that name, so the old record is the only trace of it",
         ),
+        (
+            offer.other_size,
+            "a game here has that name but not that size, so it may have been another version",
+        ),
         (offer.own_title, "it has a title of its own"),
         (
             offer.holds_something,
             "a checksum, check result, save, cheat, details or picture belongs to it",
+        ),
+        (
+            offer.not_readable,
+            "one of EmuWiz's own history files could not be read, so it is not known what belongs to them",
         ),
         (
             offer.not_shown,
@@ -142,13 +150,14 @@ mod tests {
     fn a_folder_on_an_unrecorded_drive_is_not_ticked_and_every_count_is_said() {
         let offer = EmptyRecords {
             only_trace: 3,
+            other_size: 2,
             not_shown: 1,
             ..EmptyRecords::default()
         };
         assert!(ticked_first(&offer).is_empty());
         let stay = staying(&offer);
-        assert_eq!(stay.len(), 2);
-        assert!(stay[0].starts_with("3 stay") && stay[1].starts_with("1 stay"));
+        let counts: Vec<_> = stay.iter().map(|line| &line[..6]).collect();
+        assert_eq!(counts, ["3 stay", "2 stay", "1 stay"]);
     }
 
     #[test]

@@ -274,6 +274,9 @@ fn everything_certain_is_cleaned_up_in_one_run_and_possible_moves_stay() {
             // Not `empty`, which is directly in the game folder.
             empty_folders: list.rows.iter().filter(|row| left_empty(row)).count(),
             stays: 5,
+            preserved: totals.preserved,
+            waiting: totals.waiting,
+            uncertain: totals.uncertain,
             copies: 0,
             not_connected: 0,
             drive_busy: 0,
@@ -286,6 +289,7 @@ fn everything_certain_is_cleaned_up_in_one_run_and_possible_moves_stay() {
         }
     );
     assert!(totals.empty_folders >= 1);
+    assert_eq!(totals.preserved + totals.waiting + totals.uncertain, 5);
     assert_eq!(list.everything(false, &BTreeSet::new()).empty_folders, 0);
 
     // Records only.

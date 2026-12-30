@@ -193,6 +193,9 @@ pub struct FolderList {
     /// Of the old records, those whose contents several files here have:
     /// copies, not a move. They stay.
     pub copies: usize,
+    /// Of the old records that are no proven move, those kept for what they
+    /// are: something is on them, or they are the only trace of a game.
+    pub preserved: usize,
     /// Library folders that are not there now (their drive may be away).
     pub not_there: Vec<PathBuf>,
     /// Empty folders where a drive is mounted when it is connected (the
@@ -271,8 +274,16 @@ pub struct EverythingTotals {
     pub retire: usize,
     /// Empty folders games left (only when they are asked for).
     pub empty_folders: usize,
-    /// Every other old record: left exactly as it is.
+    /// Every other old record: left exactly as it is. It is the sum of
+    /// `preserved`, `waiting` and `uncertain`.
     pub stays: usize,
+    /// Of `stays`: something is on the record, or it is the only trace of a
+    /// game.
+    pub preserved: usize,
+    /// Of `stays`: holds nothing, but its folder was not chosen.
+    pub waiting: usize,
+    /// Of `stays`: it is not certain enough what became of it.
+    pub uncertain: usize,
     /// Of `stays`: the contents are here more than once, as copies.
     pub copies: usize,
     /// Of `stays`: records on storage that is not connected or not confirmed.
@@ -303,6 +314,12 @@ impl FolderList {
             ..EverythingTotals::default()
         };
         totals.stays = self.kept.total().saturating_sub(totals.retire);
+        let offered: usize = self.empty_records.groups.iter().map(|g| g.count()).sum();
+        totals.waiting = offered - totals.retire;
+        totals.preserved = self.preserved;
+        totals.uncertain = totals
+            .stays
+            .saturating_sub(totals.waiting + totals.preserved);
         for row in &self.rows {
             if matches!(row.kind, FolderKind::NotConnected(_)) {
                 totals.not_connected += row.records;
@@ -405,6 +422,7 @@ fn folder_list_with(
         kept,
         empty_records,
         copies,
+        preserved,
         plan: _,
     } = record_rows(db, gate, places, &follow)?;
     let records_took = started.elapsed();
@@ -501,6 +519,7 @@ fn folder_list_with(
         kept,
         empty_records,
         copies,
+        preserved,
         not_there,
         drive_places,
         stopped: found.stopped,
@@ -835,8 +854,16 @@ fn record_rows(
         })
         .collect();
     follow.at("Looking for old records with nothing on them", 0, 0)?;
-    let mut empty_records =
-        super::empty_records::sort(db, gate, &looked.rows, &looked.active, candidates)?;
+    let marked = db.records_with_marks()?;
+    let (mut empty_records, mut held) =
+        super::empty_records::sort(db, gate, &looked.rows, &looked.active, &marked, candidates)?;
+    held.extend(marked);
+    let preserved = looked
+        .rows
+        .iter()
+        .filter(|row| row.is_old(&looked.active) && !settled.contains(&row.id))
+        .filter(|row| held.contains(&row.id))
+        .count();
     empty_records.not_judged =
         super::empty_records::not_judged(plan.entries.iter().filter_map(|entry| {
             let (root, removed) = sources.get(&entry.source_folder_id)?;
@@ -850,6 +877,7 @@ fn record_rows(
         kept,
         empty_records,
         copies: looked.copies.len(),
+        preserved,
         plan,
     })
 }
@@ -860,6 +888,7 @@ struct Records {
     kept: KeptReasons,
     empty_records: EmptyRecords,
     copies: usize,
+    preserved: usize,
     /// What retiring every one of the records would do.
     plan: crate::catalogue_health::ForgetMissingPlan,
 }
@@ -942,6 +971,8 @@ pub struct FolderCleanup {
     pub retired: usize,
     /// Old records left because their drive gave no clear answer.
     pub not_checked: usize,
+    /// Records shown before that are not what they were then: left.
+    pub changed: usize,
     pub folders_removed: usize,
     /// Empty folders left, each with why (something arrived, it changed).
     pub folders_left: Vec<(PathBuf, String)>,
@@ -982,7 +1013,7 @@ pub fn clean_up_folders(
 /// ([`EmptyRecords`] says which qualify) and, with `empty_folders`, the empty
 /// folders games left are removed. A match by name, size and date is never a
 /// proof here. Everything else stays: a record with anything of its own, the
-/// only trace of a game, and every record whose storage cannot be judged.
+/// only trace of a game or of a version of it, and every record whose storage cannot be judged.
 /// One backup, one receipt and so one History entry, and
 /// [`undo_folder_cleanup`] puts all of it back. No game file is ever touched.
 #[allow(clippy::too_many_arguments)]
@@ -1016,7 +1047,7 @@ pub fn clean_up_everything(
         let chosen = |group: &&super::empty_records::EmptyGroup| old.contains(&group.folder);
         records.groups.iter().filter(chosen).cloned().collect()
     };
-    let (combine, retire) = (proven(&list.rows), picked(&list.empty_records));
+    let (mut combine, retire) = (proven(&list.rows), picked(&list.empty_records));
     let empty: Vec<EmptyFolder> = list
         .rows
         .iter()
@@ -1036,29 +1067,32 @@ pub fn clean_up_everything(
             .filter(|row| row.eligible() && !row.combine.is_empty())
             .map(|row| row.folder.clone()),
     );
-    let mut plan = None;
+    let (mut plan, mut left) = (None, 0);
     if !(combine.is_empty() && retire.is_empty()) {
         let again = look_again(db, gate, places, progress, cancel)?;
-        if proven(&again.rows) != combine || picked(&again.empty_records) != retire {
+        let ids = |groups: &[super::empty_records::EmptyGroup]| -> BTreeSet<i64> {
+            groups.iter().flat_map(|g| g.ids.iter().copied()).collect()
+        };
+        let shown = (combine.len(), ids(&retire));
+        // Only what was shown and still holds; nothing new is added.
+        let still = proven(&again.rows);
+        combine.retain(|pair| still.contains(pair));
+        let hold: Vec<i64> = ids(&picked(&again.empty_records))
+            .intersection(&shown.1)
+            .copied()
+            .collect();
+        let hold: Vec<i64> = again
+            .plan
+            .narrowed(&hold)
+            .removable()
+            .map(|entry| entry.archive_id)
+            .collect();
+        left = shown.0 + shown.1.len() - combine.len() - hold.len();
+        if combine.is_empty() && hold.is_empty() && empty.is_empty() {
             return Err(changed());
         }
-        let ids: BTreeSet<i64> = retire
-            .iter()
-            .flat_map(|group| group.ids.iter().copied())
-            .collect();
-        if !ids.is_empty() {
-            let narrowed = again
-                .plan
-                .narrowed(&ids.iter().copied().collect::<Vec<_>>());
-            if narrowed
-                .removable()
-                .map(|e| e.archive_id)
-                .collect::<BTreeSet<_>>()
-                != ids
-            {
-                return Err(changed());
-            }
-            plan = Some(narrowed);
+        if !hold.is_empty() {
+            plan = Some(again.plan.narrowed(&hold));
         }
     }
     if cancel.load(Ordering::Relaxed) {
@@ -1078,71 +1112,10 @@ pub fn clean_up_everything(
         progress,
         cancel,
     )
-}
-
-/// Retires the empty old records of the folders in `chosen` (see
-/// [`EmptyRecords`]), exactly those `list` showed: one verified backup, one
-/// transaction, one receipt, and [`undo_folder_cleanup`] puts every record
-/// back as it was, with when it was first seen and each scan that saw it.
-/// Everything is looked at again first; any difference changes nothing. No
-/// game file is touched.
-pub fn retire_empty_records(
-    db: &mut Database,
-    gate: &PathGate,
-    places: &Places,
-    list: &FolderList,
-    chosen: &BTreeSet<PathBuf>,
-    progress: &mut dyn FnMut(super::CleanupProgress),
-    cancel: &AtomicBool,
-) -> Result<FolderCleanup> {
-    let changed = || {
-        ArchiveFsError::Config(
-            "The library changed since you looked, or a drive did not answer. Nothing was changed; look again."
-                .into(),
-        )
-    };
-    let picked = |records: &EmptyRecords| -> Vec<super::empty_records::EmptyGroup> {
-        records
-            .groups
-            .iter()
-            .filter(|group| chosen.contains(&group.folder))
-            .cloned()
-            .collect()
-    };
-    let _once = crate::catalogue_supersession::read_journals_once();
-    let shown = picked(&list.empty_records);
-    if shown.is_empty() {
-        return Err(ArchiveFsError::Config(
-            "No old records were chosen. Nothing was changed.".into(),
-        ));
-    }
-    let again = look_again(db, gate, places, progress, cancel)?;
-    if picked(&again.empty_records) != shown {
-        return Err(changed());
-    }
-    let ids: Vec<i64> = shown.iter().flat_map(|group| group.ids.clone()).collect();
-    let plan = again.plan.narrowed(&ids);
-    let removable: BTreeSet<i64> = plan.removable().map(|e| e.archive_id).collect();
-    if removable != ids.iter().copied().collect() {
-        return Err(changed());
-    }
-    if cancel.load(Ordering::Relaxed) {
-        return Err(ArchiveFsError::Config(
-            "Stopped. Nothing was changed.".into(),
-        ));
-    }
-    run_parts(
-        db,
-        places,
-        shown.into_iter().map(|group| group.folder).collect(),
-        Vec::new(),
-        Some(plan),
-        Vec::new(),
-        false,
-        false,
-        progress,
-        cancel,
-    )
+    .map(|done| FolderCleanup {
+        changed: left,
+        ..done
+    })
 }
 
 /// Looks at the records again before they are changed.
@@ -1299,6 +1272,7 @@ fn run_parts(
         combined: 0,
         retired: 0,
         not_checked: 0,
+        changed: 0,
         folders_removed: 0,
         folders_left: Vec::new(),
         stopped: None,
