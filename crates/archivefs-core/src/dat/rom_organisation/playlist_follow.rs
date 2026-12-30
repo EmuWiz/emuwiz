@@ -859,12 +859,8 @@ fn base_folders(moves: &BTreeMap<PathBuf, PathBuf>) -> std::collections::BTreeSe
         .collect()
 }
 
-/// The artwork and manual renames a rename of `moves` needs beside the games.
-pub(super) fn media_beside(moves: &BTreeMap<PathBuf, PathBuf>) -> Vec<(PathBuf, PathBuf)> {
-    crate::rom_folder_media::plan(moves).renames
-}
-
-/// [`media_beside`] that tells its progress and honours a cancel.
+/// The artwork and manual renames a rename of `moves` needs beside the games,
+/// telling its progress and honouring a cancel.
 pub(super) fn media_beside_watching(
     moves: &BTreeMap<PathBuf, PathBuf>,
     progress: &mut dyn FnMut(usize, usize),
@@ -1686,6 +1682,7 @@ pub fn summarise(events: &[PlaylistEvent], lines: &[String]) -> Option<String> {
 /// nothing of the rename's lists or pictures is left to do, read now and
 /// changing nothing. Games that trade names are judged by the paths no move
 /// leads to, as the follow itself does.
+#[allow(dead_code)] // used by picture_repair once that merge lands
 pub(super) fn still_waits(
     home: Option<&Path>,
     journal_dir: &Path,
