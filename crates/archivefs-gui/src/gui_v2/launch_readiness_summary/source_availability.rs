@@ -41,7 +41,11 @@ fn shared_mount_answer(path: &Path) -> Option<String> {
 
 /// A worker's answer: its generation, the answer, and when the probe
 /// finished (not when this thread got round to reading it).
-type Finished = (u64, ProbeResult, Instant);
+/// A probe's answer, when it finished, and whether the file is in a
+/// collection of archives on this computer's own disks: found out by the
+/// worker, never on the window's thread (it reads every process's command
+/// line, which can wait on storage that hangs).
+type Finished = (u64, ProbeResult, Instant, bool);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Answer {
@@ -57,6 +61,11 @@ pub(crate) struct SourceCheck {
     generation: u64,
     /// The answer and when its probe finished.
     result: Option<(ProbeResult, Instant)>,
+    /// With `result`: the file is in a local archive collection, so no
+    /// answer in time means a busy drive, not remote storage.
+    local_archive: bool,
+    /// When to ask again by itself while the answer is temporary.
+    backoff: archivefs_core::storage_state::Backoff,
     /// The generation a worker is out for.
     in_flight: Option<u64>,
     /// The mount that worker is asking.
@@ -120,6 +129,8 @@ impl SourceCheck {
             storage: Storage::Local,
             generation: 0,
             result: None,
+            local_archive: false,
+            backoff: Default::default(),
             in_flight: None,
             in_flight_mount: None,
             mount_of: |_| None,
@@ -166,7 +177,8 @@ impl SourceCheck {
             result => {
                 *result = Some((
                     ProbeResult {
-                        availability: Availability::Unavailable,
+                        // No answer in time: never proof the file is gone.
+                        availability: Availability::TimedOut,
                         storage: self.storage,
                         elapsed: Duration::ZERO,
                         bytes_read: 0,
@@ -192,7 +204,9 @@ impl SourceCheck {
     pub(crate) fn inject_finished(&mut self, path: &Path, result: ProbeResult, finished: Instant) {
         self.track(path);
         self.in_flight = Some(self.generation);
-        self.tx.send((self.generation, result, finished)).unwrap();
+        self.tx
+            .send((self.generation, result, finished, false))
+            .unwrap();
     }
 
     /// Files are classified as production does, from the live mount table.
@@ -204,11 +218,14 @@ impl SourceCheck {
     /// Takes in what came back. When the worker out is back and the shown
     /// game still wants an answer, asks for it now.
     fn drain(&mut self) {
-        while let Ok((generation, result, finished)) = self.rx.try_recv() {
+        while let Ok((generation, result, finished, local)) = self.rx.try_recv() {
             if self.in_flight == Some(generation) {
                 self.in_flight = None;
             }
             if generation == self.generation {
+                self.local_archive = local;
+                let now = self.state_of(&result);
+                self.backoff = self.backoff.after(now);
                 self.result = Some((result, finished));
             }
         }
@@ -226,11 +243,19 @@ impl SourceCheck {
         if self.path.as_deref() != Some(path) {
             self.generation += 1;
             self.result = None;
+            self.local_archive = false;
+            self.backoff = Default::default();
             // Asked again by the next look at this game, if it wants one.
             self.queued = None;
             self.storage = (self.classify)(path);
             self.path = Some(path.to_path_buf());
         }
+    }
+
+    /// Where the file stands in the owner's eight states. Asks nothing:
+    /// whether it is in a local archive collection came with the answer.
+    fn state_of(&self, result: &ProbeResult) -> archivefs_core::storage_state::StorageState {
+        archivefs_core::storage_state::StorageState::from_probe(result, self.local_archive)
     }
 
     /// Local storage, or no probe to ask: answered without one.
@@ -276,7 +301,8 @@ impl SourceCheck {
                             reader_ended: true,
                             detail: "The check itself failed.".into(),
                         });
-                let _ = tx.send((generation, result, Instant::now()));
+                let local = archivefs_core::storage_state::in_local_archive_collection(&path);
+                let _ = tx.send((generation, result, Instant::now(), local));
                 repaint.request_repaint();
             });
         if spawned.is_ok() {
@@ -295,6 +321,19 @@ impl SourceCheck {
         }
         self.note_mount();
         match (&self.result, repaint) {
+            // A temporary answer is asked again by itself after the
+            // backoff, and shown as it is meanwhile; the page is woken
+            // for it, as nothing else would.
+            (Some((result, at)), Some(repaint)) if self.state_of(result).temporary() => {
+                let result = result.clone();
+                let left = self.backoff.wait().saturating_sub(at.elapsed());
+                if left.is_zero() {
+                    self.start(repaint);
+                } else {
+                    repaint.request_repaint_after(left);
+                }
+                Answer::Known(result)
+            }
             (Some((result, _)), _) => Answer::Known(result.clone()),
             (None, Some(repaint)) => {
                 self.start(repaint);
@@ -344,6 +383,7 @@ impl SourceCheck {
     pub(crate) fn forget(&mut self) {
         self.generation += 1;
         self.result = None;
+        self.backoff = Default::default();
         if self.shared
             && let Some(path) = &self.path
         {
@@ -397,10 +437,25 @@ pub(crate) fn refusal(availability: Availability) -> (&'static str, &'static str
             "Storage not checked yet",
             "EmuWiz did not check this game's storage this time: earlier checks are still waiting for storage that stopped answering, and no more are started until they end. Games on other storage are checked as usual. Nothing was started or changed. Recheck readiness in a little while.",
         ),
-        _ => (
-            "Not available right now",
-            "This game's storage did not answer, or the file is not there right now. Check that the storage is connected, then Recheck readiness to try again. Nothing was changed.",
+        Availability::TimedOut | Availability::Unavailable => (
+            "Check timed out, retrying",
+            "This game's storage did not answer in time; the drive may be busy with other work. That does not mean the file is missing or damaged. EmuWiz tries again by itself, or Check again now. Nothing was changed.",
         ),
+        Availability::Offline => (
+            "Collection offline",
+            "This game's folder cannot be reached. Usually its drive or collection is not connected or not mounted: connect it and the game comes back by itself. If it is connected, the folder may have been moved or deleted. Nothing was changed.",
+        ),
+        Availability::Denied => (
+            "Permission denied",
+            "The storage refused EmuWiz access to this game's file. Check its permissions, then Check again. Nothing was changed.",
+        ),
+        Availability::Missing => (
+            "The game file is not there",
+            "The game's folder answered, and this file is not in it. It may have been moved or deleted, or another drive may be connected in its place. Nothing was changed.",
+        ),
+        Availability::Available | Availability::Slow => {
+            ("Available", "The game's storage answered.")
+        }
     }
 }
 
@@ -914,7 +969,7 @@ pub(crate) mod tests {
         assert!(
             answers[..MAX_PER_MOUNT]
                 .iter()
-                .all(|a| a.availability == Availability::Unavailable && !a.reader_ended)
+                .all(|a| a.availability == Availability::TimedOut && !a.reader_ended)
         );
         let limited = &answers[MAX_PER_MOUNT..];
         assert!(
@@ -971,9 +1026,22 @@ pub(crate) mod tests {
 
     #[test]
     fn the_card_says_not_available_with_a_retry_and_never_offers_play() {
-        for (availability, word) in [
-            (Availability::AgedOut, "still lists the file"),
-            (Availability::Unavailable, "did not answer"),
+        for (availability, word, headline) in [
+            (
+                Availability::AgedOut,
+                "still lists the file",
+                "Not available right now",
+            ),
+            (
+                Availability::Unavailable,
+                "did not answer",
+                "Check timed out, retrying",
+            ),
+            (
+                Availability::TimedOut,
+                "does not mean the file is missing",
+                "Check timed out, retrying",
+            ),
         ] {
             let mut summary = ready();
             summary.warnings.push("old".into());
@@ -982,7 +1050,7 @@ pub(crate) mod tests {
                 summary.status,
                 ReadinessPresentationState::SourceUnavailable
             );
-            assert_eq!(summary.headline, "Not available right now");
+            assert_eq!(summary.headline, headline);
             assert!(
                 summary.explanation.contains(word),
                 "{}",

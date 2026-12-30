@@ -524,3 +524,43 @@ fn game_details_forgets_a_remembered_launch_choice() {
     assert_eq!(remembered::remembered_launch_system_at(&store, &path), None);
     assert!(details(Vec::new()).is_none());
 }
+
+/// A CD32 game on a hard-disk image is listed as CD32 and started as Amiga.
+#[test]
+fn a_cd32_hard_disk_game_is_planned_as_an_amiga_hard_disk() {
+    let path = std::path::Path::new("/games/amiga-cd32/Example_v1.0_CD32.hdf");
+    let mut workflows = NativeWorkflows::new(egui::Context::default());
+    let row = catalogue_row(path, Some("AmigaCD32"));
+    workflows.note_catalogue_row(&row);
+    let (planned, system) = workflows.app.catalogued_platform_hint.clone().unwrap();
+    assert_eq!((planned.as_path(), system.as_str()), (path, "Amiga"));
+    assert_eq!(row.platform.as_deref(), Some("AmigaCD32"));
+}
+
+#[test]
+fn the_ps3_package_box_is_only_for_ps3_packages() {
+    let directory = tempfile::tempdir().unwrap();
+    let context = egui::Context::default();
+    let mut workflows = NativeWorkflows::new(context.clone());
+    for (made_for, filed, shown) in [
+        (1_u8, "PS3", true),
+        (2, "PS3", false),
+        (2, "PlayStation Vita", false),
+        (2, "PSP", false),
+    ] {
+        let path = directory.path().join(format!("{filed}-{made_for}.pkg"));
+        std::fs::write(&path, [0x7f, b'P', b'K', b'G', 0x80, 0, 0, made_for]).unwrap();
+        workflows.app.catalogued_platform_hint = Some((path.clone(), filed.into()));
+        for _ in 0..500 {
+            use crate::emulator_setup::media_checks::{self, Checked};
+            media_checks::poll(&context);
+            if !matches!(media_checks::unplayable(&path), Checked::Checking) {
+                break;
+            }
+            assert!(!workflows.is_ps3_package(&path), "not before it is known");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(workflows.is_ps3_package(&path), shown, "{filed} {made_for}");
+    }
+    assert!(!workflows.is_ps3_package(&directory.path().join("disc.iso")));
+}

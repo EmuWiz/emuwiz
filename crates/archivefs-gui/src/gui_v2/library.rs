@@ -346,6 +346,9 @@ pub(super) struct Game {
     /// The audited hashes behind that exact match, from the same current
     /// evidence. Only set alongside `dat_exact`.
     pub dat_exact_hashes: Option<archivefs_core::dat::library_identity_summary::LibraryItemHashes>,
+    /// How many records are the same file as this one (itself included), set only on the one card
+    /// that stands for them. 0 when the file is in one place only.
+    pub copies: u32,
     /// The catalogue entries and the game's own checksum behind that exact
     /// match, also for a game inside an archive. Display and matching only.
     pub verified_content: Option<Box<VerifiedContent>>,
@@ -391,6 +394,10 @@ pub(super) struct VerifiedContent {
 }
 
 pub(super) const VERIFIED_THIS_SESSION: &str = "Verified this session";
+/// A resolved identity read from the file itself (its header, contents or
+/// structure, depending on the system) with no catalogue proof behind it: never shown as plain "Verified" (owner rule).
+pub(super) const IDENTIFIED_FROM_FILE_ONLY: &str =
+    "Identified from the file itself · not checked against a catalogue";
 pub(super) const PREVIOUSLY_MATCHED: &str = "Previously matched";
 pub(super) const NOT_MATCHED: &str = "Not matched";
 const AMBIGUOUS_MATCH: &str = "Ambiguous match";
@@ -522,10 +529,10 @@ impl Game {
         self.marked(clean_title(&self.title, &self.platform))
     }
 
-    /// Whether it is counted as a game: not a Switch update or DLC (by the
+    /// Whether it is counted as a game: not a Switch or Wii U update or DLC (by the
     /// title ID in its file name), which is listed but in no number of games.
     pub(super) fn counts_as_a_game(&self) -> bool {
-        self.platform != "Switch"
+        !matches!(self.platform.as_str(), "Switch" | "WiiU")
             || switch_kind::counts_as_a_game(&self.archive.absolute_path, Some(&self.platform))
     }
 
@@ -535,8 +542,7 @@ impl Game {
         if self.counts_as_a_game() {
             return title;
         }
-        let name = self.archive.absolute_path.file_name();
-        match name.and_then(|name| switch_kind::kind_in_name(&name.to_string_lossy())) {
+        match switch_kind::kind_of(&self.archive.absolute_path, Some(&self.platform)) {
             Some(switch_kind::SwitchKind::Update) => format!("{title} \u{b7} Update"),
             _ => format!("{title} \u{b7} DLC"),
         }
@@ -576,6 +582,7 @@ impl Game {
             dat_exact: None,
             verified_system: None,
             dat_exact_hashes: None,
+            copies: 0,
             verified_content: None,
             saved_hashes: None,
             dat_state: None,
@@ -641,7 +648,7 @@ impl Game {
     pub fn unavailable(&self) -> bool {
         !self.known_missing()
             && self.storage.is_some_and(|state| {
-                state.holds_nothing() || self.archive.last_verified_missing_at.is_some()
+                state.cannot_be_reached() || self.archive.last_verified_missing_at.is_some()
             })
     }
     /// The short mark for the card and the game page, in the shared
@@ -865,7 +872,7 @@ impl Game {
             return "Rescan needed";
         }
         match canonical_identity_for_saved_report(report, freshness).0 {
-            CanonicalIdentityStatus::Resolved(_) => "Verified",
+            CanonicalIdentityStatus::Resolved(_) => IDENTIFIED_FROM_FILE_ONLY,
             CanonicalIdentityStatus::Conflicting => "Mismatch",
             CanonicalIdentityStatus::Unknown if self.platform != UNKNOWN_PLATFORM => {
                 "Platform recognised · Game not yet identified"
@@ -901,12 +908,21 @@ pub(super) struct Library {
     /// Updates and DLC, by system: `(in the lists, left out as missing)`.
     /// Listed, but in no number of games ([`Game::counts_as_a_game`]).
     pub(super) updates_and_dlc: BTreeMap<String, (usize, usize)>,
+    /// Wii U updates and DLC whose game is in the library, each with that
+    /// game (indexes of [`Self::games`]): shown on the game's page, and in a
+    /// list only when the game is not in it.
+    pub(super) under_game: BTreeMap<usize, usize>,
     /// Games that are not there now but not known to be gone, by system.
     pub(super) unavailable: BTreeMap<String, usize>,
     /// Folders whose storage or contents are not there, and how many games
     /// each affects.
     pub(super) storage_findings: Vec<(FolderFinding, usize)>,
     pub(super) title_twins: std::collections::HashSet<i64>,
+    /// The card that stands for records proven to be the same file, and all of those records
+    /// (itself first). Nothing is merged in the database; every record keeps its own detail view.
+    pub(super) copy_group: HashMap<i64, Vec<i64>>,
+    /// Each other record of such a group, and the card that stands for it.
+    pub(super) copy_of: HashMap<i64, i64>,
     pub platforms: BTreeMap<String, usize>,
     pub platform_sources: BTreeMap<String, BTreeMap<(i64, std::path::PathBuf), usize>>,
     pub attention: usize,
@@ -1087,6 +1103,8 @@ impl Library {
         self.by_id = by_id;
         self.by_platform = by_platform;
         self.title_twins = title_twins;
+        self.copy_group.clear();
+        self.copy_of.clear();
         self.platforms = platforms;
         self.platform_sources = platform_sources;
         self.attention = attention;
@@ -1124,6 +1142,7 @@ impl Library {
 
     /// Worked out where storage is set, never per frame.
     fn recount_updates_and_dlc(&mut self) {
+        self.find_games_of_updates_and_dlc();
         self.updates_and_dlc.clear();
         for game in self.games.iter().filter(|game| !game.counts_as_a_game()) {
             let of = self
@@ -1136,6 +1155,59 @@ impl Library {
                 of.0 += 1;
             }
         }
+    }
+
+    fn find_games_of_updates_and_dlc(&mut self) {
+        self.under_game.clear();
+        let title = |game: &Game| {
+            switch_kind::wii_u_title(&game.archive.absolute_path, &game.platform)
+                .filter(|_| game.platform == "WiiU")
+        };
+        let mut bases = HashMap::new();
+        for (at, game) in self.games.iter().enumerate() {
+            if let Some((switch_kind::SwitchKind::Base, half)) = title(game)
+                && !game.may_be_missing()
+            {
+                bases.entry(half).or_insert(at);
+            }
+        }
+        if bases.is_empty() {
+            return;
+        }
+        for (at, game) in self.games.iter().enumerate() {
+            if let Some((switch_kind::SwitchKind::Update | switch_kind::SwitchKind::Dlc, half)) =
+                title(game)
+                && let Some(base) = bases.get(&half)
+            {
+                self.under_game.insert(at, *base);
+            }
+        }
+    }
+
+    /// The updates and DLC of the game at `base`.
+    pub(super) fn updates_and_dlc_of(&self, base: usize) -> impl Iterator<Item = &Game> {
+        self.under_game
+            .iter()
+            .filter(move |(_, of)| **of == base)
+            .filter_map(|(at, _)| self.games.get(*at))
+    }
+
+    /// `rows` without the updates and DLC whose game is among them.
+    pub(super) fn with_updates_under_their_game(&self, rows: &[usize]) -> Vec<usize> {
+        let bases: std::collections::HashSet<usize> = self.under_game.values().copied().collect();
+        let listed: std::collections::HashSet<usize> = rows
+            .iter()
+            .copied()
+            .filter(|at| bases.contains(at))
+            .collect();
+        rows.iter()
+            .copied()
+            .filter(|at| {
+                self.under_game
+                    .get(at)
+                    .is_none_or(|base| !listed.contains(base))
+            })
+            .collect()
     }
 
     /// How many updates and DLC a list of `system` (of all: `None`) has beside
@@ -1211,7 +1283,7 @@ impl Library {
         is_absent: impl Fn(&std::path::Path) -> bool,
     ) -> Self {
         use archivefs_core::catalogue_supersession as supersession;
-        let links = supersession::derive_supersessions(&archives, renames, configured_sources);
+        let links = supersession::hiding_supersessions(&archives, renames, configured_sources);
         let retired_reasons: HashMap<i64, supersession::Retirement> = configured_sources
             .map(|configured| {
                 supersession::retire_absent_old_location_rows(
@@ -1321,6 +1393,48 @@ impl Library {
             .iter()
             .filter(|game| !game.is_installed_game())
             .cloned()
+            .collect()
+    }
+    /// Groups records of one system that are provably the same file (same recorded SHA-1 and size), so the list shows one card for them. A record that is missing, another
+    /// release, a pack of other contents or a record without an exact match is never grouped.
+    pub(super) fn group_identical_copies(&mut self) {
+        let groups = identical_copy_groups(&self.games);
+        self.copy_group.clear();
+        self.copy_of.clear();
+        for game in &mut self.games {
+            game.copies = 0;
+        }
+        for members in groups {
+            let lead = members[0];
+            for &other in &members[1..] {
+                self.copy_of.insert(other, lead);
+            }
+            if let Some(&index) = self.by_id.get(&lead) {
+                self.games[index].copies = members.len() as u32;
+            }
+            self.copy_group.insert(lead, members);
+        }
+    }
+    /// Where each copy of a game is, in words: "in the folder" or "in the collection".
+    pub(super) fn copy_places(&self, lead: i64) -> Vec<(i64, &'static str)> {
+        self.copy_group
+            .get(&lead)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| self.by_id.get(id).map(|&index| (*id, &self.games[index])))
+            .map(|(id, game)| (id, copy_place(game)))
+            .collect()
+    }
+    /// The other copies on a lead's card, each with words saying where it is and what is known of
+    /// it ("in the collection · Previously matched"): the card's buttons open each one's own page.
+    pub(super) fn other_copies(&self, lead: i64) -> Vec<(i64, String)> {
+        self.copy_group
+            .get(&lead)
+            .into_iter()
+            .flatten()
+            .filter(|id| **id != lead)
+            .filter_map(|id| self.by_id.get(id).map(|&index| (*id, &self.games[index])))
+            .map(|(id, game)| (id, format!("{} · {}", copy_place(game), game.status())))
             .collect()
     }
     pub(super) fn has_title_twin(&self, id: i64) -> bool {
@@ -1480,6 +1594,7 @@ impl Library {
         let words: Vec<&str> = needle.split_whitespace().collect();
         let matches = |game: &Game| {
             filter.admits_before_check(game)
+                && !self.copy_of.contains_key(&game.archive.id)
                 && (!filter.installed_only || game.is_installed_game())
                 && (filter.shows_missing() || !game.may_be_missing())
                 && (!filter.unverified_only || !game.identified)
@@ -1960,11 +2075,63 @@ impl Library {
     }
 }
 
+/// The one file a record stands for: its current exact match's SHA-1 and size, otherwise the SHA-1
+/// and size it was recorded with when it is Previously matched (or verified this session) on
+/// storage that cannot show a replaced file. Never a name, a size or a date alone; none when a
+/// SHA-1 is missing. This is what the grouping of copies and the sharing of covers go by.
+pub(super) fn copy_key(game: &Game) -> Option<(String, u64)> {
+    use archivefs_core::WeakStorageOutcome as O;
+    if let Some(key) = super::media_sources::exact_file_key(game.dat_exact_hashes.as_ref()) {
+        return Some(key);
+    }
+    let weak = game.weak_storage.as_ref()?;
+    match weak.outcome {
+        O::PreviouslyMatched | O::VerifiedThisSession => {
+            super::media_sources::exact_file_key(weak.recorded.as_ref())
+        }
+        O::NotMatched | O::NeedsReview => None,
+    }
+}
+
+/// Records of one system that are the same file, each group sorted with the lead first (the lowest
+/// id, so the loose file that was catalogued first stands for the rest).
+pub(super) fn identical_copy_groups(games: &[Game]) -> Vec<Vec<i64>> {
+    let mut by_file: HashMap<(String, String, u64), Vec<i64>> = HashMap::new();
+    for game in games.iter().filter(|game| !game.may_be_missing()) {
+        if let Some((sha1, size)) = copy_key(game) {
+            by_file
+                .entry((game.platform.clone(), sha1, size))
+                .or_default()
+                .push(game.archive.id);
+        }
+    }
+    let mut groups: Vec<Vec<i64>> = by_file
+        .into_values()
+        .filter(|ids| ids.len() > 1)
+        .map(|mut ids| {
+            ids.sort_unstable();
+            ids
+        })
+        .collect();
+    groups.sort_unstable();
+    groups
+}
+
+/// "in the collection" for a file inside a mounted collection, otherwise "in the folder".
+fn copy_place(game: &Game) -> &'static str {
+    let path = game.archive.absolute_path.to_string_lossy().to_lowercase();
+    if path.contains("/ratarmount/") || game.archive.archive_kind.contains("mount") {
+        "in the collection"
+    } else {
+        "in the folder"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Game, NOT_MATCHED, PREVIOUSLY_MATCHED, VERIFIED_THIS_SESSION, VerificationCounts,
-        canonical_platform_name,
+        Filter, Game, Library, NOT_MATCHED, PREVIOUSLY_MATCHED, VERIFIED_THIS_SESSION,
+        VerificationCounts, canonical_platform_name, identical_copy_groups,
     };
     use archivefs_core::PersistedArchive;
 
@@ -2092,6 +2259,211 @@ mod tests {
         }
     }
 
+    /// The real NightFire shape: the loose file has a current exact match, the same ROM inside a
+    /// mounted collection is only Previously matched with the same recorded SHA-1 and size.
+    fn recorded_pair(
+        loose_sha1: Option<&str>,
+        recorded_sha1: Option<&str>,
+        recorded_size: Option<u64>,
+        outcome: archivefs_core::WeakStorageOutcome,
+        recorded_platform: &str,
+    ) -> Vec<Game> {
+        use archivefs_core::WeakStorageMatch;
+        use archivefs_core::dat::library_identity_summary::LibraryItemHashes;
+        let hashes = |sha1: Option<&str>, size: Option<u64>| LibraryItemHashes {
+            size_bytes: size,
+            sha1: sha1.map(str::to_string),
+            ..Default::default()
+        };
+        let mut loose_archive = fixture_archive();
+        loose_archive.id = 1;
+        loose_archive.absolute_path = "/g/gba/007 - NightFire (NA).gba".into();
+        loose_archive.platform = Some("Game Boy Advance".into());
+        let mut loose = Game::from_archive(loose_archive);
+        loose.dat_exact_hashes = loose_sha1.map(|s| hashes(Some(s), Some(8_388_608)));
+        let mut mounted_archive = fixture_archive();
+        mounted_archive.id = 2;
+        mounted_archive.absolute_path =
+            "/g/gba/ratarmount/Collection/007 - NightFire (NA).gba".into();
+        mounted_archive.platform = Some(recorded_platform.into());
+        let mut mounted = Game::from_archive(mounted_archive);
+        mounted.weak_storage = Some(WeakStorageMatch {
+            outcome,
+            checked_at: "2026-12-22T17:12:50Z".into(),
+            recorded: Some(hashes(recorded_sha1, recorded_size)),
+        });
+        vec![loose, mounted]
+    }
+
+    #[test]
+    fn a_previously_matched_copy_with_the_same_recorded_hash_and_size_joins_the_card() {
+        use archivefs_core::WeakStorageOutcome as O;
+        let sha1 = "f4363923181b71448ddd6e28ac72d30b3ecfc019";
+        let games = recorded_pair(
+            Some(sha1),
+            Some(sha1),
+            Some(8_388_608),
+            O::PreviouslyMatched,
+            "Game Boy Advance",
+        );
+        assert_eq!(identical_copy_groups(&games), vec![vec![1, 2]]);
+        // Neither record is changed or shown as verified because of the grouping.
+        let mut library = Library::default();
+        for game in games {
+            library.by_id.insert(game.archive.id, library.games.len());
+            library.games.push(game);
+        }
+        library.group_identical_copies();
+        let lead = &library.games[library.by_id[&1]];
+        let other = &library.games[library.by_id[&2]];
+        assert_eq!(lead.copies, 2);
+        assert!(lead.dat_exact_hashes.is_some());
+        assert!(other.dat_exact_hashes.is_none());
+        assert_eq!(other.status(), PREVIOUSLY_MATCHED);
+        let copies = library.other_copies(1);
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].0, 2);
+        assert!(copies[0].1.contains("in the collection"));
+        assert!(copies[0].1.contains(PREVIOUSLY_MATCHED));
+    }
+
+    #[test]
+    fn copies_are_not_grouped_on_a_different_hash_a_missing_hash_another_size_or_system() {
+        use archivefs_core::WeakStorageOutcome as O;
+        let sha1 = "f4363923181b71448ddd6e28ac72d30b3ecfc019";
+        let other = "0123456789abcdef0123456789abcdef01234567";
+        let none = Vec::<Vec<i64>>::new();
+        let pair = |recorded: Option<&str>, size, platform, outcome| {
+            identical_copy_groups(&recorded_pair(
+                Some(sha1),
+                recorded,
+                size,
+                outcome,
+                platform,
+            ))
+        };
+        let gba = "Game Boy Advance";
+        assert_eq!(
+            pair(Some(other), Some(8_388_608), gba, O::PreviouslyMatched),
+            none
+        );
+        assert_eq!(pair(None, Some(8_388_608), gba, O::PreviouslyMatched), none);
+        assert_eq!(pair(Some(sha1), None, gba, O::PreviouslyMatched), none);
+        assert_eq!(
+            pair(Some(sha1), Some(4_194_304), gba, O::PreviouslyMatched),
+            none
+        );
+        assert_eq!(
+            pair(
+                Some(sha1),
+                Some(8_388_608),
+                "Game Boy Color",
+                O::PreviouslyMatched
+            ),
+            none
+        );
+        // A file whose last check found no match, or needs review, is not grouped on its hash.
+        assert_eq!(pair(Some(sha1), Some(8_388_608), gba, O::NotMatched), none);
+        assert_eq!(pair(Some(sha1), Some(8_388_608), gba, O::NeedsReview), none);
+    }
+
+    /// The record shapes of "007 - NightFire (NA)" on GBA, as fixture data: the loose file and the
+    /// same ROM inside a mounted collection (one exact match), a record of a removed folder marked
+    /// missing, a different release, and the same title on another system.
+    #[test]
+    fn the_loose_file_and_the_same_rom_in_a_collection_are_one_card_with_two_copies() {
+        use archivefs_core::dat::library_identity_summary::LibraryItemHashes;
+        let exact = |sha1: &str| LibraryItemHashes {
+            size_bytes: Some(8_388_608),
+            sha1: Some(sha1.into()),
+            ..Default::default()
+        };
+        let game = |id, path: &str, platform: &str, sha1: Option<&str>, missing: bool| {
+            let mut archive = fixture_archive();
+            archive.id = id;
+            archive.absolute_path = path.into();
+            archive.platform = Some(platform.into());
+            archive.last_verified_missing_at = missing.then(|| "2026-08-29T22:12:51Z".into());
+            let mut game = Game::from_archive(archive);
+            game.dat_exact_hashes = sha1.map(exact);
+            game
+        };
+        let nightfire = "f4363923181b71448ddd6e28ac72d30b3ecfc019";
+        let japan = "0123456789abcdef0123456789abcdef01234567";
+        let games = vec![
+            game(
+                1,
+                "/g/gba/007 - NightFire (NA).gba",
+                "Game Boy Advance",
+                Some(nightfire),
+                false,
+            ),
+            game(
+                2,
+                "/g/gba/ratarmount/Collection/007 - NightFire (NA).gba",
+                "Game Boy Advance",
+                Some(nightfire),
+                false,
+            ),
+            game(
+                3,
+                "/g/old/007 - NightFire (NA).gba",
+                "Game Boy Advance",
+                Some(nightfire),
+                true,
+            ),
+            game(
+                4,
+                "/g/gba/007 - NightFire (Japan).gba",
+                "Game Boy Advance",
+                Some(japan),
+                false,
+            ),
+            game(
+                5,
+                "/g/ngc/007 - Nightfire (USA).rvz",
+                "GameCube",
+                Some(nightfire),
+                false,
+            ),
+            game(
+                6,
+                "/g/gba/James Bond 007 - Nightfire # GBA.zip",
+                "Game Boy Advance",
+                None,
+                false,
+            ),
+        ];
+        assert_eq!(identical_copy_groups(&games), vec![vec![1, 2]]);
+        let mut library = Library {
+            by_id: games
+                .iter()
+                .enumerate()
+                .map(|(i, g)| (g.archive.id, i))
+                .collect(),
+            games,
+            ..Library::default()
+        };
+        library.group_identical_copies();
+        assert_eq!(library.copy_of.get(&2), Some(&1));
+        assert_eq!(library.games[0].copies, 2);
+        assert_eq!(
+            library.copy_places(1),
+            vec![(1, "in the folder"), (2, "in the collection")]
+        );
+        let listed = library.filter(&Filter::default());
+        let ids: Vec<i64> = listed
+            .iter()
+            .map(|&i| library.games[i].archive.id)
+            .collect();
+        assert!(ids.contains(&1) && !ids.contains(&2), "{ids:?}");
+        assert!(ids.contains(&4) && ids.contains(&5) && ids.contains(&6));
+        assert!(
+            library.by_id.contains_key(&2),
+            "the second copy keeps its own page"
+        );
+    }
+
     #[test]
     fn identity_summary_does_not_promote_missing_evidence_to_verified() {
         let game = Game::from_archive(fixture_archive());
@@ -2106,6 +2478,38 @@ mod tests {
     }
 
     #[test]
+    fn a_file_only_identity_is_never_shown_as_plain_verified() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut wii = vec![0u8; 0x100];
+        wii[..6].copy_from_slice(b"SMNE01");
+        wii[0x18..0x1c].copy_from_slice(&[0x5D, 0x1C, 0x9E, 0xA3]);
+        let mut cube = vec![0u8; 0x100];
+        cube[..6].copy_from_slice(b"GALE01");
+        cube[0x1c..0x20].copy_from_slice(&[0xC2, 0x33, 0x9F, 0x3D]);
+        for (name, bytes, platform) in [
+            ("Fixture [SMNE01].iso", wii, "Nintendo Wii"),
+            ("Fixture [GALE01].iso", cube, "Nintendo GameCube"),
+        ] {
+            let path = folder.path().join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            let mut archive = fixture_archive();
+            archive.platform = Some(platform.into());
+            archive.identity_report = Some(archivefs_core::game_identity::inspect_game_identity(
+                &path,
+                Some(platform),
+            ));
+            let game = Game::from_archive(archive);
+            assert!(!game.has_current_dat_verification());
+            assert_eq!(
+                game.identity_summary(),
+                super::IDENTIFIED_FROM_FILE_ONLY,
+                "{platform}"
+            );
+            assert_ne!(game.identity_summary(), "Verified");
+        }
+    }
+
+    #[test]
     fn a_weak_storage_match_is_never_shown_as_plain_verified() {
         use archivefs_core::{WeakStorageMatch, WeakStorageOutcome as O};
         let with = |outcome| {
@@ -2113,6 +2517,7 @@ mod tests {
             game.weak_storage = Some(WeakStorageMatch {
                 outcome,
                 checked_at: "2026-11-20T10:00:00Z".into(),
+                recorded: None,
             });
             game
         };

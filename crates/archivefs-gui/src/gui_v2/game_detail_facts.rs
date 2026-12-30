@@ -276,11 +276,17 @@ fn system(game: &Game, sources: Sources<'_>) -> Fact {
         return plain("System", game.platform.clone(), confirmed);
     }
     let note = game.archive.platform_source.as_deref().map(|source| {
-        if source == MANUAL_PLATFORM_SOURCE {
-            "Set by you".to_string()
-        } else {
-            "Worked out from the file's location".to_string()
+        match source {
+            MANUAL_PLATFORM_SOURCE => "Set by you",
+            archivefs_core::DISC_LAYOUT_PLATFORM_SOURCE => {
+                "The disc image in the ZIP is an Xbox 360 one"
+            }
+            "header_identity" => "Worked out from the file's own header",
+            "archive_member_structure" => "Worked out from the files in the ZIP",
+            archivefs_core::ROMM_PLATFORM_SOURCE => "From RomM",
+            _ => "Worked out from the file's location",
         }
+        .to_string()
     });
     plain("System", game.platform.clone(), note)
 }
@@ -302,6 +308,17 @@ fn region(game: &Game, sources: Sources<'_>) -> Fact {
     }
     if !sources.region_checked || (sources.detail.is_none() && !sources.detail_failed) {
         return plain("Region", CHECKING.into(), None);
+    }
+    // The disc's own header carries a region letter (Wii and GameCube): read
+    // from the file itself, so better than a file-name hint.
+    if let Some(code) = game.archive.identity_report.as_ref().and_then(|report| {
+        report.verified_value(archivefs_core::game_identity::IdentityKind::DolphinRegion)
+    }) {
+        return plain(
+            "Region",
+            format!("{code} (region letter in the disc's header)"),
+            Some("Read from the disc's own header. Not checked against a catalogue.".into()),
+        );
     }
     match (!is_folder(game))
         .then(|| filename_region_hint(&game.archive.absolute_path))

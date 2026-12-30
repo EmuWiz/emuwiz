@@ -175,6 +175,11 @@ impl StorageMap {
         Self { mounts }
     }
 
+    /// The device number of the mount at `point`.
+    pub(crate) fn device_of_mount(&self, point: &Path) -> Option<u64> {
+        self.mount_of(point).map(|mount| mount.device)
+    }
+
     /// The mount a path is on, by name alone: from the root down, as the kernel
     /// walks, so a mount covered by a later one above it is never reached.
     fn mount_of(&self, path: &Path) -> Option<&Mount> {

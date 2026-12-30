@@ -38,6 +38,7 @@ pub(crate) mod hatari_dat;
 pub(crate) mod media_checks;
 pub(crate) mod mesen;
 pub(crate) mod native_program;
+pub(crate) mod openmsx_zip;
 pub(crate) mod play_copy;
 pub(crate) mod pocket;
 pub(crate) mod prepared_media;

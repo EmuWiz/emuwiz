@@ -53,6 +53,7 @@ pub(crate) fn platform_source_label(source: Option<&str>) -> &'static str {
         Some("source_assignment") => "Source assignment",
         Some("header_identity") => "Format/header identity",
         Some("archive_member_structure") => "Archive member structure",
+        Some(archivefs_core::DISC_LAYOUT_PLATFORM_SOURCE) => "Disc image layout (not verified)",
         Some("folder_alias") => "Built-in folder alias",
         Some("heuristic-path-detector") => "Filename/path heuristic",
         Some(_) => "Automatic detection",

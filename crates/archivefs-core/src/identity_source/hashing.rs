@@ -514,13 +514,30 @@ impl LocalHashCache {
         self.entries.push(hashes);
     }
 
-    /// Drops every entry whose file has changed or disappeared.
+    /// Drops every entry whose file has changed, or is confirmed gone (its
+    /// folder answered without it). An entry whose file cannot be looked
+    /// at now (a drive that is busy, slow, offline or unmounted) is kept:
+    /// [`Self::get`] checks it again before it is ever used, and dropping
+    /// it would only cost reading the file again once the drive is back.
     ///
     /// Returns how many were dropped, so a status view can say so.
     pub fn prune(&mut self) -> usize {
         let before = self.entries.len();
-        self.entries
-            .retain(|entry| entry.fingerprint.still_current());
+        self.entries.retain(|entry| {
+            let path = &entry.fingerprint.path;
+            match FileFingerprint::observe(path) {
+                Some(current) => current == entry.fingerprint,
+                None => match std::fs::symlink_metadata(path) {
+                    // Looked at but not fingerprinted (a link to nothing
+                    // readable): no longer what was hashed.
+                    Ok(_) => false,
+                    Err(error) => {
+                        crate::storage_state::error_kind(path, &error)
+                            != crate::storage_state::ErrorKind::Missing
+                    }
+                },
+            }
+        });
         before - self.entries.len()
     }
 

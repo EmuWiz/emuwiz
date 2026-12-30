@@ -97,6 +97,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         library: Arc::new(Library::default()),
         moved_game: None,
         library_reload_wanted: false,
+        busy_rereads: 0,
         storage_return: Default::default(),
         active_game: None,
         review: Default::default(),
@@ -147,6 +148,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         artwork_job: None,
         artwork_totals: super::activity::ArtworkTotals::default(),
         index_job: None,
+        catch_up_done: Default::default(),
+        catch_up_context: context.clone(),
         browse_play: Default::default(),
         library_selection: Default::default(),
         batch_selection: super::multi_selection::MultiSelection::with_limit(
@@ -186,6 +189,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         problem_summary_job: None,
         duplicate_review: Default::default(),
         naming: Default::default(),
+        new_arrivals: Default::default(),
         problem_selected: None,
         problem_filter: super::problems::ProblemFilter::default(),
         problem_nav: Default::default(),
@@ -3115,6 +3119,12 @@ fn gui_v2_check_games_is_native_and_marks_arcade_ready() {
     let mut app = fixture(&context);
     app.library = Arc::new(Library::new(vec![archive(1, "Pac-Man", Some("Arcade"))]));
     app.router.current = Route::Section(Section::Check);
+    // The registry is read in a worker, never in the frame; the answer a worker would bring for a
+    // fixture with no MAME catalogue is given directly so the frame is the same every time.
+    app.identify_games.arcade = Some((
+        std::time::Instant::now(),
+        crate::dat_sources_page::simple::ArcadeSetupState::NoCatalogue,
+    ));
     let strings = text(&frame(&context, &mut app, [1280.0, 820.0]));
     assert!(strings.iter().any(|value| value.contains("Identify Games")));
     // No MAME catalogue is registered in this fixture, so the page must not
@@ -3868,6 +3878,8 @@ fn gui_v2_preferences_round_trip_is_separate_from_legacy_mode() {
             amiga_display: Default::default(),
             auto_identify: true,
             auto_identify_remote: false,
+            auto_identify_local_archives: true,
+            list_new_games: false,
             document_roots: Vec::new(),
             document_associations: std::collections::BTreeMap::new(),
             document_reading: std::collections::BTreeMap::new(),
@@ -5792,6 +5804,31 @@ fn gui_v2_game_details_keep_artwork_actions_and_metadata_together() {
     }
     // The missing cover falls back to the PSX hardware, not a blank box.
     assert_eq!(app.imagery.decoded, 1);
+}
+
+#[test]
+fn activity_and_the_status_bar_name_the_same_unlisted_work() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.router.current = Route::Section(Section::Activity);
+    assert!(app.unlisted_work().is_empty());
+    assert_eq!(app.running_work_count(), 0);
+    let _counting = app.auto_identify.pretend_counting_for_test();
+    assert_eq!(app.unlisted_work(), ["Counting your collection…"]);
+    assert_eq!(app.running_work_count(), 1);
+    let strings = text(&pump_imagery(&context, &mut app, [1280.0, 720.0]));
+    assert!(
+        strings
+            .iter()
+            .any(|value| value == "Counting your collection…"),
+        "Activity names the work the bar names: {strings:?}"
+    );
+    assert!(
+        !strings
+            .iter()
+            .any(|value| value == "Nothing is running yet"),
+        "{strings:?}"
+    );
 }
 
 #[test]
@@ -10686,7 +10723,7 @@ fn identify_games_lists_no_missing_file_and_offers_no_rename() {
         ..Default::default()
     });
     assert_eq!(app.system_rows("SNES").len(), 1);
-    assert_eq!(app.system_tally("SNES").games, 1);
+    assert_eq!(app.system_tally("SNES", &egui::Context::default()).games, 1);
     for listed in [
         Listed::Titles,
         Listed::Folders,
@@ -14804,4 +14841,65 @@ fn gui_v2_catalogue_for_a_system_opens_that_system_with_the_way_back() {
     app.open_identification_data(7, "NES");
     assert_eq!(app.review.dat_context, Some((7, "NES".to_string())));
     assert!(app.review.dat_back.is_none());
+}
+
+#[test]
+fn gui_v2_game_page_offers_artwork_wide_and_narrow() {
+    // 1900 wide draws two columns; 1024 wide draws one.
+    for width in [1900.0, 1024.0] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        app.library = Arc::new(Library::new(vec![archive(
+            1,
+            "Example Game",
+            Some("Saturn"),
+        )]));
+        app.router.current = Route::Game(1);
+        panel_pending(&mut app, 1);
+        let size = [width, 4000.0];
+        frame(&context, &mut app, size);
+        let shown = text(&frame(&context, &mut app, size));
+        assert!(
+            shown.iter().any(|line| line == "Get or choose artwork"),
+            "{width}: {shown:?}"
+        );
+        let run = app.steamgriddb_pictures.fetch.hold_a_run(1);
+        let _ = click_label(&context, &mut app, size, "Get or choose artwork");
+        let _ = click_label(&context, &mut app, size, "Get artwork for this game");
+        let shown = text(&frame(&context, &mut app, size));
+        assert!(
+            shown.iter().any(|line| line == "Getting artwork…"),
+            "{width}"
+        );
+        // A second run would have replaced the first and dropped its receiver.
+        assert!(
+            run.send(Err("still waiting".to_string())).is_ok(),
+            "{width}"
+        );
+    }
+}
+
+#[test]
+fn gui_v2_provider_cards_are_drawn_wide_and_narrow_and_none_without_code() {
+    for width in [1900.0, 1024.0] {
+        let context = egui::Context::default();
+        let mut app = fixture(&context);
+        app.artwork.index = Some(Arc::new(MediaIndex::default()));
+        app.router.current = Route::Section(Section::SourcesProviders);
+        let size = [width, 8000.0];
+        frame(&context, &mut app, size);
+        let shown = text(&frame(&context, &mut app, size));
+        for start in ["SteamGridDB:", "IGDB:", "TheGamesDB:"] {
+            assert!(
+                shown.iter().any(|line| line.starts_with(start)),
+                "{width} {start}: {shown:?}"
+            );
+        }
+        for absent in ["MobyGames", "OpenRetro"] {
+            assert!(
+                !shown.iter().any(|line| line.contains(absent)),
+                "{width} {absent}"
+            );
+        }
+    }
 }

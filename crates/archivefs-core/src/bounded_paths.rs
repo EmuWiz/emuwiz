@@ -8,7 +8,7 @@ use crate::repair::duplicate_storage::{StorageClass, StorageMap};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -21,9 +21,14 @@ const WAIT: Duration = Duration::from_secs(3);
 const NO_TOTAL: Duration = Duration::MAX;
 /// A look this slow is logged.
 const SLOW: Duration = Duration::from_millis(500);
-/// The first look at a local disk in a gate: a disk that has gone to sleep
-/// takes 5 to 10 s to spin up, and is not called silent for that.
-const SPIN_UP: Duration = Duration::from_secs(15);
+/// Any look at a local disk: one that has gone to sleep takes 5 to 10 s to
+/// spin up, and one that other work keeps busy can hold a single look back
+/// for longer than [`WAIT`] at any time. Neither is called silent for that:
+/// a whole library was then said to be on a drive that is not connected.
+const LOCAL_WAIT: Duration = Duration::from_secs(15);
+/// How long a list that is still being worked out waits for a local disk that
+/// gave no answer, before it says so ([`PathGate::asked_again`]).
+pub const LOCAL_PATIENCE: Duration = Duration::from_secs(60);
 
 /// The first two folders of `path` (a mount or drive name, never a file).
 fn top_folders(path: &Path) -> String {
@@ -43,23 +48,99 @@ fn stuck(change: impl FnOnce(&mut HashSet<PathBuf>) -> bool) -> bool {
     change(held.get_or_insert_with(HashSet::new))
 }
 
+/// Single folders and files a look has not come back from although their
+/// disk was answering others: only they are left alone, never the disk.
+static STUCK_PLACES: Mutex<Option<Vec<(PathBuf, PathBuf)>>> = Mutex::new(None);
+
+/// So many places without an answer on one disk are the disk's own trouble
+/// after all; it also bounds the threads left waiting.
+const MOST_STUCK_PLACES: usize = 4;
+
+/// `change` on the `(mount, place)` pairs still out.
+fn stuck_places<R>(change: impl FnOnce(&mut Vec<(PathBuf, PathBuf)>) -> R) -> R {
+    let mut held = crate::lock_note::lock(&STUCK_PLACES, "the folders that gave no answer");
+    change(held.get_or_insert_with(Vec::new))
+}
+
+fn place_is_stuck(place: &Path) -> bool {
+    stuck_places(|places| places.iter().any(|(_, known)| known == place))
+}
+
 type Look = Box<dyn FnOnce() + Send>;
+
+/// The thread looks at one mount run on, and whether it was given up (its
+/// look is still out): what waits behind that look is asked elsewhere.
+#[derive(Clone)]
+struct Worker {
+    looks: Sender<Look>,
+    given_up: Arc<AtomicBool>,
+}
+
+/// How many reads and writes a disk has completed, by its device number.
+type Completed = fn(u64) -> Option<u64>;
+
+fn completed_by_disk(device: u64) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!(
+        "/sys/dev/block/{}:{}/stat",
+        libc::major(device),
+        libc::minor(device)
+    ))
+    .ok()?;
+    let field = |at: usize| stat.split_whitespace().nth(at)?.parse::<u64>().ok();
+    Some(field(0)?.wrapping_add(field(4)?))
+}
+
+/// The accounting file of the calling thread.
+fn own_io_file() -> Option<PathBuf> {
+    let thread = std::fs::read_link("/proc/thread-self").ok()?;
+    Some(Path::new("/proc").join(thread).join("io"))
+}
+
+/// How much the thread of `io` has had read from disks so far.
+fn read_by_thread(io: &Path) -> Option<u64> {
+    std::fs::read_to_string(io)
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("read_bytes:"))?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// A count that says something is getting on while it changes.
+#[derive(Default)]
+struct Watched {
+    last: Option<u64>,
+    changed: Option<Instant>,
+}
+
+impl Watched {
+    fn note(&mut self, now: Option<u64>) {
+        if now.is_some() && self.last.is_some() && now != self.last {
+            self.changed = Some(Instant::now());
+        }
+        self.last = now.or(self.last);
+    }
+    fn quiet_for(&self) -> Duration {
+        self.changed.map_or(Duration::MAX, |at| at.elapsed())
+    }
+}
 
 #[derive(Default)]
 struct State {
     /// One look thread per mount: a mount that does not answer holds only its
     /// own thread, never the looks at another mount.
-    workers: HashMap<PathBuf, Sender<Look>>,
+    workers: HashMap<PathBuf, Worker>,
     spent: HashMap<PathBuf, Duration>,
     /// By folder: where it really is (links followed on directly asked
     /// drives only).
     folders: HashMap<PathBuf, PathBuf>,
-    /// Mounts that answered a look in this gate (a sleeping disk's first
-    /// look gets [`SPIN_UP`]).
-    answered: HashSet<PathBuf>,
     /// When a mount was set aside: it is looked at again after
     /// [`LOOK_AGAIN_AFTER`], with its time spent forgotten.
     set_aside_at: HashMap<PathBuf, Instant>,
+    /// Local disks a look got no answer from, one refused at once because an
+    /// earlier look at that disk is still out included.
+    silent_local: HashSet<PathBuf>,
 }
 
 /// How long a mount that did not answer is left alone before it is asked again.
@@ -267,7 +348,7 @@ pub fn bounded_job_within<T: Send + 'static>(
     } else {
         limit.min(gate.wait)
     };
-    match gate.run_on(key, false, Some(limit), None, true, move || {
+    match gate.run_on(key, None, false, Some(limit), None, true, move || {
         with_gate(&inner, job)
     }) {
         Some(found) => Looked::Answered(found),
@@ -342,6 +423,19 @@ pub fn list_folder(folder: &Path) -> Looked<std::io::Result<Vec<(PathBuf, bool)>
     listed
 }
 
+/// Whether `folder` is there and empty. A folder with folders in it says so
+/// itself (its link count), so it is not listed: a game folder that once held
+/// very many entries can take minutes to list from a busy disk.
+pub fn holds_nothing(folder: &Path) -> std::io::Result<bool> {
+    // Opened first: a folder that may not be read is an error either way.
+    let mut entries = std::fs::read_dir(folder)?;
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&std::fs::metadata(folder)?) > 2 {
+        return Ok(false);
+    }
+    Ok(entries.next().is_none())
+}
+
 /// Before a save is written (restore, backup, delete, adopt): one fresh look
 /// at `save`'s storage with a time limit, on a gate of its own. Refuses,
 /// with what to say, when the storage does not answer or is disconnected;
@@ -413,6 +507,8 @@ pub struct PathGate {
     points: HashSet<PathBuf>,
     storage: StorageMap,
     wait: Duration,
+    /// The same for a local disk, when that is longer.
+    local_wait: Duration,
     budget: Duration,
     /// How long a mount that did not answer is left alone before it is asked again.
     look_again_after: Duration,
@@ -426,6 +522,8 @@ pub struct PathGate {
     remembered: Mutex<std::collections::BTreeMap<PathBuf, PathBuf>>,
     /// Jobs ([`bounded_job`]) given up because they did not answer.
     jobs_given_up: Mutex<Vec<String>>,
+    /// Reads what a local disk has completed: whether it answers at all.
+    completed: Option<Completed>,
 }
 
 impl PathGate {
@@ -438,6 +536,7 @@ impl PathGate {
             .ok()
             .and_then(|data| gate.storage.mount_point_of(&data).map(Path::to_path_buf));
         gate.bound_local = Some(own);
+        gate.completed = Some(completed_by_disk);
         gate
     }
 
@@ -451,6 +550,7 @@ impl PathGate {
             points: storage.mount_points().map(Path::to_path_buf).collect(),
             storage,
             wait,
+            local_wait: LOCAL_WAIT,
             budget,
             look_again_after: LOOK_AGAIN_AFTER,
             bound_local: None,
@@ -458,6 +558,7 @@ impl PathGate {
             noted: Mutex::default(),
             remembered: Mutex::default(),
             jobs_given_up: Mutex::default(),
+            completed: None,
         }
     }
 
@@ -466,6 +567,21 @@ impl PathGate {
     #[cfg(test)]
     pub(crate) fn with_look_again_after(mut self, after: Duration) -> Self {
         self.look_again_after = after;
+        self
+    }
+
+    /// Reads what a disk has completed from `completed`: for tests.
+    #[cfg(test)]
+    fn with_completed(mut self, completed: Completed) -> Self {
+        self.completed = Some(completed);
+        self
+    }
+
+    /// Gives up a local disk after this long instead of [`LOCAL_WAIT`]: for a
+    /// test's own clock only.
+    #[cfg(test)]
+    fn with_local_wait(mut self, wait: Duration) -> Self {
+        self.local_wait = wait;
         self
     }
 
@@ -554,9 +670,7 @@ impl PathGate {
         // There: the drive's own folder now shows the folder it was mounted
         // on. Empty, it is that: the drive is out.
         let asked = path.to_path_buf();
-        let empty = self.ask(path, move || {
-            std::fs::read_dir(&asked).is_ok_and(|mut entries| entries.next().is_none())
-        });
+        let empty = self.ask(path, move || holds_nothing(&asked).unwrap_or(false));
         if empty == Some(true) {
             Storage::Disconnected
         } else {
@@ -619,6 +733,52 @@ impl PathGate {
         })
     }
 
+    /// Waits at most `within` for the local disks this gate got no answer
+    /// from: until the look each still owes has come back. True when a fresh
+    /// gate may ask them again; false when every disk answered (nothing to
+    /// wait for) or one is still out.
+    ///
+    /// Without this wait a second look is no second chance: while the first
+    /// is out, every gate refuses that disk at once.
+    pub fn local_disks_are_back(&self, within: Duration) -> bool {
+        let silent = {
+            let state = self.state.lock().unwrap_or_else(|held| held.into_inner());
+            state.silent_local.clone()
+        };
+        let until = Instant::now() + within;
+        while silent
+            .iter()
+            .any(|place| stuck(|mounts| mounts.contains(place)) || place_is_stuck(place))
+        {
+            if Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        !silent.is_empty()
+    }
+
+    /// What `look` says once the local disks it needs have answered: while
+    /// one gives no answer, it is waited for and everything is asked again
+    /// through a gate from `fresh` (which takes this gate's place). No wait
+    /// begins or lasts beyond `until`; a look under way then is let finish. A
+    /// network drive is not waited for.
+    pub fn asked_again<T>(
+        &mut self,
+        until: Instant,
+        mut fresh: impl FnMut() -> Self,
+        mut look: impl FnMut(&Self) -> T,
+    ) -> T {
+        loop {
+            let said = look(self);
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() || !self.local_disks_are_back(left) {
+                return said;
+            }
+            *self = fresh();
+        }
+    }
+
     /// The save places noted as not answering during this gate's check
     /// ([`note_not_answering`]), in the order found.
     pub fn not_answering(&self) -> Vec<(PathBuf, Storage)> {
@@ -661,16 +821,37 @@ impl PathGate {
                 }
                 return Some(answer);
             };
-            self.run_on(mount, local, None, progress, false, look)
+            let answer = self.run_on(
+                mount.clone(),
+                Some(path),
+                local,
+                None,
+                progress,
+                false,
+                look,
+            );
+            if local && answer.is_none() {
+                let silent = if place_is_stuck(path) {
+                    path.to_path_buf()
+                } else {
+                    mount
+                };
+                let mut state = self.state.lock().unwrap_or_else(|held| held.into_inner());
+                state.silent_local.insert(silent);
+            }
+            answer
         }
     }
 
     /// One look (or, `job`, one bounded job) on the thread of `mount`,
     /// given up after the wait (`fixed_wait`, or the gate's own: longer for
-    /// a local disk's first look). See [`Self::ask`].
+    /// a local disk). See [`Self::ask`]. `place` is what a look is at: a
+    /// disk that goes on answering others has only that set aside.
+    #[allow(clippy::too_many_arguments)]
     fn run_on<T: Send + 'static>(
         &self,
         mount: PathBuf,
+        place: Option<&Path>,
         local: bool,
         fixed_wait: Option<Duration>,
         progress: Option<Progress>,
@@ -689,13 +870,20 @@ impl PathGate {
                 state.spent.remove(&mount);
             }
             let spent = state.spent.get(&mount).copied().unwrap_or_default();
-            if spent >= self.budget || stuck(|mounts| mounts.contains(&mount)) {
+            if spent >= self.budget
+                || stuck(|mounts| mounts.contains(&mount))
+                || place.is_some_and(place_is_stuck)
+            {
                 return None;
             }
             let worker = match state.workers.get(&mount) {
                 Some(worker) => worker.clone(),
                 None => {
-                    let (worker, looks) = channel::<Look>();
+                    let (sender, looks) = channel::<Look>();
+                    let worker = Worker {
+                        looks: sender,
+                        given_up: Arc::default(),
+                    };
                     std::thread::Builder::new()
                         .name(if job { "path-job" } else { "path-look" }.into())
                         .spawn(move || {
@@ -708,10 +896,8 @@ impl PathGate {
                     worker
                 }
             };
-            // A local disk that sleeps takes seconds to spin up: its first
-            // look in this gate gets that long, the rest the usual time.
-            let wait = fixed_wait.unwrap_or(if local && !state.answered.contains(&mount) {
-                self.wait.max(SPIN_UP)
+            let wait = fixed_wait.unwrap_or(if local {
+                self.wait.max(self.local_wait)
             } else {
                 self.wait
             });
@@ -719,13 +905,20 @@ impl PathGate {
         };
         // The clock starts when the look begins on the mount's thread, not
         // while it waits there behind another look.
-        let began: Arc<std::sync::OnceLock<Instant>> = Arc::default();
+        let began: Arc<std::sync::OnceLock<(Instant, Option<PathBuf>)>> = Arc::default();
+        // Taken by the thread when it gets there, or taken back when that
+        // thread is given up first.
+        let waiting = Arc::new(Mutex::new(Some(look)));
+        let taken = Arc::clone(&waiting);
         let (answer, answers) = channel();
         let begins = Arc::clone(&began);
         let handed = progress.clone();
         let queued = Instant::now();
-        let sent = worker.send(Box::new(move || {
-            let _ = begins.set(Instant::now());
+        let sent = worker.looks.send(Box::new(move || {
+            let Some(look) = taken.lock().unwrap_or_else(|held| held.into_inner()).take() else {
+                return;
+            };
+            let _ = begins.set((Instant::now(), local.then(own_io_file).flatten()));
             if let Some(progress) = &handed {
                 progress.tick();
             }
@@ -742,6 +935,12 @@ impl PathGate {
         }
         // The state is not held while waiting: looks at other mounts go on.
         let mut gave_up = false;
+        let device = local
+            .then(|| self.storage.device_of_mount(&mount))
+            .flatten();
+        let (mut thread, mut disk) = (Watched::default(), Watched::default());
+        let every = Duration::from_secs(1).min(wait / 4);
+        let mut sampled: Option<Instant> = None;
         let found = loop {
             match answers.recv_timeout(Duration::from_millis(50).min(wait)) {
                 Ok(found) => break Some(found),
@@ -751,12 +950,33 @@ impl PathGate {
                     // Still behind another look: given up only once that one
                     // has set the mount aside.
                     None if stuck(|mounts| mounts.contains(&mount)) => break None,
+                    // That one alone was set aside: this look goes to the
+                    // disk's next thread.
+                    None if worker.given_up.load(Ordering::SeqCst) => {
+                        let back = waiting
+                            .lock()
+                            .unwrap_or_else(|held| held.into_inner())
+                            .take();
+                        if let Some(look) = back {
+                            return self
+                                .run_on(mount, place, local, fixed_wait, progress, job, look);
+                        }
+                    }
                     None => {}
-                    Some(start) => {
+                    Some((start, io)) => {
+                        if local && sampled.is_none_or(|at| at.elapsed() >= every) {
+                            sampled = Some(Instant::now());
+                            thread.note(io.as_deref().and_then(read_by_thread));
+                            disk.note(self.completed.zip(device).and_then(|(of, id)| of(id)));
+                        }
+                        // One call can read a disk for a long time (a folder
+                        // with a huge listing): it is getting on as long as
+                        // what it has read grows.
                         let quiet = match &progress {
                             Some(progress) => progress.quiet_for(),
                             None => start.elapsed(),
-                        };
+                        }
+                        .min(thread.quiet_for());
                         if quiet >= wait {
                             gave_up = true;
                             break None;
@@ -765,27 +985,64 @@ impl PathGate {
                 },
             }
         };
-        let took = began.get().map_or(Duration::ZERO, Instant::elapsed);
+        let took = began
+            .get()
+            .map_or(Duration::ZERO, |(start, _)| start.elapsed());
+        // The disk completed something for others just now: it is there, and
+        // only this place did not answer.
+        let alone = place.filter(|place| {
+            gave_up
+                && disk.quiet_for() < wait / 2
+                && stuck_places(|places| {
+                    let of_disk = places.iter().filter(|(on, _)| *on == mount).count();
+                    let few = of_disk < MOST_STUCK_PLACES;
+                    if few {
+                        places.push((mount.clone(), place.to_path_buf()));
+                    }
+                    few
+                })
+        });
         let mut state = self.state.lock().unwrap_or_else(|held| held.into_inner());
         let spent = state.spent.entry(mount.clone()).or_default();
         *spent = spent.saturating_add(took);
-        if found.is_some() {
-            state.answered.insert(mount.clone());
-        }
         if gave_up || took >= SLOW {
-            log::debug!(
+            // A connected disk that takes this long explains what a page says.
+            let level = if local && (gave_up || took >= WAIT) {
+                log::Level::Info
+            } else {
+                log::Level::Debug
+            };
+            log::log!(
+                level,
                 "path gate: a look on {} took {} ms ({} ms queued){}",
                 mount.display(),
                 took.as_millis(),
                 queued.elapsed().saturating_sub(took).as_millis(),
-                if gave_up {
+                if alone.is_some() {
+                    " and did not answer; only that folder set aside"
+                } else if gave_up {
                     " and did not answer; mount set aside"
                 } else {
                     ""
                 }
             );
         }
-        if gave_up {
+        if let Some(place) = alone {
+            state.workers.remove(&mount);
+            worker.given_up.store(true, Ordering::SeqCst);
+            let out = (mount.clone(), place.to_path_buf());
+            let clear = out.clone();
+            let back = move |out: &(PathBuf, PathBuf)| {
+                stuck_places(|places| {
+                    if let Some(at) = places.iter().position(|known| known == out) {
+                        places.remove(at);
+                    }
+                });
+            };
+            if worker.looks.send(Box::new(move || back(&clear))).is_err() {
+                back(&out);
+            }
+        } else if gave_up {
             state.spent.insert(mount.clone(), self.budget);
             state.set_aside_at.insert(mount.clone(), Instant::now());
             // Its thread may never come back: the next look at this mount gets
@@ -794,6 +1051,7 @@ impl PathGate {
             stuck(|mounts| mounts.insert(mount.clone()));
             let clear = mount.clone();
             if worker
+                .looks
                 .send(Box::new(move || {
                     stuck(|mounts| mounts.remove(&clear));
                 }))
@@ -1066,6 +1324,7 @@ mod tests {
             Duration::from_millis(100),
             NO_TOTAL,
         )
+        .with_local_wait(Duration::from_millis(100))
         .bounding_local_except(Some(Path::new("/home/me/.local/share/emuwiz")));
         let here = std::thread::current().id();
         assert_eq!(
@@ -1084,6 +1343,162 @@ mod tests {
             )),
             None
         );
+    }
+
+    /// Owner: a busy games drive is not a drive that is away. While the disk
+    /// answers others, only the folder whose look did not come back is set
+    /// aside; a look waiting behind it is answered.
+    #[test]
+    fn on_a_disk_that_answers_only_the_silent_folder_is_set_aside() {
+        static DONE: AtomicU64 = AtomicU64::new(0);
+        let gate = Arc::new(
+            PathGate::with(
+                StorageMap::from_mountinfo(
+                    "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 8:17 / /disk-busy rw - ext4 /dev/b rw\n",
+                ),
+                Duration::from_millis(100),
+                NO_TOTAL,
+            )
+            .with_local_wait(Duration::from_millis(400))
+            .bounding_local_except(Some(Path::new("/home/me")))
+            .with_completed(|_| Some(DONE.fetch_add(1, Ordering::SeqCst))),
+        );
+        let (release, held) = channel::<()>();
+        let silent = Path::new("/disk-busy/games");
+        let first = Arc::clone(&gate);
+        let out = std::thread::spawn(move || first.ask(silent, move || held.recv().is_ok()));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            gate.ask(Path::new("/disk-busy/saves"), || 1),
+            Some(1),
+            "the look that waited behind it is answered"
+        );
+        assert_eq!(out.join().unwrap(), None);
+        assert_eq!(gate.ask(silent, || 2), None, "still out: not asked again");
+        assert_eq!(gate.ask(Path::new("/disk-busy/games/nes"), || 3), Some(3));
+        assert!(!stuck(|mounts| mounts.contains(Path::new("/disk-busy"))));
+        release.send(()).unwrap();
+        assert!(gate.local_disks_are_back(Duration::from_secs(5)));
+        assert_eq!(
+            gate.ask(silent, || 4),
+            Some(4),
+            "asked again once it is back"
+        );
+    }
+
+    /// Several folders of one disk without an answer: it is the disk.
+    #[test]
+    fn a_disk_with_many_silent_folders_is_set_aside_itself() {
+        static DONE: AtomicU64 = AtomicU64::new(0);
+        let gate = PathGate::with(
+            StorageMap::from_mountinfo(
+                "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 8:17 / /disk-ill rw - ext4 /dev/b rw\n",
+            ),
+            Duration::from_millis(50),
+            NO_TOTAL,
+        )
+        .with_local_wait(Duration::from_millis(100))
+        .bounding_local_except(Some(Path::new("/home/me")))
+        .with_completed(|_| Some(DONE.fetch_add(1, Ordering::SeqCst)));
+        let mut held = Vec::new();
+        for n in 0..=MOST_STUCK_PLACES {
+            let (release, wait) = channel::<()>();
+            held.push(release);
+            let place = PathBuf::from(format!("/disk-ill/{n}"));
+            assert_eq!(gate.ask(&place, move || wait.recv().is_ok()), None);
+        }
+        assert!(stuck(|mounts| mounts.contains(Path::new("/disk-ill"))));
+        assert_eq!(gate.ask(Path::new("/disk-ill/other"), || 1), None);
+    }
+
+    #[test]
+    fn reading_that_grows_is_progress_and_a_count_that_stands_is_not() {
+        let mut watched = Watched::default();
+        watched.note(Some(5));
+        watched.note(Some(5));
+        watched.note(None);
+        assert_eq!(watched.quiet_for(), Duration::MAX);
+        watched.note(Some(6));
+        assert!(watched.quiet_for() < Duration::from_secs(5));
+        let io = own_io_file().unwrap();
+        assert!(read_by_thread(&io).is_some());
+    }
+
+    #[test]
+    fn a_folder_is_empty_only_with_nothing_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        for folder in ["empty", "file", "folder/in it"] {
+            std::fs::create_dir_all(at(folder)).unwrap();
+        }
+        std::fs::write(at("file/a"), "a").unwrap();
+        assert!(holds_nothing(&at("empty")).unwrap());
+        assert!(!holds_nothing(&at("file")).unwrap());
+        assert!(!holds_nothing(&at("folder")).unwrap());
+        assert!(holds_nothing(&at("gone")).is_err());
+    }
+
+    /// A disk busy for longer than one look may take is waited for and asked
+    /// again; one that stays silent is given up when the time is over.
+    #[test]
+    fn a_local_disk_that_is_only_slow_is_waited_for_and_asked_again() {
+        let table = |disk: &str| {
+            format!("1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 8:17 / {disk} rw - ext4 /dev/b rw\n")
+        };
+        let gate = |disk: &str| {
+            PathGate::with(
+                StorageMap::from_mountinfo(&table(disk)),
+                Duration::from_millis(100),
+                NO_TOTAL,
+            )
+            .with_local_wait(Duration::from_millis(100))
+            .bounding_local_except(Some(Path::new("/home/me")))
+        };
+        let looks = Arc::new(AtomicU64::new(0));
+        let slow = |gate: &PathGate| {
+            let looks = Arc::clone(&looks);
+            gate.ask(Path::new("/disk-slow-once/games"), move || {
+                if looks.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::thread::sleep(Duration::from_millis(600));
+                }
+                "there"
+            })
+        };
+        let first = gate("/disk-slow-once");
+        assert_eq!(slow(&first), None);
+        assert_eq!(
+            slow(&gate("/disk-slow-once")),
+            None,
+            "asked again at once, it is refused: the first look is still out"
+        );
+        assert_eq!(looks.load(Ordering::SeqCst), 1);
+        assert!(first.local_disks_are_back(Duration::from_secs(10)));
+
+        looks.store(0, Ordering::SeqCst);
+        let mut kept = gate("/disk-slow-once");
+        let until = Instant::now() + Duration::from_secs(10);
+        let said = kept.asked_again(until, || gate("/disk-slow-once"), slow);
+        assert_eq!(said, Some("there"));
+        assert_eq!(slow(&kept), Some("there"), "the gate kept is the fresh one");
+        assert!(!kept.local_disks_are_back(Duration::ZERO), "all answered");
+
+        let (release, held) = channel::<()>();
+        let held = Arc::new(Mutex::new(held));
+        let mut stays = gate("/disk-stays-silent");
+        let started = Instant::now();
+        let said = stays.asked_again(
+            started + Duration::from_millis(400),
+            || gate("/disk-stays-silent"),
+            |gate| {
+                let held = Arc::clone(&held);
+                gate.ask(Path::new("/disk-stays-silent/games"), move || {
+                    let _ = held.lock().unwrap().recv();
+                })
+            },
+        );
+        assert_eq!(said, None);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        drop(release);
     }
 
     /// The scope: looks go through the check's gate inside it, directly
@@ -1276,10 +1691,11 @@ mod tests {
         assert_eq!(gate.ask(file, || 4), Some(4));
     }
 
-    /// Review R3: a local disk that is asleep gets time to spin up on its
-    /// first look; after that the usual time.
+    /// Review R3, and a library called disconnected because one later look at
+    /// its busy disk took 3 s: a local disk gets the longer time for every
+    /// look. One that does not answer in that time either is given up.
     #[test]
-    fn a_sleeping_local_disk_gets_time_to_spin_up_once() {
+    fn a_sleeping_or_busy_local_disk_is_not_called_silent() {
         let table =
             "1 1 8:1 / / rw - ext4 /dev/a rw\n2 1 8:33 / /disk-sleepy rw - ext4 /dev/c rw\n";
         let gate = PathGate::with(
@@ -1287,18 +1703,23 @@ mod tests {
             Duration::from_millis(100),
             NO_TOTAL,
         )
+        .with_local_wait(Duration::from_millis(1500))
         .bounding_local_except(None);
         let file = Path::new("/disk-sleepy/saves");
+        for look in ["asleep", "busy later"] {
+            assert_eq!(
+                gate.ask(file, || std::thread::sleep(Duration::from_millis(400))),
+                Some(()),
+                "{look}"
+            );
+        }
+        let (release, held) = std::sync::mpsc::channel::<()>();
         assert_eq!(
-            gate.ask(file, || std::thread::sleep(Duration::from_millis(400))),
-            Some(()),
-            "first look: spin-up time"
-        );
-        assert_eq!(
-            gate.ask(file, || std::thread::sleep(Duration::from_millis(400))),
+            gate.ask(file, move || held.recv().is_ok()),
             None,
-            "then the usual time"
+            "a disk that never answers is given up"
         );
+        drop(release);
     }
 
     /// Review R4: the mount is chosen by where a path really is. A folder on

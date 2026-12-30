@@ -685,9 +685,16 @@ mod tests {
     fn a_launch_on_storage_known_not_to_answer_is_refused_and_starts_no_reader() {
         let watch = remote_watch();
         let game = Path::new("/remote/games/stalled.d64");
-        watch.note_probe(game, &answer(Availability::Unavailable));
+        watch.note_probe(game, &answer(Availability::TimedOut));
         let refused = before_launch_on(&watch, game).unwrap_err();
-        assert!(refused.starts_with("Not available right now."), "{refused}");
+        assert!(
+            refused.starts_with("Check timed out, retrying."),
+            "{refused}"
+        );
+        assert!(
+            refused.contains("does not mean the file is missing"),
+            "{refused}"
+        );
         assert_eq!(watch.readers(), 0);
         // Still refused, and still nothing started, however often pressed.
         for _ in 0..5 {

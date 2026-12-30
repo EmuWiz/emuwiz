@@ -134,6 +134,8 @@ const CONTENT_FORMATS: &[ContentFormat] = &[
     // `wiiu_disc` inspector decides whether a file is actually a valid disc.
     cf("wud", ContentKind::DiscImage),
     cf("wux", ContentKind::DiscImage),
+    // Cemu's one-file Wii U format. Its contents are not looked into.
+    cf("wua", ContentKind::DiscImage),
     cf("ciso", ContentKind::DiscImage),
     cf("chd", ContentKind::DiscImage),
     // PSP/PS1 EBOOT.PBP is a bounded container; its platform and exact

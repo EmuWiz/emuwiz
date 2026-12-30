@@ -5,6 +5,7 @@
 use archivefs_core::dat::rom_organisation::name_sources::{
     CandidateName, CandidateStatus, NameSource, RuleRow,
 };
+use archivefs_core::plain_reason::{Reason, ReasonAction};
 use archivefs_core::platform::display_name_for;
 use eframe::egui;
 
@@ -36,6 +37,8 @@ struct RowAsks {
     edit_title: Option<(std::path::PathBuf, String)>,
     suggestion: Option<super::suggestions::SuggestionAsk>,
     system: Option<super::other_system::SystemAsk>,
+    /// A button under the reason a game was not renamed.
+    reason: Option<(std::path::PathBuf, ReasonAction)>,
 }
 
 fn setup_id() -> egui::Id {
@@ -1147,6 +1150,18 @@ fn table(
     if let Some(ask) = asks.system.take() {
         state.system_asked = Some(ask);
     }
+    if let Some((path, action)) = asks.reason.take() {
+        use super::why_not_ready::WhyAction;
+        match action {
+            ReasonAction::LookAgain => actions.rechoose = true,
+            ReasonAction::ScanFolder | ReasonAction::ReviewFolders => {
+                state.why_asked = Some(WhyAction::Folders);
+            }
+            ReasonAction::ReviewMissing => state.why_asked = Some(WhyAction::CleanUp),
+            ReasonAction::RecheckGame => state.why_asked = Some(WhyAction::Check(vec![path])),
+            ReasonAction::ChooseAnotherName => state.open = Some(path),
+        }
+    }
     if let Some(edit) = asks.edit_title.take() {
         state.titles.editing = Some(edit);
     }
@@ -1455,7 +1470,9 @@ fn row(
     let title = super::titles::new_title(row, state.effective_kind(), &state.titles);
     let new_name = |ui: &mut egui::Ui, asks: &mut RowAsks| {
         if !collection {
-            proposed_name(ui, row, keep_title, checked);
+            if let Some(action) = proposed_name(ui, row, keep_title, checked) {
+                asks.reason = Some((row.source.clone(), action));
+            }
             if super::titles::offer_own_title(ui, row, title.as_ref(), not_in_any_list) {
                 let text = title.as_ref().map_or(row.title.as_str(), |new| new.text());
                 asks.edit_title = Some((row.source.clone(), text.to_owned()));
@@ -1734,7 +1751,12 @@ fn one_line(row: &RuleRow, keep_title: bool) -> bool {
     }
 }
 
-fn proposed_name(ui: &mut egui::Ui, row: &RuleRow, keep_title: bool, checked: Option<&str>) {
+fn proposed_name(
+    ui: &mut egui::Ui,
+    row: &RuleRow,
+    keep_title: bool,
+    checked: Option<&str>,
+) -> Option<ReasonAction> {
     match &row.preview {
         Ok(preview) => {
             ui.add(
@@ -1783,13 +1805,8 @@ fn proposed_name(ui: &mut egui::Ui, row: &RuleRow, keep_title: bool, checked: Op
                     "Not renamed: not checked against a catalogue yet".to_string(),
                     Some(why.to_string()),
                 )
-            } else if kept_by_missing_entry(why) {
-                (
-                    RENAMED_OUTSIDE_LINE.to_string(),
-                    Some(format!("{RENAMED_OUTSIDE_FULL} ({why})")),
-                )
             } else {
-                (format!("Not renamed: {why}"), None)
+                return not_renamed(ui, why);
             };
             let response = ui.add(
                 egui::Label::new(
@@ -1804,17 +1821,59 @@ fn proposed_name(ui: &mut egui::Ui, row: &RuleRow, keep_title: bool, checked: Op
             }
         }
     }
+    None
 }
 
-/// The refusal that says the name's place is held by a missing library entry:
-/// the game's file was renamed or moved outside EmuWiz.
-fn kept_by_missing_entry(why: &str) -> bool {
-    why.contains("keeps a missing entry")
+/// The button for what a reason says can be done.
+fn action_words(action: ReasonAction) -> &'static str {
+    match action {
+        ReasonAction::LookAgain => "Look again",
+        ReasonAction::ScanFolder => "Scan its folder",
+        ReasonAction::ReviewFolders => "Open Game folders",
+        ReasonAction::ReviewMissing => "See missing games",
+        ReasonAction::RecheckGame => "Check this game again",
+        ReasonAction::ChooseAnotherName => "Choose another name",
+    }
 }
 
-const RENAMED_OUTSIDE_LINE: &str =
-    "Not renamed: this game's file was renamed outside EmuWiz; its old entry is kept";
-const RENAMED_OUTSIDE_FULL: &str = "The library still holds the game's old entry, with anything saved for it, so no other game can take its place. Scan the game folder again: when it is certain the file is the same game, EmuWiz connects it to the old entry. Nothing was changed.";
+/// Why this game is not renamed, that nothing was changed, what can be done,
+/// and the developer's words folded away.
+fn not_renamed(ui: &mut egui::Ui, why: &str) -> Option<ReasonAction> {
+    let reason = Reason::read(why);
+    let mut text = format!("Not renamed: {}", reason.said);
+    if !text.to_lowercase().contains("nothing was changed") {
+        if !text.ends_with(['.', '!', '?']) {
+            text.push('.');
+        }
+        text.push_str(" Nothing was changed.");
+    }
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(text)
+                .size(page_kit::SMALL)
+                .color(blue::WARN),
+        )
+        .wrap(),
+    );
+    let mut asked = None;
+    if !reason.actions.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            for action in &reason.actions {
+                if ui.button(action_words(*action)).clicked() {
+                    asked = Some(*action);
+                }
+            }
+        });
+    }
+    if let Some(technical) = &reason.technical {
+        egui::CollapsingHeader::new("Technical details")
+            .id_salt("why-not-renamed")
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new(technical).size(page_kit::SMALL));
+            });
+    }
+    asked
+}
 
 fn offer(ui: &mut egui::Ui, row: &RuleRow, candidate: &CandidateName, asks: &mut RowAsks) {
     if candidate.status == CandidateStatus::RecheckRequired {
@@ -2012,16 +2071,48 @@ mod explain_tests {
 }
 
 #[cfg(test)]
-mod renamed_outside_tests {
+mod reason_tests {
     use super::*;
+    use archivefs_core::plain_reason::Refusal;
+
+    fn shown(why: &str) -> String {
+        let mut text = String::new();
+        let output = egui::Context::default().run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                not_renamed(ui, why);
+            });
+        });
+        for shape in &output.shapes {
+            if let egui::Shape::Text(shape) = &shape.shape {
+                text.push_str(shape.galley.text());
+                text.push('\n');
+            }
+        }
+        text
+    }
 
     #[test]
-    fn the_missing_entry_refusal_gets_its_own_plain_line() {
-        let why = "catalogue absolute path collision: no file is recorded at /x/A.gg now, but the library keeps a missing entry (id 3) for it, so no other game can take that place.";
-        assert!(kept_by_missing_entry(why));
-        assert!(!kept_by_missing_entry("catalogue absolute path collision"));
-        assert!(RENAMED_OUTSIDE_LINE.contains("renamed outside EmuWiz"));
-        assert!(!RENAMED_OUTSIDE_LINE.contains("Choose another"));
+    fn every_library_refusal_shows_plain_words_buttons_and_a_closed_fold() {
+        for refusal in Refusal::ALL {
+            let text = shown(&refusal.say("catalogue association changed"));
+            let words = text.replace('\n', " ");
+            assert!(words.contains(refusal.what()), "{text}");
+            assert!(words.contains(refusal.why()), "{text}");
+            assert!(words.contains("Nothing was changed."), "{text}");
+            assert!(words.contains("Technical details"), "{text}");
+            for action in refusal.actions() {
+                assert!(words.contains(action_words(*action)), "{text}");
+            }
+            assert!(!words.contains("association"), "closed until asked: {text}");
+            assert!(!words.contains("[reason:"), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_older_reason_keeps_its_words_and_says_nothing_was_changed_once() {
+        let text = shown("The folder already has that name. Nothing was changed.");
+        assert_eq!(text.matches("Nothing was changed").count(), 1, "{text}");
+        assert!(!text.contains("Technical details"), "{text}");
     }
 }
 

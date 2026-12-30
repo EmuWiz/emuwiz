@@ -138,6 +138,15 @@ impl ArchiveMounts {
             .any(|mount| path.starts_with(&mount.point))
     }
 
+    /// Whether `path` is inside an archive mount whose archives are on this
+    /// computer's own disks, answering or not: when it is slow, the drive
+    /// under it is busy; it is not remote storage. No probe needed.
+    pub fn local(&self, path: &Path) -> bool {
+        self.mounts
+            .iter()
+            .any(|mount| path.starts_with(&mount.point) && mount.local_backing)
+    }
+
     /// Whether background identification may read `path`: inside an archive
     /// mount whose archives are on local storage, and the mount answered its
     /// quick look. Call [`Self::probe`] first.
@@ -145,6 +154,24 @@ impl ArchiveMounts {
         self.mounts.iter().any(|mount| {
             path.starts_with(&mount.point) && mount.local_backing && mount.responsive == Some(true)
         })
+    }
+
+    /// The mount points [`Self::readable`] answers yes for.
+    pub fn readable_points(&self) -> impl Iterator<Item = &Path> {
+        self.mounts
+            .iter()
+            .filter(|mount| mount.local_backing && mount.responsive == Some(true))
+            .map(|mount| mount.point.as_path())
+    }
+
+    /// Whether the archive mount holding `path` answered its quick look
+    /// (`None`: not in an archive mount, or not looked at yet).
+    pub fn answered(&self, path: &Path) -> Option<bool> {
+        self.mounts
+            .iter()
+            .filter(|mount| path.starts_with(&mount.point))
+            .max_by_key(|mount| mount.point.as_os_str().len())
+            .and_then(|mount| mount.responsive)
     }
 
     pub fn is_empty(&self) -> bool {

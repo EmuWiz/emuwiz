@@ -84,6 +84,9 @@ mod discovery_import;
 mod installed_games;
 mod unfinished_backups;
 pub use unfinished_backups::remove_unfinished_library_backups;
+mod arrivals;
+mod cd32_installs;
+mod disc_layout;
 mod library_platforms;
 pub mod library_titles;
 mod new_folder;
@@ -116,6 +119,7 @@ mod checks_follow_drive;
 #[path = "database/checks_follow_drive_tests.rs"]
 mod checks_follow_drive_tests;
 mod nested_scan;
+pub use arrivals::{Arrived, list_arrivals_at, list_arrivals_at_start};
 pub use installed_games::{
     INSTALLED_GAME_ARCHIVE_KIND, INSTALLED_GAME_PLATFORM_SOURCE, INSTALLED_GAMES_SOURCE_ROLE,
     InstalledCheck, InstalledGameRow, InstalledInventory, InstalledSyncOutcome,
@@ -137,13 +141,18 @@ mod chd_redump_tests;
 mod cue_bin_tests;
 mod dat_current;
 mod dat_relink;
-pub use dat_relink::{InstalledList, RelinkReport};
+#[cfg(test)]
+pub(crate) use dat_relink::ListedEntry;
+pub use dat_relink::{GoneResult, InstalledList, RelinkReport};
 #[cfg(test)]
 #[path = "database/dat_relink_tests.rs"]
 mod dat_relink_tests;
 mod member_key;
 pub use member_key::{MemberKeyEvidence, MemberKeyScope, StoredMemberKey, member_key_from_saved};
 mod dat_inventory;
+#[cfg(test)]
+#[path = "database/dat_inventory_busy_tests.rs"]
+mod dat_inventory_busy_tests;
 #[cfg(test)]
 #[path = "database/disc_sheet_tests.rs"]
 pub(crate) mod disc_sheet_tests;
@@ -451,6 +460,9 @@ pub(crate) fn migration_versions_for_tests() -> Vec<i64> {
         .map(|migration| migration.version)
         .collect()
 }
+
+/// Records enriched from RomM between two commits.
+const ROMM_ENRICHMENT_BATCH: usize = 1000;
 
 const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -4587,7 +4599,8 @@ pub struct ScanPersistSummary {
     /// untouched by this run (see [`scan_and_persist`]).
     pub folder_errors: Vec<(PathBuf, String)>,
     /// Games listed by this scan that were gone when their folder was saved
-    /// (renamed or moved meanwhile): left as they were, everything else of
+    /// (renamed or moved meanwhile), or still being written (a download that
+    /// is not finished): left as they were, everything else of
     /// their folder saved, and nothing of that folder marked missing this
     /// time. A further scan picks them up. Never persisted.
     pub changed_during_scan: Vec<PathBuf>,
@@ -5384,6 +5397,10 @@ pub const VERIFIED_DAT_PLATFORM_SOURCE: &str = "verified_dat";
 pub const DAT_ROMM_AGREEMENT_SOURCE: &str = "verified_dat+romm";
 /// Bounded structural evidence from a member of an archive, never a game or DAT match.
 pub const ARCHIVE_MEMBER_PLATFORM_SOURCE: &str = "archive_member_structure";
+/// The console a disc image inside a ZIP is laid out for
+/// ([`crate::zipped_disc`]). It corrects a folder, also one the person
+/// confirmed, never their choice for the game itself. Not verified identity.
+pub const DISC_LAYOUT_PLATFORM_SOURCE: &str = "disc_image_layout";
 
 /// Relative strength of a `platform_assignments.source` value, used by
 /// [`Database::assign_platform`] to decide whether a new assignment may
@@ -5425,7 +5442,7 @@ fn provenance_priority(source: &str) -> u8 {
         ARCHIVE_MEMBER_PLATFORM_SOURCE => 3,
         SOURCE_PLATFORM_ASSIGNMENT_SOURCE => 4,
         CONFIRMED_FOLDER_SOURCE => 5,
-        "header_identity" => 6,
+        "header_identity" | DISC_LAYOUT_PLATFORM_SOURCE => 6,
         ROMM_PLATFORM_SOURCE => 7,
         VERIFIED_DAT_PLATFORM_SOURCE | DAT_ROMM_AGREEMENT_SOURCE => 8,
         MANUAL_PLATFORM_SOURCE => 9,
@@ -6124,6 +6141,7 @@ impl PlatformProvenanceClass {
             | "registry_detector"
             | "heuristic-path-detector"
             | ARCHIVE_MEMBER_PLATFORM_SOURCE
+            | DISC_LAYOUT_PLATFORM_SOURCE
             | ROMM_PLATFORM_SOURCE => Self::Inferred,
             "header_identity" => Self::Header,
             VERIFIED_DAT_PLATFORM_SOURCE | DAT_ROMM_AGREEMENT_SOURCE => Self::Verified,
@@ -6222,6 +6240,7 @@ pub fn platform_source_words(source: &str) -> &'static str {
         ROMM_PLATFORM_SOURCE => "from RomM earlier",
         VERIFIED_DAT_PLATFORM_SOURCE | DAT_ROMM_AGREEMENT_SOURCE => "a verified DAT match",
         "header_identity" => "from the game's header",
+        DISC_LAYOUT_PLATFORM_SOURCE => "from the layout of its disc image",
         "folder_alias" => "from its folder",
         FOLDER_NAME_AUTO_SOURCE => "from the folder's name",
         _ => "found by EmuWiz",
@@ -7320,10 +7339,44 @@ impl Database {
         cache: &crate::identity_source::cache::IdentityCache,
         generation: u64,
     ) -> Result<PlatformIdentityEnrichmentSummary> {
+        // Writes go in batches of ROMM_ENRICHMENT_BATCH records, each batch one
+        // commit, instead of one commit per changed record. A batch is small
+        // enough that the window's own writes are never kept waiting for long,
+        // and every record's change stands alone, so a stop between batches
+        // leaves nothing half done.
+        self.connection
+            .execute_batch("SAVEPOINT archivefs_romm_enrichment")
+            .map_err(|error| db_error("failed to start the RomM enrichment batch", error))?;
+        let result = self.enrich_platforms_from_romm_records(cache, generation);
+        let end = if result.is_ok() {
+            "RELEASE SAVEPOINT archivefs_romm_enrichment"
+        } else {
+            "ROLLBACK TO SAVEPOINT archivefs_romm_enrichment; \
+             RELEASE SAVEPOINT archivefs_romm_enrichment"
+        };
+        self.connection
+            .execute_batch(end)
+            .map_err(|error| db_error("failed to finish the RomM enrichment batch", error))?;
+        result
+    }
+
+    fn enrich_platforms_from_romm_records(
+        &mut self,
+        cache: &crate::identity_source::cache::IdentityCache,
+        generation: u64,
+    ) -> Result<PlatformIdentityEnrichmentSummary> {
         let mut summary = PlatformIdentityEnrichmentSummary::default();
         // Enrichment never adds or moves archives, so one read serves the run.
         let archives = self.archive_path_lookup()?;
-        for record in &cache.records {
+        for (index, record) in cache.records.iter().enumerate() {
+            if index > 0 && index % ROMM_ENRICHMENT_BATCH == 0 {
+                self.connection
+                    .execute_batch(
+                        "RELEASE SAVEPOINT archivefs_romm_enrichment; \
+                         SAVEPOINT archivefs_romm_enrichment",
+                    )
+                    .map_err(|error| db_error("failed to commit a RomM enrichment batch", error))?;
+            }
             let Some(provider) =
                 crate::platform::identity::PlatformIdentityEvidence::from_romm(record, generation)
             else {
@@ -8066,6 +8119,63 @@ impl Database {
             .into_iter()
             .map(|bytes| PathBuf::from(std::ffi::OsString::from_vec(bytes)))
             .collect())
+    }
+
+    /// Every present library file as `(file name bytes, row id)`, read in ONE
+    /// pass, for a run that asks [`Self::present_archive_paths_named_after`]
+    /// for many stems (`file_name_cached` has no index, so each such question
+    /// scans the whole table). Same rows as that query: present files only,
+    /// the name taken as bytes. Read-only.
+    pub fn present_archive_names(&self) -> Result<Vec<(Vec<u8>, i64)>> {
+        let mut stmt = self
+            .connection
+            .prepare(
+                "SELECT CAST(file_name_cached AS BLOB), id FROM archives \
+                 WHERE last_verified_missing_at IS NULL AND file_name_cached IS NOT NULL",
+            )
+            .map_err(|error| db_error("failed to prepare the present file names", error))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|error| db_error("failed to list the present file names", error))?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(|error| db_error("failed to read the present file names", error))?;
+        Ok(rows)
+    }
+
+    /// The file name now held for archive `id` when it is present, else `None`
+    /// (same test as [`Self::present_archive_names`]).
+    pub fn present_archive_name_of(&self, id: i64) -> Result<Option<Vec<u8>>> {
+        self.connection
+            .query_row(
+                "SELECT CAST(file_name_cached AS BLOB) FROM archives WHERE id = ?1 \
+                 AND last_verified_missing_at IS NULL AND file_name_cached IS NOT NULL",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| db_error("failed to read a present file name", error))
+    }
+
+    /// The paths of the archives `ids` (in that order), those that are present.
+    pub fn present_archive_paths_of(&self, ids: &[i64]) -> Result<Vec<PathBuf>> {
+        let mut stmt = self
+            .connection
+            .prepare(
+                "SELECT absolute_path_cached FROM archives WHERE id = ?1 \
+                 AND last_verified_missing_at IS NULL",
+            )
+            .map_err(|error| db_error("failed to prepare the path lookup by id", error))?;
+        let mut paths = Vec::with_capacity(ids.len());
+        for id in ids {
+            let found: Option<Vec<u8>> =
+                stmt.query_row(params![id], |row| row.get(0))
+                    .optional()
+                    .map_err(|error| db_error("failed to read a path by id", error))?;
+            if let Some(bytes) = found {
+                paths.push(PathBuf::from(std::ffi::OsString::from_vec(bytes)));
+            }
+        }
+        Ok(paths)
     }
 
     /// Looks up the current `archives.id` for the archive whose
@@ -14149,8 +14259,8 @@ fn evict_scummvm_discovery_entry(
     }
 }
 
-/// How many listed games of a folder may disappear during its scan and be
-/// set aside (renamed or moved meanwhile) before the folder is refused whole:
+/// How many listed games of a folder may disappear or still be written during
+/// its scan and be set aside (renamed, moved, downloading) before the folder is refused whole:
 /// 1% of its games, at least 3 and at most 25. A source or drive going away
 /// shows as many more, or fails the root check before.
 pub(crate) fn changed_during_scan_allowed(listed: usize) -> usize {
@@ -14246,7 +14356,7 @@ fn persist_one_folder(
                 .into(),
             ));
         }
-        crate::revalidate_archive_within(
+        let recheck = crate::recheck_archive_within(
             archive,
             owner.map(|owner| {
                 (
@@ -14257,6 +14367,17 @@ fn persist_one_folder(
                 )
             }),
         )?;
+        if recheck == crate::ArchiveRecheck::StillWritten {
+            // A download or copy still running must not cost the folder: that
+            // one file waits for a later scan, like a game renamed meanwhile.
+            if changed_during_scan.len() < changed_during_scan_allowed(archives.len()) {
+                changed_during_scan.push(archive.path.clone());
+                continue;
+            }
+            return Err(ArchiveFsError::Database(
+                "more games were still being written while this folder was scanned than a few downloads explain. Nothing of this folder was saved: scan it again when the copying or downloading is finished".into(),
+            ));
+        }
         let outcome = database.upsert_archive(folder.id, &folder.path, archive)?;
         let incomplete = !archive.identity.inspection_problems.is_empty();
         database.set_inspection_retry_mark(outcome.archive_id, incomplete)?;
@@ -14654,6 +14775,14 @@ fn assign_platform_for_scanned_archive(
         }
         None => None,
     };
+    // An Xbox folder can hold Xbox 360 discs: the image in the ZIP says so.
+    // What the game's own header says is never set aside for it.
+    if complete && !header_identity && archive.kind == ArchiveKind::Zip {
+        let from_folder = archive.identity.platform.as_deref() == Some(crate::XBOX_PLATFORM);
+        if database.file_by_disc_layout(archive_id, &archive.path, from_folder)? {
+            return Ok(());
+        }
+    }
     let folder_named =
         archive.identity.platform_provenance == Some(PlatformProvenance::FolderAlias);
     // A folder name never outranks ROMs that are plainly for the other one of
@@ -19284,6 +19413,69 @@ mod tests {
                 .is_some()
         );
         assert!(rows.iter().any(|row| row.absolute_path == new));
+    }
+
+    /// A download that is still running when the folder is scanned: that file
+    /// waits, every other game of the folder is saved, nothing is marked
+    /// missing, and the scan after the download lists the finished file.
+    #[test]
+    fn a_file_still_being_downloaded_does_not_cost_the_folder() {
+        let (source, config, mut database) = library_of("scan-download-midway", 10);
+        let fresh = write_archive_file(&source, "games/arriving.zip", b"first part");
+        let known = source.join("games/game 5.zip");
+        let growing = [fresh.clone(), known.clone()];
+        let summary = rescan_with(&mut database, &config, move || {
+            for path in &growing {
+                use std::io::Write as _;
+                let mut file = fs::OpenOptions::new().append(true).open(path).unwrap();
+                file.write_all(b", second part").unwrap();
+            }
+        });
+        assert!(
+            summary.folder_errors.is_empty(),
+            "{:?}",
+            summary.folder_errors
+        );
+        let mut waiting = summary.changed_during_scan.clone();
+        waiting.sort();
+        assert_eq!(waiting, vec![fresh.clone(), known]);
+        assert_eq!(summary.counts.archives_missing, 0);
+        let rows = database.load_archives().unwrap();
+        assert!(rows.iter().all(|row| row.absolute_path != fresh));
+        assert_eq!(
+            find_archive(&rows, "games/game 5.zip").size_bytes,
+            Some(8),
+            "left as it was"
+        );
+        assert_eq!(
+            find_archive(&rows, "games/game 0.zip").size_bytes,
+            Some(16),
+            "the finished games were saved"
+        );
+        let next = scan_and_persist(&mut database, &config, "next-scan").unwrap();
+        assert!(next.changed_during_scan.is_empty());
+        let rows = database.load_archives().unwrap();
+        assert_eq!(
+            find_archive(&rows, "games/arriving.zip").size_bytes,
+            Some(23)
+        );
+    }
+
+    /// Another file put in a game's place is not a download still running:
+    /// the folder is refused whole, as before.
+    #[test]
+    fn a_file_replaced_while_its_folder_is_scanned_is_not_taken_for_a_download() {
+        let (source, config, mut database) = library_of("scan-file-replaced", 10);
+        let game = source.join("games/game 5.zip");
+        let before = database.load_archives().unwrap();
+        let summary = rescan_with(&mut database, &config, move || {
+            let other = game.with_extension("new");
+            fs::write(&other, b"another file altogether").unwrap();
+            fs::rename(&other, &game).unwrap();
+        });
+        assert_eq!(summary.folder_errors.len(), 1);
+        assert!(summary.changed_during_scan.is_empty());
+        assert_eq!(database.load_archives().unwrap(), before, "nothing saved");
     }
 
     /// Storage going away is not a few renames: more games gone than the
@@ -24533,6 +24725,30 @@ echo "$out"
         }
     }
 
+    /// More records than one batch commits: every one is still counted, and the
+    /// archive ends up with exactly one platform row.
+    #[test]
+    fn romm_enrichment_across_several_batches_counts_every_record_once() {
+        let (root, mut database, archive_id) = unknown_archive_database("romm-batches");
+        let archive = load_archive(&database, archive_id);
+        let mut cache = romm_cache_for(&archive, "PSP");
+        let record = cache.records[0].clone();
+        cache.records = (0..(2 * ROMM_ENRICHMENT_BATCH + 50))
+            .map(|_| record.clone())
+            .collect();
+        let summary = database
+            .enrich_platforms_from_romm_cache(&cache, 10)
+            .unwrap();
+        assert_eq!(summary.evidence_considered, cache.records.len());
+        assert_eq!(summary.applied + summary.unchanged, cache.records.len());
+        assert_eq!(platform_rows(&database, archive_id), 1);
+        assert_eq!(
+            load_archive(&database, archive_id).platform.as_deref(),
+            Some("PSP")
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
     #[test]
     fn romm_disagreeing_with_a_folder_platform_is_only_a_suggestion() {
         let (root, mut database, archive_id) = unknown_archive_database("romm-suggests");
@@ -26199,6 +26415,211 @@ echo "$out"
         let summary = scan_and_persist(&mut database, &config, "initial").unwrap();
 
         assert_eq!(summary.ingestion_stats.amiga_images, 1);
+    }
+
+    /// An Xbox 360 disc in an Xbox folder is filed by its disc image: by a
+    /// scan, and for a game listed before, without one. The original Xbox disc
+    /// beside it and a system chosen for one game are never changed.
+    #[test]
+    fn an_xbox_360_disc_in_an_xbox_folder_is_filed_by_its_disc_image() {
+        use crate::zipped_disc::{XboxDisc, xbox_disc_in_zip, zip64_with_one_disc};
+        let root = temp_dir("xbox-360-disc-layout");
+        let source = root.join("games");
+        let folder = source.join("xbox");
+        std::fs::create_dir_all(&folder).unwrap();
+        let x360 = folder.join("Made Up 360 Game.zip");
+        zip64_with_one_disc(&x360, 8_738_846_720);
+        zip64_with_one_disc(&folder.join("Made Up Xbox Game.zip"), 7_825_162_240);
+        zip64_with_one_disc(&folder.join("Made Up Small Disc.zip"), 700_000_000);
+        std::fs::write(folder.join("Cut Off.zip"), b"PK short").unwrap();
+        let config = config_for(&source, &root.join("mount"));
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        scan_and_persist(&mut database, &config, "initial").unwrap();
+        let system = |database: &Database, name: &str| {
+            let row = database.load_archives().unwrap().into_iter();
+            row.filter(|row| row.absolute_path.ends_with(name))
+                .map(|row| (row.id, row.platform.unwrap(), row.platform_source.unwrap()))
+                .next()
+                .unwrap()
+        };
+        let layout = DISC_LAYOUT_PLATFORM_SOURCE;
+        let (id, platform, from) = system(&database, "Made Up 360 Game.zip");
+        assert_eq!((platform.as_str(), from.as_str()), ("Xbox360", layout));
+        let others = [
+            "Made Up Xbox Game.zip",
+            "Made Up Small Disc.zip",
+            "Cut Off.zip",
+        ];
+        for name in others {
+            assert_eq!(system(&database, name).1, "Xbox", "{name}");
+        }
+
+        // As an earlier version left it, with the folder confirmed as Xbox.
+        let as_before = |database: &Database| {
+            database
+                .connection
+                .execute_batch(&format!(
+                    "DELETE FROM platform_assignments WHERE source = '{layout}';
+                     UPDATE platform_assignments SET is_current = 0;
+                     INSERT INTO platform_assignments
+                     (archive_id, platform, source, is_current, assigned_at)
+                     SELECT id, 'Xbox', 'confirmed_folder', 1, '2026-01-01T00:00:00Z'
+                     FROM archives;"
+                ))
+                .unwrap();
+        };
+        as_before(&database);
+        let asked = database.zips_filed_as_xbox_by_folder().unwrap();
+        assert_eq!(asked.len(), 4);
+        let found: Vec<i64> = asked
+            .iter()
+            .filter(|(_, path)| xbox_disc_in_zip(path) == Some(Some(XboxDisc::Xbox360)))
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(found, [id]);
+        assert_eq!(database.file_xbox_360_discs(&found).unwrap(), 1);
+        assert_eq!(system(&database, "Made Up 360 Game.zip").1, "Xbox360");
+        for name in others {
+            assert_eq!(system(&database, name).2, "confirmed_folder", "{name}");
+        }
+        assert_eq!(database.file_xbox_360_discs(&found).unwrap(), 0, "once");
+        assert_eq!(database.zips_filed_as_xbox_by_folder().unwrap().len(), 3);
+        // Confirming the folder again leaves it; so does another scan.
+        assert!(matches!(
+            database.confirm_folder_platform(id, "Xbox", false).unwrap(),
+            confirmed_folders::ConfirmOutcome::Conflict { .. }
+        ));
+        scan_and_persist(&mut database, &config, "again").unwrap();
+        assert_eq!(system(&database, "Made Up 360 Game.zip").2, layout);
+
+        // The person's own choice for the game stays.
+        as_before(&database);
+        database.set_manual_platform(id, "Xbox").unwrap();
+        assert_eq!(database.file_xbox_360_discs(&found).unwrap(), 0);
+        scan_and_persist(&mut database, &config, "chosen").unwrap();
+        assert_eq!(system(&database, "Made Up 360 Game.zip").2, "manual");
+        database.clear_manual_platform(id).unwrap();
+
+        // Another disc under the same name: the old answer is withdrawn.
+        zip64_with_one_disc(&x360, 7_825_162_240);
+        let file = std::fs::File::options().write(true).open(&x360).unwrap();
+        file.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+        scan_and_persist(&mut database, &config, "replaced").unwrap();
+        assert_eq!(system(&database, "Made Up 360 Game.zip").1, "Xbox");
+
+        // What the game's own header says is never set aside for the layout.
+        zip64_with_one_disc(&x360, 8_738_846_720);
+        let folders = database
+            .register_source_folders(std::slice::from_ref(&source))
+            .unwrap();
+        let mut archive = crate::ArchiveScanner::new(&config)
+            .scan_archives_with_summary()
+            .unwrap()
+            .archives
+            .into_iter()
+            .find(|archive| archive.path == x360)
+            .unwrap();
+        assign_platform_for_scanned_archive(&mut database, &folders[0], &archive, id, true)
+            .unwrap();
+        assert_eq!(system(&database, "Made Up 360 Game.zip").2, layout);
+        let from_folder = archive.identity.platform_provenance;
+        archive.identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
+        assign_platform_for_scanned_archive(&mut database, &folders[0], &archive, id, true)
+            .unwrap();
+        let (_, platform, from) = system(&database, "Made Up 360 Game.zip");
+        assert_eq!(
+            (platform.as_str(), from.as_str()),
+            ("Xbox", "header_identity")
+        );
+
+        // A withdrawn answer leaves no row behind: clearing the person's own
+        // choice restores the newest automatic row, and must not find it.
+        archive.identity.platform_provenance = from_folder;
+        assign_platform_for_scanned_archive(&mut database, &folders[0], &archive, id, true)
+            .unwrap();
+        assert_eq!(system(&database, "Made Up 360 Game.zip").2, layout);
+        database.set_manual_platform(id, "Xbox").unwrap();
+        zip64_with_one_disc(&x360, 7_825_162_240);
+        assign_platform_for_scanned_archive(&mut database, &folders[0], &archive, id, true)
+            .unwrap();
+        database.clear_manual_platform(id).unwrap();
+        assert_eq!(system(&database, "Made Up 360 Game.zip").1, "Xbox");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A CD32 game installed on a hard-disk image counts as a CD32 game only
+    /// when its folder and its own name both say so; a row an earlier version
+    /// listed as Amiga is put right by the next ordinary scan.
+    #[test]
+    fn a_cd32_install_on_a_hard_disk_image_is_listed_as_cd32() {
+        let root = temp_dir("ingestion-cd32-hdf");
+        let source = root.join("games");
+        let image = minimal_amiga_hdf();
+        write_archive_file(&source, "amiga-cd32/Example_v1.0_CD32.hdf", &image);
+        write_archive_file(&source, "amiga-cd32/Example_v1.1_CD32_NoVoice.hdf", &image);
+        write_archive_file(&source, "amiga-cd32/Workbench.hdf", &image);
+        write_archive_file(&source, "amiga/Other_v1.0_CD32.hdf", &image);
+        write_archive_file(&source, "amiga-cd32/Damaged_v1.0_CD32.hdf", b"no disk");
+        let config = config_for(&source, &root.join("mount"));
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        scan_and_persist(&mut database, &config, "initial").unwrap();
+        let listed = |database: &Database| -> std::collections::BTreeMap<String, Option<String>> {
+            database
+                .load_archives()
+                .unwrap()
+                .into_iter()
+                .map(|row| {
+                    let name = row.absolute_path.strip_prefix(&source).unwrap();
+                    (name.to_string_lossy().into_owned(), row.platform)
+                })
+                .collect()
+        };
+        let expected: std::collections::BTreeMap<String, Option<String>> = [
+            ("amiga-cd32/Example_v1.0_CD32.hdf", "AmigaCD32"),
+            ("amiga-cd32/Example_v1.1_CD32_NoVoice.hdf", "AmigaCD32"),
+            ("amiga-cd32/Workbench.hdf", "Amiga"),
+            ("amiga/Other_v1.0_CD32.hdf", "Amiga"),
+        ]
+        .into_iter()
+        .map(|(name, system)| (name.to_string(), Some(system.to_string())))
+        .collect();
+        assert_eq!(listed(&database), expected);
+
+        // As an earlier version left it: the file has not changed since.
+        let id = database
+            .load_archives()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.absolute_path.ends_with("Example_v1.0_CD32.hdf"))
+            .unwrap()
+            .id;
+        database
+            .assign_platform(id, Some("Amiga"), "header_identity")
+            .unwrap();
+        assert_ne!(listed(&database), expected);
+        scan_and_persist(&mut database, &config, "again").unwrap();
+        assert_eq!(listed(&database), expected);
+
+        // The same without a search, and with the game files out of reach:
+        // the records alone are enough, and it is done once.
+        database
+            .assign_platform(id, Some("Amiga"), "header_identity")
+            .unwrap();
+        let away = root.join("away");
+        std::fs::rename(&source, &away).unwrap();
+        assert_eq!(database.file_cd32_installs().unwrap(), 1);
+        assert_eq!(listed(&database), expected);
+        assert_eq!(database.file_cd32_installs().unwrap(), 0);
+        std::fs::rename(&away, &source).unwrap();
+        assert_eq!(listed(&database), expected);
+        database.set_manual_platform(id, "Amiga").unwrap();
+        assert_eq!(database.file_cd32_installs().unwrap(), 0);
+        scan_and_persist(&mut database, &config, "chosen").unwrap();
+        assert_eq!(
+            listed(&database)["amiga-cd32/Example_v1.0_CD32.hdf"].as_deref(),
+            Some("Amiga")
+        );
     }
 
     /// A scan records the one machine an IPF disk names, over a folder that

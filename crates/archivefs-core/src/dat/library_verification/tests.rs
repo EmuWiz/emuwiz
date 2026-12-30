@@ -3300,3 +3300,91 @@ fn a_set_looked_up_by_id_gets_what_a_full_scan_gets_for_its_rows() {
     assert_eq!(by_id.selected_games, 4);
     assert_eq!(by_id.eligible_games, 1);
 }
+
+/// The owner's cases for an archive that gave no result (2026-12-29), once the
+/// read itself was not the cause: a file cut short, a file damaged inside, a
+/// kind not supported. Each says so in its own words.
+#[test]
+fn an_archive_without_a_result_says_whether_it_is_incomplete_damaged_or_not_supported() {
+    use crate::dat::archive::{
+        ArchiveMemberSourceError as Open, ArchiveMemberStatus, ArchivePassCompletion,
+        ArchivePassStopReason,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let whole = dir.path().join("whole.zip");
+    let bytes = crate::synthetic_media::stored_zip(&[("game.bin", &[7u8; 4096])]);
+    std::fs::write(&whole, &bytes).unwrap();
+    let cut = dir.path().join("cut.zip");
+    std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+    let why = |path: &Path, reason| {
+        let archive = crate::dat::sources::audit_run::DatArchiveAudit {
+            archive_path: path.to_path_buf(),
+            outer_identity: None,
+            format: "zip".into(),
+            total_members: 1,
+            completion: ArchivePassCompletion::Incomplete { reason },
+            members: Vec::new(),
+            combined_identity: None,
+        };
+        archive_not_read(path, &archive)
+    };
+    let opening = |error: Open| ArchivePassStopReason::SourceError {
+        detail: format!("{error:?}"),
+    };
+    let corrupt = || {
+        opening(Open::Corrupt {
+            detail: "could not find the end of the central directory".into(),
+        })
+    };
+    // Cut short: told by the file itself, whatever the reader called it.
+    assert_eq!(why(&cut, corrupt()), INCOMPLETE_DOWNLOAD);
+    // Its directory is whole, but the reader found it damaged.
+    assert_eq!(why(&whole, corrupt()), DAMAGED_ARCHIVE);
+    assert_eq!(
+        why(
+            &whole,
+            ArchivePassStopReason::MemberRefused {
+                index: 0,
+                status: ArchiveMemberStatus::Corrupt {
+                    detail: "checksum".into()
+                },
+            }
+        ),
+        DAMAGED_ARCHIVE
+    );
+    // Encrypted or packed in a way EmuWiz does not read.
+    assert_eq!(why(&whole, opening(Open::Encrypted)), UNSUPPORTED_FORMAT);
+    assert_eq!(
+        why(
+            &whole,
+            opening(Open::Unsupported {
+                detail: "a method".into()
+            })
+        ),
+        UNSUPPORTED_FORMAT
+    );
+    assert_eq!(
+        why(
+            &whole,
+            ArchivePassStopReason::MemberRefused {
+                index: 0,
+                status: ArchiveMemberStatus::UnsupportedCodec {
+                    method: "PPMd".into()
+                },
+            }
+        ),
+        UNSUPPORTED_FORMAT
+    );
+    // The four words are plainly different.
+    let all = [
+        INCOMPLETE_DOWNLOAD,
+        DAMAGED_ARCHIVE,
+        UNSUPPORTED_FORMAT,
+        STORAGE_FAILED,
+    ];
+    for (i, one) in all.iter().enumerate() {
+        for other in &all[i + 1..] {
+            assert_ne!(one.split(':').next(), other.split(':').next());
+        }
+    }
+}

@@ -17,10 +17,13 @@
 use std::path::Path;
 
 use super::assets::AssetCache;
+use super::http::UreqEngineTransport;
 use super::keys::{ProviderKey, private_key_path, remove_private_key, store_private_key};
-use super::limiter::{QuotaView, RequestLimiter};
+use super::limiter::{LimitedEngineTransport, Priority, QuotaView, RequestLimiter};
 use super::policy::{ProviderPolicy, load_policy, save_policy};
+use super::provider::ScrapeOutcome;
 use super::provider_status::{ProviderStatus, key_is_set, provider_status};
+use super::providers::{igdb::Igdb, steamgriddb::SteamGridDb};
 use crate::metadata_aggregation::{AssetKind, MetadataField, Provider};
 
 /// What the person types to connect a provider.
@@ -133,6 +136,46 @@ const DESCRIPTIVE: &[MetadataField] = &[
     MetadataField::Genre,
 ];
 
+fn limited(
+    limiter: &RequestLimiter,
+    provider: Provider,
+) -> LimitedEngineTransport<UreqEngineTransport> {
+    LimitedEngineTransport::new(
+        UreqEngineTransport::new(),
+        limiter.clone(),
+        provider,
+        Priority::Foreground,
+    )
+}
+
+fn said(outcome: ScrapeOutcome) -> String {
+    match outcome {
+        ScrapeOutcome::NotConfigured { detail }
+        | ScrapeOutcome::RateLimited { detail, .. }
+        | ScrapeOutcome::Unavailable { detail } => detail,
+        _ => "The provider could not be checked.".to_string(),
+    }
+}
+
+fn test_steamgriddb(engine_root: &Path, limiter: &RequestLimiter) -> Result<String, String> {
+    let transport = limited(limiter, Provider::SteamGridDb);
+    SteamGridDb::new(
+        &transport,
+        load_credential(engine_root, Provider::SteamGridDb),
+    )
+    .check_key()
+    .map(|()| "SteamGridDB accepted the key.".to_string())
+    .map_err(said)
+}
+
+fn test_igdb(engine_root: &Path, limiter: &RequestLimiter) -> Result<String, String> {
+    let transport = limited(limiter, Provider::Igdb);
+    Igdb::new(&transport, load_credential(engine_root, Provider::Igdb))
+        .check_key(super::now_unix())
+        .map(|()| "IGDB accepted the Client ID and Secret.".to_string())
+        .map_err(said)
+}
+
 /// Every provider the Sources & Providers page lists, in no particular order
 /// (the page orders them by the user's priority). Add one entry here to add a
 /// provider to the page.
@@ -199,7 +242,7 @@ pub const REGISTRY: &[ProviderDescriptor] = &[
             AssetKind::Icon,
         ],
         metadata: &[],
-        test_connection: None,
+        test_connection: Some(test_steamgriddb),
     },
     ProviderDescriptor {
         provider: Provider::Igdb,
@@ -210,7 +253,7 @@ pub const REGISTRY: &[ProviderDescriptor] = &[
         sends: Sends::Titles,
         assets: &[AssetKind::CoverFront, AssetKind::Screenshot],
         metadata: DESCRIPTIVE,
-        test_connection: None,
+        test_connection: Some(test_igdb),
     },
     ProviderDescriptor {
         provider: Provider::TheGamesDb,

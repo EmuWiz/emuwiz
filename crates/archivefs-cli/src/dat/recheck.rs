@@ -382,6 +382,9 @@ fn wait_text(wait: &FirstMatchWait) -> String {
         ),
         FirstMatchWait::CatalogueUnusable(why) => format!("the catalogue cannot be used: {why}"),
         FirstMatchWait::FileUnavailable => "file missing or storage not connected".into(),
+        FirstMatchWait::StorageNotAnswering => {
+            "storage did not answer in time; tried again next time".into()
+        }
         FirstMatchWait::RemoteStorage => "skipped, not read: on network or archive-mounted storage (--include-remote, or --game for one)".into(),
     }
 }
@@ -782,6 +785,7 @@ fn run_first_time(
             games: None,
             archive_mounts: false,
             stop: None,
+            sources: None,
         },
     )?;
     if let Some(limit) = limit {

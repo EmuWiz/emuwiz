@@ -315,7 +315,11 @@ fn identity_wording_table_never_overstates_or_mixes_in_requirements() {
         },
     ];
     let settled = [
-        (known(verified(true)), "Verified", Confidence::Verified),
+        (
+            known(verified(true)),
+            "Identified from the file itself",
+            Confidence::Verified,
+        ),
         (known(verified(false)), "Verified", Confidence::Verified),
         (
             DetailIdentity::Checking,
@@ -387,8 +391,11 @@ fn identity_wording_table_never_overstates_or_mixes_in_requirements() {
             assert_eq!(wording.label, label, "{case}");
             assert_eq!(wording.confidence, confidence, "{case}");
             assert_eq!(wording.is_verified(), identity.is_verified(), "{case}");
+            // Catalogue verification reads "Verified"; a file-only identity
+            // is still a settled answer but never wears that word.
             assert_eq!(
-                wording.label.starts_with("Verified"),
+                wording.label.starts_with("Verified")
+                    || wording.label == "Identified from the file itself",
                 wording.is_verified(),
                 "{case}"
             );

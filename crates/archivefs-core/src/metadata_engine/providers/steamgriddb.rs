@@ -133,6 +133,30 @@ fn approved_picture(url: &str) -> bool {
     approved_https_url(url, approved_hosts(Provider::SteamGridDb)).is_ok() && is_still_picture(url)
 }
 
+/// The host of the pictures, when there are pictures and every one of them is
+/// somewhere EmuWiz does not allow. A host name only, never a whole address.
+fn refused_host(pictures: &[Picture]) -> Option<String> {
+    let mut urls = pictures
+        .iter()
+        .filter_map(|picture| picture.url.as_deref())
+        .filter(|url| is_still_picture(url))
+        .peekable();
+    urls.peek()?;
+    let allowed = approved_hosts(Provider::SteamGridDb);
+    let mut refused = None;
+    for url in urls {
+        if approved_https_url(url, allowed).is_ok() {
+            return None;
+        }
+        refused = refused.or_else(|| {
+            url::Url::parse(url)
+                .ok()
+                .and_then(|url| url.host_str().map(|host| host.chars().take(80).collect()))
+        });
+    }
+    refused.or_else(|| Some("an unreadable address".to_string()))
+}
+
 pub struct SteamGridDb<'a> {
     transport: &'a dyn EngineTransport,
     key: Result<ProviderKey, String>,
@@ -250,6 +274,14 @@ impl<'a> SteamGridDb<'a> {
             .get(self.loaded_key()?, &[endpoint, "game", game_id], &FILTERS)?
             .unwrap_or_default();
         pictures.sort_by_key(|picture| picture.rank(kind));
+        if let Some(host) = refused_host(&pictures) {
+            return Err(ScrapeOutcome::Unavailable {
+                detail: format!(
+                    "SteamGridDB: the key and the game were accepted, but its pictures are at \
+                     an address EmuWiz does not allow ({host}), so none was downloaded"
+                ),
+            });
+        }
         Ok(pictures
             .into_iter()
             .filter_map(|picture| {
@@ -348,18 +380,19 @@ impl ScrapeProvider for SteamGridDb<'_> {
                 Ok(games) => games.unwrap_or_default(),
                 Err(outcome) => return outcome,
             };
-            // Prefer the result with the same title; else the provider's first.
+            // Prefer the result with the same title; else the provider's
+            // first. The title is passed on only when exactly one has it, so
+            // one of several namesakes is never used by itself.
             let wanted = title_key(&title);
-            let Some(game) = games
-                .iter()
-                .find(|game| game.name.as_deref().map(title_key).as_deref() == Some(&wanted))
-                .or(games.first())
-            else {
+            let namesake =
+                |game: &&Game| game.name.as_deref().map(title_key).as_deref() == Some(&wanted);
+            let several = games.iter().filter(namesake).count() > 1;
+            let Some(game) = games.iter().find(namesake).or(games.first()) else {
                 return ScrapeOutcome::NotFound;
             };
             (
                 game.id.to_string(),
-                game.name.clone(),
+                game.name.clone().filter(|_| !several),
                 MatchBasis::TitleOnly,
             )
         };
@@ -594,6 +627,32 @@ mod tests {
     }
 
     #[test]
+    fn one_of_several_namesakes_is_offered_without_a_title() {
+        let server = TestServer::start(|request| {
+            if request.path.starts_with("/api/v2/search/autocomplete/") {
+                Response::ok(
+                    r#"{"success":true,"data":[
+                        {"id":11,"name":"Super Mario World"},
+                        {"id":12,"name":"Super Mario World"}]}"#,
+                )
+            } else if request.path.starts_with("/api/v2/grids/game/11") {
+                Response::ok(
+                    r#"{"success":true,"data":[{"id":2,"url":"https://cdn2.steamgriddb.com/grid/abc.png"}]}"#,
+                )
+            } else {
+                Response::ok(r#"{"success":true,"data":[]}"#)
+            }
+        });
+        let transport = UreqEngineTransport::new();
+        let base = format!("{}/api/v2", server.origin);
+        let provider = SteamGridDb::new(&transport, ProviderKey::parse(TEST_KEY)).with_base(&base);
+        let ScrapeOutcome::Found(candidates) = ask(&provider, &BTreeMap::new()) else {
+            panic!("expected a candidate");
+        };
+        assert_eq!(candidates[0].title, None);
+    }
+
+    #[test]
     fn a_missing_or_refused_key_and_a_rate_limit_are_reported_as_such() {
         let server = server();
         let transport = UreqEngineTransport::new();
@@ -666,5 +725,24 @@ mod tests {
         let base = format!("{}/api/v2", server.origin);
         let provider = SteamGridDb::new(&transport, ProviderKey::parse(TEST_KEY)).with_base(&base);
         assert_eq!(ask(&provider, &BTreeMap::new()), ScrapeOutcome::NotFound);
+    }
+    #[test]
+    fn pictures_at_an_address_that_is_not_allowed_are_reported_with_its_host() {
+        let picture = |url: &str| Picture {
+            url: Some(url.to_string()),
+            ..Picture::default()
+        };
+        assert_eq!(
+            refused_host(&[picture("https://pictures.example/grid/a.png")]),
+            Some("pictures.example".to_string())
+        );
+        assert_eq!(
+            refused_host(&[
+                picture("https://pictures.example/grid/a.png"),
+                picture("https://cdn2.steamgriddb.com/grid/b.png"),
+            ]),
+            None
+        );
+        assert_eq!(refused_host(&[]), None);
     }
 }

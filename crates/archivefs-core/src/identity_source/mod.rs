@@ -28,6 +28,7 @@
 
 pub mod artwork;
 pub mod cache;
+pub(crate) mod earlier_checksums;
 pub mod fbneo;
 pub mod freshness;
 pub mod hackhash;

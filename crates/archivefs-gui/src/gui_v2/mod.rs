@@ -22,6 +22,8 @@ mod big_picture;
 mod browse_play;
 pub(crate) mod busy_symbol;
 mod card_restore;
+mod catch_up_panel;
+mod catch_up_wiring;
 mod cheat_assistant_kit;
 mod cheat_extras_page;
 mod cheat_finder_page;
@@ -67,12 +69,14 @@ mod game_documents;
 mod game_recovery;
 mod game_rename;
 mod game_verification_guidance;
+mod get_artwork;
 #[cfg(test)]
 mod glyph_coverage_tests;
 mod graphics_page;
+mod grouped_reasons;
 mod guidance;
 mod hackhash;
-mod hasheous_check;
+pub(crate) mod hasheous_check;
 mod hdf_contents;
 pub(crate) mod hero_panel;
 mod hex_view;
@@ -93,6 +97,7 @@ mod host_diagnostics;
 mod identify_games_page;
 mod identity_review;
 mod identity_review_page;
+mod igdb_panel;
 mod imagery;
 mod installed_look;
 mod installed_retry;
@@ -105,11 +110,14 @@ mod one_number_tests;
 mod ps4_package_check;
 mod research_coverage;
 mod retroachievements_panel;
+mod running_work;
 mod setup_target;
+mod thegamesdb_panel;
 mod untested_leads_view;
 mod waiting_settings;
 // Placed on the cheats card by that page's own change (agreed with WIZZY).
 mod cleanup_duplicates_ui;
+mod cleanup_empty_records_ui;
 mod cleanup_folders_ui;
 mod cleanup_window;
 pub(crate) mod launch_readiness_summary;
@@ -157,6 +165,7 @@ mod museum_card;
 mod native_workflows;
 mod needs_attention_page;
 mod netplay_preview;
+mod new_arrivals;
 mod next_disc_guidance;
 mod nkit;
 mod onboarding;
@@ -230,6 +239,8 @@ mod nav_groups;
 mod page_memory;
 mod play_history_settings;
 mod preferences_saves;
+mod provider_order;
+mod provider_status;
 mod quick_actions;
 mod recently_played;
 mod recording_integrity;
@@ -328,6 +339,10 @@ use activity::Activity;
 pub(super) const DUPLICATE_SCAN_TITLE: &str = "Finding exact duplicate files";
 /// Most worker messages taken in one frame.
 const EVENTS_A_FRAME: usize = 32;
+/// New games and identification wait this long at most for artwork to be
+/// prepared. Normally it is done far sooner; a drive that never answers must
+/// not hold them up until EmuWiz is restarted.
+const ARTWORK_HOLDS_OTHERS_FOR: Duration = Duration::from_secs(5 * 60);
 /// Shown once the artwork index worker has stopped; it cannot restart.
 pub(super) const ARTWORK_STOPPED: &str =
     "Artwork discovery has stopped. Restart EmuWiz to show pictures again.";
@@ -538,12 +553,13 @@ pub fn run() -> eframe::Result<()> {
     if let Some(icon) = crate::app_icon() {
         viewport = viewport.with_icon(icon);
     }
+    let title = if handoff.is_some() {
+        "EmuWiz — Legacy / Advanced interface".to_string()
+    } else {
+        crate::build_identity::window_title()
+    };
     eframe::run_native(
-        if handoff.is_some() {
-            "EmuWiz — Legacy / Advanced interface"
-        } else {
-            "EmuWiz — GUI v2"
-        },
+        &title,
         eframe::NativeOptions {
             viewport,
             ..Default::default()
@@ -744,6 +760,10 @@ pub(super) struct App {
     /// Picture totals for this session, shown on one grouped Activity entry.
     artwork_totals: activity::ArtworkTotals,
     index_job: Option<u64>,
+    /// Set by the worker that looked at held matches again when it found something.
+    catch_up_done: Arc<std::sync::atomic::AtomicBool>,
+    /// Wakes the window when that worker is done.
+    catch_up_context: egui::Context,
     /// How many shelf cards Browse & Play draws, and the scope it was chosen for.
     browse_play: browse_play::BrowsePlayState,
     /// Ctrl/Shift multi-select over the Library list (read-only bulk actions).
@@ -773,8 +793,12 @@ pub(super) struct App {
     moved_game: Option<i64>,
     /// A library reload that was asked for and has not started yet.
     library_reload_wanted: bool,
+    /// Reads of the library that met a busy library and were tried again by
+    /// themselves since one last went well: a lock that does not clear is shown.
+    busy_rereads: u8,
     /// Storage the library holds as away, asked again now and then.
     storage_return: storage_return::StorageReturn,
+    new_arrivals: new_arrivals::State,
     /// The game the person last worked on. Tools that are not about one game
     /// (saves, cards, cheats extras, options) open already knowing it, so the
     /// game never has to be picked again.
@@ -978,6 +1002,7 @@ impl App {
         let library_repair = library_repair::LibraryRepair::live(&context);
         let backend = Backend::start(context.clone());
         let mut app = Self {
+            catch_up_context: context.clone(),
             router: Router::default(),
             backend,
             library: Arc::new(Library::default()),
@@ -1019,6 +1044,7 @@ impl App {
             artwork_job: None,
             artwork_totals: activity::ArtworkTotals::default(),
             index_job: None,
+            catch_up_done: Default::default(),
             browse_play: Default::default(),
             library_selection: Default::default(),
             rename_games: Default::default(),
@@ -1040,7 +1066,9 @@ impl App {
             library_repair,
             moved_game: None,
             library_reload_wanted: false,
+            busy_rereads: 0,
             storage_return: Default::default(),
+            new_arrivals: Default::default(),
             active_game: None,
             review: Default::default(),
             game_dat_check: Default::default(),
@@ -1448,8 +1476,7 @@ impl App {
         if let Some(index) = self.artwork.index.take() {
             free_later::free_shared_large(index);
         }
-        self.artwork.index_loading = false;
-        self.index_job = None;
+        self.artwork_index_given_up();
     }
 
     /// The rest of the load failed: the rows stay where they are, no longer
@@ -1476,6 +1503,8 @@ impl App {
     /// shown. Same games, same order: the place in the list, the selection and
     /// open Details stay, and the library number does not rise again.
     fn first_rows_completed(&mut self, library: SharedLibrary) {
+        let was_exact = catch_up_wiring::exact_ids(&self.library);
+        self.busy_rereads = 0;
         self.browse_play_remember_place();
         self.browse_play.keep_list_until_answer = true;
         free_later::free_shared_large(std::mem::replace(&mut self.library, library));
@@ -1503,6 +1532,9 @@ impl App {
         if std::mem::take(&mut self.duplicates_after_checks) {
             self.start_duplicate_scan();
         }
+        // Games that have just become verified: held matches are looked at again, on a worker,
+        // using what the old index still says is held.
+        self.catch_up_newly_verified(&was_exact);
         // An index someone asked for meanwhile lacks the ScreenScraper data.
         if self.artwork.index.is_some() && !self.artwork.index_loading {
             self.refresh_artwork_index();
@@ -1559,6 +1591,7 @@ impl App {
 
     fn library_loaded(&mut self, id: u64, library: SharedLibrary) {
         self.reading_succeeded(LOADING_LIBRARY);
+        self.busy_rereads = 0;
         self.scan_pause
             .library_arrived(library.scan_stopped_at.as_ref());
         // A scan stopped with Cancel says so, and what it had already saved.
@@ -1629,6 +1662,7 @@ impl App {
         if std::mem::take(&mut self.quiet_reload) {
             self.browse_play_remember_place();
         }
+        let was_exact = catch_up_wiring::exact_ids(&self.library);
         self.replace_library(library);
         // Play asks this library which discs make one game: the launch side
         // holds no library snapshot of its own until a scan loads one.
@@ -1670,11 +1704,11 @@ impl App {
         // opened, but it is not needed to make Home or Games usable.
         // Starting it here made a 132k-game load overlap the library
         // projection and could retain several full provider indexes.
+        self.catch_up_newly_verified(&was_exact);
         if let Some(index) = self.artwork.index.take() {
             free_later::free_shared_large(index);
         }
-        self.artwork.index_loading = false;
-        self.index_job = None;
+        self.artwork_index_given_up();
         // "Find duplicates" pressed while the results were unavailable.
         if std::mem::take(&mut self.duplicates_after_checks) {
             self.start_duplicate_scan();
@@ -2428,6 +2462,20 @@ impl App {
             self.start_artwork_index("Preparing artwork");
         }
     }
+    /// The library was read again: the index under way is for the old rows.
+    /// Its Activity entry ends with it. Left open, it counted as library work
+    /// for the rest of the session, and whatever waits for other library work
+    /// (listing new games, identification) waited for ever.
+    fn artwork_index_given_up(&mut self) {
+        self.artwork.index_loading = false;
+        if let Some(id) = self.index_job.take() {
+            self.activity.finish(
+                id,
+                "Started again: the library was read again meanwhile.".into(),
+                None,
+            );
+        }
+    }
     fn refresh_artwork_index(&mut self) {
         self.start_artwork_index("Refreshing metadata and artwork");
     }
@@ -2442,6 +2490,8 @@ impl App {
         let id = self
             .activity
             .queue(label, Route::Section(Section::Artwork), false);
+        self.activity
+            .library_work_at_most(id, ARTWORK_HOLDS_OTHERS_FOR);
         self.activity.start(id);
         if self.artwork.index_unavailable() {
             self.activity.finish(
@@ -2733,6 +2783,8 @@ impl App {
             amiga_display: self.amiga_display,
             auto_identify: self.auto_identify.enabled,
             auto_identify_remote: self.auto_identify.include_remote,
+            auto_identify_local_archives: self.auto_identify.include_local_archives,
+            list_new_games: self.new_arrivals.enabled,
             document_roots: self.document_preferences.roots.clone(),
             document_associations: self.document_preferences.associations.clone(),
             document_reading: self.document_preferences.reading.clone(),
@@ -2752,6 +2804,8 @@ impl App {
         self.beginner_hints_enabled = preferences.beginner_hints_enabled;
         self.auto_identify.enabled = preferences.auto_identify;
         self.auto_identify.include_remote = preferences.auto_identify_remote;
+        self.auto_identify.include_local_archives = preferences.auto_identify_local_archives;
+        self.new_arrivals.enabled = preferences.list_new_games;
         self.amiga_display = preferences.amiga_display;
         self.simple.enabled = simple_shell::blue_enabled(&preferences);
         self.simple.set_ui_scale(preferences.ui_scale);
@@ -4414,13 +4468,17 @@ impl App {
                                     }
                                 },
                                 Payload::LibraryFolders(found) => {
-                                    let note = found.report.as_ref().map_or_else(
-                                        || {
-                                            "Read your game folders. Nothing was changed."
-                                                .to_string()
-                                        },
-                                        |(_, report)| report.headline(),
-                                    );
+                                    let arrived = found.arrived.as_ref();
+                                    let note = arrived.map(|a| new_arrivals::said(a).join(" "));
+                                    let note = note.unwrap_or_else(|| {
+                                        found.report.as_ref().map_or_else(
+                                            || {
+                                                "Read your game folders. Nothing was changed."
+                                                    .to_string()
+                                            },
+                                            |(_, report)| report.headline(),
+                                        )
+                                    });
                                     self.activity.settle(id, note, activity::Settled::Done);
                                     self.finish_library_folders(Ok(found));
                                 }
@@ -4473,7 +4531,10 @@ impl App {
                             // only early. Not an error: the library is read again.
                             let wait_out_busy = was_load_job
                                 && crate::library_busy::is_busy(&error)
-                                && self.auto_identify.carrying_over();
+                                && (self.auto_identify.carrying_over() || self.busy_rereads < 3);
+                            if wait_out_busy {
+                                self.busy_rereads = self.busy_rereads.saturating_add(1);
+                            }
                             // A check that failed must not leave "Checking…".
                             if let Some(txn) = self.undo_checks.remove(&id) {
                                 self.history_view.check_failed(&txn);
@@ -4702,11 +4763,18 @@ impl App {
         if !self.artwork.index_loading
             && let Some(id) = self.index_job.take()
         {
-            self.activity.finish(
-                id,
-                "Artwork locations checked. Pictures load only when you browse them.".into(),
-                None,
-            );
+            let (said, error) = if self.artwork.index_unavailable() {
+                (
+                    ARTWORK_STOPPED,
+                    Some("The artwork index worker stopped while it was working.".into()),
+                )
+            } else {
+                (
+                    "Artwork locations checked. Pictures load only when you browse them.",
+                    None,
+                )
+            };
+            self.activity.finish(id, said.into(), error);
         }
         if self
             .filter_dirty
@@ -5051,10 +5119,13 @@ impl eframe::App for App {
         self.poll_rename_recheck();
         self.poll_romm_title();
         self.saved_recheck.poll();
+        // On every page: "Resume" is pressed where no picture is shown.
+        self.catch_up_refresh_if_found();
         self.poll_auto_identify(ui.ctx());
         self.note_quiet(ui.ctx());
         self.sync_organise_lockout();
         self.folder_check.poll();
+        self.sync_folder_check_activity();
         self.folder_check.organise.poll();
         if self.load_job.is_none() && self.folder_check.organise.take_library_changed() {
             // Moved games have new paths: reload, and check again from fresh.
@@ -5124,7 +5195,12 @@ impl eframe::App for App {
             reviewing,
         ) {
             self.quiet_reload = true;
+            self.new_arrivals.folders_changed();
             reasons.push("storage came back");
+        }
+        if self.poll_new_arrivals(ui.ctx(), reviewing) {
+            self.quiet_reload = true;
+            reasons.push("new games were listed");
         }
         if optical_patch_apply::take_reload_request(ui.ctx()) {
             reasons.push("disc patch applied");

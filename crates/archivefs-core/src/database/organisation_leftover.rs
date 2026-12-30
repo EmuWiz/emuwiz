@@ -63,10 +63,10 @@ pub(super) fn is_recorded(
 }
 
 fn kept_place(id: i64, path: &Path) -> String {
-    format!(
-        "no file is recorded at {} now, but the library keeps a missing entry (id {id}) for it, so no other game can take that place. EmuWiz keeps that entry with anything saved for it. Choose another name or folder; nothing was changed",
+    Refusal::NameKept.say(format!(
+        "catalogue absolute path collision: the library keeps a missing entry (id {id}) for {}",
         path.display()
-    )
+    ))
 }
 
 /// Every place a missing library entry holds, with why a game cannot be moved
@@ -100,12 +100,12 @@ pub(super) fn occupied(c: &Connection, id: i64, at: &Association) -> String {
         .unwrap_or(false);
     let path = Path::new(OsStr::from_bytes(&at.absolute));
     if missing {
-        format!(
-            "catalogue absolute path collision: {}",
-            kept_place(id, path)
-        )
+        kept_place(id, path)
     } else {
-        "catalogue absolute path collision".into()
+        Refusal::NameInLibrary.say(format!(
+            "catalogue absolute path collision: entry {id} is at {}",
+            path.display()
+        ))
     }
 }
 
@@ -170,7 +170,7 @@ fn judge(
         )
         .map_err(e)?;
     if row.folder != at.folder || row.relative != at.relative {
-        return Err("catalogue absolute path collision".into());
+        return Err(Refusal::NameInLibrary.say("catalogue absolute path collision"));
     }
     if present == row.missing {
         return Err(format!(

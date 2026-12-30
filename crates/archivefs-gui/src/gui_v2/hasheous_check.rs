@@ -123,13 +123,20 @@ pub(super) fn availability(game: &Game) -> Availability {
     if game.dat_proof_invalidated {
         return Availability::Unavailable(FILE_CHANGED);
     }
-    if let Some(sha1) = game
-        .saved_hashes
-        .as_ref()
-        .and_then(|hashes| hashes.sha1.as_deref())
-        .map(str::trim)
-        .filter(|sha1| is_sha1(sha1))
-    {
+    // For an archive or a compressed image the saved hashes are the file's
+    // own, which is not the game's: only the checksum of the game itself,
+    // from its current verified match, may be sent for one.
+    let path = &game.archive.absolute_path;
+    let saved = if is_zip(path) || unsupported_format(path).is_some() {
+        game.verified_content
+            .as_deref()
+            .and_then(|content| content.sha1.as_deref())
+    } else {
+        game.saved_hashes
+            .as_ref()
+            .and_then(|hashes| hashes.sha1.as_deref())
+    };
+    if let Some(sha1) = saved.map(str::trim).filter(|sha1| is_sha1(sha1)) {
         return Availability::Saved {
             sha1: sha1.to_ascii_lowercase(),
         };
@@ -163,7 +170,7 @@ pub(super) fn zip_refusal(platform: &str) -> Option<&'static str> {
 }
 
 /// Files whose own bytes are not what a catalogue lists.
-pub(super) fn unsupported_format(path: &Path) -> Option<&'static str> {
+pub(crate) fn unsupported_format(path: &Path) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     match extension.as_str() {
         "7z" | "rar" | "gz" | "tgz" | "xz" | "bz2" | "zst" | "lha" | "lzh" | "tar" => Some(ARCHIVE),

@@ -11,7 +11,7 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-fn refuse(why: &str) -> ArchiveFsError {
+pub(super) fn refuse(why: &str) -> ArchiveFsError {
     ArchiveFsError::Scanner(why.to_owned())
 }
 
@@ -101,7 +101,7 @@ pub fn unlist_removed_folder_at(
         return Err(refuse("the folder was reached through a link"));
     }
     let (mut database, source) = open_owner(config_path, database_path, folder)?;
-    let (inside, others) = database.listed_in(source.id, folder)?;
+    let (inside, others) = database.listed_in(source.id, &[folder])?;
     if inside.is_empty() {
         return Ok(0);
     }
@@ -135,8 +135,9 @@ fn open_owner(
 }
 
 impl Database {
-    /// The entries of `source` not marked missing: in `folder`, and the others.
-    fn listed_in(&self, source: i64, folder: &Path) -> Result<(Vec<i64>, Vec<i64>)> {
+    /// The entries of `source` not marked missing: at or in `places`, and the
+    /// others.
+    pub(super) fn listed_in(&self, source: i64, places: &[&Path]) -> Result<(Vec<i64>, Vec<i64>)> {
         let failed = |error| db_error("read the entries of a removed folder", error);
         let mut statement = self
             .connection
@@ -153,7 +154,8 @@ impl Database {
         let (mut inside, mut others) = (Vec::new(), Vec::new());
         for row in rows {
             let (id, path) = row.map_err(failed)?;
-            if Path::new(OsStr::from_bytes(&path)).starts_with(folder) {
+            let path = Path::new(OsStr::from_bytes(&path));
+            if places.iter().any(|place| path.starts_with(place)) {
                 inside.push(id);
             } else {
                 others.push(id);
@@ -163,7 +165,7 @@ impl Database {
     }
 }
 
-fn is_enabled(sources: &[SourceFolderConfig], path: &Path) -> bool {
+pub(super) fn is_enabled(sources: &[SourceFolderConfig], path: &Path) -> bool {
     sources
         .iter()
         .any(|source| source.enabled && source.path == path)
@@ -174,26 +176,66 @@ fn save(
     source: &RegisteredSourceFolder,
     archives: &[crate::Archive],
 ) -> Result<()> {
-    // The same drive as last time, as for every scan.
-    let identity = crate::catalogue_health::source_root_identity(&source.path);
-    let Some(known) = identity else {
-        return Err(refuse("the game folder cannot be read"));
-    };
-    if !database.bind_scan_source(source.id, known)? {
-        return Err(refuse("the game folder is on another drive than before"));
-    }
+    let identity = same_drive(database, source)?;
     for archive in archives {
-        if !archive.identity.inspection_problems.is_empty()
-            || !crate::catalogue_health::observe_owned(&source.path, identity, &archive.path, false)
-                .is_present()
-        {
+        if !archive.identity.inspection_problems.is_empty() {
             return Err(refuse("a file could not be read safely"));
         }
-        crate::revalidate_archive_within(archive, None)?;
-        let row = database.upsert_archive(source.id, &source.path, archive)?;
-        database.set_inspection_retry_mark(row.archive_id, false)?;
-        database.persist_scan_fingerprint(source.id, &source.path, archive)?;
-        assign_platform_for_scanned_archive(database, source, archive, row.archive_id, true)?;
+        save_row(database, source, identity, archive, false)?;
     }
     Ok(())
+}
+
+/// The game folder, on the same drive as last time, as for every scan.
+pub(super) fn same_drive(
+    database: &mut Database,
+    source: &RegisteredSourceFolder,
+) -> Result<(u64, u64)> {
+    let identity = crate::catalogue_health::source_root_identity(&source.path)
+        .ok_or_else(|| refuse("the game folder cannot be read"))?;
+    if !database.bind_scan_source(source.id, identity)? {
+        return Err(refuse("the game folder is on another drive than before"));
+    }
+    Ok(identity)
+}
+
+/// Lists one entry the scanner found, if it is still the file it looked at.
+/// `links`: an entry below a followed system link is taken too. Returns
+/// whether it is new.
+pub(super) fn save_row(
+    database: &mut Database,
+    source: &RegisteredSourceFolder,
+    identity: (u64, u64),
+    archive: &crate::Archive,
+    links: bool,
+) -> Result<bool> {
+    let directory = archive.kind == crate::ArchiveKind::GameDirectory;
+    let there = crate::catalogue_health::observe_owned(
+        &source.path,
+        Some(identity),
+        &archive.path,
+        directory,
+    )
+    .is_present()
+        || links
+            && crate::catalogue_health::owned_link_row(
+                &source.path,
+                Some(identity),
+                &archive.path,
+                directory,
+                false,
+            );
+    if !there {
+        return Err(refuse("a file could not be read safely"));
+    }
+    crate::revalidate_archive_within(archive, None)?;
+    let row = database.upsert_archive(source.id, &source.path, archive)?;
+    database.set_inspection_retry_mark(row.archive_id, false)?;
+    database.persist_scan_fingerprint(source.id, &source.path, archive)?;
+    assign_platform_for_scanned_archive(database, source, archive, row.archive_id, true)?;
+    if links && row.change == super::ArchiveChangeKind::Changed {
+        // What was read from the file before no longer stands.
+        database.persist_identity_report(row.archive_id, archive, None)?;
+    }
+    Ok(row.change == super::ArchiveChangeKind::New)
 }

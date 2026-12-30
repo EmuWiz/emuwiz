@@ -225,6 +225,8 @@ fn when_the_rest_fails_the_shown_rows_stop_waiting_unverified_and_the_banner_say
     let mut app = fixture(&context);
     // A start: no library on screen yet (the fixture has one).
     app.loaded = false;
+    // It was read again by itself a few times already: now it is shown.
+    app.busy_rereads = 3;
     let (sender, receiver) = std::sync::mpsc::channel();
     app.backend.rx = receiver;
     let id = app.activity.queue_with(
@@ -572,4 +574,35 @@ fn a_game_installed_between_the_first_rows_and_completion_never_shows_or_starts_
         "shown {}",
         shown.len()
     );
+}
+
+/// Seen in a real window: a second load while pictures were being prepared
+/// left "Preparing artwork" running for the rest of the session, and new
+/// games and identification waited for it for ever.
+#[test]
+fn a_library_read_again_ends_the_artwork_entry_of_the_rows_before() {
+    let context = egui::Context::default();
+    let temp = dat_fixture(&names(3));
+    let mut app = fixture(&context);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    app.backend.rx = receiver;
+    app.start_artwork_index("Preparing artwork");
+    let under_way = app.index_job.expect("pictures are being prepared");
+    assert!(app.other_library_work());
+    let id = app.activity.queue_with(
+        "Loading library",
+        Route::BrowsePlay,
+        activity::CancelPolicy::SafeNow,
+    );
+    app.load_job = Some(id);
+    let whole = crate::gui_v2::dat_exact_tests::load_library(&temp.db).unwrap();
+    sender
+        .send(super::backend::Event::Finished {
+            id,
+            outcome: Ok(super::backend::Payload::Library(Arc::new(whole))),
+        })
+        .unwrap();
+    app.poll(&context);
+    assert_ne!(app.index_job, Some(under_way));
+    assert!(!app.activity.jobs[&under_way].active(), "it has ended");
 }

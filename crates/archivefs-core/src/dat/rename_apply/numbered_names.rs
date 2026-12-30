@@ -55,7 +55,112 @@ pub fn resolve(
     recorded_wanted: Option<&str>,
     claimed: &BTreeSet<String>,
 ) -> Resolution {
+    let names = list_names(folder);
     let insensitive = folder_ignores_case(folder);
+    let reserve = || can_reserve_without_replacing(folder);
+    decide(
+        folder,
+        &names,
+        insensitive,
+        &reserve,
+        own,
+        wanted,
+        policy,
+        recorded_wanted,
+        claimed,
+    )
+}
+
+fn list_names(folder: &Path) -> Vec<String> {
+    std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
+/// One game to give a name, for [`resolve_batch`].
+#[derive(Debug, Clone)]
+pub struct BatchRow {
+    pub folder: std::path::PathBuf,
+    pub own: String,
+    pub wanted: String,
+    pub recorded_wanted: Option<String>,
+}
+
+/// Decides every row of one preview: each folder is listed once, its case rule
+/// and its reserve support asked once, and the names given to earlier rows
+/// count as taken for later ones, so two games never get one number. Other
+/// games' present names count as taken (games that trade names are planned
+/// apart, as rings). Returns `(row index, answer)` in row order. Call it from
+/// a worker: it reads folders.
+#[must_use]
+pub fn resolve_batch(rows: &[BatchRow], policy: NamePolicy) -> Vec<(usize, Resolution)> {
+    use std::collections::BTreeMap;
+    struct Folder {
+        names: Vec<String>,
+        insensitive: bool,
+        reserve: Option<bool>,
+        claimed: BTreeSet<String>,
+    }
+    let mut folders: BTreeMap<std::path::PathBuf, Folder> = BTreeMap::new();
+    let mut out = Vec::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        let state = folders.entry(row.folder.clone()).or_insert_with(|| Folder {
+            names: list_names(&row.folder),
+            insensitive: folder_ignores_case(&row.folder),
+            reserve: None,
+            claimed: BTreeSet::new(),
+        });
+        let reserve_known = state.reserve;
+        let probed = std::cell::Cell::new(reserve_known);
+        let reserve = || match probed.get() {
+            Some(known) => known,
+            None => {
+                let found = can_reserve_without_replacing(&row.folder);
+                probed.set(Some(found));
+                found
+            }
+        };
+        let answer = decide(
+            &row.folder,
+            &state.names,
+            state.insensitive,
+            &reserve,
+            &row.own,
+            &row.wanted,
+            policy,
+            row.recorded_wanted.as_deref(),
+            &state.claimed,
+        );
+        state.reserve = probed.get();
+        match &answer {
+            Resolution::Free => {
+                state.claimed.insert(row.wanted.clone());
+            }
+            Resolution::Numbered { name, .. } => {
+                state.claimed.insert(name.clone());
+            }
+            Resolution::AlreadyNumbered | Resolution::Conflict(_) => {}
+        }
+        out.push((index, answer));
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decide(
+    folder: &Path,
+    names: &[String],
+    insensitive: bool,
+    can_reserve: &dyn Fn() -> bool,
+    own: &str,
+    wanted: &str,
+    policy: NamePolicy,
+    recorded_wanted: Option<&str>,
+    claimed: &BTreeSet<String>,
+) -> Resolution {
     let fold = |name: &str| {
         if insensitive {
             name.to_lowercase()
@@ -64,13 +169,10 @@ pub fn resolve(
         }
     };
     // Names in the folder other than the game itself.
-    let mut taken: BTreeSet<String> = std::fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .filter(|name| name != own)
-        .map(|name| fold(&name))
+    let mut taken: BTreeSet<String> = names
+        .iter()
+        .filter(|name| name.as_str() != own)
+        .map(|name| fold(name))
         .collect();
     taken.extend(claimed.iter().map(|name| fold(name)));
     if recorded_wanted == Some(wanted) && numbered_form_of(own, wanted) {
@@ -81,12 +183,10 @@ pub fn resolve(
         return Resolution::Free;
     }
     let existing = folder.join(
-        std::fs::read_dir(folder)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .find(|name| name != own && fold(name) == fold(wanted))
+        names
+            .iter()
+            .find(|name| name.as_str() != own && fold(name) == fold(wanted))
+            .cloned()
             .unwrap_or_else(|| wanted.to_string()),
     );
     let exact = existing.file_name().is_some_and(|name| name == wanted);
@@ -106,7 +206,7 @@ pub fn resolve(
     if policy == NamePolicy::Ask {
         return conflict(kind);
     }
-    if !can_reserve_without_replacing(folder) {
+    if !can_reserve() {
         return conflict(ConflictKind::NumberNeededNotSupported);
     }
     let (stem, extension) = match wanted.rfind('.') {
@@ -115,6 +215,9 @@ pub fn resolve(
     };
     for n in 1..=MOST_NUMBERS {
         let name = format!("{stem} ({n}){extension}");
+        if name == own {
+            return Resolution::AlreadyNumbered;
+        }
         if free(&name) {
             return Resolution::Numbered {
                 name,
@@ -280,10 +383,12 @@ mod tests {
             ),
             Resolution::AlreadyNumbered
         );
-        // Without EmuWiz's own record the look of a name decides nothing.
+        // Without EmuWiz's own record the look of a name decides nothing: a
+        // game that is some other title is numbered past the "(1)" that exists.
+        std::fs::write(dir.path().join("Other.nes"), "o").unwrap();
         let Resolution::Numbered { name, .. } = resolve(
             dir.path(),
-            "Game (1).nes",
+            "Other.nes",
             "Game.nes",
             NamePolicy::KeepBoth,
             None,
@@ -292,6 +397,18 @@ mod tests {
             panic!()
         };
         assert_eq!(name, "Game (2).nes");
+        // The game that already has the number's name keeps it, record or not.
+        assert_eq!(
+            resolve(
+                dir.path(),
+                "Game (1).nes",
+                "Game.nes",
+                NamePolicy::KeepBoth,
+                None,
+                &none
+            ),
+            Resolution::AlreadyNumbered
+        );
     }
 
     #[test]
@@ -367,6 +484,28 @@ mod tests {
             panic!()
         };
         assert_eq!(conflict.kind, ConflictKind::NumberNeededNotSupported);
+    }
+
+    #[test]
+    fn a_batch_lists_a_folder_once_and_never_gives_two_games_one_number() {
+        let dir = folder_with(&["A.nes", "B.nes", "Game.nes"]);
+        let row = |own: &str| BatchRow {
+            folder: dir.path().to_path_buf(),
+            own: own.into(),
+            wanted: "Game.nes".into(),
+            recorded_wanted: None,
+        };
+        let got = resolve_batch(&[row("A.nes"), row("B.nes")], NamePolicy::KeepBoth);
+        let names: Vec<String> = got
+            .iter()
+            .map(|(_, answer)| match answer {
+                Resolution::Numbered { name, .. } => name.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(names, ["Game (1).nes", "Game (2).nes"]);
+        let asked = resolve_batch(&[row("A.nes")], NamePolicy::Ask);
+        assert!(matches!(asked[0].1, Resolution::Conflict(_)));
     }
 
     #[test]

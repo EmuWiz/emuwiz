@@ -246,6 +246,11 @@ impl Controller {
         }
     }
 
+    /// Whether the box is open for this package already.
+    pub(crate) fn is_about(&self, path: &Path) -> bool {
+        self.path.as_deref() == Some(path)
+    }
+
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, path: Option<&Path>) {
         let path = path.filter(|path| is_package(path));
         if self.path.as_deref() != path {

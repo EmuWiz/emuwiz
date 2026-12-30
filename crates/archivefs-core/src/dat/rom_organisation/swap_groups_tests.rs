@@ -211,6 +211,45 @@ fn two_games_swap_names_with_one_undo() {
     assert!(id.unwrap().is_some());
 }
 
+/// Each game's scan note goes round with it, also when a file that is gone
+/// left a note at the free name the swap passes through.
+#[test]
+fn a_swap_and_its_undo_pass_a_left_over_scan_note_at_the_free_name() {
+    let names = ["Game [a].nes", "Game [a2].nes"];
+    let lib = Ring::new(&names);
+    let sql = rusqlite::Connection::open(lib.db.path()).unwrap();
+    let note = |place: &str, mark: i64| {
+        sql.execute("INSERT INTO scan_fingerprints(source_folder_id,relative_path,size_bytes,modified_time_ns,archive_kind,display_name,normalized_name,scanner_version,parser_version,cache_version,updated_at) SELECT id,?1,1,?2,'direct_game_image','noted','noted','scanner','parser',1,'original' FROM source_folders", rusqlite::params![place.as_bytes(), mark]).unwrap();
+    };
+    let notes = || -> Vec<(String, i64)> {
+        let mut stmt = sql.prepare("SELECT CAST(relative_path AS TEXT),modified_time_ns FROM scan_fingerprints ORDER BY modified_time_ns").unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    note("nes/Game [a].nes", 1);
+    note("nes/Game [a2].nes", 2);
+    let (before, noted) = (lib.listing(), notes());
+    let ids = lib.apply(&lib.previews(&names)).unwrap();
+    assert_eq!(
+        notes(),
+        [
+            ("nes/Game [a2].nes".to_string(), 1),
+            ("nes/Game [a].nes".to_string(), 2),
+        ]
+    );
+    let record = crate::dat::rename_apply::read_journal(
+        &crate::dat::rename_apply::journal_path(&lib.journal(), &ids[0]).unwrap(),
+    )
+    .unwrap();
+    let free = record.entries[0].destination_path.file_name().unwrap();
+    note(&format!("nes/{}", free.to_string_lossy()), 3);
+    undo_rename_group(&lib.journal(), &ids[0], &AtomicBool::new(false)).unwrap();
+    assert_eq!(lib.listing(), before);
+    assert_eq!(notes(), noted);
+}
+
 #[test]
 fn three_games_in_a_ring_take_each_others_names_and_undo_restores_them() {
     let names = ["T [a].nes", "T [a2].nes", "T [a3].nes"];
@@ -1217,4 +1256,61 @@ fn the_picture_listing_of_a_big_folder_is_not_quadratic() {
     let spent = began.elapsed();
     assert_eq!(listing.moves.len(), 1200, "{}", listing.lines.len());
     assert!(spent.as_secs() < 20, "took {spent:?}");
+}
+
+/// The Undo says in numbers whether every part is back: a page may show
+/// "Undone" only when `all_back`.
+#[test]
+fn the_undo_report_counts_the_parts_it_put_back() {
+    use crate::dat::rom_organisation::game_rename::undo_rename_groups_report;
+    let names = ["A [a].nes", "A [a2].nes"];
+    let lib = Ring::new(&names);
+    let ids = lib.apply(&lib.previews(&names)).unwrap();
+    let report = undo_rename_groups_report(&lib.journal(), &ids, &AtomicBool::new(false));
+    assert!(report.all_back && !report.failed, "{report:?}");
+    assert_eq!(report.parts_back, report.parts_total, "{report:?}");
+    assert!(report.parts_total >= 1);
+    assert!(report.words.starts_with("Undone: all"), "{}", report.words);
+}
+
+/// A game outside a ring whose name differs from a new name only by case, on
+/// a drive that ignores case, leaves THAT ring out alone; the other ring is
+/// renamed and the group is not rolled back.
+#[test]
+fn a_case_clash_leaves_its_ring_out_and_the_other_rings_go_on() {
+    let _insensitive = crate::dat::rename_apply::preflight::ForcedCase::insensitive();
+    let names = ["A [a].nes", "A [a2].nes", "B [a].nes", "B [a2].nes"];
+    let lib = Ring::new(&names);
+    // Outside both rings: it differs from "B [a2].nes" only by case.
+    let intruder = lib.folder.join("b [A2].NES");
+    std::fs::write(&intruder, b"someone else").unwrap();
+    let mut previews = lib.previews_of(&["A [a].nes", "A [a2].nes"], "ring-a");
+    previews.extend(lib.previews_of(&["B [a].nes", "B [a2].nes"], "ring-b"));
+    let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+    let applied = apply_rings(
+        &refs,
+        &lib.db,
+        &lib.journal(),
+        &RetroArchSaveLocations::default(),
+        1000,
+        &AtomicBool::new(false),
+        Hooks {
+            parent: "case-clash",
+            after_batch: &mut |_| {},
+            progress: &mut |_| {},
+        },
+    );
+    let outcome = |name: &str| {
+        applied
+            .results
+            .iter()
+            .find(|(path, _)| path.ends_with(name))
+            .map(|(_, result)| result.is_ok())
+    };
+    assert_eq!(outcome("A [a].nes"), Some(true), "{:?}", applied.results);
+    assert_eq!(outcome("B [a].nes"), Some(false), "{:?}", applied.results);
+    assert_eq!(applied.conflicts.len(), 1, "{:?}", applied.conflicts);
+    assert_eq!(applied.conflicts[0].existing, intruder);
+    assert!(intruder.exists(), "nothing of the other game was touched");
+    assert!(lib.folder.join("B [a].nes").exists(), "B ring unchanged");
 }

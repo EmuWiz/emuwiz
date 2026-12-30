@@ -232,6 +232,7 @@ fn system_lists(inputs: CatalogueInventoryInputs<'_>, platform: &str) -> Option<
         &resolve,
         &mut Vec::new(),
         None,
+        None,
     )
     .ok()?;
     Some(SystemLists { catalogues, choice })

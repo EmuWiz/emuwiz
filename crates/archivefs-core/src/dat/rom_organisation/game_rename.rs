@@ -2871,6 +2871,15 @@ struct Cause {
 }
 
 impl Cause {
+    fn add_detail(&mut self, more: &str) {
+        if !more.is_empty() {
+            self.detail = Some(match self.detail.take() {
+                Some(detail) => format!("{detail} {more}"),
+                None => more.to_string(),
+            });
+        }
+    }
+
     /// " Technical details: ..." to end a message with, or nothing.
     fn technical(&self) -> String {
         self.detail
@@ -2977,6 +2986,13 @@ fn plain_cause(cause: &str) -> Cause {
             detail: Some(cause.to_string()),
         };
     }
+    // Already said in plain words, its details apart.
+    if let Some((words, detail)) = cause.split_once(DETAILS_MARK) {
+        return Cause {
+            words: words.trim().trim_end_matches('.').to_string(),
+            detail: Some(detail.replace(DETAILS_MARK, " ").trim().to_string()),
+        };
+    }
     let mut cause = cause.to_string();
     for tail in ["Nothing was changed.", "Nothing was changed"] {
         if let Some(stripped) = cause.trim_end().strip_suffix(tail) {
@@ -2990,6 +3006,45 @@ fn plain_cause(cause: &str) -> Cause {
         words: cause,
         detail: None,
     }
+}
+
+/// Each file a rename stopped at, with its folder, both names and every
+/// reason recorded for it, for the technical details.
+fn stopped_entries(transaction: &RenameTransaction) -> String {
+    const SHOWN: usize = 20;
+    let mut lines: Vec<String> = Vec::new();
+    for entry in &transaction.entries {
+        let mut why: Vec<&str> = Vec::new();
+        for reason in entry
+            .failure_reason
+            .iter()
+            .chain(&entry.preflight_failures)
+            .map(String::as_str)
+        {
+            if !why.contains(&reason) {
+                why.push(reason);
+            }
+        }
+        if !why.is_empty() {
+            lines.push(format!(
+                "In {}: \"{}\" to \"{}\": {}.",
+                entry
+                    .source_path
+                    .parent()
+                    .unwrap_or(Path::new(""))
+                    .display(),
+                entry.original_basename,
+                entry.proposed_basename,
+                why.join("; ")
+            ));
+        }
+    }
+    let more = lines.len().saturating_sub(SHOWN);
+    lines.truncate(SHOWN);
+    if more > 0 {
+        lines.push(format!("And {more} more."));
+    }
+    lines.join(" ")
 }
 
 /// "1 game", "3 games": a count with its own words.
@@ -3248,8 +3303,20 @@ fn apply_batch_inner(
     });
     if let Some(cause) = cause {
         *gate_closed = refused_by_gate;
-        let said = plain_cause(&cause);
+        let taken = crate::dat::rename_apply::preflight::says_name_is_taken(&cause);
+        let mut said = plain_cause(&cause);
+        if let Ok(outcome) = &result {
+            said.add_detail(&stopped_entries(&outcome.transaction));
+        }
         let (cause, technical) = (said.words.clone(), said.technical());
+        // Only the person can decide which of the two files keeps the name.
+        let technical = if taken {
+            format!(
+                " Rename or move the file that is in the way, or choose another name for this game, then look again.{technical}"
+            )
+        } else {
+            technical
+        };
         let (renamed, not_reached): (Vec<PathBuf>, Vec<PathBuf>) = previews
             .iter()
             .map(|preview| preview.source.clone())
@@ -3697,6 +3764,38 @@ pub fn undo_rename_groups(
     ids: &[String],
     cancel: &AtomicBool,
 ) -> Result<String, String> {
+    let report = undo_rename_groups_report(journal_dir, ids, cancel);
+    if report.failed {
+        Err(report.words)
+    } else {
+        Ok(report.words)
+    }
+}
+
+/// What an Undo of one Apply did, as data, for a page that must not read the
+/// sentence: "Undone" may be shown only when `all_back`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoReport {
+    /// Journals (parts) of the Apply, in every group asked for.
+    pub parts_total: usize,
+    /// Parts of the groups that said everything was put back.
+    pub parts_back: usize,
+    pub groups_total: usize,
+    pub groups_back: usize,
+    /// Every group said "all back" and none failed.
+    pub all_back: bool,
+    /// At least one group failed or was held.
+    pub failed: bool,
+    /// The sentence for the person.
+    pub words: String,
+}
+
+/// [`undo_rename_groups`] with the numbers behind its sentence.
+pub fn undo_rename_groups_report(
+    journal_dir: &Path,
+    ids: &[String],
+    cancel: &AtomicBool,
+) -> UndoReport {
     let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
     let operation_of = |journal: &RenameTransaction| -> String {
         rename_group_of(journal).map_or_else(
@@ -3735,6 +3834,10 @@ pub fn undo_rename_groups(
     }
     let mut picks: Vec<(u64, String)> =
         groups.values().map(|(_, order, _)| order.clone()).collect();
+    let parts_of: std::collections::HashMap<String, usize> = groups
+        .values()
+        .map(|(_, order, parts)| (order.1.clone(), *parts))
+        .collect();
     // Only ids the caller named that are not in History any more are kept as
     // they were asked for.
     for id in ids {
@@ -3745,28 +3848,47 @@ pub fn undo_rename_groups(
     picks.sort();
     picks.reverse();
     let (mut said, mut failed) = (Vec::new(), Vec::new());
+    let mut parts_back = 0;
+    let mut groups_back = 0;
     for (_, id) in &picks {
         match undo_rename_group(journal_dir, id, cancel) {
-            Ok(words) => said.push(words),
+            Ok(words) => {
+                if words.starts_with("Undone: all") {
+                    parts_back += parts_of.get(id).copied().unwrap_or(1);
+                    groups_back += 1;
+                }
+                said.push(words);
+            }
             Err(words) => failed.push(words),
         }
     }
-    if failed.is_empty() {
+    let parts_total: usize = groups.values().map(|(_, _, parts)| parts).sum();
+    let all_back = failed.is_empty() && groups_back == picks.len() && !picks.is_empty();
+    let words = if failed.is_empty() {
         if said.len() > 1 && said.iter().all(|words| words.starts_with("Undone: all")) {
-            let parts: usize = groups.values().map(|(_, _, parts)| parts).sum();
-            return Ok(format!(
-                "Undone: all {parts} parts of this rename, in {} groups, are back as they were.",
+            format!(
+                "Undone: all {parts_total} parts of this rename, in {} groups, are back as they were.",
                 picks.len()
-            ));
+            )
+        } else {
+            said.join(" ")
         }
-        Ok(said.join(" "))
     } else if said.is_empty() {
-        Err(failed.join(" "))
+        failed.join(" ")
     } else {
-        Err(format!(
+        format!(
             "{} Part of this rename was put back and part was not: look in History for what is left.",
             failed.join(" ")
-        ))
+        )
+    };
+    UndoReport {
+        parts_total,
+        parts_back,
+        groups_total: picks.len(),
+        groups_back,
+        all_back,
+        failed: !failed.is_empty(),
+        words,
     }
 }
 
@@ -5576,8 +5698,7 @@ pub(crate) fn other_library_stems(
     source: &Path,
     stem: &str,
 ) -> Result<Vec<(PathBuf, String)>, String> {
-    Ok(database
-        .present_archive_paths_named_after(stem)
+    Ok(super::run_cache::present_paths_named_after(database, stem)
         .map_err(|error| format!("could not read the library: {error}"))?
         .into_iter()
         .filter(|path| path != source)

@@ -12,31 +12,22 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use archivefs_core::game_identity_view::GameIdentityView;
-use archivefs_core::identity_source::cache::{IdentityCacheLocation, load_cache};
-use archivefs_core::identity_source::hasheous::client::UreqTransport as HasheousUreq;
-use archivefs_core::identity_source::model::IdentityProvider;
 use archivefs_core::metadata_aggregation::{AggregationInput, AssetKind, MetadataField, Provider};
 use archivefs_core::metadata_engine::assets::{AssetCache, AssetDownloader, DownloadQueue};
 use archivefs_core::metadata_engine::engine::batches::{DEFAULT_BATCH_SIZE, LibraryRun};
 use archivefs_core::metadata_engine::engine::{
-    BulkItem, ProviderStep, ScrapeReport, ScrapeRequest, Scraper,
+    BulkItem, ProviderStep, ScrapeReport, ScrapeRequest, Scraper, needs_another_look,
 };
 use archivefs_core::metadata_engine::evidence::{GameEvidence, GameKey, evidence_from_view};
 use archivefs_core::metadata_engine::http::UreqEngineTransport;
 use archivefs_core::metadata_engine::keys::{
     ProviderKey, load_provider_key_files, save_provider_key_files,
 };
-use archivefs_core::metadata_engine::limiter::{LimitedEngineTransport, Priority, RequestLimiter};
+use archivefs_core::metadata_engine::limiter::Priority;
 use archivefs_core::metadata_engine::policy::{
     SCRAPE_PROVIDERS, ScrapeMode, load_policy, save_policy,
 };
-use archivefs_core::metadata_engine::provider::ScrapeProvider;
-use archivefs_core::metadata_engine::providers::hasheous::HasheousBridge;
-use archivefs_core::metadata_engine::providers::igdb::Igdb;
-use archivefs_core::metadata_engine::providers::libretro_thumbnails::LibretroThumbnails;
-use archivefs_core::metadata_engine::providers::romm::RommCacheProvider;
-use archivefs_core::metadata_engine::providers::steamgriddb::SteamGridDb;
-use archivefs_core::metadata_engine::providers::thegamesdb::TheGamesDb;
+use archivefs_core::metadata_engine::runner::{RunSettings, with_engine};
 use archivefs_core::metadata_engine::store::{
     GameRecord, MetadataStore, Reconciled, Suggestion, resolve_game, suggestions,
 };
@@ -454,96 +445,27 @@ impl ScrapeOptions {
     }
 }
 
-/// The user's Hasheous application key, when one is set and usable.
-/// Without one Hasheous is asked without a key, as it allows; a key file
-/// that cannot be used is reported once (by path and reason, never its
-/// contents) and Hasheous is asked without it.
-fn optional_hasheous_key(path: Option<&Path>) -> Option<ProviderKey> {
-    let path = path?;
-    match ProviderKey::load("Hasheous", Some(path)) {
-        Ok(key) => Some(key),
-        Err(why) => {
-            eprintln!("Hasheous application key not used: {why}. Hasheous is asked without it.");
-            None
-        }
-    }
-}
-
 fn scrape(context: &Context, args: Vec<String>) -> CliResult {
     let options = ScrapeOptions::parse(args)?;
-
-    // One scrape or download run at a time, in any EmuWiz process.
-    let _job = archivefs_core::metadata_engine::EngineLock::try_job(&context.root)?;
-    let policy = load_policy(&context.root)?;
-    let store = MetadataStore::new(&context.root);
-    let key_files = load_provider_key_files(&context.root)?;
-    let assets = AssetCache::new(&context.root);
-    let transport = UreqEngineTransport::new();
-    let hasheous_transport = HasheousUreq::default();
-    let hasheous = HasheousBridge::new(&hasheous_transport).with_client_key(optional_hasheous_key(
-        key_files.hasheous_key_file.as_deref(),
-    ));
-    let thumbnails = LibretroThumbnails;
-    let thegamesdb = TheGamesDb::new(
-        &transport,
-        ProviderKey::load("TheGamesDB", key_files.thegamesdb_key_file.as_deref()),
-        &context.root,
-    );
-    // IGDB is POST-only and always asks through the shared limiter; its
-    // credentials come from the private secrets folder.
-    let igdb_limiter = RequestLimiter::shared(&context.root);
-    archivefs_core::metadata_engine::providers::igdb::register_limits(&igdb_limiter);
-    let igdb_transport = LimitedEngineTransport::new(
-        UreqEngineTransport::new(),
-        igdb_limiter,
-        Provider::Igdb,
-        Priority::Foreground,
-    );
-    let igdb = Igdb::new(&igdb_transport, ProviderKey::load_private(Provider::Igdb));
-    let steamgriddb = SteamGridDb::new(
-        &transport,
-        ProviderKey::load("SteamGridDB", key_files.steamgriddb_key_file.as_deref()),
-    );
-    let romm_cache = archivefs_core::identity_source::settings::default_identity_root()
-        .ok()
-        .and_then(|root| {
-            load_cache(
-                &IdentityCacheLocation::new(&root, IdentityProvider::Romm),
-                None,
-            )
-            .ok()
-        });
-    let romm = RommCacheProvider::new(romm_cache.as_ref());
-    let providers: Vec<&dyn ScrapeProvider> = vec![
-        &hasheous,
-        &thumbnails,
-        &thegamesdb,
-        &igdb,
-        &steamgriddb,
-        &romm,
-    ];
-    let downloader = AssetDownloader::new(&assets, &transport);
-    let queue = DownloadQueue::new(&context.root);
-    // A provider's rate-limit pause holds across batches and runs.
-    let scraper = Scraper::new(&store, &assets, &policy, providers)
-        .with_downloads(
-            (!options.queue_artwork).then_some(&downloader),
-            Some(&queue),
-        )
-        .with_saved_pauses(&context.root)?;
-    let mut request = ScrapeRequest::default();
-    if options.fields_only {
-        request.want_assets.clear();
-    }
-    let result = scrape_with(context, &options, &scraper, &store, &request);
-    if hasheous.key_refused() {
-        eprintln!(
-            "Hasheous refused the application key, so it was asked without it. \
-             Put a working key in the key file, or remove it with \
-             `metadata key-file hasheous --clear`."
-        );
-    }
-    result
+    // The engine is put together in one place for the command line and the
+    // window alike: limiter, consent and one run at a time included.
+    let settings = RunSettings {
+        engine_root: &context.root,
+        priority: Priority::Foreground,
+        queue_artwork: options.queue_artwork,
+        screenscraper: None,
+    };
+    with_engine(
+        settings,
+        &mut |note| eprintln!("{note}"),
+        |scraper, store, _policy| {
+            let mut request = ScrapeRequest::default();
+            if options.fields_only {
+                request.want_assets.clear();
+            }
+            scrape_with(context, &options, scraper, store, &request)
+        },
+    )?
 }
 
 fn scrape_with(
@@ -590,10 +512,16 @@ fn scrape_with(
     let name = |archive: &archivefs_core::PersistedArchive| {
         archive.absolute_path.to_string_lossy().into_owned()
     };
+    // Done unless something known since, such as verification, is worth
+    // another look at what was held or not found.
     let done = |archive: &archivefs_core::PersistedArchive| {
         matches!(
             store.find(None, &archive.absolute_path),
-            Ok(Some(record)) if record.has_provider_answers()
+            Ok(Some(record)) if record.has_provider_answers() && {
+                let mut evidence = evidence_of(&database, archive);
+                evidence.send_unverified_name = options.search_by_file_name;
+                !needs_another_look(&record, &evidence)
+            }
         )
     };
     let mut item = |archive: &archivefs_core::PersistedArchive| {
@@ -945,6 +873,7 @@ fn reject_extra(args: &[String], command: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use archivefs_core::metadata_engine::runner::optional_hasheous_key;
 
     fn run_in(root: &Path, args: &[&str]) -> CliResult {
         let mut all = vec![
@@ -1095,7 +1024,7 @@ mod tests {
     #[test]
     fn a_hasheous_key_file_is_optional_and_recorded_by_path_only() {
         let root = tempfile::tempdir().unwrap();
-        assert!(optional_hasheous_key(None).is_none());
+        assert!(optional_hasheous_key(None, &mut |_| {}).is_none());
         let key = root.path().join("hasheous-key");
         // Not shaped like any real key.
         std::fs::write(&key, "hasheous-test-word\n").unwrap();
@@ -1104,10 +1033,10 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
             // An unusable file is reported and Hasheous is asked without it.
-            assert!(optional_hasheous_key(Some(&key)).is_none());
+            assert!(optional_hasheous_key(Some(&key), &mut |_| {}).is_none());
             std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
-        assert!(optional_hasheous_key(Some(&key)).is_some());
+        assert!(optional_hasheous_key(Some(&key), &mut |_| {}).is_some());
         let key_text = key.display().to_string();
         run_in(root.path(), &["key-file", "hasheous", &key_text]).unwrap();
         let saved = std::fs::read_to_string(root.path().join("providers.json")).unwrap();

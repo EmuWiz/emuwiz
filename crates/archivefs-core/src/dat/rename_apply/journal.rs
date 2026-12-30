@@ -727,6 +727,8 @@ pub mod display_read {
         answers: HashMap<PathBuf, Answer>,
         /// No folder is looked at at all: only the journals' own records.
         records_only: bool,
+        /// A folder whose drive did not answer is where the journal says.
+        silent_as_recorded: bool,
     }
 
     thread_local! {
@@ -752,6 +754,31 @@ pub mod display_read {
             Self::open(true)
         }
 
+        /// Folders are looked at as in [`DisplayRead::begin`], but one whose
+        /// drive did not answer in time counts as being where the journal
+        /// says. Only for [`crate::catalogue_supersession::RecordedRenames`].
+        pub(crate) fn silent_as_recorded() -> Self {
+            Self::trusting_silence(Self::begin())
+        }
+
+        /// [`DisplayRead::silent_as_recorded`] with this gate, for tests.
+        #[cfg(test)]
+        pub(crate) fn silent_as_recorded_with(gate: crate::bounded_paths::PathGate) -> Self {
+            Self::trusting_silence(Self::begin_with(gate))
+        }
+
+        /// Inside another display read, that read's rule stays.
+        fn trusting_silence(read: Self) -> Self {
+            if read.outer {
+                SCOPE.with(|scope| {
+                    if let Some(scope) = scope.borrow_mut().as_mut() {
+                        scope.silent_as_recorded = true;
+                    }
+                });
+            }
+            read
+        }
+
         fn open(records_only: bool) -> Self {
             Self::open_with(crate::bounded_paths::PathGate::new(), records_only)
         }
@@ -773,6 +800,7 @@ pub mod display_read {
                     gate,
                     answers: HashMap::new(),
                     records_only,
+                    silent_as_recorded: false,
                 });
                 true
             });
@@ -811,6 +839,10 @@ pub mod display_read {
             let answer = scope.gate.ask(path, move || {
                 std::fs::canonicalize(owned).map_err(|e| e.kind())
             });
+            let answer = match answer {
+                None if scope.silent_as_recorded => Some(Ok(path.to_path_buf())),
+                answer => answer,
+            };
             scope.answers.insert(path.to_path_buf(), answer.clone());
             answer
         })

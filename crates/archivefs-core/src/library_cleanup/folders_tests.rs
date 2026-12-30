@@ -4,6 +4,7 @@ use super::*;
 use crate::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY;
 use crate::dat::rename_apply::journal::write_journal;
 use crate::{Config, scan_and_persist};
+use std::os::unix::fs::MetadataExt;
 
 struct Library {
     _dir: tempfile::TempDir,
@@ -76,7 +77,7 @@ fn reorganised_library() -> Library {
             "entries": [{
                 "source_path": from, "destination_path": to,
                 "original_basename": "pacman.zip", "proposed_basename": "Pac-Man (World).zip",
-                "identity": {"size_bytes": 6, "modified_unix": 1, "kind": "regular_file"},
+                "identity": {"size_bytes": 6, "modified_unix": fs::metadata(&to).unwrap().mtime(), "kind": "regular_file"},
                 "state": "applied"
             }]
         }))
@@ -271,6 +272,11 @@ fn everything_certain_is_cleaned_up_in_one_run_and_possible_moves_stay() {
             empty_folders: list.rows.iter().filter(|row| left_empty(row)).count(),
             left_for_review: 3,
             not_connected: 0,
+            drive_busy: 0,
+            kept: KeptReasons {
+                same_name_size_date: 3,
+                ..KeptReasons::default()
+            },
         }
     );
     assert!(totals.empty_folders >= 1);
@@ -387,6 +393,26 @@ fn records_of_a_removed_game_folder_are_never_certain() {
         .unwrap();
     assert_eq!(moved, 2);
     let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
+    // Which drive it was on was never recorded: not offered in this list.
+    let list = folder_list(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
+    let unrecorded = row(&list, &elsewhere);
+    assert_eq!(
+        (unrecorded.retire_count(), unrecorded.eligible()),
+        (0, false)
+    );
+    assert!(
+        unrecorded.why_not.as_ref().unwrap().contains("which drive"),
+        "{unrecorded:?}"
+    );
+    let binding = crate::catalogue_health::SourceRootBinding::inspect(&elsewhere).unwrap();
+    lib.db
+        .connection_for_tests()
+        .execute(
+            "INSERT INTO source_scan_bindings (source_folder_id,root_identity_json,generation) \
+             VALUES (99,?1,1)",
+            [serde_json::to_string(&binding).unwrap()],
+        )
+        .unwrap();
     let list = folder_list(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
     let removed = row(&list, &elsewhere);
     assert_eq!(removed.kind, FolderKind::RemovedFromSettings);
@@ -763,7 +789,7 @@ fn a_separate_copy_is_never_combined_as_a_move() {
             "entries": [{
                 "source_path": old, "destination_path": copy,
                 "original_basename": "pacman.zip", "proposed_basename": "Pac-Man (World).zip",
-                "identity": {"size_bytes": 6, "modified_unix": 1, "kind": "regular_file"},
+                "identity": {"size_bytes": 6, "modified_unix": fs::metadata(&copy).unwrap().mtime(), "kind": "regular_file"},
                 "state": "applied"
             }]
         }))

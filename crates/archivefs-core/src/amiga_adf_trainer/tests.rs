@@ -859,10 +859,7 @@ fn a_switched_on_trainer_for_this_exact_disk_becomes_commands_and_nothing_touche
         .iter()
         .map(|(_, s)| s.amiberry_line())
         .collect();
-    assert_eq!(
-        lines,
-        ["READ_MEM 0x0001a2b4 1", "WRITE_MEM 0x0001a2b4 1 0x9"]
-    );
+    assert_eq!(lines, ["READ_MEM\t107188\t1", "WRITE_MEM\t107188\t1\t9"]);
 
     // Another emulator that cannot express it: shown unsupported, not applied.
     let (standings, script) = build_start(&p, &imp.trainers, &choices, AmigaEmulator::FsUae);
@@ -914,4 +911,101 @@ fn a_trainer_with_no_stated_timing_is_unsupported_on_every_emulator_never_applie
     let (standings, script) = build_start(&p, &imp.trainers, &choices, AmigaEmulator::Amiberry);
     assert_eq!(standings[0].proof, TrainerProof::Unsupported);
     assert!(script.steps.is_empty());
+}
+
+#[test]
+fn a_hold_cheat_with_guards_becomes_guard_then_held_write_for_each_byte() {
+    let fx = Fx::new();
+    let m = fx.adf("a.adf", "Alpha");
+    let writes = json!([
+        {"width": "byte", "address": "0x1e0d4", "value": 5, "original": 5, "timing": "every_frame"},
+        {"width": "byte", "address": "0x1e0d5", "value": 5, "original": 5, "timing": "every_frame"},
+    ]);
+    let imp = import(vec![entry(&[(&m, Some(1))], "disk", Some(1), writes)]);
+    let p = plan(&imp, &AmigaTrainerContext::for_media(&m));
+    let mut choices = TrainerChoices::default();
+    choices.set(&p.media_sha256, &trainer_key(&imp.trainers[0]), true);
+    let (_, script) = build_start(&p, &imp.trainers, &choices, AmigaEmulator::Amiberry);
+    let lines: Vec<String> = script
+        .steps
+        .iter()
+        .map(|(_, s)| s.amiberry_line())
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "READ_MEM\t123092\t1",
+            "WRITE_MEM\t123092\t1\t5",
+            "READ_MEM\t123093\t1",
+            "WRITE_MEM\t123093\t1\t5",
+        ]
+    );
+    assert!(
+        script
+            .steps
+            .iter()
+            .filter(|(_, s)| matches!(s, RuntimeStep::Hold { .. }))
+            .count()
+            == 2
+    );
+}
+
+fn fake_ipf(extra: u8) -> Vec<u8> {
+    let mut bytes = b"CAPS\0\0\0\x0c\0\0\0\0".to_vec();
+    bytes.extend_from_slice(&[extra; 64]);
+    bytes
+}
+
+#[test]
+fn an_ipf_is_matched_by_whole_file_checksum_and_header_and_never_written() {
+    let fx = Fx::new();
+    let path = fx.dir.path().join("game.ipf");
+    std::fs::write(&path, fake_ipf(1)).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    let m = inspect_ipf_media(&path, None, true).unwrap();
+    assert_eq!(m.kind, DiskImageKind::Ipf);
+    let imp = import(vec![entry(
+        &[(&m, Some(1))],
+        "disk",
+        Some(1),
+        timed_lives("every_frame", Some(5)),
+    )]);
+    let p = plan(&imp, &AmigaTrainerContext::for_media(&m));
+    let mut choices = TrainerChoices::default();
+    choices.set(&p.media_sha256, &trainer_key(&imp.trainers[0]), true);
+    let (standings, script) = build_start(&p, &imp.trainers, &choices, AmigaEmulator::Amiberry);
+    assert!(standings[0].not_for_this_version.is_none());
+    assert_eq!(script.steps.len(), 2, "a guard read, then the held write");
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    // A different image (a different hash) is not for this version.
+    let other = fx.dir.path().join("other.ipf");
+    std::fs::write(&other, fake_ipf(2)).unwrap();
+    let other_media = inspect_ipf_media(&other, None, true).unwrap();
+    let wrong = plan(&imp, &AmigaTrainerContext::for_media(&other_media));
+    let (standings, script) = build_start(&wrong, &imp.trainers, &choices, AmigaEmulator::Amiberry);
+    assert!(standings[0].not_for_this_version.is_some());
+    assert!(script.steps.is_empty());
+}
+
+#[test]
+fn an_ipf_needs_its_header_and_the_library_saying_amiga() {
+    let fx = Fx::new();
+    let bad = fx.dir.path().join("bad.ipf");
+    std::fs::write(&bad, vec![0u8; 100]).unwrap();
+    assert!(inspect_ipf_media(&bad, None, true).is_err());
+    let path = fx.dir.path().join("game.ipf");
+    std::fs::write(&path, fake_ipf(1)).unwrap();
+    let m = inspect_ipf_media(&path, None, false).unwrap();
+    let imp = import(vec![entry(
+        &[(&m, Some(1))],
+        "disk",
+        Some(1),
+        timed_lives("every_frame", Some(5)),
+    )]);
+    let p = plan(&imp, &AmigaTrainerContext::for_media(&m));
+    assert!(
+        !p.assessments[0].can_plan(),
+        "without the library placing it under Amiga the platform is not verified"
+    );
 }

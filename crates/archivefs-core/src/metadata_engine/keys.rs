@@ -148,14 +148,30 @@ pub fn private_key_path_in(config_root: &Path, provider: Provider) -> PathBuf {
 /// Refuses a folder (or file) that sits inside a Git worktree: a key that
 /// could be committed is never accepted.
 fn refuse_inside_git_worktree(path: &Path) -> Result<(), String> {
-    for ancestor in path.ancestors().skip(1) {
-        if std::fs::symlink_metadata(ancestor.join(".git")).is_ok() {
-            return Err(
-                "the private key folder is inside a Git folder, which is not allowed".to_string(),
-            );
-        }
+    if path.ancestors().skip(1).any(is_git_checkout) {
+        return Err("the private key folder is inside a Git folder, which is not allowed".into());
     }
     Ok(())
+}
+
+/// Whether `folder` is the top of a Git checkout: its `.git` is a file (the
+/// pointer of a linked worktree or submodule), a link, or a folder holding
+/// `HEAD`. A leftover `.git` folder without `HEAD` is not a repository. A
+/// marker that cannot be examined counts as one.
+fn is_git_checkout(folder: &Path) -> bool {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let marker = folder.join(".git");
+    let examined = std::fs::symlink_metadata(&marker).and_then(|metadata| {
+        if metadata.is_dir() {
+            std::fs::symlink_metadata(marker.join("HEAD")).map(|_| ())
+        } else {
+            Ok(())
+        }
+    });
+    match examined {
+        Ok(()) => true,
+        Err(error) => !matches!(error.kind(), NotFound | NotADirectory),
+    }
 }
 
 #[cfg(unix)]
@@ -422,9 +438,27 @@ mod tests {
         fn a_folder_inside_a_git_worktree_is_refused() {
             let root = config_root();
             std::fs::create_dir(root.path().join(".git")).unwrap();
+            std::fs::write(root.path().join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
             let error = store_private_key_in(root.path(), Provider::MobyGames, "not-a-real-key")
                 .unwrap_err();
             assert!(error.contains("Git"), "{error}");
+        }
+
+        #[test]
+        fn a_folder_under_a_git_pointer_file_is_refused() {
+            let root = config_root();
+            std::fs::write(root.path().join(".git"), "gitdir: /nonexistent\n").unwrap();
+            let error = store_private_key_in(root.path(), Provider::MobyGames, "not-a-real-key")
+                .unwrap_err();
+            assert!(error.contains("Git"), "{error}");
+        }
+
+        #[test]
+        fn a_leftover_git_folder_without_head_does_not_block_the_key() {
+            let root = config_root();
+            std::fs::create_dir_all(root.path().join(".git/info")).unwrap();
+            store_private_key_in(root.path(), Provider::Igdb, "not-a-real-key").unwrap();
+            ProviderKey::load_private_in(root.path(), Provider::Igdb).unwrap();
         }
 
         #[test]
