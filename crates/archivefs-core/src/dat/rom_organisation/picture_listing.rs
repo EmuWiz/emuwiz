@@ -98,7 +98,7 @@ pub struct PictureListing {
     /// (the name, the different picture kept beside it as an alternative)
     pub alternatives: Vec<(PathBuf, PathBuf)>,
     /// Moves refused a name, until they are given an alternative one.
-    refused_moves: BTreeSet<(PathBuf, PathBuf)>,
+    pub(super) refused_moves: BTreeSet<(PathBuf, PathBuf)>,
     /// Games for which no picture could be found.
     pub without_picture: usize,
 }
