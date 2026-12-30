@@ -1002,7 +1002,9 @@ fn of_games(
 }
 
 fn stem_of(path: &Path) -> Option<std::ffi::OsString> {
-    path.file_stem().map(std::ffi::OsString::from)
+    let stem = path.file_stem().map(std::ffi::OsString::from)?;
+    // A kept alternative belongs to the game its name is built on.
+    Some(crate::rom_folder_media::without_alternative(&stem).0)
 }
 
 /// The (old stem, new stem) of each move, for a quick look-up.

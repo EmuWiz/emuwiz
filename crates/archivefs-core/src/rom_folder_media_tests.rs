@@ -219,3 +219,36 @@ fn media_named_for_an_unrenamed_copy_stays_with_it_and_is_not_reported() {
     );
     assert_eq!(plan.refused.len(), 2);
 }
+
+#[test]
+fn a_kept_alternative_picture_follows_its_game() {
+    let dir = tempfile::tempdir().unwrap();
+    let covers = dir.path().join("covers");
+    std::fs::create_dir(&covers).unwrap();
+    for name in [
+        "Old.png",
+        "Old (alternative).png",
+        "Old (alternative 2).png",
+    ] {
+        std::fs::write(covers.join(name), name).unwrap();
+    }
+    std::fs::write(dir.path().join("New.tap"), "game").unwrap();
+    let moves = std::collections::BTreeMap::from([(
+        dir.path().join("Old.tap"),
+        dir.path().join("New.tap"),
+    )]);
+    let mut renamed: Vec<_> = super::plan(&moves)
+        .renames
+        .into_iter()
+        .map(|(_, to)| to.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    renamed.sort();
+    assert_eq!(
+        renamed,
+        [
+            "New (alternative 2).png",
+            "New (alternative).png",
+            "New.png"
+        ]
+    );
+}
