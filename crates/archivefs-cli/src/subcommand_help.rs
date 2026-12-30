@@ -313,6 +313,10 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
         "Read-only: lists where the artwork and manuals of a rename in which games traded names lie, and where they belong; writes and fetches nothing.",
     ),
     brief(
+        "rename-picture-repair",
+        "Repairs those pictures and manuals exactly as one preview showed (--preview <fingerprint>), or takes it back (--undo); nothing is deleted.",
+    ),
+    brief(
         "library-upgrade",
         "Upgrade an older library database; without --confirm it only reports.",
     ),

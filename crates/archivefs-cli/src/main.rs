@@ -1456,6 +1456,9 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         "rename-picture-preview" => {
             print!("{}", picture_preview::run(args.collect())?);
         }
+        "rename-picture-repair" => {
+            print!("{}", picture_preview::repair(args.collect())?);
+        }
         "database-recover-journal" => {
             print!("{}", journal_recovery::run(args.collect())?);
         }

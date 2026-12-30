@@ -4,6 +4,7 @@
 use archivefs_core::dat::rom_organisation::picture_listing::{
     Action, DEFAULT_PICTURE_RULE, Evidence, Line, list_pictures,
 };
+use archivefs_core::dat::rom_organisation::picture_repair;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -60,6 +61,11 @@ pub fn run(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
         listing.alternatives.len()
     );
     let _ = writeln!(out, "Rule: {}", DEFAULT_PICTURE_RULE);
+    let _ = writeln!(
+        out,
+        "Preview fingerprint: {}",
+        picture_repair::preview_fingerprint(&journal, &operation)?
+    );
     out.push_str(&accounting(&listing.lines));
     for line in &listing.lines {
         let action = match line.action {
@@ -152,4 +158,42 @@ fn accounting(lines: &[Line]) -> String {
         let _ = writeln!(out, "  {count} {end}");
     }
     out
+}
+
+/// `rename-picture-repair`: does what one preview showed, or takes it back.
+pub fn repair(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
+    const USAGE: &str = "usage: rename-picture-repair --journal <folder> --operation <id> \
+                         (--preview <fingerprint> | --undo)";
+    let (mut journal, mut operation, mut preview, mut undo) = (None, None, None, false);
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--journal" => journal = args.next().map(PathBuf::from),
+            "--operation" => operation = args.next(),
+            "--preview" => preview = args.next(),
+            "--undo" => undo = true,
+            other => {
+                return Err(format!("unknown argument {other}. Nothing was run.\n{USAGE}").into());
+            }
+        }
+    }
+    let (Some(journal), Some(operation)) = (journal, operation) else {
+        return Err(format!("Nothing was run.\n{USAGE}").into());
+    };
+    let report = match (preview, undo) {
+        (Some(preview), false) => picture_repair::apply(&journal, &operation, &preview)?,
+        (None, true) => picture_repair::take_back(&journal, &operation)?,
+        _ => return Err(format!("Nothing was run.\n{USAGE}").into()),
+    };
+    let mut out = format!(
+        "{} changes made, {} already done, {} failed, {} conflicts kept both.\n",
+        report.made,
+        report.already,
+        report.failed.len(),
+        report.conflicts.len()
+    );
+    for (file, why) in &report.failed {
+        let _ = writeln!(out, "FAILED\t{}\t{why}", file.display());
+    }
+    Ok(out)
 }

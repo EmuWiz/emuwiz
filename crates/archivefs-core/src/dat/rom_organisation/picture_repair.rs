@@ -426,6 +426,75 @@ pub fn repair(journal_dir: &Path, operation: &str) -> Result<RepairReport, Strin
     Ok(report)
 }
 
+/// What a preview shows it will do, as one short value: the same files with
+/// the same bytes going to the same places give the same fingerprint.
+#[must_use]
+pub fn fingerprint(plan: &RepairPlan) -> String {
+    let mut said: Vec<String> = plan
+        .steps
+        .iter()
+        .map(|step| serde_json::to_string(step).unwrap_or_default())
+        .chain(plan.alternatives.iter().map(|pair| format!("{pair:?}")))
+        .chain(plan.conflicts.iter().map(|pair| format!("{pair:?}")))
+        .collect();
+    said.sort();
+    let mut hash = Sha256::new();
+    hash.update(plan.operation.as_bytes());
+    for one in said {
+        hash.update(one.as_bytes());
+        hash.update([0]);
+    }
+    hash.finalize()
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The fingerprint of what [`apply`] would do now.
+pub fn preview_fingerprint(journal_dir: &Path, operation: &str) -> Result<String, String> {
+    Ok(fingerprint(&match saved_plan(journal_dir, operation)? {
+        Some(plan) => plan,
+        None => steps_of(operation, &list_pictures(journal_dir, operation)),
+    }))
+}
+
+/// Whether anything that reads or writes these files is open.
+fn may_change() -> Result<(), String> {
+    crate::dat::rename_apply::writer_gate::check()?;
+    if crate::es_de_gamelist_relink::es_de_may_be_running() {
+        return Err("ES-DE is open. Close it first; nothing was changed.".to_string());
+    }
+    if crate::retroarch_playlist_relink::retroarch_is_running() {
+        return Err("RetroArch is open. Close it first; nothing was changed.".to_string());
+    }
+    Ok(())
+}
+
+const BUSY: &str = "A rename is still being finished; try again shortly. Nothing was changed.";
+
+/// [`repair`] as a person runs it: only what the preview with `expected`
+/// showed, with no other writer at work.
+pub fn apply(journal_dir: &Path, operation: &str, expected: &str) -> Result<RepairReport, String> {
+    may_change()?;
+    let _turn = super::playlist_follow::follow_turn(journal_dir).ok_or(BUSY)?;
+    if preview_fingerprint(journal_dir, operation)? != expected {
+        return Err(
+            "This is not what the preview showed (the files have changed, or the \
+                    fingerprint is another preview's). Preview again; nothing was changed."
+                .to_string(),
+        );
+    }
+    repair(journal_dir, operation)
+}
+
+/// [`undo`] as a person runs it.
+pub fn take_back(journal_dir: &Path, operation: &str) -> Result<RepairReport, String> {
+    may_change()?;
+    let _turn = super::playlist_follow::follow_turn(journal_dir).ok_or(BUSY)?;
+    undo(journal_dir, operation)
+}
+
 /// Puts back everything the repair of `operation` made: moved files return to
 /// their names, and a copy it made is removed only while it is still that copy.
 pub fn undo(journal_dir: &Path, operation: &str) -> Result<RepairReport, String> {

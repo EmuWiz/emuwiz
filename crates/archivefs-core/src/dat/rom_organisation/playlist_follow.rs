@@ -1910,7 +1910,7 @@ static FOLLOWING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// start-up catch-up of one) and a rename in another would otherwise plan the
 /// same renames and append to the same records at once. Held for as long as
 /// the value lives.
-struct FollowTurn {
+pub(super) struct FollowTurn {
     _in_process: std::sync::MutexGuard<'static, ()>,
     _file: Option<std::fs::File>,
 }
@@ -1932,7 +1932,7 @@ fn follow_turn_or_mark(journal_dir: &Path, history_ids: &[&str]) -> Option<Follo
     turn
 }
 
-fn follow_turn(journal_dir: &Path) -> Option<FollowTurn> {
+pub(super) fn follow_turn(journal_dir: &Path) -> Option<FollowTurn> {
     follow_turn_within(journal_dir, TURN_WAIT)
 }
 
