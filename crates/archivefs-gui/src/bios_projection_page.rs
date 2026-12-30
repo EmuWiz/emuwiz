@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 
 mod amiga_roms;
+mod core_setup;
 mod information_viewer;
 pub(crate) use information_viewer::FirmwareNavigation;
 
@@ -52,6 +53,7 @@ pub(crate) struct BiosProjectionPageState {
     doctor_refresh_requested: bool,
     information: information_viewer::FirmwareInformationViewer,
     amiga_roms: amiga_roms::AmigaRoms,
+    core_setup: core_setup::CoreSetup,
     /// Set once the remembered folder has been asked for.
     asked: bool,
     /// The folder EmuWiz remembers, and whether it is there now.
@@ -143,6 +145,13 @@ impl BiosProjectionPageState {
                 });
             }
             ui.small("Undo removes only links created by this setup and never removes source BIOS files.");
+        }
+        if let Some(folder) = self.core_setup.show(
+            ui,
+            self.remembered.as_ref().map(|(folder, _)| folder.as_path()),
+        ) {
+            self.master_root = folder.display().to_string();
+            self.remember(ui.ctx(), Some(folder));
         }
         let Some(result) = &self.result else {
             ui.separator();
@@ -237,6 +246,11 @@ impl BiosProjectionPageState {
     }
 
     /// Read-only firmware information shown above the setup controls.
+    /// RetroArch system folders found from the installations' own settings.
+    pub(crate) fn set_retroarch_system_dirs(&mut self, dirs: Vec<PathBuf>) {
+        self.core_setup.set_system_dirs(dirs);
+    }
+
     pub(crate) fn information(&mut self) -> &mut information_viewer::FirmwareInformationViewer {
         &mut self.information
     }
