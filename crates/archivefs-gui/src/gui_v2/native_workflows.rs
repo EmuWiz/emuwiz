@@ -2478,6 +2478,8 @@ impl NativeWorkflows {
             ("PPSSPP", "ppsspp")
         } else if playstation {
             ("DuckStation", "duckstation")
+        } else if system.eq_ignore_ascii_case("GameCube") || system.eq_ignore_ascii_case("Wii") {
+            ("Dolphin", "dolphin")
         } else if system.eq_ignore_ascii_case("Xbox360") {
             ("Xenia", "xenia")
         } else {

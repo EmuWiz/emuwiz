@@ -2047,6 +2047,8 @@ pub(crate) enum StandaloneProcess {
     DuckStation(LaunchedDuckStationProcess),
     /// PCSX2 on a disc unpacked from a ZIP.
     Pcsx2(LaunchedPcsx2Process),
+    /// Dolphin on a disc unpacked from an archive.
+    Dolphin(archivefs_core::launch::LaunchedDolphinProcess),
     Ppsspp(LaunchedPpssppProcess),
     FsUae(archivefs_core::launch::process_spawn::WatchedProcess),
     FsUaeIpfZip(archivefs_core::launch::fsuae_ipf_zip::FsUaeIpfZipSession),
@@ -2105,6 +2107,7 @@ fn early_error_text(process: &mut StandaloneProcess, ran: std::time::Duration) -
         StandaloneProcess::Tsugaru(p) => ("Tsugaru", p.poll()),
         StandaloneProcess::DuckStation(p) => ("DuckStation", p.poll()),
         StandaloneProcess::Pcsx2(p) => ("PCSX2", p.poll()),
+        StandaloneProcess::Dolphin(p) => ("Dolphin", p.poll()),
         StandaloneProcess::Ppsspp(p) => ("PPSSPP", p.poll()),
         StandaloneProcess::FsUae(p) => ("FS-UAE", p.poll()),
         StandaloneProcess::FsUaeIpfZip(p) => ("FS-UAE", p.poll()),
@@ -2732,6 +2735,7 @@ impl StandaloneLaunchState {
                     }
                     StandaloneProcess::DuckStation(p) => p.poll().is_some(),
                     StandaloneProcess::Pcsx2(p) => p.poll().is_some(),
+                    StandaloneProcess::Dolphin(p) => p.poll().is_some(),
                     StandaloneProcess::Ppsspp(p) => p.poll().is_some(),
                     StandaloneProcess::MelonDs(p) => p.poll().is_some(),
                     StandaloneProcess::MelonDsCheats(session) => {

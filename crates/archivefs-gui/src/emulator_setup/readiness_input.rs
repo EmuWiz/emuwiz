@@ -219,7 +219,39 @@ pub(crate) fn disc_zip_roots(
     {
         return psp_zip_setup(readiness).map(|setup| DiscZipRoots::Psp(Box::new(setup)));
     }
+    if system.eq_ignore_ascii_case(archivefs_core::launch::DOLPHIN_SUPPORTED_PLATFORM_ID)
+        || system.eq_ignore_ascii_case("Wii")
+    {
+        return dolphin_archive_setup(readiness)
+            .map(|setup| DiscZipRoots::Dolphin(Box::new(setup)));
+    }
     None
+}
+
+/// The Dolphin a disc unpacked from an archive is started with: the already
+/// scanned profile, only when exactly one can be started. Never a guess
+/// between two; `None` then, and the Launch page says what to choose.
+fn dolphin_archive_setup(
+    readiness: &crate::emulator_readiness_state::EmulatorReadinessState,
+) -> Option<launch_readiness_page::disc_zip::DolphinZipSetup> {
+    let crate::emulator_readiness_state::DolphinLocalProfilesState::Ready(ready) =
+        &readiness.dolphin_local_profiles
+    else {
+        return None;
+    };
+    let mut startable = ready.discovery.profiles.iter().filter(|profile| {
+        archivefs_core::patch_manager::resolve_dolphin_native_launch_binding(profile, &ready.roots)
+            .is_ok()
+    });
+    let profile = startable.next()?.clone();
+    if startable.next().is_some() {
+        return None;
+    }
+    Some(launch_readiness_page::disc_zip::DolphinZipSetup {
+        roots: ready.roots.clone(),
+        profile,
+        known_game_id: None,
+    })
 }
 
 /// The xemu setup the player's saved choice for the Xbox system names (a
