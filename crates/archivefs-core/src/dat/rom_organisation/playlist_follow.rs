@@ -864,6 +864,15 @@ pub(super) fn media_beside(moves: &BTreeMap<PathBuf, PathBuf>) -> Vec<(PathBuf, 
     crate::rom_folder_media::plan(moves).renames
 }
 
+/// [`media_beside`] that tells its progress and honours a cancel.
+pub(super) fn media_beside_watching(
+    moves: &BTreeMap<PathBuf, PathBuf>,
+    progress: &mut dyn FnMut(usize, usize),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Vec<(PathBuf, PathBuf)> {
+    crate::rom_folder_media::plan_watching(moves, progress, cancel).renames
+}
+
 /// The game lists in those folders.
 pub(super) fn lists_beside(moves: &BTreeMap<PathBuf, PathBuf>) -> Vec<PathBuf> {
     base_folders(moves)
