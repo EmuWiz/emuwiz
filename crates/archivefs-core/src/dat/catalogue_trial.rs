@@ -659,6 +659,14 @@ fn is_region(tag: &str) -> bool {
         "asia",
         "en",
         "ja",
+        "sv",
+        "pt",
+        "ko",
+        "zh",
+        "da",
+        "fi",
+        "pl",
+        "ru",
     ];
     tag.split([',', '-', ' '])
         .map(str::trim)
@@ -674,6 +682,11 @@ fn is_revision(tag: &str) -> bool {
 
 /// The words that number one part of a set (`Disk 1 of 2`, `Side B`).
 const PART_WORDS: [&str; 6] = ["disk", "disc", "side", "tape", "cart", "part"];
+
+/// Two-letter language codes, as No-Intro writes them in a list.
+const LANGUAGES: &[&str] = &[
+    "en", "ja", "fr", "de", "es", "it", "nl", "sv", "pt", "ko", "zh", "da", "fi", "pl", "ru",
+];
 
 /// One country written the same way whatever the naming style (`JP` and
 /// `Japan`, `US` and `USA`, `EU` and `Europe`).
@@ -708,9 +721,13 @@ fn what_it_says(tags: &[String]) -> BTreeMap<String, BTreeSet<String>> {
                 .split([',', '-', ' '])
                 .map(str::trim)
                 .filter(|part| !part.is_empty());
-            // A list ("En,Fr,De") or a lone language code is languages;
-            // anything else names countries.
-            let languages = tag.contains(',') || matches!(tag.as_str(), "en" | "ja");
+            // Languages only when every part is a language code: a list
+            // ("En,Fr,De") or a lone code that is no country ("En", "Ja").
+            // "(USA, Europe)" and "(De)" (Germany, in TOSEC) name countries.
+            let parts = parts.collect::<Vec<_>>();
+            let languages = parts.iter().all(|part| LANGUAGES.contains(part))
+                && (tag.contains(',') || matches!(tag.as_str(), "en" | "ja"));
+            let parts = parts.into_iter();
             for part in parts {
                 if languages {
                     add("language", part.to_string());
@@ -1197,6 +1214,18 @@ mod tests {
             likely[0].entry_name,
             "Gradius (1987)(Konami)(JP)(Rev 1)(Side A)"
         );
+        // A list of countries is countries, not languages.
+        let index_lists = index(&[
+            "Gradius (1987)(Konami)(Japan)",
+            "Gradius (1987)(Konami)(Europe)",
+        ]);
+        let lists = suggest(
+            "Gradius (1987)(Konami)(USA, Europe).zip",
+            &index_lists,
+            "why",
+        );
+        assert_eq!(lists.len(), 1, "{lists:#?}");
+        assert_eq!(lists[0].entry_name, "Gradius (1987)(Konami)(Europe)");
         // A shared language never hides another country, a shared disk
         // never hides another side, and one naming style matches another.
         let index_mixed = index(&[
