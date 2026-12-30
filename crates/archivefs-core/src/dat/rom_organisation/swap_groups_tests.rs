@@ -104,6 +104,7 @@ impl Ring {
             chunk,
             &AtomicBool::new(false),
             &mut |_| {},
+            &mut |_| {},
         );
         match applied
             .results
@@ -413,6 +414,7 @@ fn a_ring_that_changed_is_left_out_and_the_other_ring_is_renamed() {
         1000,
         &AtomicBool::new(false),
         &mut |_| {},
+        &mut |_| {},
     );
     let ok = |name: &str| {
         applied
@@ -623,4 +625,72 @@ fn a_batch_reads_the_journal_the_batch_before_it_sealed() {
         (first, again)
     });
     assert_eq!(held, (1, 1));
+}
+
+#[test]
+fn a_stop_ends_the_run_after_the_block_under_way_and_undo_puts_that_part_back() {
+    let names = [
+        "A [a].nes",
+        "A [b].nes",
+        "B [a].nes",
+        "B [b].nes",
+        "C [a].nes",
+        "C [b].nes",
+        "D [a].nes",
+        "D [b].nes",
+    ];
+    let lib = Ring::new(&names);
+    let before = lib.listing();
+    let mut previews = Vec::new();
+    for (i, pair) in names.chunks(2).enumerate() {
+        previews.extend(lib.previews_of(pair, &format!("ring-{i}")));
+    }
+    let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+    let stop = AtomicBool::new(false);
+    let mut stages = Vec::new();
+    let applied = apply_rings(
+        &refs,
+        &lib.db,
+        &lib.journal(),
+        &RetroArchSaveLocations::default(),
+        2,
+        &stop,
+        &mut |_| {},
+        &mut |now| {
+            stages.push((now.step, now.stage, now.games_done));
+            // Stop pressed while the first block is under way.
+            if now.step == 2 {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        },
+    );
+    let after = lib.listing();
+    assert!(
+        after.keys().all(|name| !name.contains("(swapping")),
+        "no file waits under a temporary name: {after:?}"
+    );
+    // The first block (two pairs) is done, the rest is untouched.
+    assert_eq!(after["A [a].nes"], "content of A [b].nes");
+    assert_eq!(after["B [a].nes"], "content of B [b].nes");
+    assert_eq!(after["C [a].nes"], "content of C [a].nes");
+    assert_eq!(after["D [b].nes"], "content of D [b].nes");
+    let ok = applied.results.iter().filter(|(_, r)| r.is_ok()).count();
+    let refused: Vec<_> = applied
+        .results
+        .iter()
+        .filter_map(|(_, r)| r.as_ref().err())
+        .collect();
+    assert_eq!((ok, refused.len()), (4, 4));
+    assert!(refused[0].contains("4 of 8"), "{}", refused[0]);
+    assert!(
+        !note_path_exists(&lib),
+        "a stopped run leaves nothing to settle"
+    );
+    assert!(stages.iter().any(|(_, stage, _)| *stage == Stage::Parking));
+    assert!(stages.iter().any(|(_, stage, _)| *stage == Stage::Renaming));
+    assert!(stages.iter().any(|(_, stage, _)| *stage == Stage::Updating));
+    assert_eq!(stages.last().map(|(_, _, done)| *done), Some(2 * 2));
+    // One Undo puts the part done back.
+    undo_rename_group(&lib.journal(), &applied.ids[0], &AtomicBool::new(false)).unwrap();
+    assert_eq!(lib.listing(), before);
 }

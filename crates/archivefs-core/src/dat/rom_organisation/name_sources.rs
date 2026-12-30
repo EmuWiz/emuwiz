@@ -378,6 +378,12 @@ pub struct PreviewControl {
     /// While an Apply runs: games that already have their new names, the
     /// part under way included (told at each record checkpoint).
     pub renamed_now: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// While games that trade names are renamed: what is being done, 0 when
+    /// nothing of that kind (1 preparing, 2 moving to temporary names, 3 giving
+    /// the final names, 4 updating the library and lists).
+    pub phase: std::sync::atomic::AtomicU8,
+    /// When the first step of games that trade names began (for a time left).
+    pub swaps_began: std::sync::OnceLock<std::time::Instant>,
     pub cancel: std::sync::atomic::AtomicBool,
     /// Archive mounts whose games are never offered a file rename. Their
     /// rows still get a proposed name, without any file being read.

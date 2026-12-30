@@ -259,6 +259,31 @@ pub struct Applied {
     pub net_moves: BTreeMap<PathBuf, PathBuf>,
 }
 
+/// What a run of rings is doing, for the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// Reading what each move needs (library, folders, saves) and checking it.
+    Preparing,
+    /// Moving files to free temporary names.
+    Parking,
+    /// Giving files the names they are to have.
+    Renaming,
+    /// Writing the library, the lists and the artwork that follow the games.
+    Updating,
+}
+
+/// Where a run of rings is, told before each stage of each step.
+#[derive(Debug, Clone, Copy)]
+pub struct Progress {
+    pub stage: Stage,
+    /// The step under way (1-based) and the steps in all.
+    pub step: usize,
+    pub of: usize,
+    /// Games that already have their final names.
+    pub games_done: usize,
+    pub games_total: usize,
+}
+
 /// One rename of a run: which ring it is a step of.
 struct Hop {
     ring: usize,
@@ -283,6 +308,7 @@ pub fn apply_rings(
     chunk: usize,
     cancel: &AtomicBool,
     after_batch: &mut dyn FnMut(&str),
+    progress: &mut dyn FnMut(&Progress),
 ) -> Applied {
     let mut out = Applied::default();
     let mut by_ring: BTreeMap<String, Vec<&GameRenamePreview>> = BTreeMap::new();
@@ -333,11 +359,11 @@ pub fn apply_rings(
     // of `chunk`: a block's rounds are all made before the next block starts,
     // so at most `chunk` files wear a temporary name at any moment.
     let mut roots: HashMap<PathBuf, PathBuf> = HashMap::new();
-    let mut batches: Vec<Vec<Hop>> = Vec::new();
+    let mut batches: Vec<(usize, Vec<Hop>)> = Vec::new();
     let mut taken_names: Vec<PathBuf> = Vec::new();
     let mut ready: Vec<usize> = Vec::new();
     let numbers: Vec<usize> = (0..rings.len()).collect();
-    for block in numbers.chunks(chunk.max(1)) {
+    for (block_number, block) in numbers.chunks(chunk.max(1)).enumerate() {
         let mut hops: Vec<Vec<Hop>> = Vec::new();
         for &number in block {
             let wishes = &rings[number];
@@ -382,7 +408,7 @@ pub fn apply_rings(
             for (_, list) in by_root {
                 let mut list = list.into_iter().peekable();
                 while list.peek().is_some() {
-                    batches.push(list.by_ref().take(chunk.max(1)).collect());
+                    batches.push((block_number, list.by_ref().take(chunk.max(1)).collect()));
                 }
             }
         }
@@ -403,9 +429,40 @@ pub fn apply_rings(
         return out;
     }
     let total = batches.len();
+    let games_total: usize = ready.iter().map(|n| rings[*n].len()).sum();
+    // Hops each ring still needs; a ring is finished when it has none left.
+    let mut needs: HashMap<usize, usize> = HashMap::new();
+    for (_, batch) in &batches {
+        for hop in batch {
+            *needs.entry(hop.ring).or_default() += 1;
+        }
+    }
+    let mut games_done = 0_usize;
     let mut last_of_ring: HashMap<usize, String> = HashMap::new();
-    for (number, batch) in batches.iter().enumerate() {
-        let made = if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+    for (number, (block, batch)) in batches.iter().enumerate() {
+        // A Stop is honoured between blocks only: a block's rounds are all
+        // made, so no ring is left half done by it.
+        if cancel.load(std::sync::atomic::Ordering::Relaxed)
+            && number > 0
+            && batches[number - 1].0 != *block
+        {
+            break;
+        }
+        let parking = batch
+            .first()
+            .is_some_and(|hop| hop.to.to_string_lossy().contains("(swapping"));
+        let mut say = |stage, games_done| {
+            progress(&Progress {
+                stage,
+                step: number + 1,
+                of: total,
+                games_done,
+                games_total,
+            });
+        };
+        let before = games_done;
+        say(Stage::Preparing, before);
+        let made = if cancel.load(std::sync::atomic::Ordering::Relaxed) && number == 0 {
             Err("It was stopped.".to_string())
         } else {
             one_batch(
@@ -417,16 +474,31 @@ pub fn apply_rings(
                     id: group_id.clone(),
                     step: number + 1,
                     of: total,
-                    games: ready.iter().map(|n| rings[*n].len()).sum(),
+                    games: games_total,
+                },
+                &mut |applying| {
+                    let stage = match (applying, parking) {
+                        (false, _) => Stage::Preparing,
+                        (true, true) => Stage::Parking,
+                        (true, false) => Stage::Renaming,
+                    };
+                    say(stage, before);
                 },
             )
         };
         match made {
             Ok(id) => {
-                after_batch(&id);
                 for hop in batch {
                     last_of_ring.insert(hop.ring, id.clone());
+                    if let Some(left) = needs.get_mut(&hop.ring) {
+                        *left -= 1;
+                        if *left == 0 {
+                            games_done += rings[hop.ring].len();
+                        }
+                    }
                 }
+                say(Stage::Updating, games_done);
+                after_batch(&id);
                 out.ids.push(id);
             }
             Err(why) => {
@@ -453,10 +525,22 @@ pub fn apply_rings(
     }
     remove_note(journal_dir, &group_id);
     for number in &ready {
-        let id = last_of_ring.get(number).cloned().unwrap_or_default();
-        for (from, to) in &rings[*number] {
-            out.results.push((from.clone(), Ok(id.clone())));
-            out.net_moves.insert(from.clone(), to.clone());
+        let finished = needs.get(number).is_some_and(|left| *left == 0);
+        if finished {
+            let id = last_of_ring.get(number).cloned().unwrap_or_default();
+            for (from, to) in &rings[*number] {
+                out.results.push((from.clone(), Ok(id.clone())));
+                out.net_moves.insert(from.clone(), to.clone());
+            }
+        } else {
+            for (from, _) in &rings[*number] {
+                out.results.push((
+                    from.clone(),
+                    Err(format!(
+                        "Stopped before this game's turn: {games_done} of {games_total} games that trade names were renamed. Nothing of this game was changed."
+                    )),
+                ));
+            }
         }
     }
     out
@@ -506,6 +590,7 @@ fn one_batch(
     save_locations: &RetroArchSaveLocations,
     hops: &[Hop],
     group: &RenameGroup,
+    stage: &mut dyn FnMut(bool),
 ) -> Result<String, String> {
     let began = std::time::Instant::now();
     let _ = (
@@ -543,6 +628,7 @@ fn one_batch(
     let reads = super::run_cache::take_reads();
     let refs: Vec<&GameRenamePreview> = previews.iter().collect();
     let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+    stage(true);
     let made = apply_game_rename_batch_in_group(
         &refs,
         &approval,

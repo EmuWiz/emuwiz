@@ -303,7 +303,25 @@ fn apply_swaps(
                 lines.push(line);
             }
         },
+        &mut |now| {
+            use archivefs_core::dat::rom_organisation::swap_groups::Stage;
+            use std::sync::atomic::Ordering::Relaxed;
+            control.swaps_began.get_or_init(std::time::Instant::now);
+            control.steps.store(now.of, Relaxed);
+            control.step.store(now.step, Relaxed);
+            control.renamed_now.store(now.games_done, Relaxed);
+            control.phase.store(
+                match now.stage {
+                    Stage::Preparing => 1,
+                    Stage::Parking => 2,
+                    Stage::Renaming => 3,
+                    Stage::Updating => 4,
+                },
+                Relaxed,
+            );
+        },
     );
+    control.phase.store(0, std::sync::atomic::Ordering::Relaxed);
     if !applied.net_moves.is_empty() {
         let ids: Vec<&str> = applied.ids.iter().map(String::as_str).collect();
         let home = (!cfg!(test)).then(follow::home_folder).flatten();
@@ -1687,6 +1705,40 @@ impl RuleState {
                     .load(std::sync::atomic::Ordering::Relaxed),
                 self.apply_total,
             )
+        })
+    }
+
+    /// What the games that trade names are being given right now, in words,
+    /// with a time left once enough is done to measure it.
+    pub fn swap_phase_words(&self) -> Option<String> {
+        use std::sync::atomic::Ordering::Relaxed;
+        let control = self.apply_control.as_ref()?;
+        let what = match control.phase.load(Relaxed) {
+            1 => "Preparing the next games (reading the library, folders and saves)",
+            2 => "Moving games to free temporary names",
+            3 => "Giving the games their new names",
+            4 => "Updating the library, lists and artwork",
+            _ => return None,
+        };
+        let step = control.step.load(Relaxed);
+        let steps = control.steps.load(Relaxed);
+        let done = control.renamed_now.load(Relaxed);
+        let left = control
+            .swaps_began
+            .get()
+            .map(std::time::Instant::elapsed)
+            .filter(|spent| done > 0 && self.apply_total > done && spent.as_secs() >= 10)
+            .map(|spent| {
+                let seconds = spent.as_secs_f64() * (self.apply_total - done) as f64 / done as f64;
+                if seconds < 90.0 {
+                    "about a minute left".to_string()
+                } else {
+                    format!("about {} minutes left", (seconds / 60.0).round() as u64)
+                }
+            });
+        Some(match left {
+            Some(left) => format!("{what}: step {step} of {steps}, {left}."),
+            None => format!("{what}: step {step} of {steps}."),
         })
     }
 

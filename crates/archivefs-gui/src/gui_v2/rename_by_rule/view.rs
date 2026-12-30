@@ -331,6 +331,9 @@ fn progress_and_result(
             })
             .size(page_kit::BODY),
         );
+        if let Some(words) = state.swap_phase_words() {
+            ui.label(egui::RichText::new(words).size(page_kit::BODY));
+        }
         if state.apply_cancel_requested() {
             ui.label("Stopping after this part.");
         } else if page_kit::secondary_button(ui, "Stop after this part")
