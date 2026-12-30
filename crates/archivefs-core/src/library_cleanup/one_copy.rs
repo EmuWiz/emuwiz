@@ -37,7 +37,7 @@ pub(crate) fn keep_single_copies(
         .collect();
     let olds: Vec<(i64, Vec<StrongHash>)> = rows
         .iter()
-        .filter(|row| row.missing && !row.installed && !moved.contains(&row.id))
+        .filter(|row| row.is_old(active) && !moved.contains(&row.id))
         .map(|row| {
             let was = row.size.and_then(|size| read.at_old_place(&row.path, size));
             (row.id, hashes_of(row, was))

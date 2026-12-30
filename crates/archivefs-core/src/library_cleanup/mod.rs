@@ -338,7 +338,7 @@ pub fn summarize_library_cleanup(
     );
     mark("matches", &mut since);
     recorded_files::add_proven(db, gate, &rows, &active, &roots, &mut found)?;
-    let read = romm_checksums::RommChecksums::for_records(db.path(), &rows, None);
+    let read = romm_checksums::RommChecksums::for_records(db.path(), &rows, &active, None);
     romm_checksums::add_proven(db, &rows, &active, &read, &mut found)?;
     one_copy::keep_single_copies(db, &rows, &active, &read, false, &mut found)?;
     drop_unproven_old_places(db, &mut found, &rows, &active, &roots, gate)?;
@@ -697,7 +697,7 @@ fn classified(
     follow.at("Following EmuWiz's rename history", 0, 0)?;
     recorded_files::add_proven(db, gate, &rows, &active, &roots, &mut found)?;
     follow.at("Comparing the checksums RomM read", 0, 0)?;
-    let read = romm_checksums::RommChecksums::for_records(db.path(), &rows, more);
+    let read = romm_checksums::RommChecksums::for_records(db.path(), &rows, &active, more);
     romm_checksums::add_proven(db, &rows, &active, &read, &mut found)?;
     let copies =
         one_copy::keep_single_copies(db, &rows, &active, &read, only.is_some(), &mut found)?;

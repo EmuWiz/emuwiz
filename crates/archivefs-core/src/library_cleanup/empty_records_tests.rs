@@ -189,6 +189,125 @@ fn empty_records_are_offered_by_place_and_undo_puts_all_of_them_back() {
     assert_eq!(lib.everything(), before);
 }
 
+/// A collection's old home: `roms` was taken out of the settings with its
+/// drive never recorded and is still there with other systems in it, but the
+/// folder of the system these records name is not. No scan ever marked them
+/// missing. What EmuWiz's own history shows to have moved is combined; the
+/// others hold nothing and wait for one tick, however many files here have
+/// their name; the only trace of a game stays.
+#[test]
+fn a_system_folder_gone_from_a_folder_taken_out_is_judged_as_one() {
+    use crate::dat::rename_apply::journal::write_journal;
+    use std::os::unix::fs::MetadataExt;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    for folder in ["roms/pc88", "roms/psx", "drive/pc88", "drive/more"] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+    }
+    fs::write(root.join("roms/psx/still here.bin"), "x").unwrap();
+    for name in ["moved", "one twin", "two twins", "gone"] {
+        fs::write(root.join(format!("roms/pc88/{name}.zip")), name).unwrap();
+    }
+    let mut config = Config {
+        configured_source_roots: None,
+        source_folders: vec![root.join("roms")],
+        mount_root: root.join("mounts"),
+        ratarmount_bin: "ratarmount".into(),
+        master_rom_root: None,
+    };
+    let mut db = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+    scan_and_persist(&mut db, &config, "first").unwrap();
+    for name in ["one twin", "two twins"] {
+        let from = root.join(format!("roms/pc88/{name}.zip"));
+        if name == "two twins" {
+            fs::copy(&from, root.join("drive/more/two twins.zip")).unwrap();
+        }
+        carry(&from, &root.join(format!("drive/pc88/{name}.zip")));
+    }
+    let (from, to) = (
+        root.join("roms/pc88/moved.zip"),
+        root.join("drive/pc88/Moved (Japan).zip"),
+    );
+    let was = fs::metadata(&from).unwrap();
+    fs::rename(&from, &to).unwrap();
+    let journal = serde_json::from_value(serde_json::json!({
+        "transaction_id": "1-0", "plan_generation": 0, "created_at_unix": 1,
+        "source_scan_root": root, "state": "applied",
+        "entries": [{
+            "source_path": from, "destination_path": to,
+            "original_basename": "moved.zip", "proposed_basename": "Moved (Japan).zip",
+            "identity": {
+                "size_bytes": was.size(), "modified_unix": was.mtime(),
+                "kind": "regular_file", "ino": was.ino(), "dev": was.dev()
+            },
+            "state": "applied"
+        }]
+    }))
+    .unwrap();
+    let journals = root.join(crate::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY);
+    write_journal(&journals, &journal).unwrap();
+    fs::remove_dir_all(root.join("roms/pc88")).unwrap();
+    config.source_folders = vec![root.join("drive")];
+    scan_and_persist(&mut db, &config, "second").unwrap();
+    for sql in [
+        "UPDATE source_folders SET removed_from_config_at='t' WHERE path LIKE '%roms'",
+        "DELETE FROM source_scan_bindings WHERE source_folder_id=\
+         (SELECT id FROM source_folders WHERE path LIKE '%roms')",
+        "UPDATE archives SET last_verified_missing_at=NULL",
+    ] {
+        db.connection_for_tests().execute(sql, []).unwrap();
+    }
+    let mut lib = Library {
+        _dir: dir,
+        root,
+        db,
+        config,
+    };
+    let places = Places {
+        library_roots: vec![lib.root.join("drive")],
+        ..lib.places()
+    };
+    let (gate, cancel) = (PathGate::new(), AtomicBool::new(false));
+    let list = folder_list(&lib.db, &gate, &places, &cancel, &|_| {}).unwrap();
+    let offer = &list.empty_records;
+    assert_eq!(offer.groups.len(), 1, "{list:#?}");
+    let group = &offer.groups[0];
+    assert_eq!(group.folder, lib.root.join("roms"));
+    assert!(group.removed && !group.drive_known, "a person ticks it");
+    assert_eq!((group.count(), offer.only_trace), (2, 1));
+    assert_eq!(offer.not_judged, []);
+    let unticked = list.everything(false, &BTreeSet::new());
+    assert_eq!((unticked.combine, unticked.retire), (1, 0));
+    let chosen = BTreeSet::from([lib.root.join("roms")]);
+    let totals = list.everything(false, &chosen);
+    assert_eq!(
+        (totals.combine, totals.proofs.renamed, totals.retire),
+        (1, 1, 2)
+    );
+    let before = lib.everything();
+    let done = clean_up_everything(
+        &mut lib.db,
+        &gate,
+        &places,
+        &list,
+        &chosen,
+        false,
+        &mut |_| {},
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!((done.combined, done.retired, done.stopped), (1, 2, None));
+    let runs = folder_cleanups(lib.db.path());
+    undo_folder_cleanup(&mut lib.db, &places, &runs[0].receipt, &cancel).unwrap();
+    assert_eq!(lib.everything(), before);
+
+    // With nothing at all in it, it may be where a drive was: nothing offered.
+    fs::remove_dir_all(lib.root.join("roms/psx")).unwrap();
+    let list = folder_list(&lib.db, &gate, &places, &cancel, &|_| {}).unwrap();
+    let totals = list.everything(false, &chosen);
+    assert_eq!((totals.combine, totals.retire), (0, 0), "{list:#?}");
+}
+
 /// Proven moves combined and empty old records removed in one go: one backup,
 /// one entry in History, and one Undo for both.
 #[test]

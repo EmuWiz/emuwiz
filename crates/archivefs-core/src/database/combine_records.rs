@@ -316,7 +316,9 @@ fn still_a_pair(
     let (Some(old), Some(twin)) = (row(pair.old)?, row(pair.twin)?) else {
         return Err(stale("a record is gone"));
     };
-    if old.0.is_none() {
+    // No scan looks for the files of a folder taken out of the settings: the
+    // look just before this one did.
+    if old.0.is_none() && old.3 {
         return Err(stale("an old record is no longer marked missing"));
     }
     if twin.0.is_some() {

@@ -44,10 +44,15 @@ impl RommChecksums {
         Self { earlier, now }
     }
 
-    /// [`Self::load`], when one of the missing records of `rows` has one.
-    pub(crate) fn for_records(database: &Path, rows: &[Row], more: Option<&KeptFile>) -> Self {
+    /// [`Self::load`], when one of the old records of `rows` has one.
+    pub(crate) fn for_records(
+        database: &Path,
+        rows: &[Row],
+        active: &HashSet<i64>,
+        more: Option<&KeptFile>,
+    ) -> Self {
         Self::load(database, more, |earlier| {
-            rows.iter().filter(|row| row.missing).any(|old| {
+            rows.iter().filter(|row| row.is_old(active)).any(|old| {
                 old.size
                     .is_some_and(|size| earlier.sha1(&old.path, size).is_some())
             })
@@ -104,7 +109,7 @@ pub(crate) fn add_proven(
         .collect();
     let olds: Vec<&Row> = rows
         .iter()
-        .filter(|row| row.missing && !row.installed && !proven.contains(&row.id))
+        .filter(|row| row.is_old(active) && !proven.contains(&row.id))
         .collect();
     let mut present: HashMap<(u64, i64), Vec<&Row>> = HashMap::new();
     for row in rows
