@@ -390,7 +390,7 @@ impl<'a> Refusals<'a> {
 
 /// Works through `items` until `stop` says so, asked before each one. True if
 /// it stopped early.
-fn each_until<T>(items: &[T], stop: impl Fn() -> bool, mut work: impl FnMut(&T)) -> bool {
+fn each_until<T>(items: &[T], mut stop: impl FnMut() -> bool, mut work: impl FnMut(&T)) -> bool {
     for item in items {
         if stop() {
             return true;
