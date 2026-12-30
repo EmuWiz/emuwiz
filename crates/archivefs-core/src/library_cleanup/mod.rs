@@ -521,8 +521,11 @@ const MAX_FOLDERS_CHECKED: usize = 2000;
 /// Keeps only the matches whose old file is seen to be gone now. A folder
 /// taken out of the settings is never scanned again: its drive, when one was
 /// recorded, must be there and not hold the file ([`look_for_all`]). A folder
-/// of the settings was judged by its scan; here a file that came back since,
-/// or a drive that gives no clear answer, holds the match.
+/// of the settings was judged by its scan, the drives mounted inside it too;
+/// here a file that came back since, or a drive that gives no clear answer,
+/// holds the match. The same contents alone are no proof of a move: for those
+/// a drive must have been recorded for the folder, in the settings or not, and
+/// be there now.
 fn drop_unproven_old_places(
     db: &Database,
     found: &mut relocation::Relocation,
@@ -534,22 +537,27 @@ fn drop_unproven_old_places(
     let by_id: std::collections::HashMap<i64, &relocation::Row> =
         rows.iter().map(|row| (row.id, row)).collect();
     // One bounded look for each folder, not one for each record.
-    let mut asked: std::collections::BTreeMap<i64, (Vec<i64>, Vec<PathBuf>)> =
+    let mut asked: std::collections::BTreeMap<(i64, bool), (Vec<i64>, Vec<PathBuf>)> =
         std::collections::BTreeMap::new();
     for m in &found.clear {
         if let Some(old) = by_id.get(&m.old) {
-            let (ids, paths) = asked.entry(old.source_id).or_default();
+            let by_contents = matches!(
+                m.basis,
+                relocation::Basis::SameChecksum | relocation::Basis::SameContentsByRomm
+            );
+            let (ids, paths) = asked.entry((old.source_id, by_contents)).or_default();
             ids.push(old.id);
             paths.push(old.path.clone());
         }
     }
     let mut gone: std::collections::HashSet<i64> = std::collections::HashSet::new();
-    for (source, (ids, paths)) in asked {
+    for ((source, by_contents), (ids, paths)) in asked {
         let Some(root) = roots.get(&source).cloned() else {
             continue;
         };
         let folder = root.clone();
-        let states = if active.contains(&source) {
+        let in_settings = active.contains(&source);
+        let states = if in_settings && !by_contents {
             gate.ask_while_progressing(&root, move |progress| {
                 let gone_now = |path: &PathBuf| {
                     progress.tick();
@@ -568,10 +576,13 @@ fn drop_unproven_old_places(
                 .catalogue_source_binding(source)?
                 .and_then(|(json, _)| serde_json::from_str::<SourceRootBinding>(&json).ok());
             gate.ask_while_progressing(&root, move |progress| {
-                look_for_all(&folder, recorded.as_ref(), false, &paths, &mut || {
-                    progress.tick()
-                })
-                .states
+                let looked =
+                    look_for_all(&folder, recorded.as_ref(), in_settings, &paths, &mut || {
+                        progress.tick()
+                    });
+                let proven = looked.drive_proven || !by_contents;
+                let states = looked.states.into_iter();
+                states.map(|s| s.on_recorded_drive(proven)).collect()
             })
         };
         let states: Vec<StorageState> = states.unwrap_or_default();

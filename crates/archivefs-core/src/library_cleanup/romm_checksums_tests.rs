@@ -207,3 +207,20 @@ fn a_file_of_the_same_contents_and_another_date_is_not_followed() {
     lib.romm_read(&[("old/game.zip", GAME), ("new/renamed.zip", GAME)]);
     assert_eq!(lib.look().1.combine, 0);
 }
+
+/// The file is not at its old place, but nobody recorded which drive that was:
+/// it may be on another one, so the same contents show no move.
+#[test]
+fn without_a_recorded_drive_the_same_contents_are_no_move() {
+    let mut lib = library();
+    lib.moved_to(&["renamed.zip"]);
+    lib.romm_read(&[("old/game.zip", GAME), ("new/renamed.zip", GAME)]);
+    assert_eq!(lib.look().1.combine, 1);
+    lib.db
+        .connection_for_tests()
+        .execute("DELETE FROM source_scan_bindings", [])
+        .unwrap();
+    let cancel = AtomicBool::new(false);
+    let list = folder_list(&lib.db, &PathGate::new(), &lib.places(), &cancel, &|_| {}).unwrap();
+    assert_eq!(list.everything(false, &BTreeSet::new()).combine, 0);
+}
