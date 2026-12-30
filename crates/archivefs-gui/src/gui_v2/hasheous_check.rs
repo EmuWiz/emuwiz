@@ -24,6 +24,7 @@
 //! downloads anything. A worked-out SHA-1 is not saved either.
 use super::library::Game;
 use crate::selected_evidence_page::HasheousCheckOutcome;
+use archivefs_core::content_checksum::ContentSha1;
 use archivefs_core::identity_source::hashing::{FileFingerprint, HashRefusal, hash_file_reporting};
 use archivefs_core::platform_evidence_fusion::evidence_lineage::{
     ClaimType, EvidenceObservation, IdentityScope, SourceFamily,
@@ -93,7 +94,7 @@ pub(super) const CANCELLED: &str = "Cancelled. Nothing was sent.";
 pub(super) enum Availability {
     /// The saved, current catalogue-check SHA-1.
     Saved {
-        sha1: String,
+        sha1: ContentSha1,
     },
     /// No saved SHA-1: a click works it out from this exact scanned file.
     HashOnClick(ScannedFile),
@@ -136,10 +137,16 @@ pub(super) fn availability(game: &Game) -> Availability {
             .as_ref()
             .and_then(|hashes| hashes.sha1.as_deref())
     };
-    if let Some(sha1) = saved.map(str::trim).filter(|sha1| is_sha1(sha1)) {
-        return Availability::Saved {
-            sha1: sha1.to_ascii_lowercase(),
-        };
+    // The shared type refuses a container's checksum on its own as well.
+    let saved = saved.and_then(|sha1| {
+        if is_zip(path) || unsupported_format(path).is_some() {
+            ContentSha1::of_archive_member(sha1).ok()
+        } else {
+            ContentSha1::of_file_as_stored(path, sha1).ok()
+        }
+    });
+    if let Some(sha1) = saved {
+        return Availability::Saved { sha1 };
     }
     if game.attention {
         return Availability::Unavailable(UNAVAILABLE_FILE);
@@ -197,12 +204,9 @@ fn is_zip(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
 }
 
-fn is_sha1(value: &str) -> bool {
-    value.len() == 40 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
 /// The lookup itself; the real one goes to Hasheous, tests pass a fake.
-pub(super) type Lookup = Arc<dyn Fn(&str) -> HasheousCheckOutcome + Send + Sync>;
+/// It takes only a game's own SHA-1 ([`ContentSha1`]), never an archive's.
+pub(super) type Lookup = Arc<dyn Fn(&ContentSha1) -> HasheousCheckOutcome + Send + Sync>;
 /// The folders a click may read from; the real one is the configured game folders.
 pub(super) type Roots = Arc<dyn Fn() -> TrustedRoots + Send + Sync>;
 
@@ -502,7 +506,7 @@ impl Job {
         }
     }
 
-    fn sha1(&self) -> Result<String, Message> {
+    fn sha1(&self) -> Result<ContentSha1, Message> {
         let progress = |fraction: f32| self.send(Message::Progress(fraction));
         match work_out_sha1(&self.basis, &*self.roots, &self.cancel, &progress) {
             Ok(worked) => {
@@ -520,7 +524,7 @@ impl Job {
 /// The SHA-1 one lookup sends, and the ZIP member it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct WorkedOut {
-    pub sha1: String,
+    pub sha1: ContentSha1,
     pub member: Option<String>,
 }
 
@@ -576,10 +580,13 @@ pub(super) fn work_out_sha1(
     if let Some(platform) = &file.zip_platform {
         let rom = zip_rom::sole_rom_sha1(&file.path, platform, &roots, cancel);
         return match rom {
-            Ok(rom) if unchanged() && is_sha1(&rom.sha1) => Ok(WorkedOut {
-                sha1: rom.sha1,
-                member: Some(rom.member),
-            }),
+            Ok(rom) if unchanged() => match ContentSha1::of_archive_member(&rom.sha1) {
+                Ok(sha1) => Ok(WorkedOut {
+                    sha1,
+                    member: Some(rom.member),
+                }),
+                Err(_) => Err(Refusal::Reason(CHANGED_SINCE_SCAN.into())),
+            },
             Ok(_) | Err(zip_rom::ZipRefusal::Changed) => {
                 Err(Refusal::Reason(CHANGED_SINCE_SCAN.into()))
             }
@@ -599,11 +606,12 @@ pub(super) fn work_out_sha1(
         }
     });
     match hashed {
-        Ok(hashes) if hashes.fingerprint == before && unchanged() && is_sha1(&hashes.sha1) => {
-            Ok(WorkedOut {
-                sha1: hashes.sha1.to_ascii_lowercase(),
-                member: None,
-            })
+        Ok(hashes) if hashes.fingerprint == before && unchanged() => {
+            match ContentSha1::of_file_as_stored(&file.path, &hashes.sha1) {
+                Ok(sha1) => Ok(WorkedOut { sha1, member: None }),
+                // A container's own bytes: never sent as the game's.
+                Err(_) => Err(Refusal::Reason(ARCHIVE.into())),
+            }
         }
         Ok(_) => Err(Refusal::Reason(CHANGED_SINCE_SCAN.into())),
         Err(HashRefusal::Cancelled) => Err(Refusal::Cancelled),
