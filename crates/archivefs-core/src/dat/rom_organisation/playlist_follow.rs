@@ -1158,6 +1158,7 @@ pub(super) fn pending_follows(journal_dir: &Path) -> Vec<String> {
         .flatten()
         .filter(|entry| entry.path().extension().is_some_and(|x| x == "pending"))
         .filter_map(|entry| Some(entry.path().file_stem()?.to_str()?.to_string()))
+        .filter(|id| !super::follow_settled::is_settled(journal_dir, id))
         .collect();
     ids.sort_by_key(|id| natural_key(id));
     ids

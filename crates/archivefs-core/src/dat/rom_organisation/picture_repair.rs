@@ -337,7 +337,11 @@ pub fn repair(journal_dir: &Path, operation: &str) -> Result<RepairReport, Strin
             plan
         }
     };
-    Ok(carry_out(&plan))
+    let report = carry_out(&plan);
+    if report.failed.is_empty() && !plan.steps.is_empty() {
+        super::follow_settled::settle(journal_dir, &plan)?;
+    }
+    Ok(report)
 }
 
 /// Puts back everything the repair of `operation` made: moved files return to
@@ -365,6 +369,7 @@ pub fn undo(journal_dir: &Path, operation: &str) -> Result<RepairReport, String>
         }
     }
     if report.failed.is_empty() {
+        super::follow_settled::unsettle(journal_dir, operation)?;
         let path = saved_at(journal_dir, operation)?;
         std::fs::remove_file(&path)
             .map_err(|error| format!("The saved repair could not be cleared: {error}"))?;
