@@ -13,7 +13,7 @@ use std::sync::mpsc::{self, Receiver};
 type Previews = Vec<(&'static str, Vec<PlanItem>)>;
 
 enum Answer {
-    Proposal(Option<core_bios_setup::Proposal>),
+    Start(Option<String>, Option<core_bios_setup::Proposal>),
     Previews(Previews),
     Done(String),
 }
@@ -44,6 +44,32 @@ fn mame_folders() -> Vec<PathBuf> {
     .filter_map(|file| std::fs::read_to_string(file).ok())
     .flat_map(|text| core_bios_setup::folders_from_mame_ini(&text))
     .collect()
+}
+
+/// The folder chosen last time, kept in one small text file next to the other settings.
+fn destination_file() -> Option<PathBuf> {
+    archivefs_core::app_dirs::config_path("core_bios_setup_destination.txt").ok()
+}
+
+fn saved_destination() -> Option<String> {
+    let file = destination_file()?;
+    // One short line; anything else is not ours.
+    let meta = std::fs::symlink_metadata(&file).ok()?;
+    if !meta.file_type().is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let text = std::fs::read_to_string(file).ok()?;
+    let line = text.lines().next()?.trim().to_string();
+    (!line.is_empty() && Path::new(&line).is_absolute()).then_some(line)
+}
+
+fn save_destination(folder: &Path) {
+    if let Some(file) = destination_file() {
+        if let Some(parent) = file.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(file, format!("{}\n", folder.display()));
+    }
 }
 
 fn journal_file() -> Option<PathBuf> {
@@ -82,7 +108,15 @@ impl CoreSetup {
         if let Some(Ok(answer)) = self.working.as_ref().map(Receiver::try_recv) {
             self.working = None;
             match answer {
-                Answer::Proposal(found) => self.proposal = found,
+                Answer::Start(saved, found) => {
+                    self.proposal = found;
+                    // What was chosen last time, unless something is already there.
+                    if self.destination.is_empty()
+                        && let Some(saved) = saved
+                    {
+                        self.destination = saved;
+                    }
+                }
                 Answer::Previews(previews) => self.previews = Some(previews),
                 Answer::Done(text) => {
                     self.message = Some(text);
@@ -90,15 +124,23 @@ impl CoreSetup {
                 }
             }
         }
+        if !self.proposal_asked && !cfg!(test) {
+            // Once, on one worker: the destination chosen last time, and (only when no BIOS
+            // folder is remembered yet) the collection MAME already reads.
+            self.proposal_asked = true;
+            let need_proposal = bios_folder.is_none();
+            self.start(ui.ctx(), move || {
+                Answer::Start(
+                    saved_destination(),
+                    need_proposal
+                        .then(|| core_bios_setup::propose_collection(&mame_folders()))
+                        .flatten(),
+                )
+            });
+        }
         ui.separator();
         ui.strong("BIOS files for RetroArch cores");
         let Some(bios) = bios_folder.map(Path::to_path_buf) else {
-            if !self.proposal_asked && !cfg!(test) {
-                self.proposal_asked = true;
-                self.start(ui.ctx(), || {
-                    Answer::Proposal(core_bios_setup::propose_collection(&mame_folders()))
-                });
-            }
             if let Some(found) = &self.proposal {
                 ui.label(format!(
                     "EmuWiz found a folder that looks like your BIOS collection: {} ({} files \
@@ -137,6 +179,7 @@ impl CoreSetup {
         {
             let (bios, destination) = (bios.clone(), destination.clone());
             self.start(ui.ctx(), move || {
+                save_destination(&destination);
                 Answer::Previews(
                     CORE_BIOS
                         .iter()

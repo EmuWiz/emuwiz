@@ -4537,6 +4537,15 @@ impl App {
             ))
         });
         let setup_game = setup_game(workflows.setup_for_game, &self.library);
+        // The BIOS-for-cores section needs RetroArch's own system folder. The scan is read-only
+        // and runs on a worker; it starts here once, when nothing has asked for it yet.
+        if matches!(
+            workflows.app.emulator_readiness.retroarch_profiles,
+            crate::emulator_setup::RetroArchProfilesState::NotScanned
+        ) && !cfg!(test)
+        {
+            workflows.app.start_retroarch_profile_scan(ui.ctx().clone());
+        }
         let readiness = &mut workflows.app.emulator_readiness;
         readiness
             .bios_projection_page
