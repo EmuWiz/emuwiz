@@ -65,6 +65,9 @@ pub fn run(args: Vec<String>) -> Outcome {
     if command.as_deref() == Some("breakdown") {
         return breakdown(args.collect());
     }
+    if command.as_deref() == Some("settle") {
+        return settle(args.collect());
+    }
     if command.as_deref() != Some("reconcile") {
         return Err(format!(
             "unknown collection command {:?}\n\n{USAGE}",
@@ -464,6 +467,186 @@ fn breakdown(args: Vec<String>) -> Outcome {
     if !rename_systems.is_empty() {
         rename_eligibility(&database, &configured, &rename_systems)?;
     }
+    Ok(())
+}
+
+const SETTLE_USAGE: &str =
+    "emuwiz-cli collection settle --database FILE --games FILE [--stall-seconds N]
+
+Checks only the listed library games (one archive id per line) against
+their systems' catalogues, as the automatic identification does, and saves
+the results in FILE. Meant for a COPY of a library. Prints what each game
+became, the time taken and the bytes read. Gives up when no file is read
+for --stall-seconds (default 60).";
+
+/// What the chosen games became, read from `database` after the run.
+fn settled_states(
+    database: &Path,
+    games: &std::collections::BTreeSet<i64>,
+) -> Result<std::collections::BTreeMap<i64, String>, Box<dyn std::error::Error>> {
+    let conn = rusqlite::Connection::open_with_flags(
+        database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?;
+    let mut out = std::collections::BTreeMap::new();
+    for id in games {
+        let verified: i64 = conn.query_row(
+            "SELECT count(*) FROM library_dat_identities WHERE archive_id = ?1 \
+             AND verification_state = 'verified_single_match'",
+            [id],
+            |row| row.get(0),
+        )?;
+        let state = if verified > 0 {
+            "verified".to_string()
+        } else {
+            let note: Option<String> = conn
+                .query_row(
+                    "SELECT reason FROM dat_recheck_attempts WHERE archive_id = ?1 \
+                     ORDER BY attempted_at DESC LIMIT 1",
+                    [id],
+                    |row| row.get(0),
+                )
+                .ok();
+            match note {
+                Some(reason) => format!("note: {}", reason.chars().take(60).collect::<String>()),
+                None => "no result".to_string(),
+            }
+        };
+        out.insert(*id, state);
+    }
+    Ok(out)
+}
+
+/// `(rchar, read_bytes)` of this process: bytes asked for and bytes read
+/// from storage.
+fn own_reads() -> (u64, u64) {
+    let text = std::fs::read_to_string("/proc/self/io").unwrap_or_default();
+    let field = |name: &str| {
+        text.lines()
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|rest| rest.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    (field("rchar:"), field("read_bytes:"))
+}
+
+fn settle(args: Vec<String>) -> Outcome {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let mut database = None;
+    let mut games_file = None;
+    let mut stall_seconds = 60u64;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" | "help" => {
+                println!("{SETTLE_USAGE}");
+                return Ok(());
+            }
+            "--database" => {
+                database = Some(absolute(&args.next().ok_or("--database needs a file")?))
+            }
+            "--games" => games_file = Some(absolute(&args.next().ok_or("--games needs a file")?)),
+            "--stall-seconds" => {
+                stall_seconds = args
+                    .next()
+                    .ok_or("--stall-seconds needs a number")?
+                    .parse()?
+            }
+            other => return Err(format!("unknown option {other:?}\n\n{SETTLE_USAGE}").into()),
+        }
+    }
+    // Never the default library: only a file named on purpose.
+    let database = database.ok_or("--database is required (a copy of a library)")?;
+    let games: std::collections::BTreeSet<i64> =
+        std::fs::read_to_string(games_file.ok_or("--games is required")?)?
+            .lines()
+            .filter_map(|line| line.trim().parse().ok())
+            .collect();
+    let catalogues = archivefs_core::dat::reaudit::ReauditCatalogues::load_default()?;
+    let configured = catalogues.configured();
+    let trusted = archivefs_core::Config::load_default()
+        .ok()
+        .as_ref()
+        .map(archivefs_core::safe_read::TrustedRoots::from_config)
+        .unwrap_or_else(archivefs_core::safe_read::TrustedRoots::none);
+    let before = settled_states(&database, &games)?;
+    let began = std::time::Instant::now();
+    let reads_before = own_reads();
+    let first = archivefs_core::dat::reaudit::plan_first_matching_in(
+        &database,
+        &configured,
+        &|platform| catalogues.for_platform(platform),
+        &|id| catalogues.resolve_in(&configured, id),
+        archivefs_core::dat::reaudit::FirstMatchScope {
+            games: Some(&games),
+            ..Default::default()
+        },
+    )?;
+    let planned = first.plan.games();
+    let planning = began.elapsed();
+    // A read that stalls stops the run between files.
+    let cancel = Arc::new(AtomicBool::new(false));
+    let last = Arc::new(AtomicU64::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let watchdog = {
+        let (cancel, last, done) = (cancel.clone(), last.clone(), done.clone());
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while !done.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                let now = start.elapsed().as_secs();
+                if now.saturating_sub(last.load(Ordering::Relaxed)) > stall_seconds {
+                    eprintln!("no progress for {stall_seconds} s: stopping");
+                    cancel.store(true, Ordering::Relaxed);
+                    return;
+                }
+            }
+        })
+    };
+    let start = std::time::Instant::now();
+    let report = archivefs_core::dat::reaudit::run_reaudit(
+        &database,
+        &first.plan,
+        &|id| catalogues.resolve_in(&configured, id),
+        &trusted,
+        &cancel,
+        archivefs_core::dat::reaudit::ReauditLimits::default(),
+        &|_| last.store(start.elapsed().as_secs(), Ordering::Relaxed),
+    );
+    done.store(true, Ordering::Relaxed);
+    let _ = watchdog.join();
+    let report = report?;
+    let reads = own_reads();
+    let after = settled_states(&database, &games)?;
+    let mut moves: std::collections::BTreeMap<(String, String), usize> = Default::default();
+    for (id, now) in &after {
+        let was = before.get(id).cloned().unwrap_or_default();
+        *moves.entry((was, now.clone())).or_default() += 1;
+    }
+    for ((was, now), games) in &moves {
+        println!(
+            "{}",
+            serde_json::json!({"kind": "moved", "from": was, "to": now, "games": games})
+        );
+    }
+    println!(
+        "{}",
+        serde_json::json!({
+            "kind": "settle_done",
+            "asked": games.len(),
+            "planned": planned,
+            "verified": report.verified,
+            "no_match": report.no_match,
+            "ambiguous": report.ambiguous,
+            "saved": report.saved,
+            "stopped": report.stopped.is_some() || cancel.load(Ordering::Relaxed),
+            "planning_seconds": planning.as_secs_f64(),
+            "total_seconds": began.elapsed().as_secs_f64(),
+            "bytes_asked": reads.0 - reads_before.0,
+            "bytes_from_storage": reads.1 - reads_before.1,
+        })
+    );
     Ok(())
 }
 
