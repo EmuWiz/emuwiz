@@ -187,9 +187,17 @@ pub fn library_record_standings(
             return Ok(standings.clone());
         }
     }
+    // The journals as recorded, with no drive looked at: the same reading
+    // the Library list uses, so a slow drive never makes this rule list a
+    // renamed game twice where the Library does not. Listing and counting
+    // only, like everything here; writing paths read the checked answer.
     let renames = journals
         .as_deref()
-        .map(supersession::applied_renames_from_journals)
+        .map(|dir| {
+            supersession::applied_renames_shown(dir)
+                .for_display()
+                .to_vec()
+        })
         .unwrap_or_default();
     let resolver = crate::scan_links::LinkResolver::live(None);
     let gate = crate::bounded_paths::PathGate::new();
