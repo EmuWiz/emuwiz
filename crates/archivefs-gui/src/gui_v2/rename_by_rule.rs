@@ -1824,10 +1824,8 @@ impl RuleState {
         if self.last_transaction.is_empty() {
             return;
         }
-        let Some(id) = self.last_transaction.last().cloned() else {
-            return;
-        };
         let ids = self.last_transaction.clone();
+        let undo_ids = ids.clone();
         let journal = match self.locations() {
             Ok((_, journal, _)) => journal,
             Err(reason) => {
@@ -1845,9 +1843,9 @@ impl RuleState {
             // gate closed by another EmuWiz program pauses it, as for Apply.
             use archivefs_core::dat::rom_organisation::playlist_follow as follow;
             let result = archivefs_core::dat::rename_apply::gate_pause::during(gate, || {
-                archivefs_core::dat::rom_organisation::game_rename::undo_rename_group(
+                archivefs_core::dat::rom_organisation::game_rename::undo_rename_groups(
                     &journal,
-                    &id,
+                    &undo_ids,
                     &std::sync::atomic::AtomicBool::new(false),
                 )
             });

@@ -1,7 +1,7 @@
 //! Games that trade names: real files, a disposable library and its journals.
 use super::*;
 use crate::dat::rom_organisation::game_rename::{
-    RetroArchSaveLocations, apply_game_rename_batch, undo_rename_group,
+    RetroArchSaveLocations, apply_game_rename_batch, undo_rename_group, undo_rename_groups,
 };
 use std::collections::BTreeMap;
 
@@ -699,4 +699,39 @@ fn a_stop_ends_the_run_after_the_block_under_way_and_undo_puts_that_part_back() 
     // One Undo puts the part done back.
     undo_rename_group(&lib.journal(), &applied.ids[0], &AtomicBool::new(false)).unwrap();
     assert_eq!(lib.listing(), before);
+}
+
+#[test]
+fn one_undo_of_an_apply_that_made_a_swap_group_and_a_plain_rename_puts_back_both() {
+    let names = ["A [a].nes", "A [b].nes", "P.nes"];
+    let lib = Ring::new(&names);
+    let before = lib.listing();
+    let swaps = lib.previews(&names[..2]);
+    let mut ids = lib.apply(&swaps).unwrap();
+    // The ordinary rename of the same Apply comes after the swaps.
+    let plain = crate::dat::rom_organisation::game_rename::preview_game_rename(
+        &lib.db,
+        &lib.path("P.nes"),
+        "Q.nes",
+        1,
+        &RetroArchSaveLocations::default(),
+    )
+    .unwrap();
+    let refs = [&plain];
+    let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+    let outcome = apply_game_rename_batch(
+        &refs,
+        &approval,
+        &lib.db,
+        &lib.journal(),
+        &AtomicBool::new(false),
+        &RetroArchSaveLocations::default(),
+    )
+    .unwrap();
+    ids.push(outcome.transaction.transaction_id);
+    assert_ne!(lib.listing(), before);
+    // The page used to undo only the last journal's group and say all was
+    // back. The Undo of the whole Apply puts every group back.
+    let said = undo_rename_groups(&lib.journal(), &ids, &AtomicBool::new(false)).unwrap();
+    assert_eq!(lib.listing(), before, "{said}");
 }

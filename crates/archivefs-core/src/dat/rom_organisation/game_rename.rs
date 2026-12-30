@@ -3672,6 +3672,50 @@ pub fn undo_rename_group(
     undo_rename_group_with_held(journal_dir, transaction_id, cancel).0
 }
 
+/// Undoes everything one Apply of a page did: `ids` are the journals it made,
+/// in the order they were made. An Apply can make more than one group (the
+/// games that trade names are one, the ordinary renames another), and each
+/// group's Undo puts back only its own steps, so every distinct group gets
+/// its Undo, the one made last first. Says truthfully what was and was not
+/// put back.
+pub fn undo_rename_groups(
+    journal_dir: &Path,
+    ids: &[String],
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
+    let mut seen = std::collections::HashSet::new();
+    let mut picks: Vec<&String> = Vec::new();
+    for id in ids.iter().rev() {
+        let group = journals
+            .iter()
+            .find(|journal| journal.transaction_id == *id)
+            .and_then(rename_group_of)
+            .map_or_else(|| id.clone(), |group| group.id);
+        if seen.insert(group) {
+            picks.push(id);
+        }
+    }
+    let (mut said, mut failed) = (Vec::new(), Vec::new());
+    for id in picks {
+        match undo_rename_group(journal_dir, id, cancel) {
+            Ok(words) => said.push(words),
+            Err(words) => failed.push(words),
+        }
+    }
+    if failed.is_empty() {
+        Ok(said.join(" "))
+    } else if said.is_empty() {
+        Err(failed.join(" "))
+    } else {
+        Err(format!(
+            "{} {}",
+            failed.join(" "),
+            "Part of this rename was put back and part was not: look in History for what is left."
+        ))
+    }
+}
+
 /// [`undo_rename_group`], and the games it left as they are, each with why,
 /// from every step.
 pub fn undo_rename_group_with_held(
