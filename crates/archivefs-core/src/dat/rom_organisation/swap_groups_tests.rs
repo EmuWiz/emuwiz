@@ -1438,3 +1438,32 @@ fn undo_of_an_interrupted_ring_run_takes_back_the_pictures_of_every_part_that_ra
         );
     }
 }
+
+/// A run stopped part-way and put back leaves the moved entries RolledBack and
+/// the ones the stop never reached Planned: the pictures still go back from
+/// the journals (the owner's interrupted 8,000 run left two thirds of them).
+#[test]
+fn a_run_put_back_after_a_stop_part_way_still_says_which_pictures_go_back() {
+    use crate::dat::rename_apply::model::EntryState;
+    use crate::dat::rom_organisation::playlist_follow::ring_moves;
+    let names = ["A [a].nes", "A [b].nes", "A [c].nes"];
+    let lib = Ring::new(&names);
+    let ids = lib.apply(&lib.previews(&names)).unwrap();
+    undo_rename_group(&lib.journal(), &ids[0], &AtomicBool::new(false)).unwrap();
+    let mut journals = crate::dat::rename_apply::journal::list_journals(&lib.journal()).0;
+    let whole: Vec<usize> = journals
+        .iter()
+        .map(|journal| ring_moves(journal, &journals).unwrap().1.len())
+        .collect();
+    assert!(whole.iter().all(|n| *n >= 1), "{whole:?}");
+    // The last step never moved: its entries are still planned.
+    let last = journals.len() - 1;
+    for entry in &mut journals[last].entries {
+        entry.state = EntryState::Planned;
+    }
+    let partial = ring_moves(&journals[0], &journals).expect("a stop put back is settled");
+    assert!(partial.0.is_empty());
+    assert_eq!(partial.1.len(), whole[0]);
+    let none_moved = ring_moves(&journals[last], &journals).expect("settled too");
+    assert!(none_moved.1.is_empty() && none_moved.0.is_empty());
+}

@@ -1443,7 +1443,33 @@ pub(super) fn ring_moves(
                 .all(|entry| entry.state == state)
         })
     };
-    if every(EntryState::RolledBack) {
+    // A run that was stopped part-way and then put back: what moved is
+    // RolledBack, what the stop never reached is still Planned (nothing to
+    // follow back). That is "wholly put back" for the pictures too.
+    let put_back_all = {
+        let mut any_rolled_back = false;
+        let only_these = steps.iter().all(|journal| {
+            journal
+                .entries
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        entry.operation,
+                        crate::dat::rename_apply::model::TransactionOperation::RenameMove
+                    )
+                })
+                .all(|entry| match entry.state {
+                    EntryState::RolledBack => {
+                        any_rolled_back = true;
+                        true
+                    }
+                    EntryState::Planned => true,
+                    _ => false,
+                })
+        });
+        only_these && any_rolled_back
+    };
+    if every(EntryState::RolledBack) || put_back_all {
         let back = moves(EntryState::RolledBack)
             .into_iter()
             .map(|(old, new)| (new.clone(), old.clone()))
