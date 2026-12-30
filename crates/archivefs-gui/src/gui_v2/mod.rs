@@ -767,6 +767,7 @@ pub(super) struct App {
     browse_play: browse_play::BrowsePlayState,
     /// Ctrl/Shift multi-select over the Library list (read-only bulk actions).
     library_selection: library_selection::LibrarySelection,
+    artwork_coverage: artwork_coverage::State,
     rename_games: rename_games::RenameGamesUi,
     batch_selection: multi_selection::MultiSelection,
     batch_state: crate::screenscraper_batch_enrichment_page::ScreenScraperBatchState,
@@ -1046,6 +1047,7 @@ impl App {
             catch_up_done: Default::default(),
             browse_play: Default::default(),
             library_selection: Default::default(),
+            artwork_coverage: Default::default(),
             rename_games: Default::default(),
             batch_selection: multi_selection::MultiSelection::with_limit(
                 archivefs_core::screenscraper_enrichment::MAX_EXPLICIT_BATCH_SIZE,
@@ -3845,6 +3847,7 @@ impl App {
         kept_copies::poll(self);
         launch_readiness_summary::text_damage::poll(self, context);
         self.installed_twins_poll(context);
+        self.artwork_coverage_poll();
         self.reload_after_disc_order_change(context);
         snes9x_settings_notices(
             &mut self.activity,

@@ -302,6 +302,8 @@ type FilterKey = (
     CollectionKey,
     // The one-card join the list was made with.
     usize,
+    // The artwork view's id set the list was made with.
+    usize,
 );
 /// Which collection is listed, its version, and its order.
 type CollectionKey = Option<(i64, u64, super::collections::CollectionSort)>;
@@ -852,6 +854,7 @@ impl App {
             self.library_selection_shortcuts(ui.ctx(), &indices);
             self.browse_play_sort_note(ui, &library, &indices);
             self.library_selection_bar(ui, &indices);
+            self.artwork_coverage_strip(ui, indices.len());
             self.library_selection_claim_escape(ui.ctx());
             self.remember_start_page(&indices);
             indices
@@ -1493,6 +1496,10 @@ impl App {
                 .scoped()
                 .map(|view| (view.id, self.collections.version(), self.collections.sort)),
             Arc::as_ptr(&self.filter.installed_twins) as usize,
+            self.filter
+                .artwork_matching
+                .as_ref()
+                .map_or(0, |ids| Arc::as_ptr(ids) as usize),
         );
         let scoped = key.5.is_some();
         if self.browse_play.key.as_ref() != Some(&key) {
