@@ -180,10 +180,11 @@ fn verdict_kind(verdict: &str) -> Option<Kind> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
     // Ordered so that, for one game and one catalogue, the most telling
-    // answer wins: an exact match over anything else.
+    // answer wins: an exact match over anything else, a current answer over
+    // one that no longer holds.
     Unsupported,
-    Unmatched,
     Stale,
+    Unmatched,
     Alternative,
     Matched,
 }
@@ -195,12 +196,15 @@ fn says_unsupported(reason: &str) -> bool {
 /// The selector's rows for one system, from what is already saved: every
 /// catalogue in `compatible` (in that order), counted over `games` (the
 /// system's games). Reads nothing; the saved rows and re-check notes of
-/// other systems' games are ignored.
+/// other systems' games are ignored. `not_listed`: the games saved as
+/// listed in none of the system's catalogues, `true` while that was the
+/// set of catalogues installed now ([`not_listed_by_set`]).
 pub fn tally(
     compatible: &[Compatible],
     games: &BTreeSet<i64>,
     rows: &[SavedDatEvidenceRow],
     attempts: &[DatRecheckAttempt],
+    not_listed: &HashMap<i64, bool>,
 ) -> Vec<CatalogueChoice> {
     let wanted: HashMap<&str, usize> = compatible
         .iter()
@@ -240,6 +244,22 @@ pub fn tally(
         later(&mut last[at], &row.audited_at);
         let slot = answers.entry((at, row.archive_id)).or_insert(kind);
         *slot = (*slot).max(kind);
+    }
+    for (game, current) in not_listed {
+        if !games.contains(game) {
+            continue;
+        }
+        // Read and compared with every list of the set: its hashes are known.
+        hashed.insert(*game);
+        let kind = if *current {
+            Kind::Unmatched
+        } else {
+            Kind::Stale
+        };
+        for at in 0..compatible.len() {
+            let slot = answers.entry((at, *game)).or_insert(kind);
+            *slot = (*slot).max(kind);
+        }
     }
     for attempt in attempts {
         if !games.contains(&attempt.archive_id) {
@@ -306,6 +326,37 @@ pub fn tally(
         .collect()
 }
 
+/// The system's games saved as listed in none of its catalogues, each
+/// `true` while that set of catalogues is the one installed now (same
+/// lists, same bytes) and `false` once the set has changed.
+pub fn not_listed_by_set(
+    db: &crate::Database,
+    configured: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
+    compatible: &[Compatible],
+    platform: &str,
+) -> crate::Result<HashMap<i64, bool>> {
+    let platform = crate::canonical_platform_for_alias(platform).unwrap_or(platform);
+    let now = crate::database::CatalogueSet::new(
+        platform,
+        compatible
+            .iter()
+            .filter_map(|one| {
+                let sha = configured.get(&one.source_id)?.sha256.clone()?;
+                Some((one.source_id.clone(), sha))
+            })
+            .collect(),
+    )
+    .sha256();
+    Ok(db
+        .catalogue_set_no_matches()?
+        .into_values()
+        .filter(|record| {
+            crate::dat::catalogue_selection::platform_matches(&record.platform, platform)
+        })
+        .map(|record| (record.archive_id, record.set_sha256 == now))
+        .collect())
+}
+
 /// The installed catalogues that fit `platform`, in the order checks try
 /// them, named by the source ID their results are stored under. The same
 /// rule the check itself finds a system's lists by: enabled, and made for
@@ -369,7 +420,8 @@ pub fn catalogue_choices(
         .collect();
     let rows = db.saved_dat_evidence_status(configured)?;
     let attempts = db.dat_recheck_attempts()?;
-    Ok(tally(&compatible, &games, &rows, &attempts))
+    let not_listed = not_listed_by_set(db, configured, &compatible, platform)?;
+    Ok(tally(&compatible, &games, &rows, &attempts, &not_listed))
 }
 
 /// What asking for a trial gives.
@@ -423,6 +475,11 @@ fn games_of(
     for attempt in db.dat_recheck_attempts()? {
         if games.contains(&attempt.archive_id) && wanted.contains(attempt.dat_source_id.as_str()) {
             answered.insert(attempt.archive_id);
+        }
+    }
+    for game in not_listed_by_set(db, configured, compatible, platform)?.into_keys() {
+        if games.contains(&game) {
+            answered.insert(game);
         }
     }
     Ok((games, matched, answered))
@@ -559,7 +616,7 @@ mod tests {
             attempt(5, "a", UNSUPPORTED_FORMAT),
             attempt(1, "b", crate::dat::reaudit::TRIED_NOT_LISTED),
         ];
-        let choices = tally(&lists(), &games, &rows, &attempts);
+        let choices = tally(&lists(), &games, &rows, &attempts, &HashMap::new());
         let a = &choices[0];
         assert_eq!(a.state, TrialState::Tried);
         assert!(a.selected_by_default);
@@ -589,9 +646,14 @@ mod tests {
     }
 
     #[test]
-    fn a_catalogue_never_tried_on_the_system_says_so() {
+    fn a_game_no_list_holds_and_a_list_never_tried_are_told_apart() {
         let games: BTreeSet<i64> = [1].into();
-        let choices = tally(&lists(), &games, &[], &[]);
+        let not_listed = HashMap::from([(1, true)]);
+        let choices = tally(&lists(), &games, &[], &[], &not_listed);
+        // Listed in none of the system's lists: each says so.
+        assert!(choices.iter().all(|c| c.state == TrialState::Tried));
+        assert!(choices.iter().all(|c| c.counts.unmatched == 1));
+        let choices = tally(&lists(), &games, &[], &[], &HashMap::new());
         assert!(choices.iter().all(|c| c.state == TrialState::NotTried));
         assert!(choices.iter().all(|c| c.last_tried.is_none()));
     }

@@ -3900,10 +3900,9 @@ mod first_matching {
                 plan_trial(&c.f.db, &configured, inputs, &request, true),
                 Ok(TrialPlan::Queued(QueueReason::RenameRunning))
             ));
-            let Ok(TrialPlan::Ready(plan)) =
-                plan_trial(&c.f.db, &configured, inputs, &request, false)
-            else {
-                panic!("the unlisted game is planned for the chosen list");
+            let result = plan_trial(&c.f.db, &configured, inputs, &request, false);
+            let Ok(TrialPlan::Ready(plan)) = result else {
+                panic!("the unlisted game is planned for the chosen list: {result:?}");
             };
             let planned: Vec<i64> = plan
                 .plan
