@@ -240,7 +240,7 @@ pub(super) fn apply_steps(
                         .collect();
                 }
             };
-        let earlier = apply_swaps(db, &swaps, chunk, journal, saves, control, &operation);
+        let earlier = apply_swaps(db, &swaps, &[], chunk, journal, saves, control, &operation);
         if let Some(line) = earlier.lines.first() {
             let _ = followed.set(line.clone());
         }
@@ -265,7 +265,16 @@ pub(super) fn apply_steps(
             Ok(guard) => guard,
             Err(why) => return refused(why),
         };
-    let earlier = apply_swaps(db, &swaps, chunk, journal, saves, control, &request.id);
+    let earlier = apply_swaps(
+        db,
+        &swaps,
+        &previews,
+        chunk,
+        journal,
+        saves,
+        control,
+        &request.id,
+    );
     let run = Run {
         id: request.id,
         parts_before: 0,
@@ -285,13 +294,38 @@ pub(super) struct Earlier {
     lines: Vec<String>,
 }
 
+/// Said after an Apply that left pictures alone: never silently.
+fn held_pictures_line(
+    hold: &archivefs_core::dat::rom_organisation::swap_groups::PictureHold,
+) -> Option<String> {
+    let titles = hold.titles();
+    if titles.is_empty() {
+        return None;
+    }
+    let shown: Vec<&str> = titles.iter().take(3).copied().collect();
+    Some(format!(
+        "{} game{} share{} their name with another game file (another format of the same title), so their artwork and manuals were left where they are and may now belong to another game: {}{}. Choose what to do with them from the Artwork list.",
+        titles.len(),
+        if titles.len() == 1 { "" } else { "s" },
+        if titles.len() == 1 { "s" } else { "" },
+        shown.join(", "),
+        if titles.len() > shown.len() {
+            format!(" and {} more", titles.len() - shown.len())
+        } else {
+            String::new()
+        }
+    ))
+}
+
 /// The games that trade names, renamed together (see
 /// [`archivefs_core::dat::rom_organisation::swap_groups`]); their artwork
 /// follows after each batch, the lists beside them once at the end by where
 /// each game ended up.
+#[allow(clippy::too_many_arguments)]
 fn apply_swaps(
     db: &archivefs_core::Database,
     swaps: &[archivefs_core::dat::rom_organisation::game_rename::GameRenamePreview],
+    others: &[archivefs_core::dat::rom_organisation::game_rename::GameRenamePreview],
     chunk: usize,
     journal: &std::path::Path,
     saves: &archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations,
@@ -303,7 +337,7 @@ fn apply_swaps(
         return Earlier::default();
     }
     let refs: Vec<_> = swaps.iter().collect();
-    let hold = archivefs_core::dat::rom_organisation::swap_groups::PictureHold::of(swaps);
+    let hold = archivefs_core::dat::rom_organisation::swap_groups::PictureHold::of(swaps, others);
     let mut lines = Vec::new();
     control.steps.store(1, std::sync::atomic::Ordering::Relaxed);
     let applied = archivefs_core::dat::rom_organisation::swap_groups::apply_rings(
@@ -342,6 +376,9 @@ fn apply_swaps(
         },
     );
     control.phase.store(0, std::sync::atomic::Ordering::Relaxed);
+    if let Some(line) = held_pictures_line(&hold) {
+        lines.insert(0, line);
+    }
     if !applied.net_moves.is_empty() {
         let ids: Vec<&str> = applied.ids.iter().map(String::as_str).collect();
         let home = (!cfg!(test)).then(follow::home_folder).flatten();

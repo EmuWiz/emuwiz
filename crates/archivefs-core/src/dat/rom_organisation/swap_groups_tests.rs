@@ -932,7 +932,7 @@ fn a_picture_shared_by_two_formats_of_a_title_is_never_left_under_a_temporary_na
     for (number, ring) in rings.iter().enumerate() {
         previews.extend(lib.previews_of(ring, &format!("shared-{number}")));
     }
-    let hold = PictureHold::of(&previews);
+    let hold = PictureHold::of(&previews, &[]);
     assert!(!hold.is_empty());
     let refs: Vec<&GameRenamePreview> = previews.iter().collect();
     let journal = lib.journal();
@@ -981,4 +981,36 @@ fn a_picture_shared_by_two_formats_of_a_title_is_never_left_under_a_temporary_na
             format!("cover of {stem}")
         );
     }
+}
+
+/// The two formats in two different rings, or one of them not renamed at all,
+/// or an ordinary rename of the same Apply: the stem is shared all the same.
+#[test]
+fn a_stem_shared_with_a_game_outside_the_ring_holds_the_ring() {
+    let ring = ["Game [a].tzx", "Game [a2].tzx"];
+    // A game of the same title in another format, not renamed.
+    let lib = Ring::new(&["Game [a].tzx", "Game [a2].tzx", "Game [a].z80", "Lone.tzx"]);
+    let previews = lib.previews(&ring);
+    let hold = PictureHold::of(&previews, &[]);
+    assert!(!hold.is_empty(), "{:?}", hold.titles());
+    assert!(hold.holds(&lib.path("Game [a].tzx"), &lib.path("Game [a2].tzx")));
+    // Its own saves are not another game.
+    let lib = Ring::new(&["Game [a].tzx", "Game [a2].tzx"]);
+    std::fs::write(lib.path("Game [a].srm"), "save").unwrap();
+    let previews = lib.previews(&ring);
+    assert!(PictureHold::of(&previews, &[]).is_empty());
+    // Another game of that stem renamed in the same Apply (any kind).
+    let lib = Ring::new(&[
+        "Game [a].tzx",
+        "Game [a2].tzx",
+        "Game [a].z80",
+        "Game [a3].z80",
+    ]);
+    let tzx = lib.previews_of(&ring, "ring-tzx");
+    let z80 = lib.previews_of(&["Game [a].z80", "Game [a3].z80"], "ring-z80");
+    assert!(!PictureHold::of(&tzx, &z80).is_empty());
+    assert!(
+        !PictureHold::of(&tzx, &[]).is_empty(),
+        "or found in the folder"
+    );
 }

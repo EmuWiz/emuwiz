@@ -138,33 +138,94 @@ pub struct PictureHold {
 }
 
 impl PictureHold {
-    /// The rings of `previews` that hold a title in two formats.
+    /// The rings of `previews` that touch a stem carried by another game
+    /// file: in another ring, in an ordinary rename of the same Apply
+    /// (`others`), or not renamed at all but lying in the same folder.
     #[must_use]
-    pub fn of(previews: &[GameRenamePreview]) -> Self {
-        let mut formats: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
-        let mut members: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    pub fn of(previews: &[GameRenamePreview], others: &[GameRenamePreview]) -> Self {
+        let lower = |path: &Path| {
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(str::to_lowercase)
+        };
+        // Everything this Apply moves, with its saves: not "another file".
+        let mut ours: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+        for preview in previews.iter().chain(others) {
+            ours.insert(preview.source.clone());
+            ours.extend(preview.saves.iter().map(|save| save.source.clone()));
+        }
+        // The same stem in the same folder.
+        let key =
+            |path: &Path| lower(path).map(|stem| (path.parent().map(Path::to_path_buf), stem));
+        let mut formats: BTreeMap<(Option<PathBuf>, String), std::collections::BTreeSet<PathBuf>> =
+            BTreeMap::new();
+        let mut members: BTreeMap<&str, Vec<((Option<PathBuf>, String), String)>> = BTreeMap::new();
+        let mut folders = std::collections::BTreeSet::new();
+        for preview in previews.iter().chain(others) {
+            if let Some(stem) = key(&preview.source) {
+                formats
+                    .entry(stem)
+                    .or_default()
+                    .insert(preview.source.clone());
+            }
+        }
         for preview in previews {
-            let (Some(role), Some(stem)) = (
-                &preview.swap,
-                preview.source.file_stem().and_then(|stem| stem.to_str()),
-            ) else {
+            let (Some(role), Some(stem), Some(name)) =
+                (&preview.swap, key(&preview.source), lower(&preview.source))
+            else {
                 continue;
             };
-            let kind = preview
-                .source
-                .extension()
-                .map(|kind| kind.to_string_lossy().to_lowercase())
-                .unwrap_or_default();
-            formats.entry(stem.to_lowercase()).or_default().insert(kind);
             members
                 .entry(role.ring.as_str())
                 .or_default()
-                .push(stem.to_lowercase());
+                .push((stem, name));
+            folders.extend(preview.source.parent().map(Path::to_path_buf));
+        }
+        // Games in those folders that this Apply does not touch.
+        for folder in folders {
+            let Ok(entries) = std::fs::read_dir(&folder) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let kind = path
+                    .extension()
+                    .map(|kind| kind.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
+                let sidecar = matches!(
+                    kind.as_str(),
+                    "srm"
+                        | "sav"
+                        | "png"
+                        | "jpg"
+                        | "jpeg"
+                        | "pdf"
+                        | "xml"
+                        | "txt"
+                        | "cfg"
+                        | "bak"
+                        | "auto"
+                        | "mp4"
+                        | "webp"
+                        | "gif"
+                        | "json"
+                ) || kind.starts_with("state")
+                    || kind.starts_with("ss");
+                if sidecar || ours.contains(&path) || !entry.file_type().is_ok_and(|t| t.is_file())
+                {
+                    continue;
+                }
+                if let Some(stem) = key(&path)
+                    && formats.contains_key(&stem)
+                {
+                    formats.entry(stem).or_default().insert(path);
+                }
+            }
         }
         let mut stems = std::collections::BTreeSet::new();
         for ring in members.values() {
-            if ring.iter().any(|stem| formats[stem].len() > 1) {
-                stems.extend(ring.iter().cloned());
+            if ring.iter().any(|(stem, _)| formats[stem].len() > 1) {
+                stems.extend(ring.iter().map(|(_, name)| name.clone()));
             }
         }
         Self { stems }
@@ -190,6 +251,12 @@ impl PictureHold {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.stems.is_empty()
+    }
+
+    /// The titles (lower case) whose pictures are left, for the page to name.
+    #[must_use]
+    pub fn titles(&self) -> Vec<&str> {
+        self.stems.iter().map(String::as_str).collect()
     }
 }
 
