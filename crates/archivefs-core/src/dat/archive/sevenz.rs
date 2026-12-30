@@ -696,6 +696,11 @@ impl SevenZArchiveSource {
         let mut cursor = 0_usize;
         let mut bytes = None;
         let result = self.reader.for_each_entries(|entry, stream| {
+            // The reader may call again after `Ok(false)` (the next member
+            // of the same solid block): only the target's bytes are kept.
+            if cursor > target {
+                return Ok(false);
+            }
             let index = cursor;
             cursor += 1;
             let in_order = members.get(index).is_some_and(|m| m.name == entry.name());
@@ -767,6 +772,11 @@ impl SevenZArchiveSource {
         let mut stop = false;
 
         let result = reader.for_each_entries(|entry, stream| {
+            // The reader may call again after `Ok(false)` (the next member
+            // of the same solid block): a stopped pass stays stopped.
+            if stop {
+                return Ok(false);
+            }
             if results.len() >= max_members_probed {
                 stop = true;
                 return Ok(false);
@@ -964,9 +974,10 @@ impl SevenZArchiveSource {
 
         let result = self.reader.for_each_entries(|entry, stream| {
             // The reader may call again after `Ok(false)` (the next member
-            // of the same solid block): the target was already delivered, and
-            // nothing after it may reach the sink.
-            if written.is_some() {
+            // of the same solid block): once the target was delivered or the
+            // pass failed, nothing after it may reach the sink, and the first
+            // failure is the one reported.
+            if written.is_some() || failure.is_some() {
                 return Ok(false);
             }
             let Some(meta) = members.get(cursor) else {
@@ -1567,6 +1578,82 @@ mod tests {
             first, second,
             "member order and evidence must be deterministic"
         );
+    }
+
+    /// In a solid block the reader calls again after the target: reading a
+    /// member that is not the last one gives that member's bytes, never the
+    /// next one's (the WHDLoad and mount-judging readers rely on this).
+    #[test]
+    fn a_solid_member_before_the_last_is_read_as_itself() {
+        let dir = tempdir().unwrap();
+        let path = write_solid_copy_archive(
+            dir.path(),
+            &[
+                ("one.bin", b"first member payload".to_vec()),
+                ("two.bin", b"second".to_vec()),
+                ("three.bin", b"third member, longer than the rest".to_vec()),
+            ],
+        );
+        let trusted = trusted_for(dir.path());
+        for (name, want) in [
+            ("one.bin", b"first member payload".to_vec()),
+            ("two.bin", b"second".to_vec()),
+            ("three.bin", b"third member, longer than the rest".to_vec()),
+        ] {
+            let mut source = SevenZArchiveSource::open(
+                &path,
+                &trusted,
+                ArchiveLimits::default(),
+                &TEST_NO_CANCEL,
+            )
+            .unwrap();
+            assert_eq!(
+                source.read_member(name, 1024, &TEST_NO_CANCEL),
+                Some(want),
+                "{name}"
+            );
+        }
+        // Streaming the first member delivers its bytes alone.
+        let mut source =
+            SevenZArchiveSource::open(&path, &trusted, ArchiveLimits::default(), &TEST_NO_CANCEL)
+                .unwrap();
+        let mut got = Vec::new();
+        let streamed = source
+            .stream_member(0, 1024, &TEST_NO_CANCEL, &mut |chunk| {
+                got.extend_from_slice(chunk);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(streamed, 20);
+        assert_eq!(got, b"first member payload");
+    }
+
+    /// A pass that failed on the target writes nothing more and reports
+    /// that first failure, even when the reader calls again.
+    #[test]
+    fn a_failed_solid_member_stream_writes_nothing_after_it() {
+        let dir = tempdir().unwrap();
+        let path = write_solid_copy_archive(
+            dir.path(),
+            &[
+                ("one.bin", b"first member payload".to_vec()),
+                ("two.bin", b"second member payload".to_vec()),
+            ],
+        );
+        let trusted = trusted_for(dir.path());
+        let mut source =
+            SevenZArchiveSource::open(&path, &trusted, ArchiveLimits::default(), &TEST_NO_CANCEL)
+                .unwrap();
+        let mut calls = 0;
+        let result = source.stream_member(0, 1024, &TEST_NO_CANCEL, &mut |_| {
+            calls += 1;
+            Err(std::io::Error::other("sink refused"))
+        });
+        assert!(
+            matches!(result, Err(MemberStreamError::Io(_))),
+            "{result:?}"
+        );
+        assert_eq!(calls, 1, "bytes after the failed member reached the sink");
     }
 
     #[test]
