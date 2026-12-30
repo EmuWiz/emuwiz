@@ -2112,11 +2112,12 @@ impl App {
             (None, Some(id)) => {
                 let message = self.rename_rule.message.clone().unwrap_or_default();
                 match self.rename_rule.apply_ended {
-                    (true, _) => self.activity.finish(
-                        id,
-                        message,
-                        Some("Not every game was renamed.".into()),
-                    ),
+                    (true, _) => {
+                        // What stopped it, file by file, is the detail.
+                        let (summary, details) = crate::ui::page_kit::split_details(&message);
+                        let details = details.unwrap_or_else(|| summary.to_string());
+                        self.activity.finish(id, summary.to_string(), Some(details));
+                    }
                     (false, true) => {
                         self.activity
                             .settle(id, message, super::activity::Settled::Stopped)

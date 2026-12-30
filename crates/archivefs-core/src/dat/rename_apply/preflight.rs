@@ -24,14 +24,25 @@ pub enum PreflightFailure {
     SourceIsSymlink,
     SourceIdentityChanged,
     SourceBasenameChanged,
-    DestinationExists,
-    DestinationCaseCollision,
+    /// The new name is taken by another file.
+    DestinationExists {
+        name: String,
+    },
+    /// `existing`, in the same folder, differs from the new name `wanted`
+    /// only in capital letters.
+    DestinationCaseCollision {
+        wanted: String,
+        existing: String,
+    },
     DestinationUnsafe,
     DestinationParentChanged,
     OutsideTrustedRoot,
     CrossFilesystemUnsupported,
     DestinationOnDifferentFilesystem,
-    GenerationMismatch { current: u64, expected: u64 },
+    GenerationMismatch {
+        current: u64,
+        expected: u64,
+    },
     NotApproved,
     NotActionable,
     ConflictingBatchTarget,
@@ -53,13 +64,14 @@ impl PreflightFailure {
             Self::SourceBasenameChanged => {
                 "the source file has been renamed since review".to_string()
             }
-            Self::DestinationExists => {
-                "the destination name now exists; it is never overwritten".to_string()
-            }
-            Self::DestinationCaseCollision => {
-                "a sibling whose name differs from the destination only by case now exists"
-                    .to_string()
-            }
+            Self::DestinationExists { name } => format!(
+                "another file named \"{name}\" now exists in this folder, and EmuWiz never \
+                 overwrites a file"
+            ),
+            Self::DestinationCaseCollision { wanted, existing } => format!(
+                "this folder already has \"{existing}\", and the new name \"{wanted}\" differs \
+                 from it only in capital letters"
+            ),
             Self::DestinationUnsafe => {
                 "the destination name is no longer a safe filename".to_string()
             }
@@ -92,6 +104,20 @@ impl PreflightFailure {
             }
         }
     }
+}
+
+/// Whether a [`PreflightFailure::reason`] says that another file has the new
+/// name, or one that differs only in capital letters. Also the words older
+/// History records hold.
+pub fn says_name_is_taken(reason: &str) -> bool {
+    [
+        "now exists",
+        "only in capital letters",
+        "only by case",
+        "target the same destination",
+    ]
+    .iter()
+    .any(|words| reason.contains(words))
 }
 
 /// Where the destination may live relative to the source.
@@ -298,7 +324,9 @@ pub fn run_preflight(
                         super::identity::link_identity_matches(&proof, &actual))
                     && std::fs::read_link(&entry.destination_path).is_ok_and(|target| target == *expected_target)));
         if !own_link {
-            failures.push(PreflightFailure::DestinationExists);
+            failures.push(PreflightFailure::DestinationExists {
+                name: entry.proposed_basename.clone(),
+            });
         }
     } else {
         // Case-only collision re-checked against the live destination
@@ -308,15 +336,18 @@ pub fn run_preflight(
             && let Ok(entries) = std::fs::read_dir(parent)
         {
             let proposed_lower = entry.proposed_basename.to_ascii_lowercase();
-            let case_collision = entries.flatten().any(|dir_entry| {
-                let name = dir_entry.file_name();
-                let name = name.to_string_lossy();
-                name.to_ascii_lowercase() == proposed_lower
+            let existing = entries.flatten().find_map(|dir_entry| {
+                let name = dir_entry.file_name().to_string_lossy().into_owned();
+                (name.to_ascii_lowercase() == proposed_lower
                     && name != entry.original_basename
-                    && name != entry.proposed_basename
+                    && name != entry.proposed_basename)
+                    .then_some(name)
             });
-            if case_collision {
-                failures.push(PreflightFailure::DestinationCaseCollision);
+            if let Some(existing) = existing {
+                failures.push(PreflightFailure::DestinationCaseCollision {
+                    wanted: entry.proposed_basename.clone(),
+                    existing,
+                });
             }
         }
     }
@@ -553,7 +584,7 @@ mod tests {
         let trusted = TrustedRoots::from_paths([source_root.path()]);
         let result = run_preflight(&entry, &options(&approved, &trusted, &BTreeSet::new(), 1));
         assert!(
-            matches!(result, Err(ref failures) if failures.contains(&PreflightFailure::DestinationExists)),
+            matches!(result, Err(ref failures) if failures.contains(&PreflightFailure::DestinationExists { name: "Game.iso".into() })),
             "{result:?}"
         );
     }
@@ -593,12 +624,30 @@ mod tests {
         let trusted = TrustedRoots::from_paths([dir.path()]);
         let destinations = BTreeSet::new();
         let result = run_preflight(&entry, &options(&approved, &trusted, &destinations, 1));
-        assert!(
-            result
-                .unwrap_err()
-                .iter()
-                .any(|f| f == &PreflightFailure::DestinationExists)
-        );
+        assert!(result.unwrap_err().iter().any(|f| f
+            == &PreflightFailure::DestinationExists {
+                name: "b.bin".into()
+            }));
+    }
+
+    #[test]
+    fn a_name_that_differs_only_in_capital_letters_names_both_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("a.bin");
+        std::fs::write(&source, b"data").unwrap();
+        std::fs::write(dir.path().join("GAME.bin"), b"other").unwrap();
+        let entry = entry(&source, &dir.path().join("Game.bin"));
+        let approved = BTreeSet::from([source.to_string_lossy().into_owned()]);
+        let trusted = TrustedRoots::from_paths([dir.path()]);
+        let failures =
+            run_preflight(&entry, &options(&approved, &trusted, &BTreeSet::new(), 1)).unwrap_err();
+        let reason = failures[0].reason();
+        assert!(reason.contains("\"GAME.bin\""), "{reason}");
+        assert!(reason.contains("\"Game.bin\""), "{reason}");
+        assert!(says_name_is_taken(&reason));
+        assert!(!says_name_is_taken(
+            &PreflightFailure::SourceMissing.reason()
+        ));
     }
 
     #[test]

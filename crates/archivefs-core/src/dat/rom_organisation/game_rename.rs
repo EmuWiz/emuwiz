@@ -2804,6 +2804,15 @@ struct Cause {
 }
 
 impl Cause {
+    fn add_detail(&mut self, more: &str) {
+        if !more.is_empty() {
+            self.detail = Some(match self.detail.take() {
+                Some(detail) => format!("{detail} {more}"),
+                None => more.to_string(),
+            });
+        }
+    }
+
     /// " Technical details: ..." to end a message with, or nothing.
     fn technical(&self) -> String {
         self.detail
@@ -2923,6 +2932,45 @@ fn plain_cause(cause: &str) -> Cause {
         words: cause,
         detail: None,
     }
+}
+
+/// Each file a rename stopped at, with its folder, both names and every
+/// reason recorded for it, for the technical details.
+fn stopped_entries(transaction: &RenameTransaction) -> String {
+    const SHOWN: usize = 20;
+    let mut lines: Vec<String> = Vec::new();
+    for entry in &transaction.entries {
+        let mut why: Vec<&str> = Vec::new();
+        for reason in entry
+            .failure_reason
+            .iter()
+            .chain(&entry.preflight_failures)
+            .map(String::as_str)
+        {
+            if !why.contains(&reason) {
+                why.push(reason);
+            }
+        }
+        if !why.is_empty() {
+            lines.push(format!(
+                "In {}: \"{}\" to \"{}\": {}.",
+                entry
+                    .source_path
+                    .parent()
+                    .unwrap_or(Path::new(""))
+                    .display(),
+                entry.original_basename,
+                entry.proposed_basename,
+                why.join("; ")
+            ));
+        }
+    }
+    let more = lines.len().saturating_sub(SHOWN);
+    lines.truncate(SHOWN);
+    if more > 0 {
+        lines.push(format!("And {more} more."));
+    }
+    lines.join(" ")
 }
 
 /// "1 game", "3 games": a count with its own words.
@@ -3181,8 +3229,20 @@ fn apply_batch_inner(
     });
     if let Some(cause) = cause {
         *gate_closed = refused_by_gate;
-        let said = plain_cause(&cause);
+        let taken = crate::dat::rename_apply::preflight::says_name_is_taken(&cause);
+        let mut said = plain_cause(&cause);
+        if let Ok(outcome) = &result {
+            said.add_detail(&stopped_entries(&outcome.transaction));
+        }
         let (cause, technical) = (said.words.clone(), said.technical());
+        // Only the person can decide which of the two files keeps the name.
+        let technical = if taken {
+            format!(
+                " Rename or move the file that is in the way, or choose another name for this game, then look again.{technical}"
+            )
+        } else {
+            technical
+        };
         let (renamed, not_reached): (Vec<PathBuf>, Vec<PathBuf>) = previews
             .iter()
             .map(|preview| preview.source.clone())
