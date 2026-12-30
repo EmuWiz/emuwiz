@@ -41,7 +41,7 @@ use super::catalogue_health::{assert_missing_authority, latest_actual_attempt};
 use super::{ArchiveFsError, Database, Result, db_error, now_utc_string};
 use crate::catalogue_health::{
     BoundRoot, CatalogueHealth, ScanCoverageState, SourceHealthState, SourceRootBinding,
-    observe_owned, preview_catalogue_health, source_root_identity,
+    observe_owned, preview_catalogue_health_told, source_root_identity,
 };
 use crate::emulator_environment::FsProbe;
 
@@ -260,6 +260,19 @@ impl ForgetMissingPlan {
         })
     }
 
+    /// This plan for `ids` only, all of them chosen in it: the same records,
+    /// judged the same, without looking at everything again. Applying it looks
+    /// again, and refuses when any of them would now be judged otherwise.
+    pub(crate) fn narrowed(mut self, ids: &[i64]) -> Self {
+        let ids: BTreeSet<i64> = ids
+            .iter()
+            .copied()
+            .filter(|id| self.selection.as_ref().is_none_or(|all| all.contains(id)))
+            .collect();
+        self.selection = Some(ids);
+        self
+    }
+
     /// The archive ids this plan was narrowed to, when it was.
     pub fn selection(&self) -> Option<&BTreeSet<i64>> {
         self.selection.as_ref()
@@ -468,6 +481,7 @@ impl Database {
             true,
             archive_ids.map(|ids| ids.iter().copied().collect()),
             false,
+            &mut |_, _, _| Ok(()),
         )
     }
 
@@ -485,6 +499,7 @@ impl Database {
             false,
             selection,
             false,
+            &mut |_, _, _| Ok(()),
         )
     }
 
@@ -500,6 +515,21 @@ impl Database {
         configured_roots: &[PathBuf],
         archive_ids: &[i64],
     ) -> Result<ForgetMissingPlan> {
+        self.preview_retire_chosen_records_told(
+            configured_roots,
+            archive_ids,
+            &mut |_, _, _| Ok(()),
+        )
+    }
+
+    /// [`Self::preview_retire_chosen_records`] that says what it is doing and
+    /// how far it is. An error from `tell` ends it.
+    pub(crate) fn preview_retire_chosen_records_told(
+        &self,
+        configured_roots: &[PathBuf],
+        archive_ids: &[i64],
+        tell: &mut dyn FnMut(&'static str, usize, usize) -> Result<()>,
+    ) -> Result<ForgetMissingPlan> {
         self.preview_forget_missing_options(
             configured_roots,
             None,
@@ -507,9 +537,11 @@ impl Database {
             false,
             Some(archive_ids.iter().copied().collect()),
             true,
+            tell,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn preview_forget_missing_options(
         &self,
         configured_roots: &[PathBuf],
@@ -518,8 +550,11 @@ impl Database {
         set_members: bool,
         selection: Option<BTreeSet<i64>>,
         retire_moves: bool,
+        tell: &mut dyn FnMut(&'static str, usize, usize) -> Result<()>,
     ) -> Result<ForgetMissingPlan> {
-        let report = preview_catalogue_health(self, configured_roots)?;
+        let report = preview_catalogue_health_told(self, configured_roots, &mut |done, total| {
+            tell("Looking whether each game is still there", done, total)
+        })?;
         let epoch = report.epoch.ok_or_else(|| {
             ArchiveFsError::Database(
                 "catalogue authority is unavailable on this schema; nothing can be forgotten"
@@ -590,6 +625,7 @@ impl Database {
             .iter()
             .map(|row| (row.archive.id, row.archive.absolute_path.clone()))
             .collect();
+        tell("Comparing old records with the games you have", 0, 0)?;
         let successors = {
             let archives: Vec<crate::PersistedArchive> =
                 report.rows.iter().map(|row| row.archive.clone()).collect();
@@ -623,7 +659,10 @@ impl Database {
                 )
             })
             .collect();
-        for row in &report.rows {
+        for (at, row) in report.rows.iter().enumerate() {
+            if at % 1024 == 0 {
+                tell("Sorting the old records", at, report.rows.len())?;
+            }
             let a = &row.archive;
             let auth = authority.get(&a.source_folder_id);
             let mut replaced_by = None;
@@ -1211,6 +1250,7 @@ impl Database {
             plan.set_members,
             plan.selection.clone(),
             plan.retire_moves,
+            &mut |_, _, _| Ok(()),
         )?;
         if fresh.epoch != plan.epoch || fresh.token() != plan.token() {
             return Err(stale(

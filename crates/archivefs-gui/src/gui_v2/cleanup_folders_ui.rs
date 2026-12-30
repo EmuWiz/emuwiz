@@ -10,7 +10,7 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 
 use archivefs_core::library_cleanup::CleanupProgress;
@@ -50,7 +50,6 @@ struct State {
     focus: Option<PathBuf>,
     job: Option<Receiver<Msg>>,
     cancel: Option<Arc<AtomicBool>>,
-    looked_at: Arc<AtomicUsize>,
     progress: Option<CleanupProgress>,
     reload: bool,
     /// The look goes through every game folder, not only those games left.
@@ -83,7 +82,6 @@ impl State {
             focus: None,
             job: None,
             cancel: None,
-            looked_at: Arc::new(AtomicUsize::new(0)),
             progress: None,
             reload: false,
             everywhere: false,
@@ -111,6 +109,14 @@ pub(super) fn show_list_for_test(list: FolderList) {
 
 fn database_path() -> Result<PathBuf, String> {
     archivefs_core::default_database_path().map_err(|e| e.to_string())
+}
+
+/// What went wrong, in the clean-up's own words where it has some.
+fn plain(error: archivefs_core::ArchiveFsError) -> String {
+    match error {
+        archivefs_core::ArchiveFsError::Config(why) => why,
+        other => other.to_string(),
+    }
 }
 
 fn gate() -> archivefs_core::bounded_paths::PathGate {
@@ -150,24 +156,18 @@ fn look_everywhere(state: &mut State, ctx: &egui::Context) {
 fn look_with(state: &mut State, ctx: &egui::Context, everywhere: bool) {
     state.everywhere = everywhere;
     state.stage = Stage::Looking;
-    state.looked_at.store(0, Ordering::Relaxed);
-    let looked_at = state.looked_at.clone();
-    let repaint = ctx.clone();
     start(state, ctx, move |cancel, say| {
         let result = (|| {
             let places = Places::live()?;
             let db = archivefs_core::Database::open_read_only(database_path()?)
                 .map_err(|e| e.to_string())?;
-            let count = |count| {
-                looked_at.store(count, Ordering::Relaxed);
-                repaint.request_repaint();
-            };
+            let count = |progress| say(Msg::Progress(progress));
             if everywhere {
                 backend::folder_list_everywhere(&db, &gate(), &places, &cancel, &count)
             } else {
                 backend::folder_list(&db, &gate(), &places, &cancel, &count)
             }
-            .map_err(|e| e.to_string())
+            .map_err(plain)
         })();
         say(Msg::Listed(result));
     });
@@ -249,7 +249,7 @@ fn clean_up(state: &mut State, ctx: &egui::Context) {
                 &mut |p| say(Msg::Progress(p)),
                 &cancel,
             )
-            .map_err(|e| e.to_string())
+            .map_err(plain)
         })();
         say(Msg::Cleaned(result));
     });
@@ -276,7 +276,7 @@ fn clean_everything(state: &mut State, ctx: &egui::Context) {
                 &mut |p| say(Msg::Progress(p)),
                 &cancel,
             )
-            .map_err(|e| e.to_string())
+            .map_err(plain)
         })();
         say(Msg::Cleaned(result));
     });
@@ -303,7 +303,7 @@ fn remove_empty_records(state: &mut State, ctx: &egui::Context) {
                 &mut |p| say(Msg::Progress(p)),
                 &cancel,
             )
-            .map_err(|e| e.to_string())
+            .map_err(plain)
         })();
         say(Msg::Cleaned(result));
     });
@@ -411,7 +411,7 @@ pub(super) fn everything_lines(totals: &backend::EverythingTotals) -> Vec<String
             totals.left_for_review
         ),
         format!(
-            "Not connected: {} records on storage that is away are left alone",
+            "Left alone: {} records whose drive may not be connected (it does not answer, or most games of a folder went at once)",
             totals.not_connected
         ),
     ];
@@ -431,8 +431,7 @@ fn undo(state: &mut State, ctx: &egui::Context, receipt: PathBuf) {
             let places = Places::live()?;
             let mut db = archivefs_core::Database::open_existing(database_path()?)
                 .map_err(|e| e.to_string())?;
-            backend::undo_folder_cleanup(&mut db, &places, &receipt, &cancel)
-                .map_err(|e| e.to_string())
+            backend::undo_folder_cleanup(&mut db, &places, &receipt, &cancel).map_err(plain)
         })();
         say(Msg::Undone(result));
     });
@@ -504,11 +503,35 @@ fn poll(state: &mut State) {
                 state.job = None;
                 state.reload = true;
             }
+            // Stopped by the person: there is nothing to explain.
+            Msg::Listed(Err(_))
+                if state
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|cancel| cancel.load(Ordering::Relaxed)) =>
+            {
+                state.stage = Stage::Closed;
+                state.job = None;
+            }
             Msg::Listed(Err(e)) | Msg::Cleaned(Err(e)) | Msg::Undone(Err(e)) => {
                 state.stage = Stage::Failed(e);
                 state.job = None;
             }
         }
+    }
+}
+
+/// What a look is doing and how far it is.
+fn looking_line(progress: Option<&CleanupProgress>, everywhere: bool) -> String {
+    match progress {
+        Some(p) if p.total > 0 => format!("{} ({} of {})", p.step, p.done, p.total),
+        Some(p) if p.done > 0 && everywhere => format!(
+            "{} ({} folders looked at; on large drives this takes a while)",
+            p.step, p.done
+        ),
+        Some(p) if p.done > 0 => format!("{} ({} folders looked at)", p.step, p.done),
+        Some(p) => format!("{}…", p.step),
+        None => "Opening your library…".to_string(),
     }
 }
 
@@ -544,24 +567,7 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                 Stage::Looking => {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        let looked = state.looked_at.load(Ordering::Relaxed);
-                        ui.label(if looked == 0 {
-                            "Reading your library's records and where their games went… (on a \
-                             large library this takes a minute or two)"
-                                .to_string()
-                        } else if state.everywhere {
-                            format!(
-                                "Looking through every game folder for empty ones… ({} folders \
-                                 looked at; on large drives this takes a while)",
-                                state.looked_at.load(Ordering::Relaxed)
-                            )
-                        } else {
-                            format!(
-                                "Looking at your library's records and the folders games left… \
-                                 ({} folders looked at)",
-                                state.looked_at.load(Ordering::Relaxed)
-                            )
-                        });
+                        ui.label(looking_line(state.progress.as_ref(), state.everywhere));
                     });
                 }
                 Stage::List => {
@@ -704,7 +710,7 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         ));
                     }
                     ui.label(format!(
-                        "Left as they are: {} for review (possible moves), {} of folders taken out of your settings, {} on storage that is not connected. Records holding an identity, details, saves or a collection are kept.",
+                        "Left as they are: {} for review (possible moves), {} of folders taken out of your settings, {} whose drive may not be connected. Records holding an identity, details, saves or a collection are kept.",
                         plural(t.left_for_review, "record", "records"),
                         plural(t.obsolete, "record", "records"),
                         plural(t.not_connected, "record", "records")
@@ -1164,6 +1170,27 @@ mod everything_tests {
     }
 
     #[test]
+    fn a_look_says_what_it_does_and_how_far_it_is() {
+        let at = |done, total| CleanupProgress {
+            done,
+            total,
+            step: "Looking",
+        };
+        assert_eq!(looking_line(Some(&at(0, 0)), false), "Looking…");
+        assert_eq!(looking_line(Some(&at(5, 9)), false), "Looking (5 of 9)");
+        assert_eq!(
+            looking_line(Some(&at(5, 0)), false),
+            "Looking (5 folders looked at)"
+        );
+    }
+
+    #[test]
+    fn a_refusal_is_said_in_its_own_words() {
+        let error = archivefs_core::ArchiveFsError::Config("Nothing was changed.".into());
+        assert_eq!(plain(error), "Nothing was changed.");
+    }
+
+    #[test]
     fn every_entry_has_its_count_and_possible_moves_are_never_part_of_it() {
         let totals = backend::EverythingTotals {
             combine: 3,
@@ -1190,7 +1217,7 @@ mod everything_tests {
         assert!(lines[2].contains("never part of Clean Up Everything"));
         assert_eq!(totals.records(), 683, "only what is certain");
         assert!(lines[3].contains("never part of Clean Up Everything"));
-        assert!(lines[4].starts_with("Not connected: 9 records"));
+        assert!(lines[4].starts_with("Left alone: 9 records whose drive may not"));
         assert_eq!(
             lines.len(),
             5,

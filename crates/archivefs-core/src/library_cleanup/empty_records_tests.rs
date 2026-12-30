@@ -294,3 +294,62 @@ fn only_a_listing_that_was_read_shows_that_a_file_is_gone() {
     let paths = [root.join("pok\u{e9}mon.zip"), root.join("pokemon.zip")];
     assert_eq!(gone_from(&root, &paths, &mut || {}), [1]);
 }
+
+/// The step in which every game is looked for: the long one.
+const EVERY_GAME: &str = "Looking whether each game is still there";
+
+#[test]
+fn a_look_ends_in_the_middle_when_it_is_stopped() {
+    let lib = library();
+    let cancel = AtomicBool::new(false);
+    let steps = std::cell::RefCell::new(Vec::new());
+    let stopped = folder_list(
+        &lib.db,
+        &PathGate::new(),
+        &lib.places(),
+        &cancel,
+        &|now: crate::library_cleanup::CleanupProgress| {
+            steps.borrow_mut().push(now.step);
+            if now.step == EVERY_GAME {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        },
+    );
+    let why = stopped.expect_err("it does not go on to the end");
+    assert!(why.to_string().contains("Stopped"), "{why}");
+    assert_eq!(steps.borrow().last(), Some(&EVERY_GAME), "nothing after it");
+}
+
+#[test]
+fn a_removal_looks_once_and_a_stopped_one_changes_nothing() {
+    let mut lib = library();
+    let list = lib.look();
+    let (places, chosen) = (lib.places(), BTreeSet::from([lib.root.join("games")]));
+    let before = lib.everything();
+    for stop in [true, false] {
+        let cancel = AtomicBool::new(false);
+        let mut looks = 0;
+        let result = retire_empty_records(
+            &mut lib.db,
+            &PathGate::new(),
+            &places,
+            &list,
+            &chosen,
+            &mut |now| {
+                if now.step == EVERY_GAME && now.done == 0 {
+                    looks += 1;
+                    cancel.store(stop, std::sync::atomic::Ordering::Relaxed);
+                }
+            },
+            &cancel,
+        );
+        assert_eq!(looks, 1);
+        if stop {
+            result.expect_err("stopped");
+            assert_eq!(lib.everything(), before);
+            assert!(folder_cleanups(&lib.root.join("library.sqlite3")).is_empty());
+        } else {
+            assert_eq!(result.unwrap().retired, 4);
+        }
+    }
+}
