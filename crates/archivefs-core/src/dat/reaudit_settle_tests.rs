@@ -228,3 +228,101 @@ fn a_release_number_in_one_list_of_a_provider_never_leaves_a_game_unconfirmed() 
         assert!(matches!(settle_of(&seen), Settled::Ambiguous(_)), "{other}");
     }
 }
+
+fn with_algorithm(mut answer: (Seen, DatEcosystem), algorithm: &str) -> (Seen, DatEcosystem) {
+    if let Seen::Verified(identity) = &mut answer.0 {
+        identity.verification_state = DatVerificationState::VerifiedSingleMatch {
+            algorithm: algorithm.into(),
+        };
+    }
+    answer
+}
+
+/// X68000: No-Intro and TOSEC both match the raw disk as the DIM image they
+/// list (the whole image's SHA-1 with its DIM header) and name it in their
+/// own styles. One exact file: No-Intro names it, as for SHA-1 matches; it
+/// is not "the catalogues disagree" (1,214 X68000 games in the owner's
+/// library). A CRC-only match still decides nothing.
+#[test]
+fn a_dim_image_matched_exactly_by_two_lists_is_named_by_the_primary_one() {
+    let dim = crate::dat::dim_contents::ALGORITHM;
+    let seen = [
+        with_algorithm(v(DatEcosystem::Tosec, "Santakun (199x)(Active)"), dim),
+        with_algorithm(v(DatEcosystem::NoIntro, "Santakun"), dim),
+    ];
+    match settle_of(&seen) {
+        Settled::Match(verified) => assert_eq!(verified, vec![1]),
+        other => panic!("{other:?}"),
+    }
+    let weak = [
+        with_algorithm(v(DatEcosystem::Tosec, "Santakun (199x)(Active)"), "CRC32"),
+        with_algorithm(v(DatEcosystem::NoIntro, "Santakun"), dim),
+    ];
+    assert!(
+        !matches!(settle_of(&weak), Settled::Match(_)),
+        "{:?}",
+        settle_of(&weak)
+    );
+}
+
+/// An X68000 "catalogues disagree" saved before a DIM image matched exactly
+/// by two lists was named by the primary one is asked again (as a failure
+/// that can pass, after the usual wait); nothing else is: the same note for
+/// another system, and an X68000 "no catalogue lists it", stay settled.
+#[test]
+fn only_x68000_disagreements_saved_before_the_dim_naming_rule_are_asked_again() {
+    let catalogue = "c".repeat(64);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("game.zip");
+    std::fs::write(&path, b"zip").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+        .unwrap();
+    let written =
+        crate::format_unix_timestamp_utc(crate::retroachievements::now_unix_seconds() + 3600);
+    let note = |platform: &str, reason: String| crate::database::DatRecheckAttempt {
+        archive_id: 1,
+        dat_source_id: catalogue_set_key(platform),
+        path: path.clone(),
+        // After the file's change time (setting its date just now changed
+        // it), so the file counts as unchanged since the note.
+        attempted_at: written.clone(),
+        reason,
+        catalogue_sha256: Some(catalogue.clone()),
+    };
+    let later = 2_000_000_000;
+    let disagree = format!("{CATALOGUES_DISAGREE}A says x; B says y");
+    // Written by the old code after any date: still asked again.
+    let mut late = note(crate::dat::dim_contents::PLATFORM, disagree.clone());
+    late.attempted_at = "2030-02-01T00:00:00Z".into();
+    assert_eq!(
+        prior_attempt(&late, Some(&catalogue), &path, later),
+        Some(PriorAttempt::RetryDue)
+    );
+    // Written by the new code: settled.
+    let marked = note(
+        crate::dat::dim_contents::PLATFORM,
+        format!("{disagree}{DIM_IMAGES_COMPARED}"),
+    );
+    assert_eq!(
+        prior_attempt(&marked, Some(&catalogue), &path, later),
+        Some(PriorAttempt::Settled)
+    );
+    let ask =
+        |n: &crate::database::DatRecheckAttempt| prior_attempt(n, Some(&catalogue), &path, later);
+    assert_eq!(
+        ask(&note(crate::dat::dim_contents::PLATFORM, disagree.clone())),
+        Some(PriorAttempt::RetryDue)
+    );
+    assert_eq!(ask(&note("N64", disagree)), Some(PriorAttempt::Settled));
+    assert_eq!(
+        ask(&note(
+            crate::dat::dim_contents::PLATFORM,
+            NO_CATALOGUE_DEFINITIVE.into()
+        )),
+        Some(PriorAttempt::Settled)
+    );
+}

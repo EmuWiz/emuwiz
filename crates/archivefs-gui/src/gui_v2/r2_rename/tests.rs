@@ -20,6 +20,7 @@ fn selection(count: usize) -> Selection {
             status: OrganisationStatus::Suggested,
             reason: None,
             deferred_capture: None,
+            conflict: None,
         })
         .collect::<Vec<_>>();
     let approved = entries

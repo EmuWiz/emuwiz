@@ -22,6 +22,7 @@ fn entry(path: &str, status: OrganisationStatus) -> OrganisationPlanEntry {
         status,
         reason: None,
         deferred_capture: None,
+        conflict: None,
     }
 }
 

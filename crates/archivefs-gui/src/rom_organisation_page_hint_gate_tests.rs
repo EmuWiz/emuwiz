@@ -46,6 +46,7 @@ fn entry(source: &str, name: &str, mode: OrganisationMode) -> OrganisationPlanEn
         status: OrganisationStatus::Suggested,
         reason: None,
         deferred_capture: None,
+        conflict: None,
     }
 }
 

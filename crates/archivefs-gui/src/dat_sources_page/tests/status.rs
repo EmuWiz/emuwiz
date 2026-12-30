@@ -691,6 +691,7 @@ fn a_pack_taken_into_use_verifies_a_game_without_a_restart() {
             busy: &|| false,
             include_remote: false,
             include_local_archives: true,
+            planning_stop: None,
         },
         AutoPassLimits::default(),
         &std::sync::atomic::AtomicBool::new(false),

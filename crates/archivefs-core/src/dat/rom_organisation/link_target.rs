@@ -271,6 +271,6 @@ pub(crate) fn occupied_destination_reason(source: &Path, destination: &Path) -> 
     if own_game {
         "this link's new place is its own game file (the game already sits in the destination folder); nothing is overwritten. Choose a separate folder for reorganised links"
     } else {
-        "the destination already exists; nothing is overwritten"
+        super::plan::DESTINATION_EXISTS
     }
 }

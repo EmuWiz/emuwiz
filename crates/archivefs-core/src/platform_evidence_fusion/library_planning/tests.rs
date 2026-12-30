@@ -280,6 +280,7 @@ fn entry(
         status,
         reason: None,
         deferred_capture: None,
+        conflict: None,
     }
 }
 

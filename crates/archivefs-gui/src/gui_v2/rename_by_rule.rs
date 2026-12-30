@@ -1296,6 +1296,7 @@ impl RuleState {
                             candidates: Vec::new(),
                             agreed: None,
                             preview: Err(format!("Could not open the library: {error}")),
+                            refusal: None,
                         })
                         .collect();
                     let _ = sender.send(PreviewMsg::Rows(rows));
@@ -4079,6 +4080,7 @@ mod tests {
             agreed: (candidates.len() == 1).then(|| candidates[0].clone()),
             candidates,
             preview: Err("Not renamed in this synthetic list.".into()),
+            refusal: None,
         }
     }
 
@@ -5683,6 +5685,7 @@ mod second_copy_tests {
             candidates: Vec::new(),
             agreed: None,
             preview: Err(preview.into()),
+            refusal: None,
         }
     }
 
@@ -5900,6 +5903,7 @@ mod scummvm_tests {
                 agreed: None,
                 candidates: Vec::new(),
                 preview: Err(names::NO_VERIFIED_NAME.into()),
+                refusal: None,
             };
             titles::hold_back_file_rename(&mut row);
             state.platforms.insert(path.clone(), "scummvm".into());
@@ -5933,6 +5937,7 @@ mod scummvm_tests {
             preview: Err(
                 "This rename cannot be done: the source is not a supported file object".into(),
             ),
+            refusal: None,
         };
         titles::hold_back_file_rename(&mut row);
         assert_eq!(
@@ -5953,6 +5958,7 @@ mod scummvm_tests {
             agreed: None,
             candidates: Vec::new(),
             preview: Err(names::NO_VERIFIED_NAME.into()),
+            refusal: None,
         }
     }
 

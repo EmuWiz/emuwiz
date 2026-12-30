@@ -672,6 +672,12 @@ pub struct FirstMatchPlan {
     /// Of [`Self::retry`]: games whose earlier answer was definitive
     /// ([`PriorAttempt::Settled`]).
     pub settled_before: BTreeSet<i64>,
+    /// Planned games whose earlier check gave a definitive answer (the
+    /// catalogues disagreed, none listed it …) against catalogues that have
+    /// changed since, the file unchanged. They are checked again (from stored
+    /// hashes where there are some), but meanwhile they are "checked before;
+    /// the catalogues changed", never "not checked yet".
+    pub checked_before_catalogues_changed: BTreeSet<i64>,
     /// Of [`Self::retry`]: games that failed for a reason that can pass, too
     /// recently to try again automatically ([`PriorAttempt::RetryLater`]).
     pub retry_later: BTreeSet<i64>,
@@ -753,6 +759,8 @@ impl FirstMatchPlan {
             .collect();
         self.retry.retain(|id| planned.contains(id));
         self.settled_before.retain(|id| planned.contains(id));
+        self.checked_before_catalogues_changed
+            .retain(|id| planned.contains(id));
         self.retry_later.retain(|id| planned.contains(id));
         self
     }
@@ -1113,17 +1121,24 @@ pub fn plan_first_matching_in(
         if saved_here.is_some() {
             first.checked_elsewhere += 1;
         }
-        if let Some(prior) = tried
-            .get(&(archive.id, source_id.clone()))
-            .and_then(|note| {
-                let digest = if pool.is_empty() {
-                    super::dim_contents::answer_digest(platform, catalogue_sha)
-                } else {
-                    catalogue_sha.clone()
-                };
-                prior_attempt(note, Some(&digest), &archive.absolute_path, now_unix)
-            })
+        let note = tried.get(&(archive.id, source_id.clone()));
+        let digest = note.map(|_| {
+            if pool.is_empty() {
+                super::dim_contents::answer_digest(platform, catalogue_sha)
+            } else {
+                catalogue_sha.clone()
+            }
+        });
+        let prior = note.zip(digest.as_deref()).and_then(|(note, digest)| {
+            prior_attempt(note, Some(digest), &archive.absolute_path, now_unix)
+        });
+        if !matches!(prior, Some(PriorAttempt::Settled))
+            && let Some((note, digest)) = note.zip(digest.as_deref())
+            && checked_before_other_catalogues(note, digest, &archive.absolute_path)
         {
+            first.checked_before_catalogues_changed.insert(archive.id);
+        }
+        if let Some(prior) = prior {
             first.retry.insert(archive.id);
             match prior {
                 PriorAttempt::Settled => first.settled_before.insert(archive.id),
@@ -1604,7 +1619,7 @@ impl ReauditCatalogues {
         })
     }
 
-    fn inputs(&self) -> super::catalogue_selection::CatalogueInventoryInputs<'_> {
+    pub fn inputs(&self) -> super::catalogue_selection::CatalogueInventoryInputs<'_> {
         super::catalogue_selection::CatalogueInventoryInputs {
             local_registry: &self.local,
             managed_sources: &self.managed,
@@ -1713,6 +1728,9 @@ pub struct ReauditReport {
     pub contradictions: Vec<ReauditContradiction>,
     /// Planned games the run never reached because it stopped.
     pub not_reached: usize,
+    /// (catalogue, game) of every set whose results were saved: what a
+    /// stopped run need not read again.
+    pub finished: Vec<(String, i64)>,
     pub stopped: Option<ReauditStop>,
     /// The one disc-order refresh after the last saved set.
     pub disc_order: Option<Result<crate::DatDiscOrderOutcome, String>>,
@@ -2400,6 +2418,50 @@ pub(crate) fn note_predates_chd_file_rules(path: &Path, note_time: &str) -> bool
     super::disk_audit::is_chd_path(path) && note_time < CHD_FILE_RULES_FROM
 }
 
+/// Ends every X68000 "catalogues disagree" note written since a DIM image
+/// matched exactly by two lists is named by the primary one.
+const DIM_IMAGES_COMPARED: &str = " (disk images compared)";
+
+/// An X68000 "catalogues disagree" note written before that rule (it lacks
+/// [`DIM_IMAGES_COMPARED`]): asked again, as a failure that can pass is
+/// (after the usual wait), then settled by the marked note it leaves. Only
+/// those notes: no other X68000 answer and no other system is touched.
+fn disagreement_before_dim_naming(note: &crate::database::DatRecheckAttempt) -> bool {
+    note.dat_source_id == catalogue_set_key(super::dim_contents::PLATFORM)
+        && note.reason.starts_with(CATALOGUES_DISAGREE)
+        && !note.reason.ends_with(DIM_IMAGES_COMPARED)
+}
+
+/// Disagreements saved in the wording used before exact hashes settled names
+/// (2026-12-18). They are asked again, and meanwhile they are "checked
+/// before", never "not checked yet".
+const EARLIER_DISAGREEMENT_WORDINGS: [&str; 2] = [
+    "The catalogues disagree: ",
+    "The catalogues name it differently: ",
+];
+
+/// Whether `note` gave a definitive answer for the file at `path` as it is
+/// now, but against other catalogue bytes than `catalogue_sha256`: the game
+/// was checked, and only the catalogues changed since.
+fn checked_before_other_catalogues(
+    note: &crate::database::DatRecheckAttempt,
+    catalogue_sha256: &str,
+    path: &Path,
+) -> bool {
+    let outdated_answer = note
+        .catalogue_sha256
+        .as_deref()
+        .is_some_and(|then| then != catalogue_sha256)
+        && reason_is_definitive(&note.reason);
+    let earlier_disagreement = EARLIER_DISAGREEMENT_WORDINGS
+        .iter()
+        .any(|wording| note.reason.starts_with(wording))
+        || disagreement_before_dim_naming(note);
+    (outdated_answer || earlier_disagreement)
+        && !note_predates_chd_file_rules(path, &note.attempted_at)
+        && !changed_since(path, &note.attempted_at)
+}
+
 /// What `note` (an earlier check of the game at `path` that saved nothing)
 /// means now, or `None` when it no longer applies: other catalogue bytes, or
 /// the file changed since. `catalogue_sha256` is the digest the game would
@@ -2417,7 +2479,10 @@ pub fn prior_attempt(
     if note_predates_chd_file_rules(path, &note.attempted_at) {
         return None;
     }
-    if catalogue_sha256 == Some(then) && reason_is_definitive(&note.reason) {
+    if catalogue_sha256 == Some(then)
+        && reason_is_definitive(&note.reason)
+        && !disagreement_before_dim_naming(note)
+    {
         return Some(PriorAttempt::Settled);
     }
     let wait = if timeouts(&note.reason) >= TIMEOUTS_BEFORE_A_LONG_WAIT {
@@ -2679,7 +2744,7 @@ fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
                     return None;
                 };
                 let name = identity.canonical.canonical_dat_name.as_deref()?;
-                if !["SHA-1", "SHA-256"].contains(&algorithm.as_str()) {
+                if !exact_by_full_hash(algorithm) {
                     return None;
                 }
                 let rank = *ranks.get(index)?;
@@ -2698,6 +2763,15 @@ fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
     let names: Vec<&str> = best.iter().map(|(_, name)| *name).collect();
     let plain = super::release_names::plain_name(&names)?;
     best.get(plain).map(|(index, _)| *index)
+}
+
+/// A match by the full SHA-1 or SHA-256 of the contents. An X68000 disk read
+/// raw and matched as the DIM image the catalogue lists (the SHA-1 of the
+/// whole image with its DIM header, [`super::dim_contents::ALGORITHM`]) is
+/// such a match too: it already verifies a game against one list, so lists
+/// that name it differently by convention do not make it a disagreement.
+fn exact_by_full_hash(algorithm: &str) -> bool {
+    ["SHA-1", "SHA-256", super::dim_contents::ALGORITHM].contains(&algorithm)
 }
 
 /// `best` and every verified answer that is the same name with a release
@@ -2748,7 +2822,8 @@ fn listed_elsewhere(
         if other != index
             && ranks.get(other) != Some(&u8::MAX)
             && Some(name) != own
-            && identity.verification_state.exact_match()
+            && matches!(&identity.verification_state,
+                DatVerificationState::VerifiedSingleMatch { algorithm } if exact_by_full_hash(algorithm))
             && !listed.contains(&entry)
         {
             listed.push(entry);
@@ -3394,8 +3469,16 @@ fn run_pool_set(
                     to_save.entry(index).or_default().insert(*id, path.clone());
                 }
             }
-            Settled::Ambiguous(why) => {
+            Settled::Ambiguous(mut why) => {
                 totals.ambiguous += 1;
+                // Marks an X68000 disagreement made by the rule that names a
+                // DIM image matched exactly by two lists: such a note stays
+                // settled; an unmarked older one is asked again.
+                if super::dim_contents::is_x68000(Some(&group.platform))
+                    && why.starts_with(CATALOGUES_DISAGREE)
+                {
+                    why.push_str(DIM_IMAGES_COMPARED);
+                }
                 outcome.settled_notes.push((*id, path, why));
             }
             Settled::NotListed(facts) => not_listed.push((*id, path, *facts)),
@@ -3724,6 +3807,14 @@ fn run_locked(
                 report.ambiguous += totals.ambiguous;
                 report.saved += totals.saved;
                 report.sets_saved += 1;
+                // A set stopped during its saves is not finished: its games
+                // stay in a kept plan.
+                if !cancel.load(Ordering::Relaxed) {
+                    report.finished.extend(
+                        set.iter()
+                            .map(|item| (group.source_id.clone(), item.archive_id)),
+                    );
+                }
                 for finding in &totals.findings {
                     if let Some(item) = by_path.get(finding.path.as_path())
                         && item.saved_verdict == "verified_single_match"
