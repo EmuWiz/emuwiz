@@ -484,31 +484,33 @@ fn settled_states(
     database: &Path,
     games: &std::collections::BTreeSet<i64>,
 ) -> Result<std::collections::BTreeMap<i64, String>, Box<dyn std::error::Error>> {
-    let conn = rusqlite::Connection::open_with_flags(
-        database,
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+    let db = archivefs_core::Database::open_read_only(database)?;
+    let mut latest: std::collections::BTreeMap<i64, (String, String)> = Default::default();
+    for attempt in db.dat_recheck_attempts()? {
+        if games.contains(&attempt.archive_id) {
+            let entry = latest
+                .entry(attempt.archive_id)
+                .or_insert_with(|| (String::new(), String::new()));
+            if attempt.attempted_at >= entry.0 {
+                *entry = (attempt.attempted_at, attempt.reason);
+            }
+        }
+    }
     let mut out = std::collections::BTreeMap::new();
     for id in games {
-        let verified: i64 = conn.query_row(
-            "SELECT count(*) FROM library_dat_identities WHERE archive_id = ?1 \
-             AND verification_state = 'verified_single_match'",
-            [id],
-            |row| row.get(0),
-        )?;
-        let state = if verified > 0 {
+        let verified = db.library_dat_identities_for_item(*id)?.iter().any(|row| {
+            matches!(
+                row.verification_state,
+                archivefs_core::dat::library_identity_summary::DatVerificationState::VerifiedSingleMatch { .. }
+            )
+        });
+        let state = if verified {
             "verified".to_string()
         } else {
-            let note: Option<String> = conn
-                .query_row(
-                    "SELECT reason FROM dat_recheck_attempts WHERE archive_id = ?1 \
-                     ORDER BY attempted_at DESC LIMIT 1",
-                    [id],
-                    |row| row.get(0),
-                )
-                .ok();
-            match note {
-                Some(reason) => format!("note: {}", reason.chars().take(60).collect::<String>()),
+            match latest.get(id) {
+                Some((_, reason)) => {
+                    format!("note: {}", reason.chars().take(60).collect::<String>())
+                }
                 None => "no result".to_string(),
             }
         };

@@ -27,6 +27,7 @@ fn report(verified: usize, saved: usize, left: usize) -> AutoPassReport {
         backup_taken: None,
         plan_kept: false,
         catalogues_changed: false,
+        end_line: String::new(),
     }
 }
 

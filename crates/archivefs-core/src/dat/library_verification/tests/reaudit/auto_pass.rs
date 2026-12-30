@@ -1635,7 +1635,7 @@ fn a_checked_game_whose_catalogues_changed_is_not_counted_as_unchecked() {
         "only the definitive answer moves: {before:?}"
     );
     let registry = f.registry();
-    let plan = plan_with(&f.db, inputs_for(&registry, &f));
+    let plan = super::first_matching::plan_with(&f.db, inputs_for(&registry, &f));
     assert!(plan.checked_before_catalogues_changed.contains(&10));
     assert!(!plan.checked_before_catalogues_changed.contains(&11));
     assert!(
