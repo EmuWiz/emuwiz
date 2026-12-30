@@ -343,4 +343,34 @@ mod tests {
         assert!(other.exists());
         assert!(mine.exists());
     }
+
+    #[test]
+    fn diagnose_stream() {
+        use crate::dat::archive::limits::ArchiveLimits;
+        use crate::dat::archive::sevenz::SevenZArchiveSource;
+        let temp = tempfile::tempdir().unwrap();
+        let archive = archive(
+            temp.path(),
+            &[("Game.iso", 3 * 1024 * 1024 + 5), ("readme.txt", 10)],
+        );
+        let trusted =
+            crate::safe_read::TrustedRoots::from_paths([temp.path().canonicalize().unwrap()]);
+        let mut source = SevenZArchiveSource::open(
+            &archive,
+            &trusted,
+            ArchiveLimits::default(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let names: Vec<_> = source
+            .member_metadata()
+            .map(|(n, s)| (n.to_string(), s))
+            .collect();
+        let mut got = 0u64;
+        let result = source.stream_member(0, 1 << 30, &AtomicBool::new(false), &mut |c| {
+            got += c.len() as u64;
+            Ok(())
+        });
+        panic!("DIAG names={names:?} got={got} result={result:?}");
+    }
 }
