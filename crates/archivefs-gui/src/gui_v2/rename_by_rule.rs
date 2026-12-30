@@ -64,11 +64,22 @@ fn follow_renamed(
     ids: &[&str],
     stage: archivefs_core::dat::rom_organisation::playlist_follow::FollowStage,
 ) -> Option<String> {
+    follow_renamed_except(journal_dir, ids, stage, None)
+}
+
+/// [`follow_renamed`], leaving alone the pictures `hold` names.
+fn follow_renamed_except(
+    journal_dir: &std::path::Path,
+    ids: &[&str],
+    stage: archivefs_core::dat::rom_organisation::playlist_follow::FollowStage,
+    hold: Option<&archivefs_core::dat::rom_organisation::swap_groups::PictureHold>,
+) -> Option<String> {
     use archivefs_core::dat::rom_organisation::playlist_follow as follow;
     let owned: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
     let moves = journals_of(journal_dir, &owned)
         .iter()
         .flat_map(follow::applied_moves)
+        .filter(|(from, to)| hold.is_none_or(|hold| !hold.holds(from, to)))
         .collect();
     let home = (!cfg!(test)).then(follow::home_folder).flatten();
     follow::follow_in_home_stage(
@@ -292,6 +303,7 @@ fn apply_swaps(
         return Earlier::default();
     }
     let refs: Vec<_> = swaps.iter().collect();
+    let hold = archivefs_core::dat::rom_organisation::swap_groups::PictureHold::of(swaps);
     let mut lines = Vec::new();
     control.steps.store(1, std::sync::atomic::Ordering::Relaxed);
     let applied = archivefs_core::dat::rom_organisation::swap_groups::apply_rings(
@@ -304,7 +316,9 @@ fn apply_swaps(
         archivefs_core::dat::rom_organisation::swap_groups::Hooks {
             parent,
             after_batch: &mut |id| {
-                if let Some(line) = follow_renamed(journal, &[id], follow::FollowStage::Artwork) {
+                if let Some(line) =
+                    follow_renamed_except(journal, &[id], follow::FollowStage::Artwork, Some(&hold))
+                {
                     lines.push(line);
                 }
             },

@@ -126,6 +126,73 @@ pub fn rings(wishes: &[(PathBuf, PathBuf)]) -> Vec<Vec<usize>> {
     found
 }
 
+/// The pictures and manuals of rings that hold two formats of one title (the
+/// same name as .tzx and as .z80): one picture is shared by both files, which
+/// go to different names, so it can follow neither. Such a ring's pictures
+/// are left exactly where they are, with no temporary name, and are listed
+/// for the person to choose (the one point where that policy is decided; the
+/// choice to copy or keep is made here, later).
+#[derive(Debug, Default, Clone)]
+pub struct PictureHold {
+    stems: std::collections::BTreeSet<String>,
+}
+
+impl PictureHold {
+    /// The rings of `previews` that hold a title in two formats.
+    #[must_use]
+    pub fn of(previews: &[GameRenamePreview]) -> Self {
+        let mut formats: BTreeMap<String, std::collections::BTreeSet<String>> = BTreeMap::new();
+        let mut members: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+        for preview in previews {
+            let (Some(role), Some(stem)) = (
+                &preview.swap,
+                preview.source.file_stem().and_then(|stem| stem.to_str()),
+            ) else {
+                continue;
+            };
+            let kind = preview
+                .source
+                .extension()
+                .map(|kind| kind.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            formats.entry(stem.to_lowercase()).or_default().insert(kind);
+            members
+                .entry(role.ring.as_str())
+                .or_default()
+                .push(stem.to_lowercase());
+        }
+        let mut stems = std::collections::BTreeSet::new();
+        for ring in members.values() {
+            if ring.iter().any(|stem| formats[stem].len() > 1) {
+                stems.extend(ring.iter().cloned());
+            }
+        }
+        Self { stems }
+    }
+
+    /// Whether the picture of a move between these paths is left alone.
+    #[must_use]
+    pub fn holds(&self, from: &Path, to: &Path) -> bool {
+        let held = |path: &Path| {
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(str::to_lowercase)
+                .is_some_and(|stem| {
+                    self.stems.contains(&stem)
+                        || stem
+                            .find(" (swapping")
+                            .is_some_and(|at| self.stems.contains(&stem[..at]))
+                })
+        };
+        held(from) || held(to)
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.stems.is_empty()
+    }
+}
+
 /// The renames of a ring through `temporary`: `(path now, path after)` in the
 /// order they are made. `ring` holds `(file, the path it is to have)` with
 /// each new path the next file's path.

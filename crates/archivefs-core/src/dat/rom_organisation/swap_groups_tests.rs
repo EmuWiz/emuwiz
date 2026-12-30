@@ -932,6 +932,8 @@ fn a_picture_shared_by_two_formats_of_a_title_is_never_left_under_a_temporary_na
     for (number, ring) in rings.iter().enumerate() {
         previews.extend(lib.previews_of(ring, &format!("shared-{number}")));
     }
+    let hold = PictureHold::of(&previews);
+    assert!(!hold.is_empty());
     let refs: Vec<&GameRenamePreview> = previews.iter().collect();
     let journal = lib.journal();
     let applied = apply_rings(
@@ -949,6 +951,7 @@ fn a_picture_shared_by_two_formats_of_a_title_is_never_left_under_a_temporary_na
                     .iter()
                     .filter(|journal| journal.transaction_id == id)
                     .flat_map(follow::applied_moves)
+                    .filter(|(from, to)| !hold.holds(from, to))
                     .collect();
                 follow::follow_in_home_stage(
                     follow::FollowStage::Artwork,
@@ -970,4 +973,12 @@ fn a_picture_shared_by_two_formats_of_a_title_is_never_left_under_a_temporary_na
         .filter(|name| name.contains("(swapping"))
         .collect();
     assert!(left.is_empty(), "left under a temporary name: {left:?}");
+    // Left exactly where they were, for the person to choose.
+    for stem in ["Game [a]", "Game [a2]", "Game [a3]"] {
+        let cover = lib.folder.join("covers").join(format!("{stem}.png"));
+        assert_eq!(
+            std::fs::read_to_string(&cover).unwrap(),
+            format!("cover of {stem}")
+        );
+    }
 }
