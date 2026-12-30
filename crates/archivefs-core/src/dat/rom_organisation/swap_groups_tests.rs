@@ -1266,11 +1266,7 @@ fn the_undo_report_counts_the_parts_it_put_back() {
     let names = ["A [a].nes", "A [a2].nes"];
     let lib = Ring::new(&names);
     let ids = lib.apply(&lib.previews(&names)).unwrap();
-    let report = crate::dat::rom_organisation::game_rename::undo_rename_groups_report(
-        &lib.journal(),
-        &ids,
-        &AtomicBool::new(false),
-    );
+    let report = undo_rename_groups_report(&lib.journal(), &ids, &AtomicBool::new(false));
     assert!(report.all_back && !report.failed, "{report:?}");
     assert_eq!(report.parts_back, report.parts_total, "{report:?}");
     assert!(report.parts_total >= 1);
