@@ -788,6 +788,7 @@ fn one_batch(
     let refs: Vec<&GameRenamePreview> = previews.iter().collect();
     let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
     stage(true);
+    let read_before = process_bytes_read();
     let made = apply_game_rename_batch_in_group(
         &refs,
         &approval,
@@ -801,12 +802,13 @@ fn one_batch(
     let (writes, write_seconds, write_bytes) =
         crate::dat::rename_apply::journal::take_checkpoint_stats();
     log::info!(
-        "swap rename step {} of {}: applying wrote the journal {} times in {:.1} s, {} entries rewritten in all",
+        "swap rename step {} of {}: applying wrote the journal {} times in {:.1} s, {} entries rewritten in all, and this program read {} MB meanwhile (all its threads)",
         group.step,
         group.of,
         writes,
         write_seconds,
-        write_bytes
+        write_bytes,
+        process_bytes_read().saturating_sub(read_before) / 1_000_000
     );
     log::info!(
         "swap rename step {} of {}: {} moves, {:.1} s making each move's preview, {:.1} s applying",
@@ -838,6 +840,17 @@ fn one_batch(
         reads[3]
     );
     made
+}
+
+/// Bytes this program has asked to read so far (`rchar`), 0 where unknown.
+fn process_bytes_read() -> u64 {
+    std::fs::read_to_string("/proc/self/io")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("rchar:")?.trim().parse().ok())
+        })
+        .unwrap_or(0)
 }
 
 /// Puts back the steps made, last first, and says how it went.
