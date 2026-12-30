@@ -798,6 +798,16 @@ fn one_batch(
         Some(group),
     )
     .map(|outcome| outcome.transaction.transaction_id);
+    let (writes, write_seconds, write_bytes) =
+        crate::dat::rename_apply::journal::take_checkpoint_stats();
+    log::info!(
+        "swap rename step {} of {}: applying wrote the journal {} times in {:.1} s, {} entries rewritten in all",
+        group.step,
+        group.of,
+        writes,
+        write_seconds,
+        write_bytes
+    );
     log::info!(
         "swap rename step {} of {}: {} moves, {:.1} s making each move's preview, {:.1} s applying",
         group.step,

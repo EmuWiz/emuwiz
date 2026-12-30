@@ -1074,6 +1074,20 @@ pub fn terminal_state_after_apply(transaction: &RenameTransaction) -> Transactio
     }
 }
 
+thread_local! {
+    /// (journal writes, nanoseconds in them, bytes written) by this thread
+    /// since the last [`take_checkpoint_stats`].
+    static CHECKPOINTS: std::cell::Cell<(u32, u128, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// What this thread's journal checkpoints cost since the last call: how many,
+/// the seconds spent in them and the entries written (the journal is rewritten
+/// whole each time); then reset.
+pub fn take_checkpoint_stats() -> (u32, f64, u64) {
+    let (count, nanos, bytes) = CHECKPOINTS.with(std::cell::Cell::take);
+    (count, nanos as f64 / 1e9, bytes)
+}
+
 /// Internal executor seam. Public write_journal remains immutable and legacy.
 /// A selected compact writer always returns its error; never retry as legacy.
 pub(super) fn checkpoint_journal(
@@ -1088,7 +1102,18 @@ pub(super) fn checkpoint_journal(
     // A gate closed by another EmuWiz program refuses before anything is
     // written (seal::begin checks it first).
     super::gate_pause::before_checkpoint();
-    write_journal(dir, tx)
+    let began = std::time::Instant::now();
+    let done = write_journal(dir, tx);
+    let bytes = tx.entries.len() as u64;
+    CHECKPOINTS.with(|cell| {
+        let (count, nanos, written) = cell.get();
+        cell.set((
+            count + 1,
+            nanos + began.elapsed().as_nanos(),
+            written + bytes,
+        ));
+    });
+    done
 }
 
 /// [`checkpoint_journal`] for a caller that holds no library transaction and
