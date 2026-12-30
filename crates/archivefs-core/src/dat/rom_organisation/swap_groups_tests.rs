@@ -568,3 +568,23 @@ fn rings_are_renamed_block_by_block_so_few_files_wait_under_a_temporary_name() {
     assert!(matches!(settled[..], [Settled::PutBack(_)]), "{settled:?}");
     assert_eq!(lib.listing(), before);
 }
+
+#[test]
+fn thousands_of_plain_renames_and_chains_never_get_a_ring_only_real_pairs_do() {
+    let mut wishes = Vec::new();
+    for i in 0..3000 {
+        wishes.push(wish(&format!("p{i}.nes"), &format!("q{i}.nes")));
+    }
+    // A chain that ends on a free name: not a ring.
+    for i in 0..500 {
+        wishes.push(wish(&format!("c{i}.nes"), &format!("c{}.nes", i + 1)));
+    }
+    for i in 0..300 {
+        wishes.push(wish(&format!("s{i} a.nes"), &format!("s{i} b.nes")));
+        wishes.push(wish(&format!("s{i} b.nes"), &format!("s{i} a.nes")));
+    }
+    let found = rings(&wishes);
+    assert_eq!(found.len(), 300);
+    assert!(found.iter().all(|ring| ring.len() == 2));
+    assert_eq!(found.iter().map(Vec::len).sum::<usize>(), 600);
+}
