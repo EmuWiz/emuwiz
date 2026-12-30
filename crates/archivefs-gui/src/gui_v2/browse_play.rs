@@ -3537,6 +3537,7 @@ impl App {
         let id = game.archive.id;
         // A remembered Play that may start now (see `play_after_checks`).
         let mut start_remembered = None;
+        let mut open_copy: Option<i64> = None;
         let details = if game.is_preservation_only() {
             ui.add(
                 egui::Label::new(
@@ -3606,6 +3607,7 @@ impl App {
         } else {
             let now = ui.input(|input| input.time);
             let remaining = this.browse_play.settle_remaining(id, now);
+            let other_copies = this.library.other_copies(id);
             let workflows = this.native_workflows.get_or_insert_with(|| {
                 Box::new(super::native_workflows::NativeWorkflows::new(
                     ui.ctx().clone(),
@@ -3668,6 +3670,19 @@ impl App {
             if let Some(note) = workflows.copies_changed_note(id) {
                 ui.colored_label(crate::ui::theme::warning(ui), note);
             }
+            // Every other copy of this file stays one click away, with its own page, its own
+            // Play and its own state.
+            for (copy, words) in &other_copies {
+                if ui
+                    .add_sized(
+                        [width, 30.0],
+                        egui::Button::new(format!("Open the copy {words}")),
+                    )
+                    .clicked()
+                {
+                    open_copy = Some(*copy);
+                }
+            }
             match readiness::show_compact(ui, &view, width, rows, Some("Game details")) {
                 Some(CompactChoice::Trailing) => true,
                 Some(CompactChoice::Action(action)) => {
@@ -3689,6 +3704,8 @@ impl App {
         };
         if details {
             this.go(Route::Game(id));
+        } else if let Some(copy) = open_copy {
+            this.go(Route::Game(copy));
         } else if let Some(route) = start_remembered {
             this.go(route);
         }
