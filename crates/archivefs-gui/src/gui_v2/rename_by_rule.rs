@@ -1045,7 +1045,9 @@ impl RuleState {
         match self.locations() {
             Ok((database, _, _)) => {
                 let scope = check_games::scope_key(&self.rows);
-                self.check_games.start(database, paths, scope)
+                if let Some(said) = self.check_games.start(database, paths, scope).message() {
+                    self.message = Some(said);
+                }
             }
             Err(reason) => self.message = Some(reason),
         }
@@ -1834,7 +1836,9 @@ impl RuleState {
         match self.locations() {
             Ok((database, _, _)) => {
                 let scope = check_games::scope_key(&self.rows);
-                self.check_games.start(database, paths, scope)
+                if let Some(said) = self.check_games.start(database, paths, scope).message() {
+                    self.message = Some(said);
+                }
             }
             Err(reason) => self.message = Some(reason),
         }
@@ -1847,7 +1851,9 @@ impl RuleState {
         match self.locations() {
             Ok((database, _, _)) => {
                 let scope = check_games::scope_key(&self.rows);
-                self.check_games.start(database, paths, scope)
+                if let Some(said) = self.check_games.start(database, paths, scope).message() {
+                    self.message = Some(said);
+                }
             }
             Err(reason) => self.message = Some(reason),
         }
