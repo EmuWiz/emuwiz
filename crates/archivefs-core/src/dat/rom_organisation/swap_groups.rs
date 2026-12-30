@@ -329,53 +329,62 @@ pub fn apply_rings(
                 .collect(),
         );
     }
-    // The hops of every ring, through a free name each.
-    let mut hops: Vec<Vec<Hop>> = Vec::new();
+    // The hops of the rings, through a free name each. The rings go in blocks
+    // of `chunk`: a block's rounds are all made before the next block starts,
+    // so at most `chunk` files wear a temporary name at any moment.
+    let mut roots: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut batches: Vec<Vec<Hop>> = Vec::new();
     let mut taken_names: Vec<PathBuf> = Vec::new();
     let mut ready: Vec<usize> = Vec::new();
-    for (number, wishes) in rings.iter().enumerate() {
-        let Some(temporary) =
-            free_name(&wishes[0].0, "swapping").filter(|name| !taken_names.contains(name))
-        else {
-            for (from, _) in wishes {
-                out.results.push((
-                    from.clone(),
-                    Err("No free name was found for the swap. Nothing was changed.".into()),
-                ));
+    let numbers: Vec<usize> = (0..rings.len()).collect();
+    for block in numbers.chunks(chunk.max(1)) {
+        let mut hops: Vec<Vec<Hop>> = Vec::new();
+        for &number in block {
+            let wishes = &rings[number];
+            let Some(temporary) =
+                free_name(&wishes[0].0, "swapping").filter(|name| !taken_names.contains(name))
+            else {
+                for (from, _) in wishes {
+                    out.results.push((
+                        from.clone(),
+                        Err("No free name was found for the swap. Nothing was changed.".into()),
+                    ));
+                }
+                continue;
+            };
+            taken_names.push(temporary.clone());
+            for (round, (from, to)) in steps(wishes, &temporary).into_iter().enumerate() {
+                if hops.len() <= round {
+                    hops.push(Vec::new());
+                }
+                hops[round].push(Hop {
+                    ring: number,
+                    from,
+                    to,
+                });
             }
-            continue;
-        };
-        taken_names.push(temporary.clone());
-        for (round, (from, to)) in steps(wishes, &temporary).into_iter().enumerate() {
-            if hops.len() <= round {
-                hops.push(Vec::new());
+            ready.push(number);
+        }
+        // A round's hops, by library folder, `chunk` at a time.
+        for round in hops {
+            let mut by_root: BTreeMap<PathBuf, Vec<Hop>> = BTreeMap::new();
+            for hop in round {
+                let folder = hop.from.parent().map(Path::to_path_buf).unwrap_or_default();
+                let root = roots
+                    .entry(folder)
+                    .or_insert_with_key(|folder| {
+                        super::game_rename::owning_source_root(database, &folder.join("x"))
+                            .unwrap_or_else(|_| folder.clone())
+                    })
+                    .clone();
+                by_root.entry(root).or_default().push(hop);
             }
-            hops[round].push(Hop {
-                ring: number,
-                from,
-                to,
-            });
-        }
-        ready.push(number);
-    }
-    // The batches: a round's hops, by library folder, `chunk` at a time.
-    let mut roots: HashMap<PathBuf, PathBuf> = HashMap::new();
-    let mut batches: Vec<Vec<&Hop>> = Vec::new();
-    for round in &hops {
-        let mut by_root: BTreeMap<PathBuf, Vec<&Hop>> = BTreeMap::new();
-        for hop in round {
-            let folder = hop.from.parent().map(Path::to_path_buf).unwrap_or_default();
-            let root = roots
-                .entry(folder)
-                .or_insert_with_key(|folder| {
-                    super::game_rename::owning_source_root(database, &folder.join("x"))
-                        .unwrap_or_else(|_| folder.clone())
-                })
-                .clone();
-            by_root.entry(root).or_default().push(hop);
-        }
-        for (_, list) in by_root {
-            batches.extend(list.chunks(chunk.max(1)).map(<[&Hop]>::to_vec));
+            for (_, list) in by_root {
+                let mut list = list.into_iter().peekable();
+                while list.peek().is_some() {
+                    batches.push(list.by_ref().take(chunk.max(1)).collect());
+                }
+            }
         }
     }
     if batches.is_empty() {
@@ -495,7 +504,7 @@ fn one_batch(
     database: &Database,
     journal_dir: &Path,
     save_locations: &RetroArchSaveLocations,
-    hops: &[&Hop],
+    hops: &[Hop],
     group: &RenameGroup,
 ) -> Result<String, String> {
     let began = std::time::Instant::now();

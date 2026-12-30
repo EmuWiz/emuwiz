@@ -532,3 +532,39 @@ fn three_rings_of_three_read_as_nine_games_with_no_temporary_names() {
         std::borrow::Cow::Borrowed(_)
     ));
 }
+
+#[test]
+fn rings_are_renamed_block_by_block_so_few_files_wait_under_a_temporary_name() {
+    let names = [
+        "A [a].nes",
+        "A [b].nes",
+        "B [a].nes",
+        "B [b].nes",
+        "C [a].nes",
+        "C [b].nes",
+        "D [a].nes",
+        "D [b].nes",
+    ];
+    let lib = Ring::new(&names);
+    let before = lib.listing();
+    let mut previews = Vec::new();
+    for (i, pair) in names.chunks(2).enumerate() {
+        previews.extend(lib.previews_of(pair, &format!("ring-{i}")));
+    }
+    // Two rings to a block: three rounds each. Stopped after the first
+    // round of the second block (4 steps), only that block's two files
+    // wear a temporary name and the first block is finished.
+    CRASH_AFTER.with(|crash| crash.set(Some(4)));
+    let stopped = lib.apply_in_chunks(&previews, 2);
+    CRASH_AFTER.with(|crash| crash.set(None));
+    assert!(stopped.is_err());
+    let middle = lib.listing();
+    assert_eq!(middle.len(), 8, "every file once");
+    let waiting = middle.keys().filter(|n| n.contains("(swapping")).count();
+    assert_eq!(waiting, 2, "{middle:?}");
+    assert_eq!(middle["A [a].nes"], "content of A [b].nes");
+    assert_eq!(middle["B [b].nes"], "content of B [a].nes");
+    let settled = settle(&lib.journal(), false);
+    assert!(matches!(settled[..], [Settled::PutBack(_)]), "{settled:?}");
+    assert_eq!(lib.listing(), before);
+}
