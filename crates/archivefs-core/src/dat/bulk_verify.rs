@@ -514,8 +514,7 @@ fn cue_sheet_differs_for(
 
 fn known_games(database_path: &Path, games: &BTreeSet<i64>) -> Result<BTreeSet<i64>, String> {
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
-    let all: BTreeSet<i64> = db
-        .load_archives()
+    let all: BTreeSet<i64> = crate::record_standing::load_current_archives(&db, db.path())
         .map_err(|e| e.to_string())?
         .into_iter()
         .map(|archive| archive.id)

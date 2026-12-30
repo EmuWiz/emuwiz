@@ -8590,6 +8590,73 @@ fn moved_row(id: i64, rel: &str, size: u64, missing: bool) -> PersistedArchive {
     }
 }
 
+/// Owner, r11: the Library lists exactly the records every other page counts
+/// as games, and a record it leaves out is said, never lost.
+#[test]
+fn the_library_lists_the_records_the_shared_rule_calls_games() {
+    use archivefs_core::record_standing::{PathLook, RecordStanding, record_standings};
+    let removed = |id, rel: &str| {
+        let mut row = moved_row(id, rel, 10 + id as u64, false);
+        row.source_folder_id = 2;
+        row
+    };
+    let rows = vec![
+        moved_row(1, "nes/Here.nes", 1, false),
+        moved_row(2, "nes/Missing.nes", 2, true),
+        removed(3, "old/Gone.nes"),
+        removed(4, "old/Still.nes"),
+        removed(5, "away/Unknown.nes"),
+        removed(6, "old/Renamed.nes"),
+        moved_row(7, "nes/New name.nes", 16, false),
+    ];
+    let configured = std::collections::HashSet::from([1]);
+    let renames = [(
+        "/fixture/old/Renamed.nes".into(),
+        "/fixture/nes/New name.nes".into(),
+    )];
+    let gone = |path: &std::path::Path| path.ends_with("Gone.nes");
+    let standings = record_standings(&rows, &renames, &configured, |row| {
+        match row.absolute_path.as_path() {
+            path if gone(path) => PathLook::Gone,
+            path if path.ends_with("Unknown.nes") => PathLook::NoAnswer,
+            _ => PathLook::There,
+        }
+    });
+    let games = |wanted: fn(&RecordStanding) -> bool| -> std::collections::HashSet<i64> {
+        (standings.iter())
+            .filter(|(_, standing)| wanted(standing))
+            .map(|(id, _)| *id)
+            .collect()
+    };
+    let unanswered = games(|s| {
+        matches!(
+            s,
+            RecordStanding::Unavailable {
+                removed_folder: true
+            }
+        )
+    });
+    assert_eq!(unanswered, [5].into());
+    let mut library = Library::with_history_retiring(rows, &renames, Some(&configured), gone);
+    assert!(library.game(5).is_some(), "listed until storage was asked");
+    library.split_again(&renames, Some(&configured), &unanswered, gone);
+    let listed: std::collections::HashSet<i64> =
+        library.games.iter().map(|g| g.archive.id).collect();
+    assert_eq!(listed, games(|s| s.is_current_game()));
+    assert_eq!(listed, [1, 2, 4, 7].into());
+    assert_eq!(library.retired.len(), 2, "kept, not deleted");
+    assert_eq!(library.retired_unanswered, unanswered);
+    let (note, detail) = super::browse_play::retired_note(&library).unwrap();
+    assert!(note.starts_with("2 older records"), "{note}");
+    assert!(
+        detail.contains("1 are on storage that isn't connected"),
+        "{detail}"
+    );
+    // Its storage answers again: listed again.
+    library.split_again(&renames, Some(&configured), &Default::default(), gone);
+    assert!(library.game(5).is_some());
+}
+
 /// ids: 1 old Tetris (moved, unique) -> 2; 3 old Dup with two current copies
 /// (4, 5) -> ambiguous; 6 old Alpha with only a same-size different title (7)
 /// -> not the same game; 9 old raw arcade member -> set 8.
@@ -8834,7 +8901,7 @@ fn a_rename_held_back_at_the_check_lists_its_row_again_exactly_once() {
     assert_eq!(library.resolve(1), 2);
     // The check holds that journal back (its folder redirected, or its drive
     // silent): the split is made again without it.
-    library.split_again(&[], Some(&configured), |_| false);
+    library.split_again(&[], Some(&configured), &Default::default(), |_| false);
     let mut listed: Vec<i64> = library.games.iter().map(|g| g.archive.id).collect();
     listed.sort_unstable();
     assert_eq!(listed, vec![1, 2, 3], "row 1 listed again, exactly once");
@@ -8846,7 +8913,7 @@ fn a_rename_held_back_at_the_check_lists_its_row_again_exactly_once() {
     assert!(library.historical.is_empty() && library.retired.is_empty());
     assert_eq!(library.by_id.len(), 3);
     // Agreeing again hides it again: no game is lost either way.
-    library.split_again(&recorded, Some(&configured), |_| false);
+    library.split_again(&recorded, Some(&configured), &Default::default(), |_| false);
     assert_eq!(library.games.len(), 2);
     let mut every: Vec<i64> = (library.games.iter())
         .chain(&library.historical)

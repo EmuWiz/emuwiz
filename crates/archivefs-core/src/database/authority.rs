@@ -33,12 +33,23 @@ impl Database {
         &self,
         sources: &[DatAuthoritySource],
     ) -> Result<DatAuthorityDashboard> {
+        // Records that are history are never counted as games here either.
+        let archives = self.load_archives_without_reports()?;
+        let standings =
+            crate::record_standing::library_record_standings(self, self.path(), &archives)?;
+        let history: Vec<i64> = standings
+            .iter()
+            .filter(|(_, standing)| !standing.is_current_game())
+            .map(|(id, _)| *id)
+            .collect();
+        let history = serde_json::to_string(&history)
+            .map_err(|e| crate::ArchiveFsError::Database(format!("could not list history: {e}")))?;
         let tx = self
             .connection
             .unchecked_transaction()
             .map_err(|e| db_error("could not read DAT dashboard snapshot", e))?;
-        let result =
-            project(&tx, sources).map_err(|e| db_error("could not read DAT authority", e))?;
+        let result = project(&tx, sources, &history)
+            .map_err(|e| db_error("could not read DAT authority", e))?;
         tx.commit()
             .map_err(|e| db_error("could not finish DAT dashboard read", e))?;
         Ok(result)
@@ -112,6 +123,8 @@ impl Database {
 fn project(
     db: &Connection,
     configured: &[DatAuthoritySource],
+    // The ids of the records that are not current games, as a JSON list.
+    history: &str,
 ) -> rusqlite::Result<DatAuthorityDashboard> {
     let mut result = DatAuthorityDashboard::default();
     let mut sources: BTreeMap<String, DatAuthoritySource> = configured
@@ -183,8 +196,8 @@ fn project(
         meta.insert(id, value);
     }
     let mut platforms = BTreeMap::new();
-    let mut stmt = db.prepare("SELECT pa.platform, COUNT(*) FROM platform_assignments pa JOIN archives a ON a.id = pa.archive_id WHERE pa.is_current = 1 AND a.last_verified_missing_at IS NULL GROUP BY pa.platform")?;
-    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, count(r, 1)?)))? {
+    let mut stmt = db.prepare("SELECT pa.platform, COUNT(*) FROM platform_assignments pa JOIN archives a ON a.id = pa.archive_id WHERE pa.is_current = 1 AND a.last_verified_missing_at IS NULL AND a.id NOT IN (SELECT value FROM json_each(?1)) GROUP BY pa.platform")?;
+    for row in stmt.query_map([history], |r| Ok((r.get::<_, String>(0)?, count(r, 1)?)))? {
         let (p, n) = row?;
         platforms.insert(p, n);
     }
@@ -207,9 +220,9 @@ fn project(
         l.archive_id
         FROM library_dat_identities l JOIN archives a ON a.id = l.archive_id
         JOIN platform_assignments pa ON pa.archive_id = a.id AND pa.is_current = 1
-        WHERE a.last_verified_missing_at IS NULL",
+        WHERE a.last_verified_missing_at IS NULL AND a.id NOT IN (SELECT value FROM json_each(?1))",
     )?;
-    let mut rows = stmt.query([])?;
+    let mut rows = stmt.query([history])?;
     while let Some(r) = rows.next()? {
         let platform: String = r.get(0)?;
         let id: String = r.get(1)?;
@@ -311,8 +324,8 @@ fn project(
         FROM dat_set_audit_results s JOIN archives a ON a.id = s.archive_id
         LEFT JOIN library_dat_identities l ON l.archive_id = a.id AND l.dat_source_id = s.source_id
         JOIN platform_assignments pa ON pa.archive_id = a.id AND pa.is_current = 1 AND pa.platform = s.platform
-        WHERE a.last_verified_missing_at IS NULL")?;
-    let mut rows = stmt.query([])?;
+        WHERE a.last_verified_missing_at IS NULL AND a.id NOT IN (SELECT value FROM json_each(?1))")?;
+    let mut rows = stmt.query([history])?;
     while let Some(r) = rows.next()? {
         let platform: Option<String> = r.get(0)?;
         let Some(platform) = platform else {

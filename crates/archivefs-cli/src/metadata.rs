@@ -493,8 +493,8 @@ fn scrape_with(
         .as_deref()
         .ok_or("metadata scrape needs the library database")?;
     let database = archivefs_core::Database::open_read_only(database_path)?;
-    let games: Vec<archivefs_core::PersistedArchive> = database
-        .load_archives()?
+    let current = archivefs_core::record_standing::load_current_archives(&database, database_path)?;
+    let games: Vec<archivefs_core::PersistedArchive> = current
         .into_iter()
         .filter(|archive| {
             options

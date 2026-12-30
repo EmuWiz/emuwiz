@@ -378,8 +378,7 @@ pub(super) fn load_retroarch_catalogue_archives_read_only(
 ) -> Result<Vec<PersistedArchive>> {
     let database = Database::open_read_only(path)
         .map_err(|error| PatchManagerError::Catalogue(error.to_string()))?;
-    let archives = database
-        .load_archives()
+    let archives = crate::record_standing::load_current_archives(&database, path)
         .map_err(|error| PatchManagerError::Catalogue(error.to_string()))?;
     database
         .close()

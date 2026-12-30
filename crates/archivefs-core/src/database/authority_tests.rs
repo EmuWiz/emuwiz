@@ -50,6 +50,23 @@ fn complete_platform_is_scoped_to_import_not_publisher_currency() {
     assert_eq!(v.authorities[0].freshness, AuthorityFreshness::Unknown);
 }
 
+/// Owner, r11: a record of a folder removed from the settings is history, so
+/// its saved match no longer makes a collection look complete.
+#[test]
+fn a_record_of_a_removed_folder_is_not_counted_as_a_game() {
+    let (dir, db, sources) = fixture();
+    local(&db, 1, "verified_single_match", Some("A"), &[]);
+    local(&db, 2, "verified_single_match", Some("B"), &[]);
+    let old = dir.path().join("old");
+    std::fs::create_dir(&old).unwrap();
+    let gone = old.join("B.sfc");
+    db.connection.execute("INSERT INTO source_folders(id,path,first_seen_at,last_seen_in_config_at,removed_from_config_at) VALUES(2,x'02','now','now','now')", []).unwrap();
+    db.connection.execute("UPDATE archives SET source_folder_id = 2, relative_path = ?1, absolute_path_cached = ?2 WHERE id = 2", params![b"B.sfc".as_slice(), std::os::unix::ffi::OsStrExt::as_bytes(gone.as_os_str())]).unwrap();
+    let v = db.dat_authority_dashboard(&sources).unwrap();
+    assert_eq!(v.collections[0].state, CompletenessState::Incomplete);
+    assert_eq!(v.collections[0].counts.missing, Some(1));
+}
+
 #[test]
 fn missing_and_extra_are_not_the_same_as_unverified() {
     let (_dir, db, sources) = fixture();

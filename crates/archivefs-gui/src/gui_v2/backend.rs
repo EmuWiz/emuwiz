@@ -3159,6 +3159,43 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
     ))
 }
 
+/// The rows of `library` that belong to a folder removed from the settings and
+/// whose storage gave no answer. When that cannot be told, none is.
+fn unanswered_records(
+    library: &Library,
+    database: &Database,
+    path: &Path,
+) -> std::collections::HashSet<i64> {
+    use archivefs_core::record_standing::{RecordStanding, library_record_standings};
+    // The same records in the same order as every other page asks about, so
+    // the kept answer serves them all. Installed games are never among them.
+    let mut archives: Vec<archivefs_core::PersistedArchive> = (library.games.iter())
+        .chain(&library.historical)
+        .chain(&library.retired)
+        .filter(|game| !game.is_installed_game())
+        .map(|game| game.archive.clone())
+        .collect();
+    archives.sort_unstable_by_key(|archive| archive.id);
+    match library_record_standings(database, path, &archives) {
+        Ok(standings) => standings
+            .iter()
+            .filter(|(_, standing)| {
+                matches!(
+                    standing,
+                    RecordStanding::Unavailable {
+                        removed_folder: true
+                    }
+                )
+            })
+            .map(|(id, _)| *id)
+            .collect(),
+        Err(error) => {
+            log::warn!("gui_v2 library: where its records stand was not read: {error}");
+            Default::default()
+        }
+    }
+}
+
 /// The rest of a library read, onto the first part: multi-disc sets and
 /// every saved catalogue result, judged as before. Games keep their order.
 pub(super) fn library_add_the_rest(
@@ -3196,16 +3233,24 @@ pub(super) fn library_add_the_rest(
             )
         })
         .unwrap_or_default();
-    if checked != recorded {
+    // The one rule every page counts by. Records of a removed folder whose
+    // storage gives no answer are not listed as games there, nor here.
+    let unanswered = unanswered_records(library, &database, path);
+    if checked != recorded || unanswered != library.retired_unanswered {
         log::info!(
-            "gui_v2 library: {} recorded renames, {} after checking; the list is split again",
+            "gui_v2 library: {} recorded renames, {} after checking, {} records of removed \
+             folders without an answer; the list is split again",
             recorded.for_display().len(),
-            checked.for_display().len()
+            checked.for_display().len(),
+            unanswered.len()
         );
         let looks = super::old_location_looks::OldLocationLooks::new(&gate);
-        library.split_again(checked.for_display(), Some(&configured), |path| {
-            looks.is_absent(path)
-        });
+        library.split_again(
+            checked.for_display(),
+            Some(&configured),
+            &unanswered,
+            |path| looks.is_absent(path),
+        );
     }
     // First, and whatever follows: a later failure still knows its storage.
     let looked = Instant::now();

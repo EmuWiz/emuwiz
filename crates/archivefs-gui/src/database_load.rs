@@ -380,7 +380,8 @@ pub(crate) fn load_snapshot_with_catalogues(
         message: error.to_string(),
     };
     let schema_version = database.schema_version().map_err(to_failed)?;
-    let archives = database.load_archives().map_err(to_failed)?;
+    let archives = archivefs_core::record_standing::load_current_archives(database, database_path)
+        .map_err(to_failed)?;
     let mut media_topology = database
         .load_media_topology_evidence(&archives)
         .map_err(to_failed)?;
