@@ -808,8 +808,16 @@ fn record_rows(
         })
         .collect();
     follow.at("Looking for old records with nothing on them", 0, 0)?;
-    let empty_records =
+    let mut empty_records =
         super::empty_records::sort(db, gate, &looked.rows, &looked.active, candidates)?;
+    empty_records.not_judged =
+        super::empty_records::not_judged(plan.entries.iter().filter_map(|entry| {
+            let (root, removed) = sources.get(&entry.source_folder_id)?;
+            entry
+                .not_judged
+                .filter(|_| *removed)
+                .map(|state| (root.clone(), state))
+        }));
     Ok(Records {
         rows,
         kept,

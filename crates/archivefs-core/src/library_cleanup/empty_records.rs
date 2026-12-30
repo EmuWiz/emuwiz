@@ -18,7 +18,7 @@ use crate::bounded_paths::PathGate;
 use crate::catalogue_health::SourceRootBinding;
 use crate::metadata_engine::ENGINE_DIRECTORY_NAME;
 use crate::metadata_engine::store::MetadataStore;
-use crate::storage_state::look_for_all;
+use crate::storage_state::{StorageState, look_for_all};
 use crate::{Database, Result};
 
 /// So many paths are shown as examples of one group.
@@ -79,6 +79,34 @@ pub struct EmptyRecords {
     pub holds_something: usize,
     /// The drive did not answer, or it was not shown that the file has gone.
     pub not_shown: usize,
+    /// Records of folders taken out of the settings that cannot be judged now.
+    /// Shown, never offered: an unplugged drive and an unmounted collection
+    /// look exactly like deleted files.
+    pub not_judged: Vec<NotJudged>,
+}
+
+/// Old records of one folder whose storage gave no clear answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotJudged {
+    pub folder: PathBuf,
+    pub state: StorageState,
+    pub count: usize,
+}
+
+/// One line for each folder and each reason.
+pub(super) fn not_judged(found: impl Iterator<Item = (PathBuf, StorageState)>) -> Vec<NotJudged> {
+    let mut counts: BTreeMap<(PathBuf, &str), NotJudged> = BTreeMap::new();
+    for (folder, state) in found {
+        counts
+            .entry((folder.clone(), state.label()))
+            .or_insert(NotJudged {
+                folder,
+                state,
+                count: 0,
+            })
+            .count += 1;
+    }
+    counts.into_values().collect()
 }
 
 impl EmptyRecords {

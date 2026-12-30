@@ -260,6 +260,11 @@ pub(crate) struct LookedForAll {
 /// drive is told from a drive or collection that is away, which
 /// [`error_kind`] (one file, one folder) cannot do.
 ///
+/// The rule: a file is gone only when its recorded drive is there and lacks
+/// it; where no drive was recorded, a person may say so, and only while the
+/// old folder is there, holds something and lacks the file; a missing or empty
+/// folder, a timeout or an error never counts.
+///
 /// A file is missing only when the nearest folder above it that is there is
 /// on the drive `recorded` for `root`, was listed to the end and does not name
 /// the next step to it. An empty folder may be where a collection is mounted,

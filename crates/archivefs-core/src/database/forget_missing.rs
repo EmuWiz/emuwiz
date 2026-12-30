@@ -127,6 +127,9 @@ pub struct ForgetMissingEntry {
     /// ever recorded: its file is not there, but only a person can say that no
     /// drive is missing. Offered on its own, never with what is proven.
     pub drive_unrecorded: bool,
+    /// A record of a folder taken out of the settings whose storage gave no
+    /// clear answer: why. Nobody can say then that its file is gone.
+    pub not_judged: Option<StorageState>,
 }
 
 /// The row a proven duplicate is an old location of.
@@ -688,6 +691,7 @@ impl Database {
             let auth = authority.get(&a.source_folder_id);
             let mut replaced_by = None;
             let mut drive_unrecorded = false;
+            let mut not_judged = None;
             let proof = proofs.as_ref().and_then(|p| p.get(&a.id));
             let (classification, reason, evidence) = match row.health {
                 CatalogueHealth::PossiblyMoved if proof.is_some() => {
@@ -823,6 +827,10 @@ impl Database {
                     replaced_by = by;
                     drive_unrecorded = classification == MissingClassification::RemovedSourceAbsent
                         && old_place.is_some_and(|place| !place.drive_proven);
+                    let state = old_place.map_or(StorageState::TimedOut, |place| place.state);
+                    not_judged = (classification == MissingClassification::SourceUnavailable
+                        && state != StorageState::Missing)
+                        .then_some(state);
                     (classification, reason, None)
                 }
                 CatalogueHealth::OrphanedSource => (
@@ -1012,6 +1020,7 @@ impl Database {
                 undo_restorable: confirmed,
                 replaced_by,
                 drive_unrecorded,
+                not_judged,
             });
         }
         if self.catalogue_health_epoch()? != Some(epoch) {

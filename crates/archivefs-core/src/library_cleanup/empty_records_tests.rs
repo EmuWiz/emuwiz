@@ -199,25 +199,71 @@ fn a_folder_whose_drive_was_never_recorded_says_so() {
             [],
         )
         .unwrap();
-    let groups = lib.look().empty_records.groups;
-    assert!(groups[0].removed && !groups[0].drive_known);
+    let offer = lib.look().empty_records;
+    assert!(offer.groups[0].removed && !offer.groups[0].drive_known);
+    assert_eq!(offer.not_judged, []);
+}
+
+/// No drive was recorded, and the folder is empty or not there: just what an
+/// unplugged drive or an unmounted collection leaves. Shown, never offered.
+#[test]
+fn an_empty_or_missing_folder_with_no_recorded_drive_cannot_be_judged_or_chosen() {
+    for missing in [false, true] {
+        let mut lib = library();
+        lib.db
+            .connection_for_tests()
+            .execute(
+                "DELETE FROM source_scan_bindings WHERE source_folder_id=\
+                 (SELECT id FROM source_folders WHERE path LIKE '%before')",
+                [],
+            )
+            .unwrap();
+        let shown = lib.look();
+        assert!(shown.empty_records.groups.iter().any(|g| g.removed));
+        let place = lib.root.join("before");
+        fs::remove_dir_all(&place).unwrap();
+        if !missing {
+            fs::create_dir(&place).unwrap();
+        }
+        let list = lib.look();
+        assert!(list.empty_records.groups.iter().all(|g| !g.removed));
+        let away = NotJudged {
+            folder: place,
+            state: StorageState::Offline,
+            count: 1,
+        };
+        assert_eq!(list.empty_records.not_judged, [away]);
+        let before = lib.everything();
+        assert!(lib.retire(&list, "before").is_err(), "cannot be chosen");
+        assert!(
+            lib.retire(&shown, "before").is_err(),
+            "nor from an older look"
+        );
+        assert_eq!(lib.everything(), before);
+    }
 }
 
 #[test]
-fn a_folder_on_another_drive_now_or_with_nothing_in_it_shows_nothing() {
+fn an_emptied_folder_is_judged_only_when_it_is_the_recorded_one() {
     let lib = library();
     fs::remove_file(lib.root.join("before/another file.txt")).unwrap();
     fs::remove_dir(lib.root.join("before/a")).unwrap();
     let offer = lib.look().empty_records;
-    assert_eq!(offer.groups.len(), 1, "{offer:#?}");
-    assert_eq!(offer.not_shown, 1, "it may be where a drive goes");
+    // The very folder recorded is there, so its drive is, and it is empty.
+    assert_eq!((offer.groups.len(), offer.not_shown), (2, 0), "{offer:#?}");
+    assert_eq!(offer.not_judged, []);
 
     let lib = library();
     fs::rename(lib.root.join("before"), lib.root.join("unplugged")).unwrap();
     fs::create_dir(lib.root.join("before")).unwrap();
     fs::write(lib.root.join("before/other"), "x").unwrap();
     let offer = lib.look().empty_records;
-    assert_eq!((offer.groups.len(), offer.not_shown), (1, 1), "{offer:#?}");
+    assert_eq!(
+        (offer.groups.len(), offer.not_judged.len()),
+        (1, 1),
+        "{offer:#?}"
+    );
+    assert_eq!(offer.not_judged[0].state, StorageState::Offline);
 }
 
 #[test]
