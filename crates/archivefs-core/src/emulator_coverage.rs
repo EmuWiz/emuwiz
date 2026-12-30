@@ -134,8 +134,11 @@ pub enum CoverageState {
     /// EmuWiz fetched the emulator, but its settings folder is one EmuWiz
     /// refuses (a link, for example), so Play cannot use it.
     SettingsRefused { emulator: String },
-    /// No emulator or core is known for this system.
+    /// No emulator or core is known for this system at all.
     Unsupported,
+    /// The system is known, but EmuWiz has no emulator it can start for it
+    /// yet (nothing to install: EmuWiz needs the support added).
+    NoLaunchSupport,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -342,7 +345,7 @@ fn state_for(row: &SystemPreference, installed: &InstalledSet) -> CoverageState 
             emulator: emulator.to_string(),
             automatic: is_bulk_fetchable(emulator),
         },
-        None if row.cores.is_empty() => CoverageState::Unsupported,
+        None if row.cores.is_empty() => CoverageState::NoLaunchSupport,
         None => CoverageState::Available {
             emulator: "RetroArch".into(),
             automatic: false,
@@ -553,6 +556,7 @@ pub fn bulk_setup_plan(
             entry.state,
             CoverageState::Working { .. }
                 | CoverageState::Unsupported
+                | CoverageState::NoLaunchSupport
                 | CoverageState::NotStarted { .. }
                 | CoverageState::SettingsRefused { .. }
         ) {
@@ -662,9 +666,16 @@ pub fn describe(state: &CoverageState) -> String {
         }
         CoverageState::NotStarted { emulator, program } => not_started_line(emulator, program),
         CoverageState::SettingsRefused { emulator } => settings_refused_line(emulator),
-        CoverageState::Unsupported => "EmuWiz cannot play this system yet".into(),
+        CoverageState::Unsupported => UNSUPPORTED_LINE.into(),
+        CoverageState::NoLaunchSupport => NO_LAUNCH_SUPPORT_LINE.into(),
     }
 }
+
+/// No emulator is known for the system. What to do: add one of your own.
+pub const UNSUPPORTED_LINE: &str = "No emulator is known for this system. If you have one, add it yourself on the Emulators page (Add your own emulator).";
+
+/// The system is known, but EmuWiz cannot start an emulator for it yet.
+pub const NO_LAUNCH_SUPPORT_LINE: &str = "EmuWiz has no way to start this system yet, so there is nothing to install. You can add an emulator of your own on the Emulators page.";
 
 /// The one sentence for a fetched emulator that has never been opened.
 #[must_use]
@@ -780,6 +791,20 @@ mod tests {
             &installed(&[], false, &["quasi88"]),
         );
         assert!(matches!(c[0].state, CoverageState::Available { .. }));
+    }
+
+    #[test]
+    fn a_known_system_with_no_startable_emulator_is_not_called_unknown() {
+        let c = coverage(
+            &library(&[("Apple IIGS", 2), ("Totally New System", 1)]),
+            &installed(&[], true, &[]),
+        );
+        let state_of = |name: &str| c.iter().find(|s| s.system == name).unwrap().state.clone();
+        assert_eq!(state_of("Apple IIGS"), CoverageState::NoLaunchSupport);
+        assert_eq!(state_of("Totally New System"), CoverageState::Unsupported);
+        assert_ne!(UNSUPPORTED_LINE, NO_LAUNCH_SUPPORT_LINE);
+        assert!(UNSUPPORTED_LINE.contains("add it yourself"));
+        assert!(NO_LAUNCH_SUPPORT_LINE.contains("nothing to install"));
     }
 
     #[test]
