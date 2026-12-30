@@ -1391,8 +1391,7 @@ impl Library {
             .cloned()
             .collect()
     }
-    /// Groups records of one system that are provably the same file (exact catalogue match: same
-    /// SHA-1 and size), so the list shows one card for them. A record that is missing, another
+    /// Groups records of one system that are provably the same file (same recorded SHA-1 and size), so the list shows one card for them. A record that is missing, another
     /// release, a pack of other contents or a record without an exact match is never grouped.
     pub(super) fn group_identical_copies(&mut self) {
         let groups = identical_copy_groups(&self.games);
@@ -1420,6 +1419,18 @@ impl Library {
             .flatten()
             .filter_map(|id| self.by_id.get(id).map(|&index| (*id, &self.games[index])))
             .map(|(id, game)| (id, copy_place(game)))
+            .collect()
+    }
+    /// The other copies on a lead's card, each with words saying where it is and what is known of
+    /// it ("in the collection · Previously matched"): the card's buttons open each one's own page.
+    pub(super) fn other_copies(&self, lead: i64) -> Vec<(i64, String)> {
+        self.copy_group
+            .get(&lead)
+            .into_iter()
+            .flatten()
+            .filter(|id| **id != lead)
+            .filter_map(|id| self.by_id.get(id).map(|&index| (*id, &self.games[index])))
+            .map(|(id, game)| (id, format!("{} · {}", copy_place(game), game.status())))
             .collect()
     }
     pub(super) fn has_title_twin(&self, id: i64) -> bool {
@@ -2060,14 +2071,30 @@ impl Library {
     }
 }
 
+/// The one file a record stands for: its current exact match's SHA-1 and size, otherwise the SHA-1
+/// and size it was recorded with when it is Previously matched (or verified this session) on
+/// storage that cannot show a replaced file. Never a name, a size or a date alone; none when a
+/// SHA-1 is missing. This is what the grouping of copies and the sharing of covers go by.
+pub(super) fn copy_key(game: &Game) -> Option<(String, u64)> {
+    use archivefs_core::WeakStorageOutcome as O;
+    if let Some(key) = super::media_sources::exact_file_key(game.dat_exact_hashes.as_ref()) {
+        return Some(key);
+    }
+    let weak = game.weak_storage.as_ref()?;
+    match weak.outcome {
+        O::PreviouslyMatched | O::VerifiedThisSession => {
+            super::media_sources::exact_file_key(weak.recorded.as_ref())
+        }
+        O::NotMatched | O::NeedsReview => None,
+    }
+}
+
 /// Records of one system that are the same file, each group sorted with the lead first (the lowest
 /// id, so the loose file that was catalogued first stands for the rest).
 pub(super) fn identical_copy_groups(games: &[Game]) -> Vec<Vec<i64>> {
     let mut by_file: HashMap<(String, String, u64), Vec<i64>> = HashMap::new();
     for game in games.iter().filter(|game| !game.may_be_missing()) {
-        if let Some((sha1, size)) =
-            super::media_sources::exact_file_key(game.dat_exact_hashes.as_ref())
-        {
+        if let Some((sha1, size)) = copy_key(game) {
             by_file
                 .entry((game.platform.clone(), sha1, size))
                 .or_default()
@@ -2228,6 +2255,114 @@ mod tests {
         }
     }
 
+    /// The real NightFire shape: the loose file has a current exact match, the same ROM inside a
+    /// mounted collection is only Previously matched with the same recorded SHA-1 and size.
+    fn recorded_pair(
+        loose_sha1: Option<&str>,
+        recorded_sha1: Option<&str>,
+        recorded_size: Option<u64>,
+        outcome: archivefs_core::WeakStorageOutcome,
+        recorded_platform: &str,
+    ) -> Vec<Game> {
+        use archivefs_core::WeakStorageMatch;
+        use archivefs_core::dat::library_identity_summary::LibraryItemHashes;
+        let hashes = |sha1: Option<&str>, size: Option<u64>| LibraryItemHashes {
+            size_bytes: size,
+            sha1: sha1.map(str::to_string),
+            ..Default::default()
+        };
+        let mut loose_archive = fixture_archive();
+        loose_archive.id = 1;
+        loose_archive.absolute_path = "/g/gba/007 - NightFire (NA).gba".into();
+        loose_archive.platform = Some("Game Boy Advance".into());
+        let mut loose = Game::from_archive(loose_archive);
+        loose.dat_exact_hashes = loose_sha1.map(|s| hashes(Some(s), Some(8_388_608)));
+        let mut mounted_archive = fixture_archive();
+        mounted_archive.id = 2;
+        mounted_archive.absolute_path =
+            "/g/gba/ratarmount/Collection/007 - NightFire (NA).gba".into();
+        mounted_archive.platform = Some(recorded_platform.into());
+        let mut mounted = Game::from_archive(mounted_archive);
+        mounted.weak_storage = Some(WeakStorageMatch {
+            outcome,
+            checked_at: "2026-12-22T17:12:50Z".into(),
+            recorded: Some(hashes(recorded_sha1, recorded_size)),
+        });
+        vec![loose, mounted]
+    }
+
+    #[test]
+    fn a_previously_matched_copy_with_the_same_recorded_hash_and_size_joins_the_card() {
+        use archivefs_core::WeakStorageOutcome as O;
+        let sha1 = "f4363923181b71448ddd6e28ac72d30b3ecfc019";
+        let games = recorded_pair(
+            Some(sha1),
+            Some(sha1),
+            Some(8_388_608),
+            O::PreviouslyMatched,
+            "Game Boy Advance",
+        );
+        assert_eq!(identical_copy_groups(&games), vec![vec![1, 2]]);
+        // Neither record is changed or shown as verified because of the grouping.
+        let mut library = Library::default();
+        for game in games {
+            library.by_id.insert(game.archive.id, library.games.len());
+            library.games.push(game);
+        }
+        library.group_identical_copies();
+        let lead = &library.games[library.by_id[&1]];
+        let other = &library.games[library.by_id[&2]];
+        assert_eq!(lead.copies, 2);
+        assert!(lead.dat_exact_hashes.is_some());
+        assert!(other.dat_exact_hashes.is_none());
+        assert_eq!(other.status(), PREVIOUSLY_MATCHED);
+        let copies = library.other_copies(1);
+        assert_eq!(copies.len(), 1);
+        assert_eq!(copies[0].0, 2);
+        assert!(copies[0].1.contains("in the collection"));
+        assert!(copies[0].1.contains(PREVIOUSLY_MATCHED));
+    }
+
+    #[test]
+    fn copies_are_not_grouped_on_a_different_hash_a_missing_hash_another_size_or_system() {
+        use archivefs_core::WeakStorageOutcome as O;
+        let sha1 = "f4363923181b71448ddd6e28ac72d30b3ecfc019";
+        let other = "0123456789abcdef0123456789abcdef01234567";
+        let none = Vec::<Vec<i64>>::new();
+        let pair = |recorded: Option<&str>, size, platform, outcome| {
+            identical_copy_groups(&recorded_pair(
+                Some(sha1),
+                recorded,
+                size,
+                outcome,
+                platform,
+            ))
+        };
+        let gba = "Game Boy Advance";
+        assert_eq!(
+            pair(Some(other), Some(8_388_608), gba, O::PreviouslyMatched),
+            none
+        );
+        assert_eq!(pair(None, Some(8_388_608), gba, O::PreviouslyMatched), none);
+        assert_eq!(pair(Some(sha1), None, gba, O::PreviouslyMatched), none);
+        assert_eq!(
+            pair(Some(sha1), Some(4_194_304), gba, O::PreviouslyMatched),
+            none
+        );
+        assert_eq!(
+            pair(
+                Some(sha1),
+                Some(8_388_608),
+                "Game Boy Color",
+                O::PreviouslyMatched
+            ),
+            none
+        );
+        // A file whose last check found no match, or needs review, is not grouped on its hash.
+        assert_eq!(pair(Some(sha1), Some(8_388_608), gba, O::NotMatched), none);
+        assert_eq!(pair(Some(sha1), Some(8_388_608), gba, O::NeedsReview), none);
+    }
+
     /// The record shapes of "007 - NightFire (NA)" on GBA, as fixture data: the loose file and the
     /// same ROM inside a mounted collection (one exact match), a record of a removed folder marked
     /// missing, a different release, and the same title on another system.
@@ -2346,6 +2481,7 @@ mod tests {
             game.weak_storage = Some(WeakStorageMatch {
                 outcome,
                 checked_at: "2026-11-20T10:00:00Z".into(),
+                recorded: None,
             });
             game
         };

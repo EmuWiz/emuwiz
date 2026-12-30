@@ -3281,7 +3281,6 @@ pub(super) fn library_add_the_rest(
                 }));
         }
     }
-    library.group_identical_copies();
     for (archive_id, system) in dat_evidence.verified_systems {
         if let Some(index) = library.by_id.get(&archive_id).copied() {
             library.games[index].verified_system = Some(system);
@@ -3292,6 +3291,8 @@ pub(super) fn library_add_the_rest(
             library.games[index].weak_storage = Some(found);
         }
     }
+    // After the exact matches and the recorded ones are both in: copies go by either.
+    library.group_identical_copies();
     for (archive_id, hashes) in dat_evidence.current_hashes {
         if let Some(index) = library.by_id.get(&archive_id).copied() {
             library.games[index].saved_hashes = Some(hashes);

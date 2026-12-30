@@ -1223,12 +1223,10 @@ impl MediaIndex {
         // records but one picture: a record with no cover borrows the cover of a
         // record proven to be the same file. Nothing is requested or overwritten.
         share_covers_between_identical_files(
-            library.games.iter().map(|game| {
-                (
-                    game.archive.id,
-                    exact_file_key(game.dat_exact_hashes.as_ref()),
-                )
-            }),
+            library
+                .games
+                .iter()
+                .map(|game| (game.archive.id, super::library::copy_key(game))),
             &mut index.covers,
         );
         let mut counted_entries = HashSet::<String>::new();
