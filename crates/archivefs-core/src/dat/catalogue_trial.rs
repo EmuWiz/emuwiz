@@ -672,35 +672,78 @@ fn is_revision(tag: &str) -> bool {
         || (tag.starts_with('v') && tag[1..].starts_with(|c: char| c.is_ascii_digit()))
 }
 
-/// Whether a tag numbers one part of a set (`Disk 1 of 2`, `Side B`,
-/// `Tape 2`, `Disc 1`): another number is another part, not this game.
-fn is_part(tag: &str) -> bool {
-    ["disk", "disc", "side", "tape", "cart", "part"]
-        .iter()
-        .any(|word| tag.starts_with(word) && tag[word.len()..].starts_with(' '))
+/// The words that number one part of a set (`Disk 1 of 2`, `Side B`).
+const PART_WORDS: [&str; 6] = ["disk", "disc", "side", "tape", "cart", "part"];
+
+/// One country written the same way whatever the naming style (`JP` and
+/// `Japan`, `US` and `USA`, `EU` and `Europe`).
+fn country(code: &str) -> &str {
+    match code {
+        "jp" => "japan",
+        "us" => "usa",
+        "eu" => "europe",
+        "de" => "germany",
+        "fr" => "france",
+        "es" => "spain",
+        "it" => "italy",
+        "au" => "australia",
+        "kr" => "korea",
+        "cn" => "china",
+        "br" => "brazil",
+        other => other,
+    }
 }
 
-/// The tags of one kind (region, revision, part) a name carries.
-fn tags_kind(tags: &[String], kind: fn(&str) -> bool) -> BTreeSet<&str> {
-    tags.iter()
-        .map(String::as_str)
-        .filter(|tag| kind(tag))
-        .collect()
+/// What a name says, kind by kind: its countries, its languages, its
+/// revision, and each part word on its own (`disk`, `side`, …), so that one
+/// shared value of a kind never hides a clash in another.
+fn what_it_says(tags: &[String]) -> BTreeMap<String, BTreeSet<String>> {
+    let mut said: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut add = |kind: &str, value: String| {
+        said.entry(kind.to_string()).or_default().insert(value);
+    };
+    for tag in tags {
+        if is_region(tag) {
+            let parts = tag
+                .split([',', '-', ' '])
+                .map(str::trim)
+                .filter(|part| !part.is_empty());
+            // A list ("En,Fr,De") or a lone language code is languages;
+            // anything else names countries.
+            let languages = tag.contains(',') || matches!(tag.as_str(), "en" | "ja");
+            for part in parts {
+                if languages {
+                    add("language", part.to_string());
+                } else {
+                    add("country", country(part).to_string());
+                }
+            }
+        } else if is_revision(tag) {
+            add("revision", tag.clone());
+        } else if let Some(word) = PART_WORDS
+            .iter()
+            .find(|word| tag.starts_with(*word) && tag[word.len()..].starts_with(' '))
+        {
+            add(
+                &format!("part {word}"),
+                tag[word.len()..].trim().to_string(),
+            );
+        }
+    }
+    said
 }
 
-/// Whether an entry says something the file contradicts: both name a
-/// region, a revision or a part, and none in common. Such an entry is a
-/// different game (another region's release, the other disk), never a
-/// likely match.
+/// Whether an entry says something the file contradicts: for some kind
+/// (country, language, revision, or one part word), both say something and
+/// they have nothing in common. Such an entry is a different game (another
+/// country's release, the other disk or side), never a likely match.
 fn contradicts(ours: &[String], theirs: &[String]) -> bool {
-    [is_region as fn(&str) -> bool, is_revision, is_part]
-        .into_iter()
-        .any(|kind| {
-            let (a, b) = (tags_kind(ours, kind), tags_kind(theirs, kind));
-            // Disjoint, not merely different: "(Europe)(En,Fr,De)" and
-            // "(Europe)" agree on the region.
-            !a.is_empty() && !b.is_empty() && a.is_disjoint(&b)
-        })
+    let (ours, theirs) = (what_it_says(ours), what_it_says(theirs));
+    ours.iter().any(|(kind, values)| {
+        theirs
+            .get(kind)
+            .is_some_and(|other| values.is_disjoint(other))
+    })
 }
 
 /// A catalogue entry's name as a file name: descriptions may hold `/`, `\`,
@@ -1153,6 +1196,28 @@ mod tests {
         assert_eq!(
             likely[0].entry_name,
             "Gradius (1987)(Konami)(JP)(Rev 1)(Side A)"
+        );
+        // A shared language never hides another country, a shared disk
+        // never hides another side, and one naming style matches another.
+        let index_mixed = index(&[
+            "Gradius (1987)(Konami)(USA)(En)",
+            "Gradius (1987)(Konami)(Disk 1 of 2)(Side B)",
+            "Gradius (1987)(Konami)(JP)(Disk 1 of 2)(Side A)",
+        ]);
+        assert!(
+            suggest("Gradius (1987)(Konami)(Japan)(En).zip", &index_mixed, "why")
+                .iter()
+                .all(|one| !one.entry_name.contains("USA"))
+        );
+        let sides = suggest(
+            "Gradius (1987)(Konami)(Japan)(Disk 1 of 2)(Side A).zip",
+            &index_mixed,
+            "why",
+        );
+        assert_eq!(sides.len(), 1, "{sides:#?}");
+        assert_eq!(
+            sides[0].entry_name,
+            "Gradius (1987)(Konami)(JP)(Disk 1 of 2)(Side A)"
         );
         // Languages beside the same region are no contradiction.
         let index_eu = index(&["Gradius (1987)(Konami)(Europe)"]);
