@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settled {
     pub repair_operation: String,
+    /// The waiting mark as it was, to be put back by Undo.
+    #[serde(default)]
+    pub mark: String,
     pub created: Vec<PathBuf>,
     pub moved: Vec<(PathBuf, PathBuf)>,
     /// (original, where it is kept, the identical copy under its correct name)
@@ -54,7 +57,6 @@ pub(super) fn settle(journal_dir: &Path, plan: &RepairPlan) -> Result<usize, Str
             ),
         }
     }
-    let text = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
     let fail = |error: std::io::Error| format!("The repair could not be recorded: {error}");
     let mut settled = 0;
     for id in of_the_rename(journal_dir, &plan.operation) {
@@ -63,6 +65,8 @@ pub(super) fn settle(journal_dir: &Path, plan: &RepairPlan) -> Result<usize, Str
         if !waits_for_a_picture {
             continue;
         }
+        record.mark = std::fs::read_to_string(file(journal_dir, &id, "pending")).map_err(fail)?;
+        let text = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
         let path = file(journal_dir, &id, "settled");
         let partial = file(journal_dir, &id, "settled-partial");
         let mut out = std::fs::File::create(&partial).map_err(fail)?;
@@ -84,11 +88,49 @@ pub(super) fn settle(journal_dir: &Path, plan: &RepairPlan) -> Result<usize, Str
 /// After the repair was undone: its renames wait again.
 pub(super) fn unsettle(journal_dir: &Path, operation: &str) -> Result<(), String> {
     for id in of_the_rename(journal_dir, operation) {
-        match std::fs::remove_file(file(journal_dir, &id, "settled")) {
-            Ok(()) => mark_follow_pending(journal_dir, &id),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(format!("The repair record could not be removed: {error}")),
-        }
+        wait_again(journal_dir, &id)?;
     }
     Ok(())
+}
+
+/// Puts `id`'s mark back as it was, reason and all, then drops the record.
+fn wait_again(journal_dir: &Path, id: &str) -> Result<(), String> {
+    let settled = file(journal_dir, id, "settled");
+    let fail = |error: std::io::Error| format!("The warning could not be put back: {error}");
+    let record: Settled = match std::fs::read(&settled) {
+        Ok(text) => serde_json::from_slice(&text).map_err(|error| error.to_string())?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(fail(error)),
+    };
+    // The mark first: cut short, the newer mark already counts as waiting.
+    mark_follow_pending(journal_dir, id);
+    if !record.mark.is_empty() {
+        std::fs::write(file(journal_dir, id, "pending"), record.mark).map_err(fail)?;
+    }
+    std::fs::remove_file(settled).map_err(fail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn undo_puts_the_waiting_mark_back_with_its_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        mark_follow_pending(dir.path(), "1-1");
+        let record = Settled {
+            mark: "the reason it waited".to_string(),
+            ..Settled::default()
+        };
+        std::fs::write(
+            file(dir.path(), "1-1", "settled"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_file(file(dir.path(), "1-1", "pending")).unwrap();
+        wait_again(dir.path(), "1-1").unwrap();
+        let mark = std::fs::read_to_string(file(dir.path(), "1-1", "pending")).unwrap();
+        assert_eq!(mark, "the reason it waited");
+        assert!(!file(dir.path(), "1-1", "settled").exists());
+    }
 }
