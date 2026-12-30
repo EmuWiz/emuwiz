@@ -319,7 +319,7 @@ pub fn folder_list(
     gate: &PathGate,
     places: &Places,
     cancel: &AtomicBool,
-    progress: &dyn Fn(usize),
+    progress: &dyn Fn(super::CleanupProgress),
 ) -> Result<FolderList> {
     folder_list_with(db, gate, places, false, cancel, progress)
 }
@@ -331,7 +331,7 @@ pub fn folder_list_everywhere(
     gate: &PathGate,
     places: &Places,
     cancel: &AtomicBool,
-    progress: &dyn Fn(usize),
+    progress: &dyn Fn(super::CleanupProgress),
 ) -> Result<FolderList> {
     folder_list_with(db, gate, places, true, cancel, progress)
 }
@@ -373,15 +373,25 @@ fn folder_list_with(
     places: &Places,
     everywhere: bool,
     cancel: &AtomicBool,
-    progress: &dyn Fn(usize),
+    progress: &dyn Fn(super::CleanupProgress),
 ) -> Result<FolderList> {
     let started = std::time::Instant::now();
+    let follow = super::Follow::new(cancel, progress);
     let Records {
         mut rows,
         kept,
         empty_records,
-    } = record_rows(db, gate, places)?;
+        plan: _,
+    } = record_rows(db, gate, places, &follow)?;
     let records_took = started.elapsed();
+    log::info!("folder clean-up records: {}", follow.times());
+    let progress = &|done| {
+        progress(super::CleanupProgress {
+            done,
+            total: 0,
+            step: "Looking for empty folders",
+        });
+    };
     let candidates = if everywhere {
         Vec::new()
     } else {
@@ -515,12 +525,22 @@ fn proven_pairs(db: &Database, looked: &super::Classified) -> Result<Vec<Pair>> 
 
 /// The record rows: Forget's classification of every record, with the
 /// chosen-retirement rule, grouped by folder.
-fn record_rows(db: &Database, gate: &PathGate, places: &Places) -> Result<Records> {
-    let looked = super::classified(db, gate, None)?;
+fn record_rows(
+    db: &Database,
+    gate: &PathGate,
+    places: &Places,
+    follow: &super::Follow,
+) -> Result<Records> {
+    let looked = super::classified(db, gate, None, follow)?;
     let combine = proven_pairs(db, &looked)?;
     let combined: HashMap<i64, Pair> = combine.iter().map(|pair| (pair.old, *pair)).collect();
     let all = db.all_record_ids()?;
-    let plan = db.preview_retire_chosen_records(&places.library_roots, &all)?;
+    let plan = db.preview_retire_chosen_records_told(
+        &places.library_roots,
+        &all,
+        &mut |step, done, total| follow.at(step, done, total),
+    )?;
+    follow.at("Putting the folders together", 0, 0)?;
     // Sources: path, and whether removed from the settings.
     let sources = db.source_folder_places()?;
     // Where possible moves point, for "moved to".
@@ -766,12 +786,14 @@ fn record_rows(db: &Database, gate: &PathGate, places: &Places) -> Result<Record
             }
         })
         .collect();
+    follow.at("Looking for old records with nothing on them", 0, 0)?;
     let empty_records =
         super::empty_records::sort(db, gate, &looked.rows, &looked.active, candidates)?;
     Ok(Records {
         rows,
         kept,
         empty_records,
+        plan,
     })
 }
 
@@ -780,6 +802,8 @@ struct Records {
     rows: Vec<FolderRow>,
     kept: KeptReasons,
     empty_records: EmptyRecords,
+    /// What retiring every one of the records would do.
+    plan: crate::catalogue_health::ForgetMissingPlan,
 }
 
 /// The one folder most of a folder's records seem to have moved to: named
@@ -858,6 +882,8 @@ pub struct FolderCleanup {
     pub receipt: PathBuf,
     pub combined: usize,
     pub retired: usize,
+    /// Old records left because their drive gave no clear answer.
+    pub not_checked: usize,
     pub folders_removed: usize,
     /// Empty folders left, each with why (something arrived, it changed).
     pub folders_left: Vec<(PathBuf, String)>,
@@ -948,11 +974,6 @@ pub fn retire_empty_records(
                 .into(),
         )
     };
-    progress(super::CleanupProgress {
-        done: 0,
-        total: 0,
-        step: "Looking again that the files are gone and the drives are there",
-    });
     let picked = |records: &EmptyRecords| -> Vec<super::empty_records::EmptyGroup> {
         records
             .groups
@@ -967,11 +988,12 @@ pub fn retire_empty_records(
             "No old records were chosen. Nothing was changed.".into(),
         ));
     }
-    if picked(&record_rows(db, gate, places)?.empty_records) != shown {
+    let again = look_again(db, gate, places, progress, cancel)?;
+    if picked(&again.empty_records) != shown {
         return Err(changed());
     }
     let ids: Vec<i64> = shown.iter().flat_map(|group| group.ids.clone()).collect();
-    let plan = db.preview_retire_chosen_records(&places.library_roots, &ids)?;
+    let plan = again.plan.narrowed(&ids);
     let removable: BTreeSet<i64> = plan.removable().map(|e| e.archive_id).collect();
     if removable != ids.iter().copied().collect() {
         return Err(changed());
@@ -995,6 +1017,22 @@ pub fn retire_empty_records(
     )
 }
 
+/// Looks at the records again before they are changed.
+fn look_again(
+    db: &Database,
+    gate: &PathGate,
+    places: &Places,
+    progress: &mut dyn FnMut(super::CleanupProgress),
+    cancel: &AtomicBool,
+) -> Result<Records> {
+    let progress = std::cell::RefCell::new(progress);
+    let say = |now: super::CleanupProgress| (progress.borrow_mut())(now);
+    let follow = super::Follow::new(cancel, &say);
+    let records = record_rows(db, gate, places, &follow)?;
+    log::info!("folder clean-up records again: {}", follow.times());
+    Ok(records)
+}
+
 /// Cleans up `picked`; `certain_only` leaves the records a person must look
 /// at first.
 fn clean_up_rows(
@@ -1012,14 +1050,12 @@ fn clean_up_rows(
         )
     };
     let wants_records = picked.iter().any(|row| row.empty.is_none());
-    let fresh: HashMap<String, FolderRow> = if wants_records {
-        record_rows(db, gate, places)?
-            .rows
-            .into_iter()
-            .map(|row| (row.key.clone(), row))
-            .collect()
+    let (fresh, plan): (HashMap<String, FolderRow>, _) = if wants_records {
+        let again = look_again(db, gate, places, progress, cancel)?;
+        let rows = again.rows.into_iter().map(|row| (row.key.clone(), row));
+        (rows.collect(), Some(again.plan))
     } else {
-        HashMap::new()
+        (HashMap::new(), None)
     };
     let mut combine: Vec<Pair> = Vec::new();
     let mut retire: Vec<i64> = Vec::new();
@@ -1047,7 +1083,7 @@ fn clean_up_rows(
     let retire_plan = if retire.is_empty() {
         None
     } else {
-        let plan = db.preview_retire_chosen_records(&places.library_roots, &retire)?;
+        let plan = plan.ok_or_else(changed)?.narrowed(&retire);
         let removable: BTreeSet<i64> = plan.removable().map(|e| e.archive_id).collect();
         if removable != retire.iter().copied().collect() {
             return Err(changed());
@@ -1139,6 +1175,7 @@ fn run_parts(
         receipt: receipt_path.clone(),
         combined: 0,
         retired: 0,
+        not_checked: 0,
         folders_removed: 0,
         folders_left: Vec::new(),
         stopped: None,
@@ -1228,8 +1265,20 @@ fn run_parts(
             }
         }
         match db.apply_forget_confirmed_missing(&plan) {
+            Ok(result) if result.receipt_path.is_none() => {
+                done.not_checked = result.not_checked.len();
+                stop(
+                    &mut receipt,
+                    &mut done,
+                    "Old records were not removed: their drive gave no clear answer. Look again \
+                     when it responds."
+                        .into(),
+                )?;
+                return Ok(done);
+            }
             Ok(result) => {
                 done.retired = result.forgotten;
+                done.not_checked = result.not_checked.len();
                 if let Some(part) = receipt.retire.as_mut() {
                     part.0 = PartState::Done;
                     part.1 = result.receipt_path;
