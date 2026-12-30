@@ -480,12 +480,16 @@ fn mount_answers(path: &Path) -> bool {
     alive
 }
 
-fn resolve_library_link_with(
+/// Follows a library link under `trusted` and says why it could not be
+/// followed, as the typed cause (never text): a remote mount that was not
+/// asked for is `NotChecked`, one that was asked for but did not answer is
+/// `StorageUnavailable`, a missing target is `TargetMissing`.
+fn follow_library_link(
     path: &Path,
     trusted: &TrustedRoots,
     mut resolver: crate::scan_links::LinkResolver,
     answers: &dyn Fn(&Path) -> bool,
-) -> Result<PathBuf, SafeReadRefusal> {
+) -> Result<crate::scan_links::Resolved, crate::scan_links::BrokenLinkCause> {
     for root in &trusted.roots {
         resolver.trust_mount_of(root);
     }
@@ -500,17 +504,43 @@ fn resolve_library_link_with(
             silent.push(allowed.clone());
         }
     }
-    let resolved = resolver.resolve(path).map_err(|cause| {
+    resolver.resolve(path).map_err(|cause| {
         if let crate::scan_links::BrokenLinkCause::NotChecked { mount } = &cause
             && silent.iter().any(|allowed| allowed.starts_with(mount))
         {
-            let cause = crate::scan_links::BrokenLinkCause::StorageUnavailable {
+            return crate::scan_links::BrokenLinkCause::StorageUnavailable {
                 mount: Some(mount.clone()),
             };
-            return SafeReadRefusal::UnresolvableTarget(cause.label());
         }
-        SafeReadRefusal::UnresolvableTarget(cause.label())
-    })?;
+        cause
+    })
+}
+
+/// Why a library link at `path` cannot be followed under `trusted`, as the
+/// typed cause; `None` when it can. For callers that report a storage state
+/// (busy, timed out, not checked, missing) and must never read a timeout as
+/// missing or damaged. Opens no game file.
+pub fn library_link_cause(
+    path: &Path,
+    trusted: &TrustedRoots,
+) -> Option<crate::scan_links::BrokenLinkCause> {
+    follow_library_link(
+        path,
+        trusted,
+        crate::scan_links::LinkResolver::live(None),
+        &mount_answers,
+    )
+    .err()
+}
+
+fn resolve_library_link_with(
+    path: &Path,
+    trusted: &TrustedRoots,
+    resolver: crate::scan_links::LinkResolver,
+    answers: &dyn Fn(&Path) -> bool,
+) -> Result<PathBuf, SafeReadRefusal> {
+    let resolved = follow_library_link(path, trusted, resolver, answers)
+        .map_err(|cause| SafeReadRefusal::UnresolvableTarget(cause.label()))?;
     if !resolved.metadata.is_file() {
         return Err(SafeReadRefusal::NotRegularFile);
     }

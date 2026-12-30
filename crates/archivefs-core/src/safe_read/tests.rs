@@ -913,3 +913,30 @@ fn allowing_one_remote_mount_never_opens_another() {
         "{refusal:?}"
     );
 }
+
+#[test]
+fn the_typed_cause_tells_not_checked_from_not_answering() {
+    use crate::scan_links::BrokenLinkCause;
+    let (_dir, library, remote, table) = remote_link_tree();
+    let link = library.join("game.7z");
+    let cause = |trusted: &TrustedRoots, alive: bool| {
+        follow_library_link(
+            &link,
+            trusted,
+            crate::scan_links::LinkResolver::with_table(&table, None),
+            &move |_| alive,
+        )
+        .err()
+    };
+    let plain = TrustedRoots::from_paths([&library]).with_library_links();
+    assert!(matches!(
+        cause(&plain, true),
+        Some(BrokenLinkCause::NotChecked { .. })
+    ));
+    let asked = TrustedRoots::from_paths([&library]).with_remote_mounts_allowed([&remote]);
+    assert_eq!(cause(&asked, true), None);
+    assert!(matches!(
+        cause(&asked, false),
+        Some(BrokenLinkCause::StorageUnavailable { mount: Some(_) })
+    ));
+}
