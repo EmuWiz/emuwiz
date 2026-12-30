@@ -41,7 +41,11 @@ fn shared_mount_answer(path: &Path) -> Option<String> {
 
 /// A worker's answer: its generation, the answer, and when the probe
 /// finished (not when this thread got round to reading it).
-type Finished = (u64, ProbeResult, Instant);
+/// A probe's answer, when it finished, and whether the file is in a
+/// collection of archives on this computer's own disks: found out by the
+/// worker, never on the window's thread (it reads every process's command
+/// line, which can wait on storage that hangs).
+type Finished = (u64, ProbeResult, Instant, bool);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum Answer {
@@ -57,6 +61,9 @@ pub(crate) struct SourceCheck {
     generation: u64,
     /// The answer and when its probe finished.
     result: Option<(ProbeResult, Instant)>,
+    /// With `result`: the file is in a local archive collection, so no
+    /// answer in time means a busy drive, not remote storage.
+    local_archive: bool,
     /// When to ask again by itself while the answer is temporary.
     backoff: archivefs_core::storage_state::Backoff,
     /// The generation a worker is out for.
@@ -122,6 +129,7 @@ impl SourceCheck {
             storage: Storage::Local,
             generation: 0,
             result: None,
+            local_archive: false,
             backoff: Default::default(),
             in_flight: None,
             in_flight_mount: None,
@@ -196,7 +204,9 @@ impl SourceCheck {
     pub(crate) fn inject_finished(&mut self, path: &Path, result: ProbeResult, finished: Instant) {
         self.track(path);
         self.in_flight = Some(self.generation);
-        self.tx.send((self.generation, result, finished)).unwrap();
+        self.tx
+            .send((self.generation, result, finished, false))
+            .unwrap();
     }
 
     /// Files are classified as production does, from the live mount table.
@@ -208,11 +218,12 @@ impl SourceCheck {
     /// Takes in what came back. When the worker out is back and the shown
     /// game still wants an answer, asks for it now.
     fn drain(&mut self) {
-        while let Ok((generation, result, finished)) = self.rx.try_recv() {
+        while let Ok((generation, result, finished, local)) = self.rx.try_recv() {
             if self.in_flight == Some(generation) {
                 self.in_flight = None;
             }
             if generation == self.generation {
+                self.local_archive = local;
                 let now = self.state_of(&result);
                 self.backoff = self.backoff.after(now);
                 self.result = Some((result, finished));
@@ -232,6 +243,7 @@ impl SourceCheck {
         if self.path.as_deref() != Some(path) {
             self.generation += 1;
             self.result = None;
+            self.local_archive = false;
             self.backoff = Default::default();
             // Asked again by the next look at this game, if it wants one.
             self.queued = None;
@@ -240,13 +252,10 @@ impl SourceCheck {
         }
     }
 
-    /// Where the file stands in the owner's eight states.
+    /// Where the file stands in the owner's eight states. Asks nothing:
+    /// whether it is in a local archive collection came with the answer.
     fn state_of(&self, result: &ProbeResult) -> archivefs_core::storage_state::StorageState {
-        let local = self
-            .path
-            .as_deref()
-            .is_some_and(archivefs_core::storage_state::in_local_archive_collection);
-        archivefs_core::storage_state::StorageState::from_probe(result, local)
+        archivefs_core::storage_state::StorageState::from_probe(result, self.local_archive)
     }
 
     /// Local storage, or no probe to ask: answered without one.
@@ -292,7 +301,8 @@ impl SourceCheck {
                             reader_ended: true,
                             detail: "The check itself failed.".into(),
                         });
-                let _ = tx.send((generation, result, Instant::now()));
+                let local = archivefs_core::storage_state::in_local_archive_collection(&path);
+                let _ = tx.send((generation, result, Instant::now(), local));
                 repaint.request_repaint();
             });
         if spawned.is_ok() {

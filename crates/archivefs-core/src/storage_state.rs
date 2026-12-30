@@ -160,24 +160,34 @@ impl StorageState {
 
 /// Whether `path` is inside a collection mount (Ratarmount) backed by
 /// archives on this computer's own disks. Read from `/proc` only, never
-/// from the mount itself, and held for half a minute, so a page may ask
-/// it every frame.
+/// from the mount itself, and held for half a minute. It reads every
+/// process's command line, which can wait on a process stuck on storage:
+/// call it on a worker, never on the window's thread.
 pub fn in_local_archive_collection(path: &Path) -> bool {
     use std::sync::Mutex;
     use std::time::Instant;
     static HELD: Mutex<Option<(crate::dat::archive_mounts::ArchiveMounts, Instant)>> =
         Mutex::new(None);
     const LASTS: Duration = Duration::from_secs(30);
-    let mut held = HELD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if held.as_ref().is_none_or(|(_, at)| at.elapsed() >= LASTS) {
-        *held = Some((
-            crate::dat::archive_mounts::ArchiveMounts::load(),
-            Instant::now(),
-        ));
+    let lock = || {
+        HELD.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    {
+        let held = lock();
+        if let Some((mounts, at)) = held.as_ref()
+            && at.elapsed() < LASTS
+        {
+            return mounts.local(path);
+        }
     }
-    held.as_ref().is_some_and(|(mounts, _)| mounts.local(path))
+    // Loaded with the lock released: reading the processes' command lines
+    // can wait on a process stuck on storage, and no other caller waits
+    // behind that. Two callers may both load; the later one is kept.
+    let mounts = crate::dat::archive_mounts::ArchiveMounts::load();
+    let local = mounts.local(path);
+    *lock() = Some((mounts, Instant::now()));
+    local
 }
 
 /// What an error looking at a path says about it.

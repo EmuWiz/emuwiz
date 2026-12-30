@@ -478,7 +478,21 @@ fn file_problem(game: &Game) -> Problem {
     let mame = proves_mame(game);
     // A missing file whose folder is also gone usually means a drive that is not
     // connected; a missing file in a folder that is there is a file that moved.
+    // A folder that is there but empty, or gone, is an away collection (an
+    // unmounted one leaves an empty mount point), never a file that moved.
+    let collection_away = !present
+        && crate::storage_gate::in_place(&game.archive.absolute_path)
+        && std::fs::metadata(&game.archive.absolute_path)
+            .err()
+            .is_some_and(|error| {
+                matches!(
+                    archivefs_core::storage_state::error_kind(&game.archive.absolute_path, &error),
+                    archivefs_core::storage_state::ErrorKind::CollectionAway
+                        | archivefs_core::storage_state::ErrorKind::Offline
+                )
+            });
     let folder_reachable = !game.storage_away()
+        && !collection_away
         && game
             .archive
             .absolute_path
@@ -974,6 +988,14 @@ pub(in crate::gui_v2) mod tests {
         };
         // Not there, in a folder that answered: missing.
         assert_eq!(at(dir.path().join("gone.zip")), ProblemKind::FileMissing);
+        // In an empty folder (the mount point of a collection that is not
+        // mounted): its storage is away, not a file that moved.
+        let empty = dir.path().join("empty-mount-point");
+        std::fs::create_dir(&empty).unwrap();
+        assert_eq!(
+            at(empty.join("gone.zip")),
+            ProblemKind::FileFolderUnavailable
+        );
         // An error that proves nothing (here a name too long to look up):
         // offered a fresh check, never "missing".
         let unreadable = dir.path().join(format!("{}.zip", "n".repeat(300)));

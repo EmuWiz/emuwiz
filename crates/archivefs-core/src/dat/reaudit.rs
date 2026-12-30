@@ -1012,10 +1012,15 @@ pub fn plan_first_matching_in(
         // Disconnected storage, a deleted file, or a row the last scan found
         // missing: nothing can be read now.
         let at = std::time::Instant::now();
+        // The look and, for a file not found, the look at its folder that
+        // tells missing from away both run inside the bounded look: a
+        // collection that stops answering makes the game wait, and Stop
+        // still works.
         let looked = {
             let path = archive.absolute_path.clone();
             gate.ask(&archive.absolute_path, move || {
-                std::fs::symlink_metadata(path)
+                std::fs::symlink_metadata(&path)
+                    .map_err(|error| crate::storage_state::error_kind(&path, &error))
             })
         };
         spent.looks += at.elapsed();
@@ -1026,14 +1031,11 @@ pub fn plan_first_matching_in(
         }
         let on_disk = match looked {
             Some(Ok(metadata)) => Some(metadata),
-            Some(Err(error))
-                if matches!(
-                    crate::storage_state::error_kind(&archive.absolute_path, &error),
-                    crate::storage_state::ErrorKind::Missing
-                        | crate::storage_state::ErrorKind::CollectionAway
-                        | crate::storage_state::ErrorKind::Offline
-                ) =>
-            {
+            Some(Err(
+                crate::storage_state::ErrorKind::Missing
+                | crate::storage_state::ErrorKind::CollectionAway
+                | crate::storage_state::ErrorKind::Offline,
+            )) => {
                 wait((Some(platform.to_string()), FirstMatchWait::FileUnavailable));
                 continue;
             }
