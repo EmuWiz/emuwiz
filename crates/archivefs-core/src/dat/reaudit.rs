@@ -1604,7 +1604,7 @@ impl ReauditCatalogues {
         })
     }
 
-    fn inputs(&self) -> super::catalogue_selection::CatalogueInventoryInputs<'_> {
+    pub fn inputs(&self) -> super::catalogue_selection::CatalogueInventoryInputs<'_> {
         super::catalogue_selection::CatalogueInventoryInputs {
             local_registry: &self.local,
             managed_sources: &self.managed,

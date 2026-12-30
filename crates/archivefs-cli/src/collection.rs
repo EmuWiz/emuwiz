@@ -62,6 +62,9 @@ pub fn run(args: Vec<String>) -> Outcome {
         println!("{USAGE}");
         return Ok(());
     }
+    if command.as_deref() == Some("breakdown") {
+        return breakdown(args.collect());
+    }
     if command.as_deref() != Some("reconcile") {
         return Err(format!(
             "unknown collection command {:?}\n\n{USAGE}",
@@ -335,4 +338,121 @@ fn print_report(
     }
     println!();
     println!("Nothing was changed.");
+}
+
+pub(crate) const BREAKDOWN_USAGE: &str = "\
+emuwiz-cli collection breakdown [--database <file>]
+
+Read-only. For every system: where the app's own count places each game, and,
+for every saved verified result, whether the app still counts it as current
+and if not, why (file changed, no proof, catalogue changed or not installed,
+file unavailable). Looks at files with metadata calls only, as the count does;
+reads no game content and changes nothing. Output: one JSON object per line.";
+
+/// `collection breakdown`: the app's own count, game by game, and the
+/// saved-evidence judgement behind it.
+fn breakdown(args: Vec<String>) -> Outcome {
+    use std::collections::BTreeMap;
+    let mut database = None;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" | "help" => {
+                println!("{BREAKDOWN_USAGE}");
+                return Ok(());
+            }
+            "--database" => {
+                database = Some(absolute(&args.next().ok_or("--database needs a file")?))
+            }
+            other => return Err(format!("unknown option {other:?}\n\n{BREAKDOWN_USAGE}").into()),
+        }
+    }
+    let database = match database {
+        Some(path) => path,
+        None => archivefs_core::default_database_path()?,
+    };
+    let catalogues = archivefs_core::dat::reaudit::ReauditCatalogues::load_default()?;
+    let configured = catalogues.configured();
+    println!(
+        "{}",
+        serde_json::json!({"kind": "catalogues", "configured": configured.len()})
+    );
+
+    // 1. Every saved verified result as the app judges it now.
+    let db = archivefs_core::Database::open_read_only(&database)?;
+    let mut judged: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut unknown_sources: BTreeMap<String, usize> = BTreeMap::new();
+    for row in db.saved_dat_evidence_status(&configured)? {
+        if row.saved_verdict != "verified_single_match" {
+            continue;
+        }
+        let system = row.platform.clone().unwrap_or_default();
+        *judged
+            .entry((system, format!("{:?}", row.status)))
+            .or_default() += 1;
+        if !configured.contains_key(&row.dat_source_id) {
+            *unknown_sources
+                .entry(row.dat_source_id.clone())
+                .or_default() += 1;
+        }
+    }
+    drop(db);
+    for ((system, status), games) in &judged {
+        println!(
+            "{}",
+            serde_json::json!({"kind": "saved_verified", "system": system, "status": status, "rows": games})
+        );
+    }
+    for (source, rows) in &unknown_sources {
+        println!(
+            "{}",
+            serde_json::json!({"kind": "saved_verified_source_not_configured", "source": source, "rows": rows})
+        );
+    }
+
+    // 2. The count the Identify page shows, per system.
+    let mut per: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
+    let counts = archivefs_core::dat::collection_counts::collection_counts_by_game(
+        &database,
+        catalogues.inputs(),
+        &mut |_, system, one| {
+            let Some(one) = one else { return };
+            let row = per.entry(system.to_string()).or_default();
+            let mut add = |name: &str, n: usize| {
+                if n > 0 {
+                    *row.entry(name.to_string()).or_default() += n;
+                }
+            };
+            add("total", 1);
+            add("verified", one.verified);
+            add("verified_unconfirmed", one.verified_unconfirmed);
+            add("checked_no_match", one.checked_no_match);
+            add("checked_unsettled", one.checked_unsettled);
+            add("needs_choice", one.needs_choice);
+            add("file_moved", one.file_moved);
+            add("needs_checking_again", one.needs_checking_again);
+            add("ready_to_check", one.ready_to_check);
+            add("tried_again_later", one.tried_again_later);
+            add("arcade_sets_checked", one.arcade_sets_checked);
+            add("identified_by_scummvm", one.identified_by_scummvm);
+            add("unplaced", one.unplaced);
+            for (wait, n) in &one.waiting {
+                add(&format!("waiting_{wait:?}"), *n);
+            }
+            for (reason, n) in &one.unsettled_reasons {
+                add(&format!("unsettled: {reason}"), *n);
+            }
+        },
+    )?;
+    for (system, row) in &per {
+        println!(
+            "{}",
+            serde_json::json!({"kind": "count", "system": system, "parts": row})
+        );
+    }
+    println!(
+        "{}",
+        serde_json::json!({"kind": "count_done", "catalogues_changed": counts.catalogues_changed})
+    );
+    Ok(())
 }
