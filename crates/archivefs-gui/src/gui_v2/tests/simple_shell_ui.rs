@@ -2533,6 +2533,7 @@ fn many_duplicates() -> archivefs_core::library_cleanup::duplicates::DuplicateFi
             .map(|n| DuplicateGroup {
                 kind: CopyKind::Container,
                 why: None,
+                by_checksum: false,
                 files: vec![
                     (format!("/games/a/{n}.zip").into(), 2_000_000),
                     (format!("/games/b/{n}.zip").into(), 2_000_000),

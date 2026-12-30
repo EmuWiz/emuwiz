@@ -3,9 +3,11 @@
 //! merges anything.
 //!
 //! Every present game file is in at most one group and every group in exactly
-//! one [`CopyKind`], so the figures add up. The strongest evidence goes first:
-//! what the byte-for-byte check and the disc check found ([`CopyEvidence`]),
-//! then the saved catalogue checks, then file name and size.
+//! one [`CopyKind`], so the figures add up. The one exception: of files that
+//! are identical, the first may also stand for them in a group of the same
+//! contents packed differently. The strongest evidence goes first: what the
+//! byte-for-byte check and the disc check found ([`CopyEvidence`]), then the
+//! saved catalogue checks, then file name and size.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -16,16 +18,20 @@ use crate::database::{Database, PresentFile};
 /// What a group of files has in common.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CopyKind {
-    /// Read completely: every byte is the same.
+    /// Every byte is the same: read completely, or by the checksum of the
+    /// whole file that a check saved ([`DuplicateGroup::by_checksum`]).
     #[default]
     Identical,
-    /// The same checked game data, in another container or packed again.
+    /// The same checked game data inside files that are not the same.
     Container,
     /// One disc or cartridge in different file formats (CUE/BIN and CHD).
     DiscForm,
-    /// One title with different checked contents: another region, revision or
-    /// preservation format. Never copies of each other.
-    Different,
+    /// One title in files that are not the same: another region, revision or
+    /// version. Never copies of each other.
+    Release,
+    /// One release in several file formats that nothing proves to hold the
+    /// same, or a playable copy beside its original.
+    Format,
     /// Same file name and size, contents never compared.
     Unproven,
     /// Copies something needs exactly where they are.
@@ -33,20 +39,22 @@ pub enum CopyKind {
 }
 
 impl CopyKind {
-    pub const ALL: [CopyKind; 6] = [
+    pub const ALL: [CopyKind; 7] = [
         CopyKind::Identical,
         CopyKind::Container,
         CopyKind::DiscForm,
-        CopyKind::Different,
+        CopyKind::Release,
+        CopyKind::Format,
         CopyKind::Unproven,
         CopyKind::Protected,
     ];
     pub fn label(self) -> &'static str {
         match self {
             Self::Identical => "Identical files",
-            Self::Container => "Same game contents",
+            Self::Container => "Same game contents, packed differently",
             Self::DiscForm => "Same disc in another format",
-            Self::Different => "Different releases or formats",
+            Self::Release => "Different releases",
+            Self::Format => "Different formats",
             Self::Unproven => "Maybe the same, not proven",
             Self::Protected => "Protected copies",
         }
@@ -54,16 +62,19 @@ impl CopyKind {
     pub fn meaning(self) -> &'static str {
         match self {
             Self::Identical => {
-                "Every byte is the same. The extra copies can be moved to quarantine."
+                "Every byte is the same. Find duplicates reads the files again before an extra copy can be moved to quarantine."
             }
             Self::Container => {
-                "The checked game data is the same. The files may be packed differently, or were not compared yet. Never moved on this alone."
+                "The game data is identical, but the files are not (for example a .zip and the unpacked game). All are kept; nothing is selected."
             }
             Self::DiscForm => {
                 "Proven to hold the same disc or cartridge. Reviewed one by one, never moved together."
             }
-            Self::Different => {
-                "One title, but different contents: another region, revision or preservation format. All are kept."
+            Self::Release => {
+                "One title, but not the same file: another region, revision or version. All are kept."
+            }
+            Self::Format => {
+                "One release in several file formats. Nothing proves that they hold the same. All are kept."
             }
             Self::Unproven => {
                 "Only the file name and size agree. EmuWiz removes nothing on that alone."
@@ -89,6 +100,9 @@ pub struct DuplicateGroup {
     pub system: Option<String>,
     /// Why a protected group is protected, or what connects kept versions.
     pub why: Option<String>,
+    /// Known by the saved checksum of each whole file; not compared byte for
+    /// byte yet.
+    pub by_checksum: bool,
 }
 
 impl DuplicateGroup {
@@ -114,6 +128,8 @@ pub struct CopyEvidence {
     pub identical: Vec<(Vec<PathBuf>, Option<String>)>,
     /// One disc or cartridge in different formats.
     pub disc_forms: Vec<Vec<PathBuf>>,
+    /// The same checked game contents in files that are not the same.
+    pub packed: Vec<Vec<PathBuf>>,
     /// An original and the playable copy that was made from it, as recorded
     /// when it was made: versions of one game, both kept.
     pub playable_copies: Vec<(PathBuf, PathBuf)>,
@@ -169,10 +185,10 @@ pub fn numbered_pairs(
         .iter()
         .map(|file| (file.path.as_path(), file))
         .collect();
-    let mut group_of: HashMap<&Path, usize> = HashMap::new();
+    let mut groups_of: HashMap<&Path, Vec<usize>> = HashMap::new();
     for (index, group) in groups.iter().enumerate() {
         for (path, _) in &group.files {
-            group_of.insert(path.as_path(), index);
+            groups_of.entry(path.as_path()).or_default().push(index);
         }
     }
     names
@@ -188,21 +204,27 @@ pub fn numbered_pairs(
             let state = match beside {
                 None => NumberedState::OtherGone,
                 Some(beside) => {
-                    let group = |file: &PresentFile| group_of.get(file.path.as_path()).copied();
+                    let of = |file: &PresentFile| {
+                        groups_of
+                            .get(file.path.as_path())
+                            .map_or(&[][..], Vec::as_slice)
+                    };
+                    let both = of(own)
+                        .iter()
+                        .find(|&&at| {
+                            of(beside).contains(&at) && groups[at].kind != CopyKind::Unproven
+                        })
+                        .map(|&at| groups[at].kind);
                     let checked = |file: &PresentFile| {
                         file.checked_sha1.clone().filter(|sha1| !sha1.is_empty())
                     };
-                    match (group(own), group(beside)) {
-                        (Some(a), Some(b)) if a == b && groups[a].kind != CopyKind::Unproven => {
-                            NumberedState::Known(groups[a].kind)
+                    match (both, checked(own), checked(beside)) {
+                        (Some(kind), _, _) => NumberedState::Known(kind),
+                        (None, Some(a), Some(b)) if a == b => {
+                            NumberedState::Known(CopyKind::Identical)
                         }
-                        _ => match (checked(own), checked(beside)) {
-                            (Some(a), Some(b)) if a == b => {
-                                NumberedState::Known(CopyKind::Container)
-                            }
-                            (Some(_), Some(_)) => NumberedState::Known(CopyKind::Different),
-                            _ => NumberedState::NotCompared,
-                        },
+                        (None, Some(_), Some(_)) => NumberedState::Known(CopyKind::Release),
+                        _ => NumberedState::NotCompared,
                     }
                 }
             };
@@ -219,8 +241,8 @@ pub fn numbered_pairs(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DuplicateFiles {
     pub groups: Vec<DuplicateGroup>,
-    /// Whether files were compared byte for byte; without it there are no
-    /// [`CopyKind::Identical`] groups to show.
+    /// Whether files were compared byte for byte; without it
+    /// [`CopyKind::Identical`] holds only what saved checksums tell.
     pub compared: bool,
     /// Files a rename kept with a number, each beside the file that had the
     /// name. Listed apart: a pair may also be in one of the groups.
@@ -308,7 +330,8 @@ fn group(kind: CopyKind, files: &[&PresentFile], why: Option<String>) -> Option<
         .map(|file| (file.path.clone(), file.size_bytes))
         .collect();
     listed.sort();
-    let arcade = kind != CopyKind::Different
+    let versions = matches!(kind, CopyKind::Release | CopyKind::Format);
+    let arcade = !versions
         && files.iter().any(|file| {
             file.platform
                 .as_deref()
@@ -317,7 +340,7 @@ fn group(kind: CopyKind, files: &[&PresentFile], why: Option<String>) -> Option<
     let why = why.or_else(|| arcade.then(|| ARCADE_KEPT.to_owned()));
     let system = files.iter().find_map(|file| file.platform.clone());
     (listed.len() > 1).then_some(DuplicateGroup {
-        kind: if why.is_some() && kind != CopyKind::Different {
+        kind: if why.is_some() && !versions {
             CopyKind::Protected
         } else {
             kind
@@ -325,6 +348,7 @@ fn group(kind: CopyKind, files: &[&PresentFile], why: Option<String>) -> Option<
         files: listed,
         system,
         why,
+        by_checksum: false,
     })
 }
 
@@ -395,7 +419,7 @@ pub fn group_duplicates(files: &[PresentFile], evidence: &CopyEvidence) -> Dupli
     // an extra copy of anything else.
     let read = derived
         .iter()
-        .map(|(paths, why)| (CopyKind::Different, paths, Some(why.clone())))
+        .map(|(paths, why)| (CopyKind::Format, paths, Some(why.clone())))
         .chain(
             evidence
                 .identical
@@ -419,7 +443,7 @@ pub fn group_duplicates(files: &[PresentFile], evidence: &CopyEvidence) -> Dupli
             groups.push(found);
         }
     }
-    // The same checked contents.
+    // The same checksum of the whole file, as a check saved it.
     let mut by_sha1: BTreeMap<&str, Vec<&PresentFile>> = BTreeMap::new();
     for file in files.iter().filter(|f| !taken.contains(f.path.as_path())) {
         if let Some(sha1) = file.checked_sha1.as_deref().filter(|sha1| !sha1.is_empty()) {
@@ -427,11 +451,48 @@ pub fn group_duplicates(files: &[PresentFile], evidence: &CopyEvidence) -> Dupli
         }
     }
     for same in by_sha1.values().flat_map(|files| apart_by_title_id(files)) {
-        if let Some(found) = group(CopyKind::Container, &same, None) {
+        if let Some(found) = group(CopyKind::Identical, &same, None) {
             taken.extend(same.iter().map(|file| file.path.as_path()));
-            groups.push(found);
+            groups.push(DuplicateGroup {
+                by_checksum: true,
+                ..found
+            });
         }
     }
+    // The same game in files that differ. Identical files are in a group of
+    // their own already: the first one stands for them here.
+    let mut stands_for: HashMap<&Path, usize> = HashMap::new();
+    for (index, found) in groups.iter().enumerate() {
+        for (path, _) in &found.files {
+            if let Some((path, _)) = by_path.get_key_value(path.as_path()) {
+                stands_for.insert(path, index);
+            }
+        }
+    }
+    let mut packed = Vec::new();
+    for paths in &evidence.packed {
+        let known: Vec<&PresentFile> = paths
+            .iter()
+            .filter_map(|path| by_path.get(path.as_path()).copied())
+            .collect();
+        for same in apart_by_title_id(&known) {
+            let mut seen = HashSet::new();
+            let first: Vec<&PresentFile> = same
+                .iter()
+                .filter(|file| {
+                    stands_for
+                        .get(file.path.as_path())
+                        .is_none_or(|index| seen.insert(*index))
+                })
+                .copied()
+                .collect();
+            if let Some(found) = group(CopyKind::Container, &first, None) {
+                taken.extend(same.iter().map(|file| file.path.as_path()));
+                packed.push(found);
+            }
+        }
+    }
+    groups.extend(packed);
     // Same name and size, nothing proven. Two checked files with different
     // contents are not copies.
     let mut by_name_size: BTreeMap<(&std::ffi::OsStr, u64), Vec<&PresentFile>> = BTreeMap::new();
@@ -467,7 +528,18 @@ pub fn group_duplicates(files: &[PresentFile], evidence: &CopyEvidence) -> Dupli
         }
     }
     for releases in by_title.values().flat_map(|files| apart_by_title_id(files)) {
-        groups.extend(group(CopyKind::Different, &releases, None));
+        let stems: HashSet<_> = releases.iter().map(|file| file.path.file_stem()).collect();
+        let formats: HashSet<_> = releases
+            .iter()
+            .filter_map(|file| file.path.extension())
+            .map(std::ffi::OsStr::to_ascii_lowercase)
+            .collect();
+        let kind = if stems.len() == 1 && formats.len() > 1 {
+            CopyKind::Format
+        } else {
+            CopyKind::Release
+        };
+        groups.extend(group(kind, &releases, None));
     }
     DuplicateFiles {
         groups,
@@ -497,9 +569,9 @@ mod tests {
     #[test]
     fn checked_copies_are_proven_and_same_name_and_size_only_unproven() {
         let files = [
-            // The same ROM in two containers: proven by its checked contents.
-            file(1, "/g/tg16/1943 Kai (Japan).zip", 300, Some("aa")),
-            file(2, "/new/PCE/1943 Kai (Japan).7z", 200, Some("aa")),
+            // One checksum of the whole file: the same file twice.
+            file(1, "/g/tg16/1943 Kai (Japan).zip", 200, Some("aa")),
+            file(2, "/new/PCE/1943 Kai (J).zip", 200, Some("aa")),
             // Same name and size, never checked: unproven.
             file(3, "/g/sms/Alex Kidd.zip", 50, None),
             file(4, "/new/SMS/Alex Kidd.zip", 50, None),
@@ -510,13 +582,14 @@ mod tests {
             file(7, "/g/c/Only.zip", 10, None),
         ];
         let found = group_duplicates(&files, &CopyEvidence::default());
-        assert_eq!(count(&found, CopyKind::Container), 1);
-        assert_eq!(found.figure(CopyKind::Container).extra_files, 1);
+        assert_eq!(count(&found, CopyKind::Identical), 1);
+        assert_eq!(found.figure(CopyKind::Identical).extra_files, 1);
         assert_eq!(
-            found.figure(CopyKind::Container).extra_bytes,
+            found.figure(CopyKind::Identical).extra_bytes,
             200,
-            "all but the largest"
+            "all but one"
         );
+        assert!(found.of(CopyKind::Identical).all(|group| group.by_checksum));
         assert_eq!(count(&found, CopyKind::Unproven), 1);
         assert_eq!(
             found.of(CopyKind::Unproven).next().unwrap().files,
@@ -549,10 +622,10 @@ mod tests {
             file(3, again, 10, Some("aa")),
         ];
         let found = group_duplicates(&files, &CopyEvidence::default());
-        assert_eq!(count(&found, CopyKind::Container), 1, "{found:?}");
+        assert_eq!(count(&found, CopyKind::Identical), 1, "{found:?}");
         assert!(
             found
-                .of(CopyKind::Container)
+                .of(CopyKind::Identical)
                 .next()
                 .unwrap()
                 .files
@@ -566,7 +639,7 @@ mod tests {
         ];
         assert_eq!(
             group_duplicates(&files, &CopyEvidence::default())
-                .figure(CopyKind::Container)
+                .figure(CopyKind::Identical)
                 .extra_files,
             1
         );
@@ -580,7 +653,7 @@ mod tests {
             file(3, "/g/z/Same.zip", 10, None),
         ];
         let found = group_duplicates(&files, &CopyEvidence::default());
-        assert_eq!(found.figure(CopyKind::Container).extra_files, 1);
+        assert_eq!(found.figure(CopyKind::Identical).extra_files, 1);
         assert!(
             count(&found, CopyKind::Unproven) == 0,
             "one unchecked file is no group: {found:?}"
@@ -621,11 +694,11 @@ mod tests {
         assert_eq!(
             states,
             [
-                NumberedState::Known(CopyKind::Container),
-                NumberedState::Known(CopyKind::Different),
+                NumberedState::Known(CopyKind::Identical),
+                NumberedState::Known(CopyKind::Release),
                 NumberedState::NotCompared,
                 NumberedState::OtherGone,
-                NumberedState::Known(CopyKind::Container),
+                NumberedState::Known(CopyKind::Identical),
             ]
         );
         assert_eq!(pairs[4].beside, PathBuf::from("/h/E renamed.nes"));
@@ -656,7 +729,7 @@ mod tests {
     fn savings_are_given_per_system_with_proven_apart_from_unproven() {
         let files = [
             file(1, "/g/bbc/3D Tanx (Europe).zip", 5232, Some("aa")),
-            file(2, "/g/bbc/3D Tanx (1984)(DKtronics).zip", 5300, Some("aa")),
+            file(2, "/g/bbc/3D Tanx (1984)(DKtronics).zip", 5232, Some("aa")),
             file(3, "/g/sms/Alex Kidd.zip", 50, None),
             file(4, "/g/sms/x/Alex Kidd.zip", 50, None),
         ];
@@ -683,14 +756,14 @@ mod tests {
     /// Every kind once, every file in one group at most, and what a check read
     /// goes before what only names or saved checks say.
     #[test]
-    fn six_kinds_and_every_file_in_one_of_them() {
+    fn seven_kinds_and_every_file_in_one_of_them() {
         let paths = |names: &[&str]| names.iter().map(PathBuf::from).collect::<Vec<_>>();
         let files = [
             file(1, "/g/sms/A.sms", 10, Some("aa")),
             file(2, "/h/sms/A.sms", 10, Some("aa")),
-            // The same contents once more, zipped: not one of the identical two.
-            file(3, "/g/sms/A.zip", 7, Some("aa")),
-            file(4, "/h/sms/A.zip", 8, Some("aa")),
+            // The same game once more, zipped, twice: identical to each other.
+            file(3, "/g/sms/A.zip", 7, Some("a7")),
+            file(4, "/h/sms/A.zip", 7, Some("a7")),
             file(5, "/g/psx/B.cue", 90, None),
             file(6, "/g/psx/B.chd", 40, None),
             file(7, "/g/sms/C (Europe).sms", 10, Some("c1")),
@@ -706,6 +779,9 @@ mod tests {
             file(16, "/g/sms/F (Disk 2).sms", 1, Some("f2")),
             file(17, "/g/amiga/G.ipf", 9, None),
             file(18, "/g/amiga/G.adf", 8, None),
+            // One release, two formats, nothing proven of what they hold.
+            file(19, "/g/c64/H (Europe).tap", 5, Some("h1")),
+            file(20, "/g/c64/H (Europe).d64", 6, Some("h2")),
         ];
         let evidence = CopyEvidence {
             compared: true,
@@ -724,6 +800,12 @@ mod tests {
                 paths(&["/g/psx/B.cue", "/g/psx/B.chd"]),
                 paths(&["/g/amiga/G.ipf", "/g/amiga/G.adf"]),
             ],
+            packed: vec![paths(&[
+                "/g/sms/A.sms",
+                "/g/sms/A.zip",
+                "/h/sms/A.sms",
+                "/h/sms/A.zip",
+            ])],
             playable_copies: vec![("/g/amiga/G.ipf".into(), "/g/amiga/G.adf".into())],
         };
         let found = group_duplicates(&files, &evidence);
@@ -735,6 +817,7 @@ mod tests {
         assert_eq!(
             figures,
             [
+                (2, 4, 2),
                 (1, 2, 1),
                 (1, 2, 1),
                 (1, 2, 1),
@@ -745,13 +828,28 @@ mod tests {
             "{found:?}"
         );
         let mut seen = HashSet::new();
-        for (path, _) in found.groups.iter().flat_map(|group| &group.files) {
+        let standing = |group: &&DuplicateGroup| group.kind != CopyKind::Container;
+        for (path, _) in found
+            .groups
+            .iter()
+            .filter(standing)
+            .flat_map(|group| &group.files)
+        {
             assert!(seen.insert(path.clone()), "{path:?} is counted twice");
         }
         assert!(
             found
                 .of(CopyKind::Protected)
                 .all(|group| group.why.is_some())
+        );
+        let packed = &found.of(CopyKind::Container).next().unwrap().files;
+        assert_eq!(
+            packed
+                .iter()
+                .map(|(path, _)| path.clone())
+                .collect::<Vec<_>>(),
+            paths(&["/g/sms/A.sms", "/g/sms/A.zip"]),
+            "the first of the identical ones stands for them"
         );
         assert_eq!(found.figure(CopyKind::DiscForm).extra_bytes, 40);
     }
@@ -772,7 +870,7 @@ mod tests {
         let found = group_duplicates(&files, &evidence);
         assert_eq!(found.groups.len(), 1, "{found:?}");
         let pair = &found.groups[0];
-        assert_eq!(pair.kind, CopyKind::Different);
+        assert_eq!(pair.kind, CopyKind::Format);
         let named: Vec<_> = pair.files.iter().map(|(path, _)| path.clone()).collect();
         assert_eq!(
             named,
