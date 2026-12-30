@@ -69,7 +69,17 @@ pub struct ReauditGroup {
     pub platform: String,
     pub items: Vec<ReauditItem>,
     pub pool: Vec<PoolCatalogue>,
+    /// The person chose these catalogues out of the system's lists (the
+    /// catalogue selector, [`crate::dat::catalogue_trial`]). A game none of
+    /// them lists is noted as tried with each ([`TRIED_NOT_LISTED`]), never
+    /// saved as "listed in no catalogue" of the system: the lists left out
+    /// were not asked.
+    pub chosen_only: bool,
 }
+
+/// The re-check note for a game a catalogue the person chose to try does
+/// not list.
+pub const TRIED_NOT_LISTED: &str = "Tried with this catalogue: not listed in it";
 
 /// One catalogue of a system's catalogue set, as planned.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -536,6 +546,7 @@ fn plan_from_rows(
             platform,
             items,
             pool: Vec::new(),
+            chosen_only: false,
         })
         .collect();
     Ok(plan)
@@ -1101,6 +1112,7 @@ pub fn plan_first_matching_in(
                 platform: platform.to_string(),
                 items,
                 pool,
+                chosen_only: false,
             },
         )
         .collect();
@@ -3147,6 +3159,40 @@ fn screen_pool(
 /// - catalogues disagree or one is ambiguous: nothing saved, a reason kept;
 /// - anything else: nothing saved, a reason kept.
 #[allow(clippy::too_many_arguments)]
+/// For a trial of catalogues the person chose: each game none of them
+/// lists gets a re-check note per catalogue tried, so the selector can say
+/// it was tried. A note is an explanation, never a result.
+fn note_tried_not_listed(
+    database_path: &Path,
+    group: &ReauditGroup,
+    not_listed: &[(i64, PathBuf, PersistedLibraryDatIdentity)],
+    totals: &mut VerificationTotals,
+) {
+    if not_listed.is_empty() {
+        return;
+    }
+    let notes: Vec<(i64, PathBuf, String)> = not_listed
+        .iter()
+        .map(|(id, path, _)| (*id, path.clone(), TRIED_NOT_LISTED.to_string()))
+        .collect();
+    let saved = Database::open_existing(database_path).and_then(|mut db| {
+        for catalogue in &group.pool {
+            db.record_dat_recheck_attempts(&catalogue.source_id, None, &notes)?;
+        }
+        Ok(())
+    });
+    if let Err(error) = saved {
+        for (_, path, _) in not_listed {
+            totals.unchecked.push(VerificationExclusion {
+                path: path.clone(),
+                reason: format!(
+                    "That the chosen catalogues do not list it could not be noted: {error}"
+                ),
+            });
+        }
+    }
+}
+
 fn run_pool_set(
     database_path: &Path,
     group: &ReauditGroup,
@@ -3420,6 +3466,12 @@ fn run_pool_set(
     totals.verified = verified.len();
     let verified_ids: Vec<i64> = verified.iter().copied().collect();
     let not_listed = if stopped { Vec::new() } else { not_listed };
+    let not_listed = if group.chosen_only {
+        note_tried_not_listed(database_path, group, &not_listed, &mut totals);
+        Vec::new()
+    } else {
+        not_listed
+    };
     if !not_listed.is_empty() || !verified_ids.is_empty() {
         match Database::open_existing(database_path).and_then(|mut db| {
             let written =

@@ -249,7 +249,14 @@ pub fn tally(
             continue;
         };
         later(&mut last[at], &attempt.attempted_at);
-        if says_unsupported(&attempt.reason) {
+        if attempt.reason == crate::dat::reaudit::TRIED_NOT_LISTED {
+            // Compared from what was read for it: its hashes are known.
+            hashed.insert(attempt.archive_id);
+            let slot = answers
+                .entry((at, attempt.archive_id))
+                .or_insert(Kind::Unmatched);
+            *slot = (*slot).max(Kind::Unmatched);
+        } else if says_unsupported(&attempt.reason) {
             reasons[at].get_or_insert_with(|| attempt.reason.clone());
             answers
                 .entry((at, attempt.archive_id))
@@ -365,6 +372,131 @@ pub fn catalogue_choices(
     Ok(tally(&compatible, &games, &rows, &attempts))
 }
 
+/// What asking for a trial gives.
+#[derive(Debug)]
+pub enum TrialPlan {
+    /// Not started; ask again when the reason has gone. Nothing was read.
+    Queued(QueueReason),
+    /// No game in the scope, or no chosen catalogue fits the system.
+    Nothing,
+    /// Ready for [`crate::dat::reaudit::run_reaudit`]: only the chosen
+    /// catalogues, only the games in the scope, hashes an earlier check
+    /// stored are used where they still hold.
+    Ready(Box<crate::dat::reaudit::FirstMatchPlan>),
+}
+
+/// The system's games, the ones some compatible catalogue lists exactly,
+/// and the ones any of them gave an answer for.
+fn games_of(
+    db: &crate::Database,
+    configured: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
+    compatible: &[Compatible],
+    platform: &str,
+) -> crate::Result<(BTreeSet<i64>, BTreeSet<i64>, BTreeSet<i64>)> {
+    let games: BTreeSet<i64> = db
+        .load_archives()?
+        .into_iter()
+        .filter(|game| {
+            game.platform.as_deref().is_some_and(|name| {
+                crate::dat::catalogue_selection::platform_matches(name, platform)
+            })
+        })
+        .map(|game| game.id)
+        .collect();
+    let wanted: BTreeSet<&str> = compatible.iter().map(|c| c.source_id.as_str()).collect();
+    let mut matched = BTreeSet::new();
+    let mut answered = BTreeSet::new();
+    for row in db.saved_dat_evidence_status(configured)? {
+        if !games.contains(&row.archive_id) || !wanted.contains(row.dat_source_id.as_str()) {
+            continue;
+        }
+        answered.insert(row.archive_id);
+        if row.saved_verdict == "verified_single_match"
+            && matches!(
+                row.status,
+                SavedDatEvidenceStatus::Current | SavedDatEvidenceStatus::ContentUnconfirmed
+            )
+        {
+            matched.insert(row.archive_id);
+        }
+    }
+    for attempt in db.dat_recheck_attempts()? {
+        if games.contains(&attempt.archive_id) && wanted.contains(attempt.dat_source_id.as_str()) {
+            answered.insert(attempt.archive_id);
+        }
+    }
+    Ok((games, matched, answered))
+}
+
+/// Plans trying the catalogues in `request` on the system's games in its
+/// scope. Writes nothing; while a rename runs (`rename_running`, from the
+/// caller, who knows), it answers [`TrialPlan::Queued`] and reads nothing.
+/// No source ID in the request means every compatible catalogue.
+pub fn plan_trial(
+    database_path: &std::path::Path,
+    configured: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
+    inputs: crate::dat::catalogue_selection::CatalogueInventoryInputs<'_>,
+    request: &TrialRequest,
+    rename_running: bool,
+) -> Result<TrialPlan, String> {
+    if rename_running {
+        return Ok(TrialPlan::Queued(QueueReason::RenameRunning));
+    }
+    let compatible = compatible_catalogues(inputs, &request.platform);
+    let chosen: BTreeSet<String> = compatible
+        .iter()
+        .map(|c| c.source_id.clone())
+        .filter(|id| request.source_ids.is_empty() || request.source_ids.contains(id))
+        .collect();
+    if chosen.is_empty() {
+        return Ok(TrialPlan::Nothing);
+    }
+    let db = crate::Database::open_read_only(database_path).map_err(|e| e.to_string())?;
+    let (games, matched, answered) =
+        games_of(&db, configured, &compatible, &request.platform).map_err(|e| e.to_string())?;
+    drop(db);
+    let games: BTreeSet<i64> = games
+        .into_iter()
+        .filter(|game| !matched.contains(game))
+        .filter(|game| match request.scope {
+            TrialScope::Unmatched => answered.contains(game),
+            TrialScope::Unchecked => !answered.contains(game),
+            TrialScope::Both => true,
+        })
+        .collect();
+    if games.is_empty() {
+        return Ok(TrialPlan::Nothing);
+    }
+    let only: HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue> = configured
+        .iter()
+        .filter(|(id, _)| chosen.contains(id.as_str()))
+        .map(|(id, catalogue)| (id.clone(), catalogue.clone()))
+        .collect();
+    let platform = crate::canonical_platform_for_alias(&request.platform)
+        .map(str::to_string)
+        .unwrap_or_else(|| request.platform.clone());
+    let mut plan = crate::dat::reaudit::plan_first_matching_in(
+        database_path,
+        &only,
+        &|name| crate::dat::catalogue_selection::resolve_catalogue_for_platform(name, inputs),
+        &|id| crate::dat::configured_catalogues::resolve_configured_catalogue_in(&only, id, inputs),
+        crate::dat::reaudit::FirstMatchScope {
+            platform: Some(&platform),
+            games: Some(&games),
+            archive_mounts: true,
+            ..Default::default()
+        },
+    )?;
+    if chosen.len() < compatible.len() {
+        for group in &mut plan.plan.groups {
+            if !group.pool.is_empty() {
+                group.chosen_only = true;
+            }
+        }
+    }
+    Ok(TrialPlan::Ready(Box::new(plan)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -423,7 +555,10 @@ mod tests {
             row(9, "a", "verified_single_match", Current),
             row(2, "b", "no_match", Current),
         ];
-        let attempts = [attempt(5, "a", UNSUPPORTED_FORMAT)];
+        let attempts = [
+            attempt(5, "a", UNSUPPORTED_FORMAT),
+            attempt(1, "b", crate::dat::reaudit::TRIED_NOT_LISTED),
+        ];
         let choices = tally(&lists(), &games, &rows, &attempts);
         let a = &choices[0];
         assert_eq!(a.state, TrialState::Tried);
@@ -446,7 +581,8 @@ mod tests {
         assert_eq!(a.counts.needs_reading, 1);
         assert_eq!(a.last_tried.as_deref(), Some("2026-12-30T01:00:00Z"));
         let b = &choices[1];
-        assert_eq!(b.counts.unmatched, 1);
+        // Game 2 from its saved row, game 1 from a trial of b alone.
+        assert_eq!(b.counts.unmatched, 2);
         // Games 1, 3 and 4 have hashes stored by list a: trying b reads
         // nothing for them; 5 and 6 have none.
         assert_eq!(b.counts.needs_reading, 2);
