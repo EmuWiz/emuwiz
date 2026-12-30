@@ -571,6 +571,10 @@ pub enum FirstMatchWait {
     CatalogueUnusable(String),
     /// The file is missing or its storage is not connected.
     FileUnavailable,
+    /// Looking at the file got no answer in time, or an error that proves
+    /// nothing (the drive is busy or not answering). Never "missing": it is
+    /// planned again next time.
+    StorageNotAnswering,
     /// The file is on network or archive-mounted storage, which a check of
     /// many games does not read unless the person includes such games.
     RemoteStorage,
@@ -920,6 +924,9 @@ pub fn plan_first_matching_in(
     let zip_kinds = super::zip_kinds::SaveAtEnd(super::zip_kinds::ZipKinds::beside(database_path));
     // The archives behind each local archive collection, looked at once.
     let mut backings: HashMap<Vec<PathBuf>, Option<u64>> = HashMap::new();
+    // Every look at a game's file is bounded: a collection mount that stops
+    // answering makes its games wait, never stops planning.
+    let gate = crate::bounded_paths::PathGate::new();
     let mut choice: BTreeMap<&'static str, Result<Choice, FirstMatchWait>> = BTreeMap::new();
     let mut groups: BTreeMap<(String, &'static str), PlannedGroup> = BTreeMap::new();
     let mut waiting: BTreeMap<(Option<String>, FirstMatchWait), usize> = BTreeMap::new();
@@ -1005,13 +1012,40 @@ pub fn plan_first_matching_in(
         // Disconnected storage, a deleted file, or a row the last scan found
         // missing: nothing can be read now.
         let at = std::time::Instant::now();
-        let on_disk = std::fs::symlink_metadata(&archive.absolute_path).ok();
+        let looked = {
+            let path = archive.absolute_path.clone();
+            gate.ask(&archive.absolute_path, move || {
+                std::fs::symlink_metadata(path)
+            })
+        };
         spent.looks += at.elapsed();
         spent.looked += 1;
-        if archive.last_verified_missing_at.is_some() || on_disk.is_none() {
+        if archive.last_verified_missing_at.is_some() {
             wait((Some(platform.to_string()), FirstMatchWait::FileUnavailable));
             continue;
         }
+        let on_disk = match looked {
+            Some(Ok(metadata)) => Some(metadata),
+            Some(Err(error))
+                if matches!(
+                    crate::storage_state::error_kind(&archive.absolute_path, &error),
+                    crate::storage_state::ErrorKind::Missing
+                        | crate::storage_state::ErrorKind::CollectionAway
+                        | crate::storage_state::ErrorKind::Offline
+                ) =>
+            {
+                wait((Some(platform.to_string()), FirstMatchWait::FileUnavailable));
+                continue;
+            }
+            // No answer in time, or an error that proves nothing.
+            _ => {
+                wait((
+                    Some(platform.to_string()),
+                    FirstMatchWait::StorageNotAnswering,
+                ));
+                continue;
+            }
+        };
         // Nothing is read when no installed catalogue of the system could
         // match this kind of file (a hard-disk image or an Amiga archive when
         // the lists hold floppy images only): it waits as 'no catalogue

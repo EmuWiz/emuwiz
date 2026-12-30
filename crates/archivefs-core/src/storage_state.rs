@@ -206,7 +206,11 @@ impl ErrorKind {
     }
 }
 
-/// Classifies `error` from looking at `path`. For a file not found it
+/// Classifies `error` from looking at `path`: the single-file form, for a
+/// card or a probe. Clean-up, which may retire records, uses the stronger
+/// walk to the nearest existing folder on the proven recorded drive
+/// (PANTHEON's bulk form), where a deleted folder on a connected drive is
+/// still Missing. For a file not found it
 /// looks at the folder holding it, once and without following further:
 /// call it only where a look at that folder is itself bounded (the probe's
 /// child reader, or this computer's own disks).

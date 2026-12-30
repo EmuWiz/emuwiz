@@ -437,10 +437,28 @@ fn a_changed_file_invalidates_its_cached_hash() {
     assert_ne!(refreshed.md5, first.md5);
     assert_eq!(cache.len(), 1, "the stale entry was replaced, not added to");
 
-    // A deleted file's entry is pruned.
+    // A deleted file's entry is pruned: its folder answers without it.
+    let sibling = path.with_file_name("sibling.bin");
+    std::fs::write(&sibling, b"other").expect("sibling");
     std::fs::remove_file(&path).expect("removed");
     assert_eq!(cache.prune(), 1);
     assert!(cache.is_empty());
+
+    // An entry whose folder cannot be found (a drive or collection that is
+    // away) is kept: the file is not known to be gone, and the hash is
+    // checked again before it is ever used.
+    std::fs::write(&path, b"changed contents").expect("rewrite");
+    hash_file_cached(&path, &mut cache, &tree.trusted(), None).expect("hashed");
+    let folder = path.parent().unwrap().to_path_buf();
+    let away = folder.with_file_name(format!(
+        "{}-away",
+        folder.file_name().unwrap().to_string_lossy()
+    ));
+    std::fs::rename(&folder, &away).expect("folder taken away");
+    assert_eq!(cache.prune(), 0, "kept while its storage is away");
+    assert!(cache.get(&path).is_none(), "and never served while it is");
+    std::fs::rename(&away, &folder).expect("folder back");
+    assert!(cache.get(&path).is_some(), "served again once it is back");
 }
 
 /// Test 72: hashing goes through the shared read policy.

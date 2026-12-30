@@ -907,7 +907,9 @@ fn placed(facts: &Facts<'_>) -> Placed {
             | FirstMatchWait::KindNotListed
             | FirstMatchWait::CatalogueUnusable(_)
             | FirstMatchWait::NeedsChoice { .. } => WaitingFor::Catalogue,
-            FirstMatchWait::FileUnavailable => WaitingFor::FileAccess,
+            FirstMatchWait::FileUnavailable | FirstMatchWait::StorageNotAnswering => {
+                WaitingFor::FileAccess
+            }
             FirstMatchWait::RemoteStorage => WaitingFor::NetworkStorage,
         })
     } else if !rows.is_empty() {
