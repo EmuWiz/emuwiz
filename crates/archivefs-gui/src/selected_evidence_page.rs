@@ -1236,7 +1236,7 @@ pub(crate) fn run_hasheous_check_keyed<
             let observations = observations_from_hash_lookup(
                 &response,
                 Representation::PhysicalFile,
-                sha1_hash,
+                sha1_hash.as_str(),
                 Some(now_unix()),
             );
             if observations.is_empty() {
