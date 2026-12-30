@@ -1218,3 +1218,18 @@ fn the_picture_listing_of_a_big_folder_is_not_quadratic() {
     assert_eq!(listing.moves.len(), 1200, "{}", listing.lines.len());
     assert!(spent.as_secs() < 20, "took {spent:?}");
 }
+
+/// The Undo says in numbers whether every part is back: a page may show
+/// "Undone" only when `all_back`.
+#[test]
+fn the_undo_report_counts_the_parts_it_put_back() {
+    use crate::dat::rom_organisation::game_rename::undo_rename_groups_report;
+    let names = ["A [a].nes", "A [a2].nes"];
+    let lib = Ring::new(&names);
+    let ids = lib.apply(&lib.previews(&names)).unwrap();
+    let report = undo_rename_groups_report(&lib.journal(), &ids, &AtomicBool::new(false));
+    assert!(report.all_back && !report.failed, "{report:?}");
+    assert_eq!(report.parts_back, report.parts_total, "{report:?}");
+    assert!(report.parts_total >= 1);
+    assert!(report.words.starts_with("Undone: all"), "{}", report.words);
+}

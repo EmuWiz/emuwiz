@@ -3697,6 +3697,38 @@ pub fn undo_rename_groups(
     ids: &[String],
     cancel: &AtomicBool,
 ) -> Result<String, String> {
+    let report = undo_rename_groups_report(journal_dir, ids, cancel);
+    if report.failed {
+        Err(report.words)
+    } else {
+        Ok(report.words)
+    }
+}
+
+/// What an Undo of one Apply did, as data, for a page that must not read the
+/// sentence: "Undone" may be shown only when `all_back`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoReport {
+    /// Journals (parts) of the Apply, in every group asked for.
+    pub parts_total: usize,
+    /// Parts of the groups that said everything was put back.
+    pub parts_back: usize,
+    pub groups_total: usize,
+    pub groups_back: usize,
+    /// Every group said "all back" and none failed.
+    pub all_back: bool,
+    /// At least one group failed or was held.
+    pub failed: bool,
+    /// The sentence for the person.
+    pub words: String,
+}
+
+/// [`undo_rename_groups`] with the numbers behind its sentence.
+pub fn undo_rename_groups_report(
+    journal_dir: &Path,
+    ids: &[String],
+    cancel: &AtomicBool,
+) -> UndoReport {
     let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
     let operation_of = |journal: &RenameTransaction| -> String {
         rename_group_of(journal).map_or_else(
@@ -3735,6 +3767,10 @@ pub fn undo_rename_groups(
     }
     let mut picks: Vec<(u64, String)> =
         groups.values().map(|(_, order, _)| order.clone()).collect();
+    let parts_of: std::collections::HashMap<String, usize> = groups
+        .values()
+        .map(|(_, order, parts)| (order.1.clone(), *parts))
+        .collect();
     // Only ids the caller named that are not in History any more are kept as
     // they were asked for.
     for id in ids {
@@ -3745,28 +3781,47 @@ pub fn undo_rename_groups(
     picks.sort();
     picks.reverse();
     let (mut said, mut failed) = (Vec::new(), Vec::new());
+    let mut parts_back = 0;
+    let mut groups_back = 0;
     for (_, id) in &picks {
         match undo_rename_group(journal_dir, id, cancel) {
-            Ok(words) => said.push(words),
+            Ok(words) => {
+                if words.starts_with("Undone: all") {
+                    parts_back += parts_of.get(id).copied().unwrap_or(1);
+                    groups_back += 1;
+                }
+                said.push(words);
+            }
             Err(words) => failed.push(words),
         }
     }
-    if failed.is_empty() {
+    let parts_total: usize = groups.values().map(|(_, _, parts)| parts).sum();
+    let all_back = failed.is_empty() && groups_back == picks.len() && !picks.is_empty();
+    let words = if failed.is_empty() {
         if said.len() > 1 && said.iter().all(|words| words.starts_with("Undone: all")) {
-            let parts: usize = groups.values().map(|(_, _, parts)| parts).sum();
-            return Ok(format!(
-                "Undone: all {parts} parts of this rename, in {} groups, are back as they were.",
+            format!(
+                "Undone: all {parts_total} parts of this rename, in {} groups, are back as they were.",
                 picks.len()
-            ));
+            )
+        } else {
+            said.join(" ")
         }
-        Ok(said.join(" "))
     } else if said.is_empty() {
-        Err(failed.join(" "))
+        failed.join(" ")
     } else {
-        Err(format!(
+        format!(
             "{} Part of this rename was put back and part was not: look in History for what is left.",
             failed.join(" ")
-        ))
+        )
+    };
+    UndoReport {
+        parts_total,
+        parts_back,
+        groups_total: picks.len(),
+        groups_back,
+        all_back,
+        failed: !failed.is_empty(),
+        words,
     }
 }
 
