@@ -2488,8 +2488,12 @@ pub(super) fn execute(
             preview: Box::new(super::history_view::check_undo_safety(&entry)),
             outlook: (entry.source == super::history_view::Source::CanonicalOrganisation).then(
                 || {
+                    // Shown as the renames the swap amounts to; Undo itself
+                    // runs the journal as written.
                     archivefs_core::dat::rom_organisation::game_rename::undo_save_outlook(
-                        &entry.transaction,
+                        &archivefs_core::dat::rom_organisation::swap_groups::netted_for_display(
+                            &entry.transaction,
+                        ),
                     )
                 },
             ),

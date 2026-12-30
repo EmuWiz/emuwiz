@@ -704,6 +704,61 @@ fn settle(journal_dir: &Path, respect_owner: bool) -> Vec<Settled> {
     out
 }
 
+/// What History and the Undo preview should show for a rename group: each
+/// file that passed through a temporary name is ONE entry, from the name it
+/// had to the name it ended with, so a ring of three games reads as three
+/// games and not as four renames. For showing and counting only: Undo and
+/// recovery always read the journal as written.
+pub fn netted_for_display(
+    transaction: &crate::dat::rename_apply::RenameTransaction,
+) -> std::borrow::Cow<'_, crate::dat::rename_apply::RenameTransaction> {
+    use crate::dat::rename_apply::model::TransactionOperation;
+    use std::borrow::Cow;
+    if rename_group_of(transaction).is_none() {
+        return Cow::Borrowed(transaction);
+    }
+    let renames = |e: &crate::dat::rename_apply::model::TransactionEntry| {
+        matches!(e.operation, TransactionOperation::RenameMove)
+    };
+    let mut entries = transaction.entries.clone();
+    let mut changed = false;
+    // A chain is x -> t then t -> y with both in this group; follow it to its end.
+    loop {
+        let found = entries.iter().enumerate().find_map(|(i, first)| {
+            let temporary = first
+                .destination_path
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().contains("(swapping"));
+            if !renames(first) || !temporary {
+                return None;
+            }
+            entries
+                .iter()
+                .position(|next| {
+                    renames(next)
+                        && next.source_path == first.destination_path
+                        && next.destination_path != first.source_path
+                })
+                .map(|j| (i, j))
+        });
+        let Some((i, j)) = found else { break };
+        let next = entries[j].clone();
+        let first = &mut entries[i];
+        first.destination_path = next.destination_path;
+        first.proposed_basename = next.proposed_basename;
+        first.identity = next.identity;
+        first.state = next.state;
+        entries.remove(j);
+        changed = true;
+    }
+    if !changed {
+        return Cow::Borrowed(transaction);
+    }
+    let mut netted = transaction.clone();
+    netted.entries = entries;
+    Cow::Owned(netted)
+}
+
 #[cfg(test)]
 #[path = "swap_groups_tests.rs"]
 mod tests;

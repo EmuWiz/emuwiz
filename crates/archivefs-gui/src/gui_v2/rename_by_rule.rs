@@ -1130,6 +1130,11 @@ impl RuleState {
         }
     }
 
+    /// Whether a preview has been started on this page (so it can be made again).
+    pub(super) fn has_preview(&self) -> bool {
+        !self.last_games.is_empty()
+    }
+
     /// Starts the read-only preview on a worker.
     pub fn start_preview(&mut self, games: Vec<RuleGame>) {
         self.message = None;

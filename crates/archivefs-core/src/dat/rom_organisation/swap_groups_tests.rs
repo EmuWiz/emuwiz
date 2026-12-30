@@ -465,3 +465,70 @@ fn a_swap_of_a_program_that_is_gone_is_settled_at_start_and_one_running_is_not()
 fn group_of(note: &Path) -> String {
     note.file_stem().unwrap().to_string_lossy().into_owned()
 }
+
+/// What the owner reads in History and in the Undo preview: three rings of
+/// three games are nine games, with no temporary name anywhere, and every one
+/// of them goes back. The journal itself is untouched.
+#[test]
+fn three_rings_of_three_read_as_nine_games_with_no_temporary_names() {
+    use crate::dat::rename_apply::model::EntryState;
+    let sets: [[&str; 3]; 3] = [
+        ["A [a].nes", "A [a2].nes", "A [a3].nes"],
+        ["B [a].nes", "B [a2].nes", "B [a3].nes"],
+        ["C [a].nes", "C [a2].nes", "C [a3].nes"],
+    ];
+    let all: Vec<&str> = sets.iter().flatten().copied().collect();
+    let lib = Ring::new(&all);
+    let mut previews = Vec::new();
+    for (i, set) in sets.iter().enumerate() {
+        previews.extend(lib.previews_of(set, &format!("ring-{i}")));
+    }
+    lib.apply(&previews).unwrap();
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(&lib.journal());
+    let mut merged = journals
+        .iter()
+        .find(|j| rename_group_of(j).is_some())
+        .unwrap()
+        .clone();
+    merged.entries = journals
+        .iter()
+        .filter(|j| rename_group_of(j).is_some())
+        .flat_map(|j| j.entries.clone())
+        .collect();
+    assert_eq!(merged.entries.len(), 12, "three rings: 3 x (3 + 1) steps");
+    assert!(
+        merged
+            .entries
+            .iter()
+            .any(|e| { e.destination_path.to_string_lossy().contains("(swapping") })
+    );
+    let shown = netted_for_display(&merged);
+    assert_eq!(shown.entries.len(), 9, "nine games");
+    assert!(shown.entries.iter().all(|e| {
+        !e.destination_path.to_string_lossy().contains("(swapping")
+            && !e.source_path.to_string_lossy().contains("(swapping")
+            && e.state == EntryState::Applied
+    }));
+    // Each game's line reads from the name it had to the name it has.
+    for e in &shown.entries {
+        assert!(
+            lib.path(e.destination_path.file_name().unwrap().to_str().unwrap())
+                .exists()
+        );
+        assert!(e.source_path != e.destination_path);
+    }
+    assert_eq!(
+        merged.entries.len(),
+        12,
+        "the journal itself is not changed"
+    );
+    // An ordinary rename (no group) is shown as it is.
+    let mut plain = merged.clone();
+    for e in &mut plain.entries {
+        e.unknown.clear();
+    }
+    assert!(matches!(
+        netted_for_display(&plain),
+        std::borrow::Cow::Borrowed(_)
+    ));
+}
