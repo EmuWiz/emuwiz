@@ -1287,6 +1287,9 @@ fn taken_by_a_file(
         .then_some(destination)
 }
 
+/// Why games that would trade names do not, when one is a 7z or RAR.
+pub const SWAP_WITH_ARCHIVE: &str = "This game and others in the folder would have to swap names, and EmuWiz cannot do that yet when one of them is a 7z or RAR file. Nothing was changed.";
+
 /// The games kept back, with rings that trade names made ready as a group;
 /// every other game keeps the reason it was refused for.
 fn resolve_rings(
@@ -1340,6 +1343,13 @@ fn resolve_rings(
             Err(why) => {
                 refused += ring.len();
                 first_why.get_or_insert(why);
+                let archive =
+                    |at: &usize| crate::dat::single_archive_rename::may_ask(&wishes[*at].0);
+                if ring.iter().any(archive) {
+                    for &at in ring {
+                        rows[at].preview = Err(SWAP_WITH_ARCHIVE.into());
+                    }
+                }
             }
         }
     }
@@ -1450,6 +1460,34 @@ pub fn apply_by_rule_detailed(
 mod tests {
     /// Every reason the Rename page gives is grouped under its own kind, and
     /// rows that can be renamed are not counted.
+    #[test]
+    fn games_that_would_swap_names_with_a_7z_say_so() {
+        use super::super::game_rename::RefusalKind;
+        use super::super::model::ConflictKind;
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Database::open_or_create(dir.path().join("library.sqlite3")).unwrap();
+        let [one, two] = ["One.7z", "Two.7z"].map(|name| dir.path().join(name));
+        let blocked = [(&one, &two), (&two, &one)].map(|(from, to)| {
+            std::fs::write(from, b"x").unwrap();
+            let row = RuleRow {
+                source: from.clone(),
+                title: "a".into(),
+                current: "a".into(),
+                proposed: None,
+                candidates: Vec::new(),
+                agreed: None,
+                preview: Err("taken".into()),
+                refusal: Some(RefusalKind::Conflict(ConflictKind::DestinationExists)),
+            };
+            (row, to.clone())
+        });
+        let rows = resolve_rings(&db, blocked.into(), 1, &Default::default());
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert_eq!(row.preview.unwrap_err(), SWAP_WITH_ARCHIVE);
+        }
+    }
+
     #[test]
     fn each_skip_reason_has_its_kind_and_groups_count_them() {
         use super::super::game_rename::RefusalKind;

@@ -99,7 +99,11 @@ pub(super) fn suggested_stem(
     source: &std::path::Path,
 ) -> Option<Suggestion> {
     use crate::rom_organisation_page::{NameSource, choose_name};
-    let choice = choose_name(dat, None, source);
+    // One 7z or RAR is offered the name a ZIP of the same match would get;
+    // the rename itself then asks whether this file may have it.
+    let whole = archivefs_core::dat::single_archive_rename::may_ask(source);
+    let asked = whole.then(|| source.with_extension("zip"));
+    let choice = choose_name(dat, None, asked.as_deref().unwrap_or(source));
     let NameSource::VerifiedDat { catalogue } = choice.source else {
         return None;
     };
