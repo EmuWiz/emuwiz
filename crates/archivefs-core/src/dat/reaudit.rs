@@ -806,28 +806,14 @@ pub(crate) fn old_location_rows(
     database_path: &Path,
     archives: &[crate::PersistedArchive],
 ) -> Result<std::collections::HashSet<i64>, String> {
-    use crate::catalogue_supersession as supersession;
-    let renames = database_path
-        .parent()
-        .map(|dir| {
-            supersession::applied_renames_from_journals(
-                &dir.join(crate::dat::rename_apply::RENAME_TRANSACTIONS_DIRECTORY),
-            )
-        })
-        .unwrap_or_default();
-    let configured: std::collections::HashSet<i64> = db
-        .list_source_folders()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|source| source.id)
-        .collect();
-    let links = supersession::hiding_supersessions(archives, &renames, Some(&configured));
-    let retired =
-        supersession::retire_absent_old_location_rows(archives, &links, &configured, |path| {
-            std::fs::symlink_metadata(path)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        });
-    Ok(links.into_keys().chain(retired.into_keys()).collect())
+    Ok(
+        crate::record_standing::library_record_standings(db, database_path, archives)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .filter(|(_, standing)| !standing.is_current_game())
+            .map(|(id, _)| *id)
+            .collect(),
+    )
 }
 
 /// A planned group: catalogue name, catalogue set (if any) and games.
