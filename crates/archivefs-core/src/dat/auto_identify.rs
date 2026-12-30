@@ -212,15 +212,19 @@ fn held(
 /// The plans of one automatic run, kept between its passes so that a run of
 /// many passes plans once (planning a large library takes a while). Only
 /// what is still to read is kept: the games of a pass that finished its sets
-/// are taken out. A pass that is held or stopped, or fails, keeps nothing,
-/// so the next one plans afresh; the caller drops it whenever the library
-/// changes under it (a scan, a catalogue change, a person's own edit).
+/// are taken out. A pass that is held or stopped keeps what it did not
+/// finish; the caller drops it whenever the library changes under it (a
+/// scan, a person's own edit), and a pass never reads a plan made with other
+/// catalogues than the ones configured now (a list added since would be
+/// missing from the set, which could settle what the full set would not).
 #[derive(Clone, Debug, Default)]
 pub struct AutoPassPlans {
     recheck: ReauditPlan,
     first: FirstMatchPlan,
     settled_before: usize,
     retry_later: usize,
+    /// The catalogues it was planned with.
+    catalogues: HashMap<String, ConfiguredCatalogue>,
 }
 
 /// The games without a result that a count of the collection planned for, on
@@ -272,6 +276,7 @@ impl AutoPassPlans {
             first,
             settled_before: settled + first_settled,
             retry_later: later + first_later,
+            catalogues: configured.clone(),
         })
     }
 
@@ -428,8 +433,12 @@ pub fn run_background_pass_reusing(
         log_end(&mut report, "before planning");
         return Ok(report);
     }
-    let reused = plans.is_some();
-    let all = match plans.take() {
+    // A plan made with other catalogues is not read: planned again.
+    let kept = plans
+        .take()
+        .filter(|kept| same_catalogues(&kept.catalogues, inputs.configured));
+    let reused = kept.is_some();
+    let all = match kept {
         Some(kept) => kept.without_moved(),
         None => match plan_run(database_path, inputs, cancel) {
             Ok(planned) => planned,

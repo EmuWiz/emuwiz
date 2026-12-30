@@ -1646,3 +1646,53 @@ fn a_checked_game_whose_catalogues_changed_is_not_counted_as_unchecked() {
         "it is still checked again"
     );
 }
+
+/// A kept plan made with other catalogues is never read: a list added since
+/// would be missing from its sets, which could settle what the full set
+/// would not. The pass plans again with the catalogues configured now.
+#[test]
+fn a_kept_plan_made_with_other_catalogues_is_planned_again() {
+    use std::sync::atomic::AtomicUsize;
+    let f = world();
+    let lookups = AtomicUsize::new(0);
+    let mut plans = None;
+    let first = pass_reusing(&f, limits(1, 1), &|| false, &mut plans, &lookups);
+    assert!(first.plan_kept && plans.is_some(), "{first:#?}");
+    let planned = lookups.load(Ordering::Relaxed);
+    // The same plan, as if made with one catalogue fewer.
+    let registry = f.registry();
+    let inputs = inputs_for(&registry, &f);
+    let mut other = crate::dat::configured_catalogues::configured_catalogues(inputs);
+    let one = other.keys().next().unwrap().clone();
+    other.remove(&one);
+    let never = AtomicBool::new(false);
+    let stale = run_background_pass_reusing(
+        &f.db,
+        &AutoPassInputs {
+            configured: &other,
+            for_platform: &|platform| {
+                lookups.fetch_add(1, Ordering::Relaxed);
+                crate::dat::catalogue_selection::resolve_catalogue_for_platform(platform, inputs)
+            },
+            resolve: &|id| {
+                crate::dat::configured_catalogues::resolve_configured_catalogue(id, inputs)
+            },
+            trusted: &TrustedRoots::none(),
+            gate: &|| Ok(()),
+            make_backup: &real_backup,
+            busy: &|| false,
+            include_remote: false,
+            include_local_archives: true,
+            planning_stop: None,
+        },
+        limits(1, 1),
+        &never,
+        &|_| {},
+        &mut plans,
+    )
+    .unwrap();
+    assert!(
+        lookups.load(Ordering::Relaxed) > planned,
+        "planned again: {stale:#?}"
+    );
+}

@@ -244,12 +244,14 @@ pub(crate) fn not_read_again(path: &Path) -> UnhashedFile {
 /// The digest under which an answer from one catalogue is remembered. Raw
 /// disks are compared with DIM images now, so an answer about an X68000 game
 /// from before that is not the one the same catalogue gives today; nor is one
-/// from before libretro's list could verify any (2).
+/// from before libretro's list could verify any (2), nor a "catalogues
+/// disagree" from before a DIM image matched exactly by two lists was named
+/// by the primary one (3).
 pub(crate) fn answer_digest(platform: &str, catalogue_sha256: &str) -> String {
     if !is_x68000(Some(platform)) {
         return catalogue_sha256.to_string();
     }
-    sha2::Sha256::digest(format!("raw disks as DIM 2\n{catalogue_sha256}"))
+    sha2::Sha256::digest(format!("raw disks as DIM 3\n{catalogue_sha256}"))
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()

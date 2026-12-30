@@ -264,3 +264,37 @@ fn a_dim_image_matched_exactly_by_two_lists_is_named_by_the_primary_one() {
         settle_of(&weak)
     );
 }
+
+/// An X68000 "catalogues disagree" saved before a DIM image matched exactly
+/// by two lists was named by the primary one is a question again: it was
+/// remembered under the answer digest of then (marker 2), so the game is
+/// read once more instead of staying settled. Fails while the marker is 2.
+#[test]
+fn an_x68000_disagreement_saved_before_the_dim_naming_rule_is_asked_again() {
+    use sha2::Digest;
+    let catalogue = "c".repeat(64);
+    let then: String = sha2::Sha256::digest(format!("raw disks as DIM 2\n{catalogue}"))
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("game.zip");
+    std::fs::write(&path, b"zip").unwrap();
+    let note = crate::database::DatRecheckAttempt {
+        archive_id: 1,
+        dat_source_id: catalogue_set_key(crate::dat::dim_contents::PLATFORM),
+        path: path.clone(),
+        attempted_at: "2099-01-01T00:00:00Z".into(),
+        reason: format!("{CATALOGUES_DISAGREE}A says x; B says y"),
+        catalogue_sha256: Some(then.clone()),
+    };
+    let now =
+        crate::dat::dim_contents::answer_digest(crate::dat::dim_contents::PLATFORM, &catalogue);
+    assert_ne!(now, then);
+    assert_eq!(prior_attempt(&note, Some(&now), &path, 0), None);
+    // Unchanged answer digest: still settled, as before.
+    assert_eq!(
+        prior_attempt(&note, Some(&then), &path, 0),
+        Some(PriorAttempt::Settled)
+    );
+}
