@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use crate::archive_member::{CatalogueHint, ResolveRequest, list_members, resolve_member};
+use crate::archive_member::{Confidence, MemberKey, ResolvedMember, list_members};
 use crate::archive_member_stage::{StageError, StageRequest, stage_member};
 use crate::disc_keep::DiscPlaySettings;
 use crate::zip_cartridge_stage::StagedCartridge;
@@ -86,6 +86,9 @@ pub fn stage_disc_archive_for_play(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<StagedCartridge, String> {
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
     let disc = disc_in_archive(archive)?;
     let limit = settings.temporary_limit_bytes();
     if disc.size > limit {
@@ -111,25 +114,24 @@ pub fn stage_disc_archive_for_play(
         .map_err(|error| format!("no private folder could be made: {error}"))?;
     let listing = list_members(archive, cancel)
         .map_err(|error| format!("the archive could not be read: {error:?}"))?;
-    let hint = CatalogueHint {
-        member_name: Some(disc.member.clone()),
-        member_index: None,
-        crc32: None,
-        sha1: None,
-    };
-    let chosen = resolve_member(
-        &listing,
-        &ResolveRequest {
-            platform: "",
-            title: None,
-            catalogue: Some(&hint),
+    // The one disc image was chosen above from this same listing.
+    let member = listing
+        .members
+        .iter()
+        .find(|member| member.name == disc.member)
+        .ok_or("the disc image in the archive could not be found")?
+        .clone();
+    let chosen = ResolvedMember {
+        key: MemberKey {
             archive_id: None,
+            member_name: member.name.clone(),
+            sha1: None,
         },
-    )
-    .map_err(|_| "the disc image in the archive could not be chosen".to_string())?;
-    if chosen.member.name != disc.member {
-        return Err("the disc image in the archive could not be chosen".into());
-    }
+        member,
+        confidence: Confidence::OnlyCandidate,
+        companions: Vec::new(),
+        disagrees_with_catalogue: false,
+    };
     let cache = dir.path().join("unpacking");
     let staged = stage_member(
         &StageRequest {
