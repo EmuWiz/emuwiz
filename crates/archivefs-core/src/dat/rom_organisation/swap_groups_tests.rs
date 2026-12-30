@@ -908,15 +908,15 @@ fn the_pictures_of_longer_rings_follow_their_games_batch_by_batch() {
     }
 }
 
-/// One title in two formats (the same name as .tzx and as .z80) with one
+/// One title in two formats (the same name as .nes and as .sfc) with one
 /// picture between them, each file in a ring of its own: the picture must not
 /// be left under a temporary name, whatever is done with it.
 #[test]
 fn a_picture_shared_by_two_formats_of_a_title_is_never_left_under_a_temporary_name() {
     use crate::dat::rom_organisation::playlist_follow as follow;
     let rings: [&[&str]; 2] = [
-        &["Game [a].tzx", "Game [a2].tzx"],
-        &["Game [a].z80", "Game [a3].z80"],
+        &["Game [a].nes", "Game [a2].nes"],
+        &["Game [a].sfc", "Game [a3].sfc"],
     ];
     let names: Vec<&str> = rings.iter().flat_map(|ring| ring.iter().copied()).collect();
     let lib = Ring::new(&names);
@@ -987,27 +987,27 @@ fn a_picture_shared_by_two_formats_of_a_title_is_never_left_under_a_temporary_na
 /// or an ordinary rename of the same Apply: the stem is shared all the same.
 #[test]
 fn a_stem_shared_with_a_game_outside_the_ring_holds_the_ring() {
-    let ring = ["Game [a].tzx", "Game [a2].tzx"];
+    let ring = ["Game [a].nes", "Game [a2].nes"];
     // A game of the same title in another format, not renamed.
-    let lib = Ring::new(&["Game [a].tzx", "Game [a2].tzx", "Game [a].z80", "Lone.tzx"]);
+    let lib = Ring::new(&["Game [a].nes", "Game [a2].nes", "Game [a].sfc", "Lone.nes"]);
     let previews = lib.previews(&ring);
     let hold = PictureHold::of(&previews, &[]);
     assert!(!hold.is_empty(), "{:?}", hold.titles());
-    assert!(hold.holds(&lib.path("Game [a].tzx"), &lib.path("Game [a2].tzx")));
+    assert!(hold.holds(&lib.path("Game [a].nes"), &lib.path("Game [a2].nes")));
     // Its own saves are not another game.
-    let lib = Ring::new(&["Game [a].tzx", "Game [a2].tzx"]);
+    let lib = Ring::new(&["Game [a].nes", "Game [a2].nes"]);
     std::fs::write(lib.path("Game [a].srm"), "save").unwrap();
     let previews = lib.previews(&ring);
     assert!(PictureHold::of(&previews, &[]).is_empty());
     // Another game of that stem renamed in the same Apply (any kind).
     let lib = Ring::new(&[
-        "Game [a].tzx",
-        "Game [a2].tzx",
-        "Game [a].z80",
-        "Game [a3].z80",
+        "Game [a].nes",
+        "Game [a2].nes",
+        "Game [a].sfc",
+        "Game [a3].sfc",
     ]);
     let tzx = lib.previews_of(&ring, "ring-tzx");
-    let z80 = lib.previews_of(&["Game [a].z80", "Game [a3].z80"], "ring-z80");
+    let z80 = lib.previews_of(&["Game [a].sfc", "Game [a3].sfc"], "ring-z80");
     assert!(!PictureHold::of(&tzx, &z80).is_empty());
     assert!(
         !PictureHold::of(&tzx, &[]).is_empty(),
@@ -1076,17 +1076,17 @@ fn the_picture_listing_names_a_cover_left_under_a_temporary_name() {
 fn the_picture_listing_proposes_copies_for_a_shared_picture_and_keeps_both_when_unsure() {
     use crate::dat::rom_organisation::picture_listing::{Action, Evidence, list_pictures};
     let lib = Ring::new(&[
-        "Game [a].tzx",
-        "Game [a2].tzx",
-        "Game [a].z80",
-        "Game [a3].z80",
+        "Game [a].nes",
+        "Game [a2].nes",
+        "Game [a].sfc",
+        "Game [a3].sfc",
     ]);
     let covers = lib.folder.join("covers");
     std::fs::create_dir_all(&covers).unwrap();
     std::fs::write(covers.join("Game [a].png"), "shared").unwrap();
     std::fs::write(covers.join("Game [a2].png"), "different").unwrap();
-    let mut previews = lib.previews_of(&["Game [a].tzx", "Game [a2].tzx"], "tzx-ring");
-    previews.extend(lib.previews_of(&["Game [a].z80", "Game [a3].z80"], "z80-ring"));
+    let mut previews = lib.previews_of(&["Game [a].nes", "Game [a2].nes"], "tzx-ring");
+    previews.extend(lib.previews_of(&["Game [a].sfc", "Game [a3].sfc"], "z80-ring"));
     let refs: Vec<&GameRenamePreview> = previews.iter().collect();
     let applied = apply_rings(
         &refs,
