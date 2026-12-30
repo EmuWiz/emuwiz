@@ -11,7 +11,7 @@ use std::path::Path;
 
 use super::relocation::{Basis, Match, Relocation, Row, same_hash};
 use crate::catalogue_reconciliation::{StrongHash, StrongHashAlgorithm};
-use crate::identity_source::earlier_checksums::{Checksums, EarlierChecksums};
+use crate::identity_source::earlier_checksums::{Checksums, EarlierChecksums, KeptFile};
 use crate::{Database, Result};
 
 /// The checksums RomM read, of earlier imports and of the current one.
@@ -24,11 +24,19 @@ pub(crate) struct RommChecksums {
 impl RommChecksums {
     /// Reads those beside the library at `database`; `wanted` says whether
     /// any of the earlier ones matters, as the current import can be large.
-    pub(crate) fn load(database: &Path, wanted: impl Fn(&Checksums) -> bool) -> Self {
+    /// `more` counts as one of the earlier ones, for a preview.
+    pub(crate) fn load(
+        database: &Path,
+        more: Option<&KeptFile>,
+        wanted: impl Fn(&Checksums) -> bool,
+    ) -> Self {
         let Some(kept) = EarlierChecksums::beside(database) else {
             return Self::default();
         };
-        let earlier = kept.load();
+        let mut earlier = kept.load();
+        if let Some(more) = more {
+            earlier.add_all(more);
+        }
         if earlier.is_empty() || !wanted(&earlier) {
             return Self::default();
         }
@@ -37,8 +45,8 @@ impl RommChecksums {
     }
 
     /// [`Self::load`], when one of the missing records of `rows` has one.
-    pub(crate) fn for_records(database: &Path, rows: &[Row]) -> Self {
-        Self::load(database, |earlier| {
+    pub(crate) fn for_records(database: &Path, rows: &[Row], more: Option<&KeptFile>) -> Self {
+        Self::load(database, more, |earlier| {
             rows.iter().filter(|row| row.missing).any(|old| {
                 old.size
                     .is_some_and(|size| earlier.sha1(&old.path, size).is_some())

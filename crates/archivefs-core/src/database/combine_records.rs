@@ -611,7 +611,7 @@ impl Database {
         let by_romm = pairs
             .iter()
             .any(|pair| pair.basis == Basis::SameContentsByRomm);
-        let read = RommChecksums::load(&self.path, |_| by_romm);
+        let read = RommChecksums::load(&self.path, None, |_| by_romm);
         let (mut combined, mut carried, mut cancelled) = (0, 0, false);
         for chunk in pairs.chunks(chunk_size) {
             if cancel.load(Ordering::Relaxed) {

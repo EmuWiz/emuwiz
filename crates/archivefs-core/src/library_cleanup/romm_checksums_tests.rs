@@ -224,3 +224,71 @@ fn without_a_recorded_drive_the_same_contents_are_no_move() {
     let list = folder_list(&lib.db, &PathGate::new(), &lib.places(), &cancel, &|_| {}).unwrap();
     assert_eq!(list.everything(false, &BTreeSet::new()).combine, 0);
 }
+
+/// A file the person points to: counted first, kept only when asked, taken out
+/// again, and never more than checksums.
+#[test]
+fn added_checksums_are_previewed_kept_and_taken_out_again() {
+    use crate::library_cleanup::romm_import;
+    let mut lib = library();
+    lib.moved_to(&["renamed.zip"]);
+    // Written where EmuWiz keeps its own, then moved to where a person has it.
+    lib.romm_read(&[("old/game.zip", GAME), ("new/renamed.zip", GAME)]);
+    let folder = lib.root.join("identity/romm/earlier-checksums");
+    let file = lib.root.join("september.json");
+    fs::rename(folder.join("import-1-0.json"), &file).unwrap();
+    assert_eq!(lib.look().1.combine, 0);
+    let (gate, cancel) = (PathGate::new(), AtomicBool::new(false));
+    let shown = romm_import::preview(&lib.db, &gate, &file, &cancel, &|_| {}).unwrap();
+    assert_eq!((shown.checksums, shown.resolves), (2, 1));
+    assert_eq!(lib.look().1.combine, 0, "a preview keeps nothing");
+    for _ in 0..2 {
+        romm_import::add(&lib.db, &shown).unwrap();
+        assert_eq!(romm_import::added(lib.db.path()), 1);
+    }
+    let totals = lib.look().1;
+    assert_eq!((totals.combine, totals.proofs.romm), (1, 1));
+    // One EmuWiz kept itself is not taken out.
+    fs::copy(&file, folder.join("import-2-0.json")).unwrap();
+    assert_eq!(romm_import::take_out(&lib.db).unwrap(), 1);
+    assert_eq!(romm_import::added(lib.db.path()), 0);
+    assert!(folder.join("import-2-0.json").exists() && file.exists());
+
+    fs::write(&file, "{}").unwrap();
+    let refused = romm_import::preview(&lib.db, &gate, &file, &cancel, &|_| {}).unwrap_err();
+    assert!(refused.to_string().contains("Nothing was changed"));
+}
+
+/// The import itself, as EmuWiz saves it: its checksums are taken, nothing else.
+#[test]
+fn a_saved_romm_import_can_be_added() {
+    use crate::library_cleanup::romm_import;
+    let lib = library();
+    let file = lib.root.join("identity-cache.json");
+    let import = |provider: &str| {
+        serde_json::json!({
+            "provider": provider, "imported_at_unix_seconds": 5,
+            "records": [
+                {"title": "A Title", "archivefs_path": lib.root.join("games/old/game.zip"),
+                 "file_size_bytes": 6, "hashes": [{"algorithm": "sha1", "value": GAME}]},
+                {"title": "No file here"}
+            ]
+        })
+        .to_string()
+    };
+    let (gate, cancel) = (PathGate::new(), AtomicBool::new(false));
+    fs::write(&file, import("romm")).unwrap();
+    let shown = romm_import::preview(&lib.db, &gate, &file, &cancel, &|_| {}).unwrap();
+    assert_eq!((shown.checksums, shown.resolves), (1, 0));
+    romm_import::add(&lib.db, &shown).unwrap();
+    let folder = lib.root.join("identity/romm/earlier-checksums");
+    let kept = fs::read_dir(folder)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(!fs::read_to_string(kept).unwrap().contains("A Title"));
+    fs::write(&file, import("igdb")).unwrap();
+    assert!(romm_import::preview(&lib.db, &gate, &file, &cancel, &|_| {}).is_err());
+}

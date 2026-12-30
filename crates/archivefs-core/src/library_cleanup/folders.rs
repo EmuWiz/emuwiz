@@ -556,7 +556,7 @@ fn record_rows(
     places: &Places,
     follow: &super::Follow,
 ) -> Result<Records> {
-    let looked = super::classified(db, gate, None, follow)?;
+    let looked = super::classified(db, gate, None, None, follow)?;
     let combine = proven_pairs(db, &looked)?;
     let combined: HashMap<i64, Pair> = combine.iter().map(|pair| (pair.old, *pair)).collect();
     let all = db.all_record_ids()?;

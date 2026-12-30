@@ -28,6 +28,7 @@ pub(crate) mod one_copy;
 mod recorded_files;
 pub mod relocation;
 pub(crate) mod romm_checksums;
+pub mod romm_import;
 
 pub(crate) use recorded_files::describes as describes_recorded_file;
 
@@ -337,7 +338,7 @@ pub fn summarize_library_cleanup(
     );
     mark("matches", &mut since);
     recorded_files::add_proven(db, gate, &rows, &active, &roots, &mut found)?;
-    let read = romm_checksums::RommChecksums::for_records(db.path(), &rows);
+    let read = romm_checksums::RommChecksums::for_records(db.path(), &rows, None);
     romm_checksums::add_proven(db, &rows, &active, &read, &mut found)?;
     one_copy::keep_single_copies(db, &rows, &active, &read, false, &mut found)?;
     drop_unproven_old_places(db, &mut found, &rows, &active, &roots, gate)?;
@@ -634,7 +635,7 @@ fn pairs_among(
         ));
     }
     let never = AtomicBool::new(false);
-    let looked = classified(db, gate, only, &Follow::new(&never, &|_| {}))?;
+    let looked = classified(db, gate, only, None, &Follow::new(&never, &|_| {}))?;
     let by_id: std::collections::HashMap<i64, &relocation::Row> =
         looked.rows.iter().map(|row| (row.id, row)).collect();
     let wanted_checked = group == CleanupGroup::RelocatedClear;
@@ -673,10 +674,12 @@ struct Classified {
 }
 
 /// Every match among the records (or the given ones), proven or probable.
+/// `more`: checksums to count as well, for a preview.
 fn classified(
     db: &Database,
     gate: &PathGate,
     only: Option<&[i64]>,
+    more: Option<&crate::identity_source::earlier_checksums::KeptFile>,
     follow: &Follow,
 ) -> Result<Classified> {
     follow.at("Reading your library's records", 0, 0)?;
@@ -694,7 +697,7 @@ fn classified(
     follow.at("Following EmuWiz's rename history", 0, 0)?;
     recorded_files::add_proven(db, gate, &rows, &active, &roots, &mut found)?;
     follow.at("Comparing the checksums RomM read", 0, 0)?;
-    let read = romm_checksums::RommChecksums::for_records(db.path(), &rows);
+    let read = romm_checksums::RommChecksums::for_records(db.path(), &rows, more);
     romm_checksums::add_proven(db, &rows, &active, &read, &mut found)?;
     let copies =
         one_copy::keep_single_copies(db, &rows, &active, &read, only.is_some(), &mut found)?;

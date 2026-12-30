@@ -18,6 +18,7 @@ use archivefs_core::library_cleanup::folders::{
     self as backend, FolderCleanup, FolderCleanupRun, FolderKind, FolderList, FolderUndo, Places,
 };
 use archivefs_core::library_cleanup::kept_reasons::KeptReasons;
+use archivefs_core::library_cleanup::romm_import::{self, ChecksumPreview};
 use eframe::egui;
 
 enum Stage {
@@ -28,6 +29,8 @@ enum Stage {
     /// "Clean Up Everything": what is certain only, all of it at once.
     ConfirmEverything,
     Working,
+    /// What a chosen file of RomM checksums would add.
+    Checksums(ChecksumPreview),
     Done(FolderCleanup),
     Undone(FolderUndo),
     Failed(String),
@@ -38,6 +41,11 @@ enum Msg {
     Progress(CleanupProgress),
     Cleaned(Result<FolderCleanup, String>),
     Undone(Result<FolderUndo, String>),
+    /// The file dialog was closed without a file.
+    NoFile,
+    Checksums(Result<ChecksumPreview, String>),
+    /// Checksums were kept or taken out: look again with what is there now.
+    ChecksumsChanged(Result<(), String>),
 }
 
 struct State {
@@ -60,6 +68,9 @@ struct State {
     everything_first: bool,
     /// Folders whose empty old records are ticked for removal.
     empty_records: BTreeSet<PathBuf>,
+    /// Files of RomM checksums the person added.
+    added_checksums: usize,
+    look_again: bool,
 }
 
 thread_local! {
@@ -86,6 +97,8 @@ impl State {
             everything_empty: false,
             everything_first: false,
             empty_records: BTreeSet::new(),
+            added_checksums: 0,
+            look_again: false,
         }
     }
 }
@@ -251,6 +264,90 @@ fn clean_up(state: &mut State, ctx: &egui::Context) {
         })();
         say(Msg::Cleaned(result));
     });
+}
+
+/// Asks for a file of RomM checksums and counts what it would resolve.
+fn choose_checksums(state: &mut State, ctx: &egui::Context) {
+    state.stage = Stage::Looking;
+    state.everywhere = false;
+    start(state, ctx, move |cancel, say| {
+        let Some(file) = rfd::FileDialog::new()
+            .set_title("Choose a file with RomM checksums")
+            .add_filter("RomM checksums", &["json"])
+            .pick_file()
+        else {
+            say(Msg::NoFile);
+            return;
+        };
+        let result = (|| {
+            let db = archivefs_core::Database::open_read_only(database_path()?)
+                .map_err(|e| e.to_string())?;
+            romm_import::preview(&db, &gate(), &file, &cancel, &|p| say(Msg::Progress(p)))
+                .map_err(plain)
+        })();
+        say(Msg::Checksums(result));
+    });
+}
+
+fn use_checksums(state: &mut State, ctx: &egui::Context) {
+    let Stage::Checksums(preview) = std::mem::replace(&mut state.stage, Stage::Working) else {
+        return;
+    };
+    start(state, ctx, move |_, say| {
+        let result = (|| {
+            let db = archivefs_core::Database::open_read_only(database_path()?)
+                .map_err(|e| e.to_string())?;
+            romm_import::add(&db, &preview).map_err(plain)
+        })();
+        say(Msg::ChecksumsChanged(result));
+    });
+}
+
+fn take_out_checksums(state: &mut State, ctx: &egui::Context) {
+    state.stage = Stage::Working;
+    start(state, ctx, move |_, say| {
+        let result = (|| {
+            let db = archivefs_core::Database::open_read_only(database_path()?)
+                .map_err(|e| e.to_string())?;
+            romm_import::take_out(&db).map(|_| ()).map_err(plain)
+        })();
+        say(Msg::ChecksumsChanged(result));
+    });
+}
+
+/// What the preview of a file of checksums says.
+fn checksum_lines(preview: &ChecksumPreview) -> [String; 2] {
+    [
+        format!("The file holds {} checksums.", preview.checksums),
+        match preview.resolves {
+            0 => "They would not resolve any more old records.".to_string(),
+            1 => "They would show where 1 more old record's game moved to.".to_string(),
+            n => format!("They would show where the games of {n} more old records moved to."),
+        },
+    ]
+}
+
+/// The optional RomM checksums, closed until asked for.
+fn checksums_card(ui: &mut egui::Ui, added: usize) -> Option<fn(&mut State, &egui::Context)> {
+    let mut asked: Option<fn(&mut State, &egui::Context)> = None;
+    egui::CollapsingHeader::new("Use checksums from an earlier RomM import (optional)")
+        .default_open(added > 0)
+        .show(ui, |ui| {
+            ui.label(
+                "If you have an EmuWiz file from an earlier RomM import, its checksums can show \
+                 where more of your old records' games went. You see how many first. Only the \
+                 checksums are kept; nothing is downloaded, and your game details stay as they are.",
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Choose a file\u{2026}").clicked() {
+                    asked = Some(choose_checksums);
+                }
+                if added > 0 && ui.button("Take out the checksums I added").clicked() {
+                    asked = Some(take_out_checksums);
+                }
+            });
+        });
+    asked
 }
 
 /// Clean Up Everything: one run for all that is certain in the list.
@@ -466,6 +563,18 @@ fn poll(state: &mut State) {
     }
     for msg in messages {
         match msg {
+            Msg::NoFile => {
+                state.stage = Stage::List;
+                state.job = None;
+            }
+            Msg::Checksums(Ok(preview)) => {
+                state.stage = Stage::Checksums(preview);
+                state.job = None;
+            }
+            Msg::ChecksumsChanged(Ok(())) => {
+                state.job = None;
+                state.look_again = true;
+            }
             Msg::Progress(progress) => state.progress = Some(progress),
             Msg::Listed(Ok(list)) => {
                 state.chosen = match &state.focus {
@@ -484,6 +593,7 @@ fn poll(state: &mut State) {
                     &list.everything(state.everything_empty, &state.empty_records),
                 );
                 state.list = Some(list);
+                state.added_checksums = database_path().map_or(0, |path| romm_import::added(&path));
                 state.job = None;
             }
             Msg::Cleaned(Ok(done)) => {
@@ -497,6 +607,15 @@ fn poll(state: &mut State) {
                 state.reload = true;
             }
             // Stopped by the person: there is nothing to explain.
+            Msg::Checksums(Err(_))
+                if state
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|cancel| cancel.load(Ordering::Relaxed)) =>
+            {
+                state.stage = Stage::List;
+                state.job = None;
+            }
             Msg::Listed(Err(_))
                 if state
                     .cancel
@@ -506,7 +625,11 @@ fn poll(state: &mut State) {
                 state.stage = Stage::Closed;
                 state.job = None;
             }
-            Msg::Listed(Err(e)) | Msg::Cleaned(Err(e)) | Msg::Undone(Err(e)) => {
+            Msg::Listed(Err(e))
+            | Msg::Cleaned(Err(e))
+            | Msg::Undone(Err(e))
+            | Msg::Checksums(Err(e))
+            | Msg::ChecksumsChanged(Err(e)) => {
                 state.stage = Stage::Failed(e);
                 state.job = None;
             }
@@ -545,6 +668,9 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
             return std::mem::take(&mut state.reload);
         }
         poll(state);
+        if std::mem::take(&mut state.look_again) {
+            look(state, ctx);
+        }
         let mut close = false;
         let mut action: Option<fn(&mut State, &egui::Context)> = None;
         let mut next: Option<Stage> = None;
@@ -578,6 +704,10 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         &list.empty_records,
                         &mut state.empty_records,
                     );
+                    ui.add_space(6.0);
+                    if let Some(asked) = checksums_card(ui, state.added_checksums) {
+                        action = Some(asked);
+                    }
                     ui.add_space(6.0);
                     super::cleanup_duplicates_ui::card(ui);
                     ui.add_space(6.0);
@@ -718,6 +848,14 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         };
                     });
                 }
+                Stage::Checksums(preview) => {
+                    ui.strong("Use these RomM checksums?");
+                    ui.add_space(4.0);
+                    for line in checksum_lines(preview) {
+                        ui.label(line);
+                    }
+                    ui.label("Using them changes none of your records. EmuWiz looks again and shows the new counts before you clean up.");
+                }
                 Stage::Done(done) => {
                     ui.strong(if done.stopped.is_some() {
                         "The clean-up stopped part-way"
@@ -838,6 +976,17 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                             && let Some(cancel) = &state.cancel
                         {
                             cancel.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    Stage::Checksums(preview) => {
+                        if ui
+                            .add_enabled(preview.resolves > 0, egui::Button::new("Use them"))
+                            .clicked()
+                        {
+                            action = Some(use_checksums);
+                        }
+                        if ui.button("Back").clicked() {
+                            next = Some(Stage::List);
                         }
                     }
                     Stage::Done(done) => {
