@@ -20,6 +20,11 @@ pub(super) struct ReasonGroup {
     /// A whole sentence without the count: "already exist under the
     /// catalogue name".
     pub sentence: String,
+    /// True for games that are fine as they are (already correctly named):
+    /// counted and shown apart, never as something to act on.
+    pub needs_nothing: bool,
+    /// ONE action that applies to the whole group at once (through the
+    /// page's own confirm and Undo), never one per game.
     pub action: Option<ReasonButton>,
 }
 
@@ -50,23 +55,36 @@ fn thousands(number: usize) -> String {
     out
 }
 
-/// "0 of 1,714 can be renamed: 371 already named, 1,129 …". Empty when
-/// every game is ready or there is nothing to say.
+/// "0 of 1,714 can be done now. Already correctly named: 371. Need
+/// attention: 1,129 have no verified name, 212 …". None when nothing is held
+/// back or there is nothing to say.
 pub(super) fn headline(ready: usize, total: usize, groups: &[ReasonGroup]) -> Option<String> {
     let held: usize = groups.iter().map(|group| group.count).sum();
     if total == 0 || held == 0 {
         return None;
     }
-    let parts: Vec<String> = groups
+    let fine: usize = groups
         .iter()
+        .filter(|group| group.needs_nothing)
+        .map(|group| group.count)
+        .sum();
+    let attention: Vec<String> = groups
+        .iter()
+        .filter(|group| !group.needs_nothing)
         .map(|group| format!("{} {}", thousands(group.count), group.sentence))
         .collect();
-    Some(format!(
-        "{} of {} can be done now: {}",
+    let mut line = format!(
+        "{} of {} can be done now.",
         thousands(ready),
-        thousands(total),
-        parts.join(", ")
-    ))
+        thousands(total)
+    );
+    if fine > 0 {
+        line.push_str(&format!(" Already correctly named: {}.", thousands(fine)));
+    }
+    if !attention.is_empty() {
+        line.push_str(&format!(" Need attention: {}.", attention.join(", ")));
+    }
+    Some(line)
 }
 
 /// Draws the groups, one line each with its button. Returns the id of the
@@ -80,18 +98,31 @@ pub(super) fn show(
     let line = headline(ready, total, groups)?;
     let mut pressed = None;
     ui.label(egui::RichText::new(line).strong());
-    for group in groups {
+    // Games that need attention first; the ones that need nothing last.
+    let (fine, attention): (Vec<&ReasonGroup>, Vec<&ReasonGroup>) =
+        groups.iter().partition(|group| group.needs_nothing);
+    for group in attention.into_iter().chain(fine) {
         ui.horizontal_wrapped(|ui| {
+            let text = if group.needs_nothing {
+                format!(
+                    "Already correctly named: {} (nothing to do)",
+                    thousands(group.count)
+                )
+            } else {
+                format!("{} {}", thousands(group.count), group.sentence)
+            };
             ui.label(
-                egui::RichText::new(format!("{} {}", thousands(group.count), group.sentence))
+                egui::RichText::new(text)
                     .size(theme::METADATA_SIZE)
                     .color(theme::SECONDARY_TEXT),
             );
-            if let Some(button) = &group.action {
-                let response = ui.add_enabled(button.enabled, egui::Button::new(&button.label));
-                if response.clicked() {
-                    pressed = Some(button.id.clone());
-                }
+            if !group.needs_nothing
+                && let Some(button) = &group.action
+                && ui
+                    .add_enabled(button.enabled, egui::Button::new(&button.label))
+                    .clicked()
+            {
+                pressed = Some(button.id.clone());
             }
         });
     }
@@ -112,6 +143,7 @@ mod tests {
             kind: kind.into(),
             count,
             sentence: sentence.into(),
+            needs_nothing: false,
             action: action.map(|(label, enabled)| ReasonButton {
                 label: label.into(),
                 id: format!("do-{kind}"),
@@ -134,15 +166,17 @@ mod tests {
 
     #[test]
     fn the_headline_replaces_a_bare_zero_with_the_reasons() {
+        let mut fine = group("y", 371, "are already named", None);
+        fine.needs_nothing = true;
         let groups = ordered(vec![
             group("x", 1129, "have no verified name", None),
-            group("y", 371, "are already named", None),
+            fine,
             group("z", 212, "already exist under the catalogue name", None),
         ]);
         assert_eq!(
             headline(0, 1714, &groups).as_deref(),
             Some(
-                "0 of 1,714 can be done now: 1,129 have no verified name, 371 are already named, 212 already exist under the catalogue name"
+                "0 of 1,714 can be done now. Already correctly named: 371. Need attention: 1,129 have no verified name, 212 already exist under the catalogue name."
             )
         );
     }
