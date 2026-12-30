@@ -488,15 +488,30 @@ fn a_chosen_folder_row_moves_with_its_library_path_and_undo_restores_it() {
         evidence: "your system choice".into(),
         chosen: true,
     };
-    let previews = preview_folders(&lib.db, std::slice::from_ref(&lib.root), &[candidate]);
+    let find = || {
+        preview_folders(
+            &lib.db,
+            std::slice::from_ref(&lib.root),
+            std::slice::from_ref(&candidate),
+        )
+    };
+    let found = find();
+    let folder_move::FolderPreview::Move(first) = &found[0].1 else {
+        panic!("expected a move");
+    };
+    // A folder that is gone left its scan note at the new place.
+    let sql = rusqlite::Connection::open(lib.db.path()).unwrap();
+    let relative = first.destination.strip_prefix(&lib.root).unwrap();
+    sql.execute("INSERT INTO scan_fingerprints(source_folder_id,relative_path,size_bytes,modified_time_ns,archive_kind,display_name,normalized_name,scanner_version,parser_version,cache_version,updated_at) SELECT id,?1,1,1,'zip','noted','noted','scanner','parser',1,'original' FROM source_folders", [relative.as_os_str().as_encoded_bytes()]).unwrap();
+    let marks = || -> i64 {
+        sql.query_row("SELECT COUNT(*) FROM scan_fingerprints", [], |r| r.get(0))
+            .unwrap()
+    };
+    let previews = find();
     let folder_move::FolderPreview::Move(plan) = &previews[0].1 else {
         panic!("expected a move, got {:?}", previews[0].1);
     };
     assert_eq!(plan.rows.len(), 1);
-    // A folder that is gone left its scan note at the new place.
-    let sql = rusqlite::Connection::open(lib.db.path()).unwrap();
-    let relative = plan.destination.strip_prefix(&lib.root).unwrap();
-    sql.execute("INSERT INTO scan_fingerprints(source_folder_id,relative_path,size_bytes,modified_time_ns,archive_kind,display_name,normalized_name,scanner_version,parser_version,cache_version,updated_at) SELECT id,?1,1,1,'zip','noted','noted','scanner','parser',1,'original' FROM source_folders", [relative.as_os_str().as_encoded_bytes()]).unwrap();
     let mut record = folder_move::apply(plan, lib.db.path(), &lib.journal).unwrap();
     assert!(
         lib.db
@@ -514,7 +529,9 @@ fn a_chosen_folder_row_moves_with_its_library_path_and_undo_restores_it() {
         std::fs::read(record.destination.join("data/RESOURCE.001")).unwrap(),
         b"res"
     );
+    assert_eq!(marks(), 0);
     folder_move::undo(&mut record, &lib.journal).unwrap();
+    assert_eq!(marks(), 1, "Undo puts the dropped note back");
     assert!(
         lib.db
             .find_archive_id_by_absolute_path(&path)

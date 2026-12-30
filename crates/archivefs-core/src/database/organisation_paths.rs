@@ -142,7 +142,19 @@ struct Binding {
     /// rename (and its Undo) then leave the title alone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     keep_title: bool,
+    /// What a scan had noted of a file that is gone, at the new name, where
+    /// the library lists nothing: this move drops it, and its Undo puts it
+    /// back. Absent when there was none, and from older journals.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    left_note: Option<ScanNote>,
 }
+
+/// The columns of a `scan_fingerprints` row, without its place.
+type ScanNote = serde_json::Map<String, serde_json::Value>;
+
+/// Why a move does not drop a note its preview did not see.
+const SCANNED_SINCE: &str = "the library was scanned after this preview was made, so the preview \
+    is out of date. Look again to get a new one";
 
 /// One saved whole-disc check (`disc_members` non-empty, the sheet first)
 /// of a disc set that moves whole, names unchanged (owner decision
@@ -985,6 +997,66 @@ fn archive_ids(
 fn fingerprint(c: &Connection, a: &Association) -> std::result::Result<bool, String> {
     c.query_row("SELECT EXISTS(SELECT 1 FROM scan_fingerprints WHERE source_folder_id=?1 AND relative_path=?2)", params![a.folder, a.relative], |r| r.get(0)).map_err(|e| e.to_string())
 }
+/// What a scan noted of the file at `a`.
+fn scan_note(c: &Connection, a: &Association) -> std::result::Result<Option<ScanNote>, String> {
+    use rusqlite::types::ValueRef;
+    let mut stmt = c
+        .prepare("SELECT * FROM scan_fingerprints WHERE source_folder_id=?1 AND relative_path=?2")
+        .map_err(|e| e.to_string())?;
+    let columns: Vec<String> = stmt.column_names().iter().map(|n| n.to_string()).collect();
+    stmt.query_row(params![a.folder, a.relative], |r| {
+        let mut note = ScanNote::new();
+        for (i, column) in columns.iter().enumerate() {
+            let value = match r.get_ref(i)? {
+                ValueRef::Integer(n) => n.into(),
+                ValueRef::Text(text) => String::from_utf8_lossy(text).into_owned().into(),
+                ValueRef::Null => serde_json::Value::Null,
+                // Its place, which the move itself records.
+                ValueRef::Blob(_) | ValueRef::Real(_) => continue,
+            };
+            if column != "source_folder_id" {
+                note.insert(column.clone(), value);
+            }
+        }
+        Ok(note)
+    })
+    .optional()
+    .map_err(|e| e.to_string())
+}
+
+/// Puts a note a move dropped back at `at`. It only saves a later scan some
+/// reading, so one that no longer fits is left out and never stops an Undo.
+fn put_scan_note_back(c: &Connection, note: &ScanNote, at: &Association) {
+    let put = || -> rusqlite::Result<usize> {
+        let known: Vec<String> = c
+            .prepare("SELECT * FROM scan_fingerprints LIMIT 0")?
+            .column_names()
+            .iter()
+            .filter(|column| note.contains_key(**column))
+            .map(|column| column.to_string())
+            .collect();
+        let mut values: Vec<rusqlite::types::Value> =
+            vec![at.folder.into(), at.relative.clone().into()];
+        values.extend(known.iter().map(|column| {
+            match &note[column] {
+                serde_json::Value::String(text) => text.clone().into(),
+                other => other
+                    .as_i64()
+                    .map_or(rusqlite::types::Value::Null, Into::into),
+            }
+        }));
+        c.execute(
+            &format!(
+                "INSERT OR IGNORE INTO scan_fingerprints(source_folder_id,relative_path{}) VALUES(?,?{})",
+                known.iter().map(|column| format!(",{column}")).collect::<String>(),
+                ",?".repeat(known.len())
+            ),
+            rusqlite::params_from_iter(values),
+        )
+    };
+    let _ = put();
+}
+
 /// Moves what a scan remembers of a file (its size, date and title) with the
 /// file, once the library entry is at `to`. A note already there belongs to a
 /// file that is gone: every caller proved that no library entry held the place
@@ -1207,6 +1279,7 @@ pub(crate) fn bind(
             proofs: carried_proofs(c, ids[0], entry)?,
             disc_sets: disc_set_proofs(c, ids[0], entry, &transaction.entries)?,
             keep_title: false,
+            left_note: scan_note(c, &new)?,
             old,
             new,
             projections,
@@ -1265,6 +1338,7 @@ pub(crate) fn bind_again_with_content(
             binding.disc_sets.clear();
             // A scan since the preview may have noted the file.
             binding.fingerprint = false;
+            binding.left_note = None;
             serde_json::to_value(binding).map_err(|e| e.to_string())
         };
         if without_proofs(&shown)? != without_proofs(&now)? {
@@ -1459,11 +1533,18 @@ impl CatalogueMove {
                 return Err(format!("catalogue {t} path associations changed"));
             }
         }
-        // Scan notes (`scan_fingerprints`) decide nothing here. Whether the
-        // game has one may change with any scan, and one at the free path has
-        // no library entry (checked above): a file that is gone left it.
-        // [`move_scan_note`] settles both in the commit. A file on disk at the
-        // free path is still refused by the move itself.
+        // Whether the game has a scan note of its own decides nothing: it may
+        // get one with any scan. One at the free path has no library entry
+        // (checked above): a file that is gone left it. [`move_scan_note`]
+        // settles both in the commit. A new move drops only the note its
+        // journal holds. A file on disk at the free path is still refused by
+        // the move itself.
+        if !reverse && !recovery {
+            let there = scan_note(&c, free)?;
+            if there.is_some() && there != b.left_note {
+                return Err(SCANNED_SINCE.into());
+            }
+        }
         if already {
             // Recovery found the move's catalogue change already visible.
             // Visible is not durable: a process that died after SQLite
@@ -1569,6 +1650,9 @@ impl CatalogueMove {
             }
             if let Some(exchange) = &self.leftover {
                 leftover::take_place(&self.connection, exchange, to, from)?;
+            }
+            if let (true, Some(note)) = (self.reverse, &b.left_note) {
+                put_scan_note_back(&self.connection, note, from);
             }
             if let Some(change) = &b.platform {
                 self.commit_platform(change, to)?;
@@ -2242,6 +2326,9 @@ pub struct FolderRow {
     old: Association,
     new: Association,
     fingerprint: bool,
+    /// As a file's move: dropped by the move, put back by its Undo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    left_note: Option<ScanNote>,
 }
 
 /// The library rows for a game folder move: rows *at* `source` move with it;
@@ -2282,6 +2369,7 @@ pub(crate) fn folder_rows(
         rows.push(FolderRow {
             archive,
             fingerprint: fingerprint(c, &old)?,
+            left_note: scan_note(c, &new)?,
             old,
             new,
         });
@@ -2330,6 +2418,12 @@ impl FolderCatalogueMove {
             if taken {
                 return Err("another library row already uses the destination path".into());
             }
+            if !reverse {
+                let there = scan_note(c, to)?;
+                if there.is_some() && there != row.left_note {
+                    return Err(SCANNED_SINCE.into());
+                }
+            }
             let file = Path::new(OsStr::from_bytes(&to.absolute))
                 .file_name()
                 .ok_or("destination has no name")?;
@@ -2344,6 +2438,9 @@ impl FolderCatalogueMove {
                 return Err("the library record for this folder changed; nothing was moved".into());
             }
             move_scan_note(c, from, to)?;
+            if let (true, Some(note)) = (reverse, &row.left_note) {
+                put_scan_note_back(c, note, from);
+            }
             for (table, column) in PROJECTIONS {
                 c.execute(
                     &format!("UPDATE {table} SET {column}=?1 WHERE {column}=?2"),

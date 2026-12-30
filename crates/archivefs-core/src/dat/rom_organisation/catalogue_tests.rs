@@ -596,8 +596,30 @@ fn a_scan_note_left_by_a_file_that_is_gone_does_not_block_a_rename_or_its_undo()
         f.undo().unwrap();
         assert_eq!(f.path_id(&f.source), Some(f.id));
         assert!(f.source.exists());
-        assert_eq!(scan_notes(&f), own("incoming/Old.zip"), "noted: {noted}");
+        // The note the rename dropped is back, as it was.
+        let mut back = own("incoming/Old.zip");
+        back.insert(0, ("incoming/New.zip".to_string(), 99));
+        assert_eq!(scan_notes(&f), back, "noted: {noted}");
+        let kept: String = f
+            .sql()
+            .query_row("SELECT display_name||size_bytes||scanner_version||updated_at||(platform IS NULL) FROM scan_fingerprints WHERE modified_time_ns=99", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(kept, "noted1scanneroriginal1");
     }
+}
+
+/// Only a note the rename's journal holds is dropped, so Undo can put it back.
+#[test]
+fn a_scan_note_that_came_after_the_preview_asks_for_a_new_preview() {
+    let mut f = Fixture::new(OrganisationMode::RenameInPlace);
+    note_scan(&f, b"incoming/New.zip", 99);
+    let why = crate::database::organisation_paths::begin(&f.tx.entries[0], false, false)
+        .err()
+        .unwrap();
+    assert!(why.contains("preview is out of date"), "{why}");
+    let _ = f.apply();
+    assert!(f.source.exists() && !f.destination.exists());
+    assert_eq!(scan_notes(&f), [("incoming/New.zip".to_string(), 99)]);
 }
 
 /// A leftover note is only forgotten: a file at the new name is never
