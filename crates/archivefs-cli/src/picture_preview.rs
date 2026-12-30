@@ -72,7 +72,7 @@ pub fn run(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
     let _ = writeln!(
         out,
         "Preview fingerprint: {}",
-        picture_repair::preview_fingerprint(&journal, &operation, &approved)?
+        picture_repair::fingerprint_of(&journal, &operation, &listing)?
     );
     out.push_str(&accounting(&listing.lines));
     out.push_str(&sections(&listing.lines, &listing.probable));

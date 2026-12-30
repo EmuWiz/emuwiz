@@ -132,7 +132,8 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
         let Some(sha256) = checksum(&line.from) else {
             continue;
         };
-        let kept = listing.lines.iter().find_map(|other| {
+        let its_own = listing.lines.iter().filter(|other| other.from == line.from);
+        let kept = its_own.into_iter().find_map(|other| {
             let to = other.to.as_ref()?;
             let copied = matches!(other.action, Action::Copy | Action::AlternativeCopy)
                 || (other.action == Action::Reuse
@@ -141,7 +142,7 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
                             .steps
                             .iter()
                             .any(|made| &made.to == to && made.sha256 == sha256)));
-            (other.from == line.from && copied).then(|| to.clone())
+            copied.then(|| to.clone())
         });
         if let Some(to) = kept {
             freed.insert(line.from.clone());
@@ -540,6 +541,18 @@ pub fn preview_fingerprint(
     approved: &Approved,
 ) -> Result<String, String> {
     Ok(fingerprint(&next_plan(journal_dir, operation, approved)?))
+}
+
+/// [`preview_fingerprint`] from a listing already made: one look, not two.
+pub fn fingerprint_of(
+    journal_dir: &Path,
+    operation: &str,
+    listing: &PictureListing,
+) -> Result<String, String> {
+    Ok(fingerprint(&match saved_plan(journal_dir, operation)? {
+        Some(plan) if !plan.finished => plan,
+        _ => steps_of(operation, listing),
+    }))
 }
 
 /// Whether anything that reads or writes these files is open.
