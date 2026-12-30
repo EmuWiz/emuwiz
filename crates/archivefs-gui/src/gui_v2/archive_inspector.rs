@@ -20,7 +20,6 @@ use archivefs_core::dat::library_identity_summary::{
     PersistedLibraryDatIdentity,
 };
 use archivefs_core::ingestion::ArchiveFormat;
-use archivefs_core::safe_read::TrustedRoots;
 use archivefs_core::{
     InspectorEntry, InspectorEntryClassification, InspectorEntryKind, InspectorReport,
     inspect_archive,
@@ -644,6 +643,41 @@ fn current_exact(
         )
 }
 
+/// What a library link says before anything is read: a link into remote
+/// storage that has not been checked is named as that (reading it would mean
+/// downloading it), never reported as unsupported, refused or damaged. Only
+/// the link itself is looked at; nothing is opened.
+fn library_link_failure(path: &Path, parent: &Path) -> Option<Failure> {
+    use archivefs_core::scan_links::{BrokenLinkCause, LinkResolver};
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return None;
+    }
+    let mut resolver = LinkResolver::live(None);
+    resolver.trust_mount_of(parent);
+    let cause = resolver.resolve(path).err()?;
+    let message = match &cause {
+        BrokenLinkCause::NotChecked { mount } => format!(
+            "This game is a link to remote storage ({}). EmuWiz does not read it to inspect it, because reading remote files means downloading them. Nothing was read.",
+            mount.display()
+        ),
+        BrokenLinkCause::StorageUnavailable { .. } => format!(
+            "The storage this game is linked to is not answering: {}.",
+            cause.label()
+        ),
+        BrokenLinkCause::TargetMissing => {
+            "This game is a link, and what it points at is not there any more.".into()
+        }
+        _ => format!(
+            "This game is a link EmuWiz could not follow: {}.",
+            cause.label()
+        ),
+    };
+    Some(Failure {
+        message,
+        technical: format!("library link not followed: {}", cause.label()),
+    })
+}
+
 fn inspect_sevenz(path: &Path, format: ArchiveFormat) -> Result<ArchiveInspection, Failure> {
     let parent = path
         .parent()
@@ -656,7 +690,13 @@ fn inspect_sevenz(path: &Path, format: ArchiveFormat) -> Result<ArchiveInspectio
                 "could not establish a trusted archive directory: {error}"
             ))
         })?;
-    let trusted = TrustedRoots::from_paths([parent]);
+    // The same read rules as every other place that reads a library game: a
+    // link in the game's own folder may lead where the library policy allows
+    // (never a refused place, never an unchecked remote mount).
+    if let Some(failure) = library_link_failure(path, &parent) {
+        return Err(failure);
+    }
+    let trusted = archivefs_core::scan_links::library_link_roots(path);
     let cancel = AtomicBool::new(false);
     let source = SevenZArchiveSource::open(path, &trusted, ArchiveLimits::default(), &cancel)
         .map_err(|error| sevenz_failure(&error))?;
@@ -1231,6 +1271,28 @@ mod tests {
             media: "Disc".into(),
             platform: "PS1".into(),
         }
+    }
+
+    #[test]
+    fn a_library_link_is_named_as_a_link_and_never_as_unsupported_or_damaged() {
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let real = elsewhere.path().join("game.7z");
+        std::fs::write(&real, b"x").unwrap();
+        let good = dir.path().join("good.7z");
+        let broken = dir.path().join("broken.7z");
+        let plain = dir.path().join("plain.7z");
+        std::os::unix::fs::symlink(&real, &good).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path().join("gone.7z"), &broken).unwrap();
+        std::fs::write(&plain, b"x").unwrap();
+        let parent = dir.path();
+        // A link to a local file elsewhere is followed by the library policy.
+        assert!(library_link_failure(&good, parent).is_none());
+        // A file that is not a link is not this check's business.
+        assert!(library_link_failure(&plain, parent).is_none());
+        let failure = library_link_failure(&broken, parent).expect("a broken link is named");
+        assert!(failure.message.contains("link"), "{}", failure.message);
+        assert!(!failure.message.contains("unsupported") && !failure.message.contains("damaged"));
     }
 
     #[test]
