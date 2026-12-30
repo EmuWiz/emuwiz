@@ -5883,7 +5883,8 @@ mod scummvm_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("game.iso");
         std::fs::write(&path, &image).unwrap();
-        let report = archivefs_core::game_identity::inspect_game_identity(&path);
+        let report =
+            archivefs_core::game_identity::inspect_catalogued_game_identity(&path, Some("Wii"));
         assert_eq!(
             titles::detected_from_report(&report).as_deref(),
             Some("My Title")
