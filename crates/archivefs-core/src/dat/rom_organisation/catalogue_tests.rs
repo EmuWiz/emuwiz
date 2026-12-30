@@ -541,42 +541,122 @@ fn fingerprints_and_owned_audits_follow_identity_but_scan_history_does_not() {
 }
 
 #[test]
-fn unrelated_audit_and_fingerprint_collisions_are_never_rewritten() {
-    for audit in [false, true] {
+fn unrelated_audit_collisions_are_never_rewritten() {
+    let mut f = Fixture::new(OrganisationMode::RenameInPlace);
+    let c = f.sql();
+    c.execute("INSERT INTO dat_set_audit_results(archive_id,archive_path,source_id,game_name,set_state_json,dependency_state_json,audited_at) VALUES(?1,?2,'unrelated','unrelated','{}','{}','original')",params![f.unrelated,f.source.as_os_str().as_encoded_bytes()]).unwrap();
+    let audits = || -> String {
+        c.query_row(
+            "SELECT quote(archive_path)||game_name||audited_at FROM dat_set_audit_results",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    let before = audits();
+    assert!(f.apply().is_err());
+    assert!(f.source.exists());
+    assert!(!f.destination.exists());
+    assert_eq!(before, audits());
+}
+
+/// What a scan noted for a file at `relative` of the fixture's folder.
+fn note_scan(f: &Fixture, relative: &[u8], modified: i64) {
+    f.sql().execute("INSERT INTO scan_fingerprints(source_folder_id,relative_path,size_bytes,modified_time_ns,archive_kind,display_name,normalized_name,scanner_version,parser_version,cache_version,updated_at) SELECT source_folder_id,?2,1,?3,archive_kind,'noted','noted','scanner','parser',1,'original' FROM archives WHERE id=?1",params![f.id,relative,modified]).unwrap();
+}
+/// Every scan note: its place and the date that tells the notes apart.
+fn scan_notes(f: &Fixture) -> Vec<(String, i64)> {
+    let c = f.sql();
+    let mut stmt = c.prepare("SELECT CAST(relative_path AS TEXT),modified_time_ns FROM scan_fingerprints ORDER BY relative_path").unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+/// "catalogue fingerprint path collision": a file that once had the new name
+/// left its scan note there, and no game is listed. That never blocks a rename.
+#[test]
+fn a_scan_note_left_by_a_file_that_is_gone_does_not_block_a_rename_or_its_undo() {
+    for noted in [false, true] {
         let mut f = Fixture::new(OrganisationMode::RenameInPlace);
-        let c = f.sql();
-        if audit {
-            c.execute("INSERT INTO dat_set_audit_results(archive_id,archive_path,source_id,game_name,set_state_json,dependency_state_json,audited_at) VALUES(?1,?2,'unrelated','unrelated','{}','{}','original')",params![f.unrelated,f.source.as_os_str().as_encoded_bytes()]).unwrap();
-        } else {
-            c.execute("INSERT INTO scan_fingerprints(source_folder_id,relative_path,size_bytes,modified_time_ns,archive_kind,display_name,normalized_name,scanner_version,parser_version,cache_version,updated_at) SELECT source_folder_id,?2,1,1,archive_kind,'unrelated','unrelated','scanner','parser',1,'original' FROM archives WHERE id=?1",params![f.id,b"incoming/New.zip".to_vec()]).unwrap();
+        if noted {
+            note_scan(&f, b"incoming/Old.zip", 7);
         }
-        let before: String = c
-            .query_row(
-                if audit {
-                    "SELECT quote(archive_path)||game_name||audited_at FROM dat_set_audit_results"
-                } else {
-                    "SELECT quote(relative_path)||display_name||updated_at FROM scan_fingerprints"
-                },
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert!(f.apply().is_err());
+        note_scan(&f, b"incoming/New.zip", 99);
+        f.plan.entries[0].catalogue_binding = None;
+        prepare_organisation_catalogue(&mut f.plan, &f.db).unwrap();
+        f.tx = build_organisation_transaction(&f.plan, &f.approved, 1).unwrap();
+        f.apply().unwrap();
+        assert_eq!(f.path_id(&f.destination), Some(f.id));
+        let own = |place: &str| Vec::from_iter(noted.then(|| (place.to_string(), 7)));
+        assert_eq!(scan_notes(&f), own("incoming/New.zip"), "noted: {noted}");
+        // The same on the way back: a note at the old name blocks no Undo.
+        note_scan(&f, b"incoming/Old.zip", 98);
+        f.undo().unwrap();
+        assert_eq!(f.path_id(&f.source), Some(f.id));
         assert!(f.source.exists());
-        assert!(!f.destination.exists());
-        let after: String = c
-            .query_row(
-                if audit {
-                    "SELECT quote(archive_path)||game_name||audited_at FROM dat_set_audit_results"
-                } else {
-                    "SELECT quote(relative_path)||display_name||updated_at FROM scan_fingerprints"
-                },
-                [],
-                |r| r.get(0),
-            )
+        // The note the rename dropped is back, as it was.
+        let mut back = own("incoming/Old.zip");
+        back.insert(0, ("incoming/New.zip".to_string(), 99));
+        assert_eq!(scan_notes(&f), back, "noted: {noted}");
+        let kept: String = f
+            .sql()
+            .query_row("SELECT display_name||size_bytes||scanner_version||updated_at||(platform IS NULL) FROM scan_fingerprints WHERE modified_time_ns=99", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(before, after);
+        assert_eq!(kept, "noted1scanneroriginal1");
     }
+}
+
+/// Only a note the rename's journal holds is dropped, so Undo can put it back.
+#[test]
+fn a_scan_note_that_came_after_the_preview_asks_for_a_new_preview() {
+    let mut f = Fixture::new(OrganisationMode::RenameInPlace);
+    note_scan(&f, b"incoming/New.zip", 99);
+    let why = crate::database::organisation_paths::begin(&f.tx.entries[0], false, false)
+        .err()
+        .unwrap();
+    assert!(why.contains("preview is out of date"), "{why}");
+    let _ = f.apply();
+    assert!(f.source.exists() && !f.destination.exists());
+    assert_eq!(scan_notes(&f), [("incoming/New.zip".to_string(), 99)]);
+}
+
+/// A leftover note is only forgotten: a file at the new name is never
+/// replaced, and a refused rename leaves the notes as they were.
+#[test]
+fn a_file_at_the_new_name_still_refuses_when_only_a_scan_note_is_there() {
+    let mut f = Fixture::new(OrganisationMode::RenameInPlace);
+    note_scan(&f, b"incoming/New.zip", 99);
+    std::fs::write(&f.destination, b"another file").unwrap();
+    // Refused as a whole or for this one game: what counts is what is left.
+    let _ = f.apply();
+    assert_eq!(f.path_id(&f.source), Some(f.id));
+    assert!(f.source.exists());
+    assert_eq!(std::fs::read(&f.destination).unwrap(), b"another file");
+    assert_eq!(scan_notes(&f), [("incoming/New.zip".to_string(), 99)]);
+}
+
+/// "stale association": a scan that notes the renamed game for the first time
+/// refuses neither the rename nor, for good, its Undo.
+#[test]
+fn a_scan_that_notes_the_game_in_between_stops_neither_rename_nor_undo() {
+    let mut f = Fixture::new(OrganisationMode::RenameInPlace);
+    note_scan(&f, b"incoming/Old.zip", 7);
+    f.apply().unwrap();
+    assert_eq!(scan_notes(&f), [("incoming/New.zip".to_string(), 7)]);
+    f.sql()
+        .execute("DELETE FROM scan_fingerprints", [])
+        .unwrap();
+    f.undo().unwrap();
+    assert!(f.source.exists());
+
+    let mut f = Fixture::new(OrganisationMode::RenameInPlace);
+    f.apply().unwrap();
+    note_scan(&f, b"incoming/New.zip", 7);
+    f.undo().unwrap();
+    assert!(f.source.exists());
+    assert_eq!(scan_notes(&f), [("incoming/Old.zip".to_string(), 7)]);
 }
 
 /// Organise's catalogue commit is durable across power loss: in the

@@ -185,7 +185,8 @@ impl CatalogueMove {
             )
             .map_err(|e| e.to_string())?;
         if n != 1 {
-            return Err("catalogue check compare-and-swap failed".into());
+            return Err(crate::plain_reason::Refusal::NotSaved
+                .say("catalogue check compare-and-swap failed"));
         }
         Ok(1)
     }

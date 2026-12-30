@@ -9509,6 +9509,9 @@ fn is_collision_reason_recognizes_all_three_real_collision_wordings() {
         "the destination name now exists; it is never overwritten"
     ));
     assert!(is_collision_reason(
+        "this folder already has \"GAME.nes\", and the new name \"Game.nes\" differs from it only in capital letters"
+    ));
+    assert!(is_collision_reason(
         "a sibling whose name differs from the destination only by case now exists"
     ));
     assert!(is_collision_reason(

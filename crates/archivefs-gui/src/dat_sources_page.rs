@@ -16866,17 +16866,10 @@ fn apply_row_tone(state: EntryState) -> widgets::StatusTone {
 /// already-decided [`PreflightFailure::reason`] string, never re-derives or
 /// weakens the refusal itself.
 fn is_collision_reason(reason: &str) -> bool {
-    let lower = reason.to_ascii_lowercase();
-    // Matches exactly the three `PreflightFailure` reasons that name a real
-    // destination collision - `DestinationExists` ("now exists"),
-    // `DestinationCaseCollision` ("only by case"), and `ConflictingBatchTarget`
-    // ("target the same destination", its literal wording). Deliberately
-    // narrow: every other preflight refusal (source vanished, became a
-    // symlink, left the trusted root, a stale generation, …) must keep
-    // counting as an ordinary skip, not a collision.
-    lower.contains("now exists")
-        || lower.contains("only by case")
-        || lower.contains("target the same destination")
+    // Deliberately narrow: every other preflight refusal (source vanished,
+    // became a symlink, left the trusted root, a stale generation, …) must
+    // keep counting as an ordinary skip, not a collision.
+    archivefs_core::dat::rename_apply::preflight::says_name_is_taken(reason)
 }
 
 /// Quick Rename's compact confirmation card - the "simple confirmation"

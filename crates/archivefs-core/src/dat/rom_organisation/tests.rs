@@ -385,6 +385,7 @@ fn existing_destination_is_a_conflict() {
 
 #[test]
 fn case_only_destination_is_a_conflict() {
+    let _insensitive = crate::dat::rename_apply::preflight::ForcedCase::insensitive();
     let dir = tempfile::tempdir().unwrap();
     let master = dir.path().join("roms");
     let source = dir.path().join("library");
@@ -433,6 +434,7 @@ fn a_case_only_rename_does_not_conflict_with_its_own_source() {
 /// A different file that differs only by case is still a conflict.
 #[test]
 fn a_genuine_case_sibling_is_still_a_conflict() {
+    let _insensitive = crate::dat::rename_apply::preflight::ForcedCase::insensitive();
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("psp");
     std::fs::create_dir_all(&folder).unwrap();
@@ -446,6 +448,27 @@ fn a_genuine_case_sibling_is_still_a_conflict() {
     cand.canonical_name = Some("Tetris DX (World).iso".to_string());
     let plan = plan_for(dir.path(), OrganisationMode::RenameInPlace, &[cand], 1);
     assert_eq!(plan.entries[0].status, OrganisationStatus::Conflict);
+}
+
+/// On a case-sensitive drive (ext4) the two names are two files: no conflict.
+#[test]
+fn a_case_sibling_on_a_case_sensitive_drive_is_no_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("psp");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("tetris dx (world).iso"), b"rom").unwrap();
+    std::fs::write(folder.join("TETRIS DX (WORLD).iso"), b"another file").unwrap();
+    if folder.join("TETRIS DX (WORLD).ISO").exists() {
+        return; // the test drive ignores case; nothing to show here
+    }
+    let mut cand = candidate(
+        &folder,
+        "tetris dx (world).iso",
+        resolved("PSP", PlatformIdentitySource::Romm),
+    );
+    cand.canonical_name = Some("Tetris DX (World).iso".to_string());
+    let plan = plan_for(dir.path(), OrganisationMode::RenameInPlace, &[cand], 1);
+    assert_ne!(plan.entries[0].status, OrganisationStatus::Conflict);
 }
 
 #[test]

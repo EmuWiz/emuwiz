@@ -1,7 +1,7 @@
 //! Games that trade names: real files, a disposable library and its journals.
 use super::*;
 use crate::dat::rom_organisation::game_rename::{
-    RetroArchSaveLocations, apply_game_rename_batch, undo_rename_group,
+    RetroArchSaveLocations, apply_game_rename_batch, undo_rename_group, undo_rename_groups,
 };
 use std::collections::BTreeMap;
 
@@ -103,7 +103,11 @@ impl Ring {
             &RetroArchSaveLocations::default(),
             chunk,
             &AtomicBool::new(false),
-            &mut |_| {},
+            Hooks {
+                parent: "apply-test",
+                after_batch: &mut |_| {},
+                progress: &mut |_| {},
+            },
         );
         match applied
             .results
@@ -205,6 +209,45 @@ fn two_games_swap_names_with_one_undo() {
         .db
         .find_archive_id_by_absolute_path(&lib.path("Game [a].nes"));
     assert!(id.unwrap().is_some());
+}
+
+/// Each game's scan note goes round with it, also when a file that is gone
+/// left a note at the free name the swap passes through.
+#[test]
+fn a_swap_and_its_undo_pass_a_left_over_scan_note_at_the_free_name() {
+    let names = ["Game [a].nes", "Game [a2].nes"];
+    let lib = Ring::new(&names);
+    let sql = rusqlite::Connection::open(lib.db.path()).unwrap();
+    let note = |place: &str, mark: i64| {
+        sql.execute("INSERT INTO scan_fingerprints(source_folder_id,relative_path,size_bytes,modified_time_ns,archive_kind,display_name,normalized_name,scanner_version,parser_version,cache_version,updated_at) SELECT id,?1,1,?2,'direct_game_image','noted','noted','scanner','parser',1,'original' FROM source_folders", rusqlite::params![place.as_bytes(), mark]).unwrap();
+    };
+    let notes = || -> Vec<(String, i64)> {
+        let mut stmt = sql.prepare("SELECT CAST(relative_path AS TEXT),modified_time_ns FROM scan_fingerprints ORDER BY modified_time_ns").unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    note("nes/Game [a].nes", 1);
+    note("nes/Game [a2].nes", 2);
+    let (before, noted) = (lib.listing(), notes());
+    let ids = lib.apply(&lib.previews(&names)).unwrap();
+    assert_eq!(
+        notes(),
+        [
+            ("nes/Game [a2].nes".to_string(), 1),
+            ("nes/Game [a].nes".to_string(), 2),
+        ]
+    );
+    let record = crate::dat::rename_apply::read_journal(
+        &crate::dat::rename_apply::journal_path(&lib.journal(), &ids[0]).unwrap(),
+    )
+    .unwrap();
+    let free = record.entries[0].destination_path.file_name().unwrap();
+    note(&format!("nes/{}", free.to_string_lossy()), 3);
+    undo_rename_group(&lib.journal(), &ids[0], &AtomicBool::new(false)).unwrap();
+    assert_eq!(lib.listing(), before);
+    assert_eq!(notes(), noted);
 }
 
 #[test]
@@ -412,7 +455,11 @@ fn a_ring_that_changed_is_left_out_and_the_other_ring_is_renamed() {
         &RetroArchSaveLocations::default(),
         1000,
         &AtomicBool::new(false),
-        &mut |_| {},
+        Hooks {
+            parent: "apply-test",
+            after_batch: &mut |_| {},
+            progress: &mut |_| {},
+        },
     );
     let ok = |name: &str| {
         applied
@@ -531,4 +578,638 @@ fn three_rings_of_three_read_as_nine_games_with_no_temporary_names() {
         netted_for_display(&plain),
         std::borrow::Cow::Borrowed(_)
     ));
+}
+
+#[test]
+fn rings_are_renamed_block_by_block_so_few_files_wait_under_a_temporary_name() {
+    let names = [
+        "A [a].nes",
+        "A [b].nes",
+        "B [a].nes",
+        "B [b].nes",
+        "C [a].nes",
+        "C [b].nes",
+        "D [a].nes",
+        "D [b].nes",
+    ];
+    let lib = Ring::new(&names);
+    let before = lib.listing();
+    let mut previews = Vec::new();
+    for (i, pair) in names.chunks(2).enumerate() {
+        previews.extend(lib.previews_of(pair, &format!("ring-{i}")));
+    }
+    // Two rings to a block: three rounds each. Stopped after the first
+    // round of the second block (4 steps), only that block's two files
+    // wear a temporary name and the first block is finished.
+    CRASH_AFTER.with(|crash| crash.set(Some(4)));
+    let stopped = lib.apply_in_chunks(&previews, 2);
+    CRASH_AFTER.with(|crash| crash.set(None));
+    assert!(stopped.is_err());
+    let middle = lib.listing();
+    assert_eq!(middle.len(), 8, "every file once");
+    let waiting = middle.keys().filter(|n| n.contains("(swapping")).count();
+    assert_eq!(waiting, 2, "{middle:?}");
+    assert_eq!(middle["A [a].nes"], "content of A [b].nes");
+    assert_eq!(middle["B [b].nes"], "content of B [a].nes");
+    let settled = settle(&lib.journal(), false);
+    assert!(matches!(settled[..], [Settled::PutBack(_)]), "{settled:?}");
+    assert_eq!(lib.listing(), before);
+}
+
+#[test]
+fn thousands_of_plain_renames_and_chains_never_get_a_ring_only_real_pairs_do() {
+    let mut wishes = Vec::new();
+    for i in 0..3000 {
+        wishes.push(wish(&format!("p{i}.nes"), &format!("q{i}.nes")));
+    }
+    // A chain that ends on a free name: not a ring.
+    for i in 0..500 {
+        wishes.push(wish(&format!("c{i}.nes"), &format!("c{}.nes", i + 1)));
+    }
+    for i in 0..300 {
+        wishes.push(wish(&format!("s{i} a.nes"), &format!("s{i} b.nes")));
+        wishes.push(wish(&format!("s{i} b.nes"), &format!("s{i} a.nes")));
+    }
+    let found = rings(&wishes);
+    assert_eq!(found.len(), 300);
+    assert!(found.iter().all(|ring| ring.len() == 2));
+    assert_eq!(found.iter().map(Vec::len).sum::<usize>(), 600);
+}
+
+#[test]
+fn a_batch_reads_the_journal_the_batch_before_it_sealed() {
+    let names = ["A [a].nes", "A [b].nes"];
+    let lib = Ring::new(&names);
+    let previews = lib.previews(&names);
+    let seen_before = crate::dat::rom_organisation::run_cache::scoped(|| {
+        crate::dat::rom_organisation::run_cache::journals(&lib.journal())
+            .0
+            .len()
+    });
+    assert_eq!(seen_before, 0);
+    // The first batch alone, as a run stopped after it.
+    CRASH_AFTER.with(|crash| crash.set(Some(1)));
+    let stopped = lib.apply_in_chunks(&previews, 1);
+    CRASH_AFTER.with(|crash| crash.set(None));
+    assert!(stopped.is_err());
+    // The next batch's scope is new: it reads the sealed journal, and a scope
+    // that is still open keeps what it read when it began.
+    let seen_after = crate::dat::rom_organisation::run_cache::scoped(|| {
+        crate::dat::rom_organisation::run_cache::journals(&lib.journal())
+            .0
+            .len()
+    });
+    assert_eq!(seen_after, 1);
+    let held = crate::dat::rom_organisation::run_cache::scoped(|| {
+        let first = crate::dat::rom_organisation::run_cache::journals(&lib.journal())
+            .0
+            .len();
+        let again = crate::dat::rom_organisation::run_cache::journals(&lib.journal())
+            .0
+            .len();
+        (first, again)
+    });
+    assert_eq!(held, (1, 1));
+}
+
+#[test]
+fn a_stop_ends_the_run_after_the_block_under_way_and_undo_puts_that_part_back() {
+    let names = [
+        "A [a].nes",
+        "A [b].nes",
+        "B [a].nes",
+        "B [b].nes",
+        "C [a].nes",
+        "C [b].nes",
+        "D [a].nes",
+        "D [b].nes",
+    ];
+    let lib = Ring::new(&names);
+    let before = lib.listing();
+    let mut previews = Vec::new();
+    for (i, pair) in names.chunks(2).enumerate() {
+        previews.extend(lib.previews_of(pair, &format!("ring-{i}")));
+    }
+    let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+    let stop = AtomicBool::new(false);
+    let mut stages = Vec::new();
+    let applied = apply_rings(
+        &refs,
+        &lib.db,
+        &lib.journal(),
+        &RetroArchSaveLocations::default(),
+        2,
+        &stop,
+        Hooks {
+            parent: "apply-test",
+            after_batch: &mut |_| {},
+            progress: &mut |now| {
+                stages.push((now.step, now.stage, now.games_done));
+                // Stop pressed while the first block is under way.
+                if now.step == 2 {
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            },
+        },
+    );
+    let after = lib.listing();
+    assert!(
+        after.keys().all(|name| !name.contains("(swapping")),
+        "no file waits under a temporary name: {after:?}"
+    );
+    // The first block (two pairs) is done, the rest is untouched.
+    assert_eq!(after["A [a].nes"], "content of A [b].nes");
+    assert_eq!(after["B [a].nes"], "content of B [b].nes");
+    assert_eq!(after["C [a].nes"], "content of C [a].nes");
+    assert_eq!(after["D [b].nes"], "content of D [b].nes");
+    let ok = applied.results.iter().filter(|(_, r)| r.is_ok()).count();
+    let refused: Vec<_> = applied
+        .results
+        .iter()
+        .filter_map(|(_, r)| r.as_ref().err())
+        .collect();
+    assert_eq!((ok, refused.len()), (4, 4));
+    assert!(refused[0].contains("4 of 8"), "{}", refused[0]);
+    assert!(
+        !note_path_exists(&lib),
+        "a stopped run leaves nothing to settle"
+    );
+    assert!(stages.iter().any(|(_, stage, _)| *stage == Stage::Parking));
+    assert!(stages.iter().any(|(_, stage, _)| *stage == Stage::Renaming));
+    assert!(stages.iter().any(|(_, stage, _)| *stage == Stage::Updating));
+    assert_eq!(stages.last().map(|(_, _, done)| *done), Some(2 * 2));
+    // One Undo puts the part done back.
+    undo_rename_group(&lib.journal(), &applied.ids[0], &AtomicBool::new(false)).unwrap();
+    assert_eq!(lib.listing(), before);
+}
+
+#[test]
+fn one_undo_of_an_apply_that_made_a_swap_group_and_a_plain_rename_puts_back_both() {
+    let names = ["A [a].nes", "A [b].nes", "P.nes"];
+    let lib = Ring::new(&names);
+    let before = lib.listing();
+    let swaps = lib.previews(&names[..2]);
+    let mut ids = lib.apply(&swaps).unwrap();
+    // The ordinary rename of the same Apply comes after the swaps.
+    let plain = crate::dat::rom_organisation::game_rename::preview_game_rename(
+        &lib.db,
+        &lib.path("P.nes"),
+        "Q.nes",
+        1,
+        &RetroArchSaveLocations::default(),
+    )
+    .unwrap();
+    let refs = [&plain];
+    let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+    let outcome = apply_game_rename_batch(
+        &refs,
+        &approval,
+        &lib.db,
+        &lib.journal(),
+        &AtomicBool::new(false),
+        &RetroArchSaveLocations::default(),
+    )
+    .unwrap();
+    ids.push(outcome.transaction.transaction_id);
+    assert_ne!(lib.listing(), before);
+    // The page used to undo only the last journal's group and say all was
+    // back. The Undo of the whole Apply puts every group back.
+    let said = undo_rename_groups(&lib.journal(), &ids, &AtomicBool::new(false)).unwrap();
+    assert_eq!(lib.listing(), before, "{said}");
+}
+
+#[test]
+fn history_and_the_page_undo_the_same_whole_apply_from_any_of_its_journals() {
+    let names = ["A [a].nes", "A [b].nes", "P.nes"];
+    for from_swap_part in [true, false] {
+        let lib = Ring::new(&names);
+        let before = lib.listing();
+        let swaps = lib.previews(&names[..2]);
+        let swap_ids = lib.apply(&swaps).unwrap();
+        let plain = crate::dat::rom_organisation::game_rename::preview_game_rename(
+            &lib.db,
+            &lib.path("P.nes"),
+            "Q.nes",
+            1,
+            &RetroArchSaveLocations::default(),
+        )
+        .unwrap();
+        let refs = [&plain];
+        let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+        let group = RenameGroup {
+            id: "apply-test".into(),
+            step: 1,
+            of: 1,
+            games: 1,
+            parent: Some("apply-test".into()),
+        };
+        let outcome = apply_game_rename_batch_in_group(
+            &refs,
+            &approval,
+            &lib.db,
+            &lib.journal(),
+            &AtomicBool::new(false),
+            &RetroArchSaveLocations::default(),
+            Some(&group),
+        )
+        .unwrap();
+        assert_ne!(lib.listing(), before);
+        // One id is enough: History names one entry of the Apply.
+        let one = if from_swap_part {
+            swap_ids[0].clone()
+        } else {
+            outcome.transaction.transaction_id
+        };
+        let said = undo_rename_groups(&lib.journal(), &[one], &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            lib.listing(),
+            before,
+            "from a swap part: {from_swap_part}: {said}"
+        );
+    }
+}
+
+#[test]
+fn the_artwork_of_a_ring_follows_each_step_forward_and_back_whatever_files_hold_the_names() {
+    use crate::dat::rom_organisation::playlist_follow::ring_moves;
+    let names = ["A [a].nes", "A [b].nes"];
+    let lib = Ring::new(&names);
+    let ids = lib.apply(&lib.previews(&names)).unwrap();
+    let journals = crate::dat::rename_apply::journal::list_journals(&lib.journal()).0;
+    // Finished: every step's own move forward, although the files at the
+    // names say otherwise (each name holds the other game's file).
+    let forward: Vec<_> = journals
+        .iter()
+        .map(|journal| ring_moves(journal, &journals).unwrap().0.len())
+        .collect();
+    assert_eq!(forward, vec![1, 1, 1], "{forward:?}");
+    undo_rename_group(&lib.journal(), &ids[0], &AtomicBool::new(false)).unwrap();
+    let journals = crate::dat::rename_apply::journal::list_journals(&lib.journal()).0;
+    // Put back: every step's own move back, not only the one whose new name
+    // is gone (the others' names hold the originals again).
+    let back: Vec<_> = journals
+        .iter()
+        .map(|journal| ring_moves(journal, &journals).unwrap().1.len())
+        .collect();
+    assert_eq!(back, vec![1, 1, 1], "{back:?}");
+}
+
+/// Rings of three and four, a cover and a screenshot each, followed batch by
+/// batch as the page does: every picture must end with its game, and none
+/// may stay under a temporary name (the owner's live run left over a
+/// thousand so).
+#[test]
+fn the_pictures_of_longer_rings_follow_their_games_batch_by_batch() {
+    use crate::dat::rom_organisation::playlist_follow as follow;
+    let rings: [&[&str]; 3] = [
+        &["T [a].nes", "T [a2].nes", "T [a3].nes"],
+        &["U [a].nes", "U [a2].nes", "U [a3].nes", "U [a4].nes"],
+        &["V [a].nes", "V [b].nes"],
+    ];
+    for chunk in [1000, 1, 2] {
+        let names: Vec<&str> = rings.iter().flat_map(|ring| ring.iter().copied()).collect();
+        let lib = Ring::new(&names);
+        for folder in ["covers", "screenshots"] {
+            std::fs::create_dir_all(lib.folder.join(folder)).unwrap();
+            for name in &names {
+                let stem = name.trim_end_matches(".nes");
+                std::fs::write(
+                    lib.folder.join(folder).join(format!("{stem}.png")),
+                    format!("{folder} of {stem}"),
+                )
+                .unwrap();
+            }
+        }
+        let mut previews = Vec::new();
+        for (number, ring) in rings.iter().enumerate() {
+            previews.extend(lib.previews_of(ring, &format!("ring-{number}-{chunk}")));
+        }
+        let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+        let journal = lib.journal();
+        let applied = apply_rings(
+            &refs,
+            &lib.db,
+            &journal,
+            &RetroArchSaveLocations::default(),
+            chunk,
+            &AtomicBool::new(false),
+            Hooks {
+                parent: "pictures-test",
+                after_batch: &mut |id| {
+                    let journals = crate::dat::rename_apply::journal::list_journals(&journal).0;
+                    let moves: BTreeMap<PathBuf, PathBuf> = journals
+                        .iter()
+                        .filter(|journal| journal.transaction_id == id)
+                        .flat_map(follow::applied_moves)
+                        .collect();
+                    follow::follow_in_home_stage(
+                        follow::FollowStage::Artwork,
+                        None,
+                        &journal,
+                        &[id],
+                        follow::FollowKind::Follow,
+                        &moves,
+                    );
+                },
+                progress: &mut |_| {},
+            },
+        );
+        assert!(
+            applied.results.iter().all(|(_, result)| result.is_ok()),
+            "{:?}",
+            applied.results
+        );
+        for folder in ["covers", "screenshots"] {
+            let mut found = BTreeMap::new();
+            for entry in std::fs::read_dir(lib.folder.join(folder))
+                .unwrap()
+                .flatten()
+            {
+                found.insert(
+                    entry.file_name().to_string_lossy().into_owned(),
+                    std::fs::read_to_string(entry.path()).unwrap(),
+                );
+            }
+            // Each ring: the game that held a name before now holds the next
+            // one's, so the picture of name i is now named for name i + 1.
+            let mut want = BTreeMap::new();
+            for ring in rings {
+                for (i, name) in ring.iter().enumerate() {
+                    let next = ring[(i + 1) % ring.len()].trim_end_matches(".nes");
+                    want.insert(
+                        format!("{next}.png"),
+                        format!("{folder} of {}", name.trim_end_matches(".nes")),
+                    );
+                }
+            }
+            assert_eq!(found, want, "chunk {chunk}, {folder}");
+        }
+    }
+}
+
+/// One title in two formats (the same name as .nes and as .sfc) with one
+/// picture between them, each file in a ring of its own: the picture must not
+/// be left under a temporary name, whatever is done with it.
+#[test]
+fn a_picture_shared_by_two_formats_of_a_title_is_never_left_under_a_temporary_name() {
+    use crate::dat::rom_organisation::playlist_follow as follow;
+    let rings: [&[&str]; 2] = [
+        &["Game [a].nes", "Game [a2].nes"],
+        &["Game [a].sfc", "Game [a3].sfc"],
+    ];
+    let names: Vec<&str> = rings.iter().flat_map(|ring| ring.iter().copied()).collect();
+    let lib = Ring::new(&names);
+    std::fs::create_dir_all(lib.folder.join("covers")).unwrap();
+    for stem in ["Game [a]", "Game [a2]", "Game [a3]"] {
+        std::fs::write(
+            lib.folder.join("covers").join(format!("{stem}.png")),
+            format!("cover of {stem}"),
+        )
+        .unwrap();
+    }
+    let mut previews = Vec::new();
+    for (number, ring) in rings.iter().enumerate() {
+        previews.extend(lib.previews_of(ring, &format!("shared-{number}")));
+    }
+    let hold = PictureHold::of(&previews, &[]);
+    assert!(!hold.is_empty());
+    let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+    let journal = lib.journal();
+    let applied = apply_rings(
+        &refs,
+        &lib.db,
+        &journal,
+        &RetroArchSaveLocations::default(),
+        1000,
+        &AtomicBool::new(false),
+        Hooks {
+            parent: "shared-test",
+            after_batch: &mut |id| {
+                let journals = crate::dat::rename_apply::journal::list_journals(&journal).0;
+                let moves: BTreeMap<PathBuf, PathBuf> = journals
+                    .iter()
+                    .filter(|journal| journal.transaction_id == id)
+                    .flat_map(follow::applied_moves)
+                    .filter(|(from, to)| !hold.holds(from, to))
+                    .collect();
+                follow::follow_in_home_stage(
+                    follow::FollowStage::Artwork,
+                    None,
+                    &journal,
+                    &[id],
+                    follow::FollowKind::Follow,
+                    &moves,
+                );
+            },
+            progress: &mut |_| {},
+        },
+    );
+    assert!(applied.results.iter().all(|(_, result)| result.is_ok()));
+    let left: Vec<String> = std::fs::read_dir(lib.folder.join("covers"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains("(swapping"))
+        .collect();
+    assert!(left.is_empty(), "left under a temporary name: {left:?}");
+    // Left exactly where they were, for the person to choose.
+    for stem in ["Game [a]", "Game [a2]", "Game [a3]"] {
+        let cover = lib.folder.join("covers").join(format!("{stem}.png"));
+        assert_eq!(
+            std::fs::read_to_string(&cover).unwrap(),
+            format!("cover of {stem}")
+        );
+    }
+}
+
+/// The two formats in two different rings, or one of them not renamed at all,
+/// or an ordinary rename of the same Apply: the stem is shared all the same.
+#[test]
+fn a_stem_shared_with_a_game_outside_the_ring_holds_the_ring() {
+    let ring = ["Game [a].nes", "Game [a2].nes"];
+    // A game of the same title in another format, not renamed.
+    let lib = Ring::new(&["Game [a].nes", "Game [a2].nes", "Game [a].sfc", "Lone.nes"]);
+    let previews = lib.previews(&ring);
+    let hold = PictureHold::of(&previews, &[]);
+    assert!(!hold.is_empty(), "{:?}", hold.titles());
+    assert!(hold.holds(&lib.path("Game [a].nes"), &lib.path("Game [a2].nes")));
+    // Its own saves are not another game.
+    let lib = Ring::new(&["Game [a].nes", "Game [a2].nes"]);
+    std::fs::write(lib.path("Game [a].srm"), "save").unwrap();
+    let previews = lib.previews(&ring);
+    assert!(PictureHold::of(&previews, &[]).is_empty());
+    // Another game of that stem renamed in the same Apply (any kind).
+    let lib = Ring::new(&[
+        "Game [a].nes",
+        "Game [a2].nes",
+        "Game [a].sfc",
+        "Game [a3].sfc",
+    ]);
+    let tzx = lib.previews_of(&ring, "ring-tzx");
+    let z80 = lib.previews_of(&["Game [a].sfc", "Game [a3].sfc"], "ring-z80");
+    assert!(!PictureHold::of(&tzx, &z80).is_empty());
+    assert!(
+        !PictureHold::of(&tzx, &[]).is_empty(),
+        "or found in the folder"
+    );
+}
+
+/// The listing of where the pictures of a finished ring lie, read only: a
+/// ring whose pictures were all followed lists nothing to move, and one whose
+/// cover was left under a temporary name lists it with its place.
+#[test]
+fn the_picture_listing_names_a_cover_left_under_a_temporary_name() {
+    use crate::dat::rom_organisation::picture_listing::list_pictures;
+    let names = ["Game [a].nes", "Game [a2].nes"];
+    let lib = Ring::new(&names);
+    std::fs::create_dir_all(lib.folder.join("covers")).unwrap();
+    for stem in ["Game [a]", "Game [a2]"] {
+        std::fs::write(
+            lib.folder.join("covers").join(format!("{stem}.png")),
+            format!("cover of {stem}"),
+        )
+        .unwrap();
+    }
+    let previews = lib.previews(&names);
+    let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+    let journal = lib.journal();
+    // Games only: no picture follows at all, as if every follow was held.
+    let applied = apply_rings(
+        &refs,
+        &lib.db,
+        &journal,
+        &RetroArchSaveLocations::default(),
+        1000,
+        &AtomicBool::new(false),
+        Hooks {
+            parent: "listing-test",
+            after_batch: &mut |_| {},
+            progress: &mut |_| {},
+        },
+    );
+    assert!(applied.results.iter().all(|(_, result)| result.is_ok()));
+    let listing = list_pictures(&journal, "listing-test");
+    let covers = lib.folder.join("covers");
+    assert_eq!(listing.moves.len(), 2, "{listing:?}");
+    assert!(
+        listing
+            .moves
+            .contains(&(covers.join("Game [a].png"), covers.join("Game [a2].png")))
+    );
+    assert!(
+        listing
+            .moves
+            .contains(&(covers.join("Game [a2].png"), covers.join("Game [a].png")))
+    );
+    // Nothing was written.
+    assert!(covers.join("Game [a].png").exists());
+    assert!(
+        listing.blocked.is_empty(),
+        "each place is freed by the other"
+    );
+}
+
+/// A picture shared by two formats: copied for each, never over a different
+/// file, and kept while another game file carries its stem.
+#[test]
+fn the_picture_listing_proposes_copies_for_a_shared_picture_and_keeps_both_when_unsure() {
+    use crate::dat::rom_organisation::picture_listing::{Action, Evidence, list_pictures};
+    let lib = Ring::new(&[
+        "Game [a].nes",
+        "Game [a2].nes",
+        "Game [a].sfc",
+        "Game [a3].sfc",
+    ]);
+    let covers = lib.folder.join("covers");
+    std::fs::create_dir_all(&covers).unwrap();
+    std::fs::write(covers.join("Game [a].png"), "shared").unwrap();
+    std::fs::write(covers.join("Game [a2].png"), "different").unwrap();
+    let mut previews = lib.previews_of(&["Game [a].nes", "Game [a2].nes"], "tzx-ring");
+    previews.extend(lib.previews_of(&["Game [a].sfc", "Game [a3].sfc"], "z80-ring"));
+    let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+    let applied = apply_rings(
+        &refs,
+        &lib.db,
+        &lib.journal(),
+        &RetroArchSaveLocations::default(),
+        1000,
+        &AtomicBool::new(false),
+        Hooks {
+            parent: "shared-listing",
+            after_batch: &mut |_| {},
+            progress: &mut |_| {},
+        },
+    );
+    assert!(applied.results.iter().all(|(_, result)| result.is_ok()));
+    let listing = list_pictures(&lib.journal(), "shared-listing");
+    let line = |action: Action, to: &str| {
+        listing.lines.iter().any(|line| {
+            line.action == action
+                && line.from == covers.join("Game [a].png")
+                && line.to.as_ref() == Some(&covers.join(to))
+                && line.evidence == Evidence::Inferred
+        })
+    };
+    assert!(line(Action::Copy, "Game [a3].png"), "{listing:?}");
+    assert!(line(Action::Conflict, "Game [a2].png"), "{listing:?}");
+    // The stem is still carried by a game file after the rename.
+    assert!(
+        listing
+            .lines
+            .iter()
+            .any(|line| line.action == Action::Retain && line.from == covers.join("Game [a].png"))
+    );
+    assert!(
+        listing
+            .lines
+            .iter()
+            .all(|line| line.action != Action::Remove)
+    );
+    // Nothing was written.
+    assert_eq!(
+        std::fs::read_to_string(covers.join("Game [a2].png")).unwrap(),
+        "different"
+    );
+}
+
+/// Pending artwork of a ring that finished: every step waits, and the count
+/// said is the games once each, not the games times the steps.
+#[test]
+fn pending_updates_of_a_ring_count_each_game_once() {
+    use crate::dat::rom_organisation::follow_waiting::{Waiting, note, waiting_words};
+    use crate::dat::rom_organisation::playlist_follow::mark_follow_pending;
+    let names = ["A [a].nes", "A [a2].nes", "A [a3].nes"];
+    let lib = Ring::new(&names);
+    let ids = lib.apply(&lib.previews(&names)).unwrap();
+    let journal = lib.journal();
+    let every: BTreeMap<PathBuf, PathBuf> = BTreeMap::from([
+        (lib.path("A [a].nes"), lib.path("A [a2].nes")),
+        (lib.path("A [a2].nes"), lib.path("A [a3].nes")),
+        (lib.path("A [a3].nes"), lib.path("A [a].nes")),
+    ]);
+    for id in &ids {
+        mark_follow_pending(&journal, id);
+        note(&journal, id, &Waiting::EsDeOpen, &every);
+    }
+    let said = waiting_words(&journal);
+    assert!(said.contains("3 renamed files"), "{said}");
+}
+
+/// A ring leaves no waiting mark of its own making: the old name of one game is
+/// the new name of another, which a rewritten list names too.
+#[test]
+fn a_finished_ring_is_not_kept_waiting_by_the_names_it_traded() {
+    use crate::dat::rom_organisation::playlist_follow::finish_follows;
+    let names = ["A [a].nes", "A [a2].nes", "A [a3].nes"];
+    let lib = Ring::new(&names);
+    let ids = lib.apply(&lib.previews(&names)).unwrap();
+    let journal = lib.journal();
+    for id in &ids {
+        crate::dat::rom_organisation::playlist_follow::mark_follow_pending(&journal, id);
+    }
+    let _ = finish_follows(None, &journal, None);
+    assert_eq!(
+        crate::dat::rom_organisation::playlist_follow::pending_follow_count(&journal),
+        0
+    );
 }

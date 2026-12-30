@@ -928,6 +928,7 @@ fn destination_parent_changed_is_rejected() {
 
 #[test]
 fn a_case_fold_sibling_appearing_after_approval_is_rejected() {
+    let _insensitive = crate::dat::rename_apply::preflight::ForcedCase::insensitive();
     let dir = tempfile::tempdir().unwrap();
     let roms = dir.path().join("roms");
     std::fs::create_dir_all(&roms).unwrap();

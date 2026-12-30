@@ -651,6 +651,7 @@ pub fn settle_and_check(
             // until now.
             of: last_part + 1,
             games: total,
+            parent: None,
         };
         // Also one that another page settled: its artwork and lists may still
         // be owed.
