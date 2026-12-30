@@ -400,7 +400,7 @@ fn still_a_pair(
 /// contents, as the library was at `version` ([`Database::data_version`]).
 struct OneCopy {
     version: i64,
-    holders: HashMap<i64, HashSet<i64>>,
+    holders: HashMap<i64, one_copy::Holders>,
 }
 
 /// Looks for a second copy again inside the transaction: the look before it
@@ -454,7 +454,7 @@ fn still_one_copy(
             let stored = hashes.remove(&id).unwrap_or_default();
             if olds.contains(&id) {
                 let was = size.and_then(|size| read.at_old_place(&path, size));
-                old_hashes.push((id, one_copy::with_romm(stored, was)));
+                old_hashes.push((id, size, one_copy::with_romm(stored, was)));
             } else if is_present {
                 present.push((id, path, size, stored));
             }
@@ -469,7 +469,11 @@ fn still_one_copy(
     let only_the_twin = |pair: &CombinePair| {
         holders
             .and_then(|holders| holders.get(&pair.old))
-            .is_some_and(|ids| ids.len() == 1 && ids.contains(&pair.twin))
+            .is_some_and(|held| {
+                held.same.len() == 1
+                    && held.same.contains(&pair.twin)
+                    && !(held.unread && pair.basis == Basis::SameContentsByRomm)
+            })
     };
     Ok(chunk
         .iter()

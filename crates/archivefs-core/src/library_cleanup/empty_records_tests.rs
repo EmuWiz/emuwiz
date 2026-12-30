@@ -371,22 +371,33 @@ fn everything_at_once_has_one_backup_and_one_undo() {
     let mut lib = library();
     let folder = lib.root.join("identity/romm/earlier-checksums");
     fs::create_dir_all(&folder).unwrap();
-    let read = |place: &str| {
+    let read = |place: &str, number: usize| {
+        let name = format!("game {number}.zip");
         serde_json::json!({
-            "path": lib.root.join("games").join(place).join("game 0.zip"),
-            "size_bytes": 6, "sha1": "1".repeat(40)
+            "path": lib.root.join("games").join(place).join(name),
+            "size_bytes": 6, "sha1": (number + 1).to_string().repeat(40)
         })
     };
+    let read = [
+        ("old", 0),
+        ("new", 0),
+        ("new", 1),
+        ("new", 2),
+        ("new", 3),
+        ("new", 5),
+    ]
+    .map(|(place, number)| read(place, number));
     fs::write(
         folder.join("import-1-0.json"),
         serde_json::json!({
             "format_version": 1, "imported_at_unix_seconds": 1,
-            "checksums": [read("old"), read("new")]
+            "checksums": read
         })
         .to_string(),
     )
     .unwrap();
-    let list = lib.look();
+    let mut list = lib.look();
+    list.use_romm = true;
     // `before` was taken out of the settings; it is not chosen here.
     let chosen = BTreeSet::from([lib.root.join("games")]);
     let totals = list.everything(false, &chosen);

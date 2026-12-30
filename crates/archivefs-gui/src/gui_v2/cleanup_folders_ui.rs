@@ -71,6 +71,9 @@ struct State {
     /// Files of RomM checksums the person added.
     added_checksums: usize,
     look_again: bool,
+    /// The person chose to use RomM checksums just now: the next look starts
+    /// with them on. Every other look starts with them off.
+    romm_chosen: bool,
 }
 
 thread_local! {
@@ -99,6 +102,7 @@ impl State {
             empty_records: BTreeSet::new(),
             added_checksums: 0,
             look_again: false,
+            romm_chosen: false,
         }
     }
 }
@@ -157,6 +161,12 @@ fn start(
 /// Looks at the records and, for empty folders, in the folders games left.
 fn look(state: &mut State, ctx: &egui::Context) {
     look_with(state, ctx, false);
+}
+
+/// Keeps the checksums of the preview; the person just chose to use them.
+fn use_chosen_checksums(state: &mut State, ctx: &egui::Context) {
+    state.romm_chosen = true;
+    use_checksums(state, ctx);
 }
 
 /// Looks at the records and through every library folder for empty ones.
@@ -409,6 +419,25 @@ fn everything_card(ui: &mut egui::Ui, totals: &backend::EverythingTotals, empty:
     });
 }
 
+/// The moves only an earlier RomM import shows: with their own count, and
+/// left alone unless ticked.
+fn romm_choice(ui: &mut egui::Ui, found: usize, chosen: &mut bool) {
+    if found == 0 {
+        return;
+    }
+    ui.checkbox(
+        chosen,
+        format!(
+            "Also combine {} found by checksums from an earlier RomM import (optional)",
+            plural(found, "moved game", "moved games")
+        ),
+    );
+    ui.weak(
+        "For each, the old file is gone and only one file here has the same contents. \
+         Your game details are not overwritten.",
+    );
+}
+
 /// "Clean Up Everything (n)…". True when it is asked for.
 fn everything_button(ui: &mut egui::Ui, totals: &backend::EverythingTotals) -> bool {
     let n = totals.records() + totals.empty_folders;
@@ -483,6 +512,12 @@ pub(super) fn everything_lines(totals: &backend::EverythingTotals) -> Vec<String
         lines.push(format!(
             "Could be removed if you tick their folder below: {}",
             totals.waiting
+        ));
+    }
+    if totals.romm_waiting > 0 {
+        lines.push(format!(
+            "Could be combined if you tick the RomM checksums below: {}",
+            totals.romm_waiting
         ));
     }
     let proven: Vec<String> = [
@@ -586,7 +621,8 @@ fn poll(state: &mut State) {
                 state.look_again = true;
             }
             Msg::Progress(progress) => state.progress = Some(progress),
-            Msg::Listed(Ok(list)) => {
+            Msg::Listed(Ok(mut list)) => {
+                list.use_romm = std::mem::take(&mut state.romm_chosen);
                 state.chosen = match &state.focus {
                     Some(folder) => list
                         .rows
@@ -685,6 +721,7 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
         let mut action: Option<fn(&mut State, &egui::Context)> = None;
         let mut next: Option<Stage> = None;
         let mut undo_receipt: Option<PathBuf> = None;
+        let mut use_romm = state.list.as_ref().is_some_and(|list| list.use_romm);
         let escape = super::cleanup_window::show(
             ctx,
             "clean-up-folders",
@@ -708,6 +745,7 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         &list.everything(state.everything_empty, &state.empty_records),
                         &mut state.everything_empty,
                     );
+                    romm_choice(ui, list.romm_moves(), &mut use_romm);
                     ui.add_space(6.0);
                     super::cleanup_empty_records_ui::card(
                         ui,
@@ -838,6 +876,7 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         ));
                     }
                     ui.add_space(6.0);
+                    romm_choice(ui, list.romm_moves(), &mut use_romm);
                     super::cleanup_empty_records_ui::card(
                         ui,
                         &list.empty_records,
@@ -999,7 +1038,7 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                             .add_enabled(preview.resolves > 0, egui::Button::new("Use them"))
                             .clicked()
                         {
-                            action = Some(use_checksums);
+                            action = Some(use_chosen_checksums);
                         }
                         if ui.button("Back").clicked() {
                             next = Some(Stage::List);
@@ -1031,6 +1070,9 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
             }
             state.job = None;
             close = true;
+        }
+        if let Some(list) = state.list.as_mut() {
+            list.use_romm = use_romm;
         }
         if let Some(stage) = next {
             state.stage = stage;

@@ -96,8 +96,15 @@ impl Library {
     fn look(&mut self) -> (FolderList, EverythingTotals) {
         scan_and_persist(&mut self.db, &self.config, "again").unwrap();
         let cancel = AtomicBool::new(false);
-        let list =
+        let mut list =
             folder_list(&self.db, &PathGate::new(), &self.places(), &cancel, &|_| {}).unwrap();
+        // Nothing is combined by RomM's checksums unless the person chose it.
+        let unasked = list.everything(false, &BTreeSet::new());
+        assert_eq!(
+            (unasked.combine, unasked.romm_waiting),
+            (0, list.romm_moves())
+        );
+        list.use_romm = true;
         let totals = list.everything(false, &BTreeSet::new());
         (list, totals)
     }
@@ -222,7 +229,7 @@ fn without_a_recorded_drive_the_same_contents_are_no_move() {
         .unwrap();
     let cancel = AtomicBool::new(false);
     let list = folder_list(&lib.db, &PathGate::new(), &lib.places(), &cancel, &|_| {}).unwrap();
-    assert_eq!(list.everything(false, &BTreeSet::new()).combine, 0);
+    assert_eq!(list.romm_moves(), 0);
 }
 
 /// A file the person points to: counted first, kept only when asked, taken out
@@ -291,4 +298,61 @@ fn a_saved_romm_import_can_be_added() {
     assert!(!fs::read_to_string(kept).unwrap().contains("A Title"));
     fs::write(&file, import("igdb")).unwrap();
     assert!(romm_import::preview(&lib.db, &gate, &file, &cancel, &|_| {}).is_err());
+}
+
+/// Off unless chosen: no clean-up combines by RomM's checksums by itself.
+#[test]
+fn romm_checksums_combine_nothing_unless_chosen() {
+    use crate::library_cleanup::folders::reconcile_proven_moves_after_scan;
+    use crate::library_cleanup::{CleanupGroup, preview_cleanup};
+    let mut lib = library();
+    lib.moved_to(&["renamed.zip"]);
+    lib.romm_read(&[("old/game.zip", GAME), ("new/renamed.zip", GAME)]);
+    let mut list = lib.look().0;
+    list.use_romm = false;
+    assert_eq!(list.romm_moves(), 1);
+    let totals = list.everything(false, &BTreeSet::new());
+    assert_eq!(
+        (totals.combine, totals.romm_waiting, totals.stays),
+        (0, 1, 1)
+    );
+    let offered: usize = list.empty_records.groups.iter().map(|g| g.count()).sum();
+    assert_eq!(offered, 0, "nor is its record offered for removal");
+    let (before, places, cancel) = (lib.records(), lib.places(), AtomicBool::new(false));
+    let gate = PathGate::new();
+    let none = BTreeSet::new();
+    let refused = clean_up_everything(
+        &mut lib.db,
+        &gate,
+        &places,
+        &list,
+        &none,
+        false,
+        &mut |_| {},
+        &cancel,
+    );
+    assert!(refused.is_err());
+    let plan = preview_cleanup(&lib.db, &gate, CleanupGroup::RelocatedClear, &cancel).unwrap();
+    assert_eq!(plan.counts.combine, 0);
+    let last: i64 = lib
+        .db
+        .connection_for_tests()
+        .query_row("SELECT MAX(id) FROM scan_runs", [], |row| row.get(0))
+        .unwrap();
+    for scan in 1..=last {
+        let done =
+            reconcile_proven_moves_after_scan(&mut lib.db, &gate, &places, scan, &cancel).unwrap();
+        assert!(done.is_none(), "nor by itself after a scan");
+    }
+    assert_eq!(lib.records(), before);
+}
+
+/// A present file of that size without a checksum may be a second copy.
+#[test]
+fn a_file_of_the_same_size_that_was_never_read_keeps_a_match_from_being_a_move() {
+    let mut lib = library();
+    lib.moved_to(&["renamed.zip", "never read.zip"]);
+    lib.romm_read(&[("old/game.zip", GAME), ("new/renamed.zip", GAME)]);
+    let totals = lib.look().1;
+    assert_eq!((totals.combine, totals.copies), (0, 0));
 }
