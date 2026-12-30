@@ -11,7 +11,9 @@
 //! again does nothing, and Undo puts every file back. Rename journals are
 //! only read.
 
-use super::picture_listing::{Action, Approved, PictureListing, list_pictures_approving};
+use super::picture_listing::{
+    Action, Approved, PictureListing, digest_of, list_pictures_approving,
+};
 use crate::dat::rename_apply::noclobber::rename_noreplace;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -101,7 +103,7 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
         ..RepairPlan::default()
     };
     let step = |kind, from: &Path, to: PathBuf| {
-        checksum(from).map(|sha256| Step {
+        digest_of(from).map(|sha256| Step {
             kind,
             from: from.to_path_buf(),
             to,
@@ -129,7 +131,7 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
         if line.action != Action::GiveWay {
             continue;
         }
-        let Some(sha256) = checksum(&line.from) else {
+        let Some(sha256) = digest_of(&line.from) else {
             continue;
         };
         let its_own = listing.lines.iter().filter(|other| other.from == line.from);
@@ -137,7 +139,7 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
             let to = other.to.as_ref()?;
             let copied = matches!(other.action, Action::Copy | Action::AlternativeCopy)
                 || (other.action == Action::Reuse
-                    && (checksum(to).as_ref() == Some(&sha256)
+                    && (digest_of(to).as_ref() == Some(&sha256)
                         || plan
                             .steps
                             .iter()
@@ -169,7 +171,7 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
             if !free {
                 return true;
             }
-            if let Some(sha256) = checksum(original) {
+            if let Some(sha256) = digest_of(original) {
                 plan.steps.push(Step {
                     kind: StepKind::Move,
                     from: at.clone(),
@@ -209,7 +211,7 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
     for (original, at, to) in waiting {
         // One stepped aside and then stuck goes back to its own name.
         if at != original
-            && let Some(sha256) = checksum(&original)
+            && let Some(sha256) = digest_of(&original)
         {
             plan.steps.push(Step {
                 kind: StepKind::Move,
@@ -227,7 +229,7 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
             && let Some(to) = &line.to
             && (taken.contains(to)
                 || plan.steps.iter().any(|made| &made.to == to)
-                || checksum(to).is_some_and(|sum| Some(sum) == checksum(&line.from)))
+                || digest_of(to).is_some_and(|sum| Some(sum) == digest_of(&line.from)))
         {
             plan.steps.extend(
                 step(StepKind::GiveWay, &line.from, to.clone()).map(|mut gives| {

@@ -413,6 +413,9 @@ pub fn list_pictures_approving(
         }
     }
     one_claim_each(&mut out);
+    // What a follow record wrote is that game's own picture.
+    let own: BTreeSet<PathBuf> = recorded.iter().map(|(_, to, _)| to.clone()).collect();
+    let displaced = displace(&mut out, &own, |at| written_before(at, began));
     hold_probable(&mut out, &mut given_up, approved);
     // A renamed game may now carry that stem and bring its own picture: the
     // shared original, copied for all who had it, makes way for it.
@@ -455,7 +458,7 @@ pub fn list_pictures_approving(
         }
     }
     out.moves.retain(|one| !blocked.contains(one));
-    keep_both(&mut out);
+    keep_both(&mut out, &own, &displaced);
     retire_parked(&mut out);
     out
 }
@@ -481,6 +484,43 @@ fn retire_parked(out: &mut PictureListing) {
         if line.action == Action::Retain && parked && served.get(&line.from) == Some(&true) {
             line.action = Action::GiveWay;
             line.evidence = Evidence::Proven;
+        }
+    }
+}
+
+/// A picture holding a name that a proven one belongs at, when the journals
+/// show whose it is: it sat under the former name of another renamed game
+/// since before the rename and nothing put it there. Its own way to that
+/// game is then proven too, and so on along the chain.
+fn displace(
+    out: &mut PictureListing,
+    own: &BTreeSet<PathBuf>,
+    older: impl Fn(&Path) -> bool,
+) -> BTreeSet<PathBuf> {
+    let mut displaced = BTreeSet::new();
+    loop {
+        let wanted: BTreeSet<PathBuf> = out
+            .lines
+            .iter()
+            .filter(|line| line.evidence == Evidence::Proven)
+            .filter(|line| matches!(line.action, Action::Move | Action::Copy | Action::Conflict))
+            .filter_map(|line| line.to.clone())
+            .collect();
+        let mut found = false;
+        for line in &mut out.lines {
+            if line.evidence == Evidence::Inferred
+                && matches!(line.action, Action::Move | Action::Copy)
+                && wanted.contains(&line.from)
+                && !own.contains(&line.from)
+                && older(&line.from)
+            {
+                line.evidence = Evidence::Proven;
+                displaced.insert(line.from.clone());
+                found = true;
+            }
+        }
+        if !found {
+            return displaced;
         }
     }
 }
@@ -530,7 +570,7 @@ fn hold_probable(out: &mut PictureListing, given_up: &mut BTreeSet<PathBuf>, app
 
 /// Every picture refused its name is kept beside it under an alternative one:
 /// the same bytes are never kept twice, and nothing is overwritten.
-fn keep_both(out: &mut PictureListing) {
+fn keep_both(out: &mut PictureListing, own: &BTreeSet<PathBuf>, displaced: &BTreeSet<PathBuf>) {
     let mut planned: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     let mut occupied = BTreeSet::new();
     for line in &mut out.lines {
@@ -544,6 +584,12 @@ fn keep_both(out: &mut PictureListing) {
         let moving = out.refused_moves.contains(&(line.from.clone(), to.clone()));
         if std::fs::symlink_metadata(&to).is_ok() {
             occupied.insert(to.clone());
+            // Whose the picture there is, is not established: both stay as
+            // they are. A picture that must leave another game's name is
+            // still moved out of the way.
+            if !own.contains(&to) && !displaced.contains(&line.from) {
+                continue;
+            }
         }
         let (Some(stem), Some(kind)) = (stem(&to), to.extension()) else {
             continue;
@@ -679,11 +725,45 @@ fn written_before(path: &Path, unix_seconds: u64) -> bool {
         .is_some_and(|since| since.as_secs() < unix_seconds)
 }
 
-/// Whether two files hold the same bytes (read only).
+type Seen = (PathBuf, u64, Option<std::time::SystemTime>);
+
+thread_local! {
+    static DIGESTS: std::cell::RefCell<std::collections::HashMap<Seen, String>> =
+        std::cell::RefCell::default();
+    static BYTES_READ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The bytes of picture and manual content this thread has read.
+#[must_use]
+pub fn bytes_read() -> u64 {
+    BYTES_READ.with(std::cell::Cell::get)
+}
+
+/// The checksum of a file, read once while its size and time stay the same.
+/// For looking only: a change to a file is always preceded by a fresh read.
+pub(super) fn digest_of(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let meta = std::fs::metadata(path).ok()?;
+    let key = (path.to_path_buf(), meta.len(), meta.modified().ok());
+    if let Some(found) = DIGESTS.with(|seen| seen.borrow().get(&key).cloned()) {
+        return Some(found);
+    }
+    let bytes = std::fs::read(path).ok()?;
+    BYTES_READ.with(|read| read.set(read.get() + bytes.len() as u64));
+    let digest: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    DIGESTS.with(|seen| seen.borrow_mut().insert(key, digest.clone()));
+    Some(digest)
+}
+
+/// Whether two files hold the same bytes (read only). Different sizes settle
+/// it without reading either.
 fn same_bytes(a: &Path, b: &Path) -> bool {
     match (std::fs::metadata(a), std::fs::metadata(b)) {
         (Ok(x), Ok(y)) if x.len() == y.len() => {
-            matches!((std::fs::read(a), std::fs::read(b)), (Ok(x), Ok(y)) if x == y)
+            digest_of(a).is_some_and(|one| digest_of(b) == Some(one))
         }
         _ => false,
     }
@@ -758,7 +838,7 @@ mod claim_tests {
             });
             out.refused_moves.insert((path(from), path("x.png")));
         }
-        keep_both(&mut out);
+        keep_both(&mut out, &[path("x.png")].into(), &BTreeSet::new());
         let beside = path("x (alternative).png");
         assert_eq!(out.occupied, 1);
         assert_eq!(out.alternatives, [(path("x.png"), beside.clone())]);
@@ -801,5 +881,38 @@ mod approval_tests {
         let ticked = Approved::Folders([PathBuf::from("/s/covers")].into());
         hold_probable(&mut out, &mut given_up, &ticked);
         assert_eq!((out.moves.len(), out.probable.len()), (2, 0));
+    }
+}
+
+#[cfg(test)]
+mod displace_tests {
+    use super::*;
+
+    #[test]
+    fn another_games_picture_at_a_proven_name_gets_its_own_proven_way_on() {
+        let mut out = PictureListing::default();
+        for (from, to, evidence) in [
+            ("parked", "one", Evidence::Proven),
+            ("one", "two", Evidence::Inferred),
+            ("two", "three", Evidence::Inferred),
+            ("elsewhere", "four", Evidence::Inferred),
+        ] {
+            out.lines.push(Line {
+                action: Action::Move,
+                from: from.into(),
+                to: Some(to.into()),
+                evidence,
+            });
+        }
+        let displaced = displace(&mut out, &BTreeSet::new(), |_| true);
+        assert_eq!(displaced, ["one", "two"].map(PathBuf::from).into());
+        assert_eq!(out.lines[3].evidence, Evidence::Inferred);
+        out.lines[1].evidence = Evidence::Inferred;
+        let own = [PathBuf::from("one")].into();
+        assert!(
+            displace(&mut out, &own, |_| true)
+                .iter()
+                .all(|at| at != Path::new("one"))
+        );
     }
 }

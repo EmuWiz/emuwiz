@@ -2,7 +2,7 @@
 //! which games traded names lie, and where they belong. Read only: it opens
 //! no database, takes no lock and writes, renames and fetches nothing.
 use archivefs_core::dat::rom_organisation::picture_listing::{
-    Action, Approved, DEFAULT_PICTURE_RULE, Evidence, Line, list_pictures_approving,
+    Action, Approved, DEFAULT_PICTURE_RULE, Evidence, Line, bytes_read, list_pictures_approving,
 };
 use archivefs_core::dat::rom_organisation::picture_repair;
 use std::collections::{BTreeMap, BTreeSet};
@@ -73,6 +73,11 @@ pub fn run(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
         out,
         "Preview fingerprint: {}",
         picture_repair::fingerprint_of(&journal, &operation, &listing)?
+    );
+    let _ = writeln!(
+        out,
+        "Read {} MB of pictures and manuals.",
+        bytes_read() / 1_000_000
     );
     out.push_str(&accounting(&listing.lines));
     out.push_str(&sections(&listing.lines, &listing.probable));
