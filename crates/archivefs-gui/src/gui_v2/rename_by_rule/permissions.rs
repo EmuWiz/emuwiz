@@ -59,10 +59,12 @@ fn moves_of(state: &RuleState) -> BTreeMap<PathBuf, PathBuf> {
 
 /// The waiting count and what they wait for, read now (on a worker).
 fn waiting_now(journal: &std::path::Path) -> (usize, String) {
-    (
+    let found = (
         follow::pending_follow_count(journal),
         follow_waiting::waiting_words(journal),
-    )
+    );
+    follow_waiting::set_cached_waiting(found.0, &found.1);
+    found
 }
 
 impl PermissionCheck {

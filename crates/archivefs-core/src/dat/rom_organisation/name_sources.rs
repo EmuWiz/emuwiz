@@ -393,6 +393,83 @@ pub struct PreviewControl {
     pub marks: std::sync::Mutex<HashMap<std::path::PathBuf, u64>>,
 }
 
+/// Where an Apply is, for every place that shows it (the Rename page, the
+/// Activity card): read from the same counters, worded once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameProgress {
+    /// Games that trade names are being renamed now.
+    pub active: bool,
+    /// What is being done; `None` when not `active`.
+    pub stage: Option<super::swap_groups::Stage>,
+    pub step: usize,
+    pub of: usize,
+    pub games_done: usize,
+    /// Games in all; 0 while it is not known (show no bar then).
+    pub games_total: usize,
+    /// One sentence for the person, with a time left once it can be measured.
+    pub words: String,
+}
+
+impl PreviewControl {
+    /// The progress of the games that trade names, read now. `games_total`
+    /// is the games of the Apply.
+    #[must_use]
+    pub fn snapshot(&self, games_total: usize) -> RenameProgress {
+        use super::swap_groups::Stage;
+        use std::sync::atomic::Ordering::Relaxed;
+        let (stage, what) = match self.phase.load(Relaxed) {
+            1 => (
+                Stage::Preparing,
+                "Preparing the next games (reading the library, folders and saves)",
+            ),
+            2 => (Stage::Parking, "Moving games to free temporary names"),
+            3 => (Stage::Renaming, "Giving the games their new names"),
+            4 => (Stage::Updating, "Updating the library, lists and artwork"),
+            _ => {
+                return RenameProgress {
+                    active: false,
+                    stage: None,
+                    step: 0,
+                    of: 0,
+                    games_done: 0,
+                    games_total,
+                    words: String::new(),
+                };
+            }
+        };
+        let step = self.step.load(Relaxed);
+        let of = self.steps.load(Relaxed);
+        let games_done = self.renamed_now.load(Relaxed);
+        let left = self
+            .swaps_began
+            .get()
+            .map(std::time::Instant::elapsed)
+            .filter(|spent| games_done > 0 && games_total > games_done && spent.as_secs() >= 10)
+            .map(|spent| {
+                let seconds =
+                    spent.as_secs_f64() * (games_total - games_done) as f64 / games_done as f64;
+                if seconds < 90.0 {
+                    "about a minute left".to_string()
+                } else {
+                    format!("about {} minutes left", (seconds / 60.0).round() as u64)
+                }
+            });
+        let words = match left {
+            Some(left) => format!("{what}: step {step} of {of}, {left}."),
+            None => format!("{what}: step {step} of {of}."),
+        };
+        RenameProgress {
+            active: true,
+            stage: Some(stage),
+            step,
+            of,
+            games_done,
+            games_total,
+            words,
+        }
+    }
+}
+
 /// Why a game read in place from a collection archive is not renamed.
 pub const IN_COLLECTION_ARCHIVE: &str =
     "Inside a collection archive that EmuWiz keeps read-only, so its file name can't be changed";

@@ -165,6 +165,28 @@ pub fn due(journal_dir: &Path, starting: bool) -> Vec<String> {
         .collect()
 }
 
+/// The last waiting count and words a worker found, for any place that shows
+/// them (the status bar, the Activity page) without reading a journal.
+static CACHED: std::sync::Mutex<(usize, String)> = std::sync::Mutex::new((0, String::new()));
+
+/// Stores what a worker found. Called only by the worker that looked.
+pub fn set_cached_waiting(pending: usize, words: &str) {
+    let mut cached = CACHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *cached = (pending, words.to_string());
+}
+
+/// The waiting renames and what they wait for as last found; `(0, "")` until
+/// a worker has looked. Reads nothing from disk.
+#[must_use]
+pub fn cached_waiting() -> (usize, String) {
+    CACHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 /// What is waiting and why, one sentence for each reason. Empty when nothing
 /// waits.
 pub fn waiting_words(journal_dir: &Path) -> String {
