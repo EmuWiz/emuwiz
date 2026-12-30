@@ -1945,6 +1945,7 @@ mod tests {
                 step: step + 1,
                 of: steps,
                 games: files,
+                parent: None,
             });
             let started = std::time::Instant::now();
             let id = apply_by_rule_in_group(

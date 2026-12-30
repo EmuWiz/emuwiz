@@ -2671,6 +2671,7 @@ fn three_step_bulk(lib: &mut Lib) -> Vec<(String, Vec<u8>)> {
             step: step + 1,
             of: 3,
             games: 3,
+            parent: None,
         };
         apply_by_rule_in_group(
             batch,
@@ -2848,6 +2849,7 @@ fn a_cancelled_bulk_rename_keeps_its_applied_batches_undoable_after_restart() {
         step: 1,
         of: 3,
         games: 3,
+        parent: None,
     };
     apply_by_rule_in_group(
         &previews[..1],
@@ -3119,6 +3121,7 @@ fn one_missing_file_does_not_hold_back_the_rest_of_its_batch() {
         step: 1,
         of: 2,
         games: 6,
+        parent: None,
     };
     let id = apply_by_rule_in_group(
         &previews,
@@ -4284,6 +4287,7 @@ fn two_games_in_one_step(lib: &mut Lib, group: Option<&str>) -> String {
         step: 1,
         of: 1,
         games: 2,
+        parent: None,
     });
     apply_by_rule_in_group(
         &previews,

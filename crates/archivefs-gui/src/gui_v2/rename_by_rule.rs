@@ -216,19 +216,20 @@ pub(super) fn apply_steps(
         .into_iter()
         .partition(|preview| preview.swap.is_some());
     if previews.is_empty() {
-        let _running = match archivefs_core::dat::rename_apply::mark_transaction_live(
-            journal,
-            &new_request_id(),
-        ) {
-            Ok(guard) => guard,
-            Err(why) => {
-                return swaps
-                    .iter()
-                    .map(|preview| (preview.source.clone(), Err(format!("{PART_STOPPED}{why}"))))
-                    .collect();
-            }
-        };
-        let earlier = apply_swaps(db, &swaps, chunk, journal, saves, control);
+        let operation = new_request_id();
+        let _running =
+            match archivefs_core::dat::rename_apply::mark_transaction_live(journal, &operation) {
+                Ok(guard) => guard,
+                Err(why) => {
+                    return swaps
+                        .iter()
+                        .map(|preview| {
+                            (preview.source.clone(), Err(format!("{PART_STOPPED}{why}")))
+                        })
+                        .collect();
+                }
+            };
+        let earlier = apply_swaps(db, &swaps, chunk, journal, saves, control, &operation);
         if let Some(line) = earlier.lines.first() {
             let _ = followed.set(line.clone());
         }
@@ -253,11 +254,12 @@ pub(super) fn apply_steps(
             Ok(guard) => guard,
             Err(why) => return refused(why),
         };
-    let earlier = apply_swaps(db, &swaps, chunk, journal, saves, control);
+    let earlier = apply_swaps(db, &swaps, chunk, journal, saves, control, &request.id);
     let run = Run {
         id: request.id,
         parts_before: 0,
         games: previews.len(),
+        with_swaps: !swaps.is_empty(),
     };
     apply_parts(
         db, previews, &run, chunk, journal, saves, control, followed, earlier,
@@ -283,6 +285,7 @@ fn apply_swaps(
     journal: &std::path::Path,
     saves: &archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations,
     control: &PreviewControl,
+    parent: &str,
 ) -> Earlier {
     use archivefs_core::dat::rom_organisation::playlist_follow as follow;
     if swaps.is_empty() {
@@ -299,6 +302,7 @@ fn apply_swaps(
         chunk,
         &control.cancel,
         archivefs_core::dat::rom_organisation::swap_groups::Hooks {
+            parent,
             after_batch: &mut |id| {
                 if let Some(line) = follow_renamed(journal, &[id], follow::FollowStage::Artwork) {
                     lines.push(line);
@@ -351,6 +355,9 @@ struct Run {
     parts_before: usize,
     /// Games in the whole request.
     games: usize,
+    /// Set when games that trade names were renamed in the same Apply: the
+    /// parts then name the operation, so one Undo covers both.
+    with_swaps: bool,
 }
 
 /// The parts of one run, new or taken up again. The caller holds the request.
@@ -427,6 +434,7 @@ fn apply_parts(
             step: run.parts_before + step + 1,
             of: run.parts_before + steps,
             games: run.games,
+            parent: run.with_swaps.then(|| run.id.clone()),
         };
         let sources: std::collections::HashSet<std::path::PathBuf> =
             batch.iter().map(|preview| preview.source.clone()).collect();

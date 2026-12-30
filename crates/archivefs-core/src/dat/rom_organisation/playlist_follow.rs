@@ -2515,6 +2515,7 @@ mod list_backup_tests {
             step: n,
             of: 3,
             games: 3,
+            parent: None,
         };
         entry.unknown.insert(
             super::super::game_rename::RENAME_GROUP_KEY.into(),

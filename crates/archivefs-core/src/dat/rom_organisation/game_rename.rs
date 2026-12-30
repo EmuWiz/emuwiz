@@ -2754,6 +2754,20 @@ pub struct RenameGroup {
     pub of: usize,
     /// Games in the whole bulk rename.
     pub games: usize,
+    /// The one Apply this group belongs to, when it made more than one group
+    /// (the games that trade names are a group of their own). Absent in
+    /// journals written before and in an Apply that made one group, whose own
+    /// id then names the operation. An older reader ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+}
+
+impl RenameGroup {
+    /// The operation (one Apply) this group is part of.
+    #[must_use]
+    pub fn operation(&self) -> &str {
+        self.parent.as_deref().unwrap_or(&self.id)
+    }
 }
 
 /// Journal marker holding the [`RenameGroup`] on every entry of a step.
@@ -2769,7 +2783,7 @@ pub fn rename_group_of(transaction: &RenameTransaction) -> Option<RenameGroup> {
         .unknown
         .get(RENAME_GROUP_KEY)
         .and_then(|value| serde_json::from_value::<RenameGroup>(value.clone()).ok())
-        .filter(|group| group.of > 1)
+        .filter(|group| group.of > 1 || group.parent.is_some())
 }
 
 /// [`apply_game_rename_batch`] stamping the step's group on its journal.
@@ -3672,46 +3686,86 @@ pub fn undo_rename_group(
     undo_rename_group_with_held(journal_dir, transaction_id, cancel).0
 }
 
-/// Undoes everything one Apply of a page did: `ids` are the journals it made,
-/// in the order they were made. An Apply can make more than one group (the
-/// games that trade names are one, the ordinary renames another), and each
-/// group's Undo puts back only its own steps, so every distinct group gets
-/// its Undo, the one made last first. Says truthfully what was and was not
-/// put back.
+/// Undoes everything one Apply did, from any journal of it: the page's Undo
+/// and History's Undo are this one function, so their scope is the same.
+/// An Apply can make more than one group (the games that trade names are one,
+/// the ordinary renames another); every group the Apply made is undone, the
+/// one made last first, and each of its parts last step first. Says truthfully
+/// what was and was not put back: "all back" only when every group said so.
 pub fn undo_rename_groups(
     journal_dir: &Path,
     ids: &[String],
     cancel: &AtomicBool,
 ) -> Result<String, String> {
     let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
-    let mut seen = std::collections::HashSet::new();
-    let mut picks: Vec<&String> = Vec::new();
-    for id in ids.iter().rev() {
-        let group = journals
-            .iter()
-            .find(|journal| journal.transaction_id == *id)
-            .and_then(rename_group_of)
-            .map_or_else(|| id.clone(), |group| group.id);
-        if seen.insert(group) {
-            picks.push(id);
+    let operation_of = |journal: &RenameTransaction| -> String {
+        rename_group_of(journal).map_or_else(
+            || journal.transaction_id.clone(),
+            |group| group.operation().to_string(),
+        )
+    };
+    let wanted: std::collections::HashSet<String> = ids
+        .iter()
+        .map(|id| {
+            journals
+                .iter()
+                .find(|journal| journal.transaction_id == *id)
+                .map_or_else(|| id.clone(), &operation_of)
+        })
+        .collect();
+    // One journal to name each group: its last step; groups newest first.
+    let mut groups = std::collections::BTreeMap::new();
+    for journal in &journals {
+        if !wanted.contains(&operation_of(journal)) {
+            continue;
+        }
+        let (key, step) = match rename_group_of(journal) {
+            Some(group) => (group.id, group.step),
+            None => (journal.transaction_id.clone(), 1),
+        };
+        let order = (journal.created_at_unix, journal.transaction_id.clone());
+        let entry = groups
+            .entry(key.clone())
+            .or_insert((step, order.clone(), 0));
+        entry.2 += 1;
+        if (step, &order) > (entry.0, &entry.1) {
+            entry.0 = step;
+            entry.1 = order.clone();
         }
     }
+    let mut picks: Vec<(u64, String)> =
+        groups.values().map(|(_, order, _)| order.clone()).collect();
+    // Only ids the caller named that are not in History any more are kept as
+    // they were asked for.
+    for id in ids {
+        if !journals.iter().any(|journal| journal.transaction_id == *id) {
+            picks.push((0_u64, id.clone()));
+        }
+    }
+    picks.sort();
+    picks.reverse();
     let (mut said, mut failed) = (Vec::new(), Vec::new());
-    for id in picks {
+    for (_, id) in &picks {
         match undo_rename_group(journal_dir, id, cancel) {
             Ok(words) => said.push(words),
             Err(words) => failed.push(words),
         }
     }
     if failed.is_empty() {
+        if said.len() > 1 && said.iter().all(|words| words.starts_with("Undone: all")) {
+            let parts: usize = groups.values().map(|(_, _, parts)| parts).sum();
+            return Ok(format!(
+                "Undone: all {parts} parts of this rename, in {} groups, are back as they were.",
+                picks.len()
+            ));
+        }
         Ok(said.join(" "))
     } else if said.is_empty() {
         Err(failed.join(" "))
     } else {
         Err(format!(
-            "{} {}",
-            failed.join(" "),
-            "Part of this rename was put back and part was not: look in History for what is left."
+            "{} Part of this rename was put back and part was not: look in History for what is left.",
+            failed.join(" ")
         ))
     }
 }

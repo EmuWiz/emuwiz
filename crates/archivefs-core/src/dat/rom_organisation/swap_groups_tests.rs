@@ -104,6 +104,7 @@ impl Ring {
             chunk,
             &AtomicBool::new(false),
             Hooks {
+                parent: "apply-test",
                 after_batch: &mut |_| {},
                 progress: &mut |_| {},
             },
@@ -416,6 +417,7 @@ fn a_ring_that_changed_is_left_out_and_the_other_ring_is_renamed() {
         1000,
         &AtomicBool::new(false),
         Hooks {
+            parent: "apply-test",
             after_batch: &mut |_| {},
             progress: &mut |_| {},
         },
@@ -660,6 +662,7 @@ fn a_stop_ends_the_run_after_the_block_under_way_and_undo_puts_that_part_back() 
         2,
         &stop,
         Hooks {
+            parent: "apply-test",
             after_batch: &mut |_| {},
             progress: &mut |now| {
                 stages.push((now.step, now.stage, now.games_done));
@@ -734,4 +737,55 @@ fn one_undo_of_an_apply_that_made_a_swap_group_and_a_plain_rename_puts_back_both
     // back. The Undo of the whole Apply puts every group back.
     let said = undo_rename_groups(&lib.journal(), &ids, &AtomicBool::new(false)).unwrap();
     assert_eq!(lib.listing(), before, "{said}");
+}
+
+#[test]
+fn history_and_the_page_undo_the_same_whole_apply_from_any_of_its_journals() {
+    let names = ["A [a].nes", "A [b].nes", "P.nes"];
+    for from_swap_part in [true, false] {
+        let lib = Ring::new(&names);
+        let before = lib.listing();
+        let swaps = lib.previews(&names[..2]);
+        let swap_ids = lib.apply(&swaps).unwrap();
+        let plain = crate::dat::rom_organisation::game_rename::preview_game_rename(
+            &lib.db,
+            &lib.path("P.nes"),
+            "Q.nes",
+            1,
+            &RetroArchSaveLocations::default(),
+        )
+        .unwrap();
+        let refs = [&plain];
+        let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
+        let group = RenameGroup {
+            id: "apply-test".into(),
+            step: 1,
+            of: 1,
+            games: 1,
+            parent: Some("apply-test".into()),
+        };
+        let outcome = apply_game_rename_batch_in_group(
+            &refs,
+            &approval,
+            &lib.db,
+            &lib.journal(),
+            &AtomicBool::new(false),
+            &RetroArchSaveLocations::default(),
+            Some(&group),
+        )
+        .unwrap();
+        assert_ne!(lib.listing(), before);
+        // One id is enough: History names one entry of the Apply.
+        let one = if from_swap_part {
+            swap_ids[0].clone()
+        } else {
+            outcome.transaction.transaction_id
+        };
+        let said = undo_rename_groups(&lib.journal(), &[one], &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            lib.listing(),
+            before,
+            "from a swap part: {from_swap_part}: {said}"
+        );
+    }
 }

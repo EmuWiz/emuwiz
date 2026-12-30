@@ -286,6 +286,9 @@ pub struct Progress {
 
 /// What a run tells its caller as it goes.
 pub struct Hooks<'a> {
+    /// The Apply this run is part of: every group of the run names it, so
+    /// History shows one operation and one Undo covers it.
+    pub parent: &'a str,
     /// Told each journal's id as soon as its batch is made.
     pub after_batch: &'a mut dyn FnMut(&str),
     /// Told the stage of each step (see [`Progress`]).
@@ -318,6 +321,7 @@ pub fn apply_rings(
     hooks: Hooks<'_>,
 ) -> Applied {
     let Hooks {
+        parent,
         after_batch,
         progress,
     } = hooks;
@@ -486,6 +490,7 @@ pub fn apply_rings(
                     step: number + 1,
                     of: total,
                     games: games_total,
+                    parent: Some(parent.to_string()),
                 },
                 &mut |applying| {
                     let stage = match (applying, parking) {
