@@ -2600,16 +2600,10 @@ mod put_right_by_hand {
         for part in [
             format!("missing entry (id {left})"),
             set.new.display().to_string(),
+            "Choose another name or folder".into(),
         ] {
             assert!(later.contains(&part), "{part} not in {later}");
         }
-        let reason = crate::plain_reason::Reason::read(&later);
-        assert!(
-            reason
-                .actions
-                .contains(&crate::plain_reason::ReasonAction::ChooseAnotherName),
-            "{reason:?}"
-        );
         assert!(begin(&entry, true, true).is_err(), "not recorded");
         entry.unknown.insert(EXCHANGE_KEY.into(), record);
         // What a person saves for that entry meanwhile never blocks recovery.
