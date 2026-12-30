@@ -73,6 +73,7 @@ mod get_artwork;
 #[cfg(test)]
 mod glyph_coverage_tests;
 mod graphics_page;
+mod grouped_reasons;
 mod guidance;
 mod hackhash;
 mod hasheous_check;
