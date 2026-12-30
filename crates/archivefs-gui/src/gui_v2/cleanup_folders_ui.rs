@@ -446,7 +446,7 @@ fn everything_button(ui: &mut egui::Ui, totals: &backend::EverythingTotals) -> b
     })
     .inner
     .on_hover_text(
-        "Combines proven moves and removes old records with nothing on them. One backup, one History entry and one Undo. No game file is deleted.",
+        "Combines the records of proven moves and removes old records with nothing on them. One backup, one History entry and one Undo. No game file is deleted or moved.",
     )
     .clicked()
 }
@@ -499,7 +499,7 @@ pub(super) fn everything_lines(totals: &backend::EverythingTotals) -> Vec<String
             totals.combine
         ),
         format!(
-            "Remove old records with nothing on them: {}. Their files are gone.",
+            "Remove old records with nothing on them: {}. Their files were already gone.",
             totals.retire
         ),
         format!(
@@ -510,7 +510,7 @@ pub(super) fn everything_lines(totals: &backend::EverythingTotals) -> Vec<String
     ];
     if totals.waiting > 0 {
         lines.push(format!(
-            "Could be removed if you tick their folder below: {}",
+            "Records that could be removed too, if you tick their folder below: {}",
             totals.waiting
         ));
     }
@@ -705,7 +705,17 @@ fn plural(count: usize, one: &str, many: &str) -> String {
     }
 }
 
-const NO_FILES: &str = "No game files are deleted: only EmuWiz's own library records change, after one backup, and empty folders with nothing at all in them are removed. One Undo in History puts everything back.";
+/// Said first on the list and on both pages that ask, before any count.
+const NO_FILES: &str =
+    "No game file is deleted or moved. Only EmuWiz's own records of your games change.";
+const BACK_AGAIN: &str =
+    "EmuWiz makes one backup first, and one Undo in History puts everything back.";
+
+fn no_files(ui: &mut egui::Ui) {
+    ui.strong(NO_FILES);
+    ui.weak(BACK_AGAIN);
+    ui.add_space(4.0);
+}
 
 /// Draws the window. True when the library should be read again.
 pub(super) fn show(ctx: &egui::Context) -> bool {
@@ -740,6 +750,7 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                     let Some(list) = state.list.as_ref() else {
                         return;
                     };
+                    no_files(ui);
                     everything_card(
                         ui,
                         &list.everything(state.everything_empty, &state.empty_records),
@@ -805,7 +816,7 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         "Clean up {}?",
                         plural(t.folders, "folder", "folders")
                     ));
-                    ui.add_space(4.0);
+                    no_files(ui);
                     if t.combine > 0 {
                         ui.label(format!(
                             "• {} combined with the record of their new place (shown by EmuWiz's rename history or the same checksum). Their identity, details, collections and system choice go with them.",
@@ -814,7 +825,7 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                     }
                     if t.retire > 0 {
                         ui.label(format!(
-                            "• {} removed from the library: their files are gone from where they were.",
+                            "• {} removed from the library: their files were already gone from where they were.",
                             plural(t.retire, "old record is", "old records are")
                         ));
                     }
@@ -856,8 +867,6 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                                 });
                             });
                     }
-                    ui.add_space(6.0);
-                    ui.strong(NO_FILES);
                 }
                 Stage::ConfirmEverything => {
                     let Some(list) = state.list.as_ref() else {
@@ -865,13 +874,13 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                     };
                     let t = list.everything(state.everything_empty, &state.empty_records);
                     ui.strong("Clean Up Everything?");
-                    ui.add_space(4.0);
+                    no_files(ui);
                     for line in everything_lines(&t) {
                         ui.label(line);
                     }
                     if state.everything_empty {
                         ui.label(format!(
-                            "Remove from disk: {}. They hold no file of any kind.",
+                            "Also remove {} from disk. They hold no file of any kind.",
                             plural(t.empty_folders, "empty folder", "empty folders")
                         ));
                     }
@@ -882,8 +891,6 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         &list.empty_records,
                         &mut state.empty_records,
                     );
-                    ui.add_space(6.0);
-                    ui.strong(NO_FILES);
                 }
                 Stage::Working => {
                     ui.horizontal(|ui| {
@@ -1182,10 +1189,16 @@ fn draw_list(ui: &mut egui::Ui, list: &FolderList, chosen: &mut BTreeSet<String>
                         ui.label(line);
                         let mut what = Vec::new();
                         if row.combine_count() > 0 {
-                            what.push(format!("{} to combine", row.combine_count()));
+                            what.push(format!(
+                                "{} to combine",
+                                plural(row.combine_count(), "record", "records")
+                            ));
                         }
                         if row.retire_count() > 0 {
-                            what.push(format!("{} to remove", row.retire_count()));
+                            what.push(format!(
+                                "{} to remove",
+                                plural(row.retire_count(), "record", "records")
+                            ));
                         }
                         if row.retired_possible_moves > 0 {
                             what.push(format!(
@@ -1247,12 +1260,12 @@ pub(super) fn history_rows(ui: &mut egui::Ui, runs: &[FolderCleanupRun]) {
                 )
             } else {
                 format!(
-                    "{}: folder clean-up of {}: {} combined, {} removed, {} empty folders removed",
+                    "{}: folder clean-up of {}: {} combined, {} removed, {} removed",
                     run.created_at,
                     plural(run.folders, "folder", "folders"),
-                    run.combined,
-                    run.retired,
-                    run.empty_folders
+                    plural(run.combined, "moved game", "moved games"),
+                    plural(run.retired, "record", "records"),
+                    plural(run.empty_folders, "empty folder", "empty folders")
                 )
             };
             if run.stopped.is_some() {
@@ -1372,6 +1385,106 @@ mod everything_tests {
         );
     }
 
+    /// The texts `show` draws in a window of this height, with their place.
+    fn drawn(stage: Stage, list: FolderList, height: f32) -> Vec<(String, egui::Rect)> {
+        reset();
+        with_state(|state| {
+            state.stage = stage;
+            state.list = Some(list);
+            state.everything_empty = true;
+        });
+        let ctx = egui::Context::default();
+        let mut output = egui::FullOutput::default();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, height),
+                )),
+                ..Default::default()
+            };
+            output = ctx.run(input, |ctx| {
+                show(ctx);
+            });
+        }
+        reset();
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.text().to_owned(),
+                    text.galley
+                        .rect
+                        .translate(text.pos.to_vec2())
+                        .intersect(shape.clip_rect),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Owner, r11: removing EmuWiz's records is never taken for deleting
+    /// game files.
+    #[test]
+    fn every_page_says_first_that_no_game_file_is_deleted_or_moved() {
+        let list = || {
+            let mut list = FolderList::default();
+            list.empty_records.only_trace = 3;
+            list
+        };
+        for (name, stage) in [
+            ("list", (|| Stage::List) as fn() -> Stage),
+            ("folders", || Stage::Confirm),
+            ("everything", || Stage::ConfirmEverything),
+        ] {
+            let small = drawn(stage(), list(), 720.0);
+            let (_, place) = small
+                .iter()
+                .find(|(text, _)| text == NO_FILES)
+                .unwrap_or_else(|| panic!("{name}: {small:?}"));
+            assert!(place.height() > 5.0, "{name}: seen without scrolling");
+            for (text, at) in &small {
+                let first = !text.to_lowercase().contains("remove") || at.top() > place.top();
+                assert!(first, "{name}: {text}");
+            }
+            let all = drawn(stage(), list(), 4000.0);
+            for (text, _) in &all {
+                removes_records(text);
+            }
+            if name != "folders" {
+                assert!(
+                    all.iter()
+                        .any(|(text, _)| text.contains("Remove old records"))
+                );
+            }
+        }
+    }
+
+    /// Whatever is removed is a record, or a folder with nothing in it.
+    fn removes_records(text: &str) {
+        let lower = text.to_lowercase();
+        assert!(
+            !lower.contains("remove") || lower.contains("record") || lower.contains("empty folder"),
+            "{text}"
+        );
+        assert!(!lower.contains("delete") || text == NO_FILES, "{text}");
+    }
+
+    #[test]
+    fn every_line_with_counts_names_records_as_what_is_removed() {
+        let lines = everything_lines(&backend::EverythingTotals {
+            retire: 5,
+            waiting: 4,
+            stays: 4,
+            ..Default::default()
+        });
+        assert!(lines.iter().any(|line| line.contains("already gone")));
+        for line in lines {
+            removes_records(&line);
+        }
+    }
+
     #[test]
     fn a_refusal_is_said_in_its_own_words() {
         let error = archivefs_core::ArchiveFsError::Config("Nothing was changed.".into());
@@ -1409,7 +1522,10 @@ mod everything_tests {
         assert!(lines[0].contains("2 by EmuWiz's own rename history; 1 by a checksum RomM"));
         assert!(lines[1].starts_with("Remove old records with nothing on them: 680."));
         assert!(lines[2].starts_with("Keep: 25.") && lines[3].ends_with("left as they are: 12"));
-        assert!(lines[4].ends_with("below: 3"), "{lines:?}");
+        assert!(
+            lines[4].starts_with("Records that") && lines[4].ends_with("below: 3"),
+            "{lines:?}"
+        );
         assert!(lines[5].contains("stay, 12: ") && lines[5].contains("copies"));
         assert!(lines[6].contains("stay, 9: ") && lines[6].contains("not be connected"));
         assert_eq!(lines.len(), 7, "a busy drive only when there is one");

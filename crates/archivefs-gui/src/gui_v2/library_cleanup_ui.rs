@@ -520,7 +520,7 @@ fn folders_card(ui: &mut egui::Ui) {
             "\u{2022} Clean Up Empty / Moved Folders shows removed, moved and empty folders, how \
              many library records each still has, and cleans up the ones you tick, with one Undo.",
         );
-        ui.label("No game files are deleted.");
+        ui.label("No game file is deleted or moved: only EmuWiz's own records of your games change.");
     });
 }
 
