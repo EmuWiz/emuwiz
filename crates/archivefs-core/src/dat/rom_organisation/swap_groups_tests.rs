@@ -1233,3 +1233,45 @@ fn the_undo_report_counts_the_parts_it_put_back() {
     assert!(report.parts_total >= 1);
     assert!(report.words.starts_with("Undone: all"), "{}", report.words);
 }
+
+/// A game outside a ring whose name differs from a new name only by case, on
+/// a drive that ignores case, leaves THAT ring out alone; the other ring is
+/// renamed and the group is not rolled back.
+#[test]
+fn a_case_clash_leaves_its_ring_out_and_the_other_rings_go_on() {
+    let _insensitive = crate::dat::rename_apply::preflight::ForcedCase::insensitive();
+    let names = ["A [a].nes", "A [a2].nes", "B [a].nes", "B [a2].nes"];
+    let lib = Ring::new(&names);
+    // Outside both rings: it differs from "B [a2].nes" only by case.
+    let intruder = lib.folder.join("b [A2].NES");
+    std::fs::write(&intruder, b"someone else").unwrap();
+    let mut previews = lib.previews_of(&["A [a].nes", "A [a2].nes"], "ring-a");
+    previews.extend(lib.previews_of(&["B [a].nes", "B [a2].nes"], "ring-b"));
+    let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+    let applied = apply_rings(
+        &refs,
+        &lib.db,
+        &lib.journal(),
+        &RetroArchSaveLocations::default(),
+        1000,
+        &AtomicBool::new(false),
+        Hooks {
+            parent: "case-clash",
+            after_batch: &mut |_| {},
+            progress: &mut |_| {},
+        },
+    );
+    let outcome = |name: &str| {
+        applied
+            .results
+            .iter()
+            .find(|(path, _)| path.ends_with(name))
+            .map(|(_, result)| result.is_ok())
+    };
+    assert_eq!(outcome("A [a].nes"), Some(true), "{:?}", applied.results);
+    assert_eq!(outcome("B [a].nes"), Some(false), "{:?}", applied.results);
+    assert_eq!(applied.conflicts.len(), 1, "{:?}", applied.conflicts);
+    assert_eq!(applied.conflicts[0].existing, intruder);
+    assert!(intruder.exists(), "nothing of the other game was touched");
+    assert!(lib.folder.join("B [a].nes").exists(), "B ring unchanged");
+}
