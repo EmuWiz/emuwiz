@@ -587,6 +587,28 @@ fn settle(args: Vec<String>) -> Outcome {
     )?;
     let planned = first.plan.games();
     let planning = began.elapsed();
+    // Why each asked game was or was not planned, before anything is read.
+    let waiting: Vec<serde_json::Value> = first
+        .waiting
+        .iter()
+        .map(|w| serde_json::json!({"system": w.platform, "wait": format!("{:?}", w.wait), "games": w.games}))
+        .collect();
+    println!(
+        "{}",
+        serde_json::json!({
+            "kind": "plan",
+            "planned": first.plan.games(),
+            "waiting": waiting,
+            "already_checked": first.already_checked,
+            "not_listed": first.not_listed,
+            "old_locations": first.old_locations,
+            "settled_before": first.settled_before.len(),
+            "retry_later": first.retry_later.len(),
+            "retry_due": first.retry.len() - first.settled_before.len() - first.retry_later.len(),
+            "checked_before_catalogues_changed": first.checked_before_catalogues_changed.len(),
+            "not_eligible": format!("{:?}", first.not_eligible),
+        })
+    );
     // A read that stalls stops the run between files.
     let cancel = Arc::new(AtomicBool::new(false));
     let last = Arc::new(AtomicU64::new(0));
