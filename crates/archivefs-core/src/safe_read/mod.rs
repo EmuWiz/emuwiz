@@ -105,7 +105,8 @@ impl TrustedRoots {
     /// started a queue of them). The mount is entered only after a bounded
     /// liveness check; if it does not answer, the refusal says the storage is
     /// not answering (never missing, never damaged). Every other remote mount
-    /// stays unchecked. Implies [`TrustedRoots::with_library_links`].
+    /// stays unchecked. Implies [`TrustedRoots::with_library_links`]. The
+    /// check can block for a few seconds: use it on worker threads only.
     pub fn with_remote_mounts_allowed<I, P>(mut self, paths: I) -> Self
     where
         I: IntoIterator<Item = P>,
@@ -448,35 +449,63 @@ const MOUNT_ANSWER_BUDGET: std::time::Duration = std::time::Duration::from_secs(
 /// How long a liveness answer is kept, so a queue of games asks once.
 const MOUNT_ANSWER_KEPT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Whether the remote storage at `path` answers within a bounded time. A
-/// timeout is "not answering", which callers report as that and never as
-/// missing or damaged.
+/// Whether the remote storage at `path` (a mount point) answers within a
+/// bounded time. A timeout is "not answering", which callers report as that
+/// and never as missing or damaged. At most one check per mount is ever in
+/// flight: while an earlier one is still stuck, the answer is "not answering"
+/// without starting another thread, so a long queue cannot pile threads up on
+/// a hung mount. Blocks for up to the budget: worker threads only.
 fn mount_answers(path: &Path) -> bool {
     use std::collections::HashMap;
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::Instant;
-    static KNOWN: Mutex<Option<HashMap<PathBuf, (Instant, bool)>>> = Mutex::new(None);
-    let key = path.to_path_buf();
-    if let Some((at, alive)) = KNOWN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|known| known.get(&key).copied())
-        && at.elapsed() < MOUNT_ANSWER_KEPT
-    {
-        return alive;
+    struct Known {
+        at: Instant,
+        alive: bool,
+        in_flight: Arc<AtomicBool>,
     }
+    static KNOWN: Mutex<Option<HashMap<PathBuf, Known>>> = Mutex::new(None);
+    let key = path.to_path_buf();
+    let flag = {
+        let mut guard = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        let known = guard.get_or_insert_with(Default::default);
+        if let Some(entry) = known.get(&key) {
+            if entry.in_flight.load(Ordering::SeqCst) {
+                return false;
+            }
+            if entry.at.elapsed() < MOUNT_ANSWER_KEPT {
+                return entry.alive;
+            }
+        }
+        let flag = known
+            .get(&key)
+            .map(|entry| entry.in_flight.clone())
+            .unwrap_or_default();
+        flag.store(true, Ordering::SeqCst);
+        flag
+    };
     let (sender, receiver) = std::sync::mpsc::channel();
     let probe = key.clone();
+    let done = flag.clone();
     std::thread::spawn(move || {
-        let _ = sender.send(std::fs::metadata(&probe).is_ok());
+        let answered = std::fs::metadata(&probe).is_ok();
+        done.store(false, Ordering::SeqCst);
+        let _ = sender.send(answered);
     });
     let alive = receiver.recv_timeout(MOUNT_ANSWER_BUDGET).unwrap_or(false);
     KNOWN
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get_or_insert_with(Default::default)
-        .insert(key, (Instant::now(), alive));
+        .insert(
+            key,
+            Known {
+                at: Instant::now(),
+                alive,
+                in_flight: flag,
+            },
+        );
     alive
 }
 
@@ -495,10 +524,12 @@ fn follow_library_link(
     }
     let mut silent: Vec<PathBuf> = Vec::new();
     for allowed in &trusted.remote_allowed {
-        if !resolver.is_remote(allowed) {
+        // The mount itself is asked, not the path inside it: a missing game
+        // on a mount that answers is not "not answering".
+        let Some(point) = resolver.remote_mount_of(allowed) else {
             continue;
-        }
-        if answers(allowed) {
+        };
+        if answers(&point) {
             resolver.trust_mount_of(allowed);
         } else {
             silent.push(allowed.clone());
@@ -519,7 +550,8 @@ fn follow_library_link(
 /// Why a library link at `path` cannot be followed under `trusted`, as the
 /// typed cause; `None` when it can. For callers that report a storage state
 /// (busy, timed out, not checked, missing) and must never read a timeout as
-/// missing or damaged. Opens no game file.
+/// missing or damaged. Opens no game file. Can block for a few seconds when
+/// a remote mount was asked for: worker threads only.
 pub fn library_link_cause(
     path: &Path,
     trusted: &TrustedRoots,
