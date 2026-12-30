@@ -313,11 +313,7 @@ pub(crate) fn present_paths_named_after(
     if !active() {
         return database.present_archive_paths_named_after(stem);
     }
-    let held = RUN.with(|run| {
-        run.borrow()
-            .as_ref()
-            .map(|run| run.present_names.is_some())
-    });
+    let held = RUN.with(|run| run.borrow().as_ref().map(|run| run.present_names.is_some()));
     if held != Some(true) {
         let index = read_name_index(database)?;
         RUN.with(|run| {
