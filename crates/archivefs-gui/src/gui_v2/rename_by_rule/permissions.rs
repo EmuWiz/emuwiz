@@ -21,7 +21,10 @@ use crate::ui::page_kit;
 pub(super) struct PermissionCheck {
     running: Option<Receiver<PreflightReport>>,
     pub report: Option<PreflightReport>,
-    finishing: Option<Receiver<Option<String>>>,
+    finishing: Option<Receiver<(Option<String>, usize, String)>>,
+    /// A look at the waiting updates, made on a worker: reading the History
+    /// folder is never done on the window's thread.
+    looking: Option<Receiver<(usize, String)>>,
     /// Renames whose artwork or game list updates are still waiting.
     pub pending: usize,
     /// What they wait for, in words.
@@ -54,6 +57,14 @@ fn moves_of(state: &RuleState) -> BTreeMap<PathBuf, PathBuf> {
     moves
 }
 
+/// The waiting count and what they wait for, read now (on a worker).
+fn waiting_now(journal: &std::path::Path) -> (usize, String) {
+    (
+        follow::pending_follow_count(journal),
+        follow_waiting::waiting_words(journal),
+    )
+}
+
 impl PermissionCheck {
     pub fn checking(&self) -> bool {
         self.running.is_some()
@@ -63,10 +74,19 @@ impl PermissionCheck {
         self.finishing.is_some()
     }
 
+    /// Asks a worker for the waiting count and words; the answer is taken by
+    /// [`RuleState::poll_permissions`] when it is ready.
     pub fn refresh_pending(&mut self, journal: &std::path::Path) {
-        self.pending = follow::pending_follow_count(journal);
-        self.waits_for = follow_waiting::waiting_words(journal);
         self.looked = Some(std::time::Instant::now());
+        if self.looking.is_some() {
+            return;
+        }
+        let journal = journal.to_path_buf();
+        let (sender, receiver) = channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(waiting_now(&journal));
+        });
+        self.looking = Some(receiver);
     }
 }
 
@@ -114,6 +134,17 @@ impl RuleState {
                 Err(TryRecvError::Disconnected) => self.permissions.running = None,
             }
         }
+        if let Some(receiver) = &self.permissions.looking {
+            match receiver.try_recv() {
+                Ok((pending, words)) => {
+                    self.permissions.pending = pending;
+                    self.permissions.waits_for = words;
+                    self.permissions.looking = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.permissions.looking = None,
+            }
+        }
         // EmuWiz finishes them by itself too: say so when it has.
         if self.permissions.pending > 0
             && self
@@ -125,15 +156,15 @@ impl RuleState {
             self.permissions.refresh_pending(&journal);
         }
         let receiver = self.permissions.finishing.as_ref()?;
-        let result = match receiver.try_recv() {
-            Ok(line) => line,
+        let (result, pending, words) = match receiver.try_recv() {
+            Ok(done) => done,
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => None,
+            Err(TryRecvError::Disconnected) => (None, self.permissions.pending, String::new()),
         };
         self.permissions.finishing = None;
-        if let Ok((_, journal, _)) = self.locations() {
-            self.permissions.refresh_pending(&journal);
-        }
+        self.permissions.pending = pending;
+        self.permissions.waits_for = words;
+        self.permissions.looked = Some(std::time::Instant::now());
         Some(finish_words(
             result,
             self.permissions.pending,
@@ -150,7 +181,9 @@ impl RuleState {
         let home = (!cfg!(test)).then(follow::home_folder).flatten();
         let (sender, receiver) = channel();
         std::thread::spawn(move || {
-            let _ = sender.send(follow::finish_follows(home.as_deref(), &journal, None));
+            let line = follow::finish_follows(home.as_deref(), &journal, None);
+            let (pending, words) = waiting_now(&journal);
+            let _ = sender.send((line, pending, words));
         });
         self.permissions.finishing = Some(receiver);
     }
