@@ -223,7 +223,11 @@ fn saved_at(journal_dir: &Path, operation: &str) -> Result<PathBuf, String> {
 
 /// The saved repair of `operation`, when one was started.
 pub fn saved_plan(journal_dir: &Path, operation: &str) -> Result<Option<RepairPlan>, String> {
-    match std::fs::read(saved_at(journal_dir, operation)?) {
+    // No repair can be saved under a name that is not a rename's.
+    let Ok(path) = saved_at(journal_dir, operation) else {
+        return Ok(None);
+    };
+    match std::fs::read(path) {
         Ok(text) => serde_json::from_slice(&text)
             .map(Some)
             .map_err(|error| format!("The saved repair could not be read: {error}")),
@@ -352,7 +356,14 @@ pub fn undo(journal_dir: &Path, operation: &str) -> Result<RepairReport, String>
     };
     let mut report = RepairReport::default();
     for step in plan.steps.iter().rev() {
-        if checksum(&step.to).as_deref() != Some(step.sha256.as_str()) {
+        let has = |path: &Path| checksum(path).as_deref() == Some(step.sha256.as_str());
+        if !has(&step.to) {
+            // Never made, or a copy since changed (it stays). A moved or
+            // taken file that is at neither place did not come back.
+            if step.kind != StepKind::Copy && !has(&step.from) {
+                let why = "it is no longer what the repair left; not put back";
+                report.failed.push((step.from.clone(), why.to_string()));
+            }
             continue;
         }
         let result = match step.kind {

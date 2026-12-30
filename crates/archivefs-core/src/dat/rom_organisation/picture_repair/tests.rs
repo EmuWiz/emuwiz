@@ -141,3 +141,20 @@ fn a_duplicate_goes_only_once_its_twin_has_the_name_and_undo_brings_it_back() {
     undo(journal.path(), "twin").unwrap();
     assert_eq!(files(dir.path()), before);
 }
+
+#[test]
+fn undo_says_when_a_moved_picture_did_not_come_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let from = write(dir.path(), "a (swapping).png", "a");
+    let listing = PictureListing {
+        moves: vec![(from, dir.path().join("x.png"))],
+        ..PictureListing::default()
+    };
+    let journal = tempfile::tempdir().unwrap();
+    save(journal.path(), &steps_of("changed", &listing)).unwrap();
+    repair(journal.path(), "changed").unwrap();
+    write(dir.path(), "x.png", "edited since");
+    let back = undo(journal.path(), "changed").unwrap();
+    assert_eq!((back.made, back.failed.len()), (0, 1), "{back:?}");
+    assert!(saved_plan(journal.path(), "changed").unwrap().is_some());
+}
