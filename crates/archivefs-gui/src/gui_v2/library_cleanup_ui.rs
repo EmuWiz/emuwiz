@@ -274,7 +274,8 @@ fn record_lines(summary: &CleanupSummary, so_far: bool) -> Vec<String> {
     );
     part(
         r.probable,
-        "games that probably moved: one match by name, size and system, contents not checked"
+        "games that probably moved: one match by name, size and system. The old file is no \
+         longer there to compare, so this cannot be proven"
             .into(),
     );
     part(
@@ -339,6 +340,14 @@ fn removed_folder_words(folder: &backend::RemovedFolder) -> String {
         parts.join("; "),
     )
 }
+
+/// What the three groups on this window are, which are easily confused.
+const GROUPS: [&str; 3] = [
+    "Proven moves: one game file, listed at its old place and its new one. The same checksum, or \
+     EmuWiz's own rename, proves it. Combining keeps one entry.",
+    "Probable matches: this may be the same, but only the name, size and system agree.",
+    "Duplicate files: two or more real files on your drives. They are reviewed on their own, above.",
+];
 
 fn line(ui: &mut egui::Ui, count: usize, what: &str) {
     if count > 0 {
@@ -580,6 +589,13 @@ fn summary_body(ui: &mut egui::Ui, summary: &CleanupSummary) -> bool {
         for words in record_lines(summary, left_out.is_some()) {
             ui.label(words);
         }
+        egui::CollapsingHeader::new("What is the difference?")
+            .id_salt("cleanup-groups-explained")
+            .show(ui, |ui| {
+                for words in GROUPS {
+                    ui.label(words);
+                }
+            });
         line(
             ui,
             summary.empty_or_removed_sources,
@@ -589,7 +605,7 @@ fn summary_body(ui: &mut egui::Ui, summary: &CleanupSummary) -> bool {
     if !summary.temporarily_unavailable.is_empty() {
         ui.add_space(6.0);
         egui::CollapsingHeader::new(
-            "Storage left alone for now",
+            "Storage not reached: these games are not counted as missing",
         )
         .default_open(false)
         .show(ui, |ui| {
@@ -625,10 +641,7 @@ fn summary_actions(ui: &mut egui::Ui, summary: &CleanupSummary, next: &mut Optio
     }
     if summary.relocated.clear > 0
         && ui
-            .button(format!(
-                "Combine {} content-checked matches",
-                summary.relocated.clear
-            ))
+            .button(format!("Combine {} proven moves", summary.relocated.clear))
             .clicked()
     {
         *next = Some(Box::new(move |s, c| {
@@ -659,7 +672,7 @@ fn confirm_body(ui: &mut egui::Ui, plan: &CleanupPlan) {
     ui.add_space(6.0);
     ui.strong("Review before anything changes");
     if plan.group == CleanupGroup::RelocatedProbable {
-        ui.label("Probable matches: the file names, sizes and systems agree, but the contents were not checked. One backup is taken first, and History can undo this.");
+        ui.label("Probable matches: same file name, size and system; the contents were not compared, and the old files are no longer there to compare. One backup is taken first, and History can undo this.");
     }
     ui.label(format!(
         "{} records will be removed and {} combined with their new location. {} stay as they are.",

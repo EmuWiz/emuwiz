@@ -515,6 +515,14 @@ fn file_problem(game: &Game) -> Problem {
         ProblemKind::FileFolderUnavailable
     };
     let id = game.archive.id;
+    let title = match kind {
+        ProblemKind::FileUnhealthy => format!("{}: check this file again", game.title),
+        ProblemKind::FileFolderUnavailable => {
+            format!("{}: its storage could not be reached", game.title)
+        }
+        ProblemKind::FileMissing => format!("{}: file not found", game.title),
+        _ => format!("{}: review this MAME set", game.title),
+    };
     let (primary, action) = match kind {
         ProblemKind::FileMame => (ProblemAction::review_mame(), MAME_ACTION.to_string()),
         ProblemKind::FileUnhealthy => (
@@ -541,7 +549,7 @@ fn file_problem(game: &Game) -> Problem {
     Problem {
         id: format!("missing-{id}"),
         game_id: Some(id),
-        title: format!("{} needs a file check", game.title),
+        title,
         category: Category::Files,
         severity: Severity::NeedsAttention,
         state: ProblemState::NeedsEvidence,
@@ -555,19 +563,19 @@ fn file_problem(game: &Game) -> Problem {
             format!("Last recorded path: {}", game.archive.absolute_path.display())
         },
         why: format!(
-            "Saved health and missing flags are historical evidence, not a fresh verification. Path observation for this view: {}. Game contents have not been reverified.",
+            "{} This is what EmuWiz last saw. The contents of the game were not checked again.",
             if present {
-                "the recorded file or folder is present"
+                "The file is there, but an earlier check could not read it properly or did not find it."
             } else if game.storage == Some(FolderState::FolderEmpty) {
-                "its storage is connected, but the game folder is empty"
+                "The drive is connected, but the game folder is empty."
             } else if game.storage == Some(FolderState::FolderGone) {
-                "its storage is connected, but the game folder is not there"
+                "The drive is connected, but the game folder is not there."
             } else if game.storage == Some(FolderState::Uncertain) {
-                "nothing was found, and EmuWiz cannot tell whether the storage is disconnected or the files are gone"
+                "EmuWiz cannot tell whether the drive is disconnected or the file is gone, so it does not call the file missing."
             } else if folder_reachable {
-                "the recorded path could not be confirmed, but its parent folder is reachable"
+                "The folder is there, but the file was not found in it."
             } else {
-                "neither the recorded path nor its parent folder could be confirmed; the source may be offline or access may have failed"
+                "EmuWiz could not reach the folder. The drive may be disconnected or busy, so the file is not called missing."
             }
         ),
         action,
@@ -881,10 +889,12 @@ pub(in crate::gui_v2) mod tests {
         saved.archive.last_seen_at = "2026-10-19".into();
         let finding = file_problem(&saved);
         assert_eq!(finding.state, ProblemState::NeedsEvidence);
-        assert!(finding.why.contains("historical"));
+        assert!(finding.why.contains("what EmuWiz last saw"));
+        assert!(finding.why.contains("not checked again"));
         assert!(finding.technical.contains("2026-10-20"));
         assert!(finding.technical.contains("2026-10-19"));
-        assert!(finding.why.contains("present"));
+        assert!(finding.why.contains("The file is there"));
+        assert!(!finding.title.contains("not found"), "{}", finding.title);
     }
 
     #[test]
@@ -984,7 +994,17 @@ pub(in crate::gui_v2) mod tests {
             found.archive.last_known_health = "error".into();
             let mut library = Library::new(Vec::new());
             library.games = vec![found];
-            ProblemSummary::from_library(&library, None).problems[0].kind
+            let problem = ProblemSummary::from_library(&library, None)
+                .problems
+                .remove(0);
+            // Only a file proven gone is called "not found".
+            assert_eq!(
+                problem.title.contains("file not found"),
+                problem.kind == ProblemKind::FileMissing,
+                "{}",
+                problem.title
+            );
+            problem.kind
         };
         // Not there, in a folder that answered: missing.
         assert_eq!(at(dir.path().join("gone.zip")), ProblemKind::FileMissing);
