@@ -22,6 +22,7 @@ mod big_picture;
 mod browse_play;
 pub(crate) mod busy_symbol;
 mod card_restore;
+mod catch_up_panel;
 mod catch_up_wiring;
 mod cheat_assistant_kit;
 mod cheat_extras_page;

@@ -142,7 +142,9 @@ fn build_and_run<R, T: EngineTransport, H: HasheousTransport>(
     let store = MetadataStore::new(root);
     let key_files = load_provider_key_files(root)?;
     let assets = AssetCache::new(root);
-    let limiter = RequestLimiter::shared(root).for_one_run();
+    let limiter = RequestLimiter::shared(root)
+        .for_one_run()
+        .with_background_limits(super::catch_up::CatchUpSettings::load(root).daily_limits);
     super::providers::igdb::register_limits(&limiter);
     let limited = |provider: Provider| {
         LimitedEngineTransport::new(
