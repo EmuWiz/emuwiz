@@ -134,6 +134,9 @@ pub struct FolderRow {
     pub moved_to: Option<PathBuf>,
     /// Out-of-date records of this folder.
     pub records: usize,
+    /// Of `records`: games the library has now, listed here only because
+    /// their storage gave no clear answer just now. No old records.
+    pub current: usize,
     /// Rows that go into the receipt with the retired records.
     pub retired_with_them: RelatedRows,
     pub kept: Vec<KeptRecord>,
@@ -322,10 +325,10 @@ impl FolderList {
             .saturating_sub(totals.waiting + totals.preserved);
         for row in &self.rows {
             if matches!(row.kind, FolderKind::NotConnected(_)) {
-                totals.not_connected += row.records;
+                totals.not_connected += row.records - row.current;
             }
             if row.kind == FolderKind::DriveBusy {
-                totals.drive_busy += row.records;
+                totals.drive_busy += row.records - row.current;
             }
             if !row.eligible() {
                 continue;
@@ -500,6 +503,7 @@ fn folder_list_with(
             kind,
             moved_to: None,
             records: 0,
+            current: 0,
             retired_with_them: RelatedRows::default(),
             kept: Vec::new(),
             retired_possible_moves: 0,
@@ -634,6 +638,7 @@ fn record_rows(
         folder: PathBuf,
         removed: bool,
         records: usize,
+        current: usize,
         combine: Vec<Pair>,
         retire: Vec<i64>,
         review: BTreeSet<i64>,
@@ -670,6 +675,7 @@ fn record_rows(
                 ..Group::default()
             });
         group.records += 1;
+        group.current += usize::from(!removed && entry.historical_missing_at.is_none());
         if let Some(pair) = combined.get(&entry.archive_id) {
             group.combine.push(*pair);
             if let Some(to) = twin_paths.get(&entry.archive_id).and_then(|p| p.parent()) {
@@ -802,6 +808,7 @@ fn record_rows(
             kind,
             moved_to,
             records: group.records,
+            current: group.current,
             retired_with_them: group.retired_with_them,
             kept: group.kept,
             retired_possible_moves: group.retired_possible_moves,

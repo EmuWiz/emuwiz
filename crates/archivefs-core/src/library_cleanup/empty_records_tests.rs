@@ -689,6 +689,24 @@ fn a_change_during_the_safe_copy_is_seen_before_anything_is_removed() {
     assert_eq!(done.stopped, None);
 }
 
+/// A collection that answers slowly withholds the games in it that are here
+/// now. They are no old records, so they are not counted as such.
+#[test]
+fn games_on_slow_storage_are_not_counted_among_the_old_records() {
+    use crate::library_cleanup::folders::FolderKind;
+    let mut list = library().look();
+    let mut row = list.rows[0].clone();
+    row.kind = FolderKind::NotConnected("slow".into());
+    row.why_not = Some("slow".into());
+    (row.records, row.current) = (7, 5);
+    let mut busy = row.clone();
+    busy.kind = FolderKind::DriveBusy;
+    busy.current = 7;
+    list.rows = vec![row, busy];
+    let totals = list.everything(false, &BTreeSet::new());
+    assert_eq!((totals.not_connected, totals.drive_busy), (2, 0));
+}
+
 /// The step in which every game is looked for: the long one.
 const EVERY_GAME: &str = "Looking whether each game is still there";
 
