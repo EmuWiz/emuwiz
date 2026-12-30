@@ -193,7 +193,19 @@ mod tests {
 
     fn archive(dir: &Path, names: &[(&str, usize)]) -> PathBuf {
         let path = dir.join("game.7z");
-        let bodies: Vec<Vec<u8>> = names.iter().map(|(_, size)| vec![9_u8; *size]).collect();
+        // Not repetitive: the reader refuses a suspiciously small file list.
+        let bodies: Vec<Vec<u8>> = names
+            .iter()
+            .map(|(_, size)| {
+                let mut state = 0x9E37_79B9_u32;
+                (0..*size)
+                    .map(|_| {
+                        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        (state >> 24) as u8
+                    })
+                    .collect()
+            })
+            .collect();
         let files: Vec<(&str, &[u8])> = names
             .iter()
             .zip(&bodies)
