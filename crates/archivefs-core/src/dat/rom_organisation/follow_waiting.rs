@@ -188,6 +188,66 @@ pub fn cached_waiting() -> (usize, String) {
         .clone()
 }
 
+/// Where the waiting renames' games are, by the names of the folders their
+/// marks recorded. Reads the marks only, so it may run on a worker at any
+/// time; never on the window's thread.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PendingPlaces {
+    /// Nothing waits.
+    None,
+    /// Every waiting rename recorded where its games are.
+    Some(BTreeSet<String>),
+    /// At least one waiting rename recorded no place (an older EmuWiz made
+    /// its mark): its games could be anywhere.
+    Anywhere,
+}
+
+impl PendingPlaces {
+    /// Whether a rename into any of `folders` could meet one of these.
+    #[must_use]
+    pub fn meets(&self, folders: &BTreeSet<String>) -> bool {
+        match self {
+            Self::None => false,
+            Self::Some(places) => !places.is_disjoint(folders),
+            Self::Anywhere => true,
+        }
+    }
+}
+
+/// The places of the waiting renames (see [`PendingPlaces`]).
+pub fn pending_places(journal_dir: &Path) -> PendingPlaces {
+    let ids = super::playlist_follow::pending_follows(journal_dir);
+    if ids.is_empty() {
+        return PendingPlaces::None;
+    }
+    let mut places = BTreeSet::new();
+    for id in ids {
+        match note_of(journal_dir, &id) {
+            Some(note) if !note.places.is_empty() => places.extend(note.places),
+            _ => return PendingPlaces::Anywhere,
+        }
+    }
+    PendingPlaces::Some(places)
+}
+
+/// How many waiting renames have games in each place. A rename with games in
+/// several places counts once in each; one that recorded no place is counted
+/// under the empty name.
+pub fn pending_by_place(journal_dir: &Path) -> BTreeMap<String, usize> {
+    let mut by_place: BTreeMap<String, usize> = BTreeMap::new();
+    for id in super::playlist_follow::pending_follows(journal_dir) {
+        match note_of(journal_dir, &id) {
+            Some(note) if !note.places.is_empty() => {
+                for place in note.places {
+                    *by_place.entry(place).or_default() += 1;
+                }
+            }
+            _ => *by_place.entry(String::new()).or_default() += 1,
+        }
+    }
+    by_place
+}
+
 /// What is waiting and why, one sentence for each reason. Empty when nothing
 /// waits.
 pub fn waiting_words(journal_dir: &Path) -> String {
@@ -326,5 +386,39 @@ mod tests {
         note(&journal, "gone", &may_not, &moves());
         assert_eq!(due(&journal, false), ["folder"]);
         assert_eq!(due(&journal, true), ["drive", "folder", "under-way"]);
+    }
+
+    #[test]
+    fn waiting_renames_are_counted_by_the_place_of_their_games() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal");
+        assert_eq!(pending_places(&journal), PendingPlaces::None);
+        for id in ["spectrum", "atari-free"] {
+            mark_follow_pending(&journal, id);
+        }
+        // A mark with no note could be anywhere.
+        assert_eq!(pending_places(&journal), PendingPlaces::Anywhere);
+        note(
+            &journal,
+            "spectrum",
+            &Waiting::DriveAway,
+            &BTreeMap::from([("/g/zxs/a.zip".into(), "/g/zxs/b.zip".into())]),
+        );
+        assert_eq!(pending_places(&journal), PendingPlaces::Anywhere);
+        assert_eq!(pending_by_place(&journal)["zxs"], 1);
+        assert_eq!(pending_by_place(&journal)[""], 1);
+        note(
+            &journal,
+            "atari-free",
+            &Waiting::DriveAway,
+            &BTreeMap::from([("/g/zxs/c.zip".into(), "/g/zxs/d.zip".into())]),
+        );
+        let places = pending_places(&journal);
+        assert_eq!(
+            places,
+            PendingPlaces::Some(BTreeSet::from(["zxs".to_string()]))
+        );
+        assert!(places.meets(&BTreeSet::from(["zxs".to_string()])));
+        assert!(!places.meets(&BTreeSet::from(["atari2600".to_string()])));
     }
 }
