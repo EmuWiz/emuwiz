@@ -814,3 +814,96 @@ fn the_artwork_of_a_ring_follows_each_step_forward_and_back_whatever_files_hold_
         .collect();
     assert_eq!(back, vec![1, 1, 1], "{back:?}");
 }
+
+/// Rings of three and four, a cover and a screenshot each, followed batch by
+/// batch as the page does: every picture must end with its game, and none
+/// may stay under a temporary name (the owner's live run left over a
+/// thousand so).
+#[test]
+fn the_pictures_of_longer_rings_follow_their_games_batch_by_batch() {
+    use crate::dat::rom_organisation::playlist_follow as follow;
+    let rings: [&[&str]; 3] = [
+        &["T [a].nes", "T [a2].nes", "T [a3].nes"],
+        &["U [a].nes", "U [a2].nes", "U [a3].nes", "U [a4].nes"],
+        &["V [a].nes", "V [b].nes"],
+    ];
+    for chunk in [1000, 1, 2] {
+        let names: Vec<&str> = rings.iter().flat_map(|ring| ring.iter().copied()).collect();
+        let lib = Ring::new(&names);
+        for folder in ["covers", "screenshots"] {
+            std::fs::create_dir_all(lib.folder.join(folder)).unwrap();
+            for name in &names {
+                let stem = name.trim_end_matches(".nes");
+                std::fs::write(
+                    lib.folder.join(folder).join(format!("{stem}.png")),
+                    format!("{folder} of {stem}"),
+                )
+                .unwrap();
+            }
+        }
+        let mut previews = Vec::new();
+        for (number, ring) in rings.iter().enumerate() {
+            previews.extend(lib.previews_of(ring, &format!("ring-{number}-{chunk}")));
+        }
+        let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+        let journal = lib.journal();
+        let applied = apply_rings(
+            &refs,
+            &lib.db,
+            &journal,
+            &RetroArchSaveLocations::default(),
+            chunk,
+            &AtomicBool::new(false),
+            Hooks {
+                parent: "pictures-test",
+                after_batch: &mut |id| {
+                    let journals = crate::dat::rename_apply::journal::list_journals(&journal).0;
+                    let moves: BTreeMap<PathBuf, PathBuf> = journals
+                        .iter()
+                        .filter(|journal| journal.transaction_id == id)
+                        .flat_map(follow::applied_moves)
+                        .collect();
+                    follow::follow_in_home_stage(
+                        follow::FollowStage::Artwork,
+                        None,
+                        &journal,
+                        &[id],
+                        follow::FollowKind::Follow,
+                        &moves,
+                    );
+                },
+                progress: &mut |_| {},
+            },
+        );
+        assert!(
+            applied.results.iter().all(|(_, result)| result.is_ok()),
+            "{:?}",
+            applied.results
+        );
+        for folder in ["covers", "screenshots"] {
+            let mut found = BTreeMap::new();
+            for entry in std::fs::read_dir(lib.folder.join(folder))
+                .unwrap()
+                .flatten()
+            {
+                found.insert(
+                    entry.file_name().to_string_lossy().into_owned(),
+                    std::fs::read_to_string(entry.path()).unwrap(),
+                );
+            }
+            // Each ring: the game that held a name before now holds the next
+            // one's, so the picture of name i is now named for name i + 1.
+            let mut want = BTreeMap::new();
+            for ring in rings {
+                for (i, name) in ring.iter().enumerate() {
+                    let next = ring[(i + 1) % ring.len()].trim_end_matches(".nes");
+                    want.insert(
+                        format!("{next}.png"),
+                        format!("{folder} of {}", name.trim_end_matches(".nes")),
+                    );
+                }
+            }
+            assert_eq!(found, want, "chunk {chunk}, {folder}");
+        }
+    }
+}
