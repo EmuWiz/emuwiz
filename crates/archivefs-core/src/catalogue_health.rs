@@ -347,8 +347,9 @@ impl FolderState {
         matches!(self, Self::Away | Self::NotResponding)
     }
 
-    /// Nothing is at the folder, so no game in it is there.
-    pub fn holds_nothing(self) -> bool {
+    /// No game in it can be reached now. Says nothing about whether the files
+    /// are gone ([`crate::storage_state::StorageState::confirmed_gone`]).
+    pub fn cannot_be_reached(self) -> bool {
         !matches!(self, Self::NotConfirmed | Self::Busy)
     }
 }
@@ -809,6 +810,9 @@ pub(crate) fn validate_source_ownership(roots: &[PathBuf]) -> Result<()> {
     Ok(())
 }
 
+/// So many records are looked for between two answers on how far it is.
+const TELL_EVERY: usize = 256;
+
 /// Index only observed catalogue paths, once. No per-row directory walks and
 /// no hashing unless a historical SHA-256 can actually confirm a candidate.
 /// `Missing` means the recorded path is absent with no indexed candidate,
@@ -816,6 +820,16 @@ pub(crate) fn validate_source_ownership(roots: &[PathBuf]) -> Result<()> {
 pub fn preview_catalogue_health(
     database: &Database,
     configured_roots: &[PathBuf],
+) -> Result<CatalogueHealthReport> {
+    preview_catalogue_health_told(database, configured_roots, &mut |_, _| Ok(()))
+}
+
+/// [`preview_catalogue_health`] that says how many of the records it has
+/// looked for (so many, of so many). An error from `tell` ends it.
+pub(crate) fn preview_catalogue_health_told(
+    database: &Database,
+    configured_roots: &[PathBuf],
+    tell: &mut dyn FnMut(usize, usize) -> Result<()>,
 ) -> Result<CatalogueHealthReport> {
     validate_source_ownership(configured_roots)?;
     let epoch = database.catalogue_health_epoch()?;
@@ -884,38 +898,42 @@ pub fn preview_catalogue_health(
             (s.source_id, (configured, available))
         })
         .collect();
-    let mut observations: Vec<_> = archives
-        .iter()
-        .map(|a| {
-            let source = sources.iter().find(|s| s.source_id == a.source_folder_id);
-            if source.is_some_and(|s| {
-                s.excluded_roots
-                    .iter()
-                    .any(|r| a.absolute_path.starts_with(r))
-            }) {
-                return path_probe::unsafe_observation();
-            }
-            if unproven_prefixes
-                .get(&a.source_folder_id)
-                .is_some_and(|p| p.iter().any(|r| a.absolute_path.starts_with(r)))
-            {
-                return path_probe::unsafe_observation();
-            }
-            bound_roots
-                .get(&a.source_folder_id)
-                .map(|root| {
-                    // Strict on purpose: in this review a link (at the row
-                    // or above it) never proves a recorded game is present.
-                    // Linked games are confirmed by a scan, which reads them
-                    // through the link gate.
-                    root.probe(
-                        &a.absolute_path,
-                        crate::archive_kind_is_directory_item(&a.archive_kind),
-                    )
-                })
-                .unwrap_or_else(path_probe::unsafe_observation)
-        })
-        .collect();
+    let observe = |a: &crate::PersistedArchive| {
+        let source = sources.iter().find(|s| s.source_id == a.source_folder_id);
+        if source.is_some_and(|s| {
+            s.excluded_roots
+                .iter()
+                .any(|r| a.absolute_path.starts_with(r))
+        }) {
+            return path_probe::unsafe_observation();
+        }
+        if unproven_prefixes
+            .get(&a.source_folder_id)
+            .is_some_and(|p| p.iter().any(|r| a.absolute_path.starts_with(r)))
+        {
+            return path_probe::unsafe_observation();
+        }
+        bound_roots
+            .get(&a.source_folder_id)
+            .map(|root| {
+                // Strict on purpose: in this review a link (at the row
+                // or above it) never proves a recorded game is present.
+                // Linked games are confirmed by a scan, which reads them
+                // through the link gate.
+                root.probe(
+                    &a.absolute_path,
+                    crate::archive_kind_is_directory_item(&a.archive_kind),
+                )
+            })
+            .unwrap_or_else(path_probe::unsafe_observation)
+    };
+    let mut observations = Vec::with_capacity(archives.len());
+    for (at, archive) in archives.iter().enumerate() {
+        if at % TELL_EVERY == 0 {
+            tell(at, archives.len())?;
+        }
+        observations.push(observe(archive));
+    }
     let invalid_sources: std::collections::HashSet<_> = bound_roots
         .iter()
         .filter(|(_, root)| !root.current())
