@@ -13,6 +13,7 @@ fn row(path: &str) -> RuleRow {
         agreed: None,
         candidates: Vec::new(),
         preview: Err(NO_VERIFIED_NAME.into()),
+        refusal: None,
     }
 }
 

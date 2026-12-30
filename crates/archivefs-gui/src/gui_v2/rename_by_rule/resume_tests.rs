@@ -866,6 +866,7 @@ fn look_elsewhere(state: &mut RuleState) {
             candidates: Vec::new(),
             agreed: None,
             preview: Err("Not renamed.".into()),
+            refusal: None,
         },
     ];
 }

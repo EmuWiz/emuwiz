@@ -898,6 +898,10 @@ fn placed(facts: &Facts<'_>) -> Placed {
         })
     } else if plan.retry_later.contains(&id) {
         Placed::TriedAgainLater
+    } else if plan.checked_before_catalogues_changed.contains(&id) {
+        // Checked, and only the catalogues changed since: it is checked
+        // again, but it is never "not checked yet".
+        Placed::NeedsCheckingAgain { later: *later }
     } else if ready.contains(&id) {
         Placed::Ready
     } else if let Some((_, wait)) = plan.waiting_games.get(&id) {

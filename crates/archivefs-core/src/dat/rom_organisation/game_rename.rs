@@ -207,6 +207,46 @@ impl ApprovalSurface {
 }
 
 /// Journal marker on a save entry carried with its game (for History wording).
+/// Part of the reason a rename is refused because its save's new name is one
+/// another game would use for its own saves.
+pub const SAVE_NAME_SHARED: &str = "would use for its saves too";
+
+/// Why a reviewed rename cannot be done: the plain words for the person,
+/// and the kind when it is one pages group by. The kind is set where the
+/// refusal is decided, so grouping never depends on the words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub kind: Option<RefusalKind>,
+    pub reason: String,
+}
+
+/// The refusals pages group by kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RefusalKind {
+    /// The plan found a conflict ([`super::model::ConflictKind`]).
+    Conflict(super::model::ConflictKind),
+    /// A new save name is one another game would use for its saves.
+    SaveNameTaken,
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self { kind: None, reason }
+    }
+}
+
+impl From<&str> for Refusal {
+    fn from(reason: &str) -> Self {
+        reason.to_string().into()
+    }
+}
+
+impl From<Refusal> for String {
+    fn from(refusal: Refusal) -> Self {
+        refusal.reason
+    }
+}
+
 pub const SAVE_ENTRY_KEY: &str = crate::database::organisation_paths::SAVE_KEY;
 
 /// Journal marker on every renamed game: which surface approved it.
@@ -2276,6 +2316,53 @@ fn preview_game_rename_with(
     extra: Extra,
     ask: bool,
 ) -> Result<GameRenamePreview, String> {
+    preview_refusing(
+        database,
+        source,
+        typed,
+        generation,
+        save_locations,
+        extra,
+        ask,
+    )
+    .map_err(String::from)
+}
+
+/// [`preview_game_rename`] (or, for a playlist or cue sheet,
+/// [`preview_disc_set_rename`]) with the refusal's kind kept, for pages that
+/// group refusals.
+pub fn preview_rename_refusal(
+    database: &crate::Database,
+    source: &Path,
+    typed: &str,
+    generation: u64,
+    save_locations: &RetroArchSaveLocations,
+    disc_set: bool,
+) -> Result<GameRenamePreview, Refusal> {
+    preview_refusing(
+        database,
+        source,
+        typed,
+        generation,
+        save_locations,
+        if disc_set {
+            Extra::DiscSet
+        } else {
+            Extra::None
+        },
+        false,
+    )
+}
+
+fn preview_refusing(
+    database: &crate::Database,
+    source: &Path,
+    typed: &str,
+    generation: u64,
+    save_locations: &RetroArchSaveLocations,
+    extra: Extra,
+    ask: bool,
+) -> Result<GameRenamePreview, Refusal> {
     let with_folder = extra == Extra::Folder;
     let new_file_name = normalise_new_file_name(source, typed)?;
     let current = source
@@ -2291,7 +2378,8 @@ fn preview_game_rename_with(
         return Err(format!(
             "{}: {why}. Nothing was changed.",
             crate::dat::rename_policy::KEEPS_ITS_NAME
-        ));
+        )
+        .into());
     }
     let registered = database
         .find_archive_id_by_absolute_path(source)
@@ -2310,7 +2398,7 @@ fn preview_game_rename_with(
         return Err(format!(
             "{} names this file, so renaming it alone would stop the game launching. Nothing was changed.",
             referrer.display()
-        ));
+        ).into());
     }
     lap.mark(PreviewPart::Sidecars);
     let found = find_retroarch_saves(source, save_locations)?;
@@ -2361,9 +2449,10 @@ fn preview_game_rename_with(
             .reason
             .clone()
             .unwrap_or_else(|| format!("{:?}", entry.status));
-        return Err(format!(
-            "This rename cannot be done: {reason}. Nothing was changed."
-        ));
+        return Err(Refusal {
+            kind: entry.conflict.map(RefusalKind::Conflict),
+            reason: format!("This rename cannot be done: {reason}. Nothing was changed."),
+        });
     }
     let mut destination = entry.destination_path.clone();
     if destination.parent() != source.parent() {
@@ -2425,13 +2514,16 @@ fn preview_game_rename_with(
         .first()
         .filter(|entry| entry.status != OrganisationStatus::Suggested)
     {
-        return Err(format!(
-            "{}. Nothing was changed.",
-            entry
-                .reason
-                .clone()
-                .unwrap_or_else(|| { "This rename cannot be done".to_string() })
-        ));
+        return Err(Refusal {
+            kind: entry.conflict.map(RefusalKind::Conflict),
+            reason: format!(
+                "{}. Nothing was changed.",
+                entry
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| { "This rename cannot be done".to_string() })
+            ),
+        });
     }
     let mut notes = vec![
         match &folder {
@@ -5098,6 +5190,7 @@ pub(crate) fn plan_save_renames(
         false,
     )
     .map(|(renames, _)| renames)
+    .map_err(String::from)
 }
 
 /// [`plan_save_renames`]; with `ask`, a save whose owner cannot be told is
@@ -5110,7 +5203,7 @@ fn plan_save_renames_sorting(
     found: &[PathBuf],
     retroarch_running: bool,
     ask: bool,
-) -> Result<(Vec<SaveRename>, Vec<UncertainSave>), String> {
+) -> Result<(Vec<SaveRename>, Vec<UncertainSave>), Refusal> {
     if found.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -5138,7 +5231,7 @@ fn plan_save_renames_sorting(
             return Err(format!(
                 "{} is not a plain file, so it is not renamed. Rename refused. Nothing was changed.",
                 save.display()
-            ));
+            ).into());
         }
         if database
             .find_archive_id_by_absolute_path(save)
@@ -5148,7 +5241,7 @@ fn plan_save_renames_sorting(
             return Err(format!(
                 "{} is itself a library file, so it is not treated as a save. Rename refused. Nothing was changed.",
                 save.display()
-            ));
+            ).into());
         }
         let rest = file_name_of(save)
             .strip_prefix(&format!("{old_stem}."))
@@ -5186,15 +5279,15 @@ fn plan_save_renames_sorting(
         if let Some((refusal, _)) = &doubt
             && !ask
         {
-            return Err(format!("{refusal} Rename refused. Nothing was changed."));
+            return Err(format!("{refusal} Rename refused. Nothing was changed.").into());
         }
         let destination = save.with_file_name(format!("{new_stem}.{rest}"));
+        let shared_with =
+            claimed_by_another_game(&new_others, &new_stem, &file_name_of(&destination));
         let rename = (|| {
-            if let Some(other) =
-                claimed_by_another_game(&new_others, &new_stem, &file_name_of(&destination))
-            {
+            if let Some(other) = shared_with {
                 return Err(format!(
-                    "{} is a name {} would use for its saves too, so the renamed save would be shared with it. Rename refused. Nothing was changed.",
+                    "{} is a name {} {SAVE_NAME_SHARED}, so the renamed save would be shared with it. Rename refused. Nothing was changed.",
                     destination.display(),
                     other.display()
                 ));
@@ -5220,7 +5313,10 @@ fn plan_save_renames_sorting(
                 why,
                 rename,
             }),
-            None => renames.push(rename?),
+            None => renames.push(rename.map_err(|reason| Refusal {
+                kind: shared_with.is_some().then_some(RefusalKind::SaveNameTaken),
+                reason,
+            })?),
         }
     }
     Ok((renames, uncertain))
