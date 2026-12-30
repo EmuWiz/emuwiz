@@ -924,6 +924,12 @@ fn one_batch(
         process_bytes_read().saturating_sub(read_before) / 1_000_000
     );
     log::info!(
+        "swap rename step {} of {}: seconds by part of the apply ({})",
+        group.step,
+        group.of,
+        crate::dat::rename_apply::journal::take_phase_report()
+    );
+    log::info!(
         "swap rename step {} of {}: {} moves, {:.1} s making each move's preview, {:.1} s applying",
         group.step,
         group.of,
