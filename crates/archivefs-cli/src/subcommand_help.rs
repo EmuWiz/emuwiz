@@ -309,6 +309,10 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
         "Copy-first recovery of a library database whose write was cut off; changes the database only with --apply --confirm.",
     ),
     brief(
+        "rename-picture-preview",
+        "Read-only: lists where the artwork and manuals of a rename in which games traded names lie, and where they belong; writes and fetches nothing.",
+    ),
+    brief(
         "library-upgrade",
         "Upgrade an older library database; without --confirm it only reports.",
     ),

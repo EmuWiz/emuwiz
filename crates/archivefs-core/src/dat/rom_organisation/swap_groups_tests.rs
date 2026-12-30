@@ -1069,3 +1069,66 @@ fn the_picture_listing_names_a_cover_left_under_a_temporary_name() {
         "each place is freed by the other"
     );
 }
+
+/// A picture shared by two formats: copied for each, never over a different
+/// file, and kept while another game file carries its stem.
+#[test]
+fn the_picture_listing_proposes_copies_for_a_shared_picture_and_keeps_both_when_unsure() {
+    use crate::dat::rom_organisation::picture_listing::{Action, Evidence, list_pictures};
+    let lib = Ring::new(&[
+        "Game [a].tzx",
+        "Game [a2].tzx",
+        "Game [a].z80",
+        "Game [a3].z80",
+    ]);
+    let covers = lib.folder.join("covers");
+    std::fs::create_dir_all(&covers).unwrap();
+    std::fs::write(covers.join("Game [a].png"), "shared").unwrap();
+    std::fs::write(covers.join("Game [a2].png"), "different").unwrap();
+    let mut previews = lib.previews_of(&["Game [a].tzx", "Game [a2].tzx"], "tzx-ring");
+    previews.extend(lib.previews_of(&["Game [a].z80", "Game [a3].z80"], "z80-ring"));
+    let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+    let applied = apply_rings(
+        &refs,
+        &lib.db,
+        &lib.journal(),
+        &RetroArchSaveLocations::default(),
+        1000,
+        &AtomicBool::new(false),
+        Hooks {
+            parent: "shared-listing",
+            after_batch: &mut |_| {},
+            progress: &mut |_| {},
+        },
+    );
+    assert!(applied.results.iter().all(|(_, result)| result.is_ok()));
+    let listing = list_pictures(&lib.journal(), "shared-listing");
+    let line = |action: Action, to: &str| {
+        listing.lines.iter().any(|line| {
+            line.action == action
+                && line.from == covers.join("Game [a].png")
+                && line.to.as_ref() == Some(&covers.join(to))
+                && line.evidence == Evidence::Inferred
+        })
+    };
+    assert!(line(Action::Copy, "Game [a3].png"), "{listing:?}");
+    assert!(line(Action::Conflict, "Game [a2].png"), "{listing:?}");
+    // The stem is still carried by a game file after the rename.
+    assert!(
+        listing
+            .lines
+            .iter()
+            .any(|line| line.action == Action::Retain && line.from == covers.join("Game [a].png"))
+    );
+    assert!(
+        listing
+            .lines
+            .iter()
+            .all(|line| line.action != Action::Remove)
+    );
+    // Nothing was written.
+    assert_eq!(
+        std::fs::read_to_string(covers.join("Game [a2].png")).unwrap(),
+        "different"
+    );
+}

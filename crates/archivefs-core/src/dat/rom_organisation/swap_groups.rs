@@ -126,6 +126,9 @@ pub fn rings(wishes: &[(PathBuf, PathBuf)]) -> Vec<Vec<usize>> {
     found
 }
 
+/// A game's stem in its folder.
+type StemKey = (Option<PathBuf>, String);
+
 /// Whether `path` is a save, a picture, a state or another file kept beside a
 /// game, and so not another game of its name.
 #[must_use]
@@ -186,9 +189,8 @@ impl PictureHold {
         // The same stem in the same folder.
         let key =
             |path: &Path| lower(path).map(|stem| (path.parent().map(Path::to_path_buf), stem));
-        let mut formats: BTreeMap<(Option<PathBuf>, String), std::collections::BTreeSet<PathBuf>> =
-            BTreeMap::new();
-        let mut members: BTreeMap<&str, Vec<((Option<PathBuf>, String), String)>> = BTreeMap::new();
+        let mut formats: BTreeMap<StemKey, std::collections::BTreeSet<PathBuf>> = BTreeMap::new();
+        let mut members: BTreeMap<&str, Vec<(StemKey, String)>> = BTreeMap::new();
         let mut folders = std::collections::BTreeSet::new();
         for preview in previews.iter().chain(others) {
             if let Some(stem) = key(&preview.source) {

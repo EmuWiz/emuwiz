@@ -17,9 +17,50 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+/// How well a line is known.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Evidence {
+    /// A recorded artwork move, or a file at a temporary name that the
+    /// journal says a game was parked under.
+    Proven,
+    /// The position is taken from the file's name alone.
+    Inferred,
+}
+
+/// What is proposed for one picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Move it to the name it belongs under.
+    Move,
+    /// A shared picture: copy it to this game's name.
+    Copy,
+    /// The place already holds a byte-identical file: nothing is made, the
+    /// file is kept and recorded as retained.
+    Reuse,
+    /// The place holds a different file: never overwritten; both are kept
+    /// and the person is told.
+    Conflict,
+    /// A shared original that another game file still carries the stem of.
+    Retain,
+    /// A shared original once every game file that carried its stem has
+    /// moved on, and every copy is made.
+    Remove,
+}
+
+/// One proposal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    pub action: Action,
+    pub from: PathBuf,
+    pub to: Option<PathBuf>,
+    pub evidence: Evidence,
+}
+
 /// The listing.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PictureListing {
+    /// Every proposal, with how well it is known.
+    pub lines: Vec<Line>,
     /// A picture to move: where it lies now, where it belongs.
     pub moves: Vec<(PathBuf, PathBuf)>,
     /// Of those, the ones whose place is taken by a file no move of the
@@ -102,85 +143,138 @@ pub fn list_pictures(journal_dir: &Path, operation: &str) -> PictureListing {
             }
         }
     }
-    // A game's whole ring: games whose places lead to one another. A ring
-    // that touches a title of more than one file is left whole.
-    let mut ring_of: BTreeMap<&PathBuf, usize> = BTreeMap::new();
-    let mut rings = 0;
-    for (from, _) in &games {
-        if ring_of.contains_key(from) {
-            continue;
-        }
-        let mut at = *from;
-        loop {
-            ring_of.insert(at, rings);
-            match net.get(at) {
-                Some(next) if !ring_of.contains_key(next) => at = next,
-                _ => break,
-            }
-        }
-        // The files leading into this chain from before.
-        let mut back = *from;
-        while let Some((before, _)) = net.iter().find(|(_, to)| *to == back) {
-            if ring_of.contains_key(before) {
-                break;
-            }
-            ring_of.insert(before, rings);
-            back = before;
-        }
-        rings += 1;
-    }
-    let shared_stem = |path: &Path| {
-        stem(path).is_some_and(|stem| {
-            carried
-                .get(&(path.parent().map(Path::to_path_buf), stem))
-                .is_some_and(|files| files.len() > 1)
-        })
-    };
-    let held: BTreeSet<usize> = games
-        .iter()
-        .filter(|(from, to)| shared_stem(from) || shared_stem(to))
-        .filter_map(|(from, _)| ring_of.get(from).copied())
-        .collect();
     // Where each picture has been, from the records, oldest first.
     let mut recorded: Vec<(PathBuf, PathBuf, (u64, u64, u64))> =
         recorded_artwork(Target::RomMedia, journal_dir, &ids);
     recorded.reverse();
     let mut used = vec![false; recorded.len()];
+    // The stems games carry when the rename is over (renamed or not).
+    let carried_after: BTreeSet<(Option<PathBuf>, OsString)> = games
+        .iter()
+        .filter_map(|(_, to)| stem(to).map(|s| (to.parent().map(Path::to_path_buf), s)))
+        .chain(carried.iter().flat_map(|((folder, stem), files)| {
+            files
+                .iter()
+                .filter(|file| !net.contains_key(*file))
+                .map(|_| (folder.clone(), stem.clone()))
+                .collect::<Vec<_>>()
+        }))
+        .collect();
+    let named = |media: &Path, stem: &OsString, kind: Option<&std::ffi::OsStr>| {
+        let mut name = stem.clone();
+        if let Some(kind) = kind {
+            name.push(".");
+            name.push(kind);
+        }
+        media.join(name)
+    };
     let mut out = PictureListing::default();
-    for (from, to) in &games {
-        let (Some(old_stem), Some(new_stem)) = (stem(from), stem(to)) else {
+    let mut done: BTreeSet<PathBuf> = BTreeSet::new();
+    for (from, _) in &games {
+        let (Some(old_stem), Some(folder)) = (stem(from), from.parent()) else {
             continue;
         };
-        let Some(folder) = from.parent() else {
-            continue;
-        };
+        let parked = format!("{} (swapping", old_stem.to_string_lossy());
         for base in [Some(folder), folder.parent()].into_iter().flatten() {
             for media in crate::rom_folder_media::media_folders(base) {
                 for entry in std::fs::read_dir(&media).into_iter().flatten().flatten() {
                     let at = entry.path();
-                    if stem(&at).as_ref() != Some(&old_stem) {
+                    let Some(at_stem) = stem(&at) else {
+                        continue;
+                    };
+                    let at_temporary = at_stem.to_string_lossy().starts_with(&parked);
+                    if at_stem != old_stem && !at_temporary {
                         continue;
                     }
-                    if ring_of.get(from).is_some_and(|ring| held.contains(ring)) {
-                        out.shared.push(at);
+                    if !done.insert(at.clone()) {
                         continue;
                     }
+                    let owners: Vec<&(&PathBuf, &PathBuf)> = games
+                        .iter()
+                        .filter(|(other, _)| {
+                            other.parent() == Some(folder)
+                                && stem(other).as_ref() == Some(&old_stem)
+                        })
+                        .collect();
+                    let outsiders = carried
+                        .get(&(Some(folder.to_path_buf()), old_stem.clone()))
+                        .map_or(0, |files| {
+                            files.iter().filter(|f| !net.contains_key(*f)).count()
+                        });
+                    let kind = at.extension();
+                    if owners.len() + outsiders > 1 {
+                        // One picture, several game files: copied to each
+                        // game's new name, never over a different file; the
+                        // original goes only when nothing carries its stem.
+                        let mut every_place_made = true;
+                        for (_, to) in &owners {
+                            let Some(new_stem) = stem(to) else {
+                                continue;
+                            };
+                            let want = named(&media, &new_stem, kind);
+                            if want == at {
+                                continue;
+                            }
+                            let action = if std::fs::symlink_metadata(&want).is_err() {
+                                Action::Copy
+                            } else if same_bytes(&at, &want) {
+                                Action::Reuse
+                            } else {
+                                every_place_made = false;
+                                Action::Conflict
+                            };
+                            out.lines.push(Line {
+                                action,
+                                from: at.clone(),
+                                to: Some(want),
+                                evidence: Evidence::Inferred,
+                            });
+                        }
+                        out.shared.push(at.clone());
+                        let still_carried = outsiders > 0
+                            || carried_after
+                                .contains(&(Some(folder.to_path_buf()), old_stem.clone()));
+                        out.lines.push(Line {
+                            action: if still_carried || !every_place_made || at_temporary {
+                                Action::Retain
+                            } else {
+                                Action::Remove
+                            },
+                            from: at,
+                            to: None,
+                            evidence: Evidence::Inferred,
+                        });
+                        continue;
+                    }
+                    let Some((_, to)) = owners.first() else {
+                        continue;
+                    };
+                    let Some(new_stem) = stem(to) else {
+                        continue;
+                    };
                     let mut now = at.clone();
+                    let mut proven = at_temporary;
                     for (number, (was, then, _)) in recorded.iter().enumerate() {
                         if !used[number] && *was == now {
                             used[number] = true;
                             now = then.clone();
+                            proven = true;
                         }
                     }
-                    let mut name = new_stem.clone();
-                    if let Some(kind) = at.extension() {
-                        name.push(".");
-                        name.push(kind);
-                    }
-                    let want = media.join(name);
+                    let want = named(&media, &new_stem, kind);
                     if now == want {
                         out.in_place += 1;
                     } else if std::fs::symlink_metadata(&now).is_ok() {
+                        out.lines.push(Line {
+                            action: Action::Move,
+                            from: now.clone(),
+                            to: Some(want.clone()),
+                            evidence: if proven {
+                                Evidence::Proven
+                            } else {
+                                Evidence::Inferred
+                            },
+                        });
                         out.moves.push((now, want));
                     } else {
                         out.without_picture += 1;
@@ -197,4 +291,14 @@ pub fn list_pictures(journal_dir: &Path, operation: &str) -> PictureListing {
         .partition(|(_, to)| std::fs::symlink_metadata(to).is_ok() && !freed.contains(to));
     out.blocked = blocked;
     out
+}
+
+/// Whether two files hold the same bytes (read only).
+fn same_bytes(a: &Path, b: &Path) -> bool {
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) if x.len() == y.len() => {
+            matches!((std::fs::read(a), std::fs::read(b)), (Ok(x), Ok(y)) if x == y)
+        }
+        _ => false,
+    }
 }

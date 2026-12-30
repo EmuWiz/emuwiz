@@ -1,0 +1,66 @@
+//! `rename-picture-preview`: where the artwork and manuals of a rename in
+//! which games traded names lie, and where they belong. Read only: it opens
+//! no database, takes no lock and writes, renames and fetches nothing.
+use archivefs_core::dat::rom_organisation::picture_listing::{Action, Evidence, list_pictures};
+use std::fmt::Write as _;
+use std::path::PathBuf;
+
+pub fn run(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
+    let (mut journal, mut operation) = (None, None);
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--journal" => journal = args.next().map(PathBuf::from),
+            "--operation" => operation = args.next(),
+            other => {
+                return Err(format!(
+                    "rename-picture-preview: unknown argument {other}. Nothing was run.\n\
+                     usage: rename-picture-preview --journal <rename-transactions folder> --operation <id>"
+                )
+                .into());
+            }
+        }
+    }
+    let (Some(journal), Some(operation)) = (journal, operation) else {
+        return Err("rename-picture-preview needs --journal <folder> and --operation <id>".into());
+    };
+    let listing = list_pictures(&journal, &operation);
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Pictures and manuals of operation {operation} (read only; nothing was changed):"
+    );
+    let _ = writeln!(
+        out,
+        "{} in place, {} to move, {} blocked by a file nothing frees, {} without a picture found, {} shared by more than one game file.",
+        listing.in_place,
+        listing.moves.len(),
+        listing.blocked.len(),
+        listing.without_picture,
+        listing.shared.len()
+    );
+    for line in &listing.lines {
+        let action = match line.action {
+            Action::Move => "MOVE",
+            Action::Copy => "COPY",
+            Action::Reuse => "REUSE (identical file already there)",
+            Action::Conflict => "CONFLICT (different file there: keep both)",
+            Action::Retain => "KEEP (another game file still carries this name)",
+            Action::Remove => "REMOVE ORIGINAL (no game file carries this name)",
+        };
+        let evidence = match line.evidence {
+            Evidence::Proven => "PROVEN",
+            Evidence::Inferred => "INFERRED",
+        };
+        let _ = match &line.to {
+            Some(to) => writeln!(
+                out,
+                "{evidence}\t{action}\t{}\t->\t{}",
+                line.from.display(),
+                to.display()
+            ),
+            None => writeln!(out, "{evidence}\t{action}\t{}", line.from.display()),
+        };
+    }
+    Ok(out)
+}
