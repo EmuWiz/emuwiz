@@ -201,7 +201,7 @@ pub struct FolderList {
     pub preserved: usize,
     /// Moves only the checksums of an earlier RomM import show, with the old
     /// record's folder. Combined only with `use_romm`.
-    romm: Vec<(PathBuf, Pair)>,
+    pub(super) romm: Vec<(PathBuf, Pair)>,
     /// The person chose to combine those too. Off in every new list.
     pub use_romm: bool,
     /// Library folders that are not there now (their drive may be away).
