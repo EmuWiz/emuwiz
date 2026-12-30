@@ -600,6 +600,7 @@ fn record_rows(
         kept: Vec<KeptRecord>,
         unavailable: Option<String>,
         incomplete: bool,
+        drive_unrecorded: bool,
         to: BTreeMap<PathBuf, usize>,
     }
     let mut groups: BTreeMap<(i64, PathBuf), Group> = BTreeMap::new();
@@ -650,6 +651,14 @@ fn record_rows(
                 group.kept.push(KeptRecord {
                     path: entry.absolute_path.clone(),
                     why: entry.reason.clone(),
+                });
+            }
+            // Said in the old records' own list, where a person ticks it.
+            _ if entry.drive_unrecorded && removable.contains(&entry.archive_id) => {
+                group.drive_unrecorded = true;
+                group.kept.push(KeptRecord {
+                    path: entry.absolute_path.clone(),
+                    why: "EmuWiz did not record which drive this folder was on".into(),
                 });
             }
             class
@@ -727,6 +736,13 @@ fn record_rows(
             FolderKind::ScanIncomplete => {
                 Some("it has not been fully scanned: scan it again first".into())
             }
+            _ if group.combine.is_empty() && group.retire.is_empty() && group.drive_unrecorded => {
+                Some(
+                    "EmuWiz did not record which drive it was on: see Old records, where you can \
+                     say that no drive is missing"
+                        .into(),
+                )
+            }
             _ if group.combine.is_empty() && group.retire.is_empty() => {
                 Some("nothing in it can be cleaned up; its records are kept".into())
             }
@@ -770,7 +786,12 @@ fn record_rows(
     let candidates = plan
         .entries
         .iter()
-        .filter(|entry| review.contains(&entry.archive_id))
+        .filter(|entry| {
+            review.contains(&entry.archive_id)
+                || (entry.drive_unrecorded
+                    && removable.contains(&entry.archive_id)
+                    && !combined.contains_key(&entry.archive_id))
+        })
         .map(|entry| {
             let place = sources.get(&entry.source_folder_id);
             Candidate {
@@ -1265,7 +1286,7 @@ fn run_parts(
             }
         }
         match db.apply_forget_confirmed_missing(&plan) {
-            Ok(result) if result.receipt_path.is_none() => {
+            Ok(result) if result.receipt_path.is_none() && !result.not_checked.is_empty() => {
                 done.not_checked = result.not_checked.len();
                 stop(
                     &mut receipt,

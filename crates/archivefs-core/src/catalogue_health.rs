@@ -347,8 +347,9 @@ impl FolderState {
         matches!(self, Self::Away | Self::NotResponding)
     }
 
-    /// Nothing is at the folder, so no game in it is there.
-    pub fn holds_nothing(self) -> bool {
+    /// No game in it can be reached now. Says nothing about whether the files
+    /// are gone ([`crate::storage_state::StorageState::confirmed_gone`]).
+    pub fn cannot_be_reached(self) -> bool {
         !matches!(self, Self::NotConfirmed | Self::Busy)
     }
 }

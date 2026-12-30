@@ -34,8 +34,9 @@ pub use crate::database::combine_records::{CombineRun, combine_runs};
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
-use crate::bounded_paths::PathGate;
-use crate::catalogue_health::FolderState;
+use crate::bounded_paths::{PathGate, Storage};
+use crate::catalogue_health::{FolderState, SourceRootBinding};
+use crate::storage_state::{StorageState, look_for_all};
 use crate::{ArchiveFsError, Database, Result};
 
 /// The refusal every apply path returns until the real implementation lands.
@@ -335,7 +336,7 @@ pub fn summarize_library_cleanup(
     mark("matches", &mut since);
     recorded_files::add_proven(db, gate, &rows, &active, &roots, &mut found)?;
     romm_checksums::add_proven(db, &rows, &active, &mut found)?;
-    drop_unproven_removed(&mut found, &rows, &active, &roots, gate);
+    drop_unproven_old_places(db, &mut found, &rows, &active, &roots, gate)?;
     mark("old places", &mut since);
     let by_id: HashMap<i64, &relocation::Row> = rows.iter().map(|row| (row.id, row)).collect();
 
@@ -427,7 +428,12 @@ pub fn summarize_library_cleanup(
             break;
         }
         let probe = folder.clone();
-        if gate.ask(&folder, move || probe.symlink_metadata().is_err()) == Some(true) {
+        let gone = gate.ask(&folder, move || {
+            probe
+                .symlink_metadata()
+                .is_err_and(|error| Storage::from_error(&error) == Storage::Missing)
+        });
+        if gone == Some(true) {
             missing_directories += 1;
             missing_in_gone_folders += missing_ids
                 .iter()
@@ -508,56 +514,68 @@ pub fn summarize_library_cleanup(
 /// The most folders whose existence one summary checks.
 const MAX_FOLDERS_CHECKED: usize = 2000;
 
-/// A removed folder is never scanned again, so its old record is offered only
-/// while that folder can be read, holds something, and the file is not in it.
-fn drop_unproven_removed(
+/// Keeps only the matches whose old file is seen to be gone now. A folder
+/// taken out of the settings is never scanned again: its drive, when one was
+/// recorded, must be there and not hold the file ([`look_for_all`]). A folder
+/// of the settings was judged by its scan; here a file that came back since,
+/// or a drive that gives no clear answer, holds the match.
+fn drop_unproven_old_places(
+    db: &Database,
     found: &mut relocation::Relocation,
     rows: &[relocation::Row],
     active: &std::collections::HashSet<i64>,
     roots: &std::collections::HashMap<i64, PathBuf>,
     gate: &PathGate,
-) {
+) -> Result<()> {
     let by_id: std::collections::HashMap<i64, &relocation::Row> =
         rows.iter().map(|row| (row.id, row)).collect();
-    // One bounded look per removed root, not one per record: the root
-    // still answers and holds something, and which old paths are gone.
-    let mut asked: std::collections::HashMap<PathBuf, Vec<(i64, PathBuf)>> =
-        std::collections::HashMap::new();
+    // One bounded look for each folder, not one for each record.
+    let mut asked: std::collections::BTreeMap<i64, (Vec<i64>, Vec<PathBuf>)> =
+        std::collections::BTreeMap::new();
     for m in &found.clear {
-        if let Some(old) = by_id.get(&m.old)
-            && !active.contains(&old.source_id)
-            && let Some(root) = roots.get(&old.source_id)
-        {
-            asked
-                .entry(root.clone())
-                .or_default()
-                .push((old.id, old.path.clone()));
+        if let Some(old) = by_id.get(&m.old) {
+            let (ids, paths) = asked.entry(old.source_id).or_default();
+            ids.push(old.id);
+            paths.push(old.path.clone());
         }
     }
     let mut gone: std::collections::HashSet<i64> = std::collections::HashSet::new();
-    for (root, olds) in asked {
-        let folder = root.clone();
-        let answer = gate.ask_while_progressing(&root, move |progress| {
-            if crate::bounded_paths::holds_nothing(&folder).unwrap_or(true) {
-                return Vec::new();
-            }
-            olds.into_iter()
-                .filter(|(_, path)| {
-                    progress.tick();
-                    path.symlink_metadata()
-                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-                })
-                .map(|(id, _)| id)
-                .collect()
-        });
-        gone.extend(answer.unwrap_or_default());
-    }
-    found.clear.retain(|m| {
-        let Some(old) = by_id.get(&m.old) else {
-            return false;
+    for (source, (ids, paths)) in asked {
+        let Some(root) = roots.get(&source).cloned() else {
+            continue;
         };
-        active.contains(&old.source_id) || gone.contains(&old.id)
-    });
+        let folder = root.clone();
+        let states = if active.contains(&source) {
+            gate.ask_while_progressing(&root, move |progress| {
+                let gone_now = |path: &PathBuf| {
+                    progress.tick();
+                    match path.symlink_metadata() {
+                        Ok(_) => StorageState::Available,
+                        Err(error) => match Storage::from_error(&error) {
+                            Storage::Missing => StorageState::Missing,
+                            _ => StorageState::TimedOut,
+                        },
+                    }
+                };
+                paths.iter().map(gone_now).collect()
+            })
+        } else {
+            let recorded = db
+                .catalogue_source_binding(source)?
+                .and_then(|(json, _)| serde_json::from_str::<SourceRootBinding>(&json).ok());
+            gate.ask_while_progressing(&root, move |progress| {
+                look_for_all(&folder, recorded.as_ref(), false, &paths, &mut || {
+                    progress.tick()
+                })
+                .states
+            })
+        };
+        let states: Vec<StorageState> = states.unwrap_or_default();
+        let seen = ids.into_iter().zip(states);
+        gone.extend(seen.filter(|(_, s)| s.confirmed_gone()).map(|(id, _)| id));
+    }
+    found.clear.retain(|m| gone.contains(&m.old));
+    Ok(())
 }
 
 fn pair_of(found: &relocation::Match) -> crate::database::combine_records::CombinePair {
@@ -660,7 +678,7 @@ fn classified(
     recorded_files::add_proven(db, gate, &rows, &active, &roots, &mut found)?;
     follow.at("Comparing the checksums RomM read", 0, 0)?;
     romm_checksums::add_proven(db, &rows, &active, &mut found)?;
-    drop_unproven_removed(&mut found, &rows, &active, &roots, gate);
+    drop_unproven_old_places(db, &mut found, &rows, &active, &roots, gate)?;
     let by_id: std::collections::HashMap<i64, &relocation::Row> =
         rows.iter().map(|row| (row.id, row)).collect();
     follow.at("Looking whether the drives are there", 0, 0)?;

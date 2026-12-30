@@ -393,6 +393,26 @@ fn records_of_a_removed_game_folder_are_never_certain() {
         .unwrap();
     assert_eq!(moved, 2);
     let (cancel, gate) = (AtomicBool::new(false), PathGate::new());
+    // Which drive it was on was never recorded: not offered in this list.
+    let list = folder_list(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
+    let unrecorded = row(&list, &elsewhere);
+    assert_eq!(
+        (unrecorded.retire_count(), unrecorded.eligible()),
+        (0, false)
+    );
+    assert!(
+        unrecorded.why_not.as_ref().unwrap().contains("which drive"),
+        "{unrecorded:?}"
+    );
+    let binding = crate::catalogue_health::SourceRootBinding::inspect(&elsewhere).unwrap();
+    lib.db
+        .connection_for_tests()
+        .execute(
+            "INSERT INTO source_scan_bindings (source_folder_id,root_identity_json,generation) \
+             VALUES (99,?1,1)",
+            [serde_json::to_string(&binding).unwrap()],
+        )
+        .unwrap();
     let list = folder_list(&lib.db, &gate, &lib.places, &cancel, &|_| {}).unwrap();
     let removed = row(&list, &elsewhere);
     assert_eq!(removed.kind, FolderKind::RemovedFromSettings);

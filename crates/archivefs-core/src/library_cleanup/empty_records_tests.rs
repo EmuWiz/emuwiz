@@ -41,6 +41,7 @@ fn library() -> Library {
     }
     fs::write(root.join("before/a/early.zip"), "early").unwrap();
     fs::write(root.join("before/another file.txt"), "x").unwrap();
+    fs::write(root.join("before/a/notes.txt"), "x").unwrap();
     let config = Config {
         configured_source_roots: None,
         source_folders: vec![root.join("games"), root.join("before")],
@@ -276,25 +277,6 @@ fn a_file_that_came_back_since_the_look_changes_nothing() {
     scan_and_persist(&mut lib.db, &lib.config, "third").unwrap();
 }
 
-#[test]
-fn only_a_listing_that_was_read_shows_that_a_file_is_gone() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path().join("drive");
-    fs::create_dir_all(root.join("here")).unwrap();
-    fs::write(root.join("here/a"), "a").unwrap();
-    std::os::unix::fs::symlink(root.join("here"), root.join("link")).unwrap();
-    let paths: Vec<PathBuf> = ["here/a", "here/b", "no/such/c", "link/d", "../e"]
-        .iter()
-        .map(|path| root.join(path))
-        .collect();
-    assert_eq!(gone_from(&root, &paths, &mut || {}), [1, 2]);
-    assert!(gone_from(&root.join("absent"), &paths, &mut || {}).is_empty());
-    // One drive's `Pokémon.ZIP` is another's `pokémon.zip`, accents apart.
-    fs::write(root.join("Poke\u{301}mon.ZIP"), "a").unwrap();
-    let paths = [root.join("pok\u{e9}mon.zip"), root.join("pokemon.zip")];
-    assert_eq!(gone_from(&root, &paths, &mut || {}), [1]);
-}
-
 /// The step in which every game is looked for: the long one.
 const EVERY_GAME: &str = "Looking whether each game is still there";
 
@@ -382,7 +364,7 @@ fn a_record_whose_drive_gives_no_clear_answer_is_left_and_named() {
     assert_eq!(plan.removable().count(), 2, "{plan:#?}");
 
     let place = lib.root.join("before/a");
-    fs::remove_dir(&place).unwrap();
+    fs::remove_dir_all(&place).unwrap();
     std::os::unix::fs::symlink(&place, &place).unwrap();
     let result = lib.db.forget_reviewed(&plan).unwrap();
     assert_eq!(result.not_checked, [unclear]);
@@ -402,4 +384,74 @@ fn a_record_whose_drive_gives_no_clear_answer_is_left_and_named() {
         .preview_retire_chosen_records(&roots, &[unclear])
         .unwrap();
     assert_eq!(plan.removable().count(), 0);
+}
+
+/// The folder `before` was taken out of the settings. A collection was
+/// mounted at `before/a`: unmounted, only its empty place is left, on the
+/// folder's own drive. That shows nothing about the games in it.
+#[test]
+fn an_unmounted_collection_in_a_removed_folder_never_gives_its_records_away() {
+    let mut lib = library();
+    let removed = |list: &FolderList| {
+        let offered = list.empty_records.groups.iter().filter(|g| g.removed);
+        let listed = list
+            .rows
+            .iter()
+            .filter(|row| row.folder.ends_with("before"));
+        (
+            offered.map(|g| g.count()).sum::<usize>(),
+            listed.map(|row| row.retire_count()).sum::<usize>(),
+        )
+    };
+    let list = lib.look();
+    assert_eq!(
+        removed(&list),
+        (1, 1),
+        "the folder is there with other files"
+    );
+    fs::remove_file(lib.root.join("before/a/notes.txt")).unwrap();
+    let before = lib.everything();
+    assert!(
+        lib.retire(&list, "before").is_err(),
+        "looked at again first"
+    );
+    assert_eq!(lib.everything(), before);
+    assert_eq!(removed(&lib.look()), (0, 0));
+}
+
+/// The drive of a folder taken out of the settings is away: another one, or
+/// its bare mount point, is at the same place.
+#[test]
+fn records_of_a_removed_folder_stay_while_its_drive_is_away() {
+    let lib = library();
+    fs::remove_dir_all(lib.root.join("before")).unwrap();
+    let connection = lib.db.connection_for_tests();
+    let recorded: String = connection
+        .query_row(
+            "SELECT root_identity_json FROM source_scan_bindings b JOIN source_folders s \
+             ON s.id=b.source_folder_id WHERE s.path LIKE '%before'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let mut other: SourceRootBinding = serde_json::from_str(&recorded).unwrap();
+    let retired = |lib: &Library| -> usize {
+        let list = lib.look();
+        let rows = list
+            .rows
+            .iter()
+            .filter(|row| row.folder.ends_with("before"));
+        rows.map(|row| row.retire_count()).sum()
+    };
+    assert_eq!(retired(&lib), 1, "deleted from a drive that is there");
+    other.filesystem_type = if other.filesystem_type == 1 { 2 } else { 1 };
+    let changed = connection
+        .execute(
+            "UPDATE source_scan_bindings SET root_identity_json=?1 WHERE root_identity_json=?2",
+            [serde_json::to_string(&other).unwrap(), recorded],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    assert_eq!(retired(&lib), 0, "the drive it was on is not there");
+    assert!(lib.look().empty_records.groups.iter().all(|g| !g.removed));
 }

@@ -17,10 +17,11 @@
 //!   under it is busy, which is said as such.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::catalogue_health::FolderState;
+use crate::bounded_paths::Storage;
+use crate::catalogue_health::{FolderState, SourceRootBinding};
 use crate::source_availability::{Availability, ProbeResult};
 
 /// Where a game's file stands, in the eight states the owner named.
@@ -217,7 +218,6 @@ impl ErrorKind {
 pub fn error_kind(path: &Path, error: &io::Error) -> ErrorKind {
     // The errno reading every bounded look already uses: anything that is
     // not a clear answer counts as not answering, never as missing.
-    use crate::bounded_paths::Storage;
     match Storage::from_error(error) {
         Storage::NoPermission => return ErrorKind::Denied,
         Storage::Disconnected => return ErrorKind::Offline,
@@ -242,6 +242,173 @@ pub fn error_kind(path: &Path, error: &io::Error) -> ErrorKind {
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => ErrorKind::Denied,
         Err(_) => ErrorKind::Offline,
     }
+}
+
+/// What [`look_for_all`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LookedForAll {
+    /// The drive the library recorded for the folder is there now. False when
+    /// none was recorded: then "missing" is no proof
+    /// ([`StorageState::on_recorded_drive`]).
+    pub drive_proven: bool,
+    /// One for each path asked about, in order.
+    pub states: Vec<StorageState>,
+}
+
+/// Where each of `paths`, old places of games under `root`, stands: the look
+/// for many records at once, for clean-up. A deleted folder on a connected
+/// drive is told from a drive or collection that is away, which
+/// [`error_kind`] (one file, one folder) cannot do.
+///
+/// A file is missing only when the nearest folder above it that is there is
+/// on the drive `recorded` for `root`, was listed to the end and does not name
+/// the next step to it. An empty folder may be where a collection is mounted,
+/// so it says "offline", unless it is the recorded `root` itself or
+/// `mounts_known`: the caller has shown every mount inside `root` present.
+///
+/// Changes nothing. Call it inside a bounded look; `tick` says it gets on.
+pub(crate) fn look_for_all(
+    root: &Path,
+    recorded: Option<&SourceRootBinding>,
+    mounts_known: bool,
+    paths: &[PathBuf],
+    tick: &mut dyn FnMut(),
+) -> LookedForAll {
+    use std::os::unix::fs::MetadataExt;
+    let all = |state| LookedForAll {
+        drive_proven: false,
+        states: vec![state; paths.len()],
+    };
+    let device = match std::fs::symlink_metadata(root) {
+        Ok(meta) if meta.is_dir() => {
+            let there = match recorded {
+                Some(recorded) => {
+                    SourceRootBinding::inspect(root).is_some_and(|now| now.same_storage(recorded))
+                }
+                None => !crate::bounded_paths::holds_nothing(root).unwrap_or(true),
+            };
+            if !there {
+                return all(StorageState::Offline);
+            }
+            Some(meta.dev())
+        }
+        Ok(_) => return all(StorageState::Offline),
+        Err(error) => match (Storage::from_error(&error), recorded) {
+            // The folder itself was deleted: its drive may still be there.
+            (Storage::Missing, Some(_)) => None,
+            (Storage::Missing, None) => return all(StorageState::Offline),
+            (storage, _) => return all(no_answer(storage)),
+        },
+    };
+    let on_drive = |folder: &Path, meta: &std::fs::Metadata| match (device, recorded) {
+        (Some(device), _) => meta.dev() == device,
+        (None, Some(recorded)) => SourceRootBinding::inspect(folder)
+            .is_some_and(|now| recorded.same_filesystem(&now) == Some(true)),
+        (None, None) => false,
+    };
+    let mut known = std::collections::HashMap::new();
+    let states = paths
+        .iter()
+        .map(|path| {
+            // A path outside the folder, or one that goes back up, says nothing.
+            if !path.starts_with(root)
+                || path
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+            {
+                return StorageState::TimedOut;
+            }
+            let mut child = path.as_path();
+            while let Some(folder) = child
+                .parent()
+                .filter(|folder| device.is_none() || folder.starts_with(root))
+            {
+                tick();
+                let seen = known
+                    .entry(folder.to_path_buf())
+                    .or_insert_with(|| look_in(folder, &on_drive, tick));
+                match seen {
+                    FolderSeen::Gone => child = folder,
+                    FolderSeen::Unclear(state) => return *state,
+                    FolderSeen::Names(names) => {
+                        return match child.file_name() {
+                            Some(name) if names.contains(&alike(name)) => {
+                                if child == path {
+                                    StorageState::Available
+                                } else {
+                                    StorageState::TimedOut
+                                }
+                            }
+                            _ if names.is_empty()
+                                && !mounts_known
+                                && !(folder == root && recorded.is_some()) =>
+                            {
+                                StorageState::Offline
+                            }
+                            _ => StorageState::Missing,
+                        };
+                    }
+                }
+            }
+            StorageState::TimedOut
+        })
+        .collect();
+    LookedForAll {
+        drive_proven: recorded.is_some(),
+        states,
+    }
+}
+
+enum FolderSeen {
+    /// Not there: the folder above it is asked.
+    Gone,
+    /// All the names in it.
+    Names(std::collections::HashSet<String>),
+    Unclear(StorageState),
+}
+
+fn look_in(
+    folder: &Path,
+    on_drive: &dyn Fn(&Path, &std::fs::Metadata) -> bool,
+    tick: &mut dyn FnMut(),
+) -> FolderSeen {
+    let unclear = |error: &io::Error| FolderSeen::Unclear(no_answer(Storage::from_error(error)));
+    match std::fs::symlink_metadata(folder) {
+        Err(error) if Storage::from_error(&error) == Storage::Missing => FolderSeen::Gone,
+        Err(error) => unclear(&error),
+        Ok(meta) if meta.is_dir() && on_drive(folder, &meta) => {
+            let names: io::Result<_> = std::fs::read_dir(folder).and_then(|entries| {
+                entries
+                    .map(|entry| {
+                        tick();
+                        Ok(alike(&entry?.file_name()))
+                    })
+                    .collect()
+            });
+            names.map_or_else(|error| unclear(&error), FolderSeen::Names)
+        }
+        // A link, a file, or a folder on another drive.
+        Ok(_) => FolderSeen::Unclear(StorageState::Offline),
+    }
+}
+
+/// The state for a look that failed; never "missing".
+fn no_answer(storage: Storage) -> StorageState {
+    match storage {
+        Storage::NoPermission => StorageState::PermissionDenied,
+        Storage::Disconnected | Storage::Missing => StorageState::Offline,
+        Storage::Present | Storage::NotAnswering | Storage::Unreadable => StorageState::TimedOut,
+    }
+}
+
+/// A name as drives compare it that take upper and lower case, or two ways of
+/// writing an accent, for the same.
+fn alike(name: &std::ffi::OsStr) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    name.to_string_lossy()
+        .nfc()
+        .collect::<String>()
+        .to_lowercase()
 }
 
 /// When to ask again about a file in a temporary state: 5 s after the
@@ -377,6 +544,92 @@ mod tests {
             ErrorKind::Other
         );
         assert_eq!(ErrorKind::Other.state(), StorageState::TimedOut);
+    }
+
+    fn states(
+        root: &Path,
+        recorded: Option<&SourceRootBinding>,
+        mounts_known: bool,
+        names: &[&str],
+    ) -> LookedForAll {
+        let paths: Vec<PathBuf> = names.iter().map(|name| root.join(name)).collect();
+        look_for_all(root, recorded, mounts_known, &paths, &mut || {})
+    }
+
+    #[test]
+    fn only_a_folder_listed_on_the_recorded_drive_shows_that_a_file_is_gone() {
+        use StorageState::{Available, Missing, Offline, TimedOut};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("drive");
+        std::fs::create_dir_all(root.join("here")).unwrap();
+        std::fs::create_dir(root.join("empty")).unwrap();
+        std::fs::write(root.join("here/a"), "a").unwrap();
+        std::fs::write(root.join("Poke\u{301}mon.ZIP"), "a").unwrap();
+        std::os::unix::fs::symlink(root.join("here"), root.join("link")).unwrap();
+        std::os::unix::fs::symlink(root.join("loop"), root.join("loop")).unwrap();
+        let recorded = SourceRootBinding::inspect(&root).unwrap();
+        let names = [
+            "here/a",
+            "here/b",
+            "no/such/c",
+            "empty/d",
+            "link/e",
+            "loop/f",
+            "../g",
+            // One drive's `Pokémon.ZIP` is another's `pokémon.zip`.
+            "pok\u{e9}mon.zip",
+            "pokemon.zip",
+        ];
+        let expected = [
+            Available, Missing, Missing, Offline, Offline, Offline, TimedOut, Available, Missing,
+        ];
+        let looked = states(&root, Some(&recorded), false, &names);
+        assert_eq!(
+            (looked.drive_proven, &looked.states[..]),
+            (true, &expected[..])
+        );
+        // With every mount in the folder known, an empty folder is only empty.
+        let known = states(&root, Some(&recorded), true, &["empty/d"]);
+        assert_eq!(known.states, [Missing]);
+        // No drive was recorded: the same answers, and no proof.
+        let unproven = states(&root, None, false, &names);
+        assert_eq!(
+            (unproven.drive_proven, &unproven.states[..]),
+            (false, &expected[..])
+        );
+    }
+
+    #[test]
+    fn a_folder_on_another_drive_or_an_empty_place_never_shows_a_file_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap().join("drive");
+        std::fs::create_dir(&root).unwrap();
+        let recorded = SourceRootBinding::inspect(&root).unwrap();
+        // The recorded folder itself, with every game taken out of it.
+        let emptied = states(&root, Some(&recorded), false, &["a/b"]);
+        assert_eq!(emptied.states, [StorageState::Missing]);
+        // Empty, and nothing says which drive belongs there.
+        let nothing = states(&root, None, false, &["a/b"]);
+        assert_eq!(nothing.states, [StorageState::Offline]);
+        // Another drive is there now, holding other files.
+        std::fs::write(root.join("other"), "x").unwrap();
+        let other = SourceRootBinding {
+            device: recorded.device.wrapping_add(1),
+            filesystem_type: 0xef53,
+            filesystem_id: vec![7; 8],
+            ..recorded.clone()
+        };
+        let swapped = states(&root, Some(&other), false, &["a/b"]);
+        assert_eq!(swapped.states, [StorageState::Offline]);
+        // The folder is deleted: its drive is there, or it is not.
+        std::fs::write(dir.path().join("beside"), "x").unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        let deleted = states(&root, Some(&recorded), false, &["a/b"]);
+        assert_eq!(deleted.states, [StorageState::Missing]);
+        let away = states(&root, Some(&other), false, &["a/b"]);
+        assert_eq!(away.states, [StorageState::Offline]);
+        let unknown = states(&root, None, false, &["a/b"]);
+        assert_eq!(unknown.states, [StorageState::Offline]);
     }
 
     #[test]
