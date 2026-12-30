@@ -174,6 +174,8 @@ pub fn list_pictures(journal_dir: &Path, operation: &str) -> PictureListing {
     };
     let mut out = PictureListing::default();
     let mut done: BTreeSet<PathBuf> = BTreeSet::new();
+    // Shared originals only the renamed games had, every copy of them made.
+    let mut given_up: BTreeSet<PathBuf> = BTreeSet::new();
     // Each folder is listed once and its pictures indexed by name; the games
     // by folder and name. A game then finds its pictures and its namesakes
     // by a lookup, not by a walk over the folder or over every game.
@@ -270,6 +272,9 @@ pub fn list_pictures(journal_dir: &Path, operation: &str) -> PictureListing {
                             });
                         }
                         out.shared.push(at.clone());
+                        if outsiders == 0 && every_place_made && !at_temporary {
+                            given_up.insert(at.clone());
+                        }
                         let still_carried = outsiders > 0
                             || carried_after
                                 .contains(&(Some(folder.to_path_buf()), old_stem.clone()));
@@ -327,7 +332,28 @@ pub fn list_pictures(journal_dir: &Path, operation: &str) -> PictureListing {
             }
         }
     }
-    let freed: BTreeSet<PathBuf> = out.moves.iter().map(|(from, _)| from.clone()).collect();
+    // A renamed game may now carry that stem and bring its own picture: the
+    // shared original, copied for all who had it, makes way for it.
+    for line in &mut out.lines {
+        if line.action == Action::Retain
+            && given_up.contains(&line.from)
+            && out.moves.iter().any(|(_, to)| to == &line.from)
+        {
+            line.action = Action::Remove;
+        }
+    }
+    let freed: BTreeSet<PathBuf> = out
+        .moves
+        .iter()
+        .map(|(from, _)| from)
+        .chain(
+            out.lines
+                .iter()
+                .filter(|line| line.action == Action::Remove)
+                .map(|line| &line.from),
+        )
+        .cloned()
+        .collect();
     let (blocked, _): (Vec<_>, Vec<_>) = out
         .moves
         .iter()
