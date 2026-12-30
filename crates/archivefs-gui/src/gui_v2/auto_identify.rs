@@ -172,6 +172,13 @@ pub(super) struct State {
     /// Told to the worker every frame; the core pass reads it between sets
     /// and from its watcher while a set is read.
     others_busy: Arc<AtomicBool>,
+    /// What the other library work holding identification is ("a library
+    /// scan", "a rename …"), when known: the card and the shared list of
+    /// running work name it instead of showing an unexplained zero.
+    other_work: Option<&'static str>,
+    /// The person's own stop for the running pass: the only thing that stops
+    /// its planning (other work only keeps it from reading).
+    person_stop: Arc<AtomicBool>,
     /// What the passes of this run still have to read, so that a run of many
     /// passes plans once. Dropped whenever the library is read again for any
     /// other reason than this run's own results.
@@ -291,6 +298,8 @@ impl Default for State {
             receiver: None,
             cancel: None,
             others_busy: Arc::new(AtomicBool::new(false)),
+            person_stop: Arc::default(),
+            other_work: None,
             plans: Arc::default(),
             set_saved: false,
             results_moved: Arc::new(AtomicBool::new(false)),
@@ -598,6 +607,34 @@ impl State {
         }
     }
 
+    /// What the other library work is, told every frame before [`Self::tick`].
+    pub(super) fn note_other_work(&mut self, what: Option<&'static str>) {
+        self.other_work = what;
+    }
+
+    /// For the shared list of running work (Activity and the status bar):
+    /// identification is due but waits for other library work, and what
+    /// that work is. `None` when it is not waiting.
+    /// Read by the shared running-work list (MORPHEUS, unlisted_waiting).
+    #[allow(dead_code)]
+    pub(super) fn waiting_line(&self) -> Option<String> {
+        (self.enabled && !self.stopped_for_session && self.waiting_for_other_work).then(|| {
+            match (self.held_by_game(), self.other_work) {
+                (Some(game), _) => {
+                    format!("Identifying games waits while {game} is running")
+                }
+                (None, Some(what)) => format!("Identifying games waits for {what} to finish"),
+                (None, None) => "Identifying games waits for other library work to finish".into(),
+            }
+        })
+    }
+
+    /// A fresh "the person stopped it" flag for the pass about to start.
+    pub(super) fn person_stop_for_pass(&mut self) -> Arc<AtomicBool> {
+        self.person_stop = Arc::default();
+        self.person_stop.clone()
+    }
+
     /// The plans kept for the next pass, shared with its worker.
     pub(super) fn plans(&self) -> Arc<Mutex<KeptPlans>> {
         self.plans.clone()
@@ -645,6 +682,7 @@ impl State {
     /// saved) and starts no other until EmuWiz is opened again.
     pub(super) fn stop_for_session(&mut self) {
         self.stopped_for_session = true;
+        self.person_stop.store(true, Ordering::Relaxed);
         self.request_stop();
         if let Some(cancel) = &self.counts_cancel {
             cancel.store(true, Ordering::Relaxed);
@@ -936,6 +974,16 @@ impl State {
     /// and the Activity page say so: work is running even though no job is listed.
     pub(super) fn counting_now(&self) -> bool {
         self.counts_receiver.is_some() && !self.stopped_for_session
+    }
+
+    /// A count that never finishes, for a page test that needs one running.
+    #[cfg(test)]
+    pub(super) fn pretend_counting_for_test(
+        &mut self,
+    ) -> std::sync::mpsc::Sender<Result<CollectionCounts, String>> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.counts_receiver = Some(receiver);
+        sender
     }
 
     /// The numbers shown are being counted again.
@@ -1276,6 +1324,11 @@ impl State {
             if let Some(game) = self.held_by_game() {
                 return format!(
                     "Paused while {game} is running, so nothing slows your game. It carries on by itself when it stops."
+                );
+            }
+            if let Some(what) = self.other_work {
+                return format!(
+                    "Waiting for {what} to finish: nothing can be checked while it runs. It carries on by itself when that is done."
                 );
             }
             return "Paused while you work on your library. It carries on by itself when that is done.".into();
@@ -1850,6 +1903,7 @@ fn production_pass(
     others: &AtomicBool,
     progress: &dyn Fn(AutoPassProgress),
     plans: &Mutex<KeptPlans>,
+    person_stop: &AtomicBool,
     include_remote: bool,
     include_local_archives: bool,
 ) -> Result<AutoPassReport, String> {
@@ -1900,6 +1954,7 @@ fn production_pass(
             busy: &|| others.load(Ordering::Relaxed),
             include_remote,
             include_local_archives,
+            planning_stop: Some(person_stop),
         },
         AutoPassLimits::default(),
         cancel,
@@ -2072,6 +2127,8 @@ impl super::App {
                     || self.load_job.is_some()
                     || self.person_is_working()),
         );
+        let what = self.other_change_reason();
+        self.auto_identify.note_other_work(what);
         let frame = Frame {
             ready: self.loaded && self.preferences_restored,
             loading: self.load_job.is_some(),
@@ -2172,6 +2229,7 @@ impl super::App {
         // Tests never read the person's library: they start passes explicitly.
         if self.auto_identify.tick(now, frame) && !cfg!(test) {
             let plans = self.auto_identify.plans();
+            let person_stop = self.auto_identify.person_stop_for_pass();
             let include_remote = self.auto_identify.include_remote;
             let include_local_archives = self.auto_identify.include_local_archives;
             self.auto_identify
@@ -2181,6 +2239,7 @@ impl super::App {
                         others,
                         progress,
                         &plans,
+                        &person_stop,
                         include_remote,
                         include_local_archives,
                     )

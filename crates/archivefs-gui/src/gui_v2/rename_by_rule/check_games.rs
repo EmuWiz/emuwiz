@@ -1090,6 +1090,7 @@ mod tests {
             candidates: Vec::new(),
             agreed: None,
             preview: Err(NO_VERIFIED_NAME.into()),
+            refusal: None,
         };
         let rows = vec![row("/g/a.gbc"), row("/g/b.gbc"), row("/g/c.gbc")];
         let none = std::collections::HashSet::new();
@@ -1122,6 +1123,7 @@ mod tests {
             candidates: Vec::new(),
             agreed: None,
             preview: Err(NO_VERIFIED_NAME.into()),
+            refusal: None,
         };
         let rows = vec![row("/g/a.tap"), row("/g/b.tap")];
         let none = std::collections::HashSet::new();
@@ -1201,6 +1203,7 @@ mod tests {
             candidates: Vec::new(),
             agreed: None,
             preview: Err(why),
+            refusal: None,
         };
         let rows = vec![
             row("/g/never.adf", NO_VERIFIED_NAME.into()),
@@ -1347,6 +1350,7 @@ mod known_before_the_check_tests {
             candidates: Vec::new(),
             agreed: None,
             preview: Err("Type the text to find.".into()),
+            refusal: None,
         };
         state.rows.push(row.clone());
         assert!(waits_for_catalogue(&state, &row));

@@ -622,7 +622,8 @@ fn tags_of(name: &str) -> Vec<String> {
 /// A catalogue entry name's title key, as [`crate::loose_cartridge::title_key`]
 /// gives a file name's (an entry name has no extension to drop).
 fn entry_title_key(entry_name: &str) -> Option<String> {
-    crate::loose_cartridge::title_key(&format!("{entry_name}.entry"))
+    // A `/` in a description is part of the title, not a folder.
+    crate::loose_cartridge::title_key(&format!("{}.entry", as_file_stem(entry_name)))
 }
 
 /// Whether a tag names a region or language (`JP`, `USA`, `Europe`, `En,Fr`).
@@ -658,6 +659,14 @@ fn is_region(tag: &str) -> bool {
         "asia",
         "en",
         "ja",
+        "sv",
+        "pt",
+        "ko",
+        "zh",
+        "da",
+        "fi",
+        "pl",
+        "ru",
     ];
     tag.split([',', '-', ' '])
         .map(str::trim)
@@ -669,6 +678,107 @@ fn is_region(tag: &str) -> bool {
 fn is_revision(tag: &str) -> bool {
     tag.starts_with("rev ")
         || (tag.starts_with('v') && tag[1..].starts_with(|c: char| c.is_ascii_digit()))
+}
+
+/// The words that number one part of a set (`Disk 1 of 2`, `Side B`).
+const PART_WORDS: [&str; 6] = ["disk", "disc", "side", "tape", "cart", "part"];
+
+/// Two-letter language codes, as No-Intro writes them in a list.
+const LANGUAGES: &[&str] = &[
+    "en", "ja", "fr", "de", "es", "it", "nl", "sv", "pt", "ko", "zh", "da", "fi", "pl", "ru",
+];
+
+/// One country written the same way whatever the naming style (`JP` and
+/// `Japan`, `US` and `USA`, `EU` and `Europe`).
+fn country(code: &str) -> &str {
+    match code {
+        "jp" => "japan",
+        "us" => "usa",
+        "eu" => "europe",
+        "de" => "germany",
+        "fr" => "france",
+        "es" => "spain",
+        "it" => "italy",
+        "au" => "australia",
+        "kr" => "korea",
+        "cn" => "china",
+        "br" => "brazil",
+        other => other,
+    }
+}
+
+/// What a name says, kind by kind: its countries, its languages, its
+/// revision, and each part word on its own (`disk`, `side`, …), so that one
+/// shared value of a kind never hides a clash in another.
+fn what_it_says(tags: &[String]) -> BTreeMap<String, BTreeSet<String>> {
+    let mut said: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut add = |kind: &str, value: String| {
+        said.entry(kind.to_string()).or_default().insert(value);
+    };
+    for tag in tags {
+        if is_region(tag) {
+            let parts = tag
+                .split([',', '-', ' '])
+                .map(str::trim)
+                .filter(|part| !part.is_empty());
+            // Languages only when every part is a language code: a list
+            // ("En,Fr,De") or a lone code that is no country ("En", "Ja").
+            // "(USA, Europe)" and "(De)" (Germany, in TOSEC) name countries.
+            let parts = parts.collect::<Vec<_>>();
+            let languages = parts.iter().all(|part| LANGUAGES.contains(part))
+                && (tag.contains(',') || matches!(tag.as_str(), "en" | "ja"));
+            let parts = parts.into_iter();
+            for part in parts {
+                if languages {
+                    add("language", part.to_string());
+                } else {
+                    add("country", country(part).to_string());
+                }
+            }
+        } else if is_revision(tag) {
+            add("revision", tag.clone());
+        } else if let Some(word) = PART_WORDS
+            .iter()
+            .find(|word| tag.starts_with(*word) && tag[word.len()..].starts_with(' '))
+        {
+            add(
+                &format!("part {word}"),
+                tag[word.len()..].trim().to_string(),
+            );
+        }
+    }
+    said
+}
+
+/// Whether an entry says something the file contradicts: for some kind
+/// (country, language, revision, or one part word), both say something and
+/// they have nothing in common. Such an entry is a different game (another
+/// country's release, the other disk or side), never a likely match.
+fn contradicts(ours: &[String], theirs: &[String]) -> bool {
+    let (ours, theirs) = (what_it_says(ours), what_it_says(theirs));
+    ours.iter().any(|(kind, values)| {
+        theirs
+            .get(kind)
+            .is_some_and(|other| values.is_disjoint(other))
+    })
+}
+
+/// A catalogue entry's name as a file name: descriptions may hold `/`, `\`,
+/// `:` or control characters, which no file name may have (Rename refuses
+/// them), and may start with a dot.
+fn as_file_stem(entry_name: &str) -> String {
+    let mut stem: String = entry_name
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .map(|ch| match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+            other => other,
+        })
+        .collect();
+    while stem.starts_with('.') {
+        stem.remove(0);
+    }
+    stem.trim().to_string()
 }
 
 /// The game's extension as it stands (`.zip`, `.d88`), kept on any name
@@ -734,6 +844,7 @@ pub fn suggest(file_name: &str, index: &EntryIndex, why_not_verified: &str) -> V
         .to_string();
     let mut scored: Vec<(usize, bool, &(String, String))> = candidates
         .iter()
+        .filter(|candidate| !contradicts(&ours, &tags_of(&candidate.1)))
         .map(|candidate| {
             let theirs = tags_of(&candidate.1);
             let shared = ours.iter().filter(|tag| theirs.contains(tag)).count();
@@ -778,7 +889,7 @@ pub fn suggest(file_name: &str, index: &EntryIndex, why_not_verified: &str) -> V
             LikelyMatch {
                 source_id: source_id.clone(),
                 entry_name: entry_name.clone(),
-                proposed_name: format!("{entry_name}{extension}"),
+                proposed_name: format!("{}{extension}", as_file_stem(entry_name)),
                 evidence,
                 strength: if rank == 0 && all && full == 1 {
                     Strength::Strong
@@ -793,13 +904,18 @@ pub fn suggest(file_name: &str, index: &EntryIndex, why_not_verified: &str) -> V
 
 /// Why a game has no exact catalogue match, from what checks saved about
 /// it: the newest re-check note for it, or the plain reason.
-fn why_not_verified(notes: &[&DatRecheckAttempt]) -> String {
+/// `checked`: some compatible catalogue has a saved answer for it.
+fn why_not_verified(notes: &[&DatRecheckAttempt], checked: bool) -> String {
     notes
         .iter()
         .max_by(|a, b| a.attempted_at.cmp(&b.attempted_at))
         .map_or_else(
             || {
-                "No catalogue entry has exactly this file's contents (its checksums differ), so the name is a suggestion from the title, not a verified identity.".to_string()
+                if checked {
+                    "No catalogue confirmed this file's contents when it was last checked (that result may be out of date), so the name is a suggestion from the title, not a verified identity.".to_string()
+                } else {
+                    "Not checked against the catalogues yet, so the name is a suggestion from the title, not a verified identity.".to_string()
+                }
             },
             |note| {
                 format!(
@@ -831,7 +947,7 @@ pub fn likely_matches(
     if index.is_empty() {
         return Ok(BTreeMap::new());
     }
-    let (games, matched, _) = games_of(db, configured, &compatible, platform)?;
+    let (games, matched, answered) = games_of(db, configured, &compatible, platform)?;
     let wanted: BTreeSet<&str> = compatible.iter().map(|c| c.source_id.as_str()).collect();
     let attempts = db.dat_recheck_attempts()?;
     let mut notes: HashMap<i64, Vec<&DatRecheckAttempt>> = HashMap::new();
@@ -852,7 +968,10 @@ pub fn likely_matches(
         else {
             continue;
         };
-        let why = why_not_verified(notes.get(&game.id).map_or(&[][..], Vec::as_slice));
+        let why = why_not_verified(
+            notes.get(&game.id).map_or(&[][..], Vec::as_slice),
+            answered.contains(&game.id),
+        );
         let likely = suggest(file_name, &index, &why);
         if !likely.is_empty() {
             found.insert(game.id, likely);
@@ -1031,7 +1150,9 @@ mod tests {
             &index,
             "checksums differ",
         );
-        assert_eq!(likely.len(), 3);
+        // The other disk is another part of the set, never offered.
+        assert_eq!(likely.len(), 2, "{likely:#?}");
+        assert!(likely.iter().all(|one| !one.entry_name.contains("Disk 2")));
         assert_eq!(likely[0].strength, Strength::Strong, "{likely:#?}");
         assert_eq!(
             likely[0].proposed_name,
@@ -1073,6 +1194,104 @@ mod tests {
         let index = index(&["Galaga (1988)(Namco)(JP)"]);
         assert!(suggest("Bosconian (1988).zip", &index, "why").is_empty());
         assert!(suggest("(JP).zip", &index, "why").is_empty());
+    }
+
+    #[test]
+    fn an_entry_whose_region_revision_or_part_contradicts_the_file_is_not_offered() {
+        let index = index(&[
+            "Gradius (1987)(Konami)(US)(Rev 1)(Side A)",
+            "Gradius (1987)(Konami)(JP)(Rev 2)(Side A)",
+            "Gradius (1987)(Konami)(JP)(Rev 1)(Side B)",
+            "Gradius (1987)(Konami)(JP)(Rev 1)(Side A)",
+        ]);
+        let likely = suggest(
+            "Gradius (1987)(Konami)(JP)(Rev 1)(Side A).zip",
+            &index,
+            "why",
+        );
+        assert_eq!(likely.len(), 1, "{likely:#?}");
+        assert_eq!(
+            likely[0].entry_name,
+            "Gradius (1987)(Konami)(JP)(Rev 1)(Side A)"
+        );
+        // A list of countries is countries, not languages.
+        let index_lists = self::index(&[
+            "Gradius (1987)(Konami)(Japan)",
+            "Gradius (1987)(Konami)(Europe)",
+        ]);
+        let lists = suggest(
+            "Gradius (1987)(Konami)(USA, Europe).zip",
+            &index_lists,
+            "why",
+        );
+        assert_eq!(lists.len(), 1, "{lists:#?}");
+        assert_eq!(lists[0].entry_name, "Gradius (1987)(Konami)(Europe)");
+        // A shared language never hides another country, a shared disk
+        // never hides another side, and one naming style matches another.
+        let index_mixed = self::index(&[
+            "Gradius (1987)(Konami)(USA)(En)",
+            "Gradius (1987)(Konami)(Disk 1 of 2)(Side B)",
+            "Gradius (1987)(Konami)(JP)(Disk 1 of 2)(Side A)",
+        ]);
+        assert!(
+            suggest("Gradius (1987)(Konami)(Japan)(En).zip", &index_mixed, "why")
+                .iter()
+                .all(|one| !one.entry_name.contains("USA"))
+        );
+        let sides = suggest(
+            "Gradius (1987)(Konami)(Japan)(Disk 1 of 2)(Side A).zip",
+            &index_mixed,
+            "why",
+        );
+        assert_eq!(sides.len(), 1, "{sides:#?}");
+        assert_eq!(
+            sides[0].entry_name,
+            "Gradius (1987)(Konami)(JP)(Disk 1 of 2)(Side A)"
+        );
+        // Languages beside the same region are no contradiction.
+        let index_eu = self::index(&["Gradius (1987)(Konami)(Europe)"]);
+        assert_eq!(
+            suggest(
+                "Gradius (1987)(Konami)(Europe)(En,Fr,De).zip",
+                &index_eu,
+                "why"
+            )
+            .len(),
+            1
+        );
+        // A file that names no region, revision or part is contradicted by none.
+        assert_eq!(suggest("Gradius.zip", &index, "why").len(), 3);
+    }
+
+    #[test]
+    fn a_proposed_name_is_always_a_usable_file_name() {
+        let index = index(&[
+            "Ys: Ancient Ys Vanished (1988)(Falcom)(JP)",
+            "Ys I/II (1989)(Falcom)(JP)",
+        ]);
+        let likely = suggest(
+            "Ys - Ancient Ys Vanished (1988)(Falcom)(JP).d88",
+            &index,
+            "why",
+        );
+        assert_eq!(likely.len(), 1, "{likely:#?}");
+        assert_eq!(
+            likely[0].proposed_name,
+            "Ys- Ancient Ys Vanished (1988)(Falcom)(JP).d88"
+        );
+        let likely = suggest("Ys I-II (1989)(Falcom)(JP).d88", &index, "why");
+        assert_eq!(likely.len(), 1, "{likely:#?}");
+        assert_eq!(likely[0].proposed_name, "Ys I-II (1989)(Falcom)(JP).d88");
+        assert_eq!(as_file_stem("..hidden"), "hidden");
+    }
+
+    #[test]
+    fn a_game_never_checked_is_not_said_to_have_different_checksums() {
+        let never = why_not_verified(&[], false);
+        assert!(never.contains("Not checked"), "{never}");
+        assert!(!never.contains("checksum"), "{never}");
+        let earlier = why_not_verified(&[], true);
+        assert!(earlier.contains("last checked"), "{earlier}");
     }
 
     #[test]

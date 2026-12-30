@@ -863,3 +863,23 @@ fn hasheous_hashes_exactly_the_member_the_shared_core_selector_picks() {
         assert_eq!(hasheous, core, "{path:?}");
     }
 }
+
+/// The saved hashes of an archived game are the archive's own, so they are
+/// never sent for it; the checksum of the game inside, from its verified
+/// match, is, without the archive being read.
+#[test]
+fn an_archives_own_checksum_is_never_sent_for_the_game_inside_it() {
+    let mut game = saved(1, Some(SHA1));
+    game.archive.absolute_path = "/home/user/games/Fixture Quest.7z".into();
+    assert_eq!(availability(&game), Availability::Unavailable(ARCHIVE));
+    game.verified_content = Some(Box::new(super::super::library::VerifiedContent {
+        sha1: Some(content_sha1()),
+        ..Default::default()
+    }));
+    assert_eq!(
+        availability(&game),
+        Availability::Saved {
+            sha1: content_sha1()
+        }
+    );
+}

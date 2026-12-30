@@ -1280,6 +1280,7 @@ impl RuleState {
                         Some(&control),
                         &mut |chunk| {
                             titles::read_package_kinds(&chunk);
+                            titles::probe_read_only(&chunk);
                             let _ = sender.send(PreviewMsg::Rows(chunk));
                         },
                     );
@@ -1295,6 +1296,7 @@ impl RuleState {
                             candidates: Vec::new(),
                             agreed: None,
                             preview: Err(format!("Could not open the library: {error}")),
+                            refusal: None,
                         })
                         .collect();
                     let _ = sender.send(PreviewMsg::Rows(rows));
@@ -2093,6 +2095,19 @@ impl App {
             .collect()
     }
 
+    /// The title each game's own file gave, where its saved identity report
+    /// has one (a disc header). Never a catalogue name.
+    fn rule_games_detected(&self) -> std::collections::HashMap<std::path::PathBuf, (String, bool)> {
+        self.rule_game_ids()
+            .into_values()
+            .filter_map(|id| self.library.game(id))
+            .filter_map(|game| {
+                let title = titles::detected_from_report(game.archive.identity_report.as_ref()?)?;
+                Some((game.archive.absolute_path.clone(), title))
+            })
+            .collect()
+    }
+
     fn rule_games_gone(&self) -> std::collections::HashSet<std::path::PathBuf> {
         split_gone(
             self.rule_game_ids()
@@ -2123,6 +2138,7 @@ impl App {
             self.rename_rule.art_ids = self.rule_game_ids();
             self.rename_rule.gone = self.rule_games_gone();
             titles::set_scummvm(self.rule_games_scummvm());
+            titles::set_detected(self.rule_games_detected());
             self.rename_rule.start_preview(games);
         }
     }
@@ -4064,6 +4080,7 @@ mod tests {
             agreed: (candidates.len() == 1).then(|| candidates[0].clone()),
             candidates,
             preview: Err("Not renamed in this synthetic list.".into()),
+            refusal: None,
         }
     }
 
@@ -5668,6 +5685,7 @@ mod second_copy_tests {
             candidates: Vec::new(),
             agreed: None,
             preview: Err(preview.into()),
+            refusal: None,
         }
     }
 
@@ -5885,6 +5903,7 @@ mod scummvm_tests {
                 agreed: None,
                 candidates: Vec::new(),
                 preview: Err(names::NO_VERIFIED_NAME.into()),
+                refusal: None,
             };
             titles::hold_back_file_rename(&mut row);
             state.platforms.insert(path.clone(), "scummvm".into());
@@ -5918,6 +5937,7 @@ mod scummvm_tests {
             preview: Err(
                 "This rename cannot be done: the source is not a supported file object".into(),
             ),
+            refusal: None,
         };
         titles::hold_back_file_rename(&mut row);
         assert_eq!(
@@ -5927,5 +5947,133 @@ mod scummvm_tests {
         assert!(keeps_name(&row) && !needs_review(&row) && titles::title_only(&ps3));
         // Any other game is untouched by it.
         assert!(titles::scummvm_reason(std::path::Path::new("/games/nes/a.nes")).is_none());
+    }
+
+    fn plain_row(path: &std::path::Path, title: &str) -> RuleRow {
+        RuleRow {
+            source: path.to_path_buf(),
+            title: title.into(),
+            current: title.into(),
+            proposed: None,
+            agreed: None,
+            candidates: Vec::new(),
+            preview: Err(names::NO_VERIFIED_NAME.into()),
+            refusal: None,
+        }
+    }
+
+    #[test]
+    fn a_detected_title_waits_for_the_person_and_is_never_a_verified_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let game = locked.join("disc.iso");
+        std::fs::write(&game, b"x").unwrap();
+        let open_game = dir.path().join("open.iso");
+        std::fs::write(&open_game, b"x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let (row, open_row) = (plain_row(&game, "disc"), plain_row(&open_game, "open"));
+        titles::probe_read_only(&[row.clone(), open_row.clone()]);
+        // Only a process that cannot write anyway (root) sees nothing to test.
+        let root = unsafe { libc::geteuid() } == 0;
+        if !root {
+            assert!(
+                titles::title_only(&game),
+                "a read-only folder is title only"
+            );
+        }
+        assert!(!titles::title_only(&open_game), "a writable game is not");
+        titles::set_detected(
+            [
+                (game.clone(), ("Header Title".to_string(), false)),
+                (open_game.clone(), ("Other Title".to_string(), false)),
+            ]
+            .into(),
+        );
+        let mut state = RuleState::default();
+        // Nothing applies by itself.
+        assert!(
+            titles::pending(
+                std::slice::from_ref(&row),
+                &Default::default(),
+                RuleKind::Catalogue,
+                &state.titles
+            )
+            .is_empty()
+        );
+        state
+            .titles
+            .detected
+            .accept([game.clone(), open_game.clone()]);
+        let pending = titles::pending(
+            &[row.clone(), open_row],
+            &Default::default(),
+            RuleKind::Catalogue,
+            &state.titles,
+        );
+        if !root {
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].2.text(), "Header Title");
+            assert!(matches!(pending[0].2, titles::NewTitle::Detected(_)));
+            assert!(
+                pending[0]
+                    .2
+                    .source_words()
+                    .contains("not checked against a catalogue")
+            );
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn a_path_the_check_cannot_settle_is_neither_read_only_nor_missing() {
+        let gone = std::path::PathBuf::from("/nonexistent-phoenix-test/dir/game.iso");
+        titles::probe_read_only(&[plain_row(&gone, "game")]);
+        assert!(!titles::title_only(&gone));
+    }
+
+    #[test]
+    fn the_disc_header_title_is_read_from_the_saved_identity_report() {
+        let mut image = vec![0u8; 0x400];
+        image[0..6].copy_from_slice(b"SMNE01");
+        image[0x18..0x1c].copy_from_slice(&[0x5d, 0x1c, 0x9e, 0xa3]);
+        image[0x20..0x20 + 8].copy_from_slice(b"My Title");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("game.iso");
+        std::fs::write(&path, &image).unwrap();
+        let report =
+            archivefs_core::game_identity::inspect_catalogued_game_identity(&path, Some("Wii"));
+        assert_eq!(
+            titles::detected_from_report(&report),
+            Some(("My Title".to_string(), false))
+        );
+    }
+
+    #[test]
+    fn a_raw_n64_name_is_offered_only_where_the_title_is_still_the_file_name() {
+        let bare = std::path::PathBuf::from("/games-n64-test/Star Fox 64.z64");
+        let named = std::path::PathBuf::from("/games-n64-test/Zelda.z64");
+        titles::set_detected(
+            [
+                (bare.clone(), ("STARFOX64".to_string(), true)),
+                (named.clone(), ("ZELDA".to_string(), true)),
+            ]
+            .into(),
+        );
+        let bare_row = plain_row(&bare, "Star Fox 64");
+        let mut named_row = plain_row(&named, "The Legend of Zelda: Ocarina of Time");
+        named_row.current = "Zelda".into();
+        assert_eq!(
+            titles::detected_title(&bare_row).as_deref(),
+            Some("STARFOX64")
+        );
+        assert_eq!(titles::detected_title(&named_row), None);
+        // A header read as ordinary text (a disc) is not held back.
+        titles::set_detected([(named.clone(), ("Zelda Disc".to_string(), false))].into());
+        assert_eq!(
+            titles::detected_title(&named_row).as_deref(),
+            Some("Zelda Disc")
+        );
     }
 }

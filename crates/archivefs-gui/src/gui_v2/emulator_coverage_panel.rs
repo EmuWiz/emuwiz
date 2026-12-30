@@ -219,7 +219,8 @@ fn chip(state: &CoverageState) -> (&'static str, Chip) {
         CoverageState::Available { .. } => ("Not set up", Chip::Attention),
         CoverageState::NotStarted { .. } => ("Open it once", Chip::Attention),
         CoverageState::SettingsRefused { .. } => ("Needs attention", Chip::Attention),
-        CoverageState::Unsupported => ("Not supported", Chip::Neutral),
+        CoverageState::Unsupported => ("No emulator known", Chip::Neutral),
+        CoverageState::NoLaunchSupport => ("EmuWiz can't start it yet", Chip::Neutral),
     }
 }
 

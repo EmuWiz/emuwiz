@@ -35,6 +35,7 @@
 
 pub mod assets;
 pub mod cache_index;
+pub mod catch_up;
 pub mod engine;
 pub mod evidence;
 pub mod http;

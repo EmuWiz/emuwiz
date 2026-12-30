@@ -2116,6 +2116,7 @@ mod offer_layout_tests {
             agreed: None,
             candidates: vec![candidate],
             preview: Err("Needs a choice.".into()),
+            refusal: None,
         }
     }
 
@@ -2267,6 +2268,7 @@ mod empty_rule_and_bulk_names_tests {
             agreed,
             candidates: Vec::new(),
             preview: Err("Not renamed.".into()),
+            refusal: None,
         }
     }
 

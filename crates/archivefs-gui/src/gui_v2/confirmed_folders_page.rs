@@ -1532,7 +1532,12 @@ fn unsystemed_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Optio
                 .strong(),
             )
             .on_hover_text(folder.folder.display().to_string());
+            ui.add(egui::Label::new(folder.folder.display().to_string()).wrap());
             ui.label(unsystemed_summary(folder));
+            ui.label(examples_text(folder));
+            for line in likely_systems(folder) {
+                ui.label(line);
+            }
             let named: &[&'static str] = match &folder.disks_say {
                 Some(says) => {
                     ui.label(disks_say_text(says));
@@ -1737,6 +1742,91 @@ fn unsystemed_summary(folder: &UnsystemedFolder) -> String {
         text.push_str(&format!(" {guessed} more {} {guess}.", have(guessed)));
     }
     format!("{text} Kinds of file: {}.", kinds.join(", "))
+}
+
+/// File names shown for a folder, and the systems named for it.
+const EXAMPLES: usize = 5;
+const SYSTEMS_NAMED: usize = 4;
+
+/// Up to five of the file names, taking from each kind in turn so that a
+/// mixed folder shows each of them.
+fn examples_text(folder: &UnsystemedFolder) -> String {
+    let longest = folder
+        .kinds
+        .iter()
+        .map(|k| k.paths.len())
+        .max()
+        .unwrap_or(0);
+    let names: Vec<String> = (0..longest)
+        .flat_map(|at| folder.kinds.iter().filter_map(move |k| k.paths.get(at)))
+        .filter_map(|path| path.file_name())
+        .take(EXAMPLES)
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    let all: usize = folder.kinds.iter().map(|k| k.paths.len()).sum();
+    let more = all.saturating_sub(names.len());
+    let mut text = format!("For example: {}", names.join(", "));
+    if more > 0 {
+        text.push_str(&format!(" (and {more} more)"));
+    }
+    text
+}
+
+/// What is already known about which system it is, strongest first, each with
+/// its reason. Nothing is read: this is what the page's own look found. A
+/// shared kind of file alone never ranks one system above another.
+fn likely_systems(folder: &UnsystemedFolder) -> Vec<String> {
+    let name = |id: &str| archivefs_core::platform::display_name_for(id).to_string();
+    let mut lines = Vec::new();
+    let mut named: Vec<&str> = Vec::new();
+    if let Some(says) = &folder.disks_say {
+        for id in &says.systems {
+            named.push(id);
+            lines.push(format!(
+                "{}: named by {} of the {} disks looked at.",
+                name(id),
+                says.said,
+                says.read
+            ));
+        }
+    }
+    if let Some(id) = folder.suggested.as_deref()
+        && !named.contains(&id)
+    {
+        lines.push(format!(
+            "{}: the folder or file names point to it (a guess).",
+            name(id)
+        ));
+    }
+    for kind in &folder.kinds {
+        let what = match &kind.extension {
+            Some(extension) => format!("{extension} files"),
+            None => "games inside archives".to_string(),
+        };
+        lines.push(match (&kind.extension, kind.systems.as_slice()) {
+            (None, _) => format!("Cannot tell from {what}: any system may be inside."),
+            (_, []) => format!("Cannot tell from {what}: no system is known to use them."),
+            (_, [only]) => format!("{what} are used by {} only.", name(only)),
+            (_, several) => {
+                let some: Vec<String> = several
+                    .iter()
+                    .take(SYSTEMS_NAMED)
+                    .map(|id| name(id))
+                    .collect();
+                let rest = several.len().saturating_sub(some.len());
+                let rest = if rest > 0 {
+                    format!(" and {rest} more")
+                } else {
+                    String::new()
+                };
+                format!(
+                    "Cannot tell from {what} alone: used by {}{rest}.",
+                    some.join(", ")
+                )
+            }
+        });
+    }
+    lines
 }
 
 fn kind_label(extension: Option<&str>, games: usize) -> String {
@@ -1978,6 +2068,53 @@ mod tests {
             assert!(note.starts_with(expected), "{note}");
             drop(dir);
         }
+    }
+
+    fn folder_of(kinds: &[(Option<&str>, &[&str], &[&'static str])]) -> UnsystemedFolder {
+        UnsystemedFolder {
+            folder: "/home/user/games/box".into(),
+            games: 0,
+            guessed: 0,
+            kinds: kinds
+                .iter()
+                .map(|(extension, files, systems)| unsystemed_folders::Kind {
+                    extension: extension.map(str::to_string),
+                    games: files.len(),
+                    paths: files
+                        .iter()
+                        .map(|f| Path::new("/home/user/games/box").join(f))
+                        .collect(),
+                    systems: systems.to_vec(),
+                })
+                .collect(),
+            together: Vec::new(),
+            suggested: None,
+            disks_say: None,
+            reach: None,
+        }
+    }
+
+    #[test]
+    fn the_question_shows_examples_and_says_when_it_cannot_tell() {
+        let folder = folder_of(&[
+            (
+                Some(".bin"),
+                &["a.bin", "b.bin", "c.bin", "d.bin", "e.bin", "f.bin"],
+                &["psx", "megadrive", "atari2600", "saturn", "segacd"],
+            ),
+            (Some(".xyz"), &["z.xyz"], &[]),
+        ]);
+        assert_eq!(
+            examples_text(&folder),
+            "For example: a.bin, z.xyz, b.bin, c.bin, d.bin (and 2 more)"
+        );
+        let lines = likely_systems(&folder);
+        assert!(lines[0].starts_with("Cannot tell from .bin files alone"));
+        assert!(lines[0].ends_with("and 1 more."), "{}", lines[0]);
+        assert_eq!(
+            lines[1],
+            "Cannot tell from .xyz files: no system is known to use them."
+        );
     }
 
     fn candidate(games: usize, left_out: usize, conflicts: usize, mixed: usize) -> Candidate {

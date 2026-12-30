@@ -27,6 +27,7 @@ fn report(verified: usize, saved: usize, left: usize) -> AutoPassReport {
         backup_taken: None,
         plan_kept: false,
         catalogues_changed: false,
+        end_line: String::new(),
     }
 }
 
@@ -1800,4 +1801,32 @@ fn counting_the_collection_counts_as_running_work_unless_paused() {
     assert!(state.counting_now());
     state.stopped_for_session = true;
     assert!(!state.counting_now());
+}
+
+/// While a rename runs, identification says it is waiting for the rename,
+/// on its card and in the shared list of running work, never an unexplained
+/// zero.
+#[test]
+fn identification_waiting_for_a_rename_says_so() {
+    let mut state = State::default();
+    assert_eq!(state.waiting_line(), None);
+    state.waiting_for_other_work = true;
+    state.note_other_work(Some("a rename"));
+    assert_eq!(
+        state.waiting_line().as_deref(),
+        Some("Identifying games waits for a rename to finish")
+    );
+    let card = state.status_line();
+    assert!(card.starts_with("Waiting for a rename to finish"), "{card}");
+    state.note_other_work(None);
+    assert_eq!(
+        state.waiting_line().as_deref(),
+        Some("Identifying games waits for other library work to finish")
+    );
+    state.stop_for_session();
+    assert_eq!(
+        state.waiting_line(),
+        None,
+        "paused by the person: not waiting"
+    );
 }

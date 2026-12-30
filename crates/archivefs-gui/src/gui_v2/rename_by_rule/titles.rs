@@ -53,7 +53,180 @@ pub(super) fn keeps_its_file_name(path: &Path) -> bool {
 /// Whether the row is offered a new title and never a new file name: a game
 /// read in place from a collection archive, or a 7z or RAR file.
 pub(super) fn title_only(path: &Path) -> bool {
-    scummvm_reason(path).is_some() || inside_collection_archive(path) || keeps_its_file_name(path)
+    scummvm_reason(path).is_some()
+        || inside_collection_archive(path)
+        || keeps_its_file_name(path)
+        || known_read_only(path)
+}
+
+/// Games whose file or folder was found read-only (a read-only drive or
+/// folder, or no write permission). Filled on the preview worker only; a game
+/// the check could not settle in time is NOT in it: "cannot tell now" is
+/// never read-only and never missing.
+static READ_ONLY: std::sync::RwLock<Option<HashSet<PathBuf>>> = std::sync::RwLock::new(None);
+
+fn known_read_only(path: &Path) -> bool {
+    READ_ONLY
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|set| set.contains(path))
+}
+
+/// What the check found for one path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Writable {
+    Yes,
+    No,
+    /// Not settled (missing path, odd error): treated as no information.
+    Unknown,
+}
+
+/// Whether `dir_or_file` can be written, by the system's own access check
+/// (it sees read-only mounts and permissions). Opens and changes nothing.
+fn writable(path: &Path) -> Writable {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return Writable::Unknown;
+    };
+    // SAFETY: `c` is a valid NUL-terminated path; access() only reads it.
+    if unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0 {
+        return Writable::Yes;
+    }
+    match std::io::Error::last_os_error().raw_os_error() {
+        Some(libc::EROFS | libc::EACCES | libc::EPERM) => Writable::No,
+        _ => Writable::Unknown,
+    }
+}
+
+/// How long one batch may spend looking at storage.
+const WRITABLE_CHECK_BUDGET: Duration = Duration::from_secs(4);
+
+/// Finds which of `rows` sit on read-only storage, within a time budget. On
+/// the worker only, never on the GUI thread. A path the check did not reach
+/// in time, or could not settle, is left out and keeps its normal route.
+pub(super) fn probe_read_only(rows: &[RuleRow]) {
+    let todo: Vec<PathBuf> = rows
+        .iter()
+        .map(|row| row.source.clone())
+        .filter(|path| !title_only(path))
+        .collect();
+    if todo.is_empty() {
+        return;
+    }
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let wanted = todo.len();
+    std::thread::spawn(move || {
+        for path in todo {
+            let read_only = match path.parent() {
+                Some(parent) => {
+                    let file = writable(&path);
+                    let folder = writable(parent);
+                    // A folder is read-only when it says so; a file that
+                    // cannot be written to is only a reason when the folder
+                    // cannot take a rename either.
+                    (folder == Writable::No || (file == Writable::No && folder != Writable::Yes))
+                        .then_some(true)
+                }
+                None => None,
+            };
+            if sender.send((path, read_only)).is_err() {
+                return;
+            }
+        }
+    });
+    let deadline = Instant::now() + WRITABLE_CHECK_BUDGET;
+    let mut found = Vec::new();
+    for _ in 0..wanted {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match receiver.recv_timeout(left) {
+            Ok((path, Some(true))) => found.push(path),
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    if !found.is_empty() {
+        READ_ONLY
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(Default::default)
+            .extend(found);
+    }
+}
+
+/// Title text each game's own file gave (a disc header). Set when a preview
+/// starts, from the library's saved identity report. Never a catalogue name.
+/// The bool is true for a raw header name (upper case, cut short): offered
+/// only where the game still has just its file name for a title.
+static DETECTED: std::sync::RwLock<Option<HashMap<PathBuf, (String, bool)>>> =
+    std::sync::RwLock::new(None);
+
+pub(super) fn set_detected(titles: HashMap<PathBuf, (String, bool)>) {
+    *DETECTED.write().unwrap_or_else(|e| e.into_inner()) = Some(titles);
+}
+
+/// The detected title to offer for this game: a raw header name only while
+/// the library title is still the bare file name (or empty), never against a
+/// catalogue name or a title the person typed.
+pub(super) fn detected_title(row: &RuleRow) -> Option<String> {
+    let (title, raw) = DETECTED
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|titles| titles.get(&row.source).cloned())?;
+    if !raw {
+        return Some(title);
+    }
+    let stem = row
+        .source
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let bare = row.title.trim().is_empty() || row.title == stem || row.title == row.current;
+    bare.then_some(title)
+}
+
+/// The title a game's saved identity report read from the file itself.
+pub(super) fn detected_from_report(
+    report: &archivefs_core::game_identity::GameIdentityReport,
+) -> Option<(String, bool)> {
+    use archivefs_core::game_identity::IdentityKind;
+    report
+        .evidence
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.kind,
+                IdentityKind::DolphinDiscTitle | IdentityKind::N64ImageName
+            )
+        })
+        .find_map(|item| {
+            let title = clean_new_title(item.value.as_deref()?).ok()?;
+            Some((title, item.kind == IdentityKind::N64ImageName))
+        })
+}
+
+/// Which games the person chose to give their detected title. The one place
+/// to change when the choice is kept in the library's naming-approvals table
+/// instead of memory (until then it is lost on leaving the page).
+#[derive(Default)]
+pub(in crate::gui_v2) struct DetectedApprovals {
+    accepted: HashSet<PathBuf>,
+}
+
+impl DetectedApprovals {
+    pub fn accept(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.accepted.extend(paths);
+    }
+    pub fn is_accepted(&self, path: &Path) -> bool {
+        self.accepted.contains(path)
+    }
+    pub fn forget(&mut self, path: &Path) {
+        self.accepted.remove(path);
+    }
+    pub fn len(&self) -> usize {
+        self.accepted.len()
+    }
 }
 
 /// The ScummVM games of the page, with why each is title only. Set when a
@@ -126,12 +299,18 @@ pub(super) fn scummvm_reason_for(platform_source: Option<&str>) -> &'static str 
     }
 }
 
+/// Why a game on read-only storage keeps its file name.
+const READ_ONLY_SOURCE: &str =
+    "Read-only here, so the file keeps its name. Its library title can change.";
+
 /// Why this row's file keeps its name, in words.
 pub(super) fn title_only_reason(path: &Path) -> &'static str {
     if let Some(why) = scummvm_reason(path) {
         why
     } else if inside_collection_archive(path) {
         IN_COLLECTION_ARCHIVE
+    } else if known_read_only(path) && !keeps_its_file_name(path) {
+        READ_ONLY_SOURCE
     } else {
         archivefs_core::dat::rom_organisation::name_sources::kept_name_row(path)
     }
@@ -191,12 +370,15 @@ pub(super) enum NewTitle {
     Verified(CandidateName),
     /// A catalogue name not proved against the file, accepted by the person.
     Suggested(CandidateName),
+    /// Read from the game's own file (a disc header), not checked against any
+    /// catalogue. Used only after the person chose it.
+    Detected(String),
 }
 
 impl NewTitle {
     pub(super) fn text(&self) -> &str {
         match self {
-            Self::Typed(title) | Self::Rule(title) => title,
+            Self::Typed(title) | Self::Rule(title) | Self::Detected(title) => title,
             Self::Verified(candidate) | Self::Suggested(candidate) => &candidate.stem,
         }
     }
@@ -207,6 +389,7 @@ impl NewTitle {
             Self::Rule(_) => "made by your rule",
             Self::Verified(_) => "verified catalogue name",
             Self::Suggested(_) => "suggested catalogue name, not verified",
+            Self::Detected(_) => "read from the file itself, not checked against a catalogue",
         }
     }
 }
@@ -246,6 +429,8 @@ pub(super) fn new_title(row: &RuleRow, kind: RuleKind, titles: &Titles) -> Optio
         // Never a title from a guess for a 7z or RAR file: only a verified
         // name, or one the person typed or made with their own rule.
         NewTitle::Suggested(suggestion(row)?.clone())
+    } else if titles.detected.is_accepted(&row.source) {
+        NewTitle::Detected(detected_title(row)?)
     } else {
         return None;
     };
@@ -260,6 +445,8 @@ pub(in crate::gui_v2) struct Titles {
     pub typed: HashMap<PathBuf, String>,
     /// Rows whose unverified catalogue suggestion the person chose to use.
     pub accepted: HashSet<PathBuf>,
+    /// Rows whose detected title the person chose to use.
+    pub detected: DetectedApprovals,
     /// The row whose title is being typed, and the text so far.
     pub editing: Option<(PathBuf, String)>,
     pub confirming: bool,
@@ -313,6 +500,9 @@ fn apply(
                 NewTitle::Typed(_) | NewTitle::Rule(_) => TitleOrigin::Manual,
                 NewTitle::Verified(c) => TitleOrigin::VerifiedCatalogue(c.label),
                 NewTitle::Suggested(c) => TitleOrigin::SuggestedCatalogue(c.label),
+                NewTitle::Detected(_) => {
+                    TitleOrigin::DetectedFromFile("the file's own header".into())
+                }
             };
             TitleRequest {
                 path,
@@ -388,6 +578,7 @@ impl RuleState {
                 for (path, title) in &applied {
                     self.titles.typed.remove(path);
                     self.titles.accepted.remove(path);
+                    self.titles.detected.forget(path);
                     for game in self.last_games.iter_mut().filter(|g| g.path == *path) {
                         game.title = title.clone();
                     }
@@ -498,7 +689,7 @@ pub(super) fn controls(ui: &mut egui::Ui, state: &mut RuleState, busy: bool) {
     let state_name = format!(
         "{:?}:{}",
         state.effective_kind(),
-        state.titles.accepted.len()
+        state.titles.accepted.len() + state.titles.detected.len()
     );
     let count = state.memoised(format!("titles-pending:{state_name}"), || {
         pending(
@@ -532,6 +723,33 @@ pub(super) fn controls(ui: &mut egui::Ui, state: &mut RuleState, busy: bool) {
             .clicked()
     {
         state.titles.accepted.extend(suggested);
+    }
+    let detected: Vec<PathBuf> = state.memoised(format!("titles-detected:{state_name}"), || {
+        state
+            .rows
+            .iter()
+            .filter(|row| {
+                title_only(&row.source)
+                    && !state.excluded.contains(&row.source)
+                    && !state.titles.detected.is_accepted(&row.source)
+                    && new_title(row, state.effective_kind(), &state.titles).is_none()
+                    && detected_title(row).is_some_and(|title| title != row.title)
+            })
+            .map(|row| row.source.clone())
+            .collect()
+    });
+    if !detected.is_empty()
+        && ui
+            .add_enabled(
+                !busy,
+                egui::Button::new(format!("Use {} detected titles", detected.len())),
+            )
+            .on_hover_text(
+                "Titles read from the games' own files. Not checked against a catalogue, so never shown as verified. Nothing changes until you choose Change library titles.",
+            )
+            .clicked()
+    {
+        state.titles.detected.accept(detected);
     }
     let titles = format!("{count} library title{}", if count == 1 { "" } else { "s" });
     if count > 0

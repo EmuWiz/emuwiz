@@ -11,6 +11,7 @@ use archivefs_core::game_identity_view::GameIdentityView;
 use archivefs_core::identity_source::screenscraper::ScreenScraperCredentials;
 use archivefs_core::metadata_aggregation::{AssetKind, Provider};
 use archivefs_core::metadata_engine::{
+    catch_up::CatchUpSettings,
     engine::{KnownFacts, ProviderStep, ScrapeReport, ScrapeRequest, needs_another_look},
     evidence::{GameEvidence, evidence_from_view},
     limiter::{Held, Priority, RequestLimiter},
@@ -23,7 +24,7 @@ use eframe::egui;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 
 fn evidence_of(archive: &PersistedArchive) -> Result<GameEvidence, String> {
     evidence_with(archive, &mut HashMap::new())
@@ -177,6 +178,11 @@ fn fetch(asked: Asked) -> Result<(ScrapeReport, Vec<String>), String> {
 // The window calls this when a library load brings newly verified games.
 pub(super) fn catch_up(games: Vec<(PersistedArchive, KnownFacts)>) -> Result<usize, String> {
     let root = engine_root()?;
+    // Off or paused: nothing is read or sent. What is due is found again at
+    // the next start, from the records themselves.
+    if !CatchUpSettings::load(&root).may_run() {
+        return Ok(0);
+    }
     let store = MetadataStore::new(&root);
     let pending_file = root.join(CATCH_UP_PENDING);
     let saved = read_pending(&pending_file);
@@ -223,6 +229,8 @@ pub(super) fn catch_up(games: Vec<(PersistedArchive, KnownFacts)>) -> Result<usi
     let refusals = Refusals::watch(&limiter, started);
     let mut stopped = false;
     let mut worked = 0;
+    let mut by_person = false;
+    let _progress = Progress::start(due.len());
     // A few at a time: "Get artwork" is not locked out until all are done.
     for group in due.chunks(5) {
         with_engine(
@@ -236,7 +244,10 @@ pub(super) fn catch_up(games: Vec<(PersistedArchive, KnownFacts)>) -> Result<usi
             |scraper, _, _| {
                 stopped = each_until(
                     group,
-                    || refusals.any(),
+                    || {
+                        by_person = by_person || !CatchUpSettings::load(&root).may_run();
+                        by_person || refusals.any()
+                    },
                     |(path, evidence, known)| {
                         let report = scraper.scrape_game(
                             evidence,
@@ -249,6 +260,7 @@ pub(super) fn catch_up(games: Vec<(PersistedArchive, KnownFacts)>) -> Result<usi
                             state.games.remove(path);
                         }
                         worked += 1;
+                        Progress::advance();
                     },
                 );
             },
@@ -261,12 +273,60 @@ pub(super) fn catch_up(games: Vec<(PersistedArchive, KnownFacts)>) -> Result<usi
     if state.games.is_empty() {
         state.failures = 0;
         state.not_before = 0;
-    } else {
+    } else if !by_person {
+        // Stopping it is not a failure: no waiting when it is resumed.
         state.failures = state.failures.saturating_add(1);
         state.not_before = now_unix() + back_off_seconds(state.failures);
     }
     write_pending(&pending_file, &state)?;
     Ok(worked)
+}
+
+/// How far the run in this window has got: games done and games due.
+static RUNNING: Mutex<Option<(usize, usize)>> = Mutex::new(None);
+
+pub(super) struct Progress;
+
+impl Progress {
+    fn start(total: usize) -> Self {
+        Self::set(Some((0, total)));
+        Self
+    }
+
+    fn set(value: Option<(usize, usize)>) {
+        *RUNNING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = value;
+    }
+
+    fn advance() {
+        if let Some((done, _)) = RUNNING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .as_mut()
+        {
+            *done += 1;
+        }
+    }
+
+    pub(super) fn now() -> Option<(usize, usize)> {
+        *RUNNING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        Self::set(None);
+    }
+}
+
+/// Games left unfinished, and when they are tried again (0: at the next start
+/// or on Resume).
+pub(super) fn catch_up_left(root: &Path) -> (usize, u64) {
+    let pending = read_pending(&root.join(CATCH_UP_PENDING));
+    (pending.games.len(), pending.not_before)
 }
 
 /// The games a catch-up has started on and not finished, by file.
@@ -330,7 +390,7 @@ impl<'a> Refusals<'a> {
 
 /// Works through `items` until `stop` says so, asked before each one. True if
 /// it stopped early.
-fn each_until<T>(items: &[T], stop: impl Fn() -> bool, mut work: impl FnMut(&T)) -> bool {
+fn each_until<T>(items: &[T], mut stop: impl FnMut() -> bool, mut work: impl FnMut(&T)) -> bool {
     for item in items {
         if stop() {
             return true;
