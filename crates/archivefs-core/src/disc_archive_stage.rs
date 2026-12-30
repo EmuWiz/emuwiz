@@ -366,11 +366,42 @@ mod tests {
             .member_metadata()
             .map(|(n, s)| (n.to_string(), s))
             .collect();
-        let mut got = 0u64;
+        let mut chunks: Vec<usize> = Vec::new();
         let result = source.stream_member(0, 1 << 30, &AtomicBool::new(false), &mut |c| {
-            got += c.len() as u64;
+            chunks.push(c.len());
             Ok(())
         });
+        let got = (
+            chunks.len(),
+            chunks.iter().sum::<usize>(),
+            chunks.iter().rev().take(3).copied().collect::<Vec<_>>(),
+        );
+        let mut source2 = SevenZArchiveSource::open(
+            &archive,
+            &trusted,
+            ArchiveLimits::default(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let mut c2 = 0usize;
+        let r2 = source2.stream_member(1, 1 << 30, &AtomicBool::new(false), &mut |c| {
+            c2 += c.len();
+            Ok(())
+        });
+        let one = archive(temp.path(), &[("Only.iso", 1_000_003)]);
+        let mut source3 = SevenZArchiveSource::open(
+            &one,
+            &trusted,
+            ArchiveLimits::default(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        let mut c3 = 0usize;
+        let r3 = source3.stream_member(0, 1 << 30, &AtomicBool::new(false), &mut |c| {
+            c3 += c.len();
+            Ok(())
+        });
+        let got = format!("{got:?} idx1={c2}:{r2:?} single={c3}:{r3:?}");
         panic!("DIAG names={names:?} got={got} result={result:?}");
     }
 }
