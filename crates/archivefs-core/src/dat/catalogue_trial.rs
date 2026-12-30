@@ -689,7 +689,7 @@ fn tags_kind(tags: &[String], kind: fn(&str) -> bool) -> BTreeSet<&str> {
 }
 
 /// Whether an entry says something the file contradicts: both name a
-/// region, a revision or a part, and not the same one. Such an entry is a
+/// region, a revision or a part, and none in common. Such an entry is a
 /// different game (another region's release, the other disk), never a
 /// likely match.
 fn contradicts(ours: &[String], theirs: &[String]) -> bool {
@@ -697,7 +697,9 @@ fn contradicts(ours: &[String], theirs: &[String]) -> bool {
         .into_iter()
         .any(|kind| {
             let (a, b) = (tags_kind(ours, kind), tags_kind(theirs, kind));
-            !a.is_empty() && !b.is_empty() && a != b
+            // Disjoint, not merely different: "(Europe)(En,Fr,De)" and
+            // "(Europe)" agree on the region.
+            !a.is_empty() && !b.is_empty() && a.is_disjoint(&b)
         })
 }
 
@@ -1151,6 +1153,17 @@ mod tests {
         assert_eq!(
             likely[0].entry_name,
             "Gradius (1987)(Konami)(JP)(Rev 1)(Side A)"
+        );
+        // Languages beside the same region are no contradiction.
+        let index_eu = index(&["Gradius (1987)(Konami)(Europe)"]);
+        assert_eq!(
+            suggest(
+                "Gradius (1987)(Konami)(Europe)(En,Fr,De).zip",
+                &index_eu,
+                "why"
+            )
+            .len(),
+            1
         );
         // A file that names no region, revision or part is contradicted by none.
         assert_eq!(suggest("Gradius.zip", &index, "why").len(), 3);
