@@ -1790,3 +1790,14 @@ fn a_reload_during_a_count_that_changes_nothing_lets_it_run_on() {
     assert_eq!(state.library_loaded, loaded + 1);
     let _ = release.send(());
 }
+
+#[test]
+fn counting_the_collection_counts_as_running_work_unless_paused() {
+    let mut state = State::default();
+    assert!(!state.counting_now());
+    let (_sender, receiver) = std::sync::mpsc::channel();
+    state.counts_receiver = Some(receiver);
+    assert!(state.counting_now());
+    state.stopped_for_session = true;
+    assert!(!state.counting_now());
+}

@@ -409,6 +409,11 @@ impl App {
                         super::busy_symbol::show(ui);
                         ui.label(line);
                         context.request_repaint_after(std::time::Duration::from_millis(500));
+                    } else if self.auto_identify.counting_now() {
+                        // Counting the collection is work too, even with no job listed.
+                        super::busy_symbol::show(ui);
+                        ui.label("Counting your collection…");
+                        context.request_repaint_after(std::time::Duration::from_millis(500));
                     } else {
                         ui.label("Ready · browsing does not change your game files");
                     }
@@ -1032,7 +1037,9 @@ impl App {
                 }
             }
             Route::Section(Section::Activity) => {
-                context.evidence.jobs_running = Some(self.activity.running());
+                // The collection count is running work although it is not a listed job.
+                context.evidence.jobs_running =
+                    Some(self.activity.running() + usize::from(self.auto_identify.counting_now()));
             }
             Route::CheatFinder(_) => super::guidance::add_cheat_finder(&mut context),
             _ => {}

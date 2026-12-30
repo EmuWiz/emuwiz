@@ -932,6 +932,12 @@ impl State {
         self.counts_error.as_ref().map(|_| LIBRARY_AWAY.to_string())
     }
 
+    /// The collection is being counted right now (the first count or a fresh one). The status bar
+    /// and the Activity page say so: work is running even though no job is listed.
+    pub(super) fn counting_now(&self) -> bool {
+        self.counts_receiver.is_some() && !self.stopped_for_session
+    }
+
     /// The numbers shown are being counted again.
     pub(super) fn counting_again(&self) -> bool {
         self.counts.is_some()
