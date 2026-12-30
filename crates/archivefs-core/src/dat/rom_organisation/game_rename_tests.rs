@@ -2671,6 +2671,7 @@ fn three_step_bulk(lib: &mut Lib) -> Vec<(String, Vec<u8>)> {
             step: step + 1,
             of: 3,
             games: 3,
+            parent: None,
         };
         apply_by_rule_in_group(
             batch,
@@ -2848,6 +2849,7 @@ fn a_cancelled_bulk_rename_keeps_its_applied_batches_undoable_after_restart() {
         step: 1,
         of: 3,
         games: 3,
+        parent: None,
     };
     apply_by_rule_in_group(
         &previews[..1],
@@ -3119,6 +3121,7 @@ fn one_missing_file_does_not_hold_back_the_rest_of_its_batch() {
         step: 1,
         of: 2,
         games: 6,
+        parent: None,
     };
     let id = apply_by_rule_in_group(
         &previews,
@@ -3316,6 +3319,7 @@ fn a_big_next_file_does_not_delay_the_record_of_the_one_before() {
 #[test]
 fn a_shared_folder_listing_still_refuses_a_case_only_clash() {
     let (lib, games, _) = three_games();
+    let _insensitive = crate::dat::rename_apply::preflight::ForcedCase::insensitive();
     let taken = lib.root.join("nes/TAKEN.nes");
     std::fs::write(&taken, b"other").unwrap();
     super::run_cache::scoped(|| {
@@ -4284,6 +4288,7 @@ fn two_games_in_one_step(lib: &mut Lib, group: Option<&str>) -> String {
         step: 1,
         of: 1,
         games: 2,
+        parent: None,
     });
     apply_by_rule_in_group(
         &previews,

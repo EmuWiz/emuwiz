@@ -126,6 +126,149 @@ pub fn rings(wishes: &[(PathBuf, PathBuf)]) -> Vec<Vec<usize>> {
     found
 }
 
+/// A game's stem in its folder.
+type StemKey = (Option<PathBuf>, String);
+
+/// Whether `path` is a save, a picture, a state or another file kept beside a
+/// game, and so not another game of its name.
+#[must_use]
+pub fn is_sidecar(path: &Path) -> bool {
+    let kind = path
+        .extension()
+        .map(|kind| kind.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    matches!(
+        kind.as_str(),
+        "srm"
+            | "sav"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "pdf"
+            | "xml"
+            | "txt"
+            | "cfg"
+            | "bak"
+            | "auto"
+            | "mp4"
+            | "webp"
+            | "gif"
+            | "json"
+    ) || kind.starts_with("state")
+        || kind.starts_with("ss")
+}
+
+/// The pictures and manuals of rings that hold two formats of one title (the
+/// same name as .tzx and as .z80): one picture is shared by both files, which
+/// go to different names, so it can follow neither. Such a ring's pictures
+/// are left exactly where they are, with no temporary name, and are listed
+/// for the person to choose (the one point where that policy is decided; the
+/// choice to copy or keep is made here, later).
+#[derive(Debug, Default, Clone)]
+pub struct PictureHold {
+    stems: std::collections::BTreeSet<String>,
+}
+
+impl PictureHold {
+    /// The rings of `previews` that touch a stem carried by another game
+    /// file: in another ring, in an ordinary rename of the same Apply
+    /// (`others`), or not renamed at all but lying in the same folder.
+    #[must_use]
+    pub fn of(previews: &[GameRenamePreview], others: &[GameRenamePreview]) -> Self {
+        let lower = |path: &Path| {
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(str::to_lowercase)
+        };
+        // Everything this Apply moves, with its saves: not "another file".
+        let mut ours: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+        for preview in previews.iter().chain(others) {
+            ours.insert(preview.source.clone());
+            ours.extend(preview.saves.iter().map(|save| save.source.clone()));
+        }
+        // The same stem in the same folder.
+        let key =
+            |path: &Path| lower(path).map(|stem| (path.parent().map(Path::to_path_buf), stem));
+        let mut formats: BTreeMap<StemKey, std::collections::BTreeSet<PathBuf>> = BTreeMap::new();
+        let mut members: BTreeMap<&str, Vec<(StemKey, String)>> = BTreeMap::new();
+        let mut folders = std::collections::BTreeSet::new();
+        for preview in previews.iter().chain(others) {
+            if let Some(stem) = key(&preview.source) {
+                formats
+                    .entry(stem)
+                    .or_default()
+                    .insert(preview.source.clone());
+            }
+        }
+        for preview in previews {
+            let (Some(role), Some(stem), Some(name)) =
+                (&preview.swap, key(&preview.source), lower(&preview.source))
+            else {
+                continue;
+            };
+            members
+                .entry(role.ring.as_str())
+                .or_default()
+                .push((stem, name));
+            folders.extend(preview.source.parent().map(Path::to_path_buf));
+        }
+        // Games in those folders that this Apply does not touch.
+        for folder in folders {
+            let Ok(entries) = std::fs::read_dir(&folder) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let sidecar = is_sidecar(&path);
+                if sidecar || ours.contains(&path) || !entry.file_type().is_ok_and(|t| t.is_file())
+                {
+                    continue;
+                }
+                if let Some(stem) = key(&path)
+                    && formats.contains_key(&stem)
+                {
+                    formats.entry(stem).or_default().insert(path);
+                }
+            }
+        }
+        let mut stems = std::collections::BTreeSet::new();
+        for ring in members.values() {
+            if ring.iter().any(|(stem, _)| formats[stem].len() > 1) {
+                stems.extend(ring.iter().map(|(_, name)| name.clone()));
+            }
+        }
+        Self { stems }
+    }
+
+    /// Whether the picture of a move between these paths is left alone.
+    #[must_use]
+    pub fn holds(&self, from: &Path, to: &Path) -> bool {
+        let held = |path: &Path| {
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(str::to_lowercase)
+                .is_some_and(|stem| {
+                    self.stems.contains(&stem)
+                        || stem
+                            .find(" (swapping")
+                            .is_some_and(|at| self.stems.contains(&stem[..at]))
+                })
+        };
+        held(from) || held(to)
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.stems.is_empty()
+    }
+
+    /// The titles (lower case) whose pictures are left, for the page to name.
+    #[must_use]
+    pub fn titles(&self) -> Vec<&str> {
+        self.stems.iter().map(String::as_str).collect()
+    }
+}
+
 /// The renames of a ring through `temporary`: `(path now, path after)` in the
 /// order they are made. `ring` holds `(file, the path it is to have)` with
 /// each new path the next file's path.
@@ -259,6 +402,42 @@ pub struct Applied {
     pub net_moves: BTreeMap<PathBuf, PathBuf>,
 }
 
+/// What a run of rings is doing, for the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    /// Reading what each move needs (library, folders, saves) and checking it.
+    Preparing,
+    /// Moving files to free temporary names.
+    Parking,
+    /// Giving files the names they are to have.
+    Renaming,
+    /// Writing the library, the lists and the artwork that follow the games.
+    Updating,
+}
+
+/// Where a run of rings is, told before each stage of each step.
+#[derive(Debug, Clone, Copy)]
+pub struct Progress {
+    pub stage: Stage,
+    /// The step under way (1-based) and the steps in all.
+    pub step: usize,
+    pub of: usize,
+    /// Games that already have their final names.
+    pub games_done: usize,
+    pub games_total: usize,
+}
+
+/// What a run tells its caller as it goes.
+pub struct Hooks<'a> {
+    /// The Apply this run is part of: every group of the run names it, so
+    /// History shows one operation and one Undo covers it.
+    pub parent: &'a str,
+    /// Told each journal's id as soon as its batch is made.
+    pub after_batch: &'a mut dyn FnMut(&str),
+    /// Told the stage of each step (see [`Progress`]).
+    pub progress: &'a mut dyn FnMut(&Progress),
+}
+
 /// One rename of a run: which ring it is a step of.
 struct Hop {
     ring: usize,
@@ -282,8 +461,13 @@ pub fn apply_rings(
     save_locations: &RetroArchSaveLocations,
     chunk: usize,
     cancel: &AtomicBool,
-    after_batch: &mut dyn FnMut(&str),
+    hooks: Hooks<'_>,
 ) -> Applied {
+    let Hooks {
+        parent,
+        after_batch,
+        progress,
+    } = hooks;
     let mut out = Applied::default();
     let mut by_ring: BTreeMap<String, Vec<&GameRenamePreview>> = BTreeMap::new();
     for preview in members {
@@ -329,53 +513,62 @@ pub fn apply_rings(
                 .collect(),
         );
     }
-    // The hops of every ring, through a free name each.
-    let mut hops: Vec<Vec<Hop>> = Vec::new();
+    // The hops of the rings, through a free name each. The rings go in blocks
+    // of `chunk`: a block's rounds are all made before the next block starts,
+    // so at most `chunk` files wear a temporary name at any moment.
+    let mut roots: HashMap<PathBuf, PathBuf> = HashMap::new();
+    let mut batches: Vec<(usize, Vec<Hop>)> = Vec::new();
     let mut taken_names: Vec<PathBuf> = Vec::new();
     let mut ready: Vec<usize> = Vec::new();
-    for (number, wishes) in rings.iter().enumerate() {
-        let Some(temporary) =
-            free_name(&wishes[0].0, "swapping").filter(|name| !taken_names.contains(name))
-        else {
-            for (from, _) in wishes {
-                out.results.push((
-                    from.clone(),
-                    Err("No free name was found for the swap. Nothing was changed.".into()),
-                ));
+    let numbers: Vec<usize> = (0..rings.len()).collect();
+    for (block_number, block) in numbers.chunks(chunk.max(1)).enumerate() {
+        let mut hops: Vec<Vec<Hop>> = Vec::new();
+        for &number in block {
+            let wishes = &rings[number];
+            let Some(temporary) =
+                free_name(&wishes[0].0, "swapping").filter(|name| !taken_names.contains(name))
+            else {
+                for (from, _) in wishes {
+                    out.results.push((
+                        from.clone(),
+                        Err("No free name was found for the swap. Nothing was changed.".into()),
+                    ));
+                }
+                continue;
+            };
+            taken_names.push(temporary.clone());
+            for (round, (from, to)) in steps(wishes, &temporary).into_iter().enumerate() {
+                if hops.len() <= round {
+                    hops.push(Vec::new());
+                }
+                hops[round].push(Hop {
+                    ring: number,
+                    from,
+                    to,
+                });
             }
-            continue;
-        };
-        taken_names.push(temporary.clone());
-        for (round, (from, to)) in steps(wishes, &temporary).into_iter().enumerate() {
-            if hops.len() <= round {
-                hops.push(Vec::new());
+            ready.push(number);
+        }
+        // A round's hops, by library folder, `chunk` at a time.
+        for round in hops {
+            let mut by_root: BTreeMap<PathBuf, Vec<Hop>> = BTreeMap::new();
+            for hop in round {
+                let folder = hop.from.parent().map(Path::to_path_buf).unwrap_or_default();
+                let root = roots
+                    .entry(folder)
+                    .or_insert_with_key(|folder| {
+                        super::game_rename::owning_source_root(database, &folder.join("x"))
+                            .unwrap_or_else(|_| folder.clone())
+                    })
+                    .clone();
+                by_root.entry(root).or_default().push(hop);
             }
-            hops[round].push(Hop {
-                ring: number,
-                from,
-                to,
-            });
-        }
-        ready.push(number);
-    }
-    // The batches: a round's hops, by library folder, `chunk` at a time.
-    let mut roots: HashMap<PathBuf, PathBuf> = HashMap::new();
-    let mut batches: Vec<Vec<&Hop>> = Vec::new();
-    for round in &hops {
-        let mut by_root: BTreeMap<PathBuf, Vec<&Hop>> = BTreeMap::new();
-        for hop in round {
-            let folder = hop.from.parent().map(Path::to_path_buf).unwrap_or_default();
-            let root = roots
-                .entry(folder)
-                .or_insert_with_key(|folder| {
-                    super::game_rename::owning_source_root(database, &folder.join("x"))
-                        .unwrap_or_else(|_| folder.clone())
-                })
-                .clone();
-            by_root.entry(root).or_default().push(hop);
-        }
-        for (_, list) in by_root {
-            batches.extend(list.chunks(chunk.max(1)).map(<[&Hop]>::to_vec));
+            for (_, list) in by_root {
+                let mut list = list.into_iter().peekable();
+                while list.peek().is_some() {
+                    batches.push((block_number, list.by_ref().take(chunk.max(1)).collect()));
+                }
+            }
         }
     }
     if batches.is_empty() {
@@ -394,9 +587,40 @@ pub fn apply_rings(
         return out;
     }
     let total = batches.len();
+    let games_total: usize = ready.iter().map(|n| rings[*n].len()).sum();
+    // Hops each ring still needs; a ring is finished when it has none left.
+    let mut needs: HashMap<usize, usize> = HashMap::new();
+    for (_, batch) in &batches {
+        for hop in batch {
+            *needs.entry(hop.ring).or_default() += 1;
+        }
+    }
+    let mut games_done = 0_usize;
     let mut last_of_ring: HashMap<usize, String> = HashMap::new();
-    for (number, batch) in batches.iter().enumerate() {
-        let made = if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+    for (number, (block, batch)) in batches.iter().enumerate() {
+        // A Stop is honoured between blocks only: a block's rounds are all
+        // made, so no ring is left half done by it.
+        if cancel.load(std::sync::atomic::Ordering::Relaxed)
+            && number > 0
+            && batches[number - 1].0 != *block
+        {
+            break;
+        }
+        let parking = batch
+            .first()
+            .is_some_and(|hop| hop.to.to_string_lossy().contains("(swapping"));
+        let mut say = |stage, games_done| {
+            progress(&Progress {
+                stage,
+                step: number + 1,
+                of: total,
+                games_done,
+                games_total,
+            });
+        };
+        let before = games_done;
+        say(Stage::Preparing, before);
+        let made = if cancel.load(std::sync::atomic::Ordering::Relaxed) && number == 0 {
             Err("It was stopped.".to_string())
         } else {
             one_batch(
@@ -408,16 +632,32 @@ pub fn apply_rings(
                     id: group_id.clone(),
                     step: number + 1,
                     of: total,
-                    games: ready.iter().map(|n| rings[*n].len()).sum(),
+                    games: games_total,
+                    parent: Some(parent.to_string()),
+                },
+                &mut |applying| {
+                    let stage = match (applying, parking) {
+                        (false, _) => Stage::Preparing,
+                        (true, true) => Stage::Parking,
+                        (true, false) => Stage::Renaming,
+                    };
+                    say(stage, before);
                 },
             )
         };
         match made {
             Ok(id) => {
-                after_batch(&id);
                 for hop in batch {
                     last_of_ring.insert(hop.ring, id.clone());
+                    if let Some(left) = needs.get_mut(&hop.ring) {
+                        *left -= 1;
+                        if *left == 0 {
+                            games_done += rings[hop.ring].len();
+                        }
+                    }
                 }
+                say(Stage::Updating, games_done);
+                after_batch(&id);
                 out.ids.push(id);
             }
             Err(why) => {
@@ -444,10 +684,22 @@ pub fn apply_rings(
     }
     remove_note(journal_dir, &group_id);
     for number in &ready {
-        let id = last_of_ring.get(number).cloned().unwrap_or_default();
-        for (from, to) in &rings[*number] {
-            out.results.push((from.clone(), Ok(id.clone())));
-            out.net_moves.insert(from.clone(), to.clone());
+        let finished = needs.get(number).is_some_and(|left| *left == 0);
+        if finished {
+            let id = last_of_ring.get(number).cloned().unwrap_or_default();
+            for (from, to) in &rings[*number] {
+                out.results.push((from.clone(), Ok(id.clone())));
+                out.net_moves.insert(from.clone(), to.clone());
+            }
+        } else {
+            for (from, _) in &rings[*number] {
+                out.results.push((
+                    from.clone(),
+                    Err(format!(
+                        "Stopped before this game's turn: {games_done} of {games_total} games that trade names were renamed. Nothing of this game was changed."
+                    )),
+                ));
+            }
         }
     }
     out
@@ -495,27 +747,49 @@ fn one_batch(
     database: &Database,
     journal_dir: &Path,
     save_locations: &RetroArchSaveLocations,
-    hops: &[&Hop],
+    hops: &[Hop],
     group: &RenameGroup,
+    stage: &mut dyn FnMut(bool),
 ) -> Result<String, String> {
-    let mut previews = Vec::with_capacity(hops.len());
-    for hop in hops {
-        let name = hop
-            .to
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or("A new name is not text.")?;
-        previews.push(preview_game_rename(
-            database,
-            &hop.from,
-            name,
-            1,
-            save_locations,
-        )?);
-    }
+    let began = std::time::Instant::now();
+    let _ = (
+        super::run_cache::take_reads(),
+        super::game_rename::take_preview_times(),
+    );
+    // One scope for the whole batch's previews: the library folders, each
+    // folder's listing and sidecar texts, the History journals and the save
+    // folders are read once for the batch, not once per move. Nothing is
+    // renamed inside it; the batch is applied after it ends.
+    let make = || -> Result<Vec<GameRenamePreview>, String> {
+        let mut previews = Vec::with_capacity(hops.len());
+        for hop in hops {
+            let name = hop
+                .to
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or("A new name is not text.")?;
+            previews.push(preview_game_rename(
+                database,
+                &hop.from,
+                name,
+                1,
+                save_locations,
+            )?);
+        }
+        Ok(previews)
+    };
+    let previews = match database.with_path_lookup(|| super::run_cache::scoped(make)) {
+        Ok(done) => done?,
+        Err(_) => super::run_cache::scoped(make)?,
+    };
+    let previewed = began.elapsed();
+    let times = super::game_rename::take_preview_times();
+    let reads = super::run_cache::take_reads();
     let refs: Vec<&GameRenamePreview> = previews.iter().collect();
     let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
-    apply_game_rename_batch_in_group(
+    stage(true);
+    let read_before = process_bytes_read();
+    let made = apply_game_rename_batch_in_group(
         &refs,
         &approval,
         database,
@@ -524,7 +798,59 @@ fn one_batch(
         save_locations,
         Some(group),
     )
-    .map(|outcome| outcome.transaction.transaction_id)
+    .map(|outcome| outcome.transaction.transaction_id);
+    let (writes, write_seconds, write_bytes) =
+        crate::dat::rename_apply::journal::take_checkpoint_stats();
+    log::info!(
+        "swap rename step {} of {}: applying wrote the journal {} times in {:.1} s, {} entries rewritten in all, and this program read {} MB meanwhile (all its threads)",
+        group.step,
+        group.of,
+        writes,
+        write_seconds,
+        write_bytes,
+        process_bytes_read().saturating_sub(read_before) / 1_000_000
+    );
+    log::info!(
+        "swap rename step {} of {}: {} moves, {:.1} s making each move's preview, {:.1} s applying",
+        group.step,
+        group.of,
+        hops.len(),
+        previewed.as_secs_f64(),
+        (began.elapsed() - previewed).as_secs_f64()
+    );
+    log::info!(
+        "swap rename step {} of {}: preview seconds by part (library lookups {:.1}, sidecars {:.1}, save search {:.1}, save owners {:.1}, plan {:.1}, catalogue {:.1})",
+        group.step,
+        group.of,
+        times[0],
+        times[1],
+        times[2],
+        times[3],
+        times[4],
+        times[5]
+    );
+    log::info!(
+        "swap rename step {} of {}: disk and library reads for {} moves' previews (library folder lists {}, folder listings {}, sidecar folders {}, journal folders {})",
+        group.step,
+        group.of,
+        hops.len(),
+        reads[0],
+        reads[1],
+        reads[2],
+        reads[3]
+    );
+    made
+}
+
+/// Bytes this program has asked to read so far (`rchar`), 0 where unknown.
+fn process_bytes_read() -> u64 {
+    std::fs::read_to_string("/proc/self/io")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("rchar:")?.trim().parse().ok())
+        })
+        .unwrap_or(0)
 }
 
 /// Puts back the steps made, last first, and says how it went.

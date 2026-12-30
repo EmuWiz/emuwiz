@@ -165,16 +165,64 @@ pub fn due(journal_dir: &Path, starting: bool) -> Vec<String> {
         .collect()
 }
 
+/// The last waiting count and words a worker found, for any place that shows
+/// them (the status bar, the Activity page) without reading a journal.
+static CACHED: std::sync::Mutex<(usize, String)> = std::sync::Mutex::new((0, String::new()));
+
+/// Stores what a worker found. Called only by the worker that looked.
+pub fn set_cached_waiting(pending: usize, words: &str) {
+    let mut cached = CACHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *cached = (pending, words.to_string());
+}
+
+/// The waiting renames and what they wait for as last found; `(0, "")` until
+/// a worker has looked. Reads nothing from disk.
+#[must_use]
+pub fn cached_waiting() -> (usize, String) {
+    CACHED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 /// What is waiting and why, one sentence for each reason. Empty when nothing
 /// waits.
 pub fn waiting_words(journal_dir: &Path) -> String {
     let mut by_reason: BTreeMap<Option<Waiting>, (usize, usize, BTreeSet<String>)> =
         BTreeMap::new();
-    for id in super::playlist_follow::pending_follows(journal_dir) {
+    // Each file counted once however many steps moved it: a game that took
+    // part in several steps, and a note written with the moves of every step
+    // of its batch, were counted again for every pending step (8,327 games
+    // were reported as 116,578 files).
+    let pending = super::playlist_follow::pending_follows(journal_dir);
+    let mut files: BTreeMap<Option<Waiting>, BTreeSet<PathBuf>> = BTreeMap::new();
+    let journals = if pending.is_empty() {
+        Vec::new()
+    } else {
+        crate::dat::rename_apply::journal::list_journals(journal_dir).0
+    };
+    for id in pending {
         let note = note_of(journal_dir, &id);
-        let at = by_reason
-            .entry(note.as_ref().map(|note| note.why.clone()))
-            .or_default();
+        let reason = note.as_ref().map(|note| note.why.clone());
+        if let Some(journal) = journals.iter().find(|journal| journal.transaction_id == id) {
+            files.entry(reason.clone()).or_default().extend(
+                journal
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        matches!(
+                            entry.operation,
+                            crate::dat::rename_apply::model::TransactionOperation::RenameMove
+                        )
+                    })
+                    .map(|entry| &entry.source_path)
+                    .filter(|path| !path.to_string_lossy().contains(" (swapping"))
+                    .cloned(),
+            );
+        }
+        let at = by_reason.entry(reason).or_default();
         at.0 += 1;
         if let Some(note) = note {
             at.1 += note.games;
@@ -182,7 +230,12 @@ pub fn waiting_words(journal_dir: &Path) -> String {
         }
     }
     let mut said = Vec::new();
-    for (why, (renames, games, places)) in by_reason {
+    for (why, (renames, summed, places)) in by_reason {
+        let games = files
+            .get(&why)
+            .map(BTreeSet::len)
+            .filter(|unique| *unique > 0)
+            .unwrap_or(summed);
         let Some(why) = why else {
             said.push(format!(
                 "The artwork and game lists of {renames} rename{} not finished yet.",

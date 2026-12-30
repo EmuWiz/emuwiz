@@ -61,7 +61,7 @@ fn entries(folder: &Path) -> Vec<PathBuf> {
     paths
 }
 
-fn media_folders(folder: &Path) -> Vec<PathBuf> {
+pub(crate) fn media_folders(folder: &Path) -> Vec<PathBuf> {
     let named_kind = |path: &Path| {
         path.file_name().is_some_and(|name| {
             KINDS
@@ -88,6 +88,21 @@ fn stem(path: &Path) -> Option<OsString> {
 /// The game lists kept beside the games.
 pub const LISTS: [&str; 2] = ["gamelist.xml", "metadata.pegasus.txt"];
 
+/// What was found about folders during one look: whether each holds a
+/// system's lists or media. Listing a game folder of tens of thousands of
+/// files for every game moved out of it made the look take minutes.
+#[derive(Default)]
+pub struct SystemMemo(std::collections::HashMap<PathBuf, bool>);
+
+impl SystemMemo {
+    fn is_system(&mut self, folder: &Path) -> bool {
+        *self
+            .0
+            .entry(folder.to_path_buf())
+            .or_insert_with(|| is_system(folder))
+    }
+}
+
 /// A folder that holds a system's lists or media.
 fn is_system(folder: &Path) -> bool {
     LISTS
@@ -101,17 +116,22 @@ fn is_system(folder: &Path) -> bool {
 /// is only the game's (also when that folder is what was renamed). None for a
 /// game that left its folder.
 pub fn bases(old: &Path, new: &Path) -> Vec<PathBuf> {
+    bases_in(&mut SystemMemo::default(), old, new)
+}
+
+/// [`bases`] for many moves: each folder is looked at once, through `memo`.
+pub fn bases_in(memo: &mut SystemMemo, old: &Path, new: &Path) -> Vec<PathBuf> {
     let (Some(from), Some(to)) = (old.parent(), new.parent()) else {
         return Vec::new();
     };
-    let system_above = from.parent().filter(|above| is_system(above));
+    let system_above = from.parent().filter(|above| memo.is_system(above));
     if from == to {
         let mut bases = vec![from.to_path_buf()];
-        if !is_system(from) {
+        if !memo.is_system(from) {
             bases.extend(system_above.map(Path::to_path_buf));
         }
         bases
-    } else if from.parent() == to.parent() && !is_system(from) && !is_system(to) {
+    } else if from.parent() == to.parent() && !memo.is_system(from) && !memo.is_system(to) {
         system_above.map(Path::to_path_buf).into_iter().collect()
     } else {
         Vec::new()
@@ -120,9 +140,10 @@ pub fn bases(old: &Path, new: &Path) -> Vec<PathBuf> {
 
 /// Game folders renamed with their game, for list entries naming the folder.
 pub fn folder_moves(moves: &BTreeMap<PathBuf, PathBuf>) -> BTreeMap<PathBuf, PathBuf> {
+    let mut memo = SystemMemo::default();
     moves
         .iter()
-        .filter(|(old, new)| !bases(old, new).is_empty())
+        .filter(|(old, new)| !bases_in(&mut memo, old, new).is_empty())
         .filter_map(|(old, new)| {
             let (from, to) = (old.parent()?, new.parent()?);
             (from != to).then(|| (from.to_path_buf(), to.to_path_buf()))
@@ -134,6 +155,10 @@ pub fn folder_moves(moves: &BTreeMap<PathBuf, PathBuf>) -> BTreeMap<PathBuf, Pat
 /// Games that left their folder are not followed.
 pub fn plan(moves: &BTreeMap<PathBuf, PathBuf>) -> MediaPlan {
     let mut plan = MediaPlan::default();
+    let mut memo = SystemMemo::default();
+    // Every path a move leads to, so "is this file a move's target" is one
+    // lookup, not a pass over all the moves for each file.
+    let targets: BTreeSet<&PathBuf> = moves.values().collect();
     // folder with media -> old name -> every new name its moved files took.
     let mut folders: BTreeMap<PathBuf, BTreeMap<OsString, BTreeSet<OsString>>> = BTreeMap::new();
     // Folders above a game's own folder: other games sit in subfolders.
@@ -151,7 +176,7 @@ pub fn plan(moves: &BTreeMap<PathBuf, PathBuf>) -> MediaPlan {
             .entry(from.clone())
             .or_default()
             .extend(old.extension().map(OsString::from));
-        for base in bases(old, new) {
+        for base in bases_in(&mut memo, old, new) {
             if Some(base.as_path()) != old.parent() {
                 above.insert(base.clone());
             }
@@ -208,9 +233,9 @@ pub fn plan(moves: &BTreeMap<PathBuf, PathBuf>) -> MediaPlan {
         // A file under `name` that no move accounts for.
         let stranger = |name: &OsString| {
             beside.get(name).and_then(|paths| {
-                paths.iter().find(|path| {
-                    !moves.contains_key(*path) && !moves.values().any(|new| new == *path)
-                })
+                paths
+                    .iter()
+                    .find(|path| !moves.contains_key(*path) && !targets.contains(*path))
             })
         };
         let mut files_named: BTreeMap<OsString, Vec<PathBuf>> = BTreeMap::new();

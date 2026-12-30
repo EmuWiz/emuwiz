@@ -1459,6 +1459,7 @@ fn an_item_not_in_the_approved_set_is_excluded_from_the_transaction() {
 
 #[test]
 fn case_only_collision_is_caught_by_the_shared_preflight() {
+    let _insensitive = crate::dat::rename_apply::preflight::ForcedCase::insensitive();
     let fx = fixture();
     let source = fx.root.join("Game.bin");
     std::fs::write(&source, b"data").unwrap();

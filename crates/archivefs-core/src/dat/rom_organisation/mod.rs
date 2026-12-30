@@ -41,6 +41,7 @@ pub mod link_target;
 pub mod model;
 pub mod name_sources;
 pub mod permission_preflight;
+pub mod picture_listing;
 pub mod plan;
 pub mod playlist_follow;
 mod playlist_follow_tags;

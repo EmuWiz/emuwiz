@@ -40,6 +40,26 @@ thread_local! {
     static RUN: RefCell<Option<RunCache>> = const { RefCell::new(None) };
 }
 
+thread_local! {
+    /// Reads that really went to the library or the disk on this thread:
+    /// library folder lists, folder listings, sidecar folders, journal folders.
+    static READS: std::cell::Cell<[u32; 4]> = const { std::cell::Cell::new([0; 4]) };
+}
+
+fn counted(slot: usize) {
+    READS.with(|all| {
+        let mut now = all.get();
+        now[slot] = now[slot].saturating_add(1);
+        all.set(now);
+    });
+}
+
+/// The reads counted on this thread since the last call (library folder
+/// lists, folder listings, sidecar folders, journal folders), and reset.
+pub(crate) fn take_reads() -> [u32; 4] {
+    READS.with(|all| all.replace([0; 4]))
+}
+
 /// Runs `work` with a fresh cache. A scope inside a scope shares the outer one.
 pub(crate) fn scoped<T>(work: impl FnOnce() -> T) -> T {
     let started = RUN.with(|run| {
@@ -74,6 +94,7 @@ pub(crate) fn source_folders(
     if let Some(found) = RUN.with(|run| run.borrow().as_ref().and_then(|run| run.folders.clone())) {
         return Ok(found);
     }
+    counted(0);
     let folders = Rc::new(
         database
             .list_source_folders()
@@ -98,6 +119,7 @@ pub(crate) fn sidecars(folder: &Path) -> Result<Sidecars, String> {
     {
         return found;
     }
+    counted(2);
     let read = super::game_rename::read_folder_sidecars(folder).map(Rc::new);
     RUN.with(|run| {
         if let Some(run) = run.borrow_mut().as_mut() {
@@ -117,6 +139,7 @@ pub(crate) fn folder_names(folder: &Path) -> FolderListing {
     }) {
         return found;
     }
+    counted(1);
     let listed = std::fs::read_dir(folder).ok().map(|entries| {
         let mut names: HashMap<String, Vec<String>> = HashMap::new();
         for entry in entries.flatten() {
@@ -145,6 +168,7 @@ pub(crate) fn journals(dir: &Path) -> Journals {
     }) {
         return found;
     }
+    counted(3);
     let read = Rc::new(crate::dat::rename_apply::journal::list_journals(dir));
     RUN.with(|run| {
         if let Some(run) = run.borrow_mut().as_mut() {

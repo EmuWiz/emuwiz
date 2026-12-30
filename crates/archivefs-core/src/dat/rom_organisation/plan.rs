@@ -908,12 +908,13 @@ fn detect_collisions_with(
             .or_insert_with(|| super::run_cache::folder_names(parent));
         if let Some(names) = names {
             let own = own_name_in(&entries[index], parent);
-            let collision = names
-                .get(&file_name.to_ascii_lowercase())
-                .is_some_and(|same| {
-                    same.iter()
-                        .any(|name| *name != file_name && Some(name) != own.as_ref())
-                });
+            let collision = crate::dat::rename_apply::preflight::folder_ignores_case(parent)
+                && names
+                    .get(&file_name.to_ascii_lowercase())
+                    .is_some_and(|same| {
+                        same.iter()
+                            .any(|name| *name != file_name && Some(name) != own.as_ref())
+                    });
             if collision {
                 mark_conflict(
                     entries,
