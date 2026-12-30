@@ -1593,3 +1593,56 @@ fn the_ordinary_pass_reads_in_small_sets_so_a_stop_discards_little() {
     assert_eq!(report.recheck.as_ref().unwrap().sets_saved, sets.len());
     assert!(f.statuses().values().all(|s| *s == Status::Current));
 }
+
+/// A game the catalogues gave a definitive answer for, the file unchanged,
+/// whose catalogues changed since (a list added or updated) is counted as
+/// "checked before; needs checking again", never as "not checked yet": the
+/// owner's window showed whole systems (N64 1,129) flip back to unchecked
+/// after a catalogue update. It is still planned, so it is checked again.
+#[test]
+fn a_checked_game_whose_catalogues_changed_is_not_counted_as_unchecked() {
+    use crate::dat::collection_counts::collection_counts_since_change;
+    let count = |f: &Fixture| {
+        f.sized();
+        let registry = f.registry();
+        let inputs = inputs_for(&registry, f);
+        let (note, outdated) = (f.dir.path().join("note"), f.dir.path().join("outdated"));
+        let (counts, _) = collection_counts_since_change(
+            &f.db,
+            inputs,
+            &AtomicBool::new(false),
+            &note,
+            &outdated,
+        )
+        .unwrap();
+        (counts.all.ready_to_check, counts.all.needs_checking_again)
+    };
+    let before = count(&world());
+
+    let f = world();
+    let other = "0".repeat(64);
+    f.tried_before_because(
+        10,
+        &other,
+        "Catalogues of the system name it differently: A says x; B says y",
+    );
+    // A failure that can pass says nothing about the game: it stays as it was.
+    f.tried_before_because(11, &other, "Could not read content: input/output error");
+    let (ready, again) = count(&f);
+    assert_eq!(
+        (ready, again),
+        (before.0 - 1, before.1 + 1),
+        "only the definitive answer moves: {before:?}"
+    );
+    let registry = f.registry();
+    let plan = plan_with(&f.db, inputs_for(&registry, &f));
+    assert!(plan.checked_before_catalogues_changed.contains(&10));
+    assert!(!plan.checked_before_catalogues_changed.contains(&11));
+    assert!(
+        plan.plan
+            .groups
+            .iter()
+            .any(|group| group.items.iter().any(|item| item.archive_id == 10)),
+        "it is still checked again"
+    );
+}

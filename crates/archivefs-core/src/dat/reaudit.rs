@@ -672,6 +672,12 @@ pub struct FirstMatchPlan {
     /// Of [`Self::retry`]: games whose earlier answer was definitive
     /// ([`PriorAttempt::Settled`]).
     pub settled_before: BTreeSet<i64>,
+    /// Planned games whose earlier check gave a definitive answer (the
+    /// catalogues disagreed, none listed it …) against catalogues that have
+    /// changed since, the file unchanged. They are checked again (from stored
+    /// hashes where there are some), but meanwhile they are "checked before;
+    /// the catalogues changed", never "not checked yet".
+    pub checked_before_catalogues_changed: BTreeSet<i64>,
     /// Of [`Self::retry`]: games that failed for a reason that can pass, too
     /// recently to try again automatically ([`PriorAttempt::RetryLater`]).
     pub retry_later: BTreeSet<i64>,
@@ -753,6 +759,8 @@ impl FirstMatchPlan {
             .collect();
         self.retry.retain(|id| planned.contains(id));
         self.settled_before.retain(|id| planned.contains(id));
+        self.checked_before_catalogues_changed
+            .retain(|id| planned.contains(id));
         self.retry_later.retain(|id| planned.contains(id));
         self
     }
@@ -1113,17 +1121,24 @@ pub fn plan_first_matching_in(
         if saved_here.is_some() {
             first.checked_elsewhere += 1;
         }
-        if let Some(prior) = tried
-            .get(&(archive.id, source_id.clone()))
-            .and_then(|note| {
-                let digest = if pool.is_empty() {
-                    super::dim_contents::answer_digest(platform, catalogue_sha)
-                } else {
-                    catalogue_sha.clone()
-                };
-                prior_attempt(note, Some(&digest), &archive.absolute_path, now_unix)
-            })
+        let note = tried.get(&(archive.id, source_id.clone()));
+        let digest = note.map(|_| {
+            if pool.is_empty() {
+                super::dim_contents::answer_digest(platform, catalogue_sha)
+            } else {
+                catalogue_sha.clone()
+            }
+        });
+        let prior = note.zip(digest.as_deref()).and_then(|(note, digest)| {
+            prior_attempt(note, Some(digest), &archive.absolute_path, now_unix)
+        });
+        if prior.is_none()
+            && let Some((note, digest)) = note.zip(digest.as_deref())
+            && checked_before_other_catalogues(note, digest, &archive.absolute_path)
         {
+            first.checked_before_catalogues_changed.insert(archive.id);
+        }
+        if let Some(prior) = prior {
             first.retry.insert(archive.id);
             match prior {
                 PriorAttempt::Settled => first.settled_before.insert(archive.id),
@@ -2401,6 +2416,22 @@ const CHD_FILE_RULES_FROM: &str = "2026-12-27T00:00:00Z";
 /// Whether `note_time` is before [`CHD_FILE_RULES_FROM`] for a `.chd` at `path`.
 pub(crate) fn note_predates_chd_file_rules(path: &Path, note_time: &str) -> bool {
     super::disk_audit::is_chd_path(path) && note_time < CHD_FILE_RULES_FROM
+}
+
+/// Whether `note` gave a definitive answer for the file at `path` as it is
+/// now, but against other catalogue bytes than `catalogue_sha256`: the game
+/// was checked, and only the catalogues changed since.
+fn checked_before_other_catalogues(
+    note: &crate::database::DatRecheckAttempt,
+    catalogue_sha256: &str,
+    path: &Path,
+) -> bool {
+    note.catalogue_sha256
+        .as_deref()
+        .is_some_and(|then| then != catalogue_sha256)
+        && reason_is_definitive(&note.reason)
+        && !note_predates_chd_file_rules(path, &note.attempted_at)
+        && !changed_since(path, &note.attempted_at)
 }
 
 /// What `note` (an earlier check of the game at `path` that saved nothing)
