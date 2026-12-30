@@ -391,6 +391,9 @@ pub(super) struct VerifiedContent {
 }
 
 pub(super) const VERIFIED_THIS_SESSION: &str = "Verified this session";
+/// A resolved identity read from the file's own bytes with no catalogue proof
+/// behind it: never shown as plain "Verified" (owner rule).
+pub(super) const IDENTIFIED_BY_FILE_HEADER: &str = "Identified from file header";
 pub(super) const PREVIOUSLY_MATCHED: &str = "Previously matched";
 pub(super) const NOT_MATCHED: &str = "Not matched";
 const AMBIGUOUS_MATCH: &str = "Ambiguous match";
@@ -865,7 +868,7 @@ impl Game {
             return "Rescan needed";
         }
         match canonical_identity_for_saved_report(report, freshness).0 {
-            CanonicalIdentityStatus::Resolved(_) => "Verified",
+            CanonicalIdentityStatus::Resolved(_) => IDENTIFIED_BY_FILE_HEADER,
             CanonicalIdentityStatus::Conflicting => "Mismatch",
             CanonicalIdentityStatus::Unknown if self.platform != UNKNOWN_PLATFORM => {
                 "Platform recognised · Game not yet identified"
@@ -2103,6 +2106,26 @@ mod tests {
             game.status(),
             "Platform recognised · Game not yet identified"
         );
+    }
+
+    #[test]
+    fn a_header_only_identity_is_never_shown_as_plain_verified() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("Fixture [SMNE01].iso");
+        let mut header = vec![0u8; 0x100];
+        header[..6].copy_from_slice(b"SMNE01");
+        header[0x18..0x1c].copy_from_slice(&[0x5D, 0x1C, 0x9E, 0xA3]);
+        std::fs::write(&path, &header).unwrap();
+        let mut archive = fixture_archive();
+        archive.platform = Some("Nintendo Wii".into());
+        archive.identity_report = Some(archivefs_core::game_identity::inspect_game_identity(
+            &path,
+            Some("Nintendo Wii"),
+        ));
+        let game = Game::from_archive(archive);
+        assert!(!game.has_current_dat_verification());
+        assert_eq!(game.identity_summary(), IDENTIFIED_BY_FILE_HEADER);
+        assert_ne!(game.identity_summary(), "Verified");
     }
 
     #[test]
