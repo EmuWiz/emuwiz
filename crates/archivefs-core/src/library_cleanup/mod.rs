@@ -603,15 +603,15 @@ fn still_gone(
 ) -> Result<Vec<crate::database::combine_records::CombinePair>> {
     let ids: Vec<i64> = pairs.iter().map(|pair| pair.old).collect();
     let (rows, active, roots) = relocation::load_rows_by_id(db, &ids)?;
-    let mut found = relocation::Relocation::default();
-    found.clear = pairs
-        .iter()
-        .map(|pair| relocation::Match {
-            old: pair.old,
-            twin: pair.twin,
-            basis: pair.basis,
-        })
-        .collect();
+    let clear = pairs.iter().map(|pair| relocation::Match {
+        old: pair.old,
+        twin: pair.twin,
+        basis: pair.basis,
+    });
+    let mut found = relocation::Relocation {
+        clear: clear.collect(),
+        ..Default::default()
+    };
     drop_unproven_old_places(db, &mut found, &rows, &active, &roots, gate)?;
     let gone: std::collections::HashSet<i64> = found.clear.iter().map(|m| m.old).collect();
     Ok(pairs
