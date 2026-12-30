@@ -2541,7 +2541,8 @@ mod tests {
             Availability::Available
         );
         let missing = prober.probe_as(&dir.path().join("gone"), Storage::Remote);
-        assert_eq!(missing.availability, Availability::Unavailable);
+        // The folder answered without it: missing, not "unavailable".
+        assert_eq!(missing.availability, Availability::Missing);
         assert_eq!(missing.detail, "The file is not there.");
     }
 
@@ -2591,7 +2592,8 @@ mod tests {
         prober.deadline = Duration::from_millis(400);
         let started = Instant::now();
         let result = prober.probe_as(Path::new("/x"), Storage::Remote);
-        assert_eq!(result.availability, Availability::Unavailable, "{result:?}");
+        // No answer in time is its own answer, never "missing".
+        assert_eq!(result.availability, Availability::TimedOut, "{result:?}");
         assert_eq!(result.detail, "The storage did not answer in time.");
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(result.reader_ended);
@@ -2633,7 +2635,8 @@ mod tests {
             probe(&(line("listed 9000") + &line("read 9000"))),
             Availability::Unavailable
         );
-        assert_eq!(probe(&line("absent")), Availability::Unavailable);
+        assert_eq!(probe(&line("absent")), Availability::Missing);
+        assert_eq!(probe(&line("absent-collection")), Availability::Offline);
         assert_eq!(probe(""), Availability::Unavailable);
         assert_eq!(probe("read 900\n"), Availability::Unavailable);
 

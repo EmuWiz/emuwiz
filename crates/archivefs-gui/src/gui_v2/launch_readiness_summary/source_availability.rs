@@ -967,7 +967,7 @@ pub(crate) mod tests {
         assert!(
             answers[..MAX_PER_MOUNT]
                 .iter()
-                .all(|a| a.availability == Availability::Unavailable && !a.reader_ended)
+                .all(|a| a.availability == Availability::TimedOut && !a.reader_ended)
         );
         let limited = &answers[MAX_PER_MOUNT..];
         assert!(
@@ -1024,9 +1024,22 @@ pub(crate) mod tests {
 
     #[test]
     fn the_card_says_not_available_with_a_retry_and_never_offers_play() {
-        for (availability, word) in [
-            (Availability::AgedOut, "still lists the file"),
-            (Availability::Unavailable, "did not answer"),
+        for (availability, word, headline) in [
+            (
+                Availability::AgedOut,
+                "still lists the file",
+                "Not available right now",
+            ),
+            (
+                Availability::Unavailable,
+                "did not answer",
+                "Check timed out, retrying",
+            ),
+            (
+                Availability::TimedOut,
+                "does not mean the file is missing",
+                "Check timed out, retrying",
+            ),
         ] {
             let mut summary = ready();
             summary.warnings.push("old".into());
@@ -1035,7 +1048,7 @@ pub(crate) mod tests {
                 summary.status,
                 ReadinessPresentationState::SourceUnavailable
             );
-            assert_eq!(summary.headline, "Not available right now");
+            assert_eq!(summary.headline, headline);
             assert!(
                 summary.explanation.contains(word),
                 "{}",
