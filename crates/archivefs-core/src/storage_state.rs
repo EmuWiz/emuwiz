@@ -74,13 +74,13 @@ impl StorageState {
                 "The game's storage did not answer in time. That does not mean the file is missing or damaged. EmuWiz will try again by itself."
             }
             Self::Offline => {
-                "The drive or collection that holds this game is not connected or not mounted. Connect it and the game comes back by itself."
+                "This game's folder cannot be reached. Usually its drive or collection is not connected or not mounted: connect it and the game comes back by itself. If it is connected, the folder may have been moved or deleted."
             }
             Self::PermissionDenied => {
                 "The storage refused EmuWiz access to this file. Check its permissions."
             }
             Self::Missing => {
-                "The game's folder answered, and the file is not in it: it was moved or deleted."
+                "The game's folder answered, and this file is not in it. It may have been moved or deleted, or another drive may be connected in its place."
             }
             Self::Damaged => "A check read this archive and found it damaged or incomplete.",
         }

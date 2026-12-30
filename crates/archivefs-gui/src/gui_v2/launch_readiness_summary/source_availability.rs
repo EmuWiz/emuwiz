@@ -433,15 +433,15 @@ pub(crate) fn refusal(availability: Availability) -> (&'static str, &'static str
         ),
         Availability::Offline => (
             "Collection offline",
-            "The drive or collection that holds this game is not connected or not mounted. Connect it and the game comes back by itself. Nothing was changed.",
+            "This game's folder cannot be reached. Usually its drive or collection is not connected or not mounted: connect it and the game comes back by itself. If it is connected, the folder may have been moved or deleted. Nothing was changed.",
         ),
         Availability::Denied => (
             "Permission denied",
             "The storage refused EmuWiz access to this game's file. Check its permissions, then Check again. Nothing was changed.",
         ),
         Availability::Missing => (
-            "The game file is missing",
-            "The game's folder answered, and the file is not in it: it was moved or deleted. Nothing was changed.",
+            "The game file is not there",
+            "The game's folder answered, and this file is not in it. It may have been moved or deleted, or another drive may be connected in its place. Nothing was changed.",
         ),
         Availability::Available | Availability::Slow => {
             ("Available", "The game's storage answered.")
