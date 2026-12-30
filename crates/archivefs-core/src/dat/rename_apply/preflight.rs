@@ -842,10 +842,12 @@ pub(crate) fn folder_ignores_case(folder: &Path) -> bool {
     }
     use std::os::unix::fs::MetadataExt;
     // A drive mounted later at the same path has another device number.
-    let key = (
-        std::fs::metadata(folder).map_or(0, |meta| meta.dev()),
-        folder.to_path_buf(),
-    );
+    // A folder that is not there yet (a rename about to make it) is not
+    // remembered: the answer comes once it exists.
+    let Ok(meta) = std::fs::metadata(folder) else {
+        return true;
+    };
+    let key = (meta.dev(), folder.to_path_buf());
     if let Some(known) = CASE_BY_FOLDER.with(|map| map.borrow().get(&key).copied()) {
         return known;
     }
@@ -915,4 +917,41 @@ mod case_probe_tests {
         std::fs::write(dir.path().join("1234"), b"x").unwrap();
         assert!(folder_ignores_case(dir.path()));
     }
+}
+
+/// Why a wanted name could not be given, as data: the two files, what kind of
+/// clash it is and what is known of their contents. Words are written from it
+/// elsewhere. A clash does not make two games duplicates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameConflict {
+    pub wanted: std::path::PathBuf,
+    pub existing: std::path::PathBuf,
+    pub kind: ConflictKind,
+    pub known: ContentKnowledge,
+}
+
+/// The kinds of clash over a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictKind {
+    /// Only the capital letters differ and it is the same file: renamed through
+    /// a free temporary name, never a conflict.
+    SameFileCaseOnly,
+    /// A different file whose name differs only by case, in a folder that
+    /// ignores case (the two cannot exist side by side).
+    DifferentFileCaseInsensitiveDrive,
+    /// A different file already has the name.
+    DifferentFile,
+    /// Keep both was asked for but the folder cannot reserve a name without
+    /// the chance of an overwrite.
+    NumberNeededNotSupported,
+}
+
+/// What stored evidence says of the two files' contents; files are not read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentKnowledge {
+    Identical,
+    DifferentContents,
+    DifferentRelease,
+    DifferentFormat,
+    NotCompared,
 }

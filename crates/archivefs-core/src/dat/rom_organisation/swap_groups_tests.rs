@@ -1213,3 +1213,104 @@ fn a_finished_ring_is_not_kept_waiting_by_the_names_it_traded() {
         0
     );
 }
+
+/// The listing of a big library costs a lookup per picture, not a walk of the
+/// folder per game: 600 pairs and 1,200 pictures plus 20,000 other pictures
+/// finish in seconds (a walk per game would be 1,200 x 21,200 entries).
+#[test]
+fn the_picture_listing_of_a_big_folder_is_not_quadratic() {
+    use crate::dat::rom_organisation::picture_listing::list_pictures;
+    let names: Vec<String> = (0..600)
+        .flat_map(|i| [format!("T{i:04} [a].nes"), format!("T{i:04} [a2].nes")])
+        .collect();
+    let refs_names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let lib = Ring::new(&refs_names);
+    let covers = lib.folder.join("covers");
+    std::fs::create_dir_all(&covers).unwrap();
+    for name in &names {
+        let stem = name.trim_end_matches(".nes");
+        std::fs::write(covers.join(format!("{stem}.png")), stem).unwrap();
+    }
+    for i in 0..20_000 {
+        std::fs::write(covers.join(format!("Other {i}.png")), "x").unwrap();
+    }
+    let previews = lib.previews(&refs_names);
+    let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+    let journal = lib.journal();
+    let applied = apply_rings(
+        &refs,
+        &lib.db,
+        &journal,
+        &RetroArchSaveLocations::default(),
+        1000,
+        &AtomicBool::new(false),
+        Hooks {
+            parent: "listing-big",
+            after_batch: &mut |_| {},
+            progress: &mut |_| {},
+        },
+    );
+    assert!(applied.results.iter().all(|(_, result)| result.is_ok()));
+    let began = std::time::Instant::now();
+    let listing = list_pictures(&journal, "listing-big");
+    let spent = began.elapsed();
+    assert_eq!(listing.moves.len(), 1200, "{}", listing.lines.len());
+    assert!(spent.as_secs() < 20, "took {spent:?}");
+}
+
+/// The Undo says in numbers whether every part is back: a page may show
+/// "Undone" only when `all_back`.
+#[test]
+fn the_undo_report_counts_the_parts_it_put_back() {
+    use crate::dat::rom_organisation::game_rename::undo_rename_groups_report;
+    let names = ["A [a].nes", "A [a2].nes"];
+    let lib = Ring::new(&names);
+    let ids = lib.apply(&lib.previews(&names)).unwrap();
+    let report = undo_rename_groups_report(&lib.journal(), &ids, &AtomicBool::new(false));
+    assert!(report.all_back && !report.failed, "{report:?}");
+    assert_eq!(report.parts_back, report.parts_total, "{report:?}");
+    assert!(report.parts_total >= 1);
+    assert!(report.words.starts_with("Undone: all"), "{}", report.words);
+}
+
+/// A game outside a ring whose name differs from a new name only by case, on
+/// a drive that ignores case, leaves THAT ring out alone; the other ring is
+/// renamed and the group is not rolled back.
+#[test]
+fn a_case_clash_leaves_its_ring_out_and_the_other_rings_go_on() {
+    let _insensitive = crate::dat::rename_apply::preflight::ForcedCase::insensitive();
+    let names = ["A [a].nes", "A [a2].nes", "B [a].nes", "B [a2].nes"];
+    let lib = Ring::new(&names);
+    // Outside both rings: it differs from "B [a2].nes" only by case.
+    let intruder = lib.folder.join("b [A2].NES");
+    std::fs::write(&intruder, b"someone else").unwrap();
+    let mut previews = lib.previews_of(&["A [a].nes", "A [a2].nes"], "ring-a");
+    previews.extend(lib.previews_of(&["B [a].nes", "B [a2].nes"], "ring-b"));
+    let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+    let applied = apply_rings(
+        &refs,
+        &lib.db,
+        &lib.journal(),
+        &RetroArchSaveLocations::default(),
+        1000,
+        &AtomicBool::new(false),
+        Hooks {
+            parent: "case-clash",
+            after_batch: &mut |_| {},
+            progress: &mut |_| {},
+        },
+    );
+    let outcome = |name: &str| {
+        applied
+            .results
+            .iter()
+            .find(|(path, _)| path.ends_with(name))
+            .map(|(_, result)| result.is_ok())
+    };
+    assert_eq!(outcome("A [a].nes"), Some(true), "{:?}", applied.results);
+    assert_eq!(outcome("B [a].nes"), Some(false), "{:?}", applied.results);
+    assert_eq!(applied.conflicts.len(), 1, "{:?}", applied.conflicts);
+    assert_eq!(applied.conflicts[0].existing, intruder);
+    assert!(intruder.exists(), "nothing of the other game was touched");
+    assert!(lib.folder.join("B [a].nes").exists(), "B ring unchanged");
+}
