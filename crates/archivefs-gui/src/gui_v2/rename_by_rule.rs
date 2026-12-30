@@ -64,11 +64,22 @@ fn follow_renamed(
     ids: &[&str],
     stage: archivefs_core::dat::rom_organisation::playlist_follow::FollowStage,
 ) -> Option<String> {
+    follow_renamed_except(journal_dir, ids, stage, None)
+}
+
+/// [`follow_renamed`], leaving alone the pictures `hold` names.
+fn follow_renamed_except(
+    journal_dir: &std::path::Path,
+    ids: &[&str],
+    stage: archivefs_core::dat::rom_organisation::playlist_follow::FollowStage,
+    hold: Option<&archivefs_core::dat::rom_organisation::swap_groups::PictureHold>,
+) -> Option<String> {
     use archivefs_core::dat::rom_organisation::playlist_follow as follow;
     let owned: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
     let moves = journals_of(journal_dir, &owned)
         .iter()
         .flat_map(follow::applied_moves)
+        .filter(|(from, to)| hold.is_none_or(|hold| !hold.holds(from, to)))
         .collect();
     let home = (!cfg!(test)).then(follow::home_folder).flatten();
     follow::follow_in_home_stage(
@@ -186,7 +197,7 @@ fn apply_message(
             text.push_str(details);
         }
     } else if done.games > 0 {
-        text.push_str(" One Undo in History puts them all back.");
+        text.push_str(" The Undo button on this page puts them all back.");
     }
     text
 }
@@ -216,19 +227,20 @@ pub(super) fn apply_steps(
         .into_iter()
         .partition(|preview| preview.swap.is_some());
     if previews.is_empty() {
-        let _running = match archivefs_core::dat::rename_apply::mark_transaction_live(
-            journal,
-            &new_request_id(),
-        ) {
-            Ok(guard) => guard,
-            Err(why) => {
-                return swaps
-                    .iter()
-                    .map(|preview| (preview.source.clone(), Err(format!("{PART_STOPPED}{why}"))))
-                    .collect();
-            }
-        };
-        let earlier = apply_swaps(db, &swaps, chunk, journal, saves, control);
+        let operation = new_request_id();
+        let _running =
+            match archivefs_core::dat::rename_apply::mark_transaction_live(journal, &operation) {
+                Ok(guard) => guard,
+                Err(why) => {
+                    return swaps
+                        .iter()
+                        .map(|preview| {
+                            (preview.source.clone(), Err(format!("{PART_STOPPED}{why}")))
+                        })
+                        .collect();
+                }
+            };
+        let earlier = apply_swaps(db, &swaps, &[], chunk, journal, saves, control, &operation);
         if let Some(line) = earlier.lines.first() {
             let _ = followed.set(line.clone());
         }
@@ -253,11 +265,21 @@ pub(super) fn apply_steps(
             Ok(guard) => guard,
             Err(why) => return refused(why),
         };
-    let earlier = apply_swaps(db, &swaps, chunk, journal, saves, control);
+    let earlier = apply_swaps(
+        db,
+        &swaps,
+        &previews,
+        chunk,
+        journal,
+        saves,
+        control,
+        &request.id,
+    );
     let run = Run {
         id: request.id,
         parts_before: 0,
         games: previews.len(),
+        with_swaps: !swaps.is_empty(),
     };
     apply_parts(
         db, previews, &run, chunk, journal, saves, control, followed, earlier,
@@ -272,23 +294,50 @@ pub(super) struct Earlier {
     lines: Vec<String>,
 }
 
+/// Said after an Apply that left pictures alone: never silently.
+fn held_pictures_line(
+    hold: &archivefs_core::dat::rom_organisation::swap_groups::PictureHold,
+) -> Option<String> {
+    let titles = hold.titles();
+    if titles.is_empty() {
+        return None;
+    }
+    let shown: Vec<&str> = titles.iter().take(3).copied().collect();
+    Some(format!(
+        "{} game{} share{} their name with another game file (another format of the same title). Their artwork and manuals were not moved and may now show for another version of the same title: {}{}. Nothing was deleted.",
+        titles.len(),
+        if titles.len() == 1 { "" } else { "s" },
+        if titles.len() == 1 { "s" } else { "" },
+        shown.join(", "),
+        if titles.len() > shown.len() {
+            format!(" and {} more", titles.len() - shown.len())
+        } else {
+            String::new()
+        }
+    ))
+}
+
 /// The games that trade names, renamed together (see
 /// [`archivefs_core::dat::rom_organisation::swap_groups`]); their artwork
 /// follows after each batch, the lists beside them once at the end by where
 /// each game ended up.
+#[allow(clippy::too_many_arguments)]
 fn apply_swaps(
     db: &archivefs_core::Database,
     swaps: &[archivefs_core::dat::rom_organisation::game_rename::GameRenamePreview],
+    others: &[archivefs_core::dat::rom_organisation::game_rename::GameRenamePreview],
     chunk: usize,
     journal: &std::path::Path,
     saves: &archivefs_core::dat::rom_organisation::game_rename::RetroArchSaveLocations,
     control: &PreviewControl,
+    parent: &str,
 ) -> Earlier {
     use archivefs_core::dat::rom_organisation::playlist_follow as follow;
     if swaps.is_empty() {
         return Earlier::default();
     }
     let refs: Vec<_> = swaps.iter().collect();
+    let hold = archivefs_core::dat::rom_organisation::swap_groups::PictureHold::of(swaps, others);
     let mut lines = Vec::new();
     control.steps.store(1, std::sync::atomic::Ordering::Relaxed);
     let applied = archivefs_core::dat::rom_organisation::swap_groups::apply_rings(
@@ -298,12 +347,38 @@ fn apply_swaps(
         saves,
         chunk,
         &control.cancel,
-        &mut |id| {
-            if let Some(line) = follow_renamed(journal, &[id], follow::FollowStage::Artwork) {
-                lines.push(line);
-            }
+        archivefs_core::dat::rom_organisation::swap_groups::Hooks {
+            parent,
+            after_batch: &mut |id| {
+                if let Some(line) =
+                    follow_renamed_except(journal, &[id], follow::FollowStage::Artwork, Some(&hold))
+                {
+                    lines.push(line);
+                }
+            },
+            progress: &mut |now| {
+                use archivefs_core::dat::rom_organisation::swap_groups::Stage;
+                use std::sync::atomic::Ordering::Relaxed;
+                control.swaps_began.get_or_init(std::time::Instant::now);
+                control.steps.store(now.of, Relaxed);
+                control.step.store(now.step, Relaxed);
+                control.renamed_now.store(now.games_done, Relaxed);
+                control.phase.store(
+                    match now.stage {
+                        Stage::Preparing => 1,
+                        Stage::Parking => 2,
+                        Stage::Renaming => 3,
+                        Stage::Updating => 4,
+                    },
+                    Relaxed,
+                );
+            },
         },
     );
+    control.phase.store(0, std::sync::atomic::Ordering::Relaxed);
+    if let Some(line) = held_pictures_line(&hold) {
+        lines.insert(0, line);
+    }
     if !applied.net_moves.is_empty() {
         let ids: Vec<&str> = applied.ids.iter().map(String::as_str).collect();
         let home = (!cfg!(test)).then(follow::home_folder).flatten();
@@ -331,6 +406,9 @@ struct Run {
     parts_before: usize,
     /// Games in the whole request.
     games: usize,
+    /// Set when games that trade names were renamed in the same Apply: the
+    /// parts then name the operation, so one Undo covers both.
+    with_swaps: bool,
 }
 
 /// The parts of one run, new or taken up again. The caller holds the request.
@@ -407,6 +485,7 @@ fn apply_parts(
             step: run.parts_before + step + 1,
             of: run.parts_before + steps,
             games: run.games,
+            parent: run.with_swaps.then(|| run.id.clone()),
         };
         let sources: std::collections::HashSet<std::path::PathBuf> =
             batch.iter().map(|preview| preview.source.clone()).collect();
@@ -1201,6 +1280,7 @@ impl RuleState {
                         Some(&control),
                         &mut |chunk| {
                             titles::read_package_kinds(&chunk);
+                            titles::probe_read_only(&chunk);
                             let _ = sender.send(PreviewMsg::Rows(chunk));
                         },
                     );
@@ -1216,6 +1296,7 @@ impl RuleState {
                             candidates: Vec::new(),
                             agreed: None,
                             preview: Err(format!("Could not open the library: {error}")),
+                            refusal: None,
                         })
                         .collect();
                     let _ = sender.send(PreviewMsg::Rows(rows));
@@ -1692,6 +1773,13 @@ impl RuleState {
         })
     }
 
+    /// What the games that trade names are being given right now, in words,
+    /// with a time left once enough is done to measure it.
+    pub fn swap_phase_words(&self) -> Option<String> {
+        let progress = self.apply_control.as_ref()?.snapshot(self.apply_total);
+        progress.active.then_some(progress.words)
+    }
+
     /// (games done, games in all) while a preview runs.
     pub fn progress(&self) -> Option<(usize, usize)> {
         self.control.as_ref().map(|control| {
@@ -1772,10 +1860,8 @@ impl RuleState {
         if self.last_transaction.is_empty() {
             return;
         }
-        let Some(id) = self.last_transaction.last().cloned() else {
-            return;
-        };
         let ids = self.last_transaction.clone();
+        let undo_ids = ids.clone();
         let journal = match self.locations() {
             Ok((_, journal, _)) => journal,
             Err(reason) => {
@@ -1793,9 +1879,9 @@ impl RuleState {
             // gate closed by another EmuWiz program pauses it, as for Apply.
             use archivefs_core::dat::rom_organisation::playlist_follow as follow;
             let result = archivefs_core::dat::rename_apply::gate_pause::during(gate, || {
-                archivefs_core::dat::rom_organisation::game_rename::undo_rename_group(
+                archivefs_core::dat::rom_organisation::game_rename::undo_rename_groups(
                     &journal,
-                    &id,
+                    &undo_ids,
                     &std::sync::atomic::AtomicBool::new(false),
                 )
             });
@@ -2009,6 +2095,19 @@ impl App {
             .collect()
     }
 
+    /// The title each game's own file gave, where its saved identity report
+    /// has one (a disc header). Never a catalogue name.
+    fn rule_games_detected(&self) -> std::collections::HashMap<std::path::PathBuf, (String, bool)> {
+        self.rule_game_ids()
+            .into_values()
+            .filter_map(|id| self.library.game(id))
+            .filter_map(|game| {
+                let title = titles::detected_from_report(game.archive.identity_report.as_ref()?)?;
+                Some((game.archive.absolute_path.clone(), title))
+            })
+            .collect()
+    }
+
     fn rule_games_gone(&self) -> std::collections::HashSet<std::path::PathBuf> {
         split_gone(
             self.rule_game_ids()
@@ -2039,6 +2138,7 @@ impl App {
             self.rename_rule.art_ids = self.rule_game_ids();
             self.rename_rule.gone = self.rule_games_gone();
             titles::set_scummvm(self.rule_games_scummvm());
+            titles::set_detected(self.rule_games_detected());
             self.rename_rule.start_preview(games);
         }
     }
@@ -2112,11 +2212,12 @@ impl App {
             (None, Some(id)) => {
                 let message = self.rename_rule.message.clone().unwrap_or_default();
                 match self.rename_rule.apply_ended {
-                    (true, _) => self.activity.finish(
-                        id,
-                        message,
-                        Some("Not every game was renamed.".into()),
-                    ),
+                    (true, _) => {
+                        // What stopped it, file by file, is the detail.
+                        let (summary, details) = crate::ui::page_kit::split_details(&message);
+                        let details = details.unwrap_or_else(|| summary.to_string());
+                        self.activity.finish(id, summary.to_string(), Some(details));
+                    }
                     (false, true) => {
                         self.activity
                             .settle(id, message, super::activity::Settled::Stopped)
@@ -2627,6 +2728,7 @@ impl super::App {
             WhyAction::Route(route) => self.rename_route(route),
             WhyAction::Check(paths) => self.rename_rule.check_these(paths),
             WhyAction::CleanUp => super::cleanup_folders_ui::open(context),
+            WhyAction::Folders => self.go(super::routes::Route::LibraryFolders),
             // Handled on the page itself (the tidy rule), never sent here.
             WhyAction::Tidy => {}
             WhyAction::UseList { platform, list } => {
@@ -3389,6 +3491,67 @@ mod tests {
         );
     }
 
+    /// Two games that trade names, each with a cover and a screenshot in the
+    /// folders beside them: the pictures go with their games, and one Undo
+    /// puts games and pictures back (the pictures stayed swapped before).
+    #[test]
+    fn the_artwork_of_games_that_trade_names_follows_and_one_undo_puts_it_back() {
+        use archivefs_core::dat::rom_organisation::name_sources::CandidateName;
+        let (f, games) = fixture(&[("", "alpha.nes"), ("", "beta.nes")]);
+        let nes = f.root.join("nes");
+        for folder in ["covers", "screenshots"] {
+            std::fs::create_dir_all(nes.join(folder)).unwrap();
+            for name in ["alpha", "beta"] {
+                std::fs::write(
+                    nes.join(folder).join(format!("{name}.png")),
+                    format!("{folder} of {name}"),
+                )
+                .unwrap();
+            }
+        }
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "never-matches".into();
+        for (game, stem) in [(&games[0], "beta"), (&games[1], "alpha")] {
+            state.overrides.insert(
+                game.path.clone(),
+                NameSource::Candidate(CandidateName {
+                    stem: stem.into(),
+                    label: "Verified catalogue".into(),
+                    status: CandidateStatus::Applicable,
+                    audited: None,
+                    disc_tracks: Vec::new(),
+                }),
+            );
+        }
+        let listing = |nes: &std::path::Path| {
+            let mut out = std::collections::BTreeMap::new();
+            for folder in ["", "covers", "screenshots"] {
+                for entry in std::fs::read_dir(nes.join(folder)).unwrap().flatten() {
+                    if entry.path().is_file() {
+                        out.insert(
+                            format!("{folder}/{}", entry.file_name().to_string_lossy()),
+                            std::fs::read_to_string(entry.path()).unwrap_or_default(),
+                        );
+                    }
+                }
+            }
+            out
+        };
+        let before = listing(&nes);
+        state.start_preview(games.clone());
+        wait(&mut state);
+        state.start_apply();
+        wait(&mut state);
+        let applied = listing(&nes);
+        assert_ne!(applied, before, "{:?}", state.message);
+        assert_eq!(applied["covers/alpha.png"], "covers of beta");
+        assert_eq!(applied["screenshots/beta.png"], "screenshots of alpha");
+        state.start_undo();
+        wait(&mut state);
+        assert_eq!(listing(&nes), before, "{:?}", state.message);
+    }
+
     /// Undo stopped after the games came back but before the artwork did (the
     /// app closed): pressing Undo again, or the next start, finishes it.
     #[test]
@@ -3917,6 +4080,7 @@ mod tests {
             agreed: (candidates.len() == 1).then(|| candidates[0].clone()),
             candidates,
             preview: Err("Not renamed in this synthetic list.".into()),
+            refusal: None,
         }
     }
 
@@ -5521,6 +5685,7 @@ mod second_copy_tests {
             candidates: Vec::new(),
             agreed: None,
             preview: Err(preview.into()),
+            refusal: None,
         }
     }
 
@@ -5738,6 +5903,7 @@ mod scummvm_tests {
                 agreed: None,
                 candidates: Vec::new(),
                 preview: Err(names::NO_VERIFIED_NAME.into()),
+                refusal: None,
             };
             titles::hold_back_file_rename(&mut row);
             state.platforms.insert(path.clone(), "scummvm".into());
@@ -5771,6 +5937,7 @@ mod scummvm_tests {
             preview: Err(
                 "This rename cannot be done: the source is not a supported file object".into(),
             ),
+            refusal: None,
         };
         titles::hold_back_file_rename(&mut row);
         assert_eq!(
@@ -5780,5 +5947,133 @@ mod scummvm_tests {
         assert!(keeps_name(&row) && !needs_review(&row) && titles::title_only(&ps3));
         // Any other game is untouched by it.
         assert!(titles::scummvm_reason(std::path::Path::new("/games/nes/a.nes")).is_none());
+    }
+
+    fn plain_row(path: &std::path::Path, title: &str) -> RuleRow {
+        RuleRow {
+            source: path.to_path_buf(),
+            title: title.into(),
+            current: title.into(),
+            proposed: None,
+            agreed: None,
+            candidates: Vec::new(),
+            preview: Err(names::NO_VERIFIED_NAME.into()),
+            refusal: None,
+        }
+    }
+
+    #[test]
+    fn a_detected_title_waits_for_the_person_and_is_never_a_verified_name() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let game = locked.join("disc.iso");
+        std::fs::write(&game, b"x").unwrap();
+        let open_game = dir.path().join("open.iso");
+        std::fs::write(&open_game, b"x").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let (row, open_row) = (plain_row(&game, "disc"), plain_row(&open_game, "open"));
+        titles::probe_read_only(&[row.clone(), open_row.clone()]);
+        // Only a process that cannot write anyway (root) sees nothing to test.
+        let root = unsafe { libc::geteuid() } == 0;
+        if !root {
+            assert!(
+                titles::title_only(&game),
+                "a read-only folder is title only"
+            );
+        }
+        assert!(!titles::title_only(&open_game), "a writable game is not");
+        titles::set_detected(
+            [
+                (game.clone(), ("Header Title".to_string(), false)),
+                (open_game.clone(), ("Other Title".to_string(), false)),
+            ]
+            .into(),
+        );
+        let mut state = RuleState::default();
+        // Nothing applies by itself.
+        assert!(
+            titles::pending(
+                std::slice::from_ref(&row),
+                &Default::default(),
+                RuleKind::Catalogue,
+                &state.titles
+            )
+            .is_empty()
+        );
+        state
+            .titles
+            .detected
+            .accept([game.clone(), open_game.clone()]);
+        let pending = titles::pending(
+            &[row.clone(), open_row],
+            &Default::default(),
+            RuleKind::Catalogue,
+            &state.titles,
+        );
+        if !root {
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].2.text(), "Header Title");
+            assert!(matches!(pending[0].2, titles::NewTitle::Detected(_)));
+            assert!(
+                pending[0]
+                    .2
+                    .source_words()
+                    .contains("not checked against a catalogue")
+            );
+        }
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn a_path_the_check_cannot_settle_is_neither_read_only_nor_missing() {
+        let gone = std::path::PathBuf::from("/nonexistent-phoenix-test/dir/game.iso");
+        titles::probe_read_only(&[plain_row(&gone, "game")]);
+        assert!(!titles::title_only(&gone));
+    }
+
+    #[test]
+    fn the_disc_header_title_is_read_from_the_saved_identity_report() {
+        let mut image = vec![0u8; 0x400];
+        image[0..6].copy_from_slice(b"SMNE01");
+        image[0x18..0x1c].copy_from_slice(&[0x5d, 0x1c, 0x9e, 0xa3]);
+        image[0x20..0x20 + 8].copy_from_slice(b"My Title");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("game.iso");
+        std::fs::write(&path, &image).unwrap();
+        let report =
+            archivefs_core::game_identity::inspect_catalogued_game_identity(&path, Some("Wii"));
+        assert_eq!(
+            titles::detected_from_report(&report),
+            Some(("My Title".to_string(), false))
+        );
+    }
+
+    #[test]
+    fn a_raw_n64_name_is_offered_only_where_the_title_is_still_the_file_name() {
+        let bare = std::path::PathBuf::from("/games-n64-test/Star Fox 64.z64");
+        let named = std::path::PathBuf::from("/games-n64-test/Zelda.z64");
+        titles::set_detected(
+            [
+                (bare.clone(), ("STARFOX64".to_string(), true)),
+                (named.clone(), ("ZELDA".to_string(), true)),
+            ]
+            .into(),
+        );
+        let bare_row = plain_row(&bare, "Star Fox 64");
+        let mut named_row = plain_row(&named, "The Legend of Zelda: Ocarina of Time");
+        named_row.current = "Zelda".into();
+        assert_eq!(
+            titles::detected_title(&bare_row).as_deref(),
+            Some("STARFOX64")
+        );
+        assert_eq!(titles::detected_title(&named_row), None);
+        // A header read as ordinary text (a disc) is not held back.
+        titles::set_detected([(named.clone(), ("Zelda Disc".to_string(), false))].into());
+        assert_eq!(
+            titles::detected_title(&named_row).as_deref(),
+            Some("Zelda Disc")
+        );
     }
 }

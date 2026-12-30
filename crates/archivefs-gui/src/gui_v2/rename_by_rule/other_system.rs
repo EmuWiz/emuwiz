@@ -69,6 +69,7 @@ mod tests {
             candidates: Vec::new(),
             agreed: None,
             preview: Err(String::new()),
+            refusal: None,
         }
     }
 

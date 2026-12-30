@@ -305,6 +305,7 @@ fn rows_fall_into_the_six_groups() {
         status,
         reason: reason.map(str::to_string),
         deferred_capture: None,
+        conflict: None,
     };
     use OrganisationStatus as S;
     let group = |status, reason, check| rename_group(&entry(status, reason), None, check);
@@ -415,6 +416,7 @@ fn a_romm_named_row_says_it_is_a_hint_and_stays_blocked() {
         status: OrganisationStatus::Blocked,
         reason: Some(NEEDS_VERIFICATION_REASON.into()),
         deferred_capture: None,
+        conflict: None,
     };
     let mut plan = OrganisationPlan {
         master_root: "/x".into(),
@@ -550,6 +552,7 @@ fn a_romm_hint_does_not_change_a_rows_group() {
         status,
         reason: reason.map(str::to_string),
         deferred_capture: None,
+        conflict: None,
     };
     let hinted = row(S::Blocked, Some(super::hint_gate::UNVERIFIED_HINT_REASON));
     let plain = row(S::AlreadyOrganised, None);

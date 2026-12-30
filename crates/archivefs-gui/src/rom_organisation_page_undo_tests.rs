@@ -349,6 +349,7 @@ fn the_apply_confirmation_is_scrolled_into_view() {
             status: OrganisationStatus::Suggested,
             reason: None,
             deferred_capture: None,
+            conflict: None,
         });
     state.pending_apply = Some(1);
     state.reveal = true;

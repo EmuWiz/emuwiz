@@ -94,6 +94,20 @@ impl OrganisationStatus {
     }
 }
 
+/// Why a planned rename or move conflicts, as a kind (the reason's words
+/// may change; this does not).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ConflictKind {
+    /// Two planned games would get the same name in one folder.
+    SameNameInPlan,
+    /// Two planned games would get names that differ only in capitals.
+    CaseOnlyInPlan,
+    /// A file (or another link) already has the new name.
+    DestinationExists,
+    /// A file whose name differs from the new one only in capitals exists.
+    CaseOnlyExists,
+}
+
 /// One proposed organisation for one source file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrganisationPlanEntry {
@@ -134,6 +148,10 @@ pub struct OrganisationPlanEntry {
     pub status: OrganisationStatus,
     /// Why the entry is Blocked / Unsupported / Conflict, when it is.
     pub reason: Option<String>,
+    /// For a Conflict: which kind, decided where the conflict is found, so
+    /// pages group refusals by kind and never by their wording.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<ConflictKind>,
     /// Evidence-first preview only (see
     /// [`super::plan::build_rename_plan_from_evidence`]): the file was not read
     /// at preview. `None`: its content was captured at preview, as before.

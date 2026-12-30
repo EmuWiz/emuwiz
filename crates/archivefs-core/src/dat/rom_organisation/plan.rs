@@ -16,12 +16,9 @@
 
 use std::path::{Path, PathBuf};
 
-/// A plan's reason when a file already has the new name. The Rename page
-/// groups its rows by these words ([`super::name_sources::SkipKind`]).
+/// A plan's reason when a file already has the new name (for reading only:
+/// pages group by [`super::model::ConflictKind`], never by these words).
 pub const DESTINATION_EXISTS: &str = "the destination already exists; nothing is overwritten";
-
-/// A plan's reason when a file differing from the new name only by case exists.
-pub const CASE_ONLY_EXISTS: &str = "a file differing from the destination only by case exists";
 
 use crate::dat::classification::{
     ContentEligibility, ContentSelectionPolicy, DatContentClassification, DatOriginalMetadata,
@@ -415,6 +412,7 @@ fn plan_entry_from(
         status: OrganisationStatus::Blocked,
         reason: Some(reason.to_string()),
         deferred_capture: None,
+        conflict: None,
     };
 
     let unsupported = |reason: &str, platform: Option<String>, display: &str, source: &str| {
@@ -435,6 +433,7 @@ fn plan_entry_from(
             status: OrganisationStatus::Unsupported,
             reason: Some(reason.to_string()),
             deferred_capture: None,
+            conflict: None,
         }
     };
 
@@ -666,6 +665,7 @@ fn plan_entry_from(
         },
         reason: None,
         deferred_capture: None,
+        conflict: None,
     }
 }
 
@@ -720,6 +720,7 @@ fn unknown_entry(
         status,
         reason,
         deferred_capture: None,
+        conflict: None,
     }
 }
 
@@ -821,18 +822,34 @@ fn detect_collisions_with(
                 }
                 let right_destination = right.destination_path.to_string_lossy().into_owned();
                 if left_destination == right_destination {
-                    mark_conflict(entries, left_index, "two plans target the same destination");
+                    mark_conflict(
+                        entries,
+                        left_index,
+                        super::model::ConflictKind::SameNameInPlan,
+                        "two games would get the same name in this folder",
+                    );
                     mark_conflict(
                         entries,
                         right_index,
-                        "two plans target the same destination",
+                        super::model::ConflictKind::SameNameInPlan,
+                        "two games would get the same name in this folder",
                     );
                 }
                 if left_destination.eq_ignore_ascii_case(&right_destination)
                     && left_destination != right_destination
                 {
-                    mark_conflict(entries, left_index, "two plans differ only by case");
-                    mark_conflict(entries, right_index, "two plans differ only by case");
+                    mark_conflict(
+                        entries,
+                        left_index,
+                        super::model::ConflictKind::CaseOnlyInPlan,
+                        "two games would get names that differ only in capital letters",
+                    );
+                    mark_conflict(
+                        entries,
+                        right_index,
+                        super::model::ConflictKind::CaseOnlyInPlan,
+                        "two games would get names that differ only in capital letters",
+                    );
                 }
             }
         }
@@ -866,6 +883,7 @@ fn detect_collisions_with(
                         mark_conflict(
                             entries,
                             index,
+                            super::model::ConflictKind::DestinationExists,
                             "a different link already occupies the destination; nothing is \
                              replaced",
                         );
@@ -876,6 +894,7 @@ fn detect_collisions_with(
                     mark_conflict(
                         entries,
                         index,
+                        super::model::ConflictKind::DestinationExists,
                         "the destination exists and is not a link; nothing is ever replaced",
                     );
                     continue;
@@ -893,7 +912,12 @@ fn detect_collisions_with(
             } else {
                 DESTINATION_EXISTS
             };
-            mark_conflict(entries, index, reason);
+            mark_conflict(
+                entries,
+                index,
+                super::model::ConflictKind::DestinationExists,
+                reason,
+            );
             continue;
         }
         let Some(parent) = entries[index].destination_path.parent() else {
@@ -915,14 +939,21 @@ fn detect_collisions_with(
             .or_insert_with(|| super::run_cache::folder_names(parent));
         if let Some(names) = names {
             let own = own_name_in(&entries[index], parent);
-            let collision = names
+            let existing = names
                 .get(&file_name.to_ascii_lowercase())
-                .is_some_and(|same| {
+                .and_then(|same| {
                     same.iter()
-                        .any(|name| *name != file_name && Some(name) != own.as_ref())
-                });
-            if collision {
-                mark_conflict(entries, index, CASE_ONLY_EXISTS);
+                        .find(|name| **name != file_name && Some(*name) != own.as_ref())
+                })
+                .filter(|_| crate::dat::rename_apply::preflight::folder_ignores_case(parent))
+                .cloned();
+            if let Some(existing) = existing {
+                mark_conflict(
+                    entries,
+                    index,
+                    super::model::ConflictKind::CaseOnlyExists,
+                    &differs_in_capitals(file_name, existing),
+                );
             }
         }
     }
@@ -966,18 +997,34 @@ pub(crate) fn detect_collisions_pairwise(
             }
             let right_destination = right.destination_path.to_string_lossy().into_owned();
             if left_destination == right_destination {
-                mark_conflict(entries, left_index, "two plans target the same destination");
+                mark_conflict(
+                    entries,
+                    left_index,
+                    super::model::ConflictKind::SameNameInPlan,
+                    "two games would get the same name in this folder",
+                );
                 mark_conflict(
                     entries,
                     right_index,
-                    "two plans target the same destination",
+                    super::model::ConflictKind::SameNameInPlan,
+                    "two games would get the same name in this folder",
                 );
             }
             if left_destination.eq_ignore_ascii_case(&right_destination)
                 && left_destination != right_destination
             {
-                mark_conflict(entries, left_index, "two plans differ only by case");
-                mark_conflict(entries, right_index, "two plans differ only by case");
+                mark_conflict(
+                    entries,
+                    left_index,
+                    super::model::ConflictKind::CaseOnlyInPlan,
+                    "two games would get names that differ only in capital letters",
+                );
+                mark_conflict(
+                    entries,
+                    right_index,
+                    super::model::ConflictKind::CaseOnlyInPlan,
+                    "two games would get names that differ only in capital letters",
+                );
             }
         }
     }
@@ -1009,6 +1056,7 @@ pub(crate) fn detect_collisions_pairwise(
                         mark_conflict(
                             entries,
                             index,
+                            super::model::ConflictKind::DestinationExists,
                             "a different link already occupies the destination; nothing is \
                              replaced",
                         );
@@ -1019,6 +1067,7 @@ pub(crate) fn detect_collisions_pairwise(
                     mark_conflict(
                         entries,
                         index,
+                        super::model::ConflictKind::DestinationExists,
                         "the destination exists and is not a link; nothing is ever replaced",
                     );
                     continue;
@@ -1036,7 +1085,12 @@ pub(crate) fn detect_collisions_pairwise(
             } else {
                 DESTINATION_EXISTS
             };
-            mark_conflict(entries, index, reason);
+            mark_conflict(
+                entries,
+                index,
+                super::model::ConflictKind::DestinationExists,
+                reason,
+            );
             continue;
         }
         let Some(parent) = entries[index].destination_path.parent() else {
@@ -1050,21 +1104,39 @@ pub(crate) fn detect_collisions_pairwise(
         if file_name.is_empty() {
             continue;
         }
-        if let Ok(dir_entries) = std::fs::read_dir(parent) {
+        if crate::dat::rename_apply::preflight::folder_ignores_case(parent)
+            && let Ok(dir_entries) = std::fs::read_dir(parent)
+        {
             let own = own_name_in(&entries[index], parent);
-            let collision = dir_entries.flatten().any(|dir_entry| {
+            let existing = dir_entries.flatten().find_map(|dir_entry| {
                 let name = dir_entry.file_name().to_string_lossy().into_owned();
-                name.eq_ignore_ascii_case(&file_name)
+                (name.eq_ignore_ascii_case(&file_name)
                     && name != file_name
-                    && Some(&name) != own.as_ref()
+                    && Some(&name) != own.as_ref())
+                .then_some(name)
             });
-            if collision {
-                mark_conflict(entries, index, CASE_ONLY_EXISTS);
+            if let Some(existing) = existing {
+                mark_conflict(
+                    entries,
+                    index,
+                    super::model::ConflictKind::CaseOnlyExists,
+                    &differs_in_capitals(file_name, existing),
+                );
             }
         }
     }
 
     let _ = master_root;
+}
+
+/// The reason for a new name that differs from a file already there only in
+/// capital letters: the same words before a rename and during one.
+fn differs_in_capitals(wanted: String, existing: String) -> String {
+    crate::dat::rename_apply::preflight::PreflightFailure::DestinationCaseCollision {
+        wanted,
+        existing,
+    }
+    .reason()
 }
 
 /// The source file's own name when it sits in `folder`: a case-only rename
@@ -1077,13 +1149,19 @@ fn own_name_in(entry: &OrganisationPlanEntry, folder: &Path) -> Option<String> {
         .map(|name| name.to_string_lossy().into_owned())
 }
 
-fn mark_conflict(entries: &mut [OrganisationPlanEntry], index: usize, reason: &str) {
+fn mark_conflict(
+    entries: &mut [OrganisationPlanEntry],
+    index: usize,
+    kind: super::model::ConflictKind,
+    reason: &str,
+) {
     let entry = &mut entries[index];
     if entry.status == OrganisationStatus::Conflict {
         return;
     }
     entry.status = OrganisationStatus::Conflict;
     entry.reason = Some(reason.to_string());
+    entry.conflict = Some(kind);
 }
 
 /// Whether `name` can be used unchanged as a link name: a safe single path

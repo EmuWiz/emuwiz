@@ -104,6 +104,7 @@ mod mame_staging;
 mod media_set;
 mod memory_cards;
 mod metadata;
+mod picture_preview;
 mod platform_artwork;
 mod play_history;
 mod read_only_status;
@@ -240,6 +241,7 @@ fn is_read_only_invocation(cli: &CliArgs) -> bool {
             | "library-status"
             | "database-check"
             | "database-recover-journal"
+            | "rename-picture-preview"
     )
 }
 
@@ -1453,6 +1455,9 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 print_library_scan(&report);
             }
+        }
+        "rename-picture-preview" => {
+            print!("{}", picture_preview::run(args.collect())?);
         }
         "database-recover-journal" => {
             print!("{}", journal_recovery::run(args.collect())?);
@@ -8138,6 +8143,13 @@ mod tests {
             &["play-history"],
             &["play-history", "clear", "--yes"],
             &["play-history", "off"],
+            &[
+                "rename-picture-preview",
+                "--journal",
+                "/j",
+                "--operation",
+                "x",
+            ],
         ] {
             assert!(invocation(read_only), "{read_only:?}");
         }

@@ -380,6 +380,12 @@ pub struct PreviewControl {
     /// While an Apply runs: games that already have their new names, the
     /// part under way included (told at each record checkpoint).
     pub renamed_now: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// While games that trade names are renamed: what is being done, 0 when
+    /// nothing of that kind (1 preparing, 2 moving to temporary names, 3 giving
+    /// the final names, 4 updating the library and lists).
+    pub phase: std::sync::atomic::AtomicU8,
+    /// When the first step of games that trade names began (for a time left).
+    pub swaps_began: std::sync::OnceLock<std::time::Instant>,
     pub cancel: std::sync::atomic::AtomicBool,
     /// Archive mounts whose games are never offered a file rename. Their
     /// rows still get a proposed name, without any file being read.
@@ -387,6 +393,83 @@ pub struct PreviewControl {
     /// Each game's [`crate::Database::dat_evidence_mark`], read just before its
     /// row was made: a later look tells from it whether the row is out of date.
     pub marks: std::sync::Mutex<HashMap<std::path::PathBuf, u64>>,
+}
+
+/// Where an Apply is, for every place that shows it (the Rename page, the
+/// Activity card): read from the same counters, worded once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameProgress {
+    /// Games that trade names are being renamed now.
+    pub active: bool,
+    /// What is being done; `None` when not `active`.
+    pub stage: Option<super::swap_groups::Stage>,
+    pub step: usize,
+    pub of: usize,
+    pub games_done: usize,
+    /// Games in all; 0 while it is not known (show no bar then).
+    pub games_total: usize,
+    /// One sentence for the person, with a time left once it can be measured.
+    pub words: String,
+}
+
+impl PreviewControl {
+    /// The progress of the games that trade names, read now. `games_total`
+    /// is the games of the Apply.
+    #[must_use]
+    pub fn snapshot(&self, games_total: usize) -> RenameProgress {
+        use super::swap_groups::Stage;
+        use std::sync::atomic::Ordering::Relaxed;
+        let (stage, what) = match self.phase.load(Relaxed) {
+            1 => (
+                Stage::Preparing,
+                "Preparing the next games (reading the library, folders and saves)",
+            ),
+            2 => (Stage::Parking, "Moving games to free temporary names"),
+            3 => (Stage::Renaming, "Giving the games their new names"),
+            4 => (Stage::Updating, "Updating the library, lists and artwork"),
+            _ => {
+                return RenameProgress {
+                    active: false,
+                    stage: None,
+                    step: 0,
+                    of: 0,
+                    games_done: 0,
+                    games_total,
+                    words: String::new(),
+                };
+            }
+        };
+        let step = self.step.load(Relaxed);
+        let of = self.steps.load(Relaxed);
+        let games_done = self.renamed_now.load(Relaxed);
+        let left = self
+            .swaps_began
+            .get()
+            .map(std::time::Instant::elapsed)
+            .filter(|spent| games_done > 0 && games_total > games_done && spent.as_secs() >= 10)
+            .map(|spent| {
+                let seconds =
+                    spent.as_secs_f64() * (games_total - games_done) as f64 / games_done as f64;
+                if seconds < 90.0 {
+                    "about a minute left".to_string()
+                } else {
+                    format!("about {} minutes left", (seconds / 60.0).round() as u64)
+                }
+            });
+        let words = match left {
+            Some(left) => format!("{what}: step {step} of {of}, {left}."),
+            None => format!("{what}: step {step} of {of}."),
+        };
+        RenameProgress {
+            active: true,
+            stage: Some(stage),
+            step,
+            of,
+            games_done,
+            games_total,
+            words,
+        }
+    }
 }
 
 /// Why a game read in place from a collection archive is not renamed.
@@ -469,6 +552,9 @@ pub struct RuleRow {
     pub agreed: Option<CandidateName>,
     /// The reviewed rename, or the plain-words reason it cannot be done.
     pub preview: Result<super::game_rename::GameRenamePreview, String>,
+    /// The kind of the refusal in `preview`, when the rename itself refused
+    /// (decided where the refusal was found; never read from its words).
+    pub refusal: Option<super::game_rename::RefusalKind>,
 }
 
 /// The reason given for a row whose name the rule leaves alone: there is
@@ -558,8 +644,6 @@ pub enum SkipKind {
 impl SkipKind {
     /// The kind of a reason a row gives for not being renamed.
     pub fn of_reason(reason: &str) -> SkipKind {
-        use super::game_rename::SAVE_NAME_SHARED;
-        use super::plan::{CASE_ONLY_EXISTS, DESTINATION_EXISTS};
         if reason == NAME_UNCHANGED {
             SkipKind::AlreadyNamed
         } else if reason.starts_with(NO_VERIFIED_NAME) {
@@ -570,12 +654,6 @@ impl SkipKind {
             SkipKind::NameOpen
         } else if reason.starts_with(SAME_NAME_IN_LIST) {
             SkipKind::SameNameInList
-        } else if reason.contains(DESTINATION_EXISTS) {
-            SkipKind::DestinationExists
-        } else if reason.contains(CASE_ONLY_EXISTS) {
-            SkipKind::CaseOnly
-        } else if reason.contains(SAVE_NAME_SHARED) {
-            SkipKind::SaveNameTaken
         } else if reason.starts_with(KEEPS_ITS_NAME_ROW)
             || reason.contains(crate::dat::rename_policy::KEEPS_ITS_NAME_WHY)
         {
@@ -589,10 +667,21 @@ impl SkipKind {
 impl RuleRow {
     /// Why this row is not renamed; `None` when it can be.
     pub fn skip_kind(&self) -> Option<SkipKind> {
-        self.preview
-            .as_ref()
-            .err()
-            .map(|reason| SkipKind::of_reason(reason))
+        use super::game_rename::RefusalKind;
+        use super::model::ConflictKind;
+        let reason = self.preview.as_ref().err()?;
+        Some(match self.refusal {
+            Some(RefusalKind::Conflict(ConflictKind::DestinationExists)) => {
+                SkipKind::DestinationExists
+            }
+            Some(RefusalKind::Conflict(
+                ConflictKind::CaseOnlyExists | ConflictKind::CaseOnlyInPlan,
+            )) => SkipKind::CaseOnly,
+            Some(RefusalKind::Conflict(ConflictKind::SameNameInPlan)) => SkipKind::SameNameInList,
+            Some(RefusalKind::SaveNameTaken) => SkipKind::SaveNameTaken,
+            // This page's own reasons: its own words, defined beside it.
+            None => SkipKind::of_reason(reason),
+        })
     }
 }
 
@@ -1058,6 +1147,8 @@ fn preview_by_rule_streaming_inner(
                 position: index + 1,
             }),
         };
+        // The kind of the rename's own refusal, when it refuses.
+        let refused = std::cell::Cell::new(None);
         let (proposed, preview) = match proposed {
             Err(reason) => (None, Err(reason)),
             Ok(None) => (None, Err(NAME_UNCHANGED.into())),
@@ -1084,23 +1175,18 @@ fn preview_by_rule_streaming_inner(
             Ok(Some(candidate)) => {
                 let file_only = || {
                     // A playlist or cue sheet renames with its whole disc set.
-                    if super::disc_sets::sheet_kind(&game.path).is_some() {
-                        super::game_rename::preview_disc_set_rename(
-                            database,
-                            &game.path,
-                            &candidate.stem,
-                            generation,
-                            save_locations,
-                        )
-                    } else {
-                        super::game_rename::preview_game_rename(
-                            database,
-                            &game.path,
-                            &candidate.stem,
-                            generation,
-                            save_locations,
-                        )
-                    }
+                    super::game_rename::preview_rename_refusal(
+                        database,
+                        &game.path,
+                        &candidate.stem,
+                        generation,
+                        save_locations,
+                        super::disc_sets::sheet_kind(&game.path).is_some(),
+                    )
+                    .map_err(|refusal| {
+                        refused.set(refusal.kind);
+                        refusal.reason
+                    })
                 };
                 // With "also rename the folder": a game that has a folder of
                 // its own to itself moves with it; any other keeps its folder,
@@ -1152,6 +1238,7 @@ fn preview_by_rule_streaming_inner(
             proposed,
             candidates,
             agreed: agreed.ok(),
+            refusal: preview.is_err().then(|| refused.get()).flatten(),
             preview,
         };
         if let Some(destination) = waits_for_a_ring {
@@ -1356,7 +1443,8 @@ mod tests {
     /// rows that can be renamed are not counted.
     #[test]
     fn each_skip_reason_has_its_kind_and_groups_count_them() {
-        use super::super::plan::{CASE_ONLY_EXISTS, DESTINATION_EXISTS};
+        use super::super::game_rename::RefusalKind;
+        use super::super::model::ConflictKind;
         let cases = [
             (NAME_UNCHANGED.to_string(), SkipKind::AlreadyNamed),
             (NO_VERIFIED_NAME.to_string(), SkipKind::NoVerifiedName),
@@ -1370,50 +1458,71 @@ mod tests {
             ),
             (format!("{NAME_OPEN} (3 names)"), SkipKind::NameOpen),
             (format!("{SAME_NAME_IN_LIST} X."), SkipKind::SameNameInList),
-            (
-                format!("This rename cannot be done: {DESTINATION_EXISTS}. Nothing was changed."),
-                SkipKind::DestinationExists,
-            ),
-            (
-                format!("This rename cannot be done: {CASE_ONLY_EXISTS}. Nothing was changed."),
-                SkipKind::CaseOnly,
-            ),
-            (
-                format!(
-                    "/s/a.srm is a name /g/b.z64 {} , so …",
-                    super::super::game_rename::SAVE_NAME_SHARED
-                ),
-                SkipKind::SaveNameTaken,
-            ),
             (KEEPS_ITS_NAME_ROW.to_string(), SkipKind::ArchiveTitleOnly),
             ("something new".to_string(), SkipKind::Other),
         ];
         for (reason, kind) in &cases {
             assert_eq!(SkipKind::of_reason(reason), *kind, "{reason}");
         }
-        let row = |preview: Result<super::super::game_rename::GameRenamePreview, String>| RuleRow {
+        let row = |reason: &str, refusal: Option<RefusalKind>| RuleRow {
             source: "/g/a.z64".into(),
             title: "a".into(),
             current: "a.z64".into(),
             proposed: None,
             candidates: Vec::new(),
             agreed: None,
-            preview,
+            preview: Err(reason.to_string()),
+            refusal,
         };
+        let exists = Some(RefusalKind::Conflict(ConflictKind::DestinationExists));
         let rows = vec![
-            row(Err(NAME_UNCHANGED.into())),
-            row(Err(NO_VERIFIED_NAME.into())),
-            row(Err(NAME_UNCHANGED.into())),
-            row(Err(format!("x {DESTINATION_EXISTS} y"))),
+            row(NAME_UNCHANGED, None),
+            row(NO_VERIFIED_NAME, None),
+            row(NAME_UNCHANGED, None),
+            row("This rename cannot be done: a file has that name.", exists),
+            row(
+                "x",
+                Some(RefusalKind::Conflict(ConflictKind::CaseOnlyExists)),
+            ),
+            row(
+                "y",
+                Some(RefusalKind::Conflict(ConflictKind::CaseOnlyInPlan)),
+            ),
+            row("z", Some(RefusalKind::SaveNameTaken)),
         ];
         assert_eq!(
             group_skips(&rows),
             vec![
                 (SkipKind::AlreadyNamed, 2),
+                (SkipKind::CaseOnly, 2),
                 (SkipKind::NoVerifiedName, 1),
                 (SkipKind::DestinationExists, 1),
+                (SkipKind::SaveNameTaken, 1),
             ]
         );
+    }
+
+    /// A refusal keeps its group whatever its words say: rewording the
+    /// sentence (as happened when the reasons were made plainer) changes
+    /// nothing about how it is counted.
+    #[test]
+    fn rewording_a_refusal_keeps_its_group() {
+        use super::super::game_rename::RefusalKind;
+        use super::super::model::ConflictKind;
+        let row = |reason: &str| RuleRow {
+            source: "/g/a.z64".into(),
+            title: "a".into(),
+            current: "a.z64".into(),
+            proposed: None,
+            candidates: Vec::new(),
+            agreed: None,
+            preview: Err(reason.to_string()),
+            refusal: Some(RefusalKind::Conflict(ConflictKind::CaseOnlyExists)),
+        };
+        let before = row("a file differing from the destination only by case exists");
+        let after = row("Pac-Man.zip is already here; only capital letters differ.");
+        assert_eq!(before.skip_kind(), Some(SkipKind::CaseOnly));
+        assert_eq!(after.skip_kind(), before.skip_kind());
     }
 
     use super::*;
@@ -2088,6 +2197,7 @@ mod tests {
                 step: step + 1,
                 of: steps,
                 games: files,
+                parent: None,
             });
             let started = std::time::Instant::now();
             let id = apply_by_rule_in_group(

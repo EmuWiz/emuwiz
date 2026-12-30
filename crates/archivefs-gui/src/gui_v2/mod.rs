@@ -22,6 +22,7 @@ mod big_picture;
 mod browse_play;
 pub(crate) mod busy_symbol;
 mod card_restore;
+mod catch_up_panel;
 mod catch_up_wiring;
 mod cheat_assistant_kit;
 mod cheat_extras_page;
@@ -72,9 +73,10 @@ mod get_artwork;
 #[cfg(test)]
 mod glyph_coverage_tests;
 mod graphics_page;
+mod grouped_reasons;
 mod guidance;
 mod hackhash;
-mod hasheous_check;
+pub(crate) mod hasheous_check;
 mod hdf_contents;
 pub(crate) mod hero_panel;
 mod hex_view;
@@ -108,6 +110,7 @@ mod one_number_tests;
 mod ps4_package_check;
 mod research_coverage;
 mod retroachievements_panel;
+mod running_work;
 mod setup_target;
 mod thegamesdb_panel;
 mod untested_leads_view;
@@ -2449,7 +2452,6 @@ impl App {
     /// there is one index however many surfaces ask. Browse & Play is a
     /// consumer like any other: nothing needs to visit Museum first.
     fn ensure_artwork_index(&mut self) {
-        self.catch_up_refresh_if_found();
         // Built once from complete rows: ScreenScraper details and pictures
         // are part of the catalogue results still being read.
         if self.loaded
@@ -5117,6 +5119,8 @@ impl eframe::App for App {
         self.poll_rename_recheck();
         self.poll_romm_title();
         self.saved_recheck.poll();
+        // On every page: "Resume" is pressed where no picture is shown.
+        self.catch_up_refresh_if_found();
         self.poll_auto_identify(ui.ctx());
         self.note_quiet(ui.ctx());
         self.sync_organise_lockout();

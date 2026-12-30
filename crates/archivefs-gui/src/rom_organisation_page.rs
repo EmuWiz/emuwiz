@@ -6647,6 +6647,7 @@ mod tests {
                 status: OrganisationStatus::Suggested,
                 reason: None,
                 deferred_capture: None,
+                conflict: None,
             });
             choices.insert(source, choice);
         }
@@ -7296,6 +7297,7 @@ mod tests {
             status,
             reason: None,
             deferred_capture: None,
+            conflict: None,
         }
     }
 
@@ -7352,6 +7354,7 @@ mod tests {
                 status: OrganisationStatus::Suggested,
                 reason: None,
                 deferred_capture: None,
+                conflict: None,
             }],
         });
         state.approved.insert("/sources/Combat.bin".to_string());

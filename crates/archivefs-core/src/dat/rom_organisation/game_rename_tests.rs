@@ -209,11 +209,12 @@ fn a_title_the_person_chose_is_not_overwritten_by_a_rename() {
 
 #[test]
 fn existing_destination_is_refused_at_preview_and_at_apply() {
+    let _insensitive = crate::dat::rename_apply::preflight::ForcedCase::insensitive();
     let lib = Lib::new("Old.nes", Some("nes"));
     let taken = lib.root.join("nes").join("Taken.nes");
     std::fs::write(&taken, b"someone else").unwrap();
     assert!(preview_game_rename(&lib.db, &lib.game, "Taken", 1, &none()).is_err());
-    // Case-only clash on a case-insensitive name is also a clash.
+    // On a drive that ignores capital letters, those alone are a clash too.
     assert!(preview_game_rename(&lib.db, &lib.game, "taken", 1, &none()).is_err());
 
     // Created after the preview: apply refuses and nothing moves.
@@ -2671,6 +2672,7 @@ fn three_step_bulk(lib: &mut Lib) -> Vec<(String, Vec<u8>)> {
             step: step + 1,
             of: 3,
             games: 3,
+            parent: None,
         };
         apply_by_rule_in_group(
             batch,
@@ -2848,6 +2850,7 @@ fn a_cancelled_bulk_rename_keeps_its_applied_batches_undoable_after_restart() {
         step: 1,
         of: 3,
         games: 3,
+        parent: None,
     };
     apply_by_rule_in_group(
         &previews[..1],
@@ -3119,6 +3122,7 @@ fn one_missing_file_does_not_hold_back_the_rest_of_its_batch() {
         step: 1,
         of: 2,
         games: 6,
+        parent: None,
     };
     let id = apply_by_rule_in_group(
         &previews,
@@ -3316,12 +3320,16 @@ fn a_big_next_file_does_not_delay_the_record_of_the_one_before() {
 #[test]
 fn a_shared_folder_listing_still_refuses_a_case_only_clash() {
     let (lib, games, _) = three_games();
+    let _insensitive = crate::dat::rename_apply::preflight::ForcedCase::insensitive();
     let taken = lib.root.join("nes/TAKEN.nes");
     std::fs::write(&taken, b"other").unwrap();
     super::run_cache::scoped(|| {
         for (old, _, _) in &games {
             let refused = preview_game_rename(&lib.db, old, "taken", 1, &none()).unwrap_err();
-            assert!(refused.contains("only by case"), "{refused}");
+            assert!(
+                refused.contains("\"TAKEN.nes\"") && refused.contains("only in capital letters"),
+                "{refused}"
+            );
         }
     });
     std::fs::remove_file(&taken).unwrap();
@@ -3605,6 +3613,7 @@ fn a_failure_inside_a_window_leaves_the_rest_planned() {
 /// that check.
 #[test]
 fn a_case_only_collision_between_two_windowed_renames_is_caught() {
+    let _insensitive = crate::dat::rename_apply::preflight::ForcedCase::insensitive();
     let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
     let (lib, games, _) = three_games();
     let previews: Vec<_> = [("Same", &games[0].0), ("SAME", &games[1].0)]
@@ -4284,6 +4293,7 @@ fn two_games_in_one_step(lib: &mut Lib, group: Option<&str>) -> String {
         step: 1,
         of: 1,
         games: 2,
+        parent: None,
     });
     apply_by_rule_in_group(
         &previews,

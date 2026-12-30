@@ -302,7 +302,7 @@ impl LinkResolver {
         self.remote_mount_of(path).is_some()
     }
 
-    fn remote_mount_of(&self, path: &Path) -> Option<PathBuf> {
+    pub(crate) fn remote_mount_of(&self, path: &Path) -> Option<PathBuf> {
         self.mounts
             .iter()
             .find(|mount| path.starts_with(&mount.point))

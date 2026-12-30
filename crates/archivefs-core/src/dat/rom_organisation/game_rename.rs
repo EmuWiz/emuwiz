@@ -211,6 +211,42 @@ impl ApprovalSurface {
 /// another game would use for its own saves.
 pub const SAVE_NAME_SHARED: &str = "would use for its saves too";
 
+/// Why a reviewed rename cannot be done: the plain words for the person,
+/// and the kind when it is one pages group by. The kind is set where the
+/// refusal is decided, so grouping never depends on the words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refusal {
+    pub kind: Option<RefusalKind>,
+    pub reason: String,
+}
+
+/// The refusals pages group by kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RefusalKind {
+    /// The plan found a conflict ([`super::model::ConflictKind`]).
+    Conflict(super::model::ConflictKind),
+    /// A new save name is one another game would use for its saves.
+    SaveNameTaken,
+}
+
+impl From<String> for Refusal {
+    fn from(reason: String) -> Self {
+        Self { kind: None, reason }
+    }
+}
+
+impl From<&str> for Refusal {
+    fn from(reason: &str) -> Self {
+        reason.to_string().into()
+    }
+}
+
+impl From<Refusal> for String {
+    fn from(refusal: Refusal) -> Self {
+        refusal.reason
+    }
+}
+
 pub const SAVE_ENTRY_KEY: &str = crate::database::organisation_paths::SAVE_KEY;
 
 /// Journal marker on every renamed game: which surface approved it.
@@ -2225,6 +2261,52 @@ enum Extra {
     DiscSet,
 }
 
+/// The parts of a game's rename preview that are timed (see
+/// [`take_preview_times`]).
+#[derive(Clone, Copy)]
+enum PreviewPart {
+    Library,
+    Sidecars,
+    Saves,
+    SaveOwners,
+    Plan,
+    Catalogue,
+}
+
+thread_local! {
+    static PREVIEW_NANOS: std::cell::Cell<[u64; 6]> = const { std::cell::Cell::new([0; 6]) };
+}
+
+/// Times the parts of one preview, adding each to this thread's totals.
+struct PreviewLap(std::time::Instant);
+
+impl PreviewLap {
+    fn start() -> Self {
+        Self(std::time::Instant::now())
+    }
+
+    fn mark(&mut self, part: PreviewPart) {
+        let now = std::time::Instant::now();
+        let spent = u64::try_from(now.duration_since(self.0).as_nanos()).unwrap_or(u64::MAX);
+        self.0 = now;
+        PREVIEW_NANOS.with(|all| {
+            let mut all_now = all.get();
+            all_now[part as usize] = all_now[part as usize].saturating_add(spent);
+            all.set(all_now);
+        });
+    }
+}
+
+/// The seconds this thread's previews spent since the last call, as
+/// `(library lookups, sidecar scan, save search, save owners, plan, catalogue)`,
+/// and reset.
+pub(crate) fn take_preview_times() -> [f64; 6] {
+    PREVIEW_NANOS.with(|all| {
+        let now = all.replace([0; 6]);
+        now.map(|nanos| nanos as f64 / 1e9)
+    })
+}
+
 fn preview_game_rename_with(
     database: &crate::Database,
     source: &Path,
@@ -2234,6 +2316,53 @@ fn preview_game_rename_with(
     extra: Extra,
     ask: bool,
 ) -> Result<GameRenamePreview, String> {
+    preview_refusing(
+        database,
+        source,
+        typed,
+        generation,
+        save_locations,
+        extra,
+        ask,
+    )
+    .map_err(String::from)
+}
+
+/// [`preview_game_rename`] (or, for a playlist or cue sheet,
+/// [`preview_disc_set_rename`]) with the refusal's kind kept, for pages that
+/// group refusals.
+pub fn preview_rename_refusal(
+    database: &crate::Database,
+    source: &Path,
+    typed: &str,
+    generation: u64,
+    save_locations: &RetroArchSaveLocations,
+    disc_set: bool,
+) -> Result<GameRenamePreview, Refusal> {
+    preview_refusing(
+        database,
+        source,
+        typed,
+        generation,
+        save_locations,
+        if disc_set {
+            Extra::DiscSet
+        } else {
+            Extra::None
+        },
+        false,
+    )
+}
+
+fn preview_refusing(
+    database: &crate::Database,
+    source: &Path,
+    typed: &str,
+    generation: u64,
+    save_locations: &RetroArchSaveLocations,
+    extra: Extra,
+    ask: bool,
+) -> Result<GameRenamePreview, Refusal> {
     let with_folder = extra == Extra::Folder;
     let new_file_name = normalise_new_file_name(source, typed)?;
     let current = source
@@ -2249,7 +2378,8 @@ fn preview_game_rename_with(
         return Err(format!(
             "{}: {why}. Nothing was changed.",
             crate::dat::rename_policy::KEEPS_ITS_NAME
-        ));
+        )
+        .into());
     }
     let registered = database
         .find_archive_id_by_absolute_path(source)
@@ -2260,14 +2390,17 @@ fn preview_game_rename_with(
     if !registered && !(extra == Extra::DiscSet && playlist_has_library_disc(database, source)) {
         return Err("This file is not in the library any more. Rescan, then try again.".into());
     }
+    let mut lap = PreviewLap::start();
     let source_root = owning_source_root(database, source)?;
     refuse_arcade_set(database, source, &source_root, generation)?;
+    lap.mark(PreviewPart::Library);
     if let Some(referrer) = referencing_sidecar(source, &source_root)? {
         return Err(format!(
             "{} names this file, so renaming it alone would stop the game launching. Nothing was changed.",
             referrer.display()
-        ));
+        ).into());
     }
+    lap.mark(PreviewPart::Sidecars);
     let found = find_retroarch_saves(source, save_locations)?;
     // O8: no save yet, but RetroArch may be playing it.
     let mut first_save_notice = if found.is_empty() {
@@ -2279,6 +2412,7 @@ fn preview_game_rename_with(
     } else {
         None
     };
+    lap.mark(PreviewPart::Saves);
     let (saves, uncertain_saves) = plan_save_renames_sorting(
         database,
         source,
@@ -2287,6 +2421,7 @@ fn preview_game_rename_with(
         save_locations.retroarch_running,
         ask,
     )?;
+    lap.mark(PreviewPart::SaveOwners);
     let candidate = OrganisationCandidate {
         source_path: source.to_path_buf(),
         resolution: live_resolution_for(database, source, generation),
@@ -2314,9 +2449,10 @@ fn preview_game_rename_with(
             .reason
             .clone()
             .unwrap_or_else(|| format!("{:?}", entry.status));
-        return Err(format!(
-            "This rename cannot be done: {reason}. Nothing was changed."
-        ));
+        return Err(Refusal {
+            kind: entry.conflict.map(RefusalKind::Conflict),
+            reason: format!("This rename cannot be done: {reason}. Nothing was changed."),
+        });
     }
     let mut destination = entry.destination_path.clone();
     if destination.parent() != source.parent() {
@@ -2370,19 +2506,24 @@ fn preview_game_rename_with(
     } else {
         None
     };
+    lap.mark(PreviewPart::Plan);
     prepare_organisation_catalogue(&mut plan, database)?;
+    lap.mark(PreviewPart::Catalogue);
     if let Some(entry) = plan
         .entries
         .first()
         .filter(|entry| entry.status != OrganisationStatus::Suggested)
     {
-        return Err(format!(
-            "{}. Nothing was changed.",
-            entry
-                .reason
-                .clone()
-                .unwrap_or_else(|| { "This rename cannot be done".to_string() })
-        ));
+        return Err(Refusal {
+            kind: entry.conflict.map(RefusalKind::Conflict),
+            reason: format!(
+                "{}. Nothing was changed.",
+                entry
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| { "This rename cannot be done".to_string() })
+            ),
+        });
     }
     let mut notes = vec![
         match &folder {
@@ -2705,6 +2846,20 @@ pub struct RenameGroup {
     pub of: usize,
     /// Games in the whole bulk rename.
     pub games: usize,
+    /// The one Apply this group belongs to, when it made more than one group
+    /// (the games that trade names are a group of their own). Absent in
+    /// journals written before and in an Apply that made one group, whose own
+    /// id then names the operation. An older reader ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
+}
+
+impl RenameGroup {
+    /// The operation (one Apply) this group is part of.
+    #[must_use]
+    pub fn operation(&self) -> &str {
+        self.parent.as_deref().unwrap_or(&self.id)
+    }
 }
 
 /// Journal marker holding the [`RenameGroup`] on every entry of a step.
@@ -2720,7 +2875,7 @@ pub fn rename_group_of(transaction: &RenameTransaction) -> Option<RenameGroup> {
         .unknown
         .get(RENAME_GROUP_KEY)
         .and_then(|value| serde_json::from_value::<RenameGroup>(value.clone()).ok())
-        .filter(|group| group.of > 1)
+        .filter(|group| group.of > 1 || group.parent.is_some())
 }
 
 /// [`apply_game_rename_batch`] stamping the step's group on its journal.
@@ -2808,6 +2963,15 @@ struct Cause {
 }
 
 impl Cause {
+    fn add_detail(&mut self, more: &str) {
+        if !more.is_empty() {
+            self.detail = Some(match self.detail.take() {
+                Some(detail) => format!("{detail} {more}"),
+                None => more.to_string(),
+            });
+        }
+    }
+
     /// " Technical details: ..." to end a message with, or nothing.
     fn technical(&self) -> String {
         self.detail
@@ -2914,6 +3078,13 @@ fn plain_cause(cause: &str) -> Cause {
             detail: Some(cause.to_string()),
         };
     }
+    // Already said in plain words, its details apart.
+    if let Some((words, detail)) = cause.split_once(DETAILS_MARK) {
+        return Cause {
+            words: words.trim().trim_end_matches('.').to_string(),
+            detail: Some(detail.replace(DETAILS_MARK, " ").trim().to_string()),
+        };
+    }
     let mut cause = cause.to_string();
     for tail in ["Nothing was changed.", "Nothing was changed"] {
         if let Some(stripped) = cause.trim_end().strip_suffix(tail) {
@@ -2927,6 +3098,45 @@ fn plain_cause(cause: &str) -> Cause {
         words: cause,
         detail: None,
     }
+}
+
+/// Each file a rename stopped at, with its folder, both names and every
+/// reason recorded for it, for the technical details.
+fn stopped_entries(transaction: &RenameTransaction) -> String {
+    const SHOWN: usize = 20;
+    let mut lines: Vec<String> = Vec::new();
+    for entry in &transaction.entries {
+        let mut why: Vec<&str> = Vec::new();
+        for reason in entry
+            .failure_reason
+            .iter()
+            .chain(&entry.preflight_failures)
+            .map(String::as_str)
+        {
+            if !why.contains(&reason) {
+                why.push(reason);
+            }
+        }
+        if !why.is_empty() {
+            lines.push(format!(
+                "In {}: \"{}\" to \"{}\": {}.",
+                entry
+                    .source_path
+                    .parent()
+                    .unwrap_or(Path::new(""))
+                    .display(),
+                entry.original_basename,
+                entry.proposed_basename,
+                why.join("; ")
+            ));
+        }
+    }
+    let more = lines.len().saturating_sub(SHOWN);
+    lines.truncate(SHOWN);
+    if more > 0 {
+        lines.push(format!("And {more} more."));
+    }
+    lines.join(" ")
 }
 
 /// "1 game", "3 games": a count with its own words.
@@ -3185,8 +3395,20 @@ fn apply_batch_inner(
     });
     if let Some(cause) = cause {
         *gate_closed = refused_by_gate;
-        let said = plain_cause(&cause);
+        let taken = crate::dat::rename_apply::preflight::says_name_is_taken(&cause);
+        let mut said = plain_cause(&cause);
+        if let Ok(outcome) = &result {
+            said.add_detail(&stopped_entries(&outcome.transaction));
+        }
         let (cause, technical) = (said.words.clone(), said.technical());
+        // Only the person can decide which of the two files keeps the name.
+        let technical = if taken {
+            format!(
+                " Rename or move the file that is in the way, or choose another name for this game, then look again.{technical}"
+            )
+        } else {
+            technical
+        };
         let (renamed, not_reached): (Vec<PathBuf>, Vec<PathBuf>) = previews
             .iter()
             .map(|preview| preview.source.clone())
@@ -3623,6 +3845,90 @@ pub fn undo_rename_group(
     undo_rename_group_with_held(journal_dir, transaction_id, cancel).0
 }
 
+/// Undoes everything one Apply did, from any journal of it: the page's Undo
+/// and History's Undo are this one function, so their scope is the same.
+/// An Apply can make more than one group (the games that trade names are one,
+/// the ordinary renames another); every group the Apply made is undone, the
+/// one made last first, and each of its parts last step first. Says truthfully
+/// what was and was not put back: "all back" only when every group said so.
+pub fn undo_rename_groups(
+    journal_dir: &Path,
+    ids: &[String],
+    cancel: &AtomicBool,
+) -> Result<String, String> {
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
+    let operation_of = |journal: &RenameTransaction| -> String {
+        rename_group_of(journal).map_or_else(
+            || journal.transaction_id.clone(),
+            |group| group.operation().to_string(),
+        )
+    };
+    let wanted: std::collections::HashSet<String> = ids
+        .iter()
+        .map(|id| {
+            journals
+                .iter()
+                .find(|journal| journal.transaction_id == *id)
+                .map_or_else(|| id.clone(), &operation_of)
+        })
+        .collect();
+    // One journal to name each group: its last step; groups newest first.
+    let mut groups = std::collections::BTreeMap::new();
+    for journal in &journals {
+        if !wanted.contains(&operation_of(journal)) {
+            continue;
+        }
+        let (key, step) = match rename_group_of(journal) {
+            Some(group) => (group.id, group.step),
+            None => (journal.transaction_id.clone(), 1),
+        };
+        let order = (journal.created_at_unix, journal.transaction_id.clone());
+        let entry = groups
+            .entry(key.clone())
+            .or_insert((step, order.clone(), 0));
+        entry.2 += 1;
+        if (step, &order) > (entry.0, &entry.1) {
+            entry.0 = step;
+            entry.1 = order.clone();
+        }
+    }
+    let mut picks: Vec<(u64, String)> =
+        groups.values().map(|(_, order, _)| order.clone()).collect();
+    // Only ids the caller named that are not in History any more are kept as
+    // they were asked for.
+    for id in ids {
+        if !journals.iter().any(|journal| journal.transaction_id == *id) {
+            picks.push((0_u64, id.clone()));
+        }
+    }
+    picks.sort();
+    picks.reverse();
+    let (mut said, mut failed) = (Vec::new(), Vec::new());
+    for (_, id) in &picks {
+        match undo_rename_group(journal_dir, id, cancel) {
+            Ok(words) => said.push(words),
+            Err(words) => failed.push(words),
+        }
+    }
+    if failed.is_empty() {
+        if said.len() > 1 && said.iter().all(|words| words.starts_with("Undone: all")) {
+            let parts: usize = groups.values().map(|(_, _, parts)| parts).sum();
+            return Ok(format!(
+                "Undone: all {parts} parts of this rename, in {} groups, are back as they were.",
+                picks.len()
+            ));
+        }
+        Ok(said.join(" "))
+    } else if said.is_empty() {
+        Err(failed.join(" "))
+    } else {
+        Err(format!(
+            "{} Part of this rename was put back and part was not: look in History for what is left.",
+            failed.join(" ")
+        ))
+    }
+}
+
 /// [`undo_rename_group`], and the games it left as they are, each with why,
 /// from every step.
 pub fn undo_rename_group_with_held(
@@ -3643,6 +3949,7 @@ fn undo_group(
 ) -> Result<String, String> {
     let _reads = crate::dat::rename_apply::identity::ReuseReads::enter();
     let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
+    let _ = crate::dat::rename_apply::journal::take_journal_folder_reads();
     let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
     let Some(found) = journals
         .iter()
@@ -3733,6 +4040,11 @@ fn undo_group(
     if !failures.is_empty() {
         return Err(partly_undone_message(journal_dir, &group.id, &failures));
     }
+    log::info!(
+        "undo of a rename in {} parts: the History folder was read in full {} times",
+        steps.len(),
+        crate::dat::rename_apply::journal::take_journal_folder_reads()
+    );
     let applied = steps.len();
     // MORPHEUS 2026-12-25: "part", never "step"; no empty suffix.
     Ok(if applied >= group.of {
@@ -4823,6 +5135,7 @@ pub(crate) fn plan_save_renames(
         false,
     )
     .map(|(renames, _)| renames)
+    .map_err(String::from)
 }
 
 /// [`plan_save_renames`]; with `ask`, a save whose owner cannot be told is
@@ -4835,7 +5148,7 @@ fn plan_save_renames_sorting(
     found: &[PathBuf],
     retroarch_running: bool,
     ask: bool,
-) -> Result<(Vec<SaveRename>, Vec<UncertainSave>), String> {
+) -> Result<(Vec<SaveRename>, Vec<UncertainSave>), Refusal> {
     if found.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -4863,7 +5176,7 @@ fn plan_save_renames_sorting(
             return Err(format!(
                 "{} is not a plain file, so it is not renamed. Rename refused. Nothing was changed.",
                 save.display()
-            ));
+            ).into());
         }
         if database
             .find_archive_id_by_absolute_path(save)
@@ -4873,7 +5186,7 @@ fn plan_save_renames_sorting(
             return Err(format!(
                 "{} is itself a library file, so it is not treated as a save. Rename refused. Nothing was changed.",
                 save.display()
-            ));
+            ).into());
         }
         let rest = file_name_of(save)
             .strip_prefix(&format!("{old_stem}."))
@@ -4911,13 +5224,13 @@ fn plan_save_renames_sorting(
         if let Some((refusal, _)) = &doubt
             && !ask
         {
-            return Err(format!("{refusal} Rename refused. Nothing was changed."));
+            return Err(format!("{refusal} Rename refused. Nothing was changed.").into());
         }
         let destination = save.with_file_name(format!("{new_stem}.{rest}"));
+        let shared_with =
+            claimed_by_another_game(&new_others, &new_stem, &file_name_of(&destination));
         let rename = (|| {
-            if let Some(other) =
-                claimed_by_another_game(&new_others, &new_stem, &file_name_of(&destination))
-            {
+            if let Some(other) = shared_with {
                 return Err(format!(
                     "{} is a name {} {SAVE_NAME_SHARED}, so the renamed save would be shared with it. Rename refused. Nothing was changed.",
                     destination.display(),
@@ -4945,7 +5258,10 @@ fn plan_save_renames_sorting(
                 why,
                 rename,
             }),
-            None => renames.push(rename?),
+            None => renames.push(rename.map_err(|reason| Refusal {
+                kind: shared_with.is_some().then_some(RefusalKind::SaveNameTaken),
+                reason,
+            })?),
         }
     }
     Ok((renames, uncertain))

@@ -72,6 +72,10 @@ pub struct TrustedRoots {
     /// game file outside every trusted root. See
     /// [`TrustedRoots::with_library_links`].
     library_links: bool,
+    /// Remote mounts a person has asked to read from (one game, or a queue
+    /// they started). Empty by default: an unchecked remote mount is never
+    /// entered. See [`TrustedRoots::with_remote_mounts_allowed`].
+    remote_allowed: Vec<PathBuf>,
 }
 
 impl TrustedRoots {
@@ -81,6 +85,7 @@ impl TrustedRoots {
         Self {
             roots: Vec::new(),
             library_links: false,
+            remote_allowed: Vec::new(),
         }
     }
 
@@ -92,6 +97,24 @@ impl TrustedRoots {
     /// an unchecked remote mount. Never used for writes.
     pub fn with_library_links(mut self) -> Self {
         self.library_links = true;
+        self
+    }
+
+    /// Lets a library link lead into the remote mount that holds each of
+    /// `paths`, for reading only, because a person asked for this game (or
+    /// started a queue of them). The mount is entered only after a bounded
+    /// liveness check; if it does not answer, the refusal says the storage is
+    /// not answering (never missing, never damaged). Every other remote mount
+    /// stays unchecked. Implies [`TrustedRoots::with_library_links`]. The
+    /// check can block for a few seconds: use it on worker threads only.
+    pub fn with_remote_mounts_allowed<I, P>(mut self, paths: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: AsRef<Path>,
+    {
+        self.library_links = true;
+        self.remote_allowed
+            .extend(paths.into_iter().map(|path| path.as_ref().to_path_buf()));
         self
     }
 
@@ -128,6 +151,7 @@ impl TrustedRoots {
         Self {
             roots,
             library_links: false,
+            remote_allowed: Vec::new(),
         }
     }
 
@@ -412,12 +436,142 @@ fn resolve_trusted_symlink(
 /// enters a remote mount that has not been checked (the trusted roots' own
 /// mounts count as checked), instead of `canonicalize`.
 fn resolve_library_link(path: &Path, trusted: &TrustedRoots) -> Result<PathBuf, SafeReadRefusal> {
-    let mut resolver = crate::scan_links::LinkResolver::live(None);
+    resolve_library_link_with(
+        path,
+        trusted,
+        crate::scan_links::LinkResolver::live(None),
+        &mount_answers,
+    )
+}
+
+/// How long a remote mount may take to answer a liveness check.
+const MOUNT_ANSWER_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long a liveness answer is kept, so a queue of games asks once.
+const MOUNT_ANSWER_KEPT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether the remote storage at `path` (a mount point) answers within a
+/// bounded time. A timeout is "not answering", which callers report as that
+/// and never as missing or damaged. At most one check per mount is ever in
+/// flight: while an earlier one is still stuck, the answer is "not answering"
+/// without starting another thread, so a long queue cannot pile threads up on
+/// a hung mount. Blocks for up to the budget: worker threads only.
+fn mount_answers(path: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Instant;
+    struct Known {
+        at: Instant,
+        alive: bool,
+        in_flight: Arc<AtomicBool>,
+    }
+    static KNOWN: Mutex<Option<HashMap<PathBuf, Known>>> = Mutex::new(None);
+    let key = path.to_path_buf();
+    let flag = {
+        let mut guard = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        let known = guard.get_or_insert_with(Default::default);
+        if let Some(entry) = known.get(&key) {
+            if entry.in_flight.load(Ordering::SeqCst) {
+                return false;
+            }
+            if entry.at.elapsed() < MOUNT_ANSWER_KEPT {
+                return entry.alive;
+            }
+        }
+        let flag = known
+            .get(&key)
+            .map(|entry| entry.in_flight.clone())
+            .unwrap_or_default();
+        flag.store(true, Ordering::SeqCst);
+        flag
+    };
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let probe = key.clone();
+    let done = flag.clone();
+    std::thread::spawn(move || {
+        let answered = std::fs::metadata(&probe).is_ok();
+        done.store(false, Ordering::SeqCst);
+        let _ = sender.send(answered);
+    });
+    let alive = receiver.recv_timeout(MOUNT_ANSWER_BUDGET).unwrap_or(false);
+    KNOWN
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(
+            key,
+            Known {
+                at: Instant::now(),
+                alive,
+                in_flight: flag,
+            },
+        );
+    alive
+}
+
+/// Follows a library link under `trusted` and says why it could not be
+/// followed, as the typed cause (never text): a remote mount that was not
+/// asked for is `NotChecked`, one that was asked for but did not answer is
+/// `StorageUnavailable`, a missing target is `TargetMissing`.
+fn follow_library_link(
+    path: &Path,
+    trusted: &TrustedRoots,
+    mut resolver: crate::scan_links::LinkResolver,
+    answers: &dyn Fn(&Path) -> bool,
+) -> Result<crate::scan_links::Resolved, crate::scan_links::BrokenLinkCause> {
     for root in &trusted.roots {
         resolver.trust_mount_of(root);
     }
-    let resolved = resolver
-        .resolve(path)
+    let mut silent: Vec<PathBuf> = Vec::new();
+    for allowed in &trusted.remote_allowed {
+        // The mount itself is asked, not the path inside it: a missing game
+        // on a mount that answers is not "not answering".
+        let Some(point) = resolver.remote_mount_of(allowed) else {
+            continue;
+        };
+        if answers(&point) {
+            resolver.trust_mount_of(allowed);
+        } else {
+            silent.push(allowed.clone());
+        }
+    }
+    resolver.resolve(path).map_err(|cause| {
+        if let crate::scan_links::BrokenLinkCause::NotChecked { mount } = &cause
+            && silent.iter().any(|allowed| allowed.starts_with(mount))
+        {
+            return crate::scan_links::BrokenLinkCause::StorageUnavailable {
+                mount: Some(mount.clone()),
+            };
+        }
+        cause
+    })
+}
+
+/// Why a library link at `path` cannot be followed under `trusted`, as the
+/// typed cause; `None` when it can. For callers that report a storage state
+/// (busy, timed out, not checked, missing) and must never read a timeout as
+/// missing or damaged. Opens no game file. Can block for a few seconds when
+/// a remote mount was asked for: worker threads only.
+pub fn library_link_cause(
+    path: &Path,
+    trusted: &TrustedRoots,
+) -> Option<crate::scan_links::BrokenLinkCause> {
+    follow_library_link(
+        path,
+        trusted,
+        crate::scan_links::LinkResolver::live(None),
+        &mount_answers,
+    )
+    .err()
+}
+
+fn resolve_library_link_with(
+    path: &Path,
+    trusted: &TrustedRoots,
+    resolver: crate::scan_links::LinkResolver,
+    answers: &dyn Fn(&Path) -> bool,
+) -> Result<PathBuf, SafeReadRefusal> {
+    let resolved = follow_library_link(path, trusted, resolver, answers)
         .map_err(|cause| SafeReadRefusal::UnresolvableTarget(cause.label()))?;
     if !resolved.metadata.is_file() {
         return Err(SafeReadRefusal::NotRegularFile);

@@ -846,7 +846,7 @@ fn show_state(
                     format!("Evidence: trusted hash match · Reference source: {source}")
                 }
                 (None, true) => {
-                    "Evidence: the file's own header (not checked against a catalogue)".to_string()
+                    "Evidence: the file itself (not checked against a catalogue)".to_string()
                 }
                 (None, false) => "Evidence: trusted identification data".to_string(),
             });

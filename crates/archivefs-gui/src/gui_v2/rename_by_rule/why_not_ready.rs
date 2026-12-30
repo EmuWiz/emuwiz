@@ -60,6 +60,8 @@ pub(in crate::gui_v2) enum WhyAction {
     UseList { platform: String, list: String },
     /// Open Clean Up for the records whose file is gone from their place.
     CleanUp,
+    /// Open Game folders: scan one, switch one on, or see which is away.
+    Folders,
     /// Tidy the names they have instead (title only: nothing is looked up,
     /// nothing is marked verified).
     Tidy,
@@ -310,6 +312,7 @@ mod tests {
             agreed: None,
             candidates: Vec::new(),
             preview: Err(NO_VERIFIED_NAME.into()),
+            refusal: None,
         }
     }
 

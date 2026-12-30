@@ -63,6 +63,11 @@ impl App {
 
     /// The worker found something: the artwork index is made again.
     pub(super) fn catch_up_refresh_if_found(&mut self) {
+        // "Resume" on the catch-up panel: every verified game is looked at.
+        // Kept until the library is in, so that it is not lost on an empty one.
+        if self.loaded && self.library.settled() && super::catch_up_panel::take_resume() {
+            self.catch_up_newly_verified(&HashSet::new());
+        }
         if self.catch_up_done.swap(false, Ordering::AcqRel) {
             self.refresh_artwork_index();
         }

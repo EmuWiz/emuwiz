@@ -836,3 +836,107 @@ fn the_walk_raises_no_directory_open_event_on_parents() {
         "the walk opened a parent directory"
     );
 }
+
+// ----------------------------------------------------------------------
+// Remote mounts a person asked to read from
+// ----------------------------------------------------------------------
+
+/// A library folder whose game is a link into a "remote" mount. The mount
+/// table names the remote folder as a FUSE mount, so no real mount is needed.
+fn remote_link_tree() -> (tempfile::TempDir, PathBuf, PathBuf, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    std::fs::create_dir_all(base.join("library")).unwrap();
+    std::fs::create_dir_all(base.join("remote")).unwrap();
+    std::fs::create_dir_all(base.join("other-remote")).unwrap();
+    std::fs::write(base.join("remote/game.7z"), b"archive bytes").unwrap();
+    std::os::unix::fs::symlink(base.join("remote/game.7z"), base.join("library/game.7z")).unwrap();
+    let table = format!(
+        "22 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+         40 22 0:50 / {} rw - fuse.rclone remote: rw\n\
+         41 22 0:51 / {} rw - fuse.rclone other: rw\n",
+        base.join("remote").display(),
+        base.join("other-remote").display()
+    );
+    (dir, base.join("library"), base.join("remote"), table)
+}
+
+fn resolve_with(
+    link: &Path,
+    trusted: &TrustedRoots,
+    table: &str,
+    alive: bool,
+) -> Result<PathBuf, SafeReadRefusal> {
+    resolve_library_link_with(
+        link,
+        trusted,
+        crate::scan_links::LinkResolver::with_table(table, None),
+        &move |_| alive,
+    )
+}
+
+#[test]
+fn a_link_into_an_unchecked_remote_mount_is_refused_as_not_checked() {
+    let (_dir, library, _remote, table) = remote_link_tree();
+    let trusted = TrustedRoots::from_paths([&library]).with_library_links();
+    let refusal = resolve_with(&library.join("game.7z"), &trusted, &table, true).unwrap_err();
+    assert!(
+        matches!(&refusal, SafeReadRefusal::UnresolvableTarget(text) if text.contains("not been checked")),
+        "{refusal:?}"
+    );
+}
+
+#[test]
+fn a_remote_mount_the_person_asked_for_is_entered_only_when_it_answers() {
+    let (_dir, library, remote, table) = remote_link_tree();
+    let trusted = TrustedRoots::from_paths([&library]).with_remote_mounts_allowed([&remote]);
+    let link = library.join("game.7z");
+    // It answers: the link is followed to the one file.
+    let target = resolve_with(&link, &trusted, &table, true).unwrap();
+    assert_eq!(target, remote.join("game.7z"));
+    // It does not answer: said as that, never as missing or damaged.
+    let refusal = resolve_with(&link, &trusted, &table, false).unwrap_err();
+    assert!(
+        matches!(&refusal, SafeReadRefusal::UnresolvableTarget(text) if text.contains("not answering")),
+        "{refusal:?}"
+    );
+}
+
+#[test]
+fn allowing_one_remote_mount_never_opens_another() {
+    let (_dir, library, _remote, table) = remote_link_tree();
+    let other = library.parent().unwrap().join("other-remote");
+    let trusted = TrustedRoots::from_paths([&library]).with_remote_mounts_allowed([&other]);
+    let refusal = resolve_with(&library.join("game.7z"), &trusted, &table, true).unwrap_err();
+    assert!(
+        matches!(&refusal, SafeReadRefusal::UnresolvableTarget(text) if text.contains("not been checked")),
+        "{refusal:?}"
+    );
+}
+
+#[test]
+fn the_typed_cause_tells_not_checked_from_not_answering() {
+    use crate::scan_links::BrokenLinkCause;
+    let (_dir, library, remote, table) = remote_link_tree();
+    let link = library.join("game.7z");
+    let cause = |trusted: &TrustedRoots, alive: bool| {
+        follow_library_link(
+            &link,
+            trusted,
+            crate::scan_links::LinkResolver::with_table(&table, None),
+            &move |_| alive,
+        )
+        .err()
+    };
+    let plain = TrustedRoots::from_paths([&library]).with_library_links();
+    assert!(matches!(
+        cause(&plain, true),
+        Some(BrokenLinkCause::NotChecked { .. })
+    ));
+    let asked = TrustedRoots::from_paths([&library]).with_remote_mounts_allowed([&remote]);
+    assert_eq!(cause(&asked, true), None);
+    assert!(matches!(
+        cause(&asked, false),
+        Some(BrokenLinkCause::StorageUnavailable { mount: Some(_) })
+    ));
+}

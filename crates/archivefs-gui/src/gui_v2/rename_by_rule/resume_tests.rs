@@ -741,13 +741,14 @@ fn a_name_taken_at_the_last_moment_can_be_skipped() {
     }
 }
 
-/// A folder this account may not write to, and a name that differs from
-/// another file only by its letters' case, are named before anything moves.
+/// A game whose new name another file has taken since is named before
+/// anything moves. (A name that differs only by its letters' case is one of
+/// these on a drive that ignores them: the core's own tests.)
 #[test]
 fn games_the_engine_would_refuse_are_named_instead_of_stopping_the_part() {
     let (f, games) = library();
     assert!(crash_at(&f, &games, Cut::Write(6)));
-    std::fs::write(f.root.join("nes/E.NES"), b"another file").unwrap();
+    std::fs::write(f.root.join("nes/e.nes"), b"another file").unwrap();
     let id = open(&f)[0].id.clone();
     let state = take_up(&f, &id, Choice::Resume);
     let (_, problems) = state.resume.asks.clone().expect("the card asks");
@@ -758,6 +759,10 @@ fn games_the_engine_would_refuse_are_named_instead_of_stopping_the_part() {
     take_up(&f, &id, Choice::SkipAndContinue);
     assert!(f.root.join("nes/d.nes").exists());
     assert!(f.root.join("nes/e_X.nes").exists());
+    assert_eq!(
+        std::fs::read(f.root.join("nes/e.nes")).unwrap(),
+        b"another file"
+    );
 }
 
 /// A rename of one part from an EmuWiz that wrote no group: finished by
@@ -861,6 +866,7 @@ fn look_elsewhere(state: &mut RuleState) {
             candidates: Vec::new(),
             agreed: None,
             preview: Err("Not renamed.".into()),
+            refusal: None,
         },
     ];
 }

@@ -312,6 +312,7 @@ pub(super) fn take_up(
         id: id.to_string(),
         parts_before: ready.last_part,
         games: ready.request.games.len() + ready.request.unknown_games,
+        with_swaps: false,
     };
     Some(apply_parts(
         db,
