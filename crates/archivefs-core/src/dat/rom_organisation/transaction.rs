@@ -34,6 +34,7 @@ use crate::dat::rename_apply::model::{
 };
 use crate::dat::rename_apply::preflight::DirectoryPolicy;
 use crate::dat::rename_apply::rollback::{RollbackOutcome, rollback_transaction};
+use crate::dat::single_archive_rename::{self, SingleArchive, TitleOnly};
 
 use crate::dat::rom_organisation::model::{
     OrganisationMode, OrganisationPlan, OrganisationPlanEntry, OrganisationStatus,
@@ -324,11 +325,109 @@ pub const BUILD_CANCELLED: &str = "the apply was cancelled before any file was c
 /// Whether this plan entry would give a 7z or RAR (by name or by content) another
 /// file name: such an entry is never part of a built transaction. One archive
 /// that was `confirmed` (only shown, for a preview) may have it.
-fn entry_keeps_its_name(entry: &OrganisationPlanEntry, confirmed: bool) -> bool {
+pub(super) fn entry_keeps_its_name(entry: &OrganisationPlanEntry, confirmed: bool) -> bool {
     entry.destination_path.file_name() != entry.source_path.file_name()
         && !entry.is_single_archive(confirmed)
         && crate::dat::rename_policy::name_policy_for(&entry.source_path, entry.platform.as_deref())
             == crate::dat::rename_policy::NamePolicy::KeepsItsName
+}
+
+/// The rows of a bulk rename that would give a 7z or RAR another name.
+fn renamed_archives(plan: &OrganisationPlan) -> impl Iterator<Item = usize> + '_ {
+    let rename = plan.mode == super::model::OrganisationMode::RenameInPlace;
+    let rows = plan.entries.iter().enumerate();
+    rows.filter(move |(_, entry)| {
+        rename
+            && entry.status == OrganisationStatus::Suggested
+            && entry.destination_path.file_name() != entry.source_path.file_name()
+            && single_archive_rename::may_ask(&entry.source_path)
+    })
+    .map(|(at, _)| at)
+}
+
+/// Bulk rename preview: the 7z and RAR rows the library's own records allow
+/// are marked; every other one says why only its title may change. Without
+/// this step none is renamed. For a worker thread.
+pub fn show_bulk_archives(
+    plan: &mut OrganisationPlan,
+    database: &crate::Database,
+) -> Result<(), String> {
+    let rows: Vec<usize> = renamed_archives(plan).collect();
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let read = |error| format!("could not read the library: {error}");
+    let ids = database.archive_path_lookup().map_err(read)?;
+    let mounts = crate::dat::archive_mounts::ArchiveMounts::load();
+    for at in rows {
+        let entry = &mut plan.entries[at];
+        let said = match ids.find(&entry.source_path).map_err(read)? {
+            Some(id) => single_archive_rename::known(database, id, &entry.source_path, &mounts)
+                .map_err(read)?,
+            None => Err(TitleOnly::NotIdentified),
+        };
+        match (said, &mut entry.deferred_capture) {
+            (Ok(()), Some(deferred)) => deferred.single_archive = Some(SingleArchive::Shown),
+            (said, _) => {
+                let why = said.err().unwrap_or(TitleOnly::NotIdentified);
+                entry.status = OrganisationStatus::Unsupported;
+                entry.reason = Some(why.refusal());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Bulk rename Apply: every approved 7z and RAR is looked at again, inside
+/// and out. Those that pass are marked in `plan`; the others are returned with
+/// why, stay unmarked and so keep their names, and the rest go on.
+pub fn confirm_bulk_archives(
+    plan: &mut OrganisationPlan,
+    approved_sources: &BTreeSet<String>,
+    database: &crate::Database,
+    cancel: &AtomicBool,
+) -> Result<Vec<(PathBuf, TitleOnly)>, String> {
+    let rows: Vec<usize> = renamed_archives(plan)
+        .filter(|&at| {
+            let entry = &plan.entries[at];
+            entry.is_single_archive(false)
+                && approved_sources.contains(entry.source_path.to_string_lossy().as_ref())
+        })
+        .collect();
+    let mut kept = Vec::new();
+    if rows.is_empty() {
+        return Ok(kept);
+    }
+    let read = |error| format!("could not read the library: {error}");
+    let ids = database.archive_path_lookup().map_err(read)?;
+    let mounts = crate::dat::archive_mounts::ArchiveMounts::load();
+    for at in rows {
+        let entry = &mut plan.entries[at];
+        let id = ids.find(&entry.source_path).map_err(read)?;
+        let said = match (id, entry.platform.as_deref()) {
+            (Some(id), Some(platform)) => single_archive_rename::may_rename(
+                database,
+                id,
+                &entry.source_path,
+                platform,
+                &mounts,
+                cancel,
+            )
+            .map_err(read)?,
+            _ => Err(TitleOnly::NotIdentified),
+        };
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(BUILD_CANCELLED.into());
+        }
+        match (said, &mut entry.deferred_capture) {
+            (Ok(()), Some(deferred)) => deferred.single_archive = Some(SingleArchive::Confirmed),
+            (said, _) => kept.push((
+                entry.source_path.clone(),
+                said.err().unwrap_or(TitleOnly::NotIdentified),
+            )),
+        }
+    }
+    Ok(kept)
 }
 
 /// The approved games of `plan` that keep their file name because they are a 7z

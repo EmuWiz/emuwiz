@@ -18,7 +18,7 @@ use archivefs_core::job_progress::ProgressReporter;
 use archivefs_core::platform::display_name_for;
 use archivefs_core::platform::identity::{PlatformIdentityResolution, resolve_platform_identity};
 
-use super::{NameChoice, RommTitles, choose_name, hint_gate};
+use super::{NameChoice, RommTitles, choose_name_for, hint_gate};
 
 /// Deepest folder level a folder walk enters. Anything deeper is reported,
 /// which keeps Apply off; it is never skipped silently.
@@ -607,7 +607,8 @@ pub(crate) fn evidence_candidates(
             let dat = found.map(|e| e.name.clone()).unwrap_or(V::None);
             out.checks
                 .insert(file.path.clone(), SavedCheck::from_evidence(found));
-            let mut choice = choose_name(dat, romm.name_for(&file.path), &file.path);
+            let mut choice =
+                choose_name_for(Some(mode), dat, romm.name_for(&file.path), &file.path);
             // The person's choice of names could not be followed: say so.
             if let (Some(why), super::NameSource::VerifiedDat { .. }) =
                 (found.and_then(|found| found.note.clone()), &choice.source)

@@ -998,6 +998,13 @@ impl RomOrganisationPageState {
             return false;
         };
         let mut plan = plan;
+        if let Err(reason) =
+            archivefs_core::dat::rom_organisation::show_bulk_archives(&mut plan, &database)
+        {
+            self.error = Some(reason);
+            self.plan = None;
+            return true;
+        }
         scope::explain_unverified_names(&mut plan, &evidence.choices);
         self.sources = found.files.into_iter().map(|file| file.path).collect();
         self.source_scan_incomplete = found.incomplete;
@@ -1295,7 +1302,7 @@ impl RomOrganisationPageState {
         // from live evidence (verified catalogue name, then RomM): a check
         // that went stale or a file that changed since the preview changes the
         // name, and the apply is refused.
-        let names = NameResolver::load();
+        let names = NameResolver::load().for_mode(plan.mode);
         let database_path = default_database_path();
         let database = match database_path.and_then(archivefs_core::Database::open_read_only) {
             Ok(database) => database,
@@ -1326,8 +1333,24 @@ impl RomOrganisationPageState {
             return;
         }
         let mut approved = self.approved.clone();
-        // 7z and RAR archives keep their file names: named here, never counted
-        // as renamed, and nothing that follows a rename (saves) moves for them.
+        // Each approved 7z or RAR is looked at again, inside and out.
+        let mut confirmed = plan.clone();
+        let held = match archivefs_core::dat::rom_organisation::confirm_bulk_archives(
+            &mut confirmed,
+            &approved,
+            &database,
+            cancel,
+        ) {
+            Ok(held) => held,
+            Err(error) => {
+                self.stopped = error == archivefs_core::dat::rom_organisation::BUILD_CANCELLED;
+                self.error = Some(error);
+                return;
+            }
+        };
+        let plan = &confirmed;
+        // Archives that keep their file names: named here, never counted as
+        // renamed, and nothing that follows a rename (saves) moves for them.
         let kept = archivefs_core::dat::rom_organisation::kept_file_names(plan, &approved);
         // Each game's RetroArch saves are renamed with it, in this same
         // journalled transaction, so one Undo puts everything back.
@@ -1356,7 +1379,7 @@ impl RomOrganisationPageState {
                 Ok(transaction) => transaction,
                 Err(error) => {
                     self.stopped = error == archivefs_core::dat::rom_organisation::BUILD_CANCELLED;
-                    self.error = Some(bulk_build_error(error, &kept, self.stopped));
+                    self.error = Some(bulk_build_error(error, &kept, &held, self.stopped));
                     return;
                 }
             };
@@ -1444,7 +1467,7 @@ impl RomOrganisationPageState {
             });
         }
         if !kept.is_empty() {
-            let line = kept_names_line(&kept);
+            let line = kept_names_line(&kept, &held);
             self.result_message = Some(match self.result_message.take() {
                 Some(message) => format!("{message} {line}"),
                 None => line,
@@ -2803,7 +2826,7 @@ pub(crate) fn validate_r2_selection(
     approved: &BTreeSet<String>,
 ) -> Result<archivefs_core::dat::rename_apply::RenameTransaction, String> {
     archivefs_core::dat::rom_organisation::refuse_partial_disc_sets(plan, approved)?;
-    let names = NameResolver::load();
+    let names = NameResolver::load().for_mode(plan.mode);
     let database = default_database_path().map_err(|e| e.to_string())?;
     hint_gate::check_live_names(plan, approved, &database, &names)?;
     let library = Database::open_read_only(&database).map_err(|e| e.to_string())?;
@@ -3089,11 +3112,16 @@ pub(crate) fn undo_availability(status: OrganisationStatus) -> &'static str {
 /// What the person reads when building the batch failed: the real error first;
 /// the kept-files line only replaces "nothing approved left" (a batch of only
 /// files that keep their name), and is appended to any other error.
-fn bulk_build_error(error: String, kept: &[std::path::PathBuf], stopped: bool) -> String {
+fn bulk_build_error(
+    error: String,
+    kept: &[std::path::PathBuf],
+    held: &[HeldArchive],
+    stopped: bool,
+) -> String {
     if stopped || kept.is_empty() {
         return error;
     }
-    let line = kept_names_line(kept);
+    let line = kept_names_line(kept, held);
     if error == archivefs_core::dat::rom_organisation::NO_APPROVED_ENTRIES {
         format!("{line} Nothing was renamed.")
     } else {
@@ -3115,6 +3143,7 @@ mod bulk_build_error_tests {
         let said = bulk_build_error(
             archivefs_core::dat::rom_organisation::NO_APPROVED_ENTRIES.to_string(),
             &kept(),
+            &[],
             false,
         );
         assert!(said.contains("1 kept their file name"), "{said}");
@@ -3127,7 +3156,7 @@ mod bulk_build_error_tests {
     #[test]
     fn a_changed_zip_in_a_mixed_batch_is_still_named() {
         let error = "source identity changed since preview: /roms/Changed.zip; regenerate the plan";
-        let said = bulk_build_error(error.to_string(), &kept(), false);
+        let said = bulk_build_error(error.to_string(), &kept(), &[], false);
         assert!(said.starts_with(error), "{said}");
         assert!(said.contains("regenerate the plan"), "{said}");
         assert!(said.contains("1 kept their file name"), "{said}");
@@ -3135,9 +3164,15 @@ mod bulk_build_error_tests {
     }
 }
 
-/// "2 kept their file name" for the 7z and RAR archives of a batch, which are
-/// never renamed (only their library titles can change).
-fn kept_names_line(kept: &[std::path::PathBuf]) -> String {
+/// An archive Apply looked at and did not rename, with why.
+type HeldArchive = (
+    PathBuf,
+    archivefs_core::dat::single_archive_rename::TitleOnly,
+);
+
+/// "2 kept their file name" for the archives of a batch that were not renamed
+/// (only their library titles can change). `held` gives the exact reasons.
+fn kept_names_line(kept: &[std::path::PathBuf], held: &[HeldArchive]) -> String {
     let names: Vec<String> = kept
         .iter()
         .take(3)
@@ -3147,7 +3182,12 @@ fn kept_names_line(kept: &[std::path::PathBuf]) -> String {
     let more = kept.len().saturating_sub(names.len());
     let mut reasons: Vec<&'static str> = kept
         .iter()
-        .filter_map(|path| archivefs_core::dat::rename_policy::keeps_its_name(path))
+        .filter_map(|path| {
+            let exact = held.iter().find(|(name, _)| name == path);
+            exact
+                .map(|(_, why)| why.why())
+                .or_else(|| archivefs_core::dat::rename_policy::keeps_its_name(path))
+        })
         .collect();
     reasons.sort_unstable();
     reasons.dedup();
@@ -3193,7 +3233,8 @@ pub(crate) const ARCHIVE_RENAME_NOTE: &str = "The archive holds one verified gam
 /// archive: `library_identity_projection::parent_representative_member`).
 /// Weak evidence and RomM never rename an archive, and the contents are
 /// never touched: only the outer file's name changes. Other containers
-/// (7z, RAR) keep their name. This is the one rule for single-game Rename,
+/// (7z, RAR) keep their name here; a rename in place asks
+/// [`choose_name_for`]. This is the one rule for single-game Rename,
 /// bulk Rename, preview and Apply.
 pub(crate) fn choose_name(
     dat: archivefs_core::VerifiedDatName,
@@ -3326,6 +3367,41 @@ pub(crate) fn choose_name(
     }
 }
 
+/// [`choose_name`] in `mode`. A rename in place offers one whole 7z or RAR
+/// the name a ZIP of the same match would get: the plan then asks whether this
+/// file may have it. A move never does, so the archive still moves, under the
+/// name it has.
+pub(crate) fn choose_name_for(
+    mode: Option<OrganisationMode>,
+    dat: archivefs_core::VerifiedDatName,
+    romm: Option<String>,
+    source: &Path,
+) -> NameChoice {
+    use archivefs_core::VerifiedDatName as V;
+    if mode == Some(OrganisationMode::RenameInPlace)
+        && matches!(
+            &dat,
+            V::Usable {
+                through_archive_member: true,
+                ..
+            }
+        )
+        && archivefs_core::dat::single_archive_rename::may_ask(source)
+        && let Some(own) = source.extension().and_then(|own| own.to_str())
+    {
+        let choice = choose_name(dat.clone(), romm.clone(), &source.with_extension("zip"));
+        if matches!(choice.source, NameSource::VerifiedDat { .. })
+            && let Some(stem) = choice.name.as_deref().and_then(|n| n.strip_suffix(".zip"))
+        {
+            return NameChoice {
+                name: Some(format!("{stem}.{own}")),
+                ..choice
+            };
+        }
+    }
+    choose_name(dat, romm, source)
+}
+
 /// Chooses proposed names from live evidence. Loaded once per preview and
 /// again at apply, so both use the same rule on the then-current state.
 /// A one-pass archive-id lookup ([`Database::archive_path_lookup`]) behind a
@@ -3341,6 +3417,8 @@ fn read_archive_ids(database: &Database) -> Option<ArchiveIds> {
 
 pub(crate) struct NameResolver {
     romm: RommTitles,
+    /// What the names are for; without it as for a move ([`choose_name_for`]).
+    mode: Option<OrganisationMode>,
     database: Option<Database>,
     /// Every library path's archive id, read once with the resolver (each
     /// preview and each Apply load their own). `None` when that read failed:
@@ -3379,11 +3457,17 @@ impl NameResolver {
         };
         Self {
             romm: RommTitles::new(load_romm_cache().as_ref()),
+            mode: None,
             archive_ids: database.as_ref().and_then(read_archive_ids),
             database,
             saved_archives: index.map(|(archives, _)| archives),
             catalogues,
         }
+    }
+
+    pub(crate) fn for_mode(mut self, mode: OrganisationMode) -> Self {
+        self.mode = Some(mode);
+        self
     }
 
     /// Test seam: a resolver over this database and RomM cache, without
@@ -3399,6 +3483,7 @@ impl NameResolver {
             .map(|(archives, _)| archives);
         Self {
             romm: RommTitles::new(romm),
+            mode: None,
             archive_ids: database.as_ref().and_then(read_archive_ids),
             database,
             saved_archives,
@@ -3461,7 +3546,7 @@ impl NameResolver {
     }
 
     fn finish(&self, dat: archivefs_core::VerifiedDatName, source: &Path) -> NameChoice {
-        choose_name(dat, self.romm.name_for(source), source)
+        choose_name_for(self.mode, dat, self.romm.name_for(source), source)
     }
 }
 
@@ -6564,6 +6649,7 @@ mod tests {
     fn a_failed_library_lookup_is_explained_in_the_preview_as_at_apply() {
         let names = NameResolver {
             romm: RommTitles::default(),
+            mode: None,
             database: None,
             archive_ids: None,
             saved_archives: None,

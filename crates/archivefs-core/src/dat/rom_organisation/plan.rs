@@ -363,7 +363,10 @@ fn plan_entry_with(
         Ok((identity, snapshot)) => (Some(identity), Some(snapshot)),
         Err(_) => (None, None),
     };
-    let mut entry = plan_entry_from(request, candidate, false, identity);
+    // A rename in place asks for a 7z's evidence next (`show_bulk_archives`);
+    // a move gives none another name.
+    let renames = request.mode == OrganisationMode::RenameInPlace;
+    let mut entry = plan_entry_from(request, candidate, renames, identity);
     if entry.status == OrganisationStatus::Suggested {
         match (snapshot, raw_sha1.get(&candidate.source_path)) {
             (Some(snapshot), Some(sha1))

@@ -328,6 +328,140 @@ mod renamed {
     }
 
     #[test]
+    fn its_retroarch_save_goes_with_it_and_comes_back() {
+        let lib = library(&["Game.sfc"], "SNES");
+        let save = lib.game.with_extension("srm");
+        fs::write(&save, b"progress").unwrap();
+        let id = lib.apply(&lib.preview("New Name").unwrap()).unwrap();
+        let moved = lib.game.with_file_name("New Name.srm");
+        assert_eq!(fs::read(&moved).unwrap(), b"progress");
+        assert!(!save.exists());
+        undo_rename_by_id(&lib.root.join("journal"), &id, &AtomicBool::new(false)).unwrap();
+        assert_eq!(fs::read(&save).unwrap(), b"progress");
+        assert!(lib.game.exists() && !moved.exists());
+    }
+
+    /// The plan of the bulk page for this one file, in `mode`.
+    fn bulk_plan(
+        lib: &Lib,
+        name: &str,
+        mode: crate::dat::rom_organisation::OrganisationMode,
+    ) -> crate::dat::rom_organisation::OrganisationPlan {
+        use crate::dat::rom_organisation::{
+            OrganisationCandidate, OrganisationPlanRequest, build_organisation_plan,
+            build_rename_plan_from_evidence,
+        };
+        let rename = mode == crate::dat::rom_organisation::OrganisationMode::RenameInPlace;
+        let evidence = lib.db.current_platform_identity_evidence(lib.id, 1);
+        let candidates = [OrganisationCandidate {
+            source_path: lib.game.clone(),
+            resolution: crate::platform::identity::resolve_platform_identity(1, evidence.unwrap()),
+            canonical_name: rename.then(|| name.to_string()),
+            content_classification: None,
+            original_metadata: Default::default(),
+        }];
+        let master = lib.root.join("master");
+        fs::create_dir_all(&master).unwrap();
+        let request = OrganisationPlanRequest {
+            master_root: if rename { &lib.root } else { &master },
+            mode,
+            content_policy: crate::dat::classification::ContentSelectionPolicy::AllEntries,
+            candidates: &candidates,
+            generation: 1,
+            unknown_folder: None,
+            preferred_folders: None,
+            link_target_roots: None,
+        };
+        if !rename {
+            return build_organisation_plan(&request);
+        }
+        let digest = sha1::Sha1::digest(fs::read(&lib.game).unwrap());
+        let raw = digest.iter().map(|b| format!("{b:02x}")).collect();
+        let raw = std::collections::HashMap::from([(lib.game.clone(), raw)]);
+        let mut ignore = |_: crate::job_progress::JobProgress| {};
+        let mut progress = crate::job_progress::ProgressReporter::new(&mut ignore);
+        build_rename_plan_from_evidence(&request, &raw, None, &mut progress).unwrap()
+    }
+
+    #[test]
+    fn the_bulk_page_renames_it_with_its_save_only_after_both_looks() {
+        use crate::dat::rom_organisation::rename_guard::bulk_save_entries;
+        use crate::dat::rom_organisation::{
+            OrganisationMode, OrganisationStatus, build_organisation_transaction,
+            confirm_bulk_archives, kept_file_names, prepare_organisation_catalogue,
+            show_bulk_archives,
+        };
+        let never = AtomicBool::new(false);
+        let lib = library(&["Game.sfc"], "SNES");
+        fs::write(lib.game.with_extension("srm"), b"progress").unwrap();
+        let approved = std::collections::BTreeSet::from([lib.game.to_string_lossy().into_owned()]);
+        let saves = |plan: &_| {
+            let found = bulk_save_entries(&lib.db, plan, &approved, &Default::default());
+            found.unwrap().entries.len()
+        };
+        let mode = OrganisationMode::RenameInPlace;
+
+        // Without the look at the library's records the row is refused.
+        let mut plan = bulk_plan(&lib, "New Name.7z", mode);
+        prepare_organisation_catalogue(&mut plan, &lib.db).unwrap();
+        assert_eq!(plan.entries[0].status, OrganisationStatus::Unsupported);
+
+        let mut plan = bulk_plan(&lib, "New Name.7z", mode);
+        show_bulk_archives(&mut plan, &lib.db).unwrap();
+        prepare_organisation_catalogue(&mut plan, &lib.db).unwrap();
+        assert_eq!(plan.entries[0].status, OrganisationStatus::Suggested);
+        // Shown is not enough at Apply: name and save stay.
+        assert_eq!(kept_file_names(&plan, &approved), [lib.game.clone()]);
+        assert_eq!(saves(&plan), 0);
+        assert!(build_organisation_transaction(&plan, &approved, 1).is_err());
+
+        let held = confirm_bulk_archives(&mut plan, &approved, &lib.db, &never).unwrap();
+        assert_eq!(held, []);
+        assert!(kept_file_names(&plan, &approved).is_empty());
+        assert_eq!(saves(&plan), 1);
+        let built = build_organisation_transaction(&plan, &approved, 1).unwrap();
+        assert_eq!(built.entries.len(), 1);
+        assert_eq!(
+            built.entries[0].destination_path,
+            lib.game.with_file_name("New Name.7z")
+        );
+    }
+
+    #[test]
+    fn the_bulk_page_says_why_one_keeps_its_name_and_a_move_still_moves_it() {
+        use crate::dat::rom_organisation::{
+            OrganisationMode, OrganisationStatus, confirm_bulk_archives, kept_file_names,
+            show_bulk_archives,
+        };
+        let never = AtomicBool::new(false);
+        let mode = OrganisationMode::RenameInPlace;
+        let lib = library(&["Game.sfc", "Second.sfc"], "SNES");
+        let approved = std::collections::BTreeSet::from([lib.game.to_string_lossy().into_owned()]);
+        let mut plan = bulk_plan(&lib, "New Name.7z", mode);
+        show_bulk_archives(&mut plan, &lib.db).unwrap();
+        let held = confirm_bulk_archives(&mut plan, &approved, &lib.db, &never).unwrap();
+        assert_eq!(held, [(lib.game.clone(), TitleOnly::SeveralGames)]);
+        assert_eq!(kept_file_names(&plan, &approved), [lib.game.clone()]);
+
+        // Changed since it was checked: said in the preview.
+        fs::remove_file(&lib.game).unwrap();
+        seven_zip(&lib.game, &["Game.sfc", "Second.sfc", "Third.sfc"]);
+        let mut plan = bulk_plan(&lib, "New Name.7z", mode);
+        show_bulk_archives(&mut plan, &lib.db).unwrap();
+        assert_eq!(plan.entries[0].status, OrganisationStatus::Unsupported);
+        let why = TitleOnly::ChangedSinceCheck.refusal();
+        assert_eq!(plan.entries[0].reason.as_deref(), Some(why.as_str()));
+
+        // A move into its system's folder, under the name it has.
+        let mut plan = bulk_plan(&lib, "", OrganisationMode::MoveRealFile);
+        show_bulk_archives(&mut plan, &lib.db).unwrap();
+        let entry = &plan.entries[0];
+        assert_eq!(entry.status, OrganisationStatus::Suggested, "{entry:?}");
+        assert_eq!(entry.destination_path.file_name(), lib.game.file_name());
+        assert_ne!(entry.destination_path, lib.game);
+    }
+
+    #[test]
     fn what_changed_after_the_preview_is_found_before_the_rename() {
         // Another archive under the same name.
         let lib = library(&["Game.sfc"], "SNES");

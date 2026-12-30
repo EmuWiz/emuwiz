@@ -82,9 +82,9 @@ pub use plan::{
 pub use transaction::{
     BUILD_CANCELLED, NO_APPROVED_ENTRIES, OrganisationRollbackOutcome, PlatformCorrection,
     apply_organisation_transaction, bind_organisation_transaction, build_organisation_transaction,
-    build_organisation_transaction_cancellable, disc_sets_not_ready_to_undo,
+    build_organisation_transaction_cancellable, confirm_bulk_archives, disc_sets_not_ready_to_undo,
     is_organisation_transaction, kept_file_names, open_history_transaction_for_undo,
     prepare_organisation_catalogue, prepare_organisation_catalogue_with_platforms,
-    revalidate_organisation_plan, rollback_organisation_transaction, undo_blocker,
-    undo_can_wait_in_history, undo_overlap_refusal,
+    revalidate_organisation_plan, rollback_organisation_transaction, show_bulk_archives,
+    undo_blocker, undo_can_wait_in_history, undo_overlap_refusal,
 };
