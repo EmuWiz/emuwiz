@@ -1266,7 +1266,11 @@ fn the_undo_report_counts_the_parts_it_put_back() {
     let names = ["A [a].nes", "A [a2].nes"];
     let lib = Ring::new(&names);
     let ids = lib.apply(&lib.previews(&names)).unwrap();
-    let report = undo_rename_groups_report(&lib.journal(), &ids, &AtomicBool::new(false));
+    let report = crate::dat::rom_organisation::game_rename::undo_rename_groups_report(
+        &lib.journal(),
+        &ids,
+        &AtomicBool::new(false),
+    );
     assert!(report.all_back && !report.failed, "{report:?}");
     assert_eq!(report.parts_back, report.parts_total, "{report:?}");
     assert!(report.parts_total >= 1);
@@ -1313,4 +1317,124 @@ fn a_case_clash_leaves_its_ring_out_and_the_other_rings_go_on() {
     assert_eq!(applied.conflicts[0].existing, intruder);
     assert!(intruder.exists(), "nothing of the other game was touched");
     assert!(lib.folder.join("B [a].nes").exists(), "B ring unchanged");
+}
+
+/// The owner's interrupted run: several parts of rings finished and followed
+/// (pictures renamed with their games), then the program stopped. Undo of the
+/// whole operation, then the "finish what followed" the page runs after it,
+/// must put every picture back, and leave no update pending.
+#[test]
+fn undo_of_an_interrupted_ring_run_takes_back_the_pictures_of_every_part_that_ran() {
+    use crate::dat::rom_organisation::playlist_follow as follow;
+    let rings: [&[&str]; 3] = [
+        &["T [a].nes", "T [a2].nes", "T [a3].nes"],
+        &["U [a].nes", "U [a2].nes", "U [a3].nes", "U [a4].nes"],
+        &["V [a].nes", "V [b].nes"],
+    ];
+    for stop_after in [2_usize, 3, 4] {
+        let names: Vec<&str> = rings.iter().flat_map(|ring| ring.iter().copied()).collect();
+        let lib = Ring::new(&names);
+        let pictures = |lib: &Ring| {
+            let mut found = BTreeMap::new();
+            for folder in ["covers", "screenshots"] {
+                for entry in std::fs::read_dir(lib.folder.join(folder))
+                    .unwrap()
+                    .flatten()
+                {
+                    found.insert(
+                        format!("{folder}/{}", entry.file_name().to_string_lossy()),
+                        std::fs::read_to_string(entry.path()).unwrap(),
+                    );
+                }
+            }
+            found
+        };
+        for folder in ["covers", "screenshots"] {
+            std::fs::create_dir_all(lib.folder.join(folder)).unwrap();
+            for name in &names {
+                let stem = name.trim_end_matches(".nes");
+                std::fs::write(
+                    lib.folder.join(folder).join(format!("{stem}.png")),
+                    format!("{folder} of {stem}"),
+                )
+                .unwrap();
+            }
+        }
+        let games_before = lib.listing();
+        let pictures_before = pictures(&lib);
+        let mut previews = Vec::new();
+        for (number, ring) in rings.iter().enumerate() {
+            previews.extend(lib.previews_of(ring, &format!("ring-{number}-{stop_after}")));
+        }
+        let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+        let journal = lib.journal();
+        CRASH_AFTER.with(|crash| crash.set(Some(stop_after)));
+        let applied = apply_rings(
+            &refs,
+            &lib.db,
+            &journal,
+            &RetroArchSaveLocations::default(),
+            2,
+            &AtomicBool::new(false),
+            Hooks {
+                parent: "interrupted-test",
+                after_batch: &mut |id| {
+                    let journals = crate::dat::rename_apply::journal::list_journals(&journal).0;
+                    let moves: BTreeMap<PathBuf, PathBuf> = journals
+                        .iter()
+                        .filter(|journal| journal.transaction_id == id)
+                        .flat_map(follow::applied_moves)
+                        .collect();
+                    follow::follow_in_home_stage(
+                        follow::FollowStage::Artwork,
+                        None,
+                        &journal,
+                        &[id],
+                        follow::FollowKind::Follow,
+                        &moves,
+                    );
+                },
+                progress: &mut |_| {},
+            },
+        );
+        CRASH_AFTER.with(|crash| crash.set(None));
+        assert!(
+            !applied.ids.is_empty(),
+            "stop {stop_after}: some parts finished"
+        );
+        assert_ne!(
+            pictures(&lib),
+            pictures_before,
+            "stop {stop_after}: followed"
+        );
+        // What the page does: undo the whole operation, then follow back
+        // every part of it.
+        let all: Vec<String> = crate::dat::rename_apply::journal::list_journals(&journal)
+            .0
+            .iter()
+            .map(|transaction| transaction.transaction_id.clone())
+            .collect();
+        let report = crate::dat::rom_organisation::game_rename::undo_rename_groups_report(
+            &journal,
+            &all,
+            &AtomicBool::new(false),
+        );
+        assert!(report.all_back, "stop {stop_after}: {}", report.words);
+        assert_eq!(lib.listing(), games_before, "stop {stop_after}: games");
+        let all_parts: Vec<String> = follow::bulk_transactions(&journal, &all)
+            .iter()
+            .map(|transaction| transaction.transaction_id.clone())
+            .collect();
+        follow::finish_follows(None, &journal, Some(&all_parts));
+        assert_eq!(
+            pictures(&lib),
+            pictures_before,
+            "stop {stop_after}: every picture is back with its game"
+        );
+        assert!(
+            follow::pending_follows(&journal).is_empty(),
+            "stop {stop_after}: nothing is left pending: {:?}",
+            follow::pending_follows(&journal)
+        );
+    }
 }
