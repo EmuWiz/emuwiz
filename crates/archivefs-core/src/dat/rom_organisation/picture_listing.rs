@@ -59,6 +59,23 @@ pub enum Action {
     AlternativeMove,
 }
 
+/// Which matches made by file name alone a person has ticked. Matches
+/// EmuWiz's records prove are always selected; ambiguous ones never.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Approved {
+    All,
+    /// Those going into these picture folders.
+    Folders(BTreeSet<PathBuf>),
+}
+
+impl Approved {
+    /// Proven associations only.
+    #[must_use]
+    pub fn none() -> Self {
+        Self::Folders(BTreeSet::new())
+    }
+}
+
 /// The rule that decides which of two different pictures takes a name.
 pub const DEFAULT_PICTURE_RULE: &str = "A picture already at the name stays; otherwise one \
      EmuWiz's records tie to the game is used before one matched by file name, and between equals \
@@ -99,6 +116,8 @@ pub struct PictureListing {
     pub alternatives: Vec<(PathBuf, PathBuf)>,
     /// Moves refused a name, until they are given an alternative one.
     pub(super) refused_moves: BTreeSet<(PathBuf, PathBuf)>,
+    /// Probable matches, by file name only, that are not ticked.
+    pub probable: Vec<Line>,
     /// Games for which no picture could be found.
     pub without_picture: usize,
 }
@@ -111,6 +130,16 @@ fn stem(path: &Path) -> Option<OsString> {
 /// of its only group).
 #[must_use]
 pub fn list_pictures(journal_dir: &Path, operation: &str) -> PictureListing {
+    list_pictures_approving(journal_dir, operation, &Approved::All)
+}
+
+/// [`list_pictures`], holding back the file-name matches nobody ticked.
+#[must_use]
+pub fn list_pictures_approving(
+    journal_dir: &Path,
+    operation: &str,
+    approved: &Approved,
+) -> PictureListing {
     let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
     let mut mine: Vec<_> = journals
         .iter()
@@ -303,7 +332,13 @@ pub fn list_pictures(journal_dir: &Path, operation: &str) -> PictureListing {
                                 action,
                                 from: at.clone(),
                                 to: Some(want),
-                                evidence: Evidence::Inferred,
+                                // A parked picture's record says which
+                                // name it was parked from.
+                                evidence: if at_temporary {
+                                    Evidence::Proven
+                                } else {
+                                    Evidence::Inferred
+                                },
                             });
                         }
                         out.shared.push(at.clone());
@@ -373,6 +408,7 @@ pub fn list_pictures(journal_dir: &Path, operation: &str) -> PictureListing {
         }
     }
     one_claim_each(&mut out);
+    hold_probable(&mut out, &mut given_up, approved);
     // A renamed game may now carry that stem and bring its own picture: the
     // shared original, copied for all who had it, makes way for it.
     for line in &mut out.lines {
@@ -444,6 +480,49 @@ fn retire_parked(out: &mut PictureListing) {
     }
 }
 
+/// Takes the unticked file-name matches out of what will be done. One whose
+/// name holds a different picture is not probable but ambiguous.
+fn hold_probable(out: &mut PictureListing, given_up: &mut BTreeSet<PathBuf>, approved: &Approved) {
+    let Approved::Folders(ticked) = approved else {
+        return;
+    };
+    let leaving: BTreeSet<PathBuf> = out
+        .moves
+        .iter()
+        .map(|(from, _)| from.clone())
+        .chain(given_up.iter().cloned())
+        .collect();
+    let mut dropped = BTreeSet::new();
+    let mut kept = Vec::new();
+    for mut line in std::mem::take(&mut out.lines) {
+        let guess = line.evidence == Evidence::Inferred
+            && matches!(line.action, Action::Move | Action::Copy);
+        let Some(to) = line.to.clone().filter(|_| guess) else {
+            kept.push(line);
+            continue;
+        };
+        let occupied = std::fs::symlink_metadata(&to).is_ok()
+            && !leaving.contains(&to)
+            && !same_bytes(&line.from, &to);
+        let unticked = !to.parent().is_some_and(|folder| ticked.contains(folder));
+        if occupied || unticked {
+            dropped.insert((line.from.clone(), to));
+            // Not every game has its copy: the original keeps its name.
+            given_up.remove(&line.from);
+        }
+        if occupied {
+            line.action = Action::Conflict;
+            kept.push(line);
+        } else if unticked {
+            out.probable.push(line);
+        } else {
+            kept.push(line);
+        }
+    }
+    out.lines = kept;
+    out.moves.retain(|one| !dropped.contains(one));
+}
+
 /// Every picture refused its name is kept beside it under an alternative one:
 /// the same bytes are never kept twice, and nothing is overwritten.
 fn keep_both(out: &mut PictureListing) {
@@ -453,6 +532,10 @@ fn keep_both(out: &mut PictureListing) {
         let (Action::Conflict, Some(to)) = (line.action, line.to.clone()) else {
             continue;
         };
+        // A guess with no free name is ambiguous: it stays untouched.
+        if line.evidence == Evidence::Inferred {
+            continue;
+        }
         let moving = out.refused_moves.contains(&(line.from.clone(), to.clone()));
         if std::fs::symlink_metadata(&to).is_ok() {
             occupied.insert(to.clone());
@@ -538,7 +621,9 @@ fn one_claim_each(out: &mut PictureListing) {
                 (!proven, identical && !moves, from.file_name(), from)
             })
             .unwrap_or(&all[0]);
-        winners.insert(to.clone(), (first.0.clone(), first.2));
+        let ambiguous = !identical && !all.iter().any(|(_, proven, _)| *proven);
+        let winner = (!ambiguous).then(|| first.0.clone());
+        winners.insert(to.clone(), (winner, first.2));
     }
     let mut refused = BTreeSet::new();
     for line in &mut out.lines {
@@ -549,11 +634,14 @@ fn one_claim_each(out: &mut PictureListing) {
         let Some((winner, winner_moves)) = winners.get(to) else {
             continue;
         };
-        if winner == &line.from && *winner_moves == moving {
+        if winner.as_ref() == Some(&line.from) && *winner_moves == moving {
             continue;
         }
         let pair = (line.from.clone(), to.clone());
-        line.action = if !same_bytes(winner, &line.from) {
+        line.action = if !winner
+            .as_ref()
+            .is_some_and(|winner| same_bytes(winner, &line.from))
+        {
             Action::Conflict
         } else if line.evidence == Evidence::Proven && moving {
             Action::Duplicate
@@ -672,5 +760,41 @@ mod claim_tests {
         assert_eq!(out.moves, [(path("a.png"), beside)]);
         assert_eq!(out.lines[0].action, Action::AlternativeMove);
         assert_eq!(out.lines[1].action, Action::Duplicate);
+    }
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+
+    #[test]
+    fn a_guess_is_done_only_when_its_folder_is_ticked_and_proof_always_is() {
+        let listing = || {
+            let mut out = PictureListing::default();
+            for (from, to, evidence) in [
+                ("/s/covers/a", "/s/covers/x", Evidence::Inferred),
+                ("/s/covers/b", "/s/covers/y", Evidence::Proven),
+            ] {
+                out.lines.push(Line {
+                    action: Action::Move,
+                    from: from.into(),
+                    to: Some(to.into()),
+                    evidence,
+                });
+                out.moves.push((from.into(), to.into()));
+            }
+            out
+        };
+        let mut out = listing();
+        let mut given_up = BTreeSet::new();
+        hold_probable(&mut out, &mut given_up, &Approved::none());
+        assert_eq!(
+            (out.moves.len(), out.lines.len(), out.probable.len()),
+            (1, 1, 1)
+        );
+        let mut out = listing();
+        let ticked = Approved::Folders([PathBuf::from("/s/covers")].into());
+        hold_probable(&mut out, &mut given_up, &ticked);
+        assert_eq!((out.moves.len(), out.probable.len()), (2, 0));
     }
 }

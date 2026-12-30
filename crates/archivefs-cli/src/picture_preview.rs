@@ -2,7 +2,7 @@
 //! which games traded names lie, and where they belong. Read only: it opens
 //! no database, takes no lock and writes, renames and fetches nothing.
 use archivefs_core::dat::rom_organisation::picture_listing::{
-    Action, DEFAULT_PICTURE_RULE, Evidence, Line, list_pictures,
+    Action, Approved, DEFAULT_PICTURE_RULE, Evidence, Line, list_pictures_approving,
 };
 use archivefs_core::dat::rom_organisation::picture_repair;
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,11 +11,14 @@ use std::path::{Path, PathBuf};
 
 pub fn run(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
     let (mut journal, mut operation) = (None, None);
+    let (mut ticked, mut every) = (BTreeSet::new(), false);
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--journal" => journal = args.next().map(PathBuf::from),
             "--operation" => operation = args.next(),
+            "--approve-probable" => ticked.extend(args.next().map(PathBuf::from)),
+            "--approve-all-probable" => every = true,
             other => {
                 return Err(format!(
                     "rename-picture-preview: unknown argument {other}. Nothing was run.\n\
@@ -28,7 +31,12 @@ pub fn run(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
     let (Some(journal), Some(operation)) = (journal, operation) else {
         return Err("rename-picture-preview needs --journal <folder> and --operation <id>".into());
     };
-    let listing = list_pictures(&journal, &operation);
+    let approved = if every {
+        Approved::All
+    } else {
+        Approved::Folders(ticked)
+    };
+    let listing = list_pictures_approving(&journal, &operation, &approved);
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -64,9 +72,10 @@ pub fn run(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
     let _ = writeln!(
         out,
         "Preview fingerprint: {}",
-        picture_repair::preview_fingerprint(&journal, &operation)?
+        picture_repair::preview_fingerprint(&journal, &operation, &approved)?
     );
     out.push_str(&accounting(&listing.lines));
+    out.push_str(&sections(&listing.lines, &listing.probable));
     for line in &listing.lines {
         let action = match line.action {
             Action::Move => "MOVE",
@@ -165,6 +174,7 @@ pub fn repair(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
     const USAGE: &str = "usage: rename-picture-repair --journal <folder> --operation <id> \
                          (--preview <fingerprint> | --undo)";
     let (mut journal, mut operation, mut preview, mut undo) = (None, None, None, false);
+    let (mut ticked, mut every) = (BTreeSet::new(), false);
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -172,6 +182,8 @@ pub fn repair(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
             "--operation" => operation = args.next(),
             "--preview" => preview = args.next(),
             "--undo" => undo = true,
+            "--approve-probable" => ticked.extend(args.next().map(PathBuf::from)),
+            "--approve-all-probable" => every = true,
             other => {
                 return Err(format!("unknown argument {other}. Nothing was run.\n{USAGE}").into());
             }
@@ -181,7 +193,14 @@ pub fn repair(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
         return Err(format!("Nothing was run.\n{USAGE}").into());
     };
     let report = match (preview, undo) {
-        (Some(preview), false) => picture_repair::apply(&journal, &operation, &preview)?,
+        (Some(preview), false) => {
+            let approved = if every {
+                Approved::All
+            } else {
+                Approved::Folders(ticked)
+            };
+            picture_repair::apply(&journal, &operation, &preview, &approved)?
+        }
         (None, true) => picture_repair::take_back(&journal, &operation)?,
         _ => return Err(format!("Nothing was run.\n{USAGE}").into()),
     };
@@ -196,4 +215,78 @@ pub fn repair(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
         let _ = writeln!(out, "FAILED\t{}\t{why}", file.display());
     }
     Ok(out)
+}
+
+/// Proven, probable, ambiguous and unresolved: files and game associations.
+fn sections(lines: &[Line], probable: &[Line]) -> String {
+    let files = |some: &[&Line]| {
+        some.iter()
+            .map(|line| &line.from)
+            .collect::<BTreeSet<_>>()
+            .len()
+    };
+    let changes = |line: &&Line| {
+        !matches!(
+            line.action,
+            Action::Retain | Action::Remove | Action::Conflict
+        )
+    };
+    let proven: Vec<&Line> = lines
+        .iter()
+        .filter(|line| line.evidence == Evidence::Proven)
+        .filter(changes)
+        .collect();
+    let guessed: Vec<&Line> = lines
+        .iter()
+        .filter(|line| line.evidence == Evidence::Inferred)
+        .filter(changes)
+        .filter(|line| line.action != Action::Reuse)
+        .collect();
+    let ambiguous: Vec<&Line> = lines
+        .iter()
+        .filter(|line| line.action == Action::Conflict && line.evidence == Evidence::Inferred)
+        .collect();
+    let unresolved: Vec<&Line> = lines
+        .iter()
+        .filter(|line| {
+            matches!(line.action, Action::Retain | Action::Remove)
+                || line.action == Action::Conflict && line.evidence == Evidence::Proven
+        })
+        .collect();
+    let unticked: Vec<&Line> = probable.iter().collect();
+    let mut out = String::new();
+    for (name, some) in [
+        ("PROVEN, selected", &proven),
+        ("PROBABLE (file name only), ticked", &guessed),
+        ("PROBABLE (file name only), not ticked", &unticked),
+        ("AMBIGUOUS, left untouched", &ambiguous),
+        ("UNRESOLVED, left as they are", &unresolved),
+    ] {
+        let _ = writeln!(
+            out,
+            "{name}: {} files, {} game associations",
+            files(some),
+            some.len()
+        );
+    }
+    let mut folders: BTreeMap<&Path, Vec<&Line>> = BTreeMap::new();
+    for line in &unticked {
+        if let Some(folder) = line.to.as_deref().and_then(Path::parent) {
+            folders.entry(folder).or_default().push(line);
+        }
+    }
+    for (folder, some) in folders {
+        let _ = writeln!(
+            out,
+            "Tick with --approve-probable {}: {} files, {} associations. For example:",
+            folder.display(),
+            files(&some),
+            some.len()
+        );
+        for line in some.iter().take(3) {
+            let to = line.to.as_deref().unwrap_or(folder);
+            let _ = writeln!(out, "    {} -> {}", line.from.display(), to.display());
+        }
+    }
+    out
 }

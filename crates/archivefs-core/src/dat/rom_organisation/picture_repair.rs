@@ -11,7 +11,7 @@
 //! again does nothing, and Undo puts every file back. Rename journals are
 //! only read.
 
-use super::picture_listing::{Action, PictureListing, list_pictures};
+use super::picture_listing::{Action, Approved, PictureListing, list_pictures_approving};
 use crate::dat::rename_apply::noclobber::rename_noreplace;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -408,11 +408,18 @@ pub fn alternatives_of(journal_dir: &Path) -> Vec<(PathBuf, PathBuf)> {
 /// Repairs the pictures and manuals of the rename `operation`. The first call
 /// plans and saves; a later one finishes that same plan and changes nothing
 /// once it is finished.
-pub fn repair(journal_dir: &Path, operation: &str) -> Result<RepairReport, String> {
+pub fn repair(
+    journal_dir: &Path,
+    operation: &str,
+    approved: &Approved,
+) -> Result<RepairReport, String> {
     let plan = match saved_plan(journal_dir, operation)? {
         Some(plan) => plan,
         None => {
-            let plan = steps_of(operation, &list_pictures(journal_dir, operation));
+            let plan = steps_of(
+                operation,
+                &list_pictures_approving(journal_dir, operation, approved),
+            );
             if !plan.steps.is_empty() {
                 save(journal_dir, &plan)?;
             }
@@ -452,10 +459,17 @@ pub fn fingerprint(plan: &RepairPlan) -> String {
 }
 
 /// The fingerprint of what [`apply`] would do now.
-pub fn preview_fingerprint(journal_dir: &Path, operation: &str) -> Result<String, String> {
+pub fn preview_fingerprint(
+    journal_dir: &Path,
+    operation: &str,
+    approved: &Approved,
+) -> Result<String, String> {
     Ok(fingerprint(&match saved_plan(journal_dir, operation)? {
         Some(plan) => plan,
-        None => steps_of(operation, &list_pictures(journal_dir, operation)),
+        None => steps_of(
+            operation,
+            &list_pictures_approving(journal_dir, operation, approved),
+        ),
     }))
 }
 
@@ -475,17 +489,23 @@ const BUSY: &str = "A rename is still being finished; try again shortly. Nothing
 
 /// [`repair`] as a person runs it: only what the preview with `expected`
 /// showed, with no other writer at work.
-pub fn apply(journal_dir: &Path, operation: &str, expected: &str) -> Result<RepairReport, String> {
+pub fn apply(
+    journal_dir: &Path,
+    operation: &str,
+    expected: &str,
+    approved: &Approved,
+) -> Result<RepairReport, String> {
     may_change()?;
     let _turn = super::playlist_follow::follow_turn(journal_dir).ok_or(BUSY)?;
-    if preview_fingerprint(journal_dir, operation)? != expected {
+    if preview_fingerprint(journal_dir, operation, approved)? != expected {
         return Err(
-            "This is not what the preview showed (the files have changed, or the \
-                    fingerprint is another preview's). Preview again; nothing was changed."
+            "This is not what the preview showed (the files or the ticked folders have \
+                    changed, or a repair was already made: undo it to choose again). Nothing \
+                    was changed."
                 .to_string(),
         );
     }
-    repair(journal_dir, operation)
+    repair(journal_dir, operation, approved)
 }
 
 /// [`undo`] as a person runs it.
