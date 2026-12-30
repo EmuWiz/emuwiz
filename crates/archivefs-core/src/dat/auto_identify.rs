@@ -309,7 +309,7 @@ impl AutoPassPlans {
     /// here; the next fresh plan finds it where it is now.
     fn without_moved(mut self) -> Self {
         let gate = crate::bounded_paths::PathGate::new();
-        let mut there = |path: &Path| {
+        let there = |path: &Path| {
             let owned = path.to_path_buf();
             matches!(
                 gate.ask(path, move || std::fs::symlink_metadata(&owned).is_ok()),

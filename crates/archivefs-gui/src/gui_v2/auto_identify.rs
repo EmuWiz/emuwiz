@@ -615,6 +615,8 @@ impl State {
     /// For the shared list of running work (Activity and the status bar):
     /// identification is due but waits for other library work, and what
     /// that work is. `None` when it is not waiting.
+    /// Read by the shared running-work list (MORPHEUS, unlisted_waiting).
+    #[allow(dead_code)]
     pub(super) fn waiting_line(&self) -> Option<String> {
         (self.enabled && !self.stopped_for_session && self.waiting_for_other_work).then(|| {
             match (self.held_by_game(), self.other_work) {

@@ -32,6 +32,9 @@ mod tests;
 pub(super) const TITLE: &str = "Saved results that need checking again";
 pub(super) const NOT_A_PROMISE: &str = "Verified means the file matches its catalogue entry exactly. It does not promise that an emulator will run it.";
 
+// One message per listing or pass, never queued in bulk: the size
+// difference between variants costs nothing.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Message {
     Plan(Result<ReauditPlan, String>),
     Progress(ReauditProgress),
