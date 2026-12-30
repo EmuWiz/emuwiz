@@ -214,9 +214,9 @@ pub fn repair(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
         out,
         "Undo takes back the latest repair only; {left} repair(s) are recorded."
     );
-    let _ = write!(
+    let _ = writeln!(
         out,
-        "{} changes made, {} already done, {} failed, {} conflicts kept both.\n",
+        "{} changes made, {} already done, {} failed, {} conflicts kept both.",
         report.made,
         report.already,
         report.failed.len(),
