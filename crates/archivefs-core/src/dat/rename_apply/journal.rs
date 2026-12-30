@@ -862,12 +862,24 @@ pub(super) fn verify_applied_containment(
     Ok(())
 }
 
+thread_local! {
+    /// History folders read in full on this thread (counted for the logs).
+    static LISTED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread read a whole History folder since the last
+/// call, and reset.
+pub fn take_journal_folder_reads() -> u32 {
+    LISTED.with(std::cell::Cell::take)
+}
+
 /// Every transaction journal in `dir`, parsed, in a stable order.
 ///
 /// A journal that fails to parse is reported as a problem rather than silently
 /// dropped: an unreadable journal may still be the only record of renames that
 /// happened, and deleting it would destroy that record.
 pub fn list_journals(dir: &Path) -> (Vec<RenameTransaction>, Vec<String>) {
+    LISTED.with(|n| n.set(n.get().saturating_add(1)));
     let mut transactions = Vec::new();
     let (files, mut problems) = journal_files(dir);
     for path in files {

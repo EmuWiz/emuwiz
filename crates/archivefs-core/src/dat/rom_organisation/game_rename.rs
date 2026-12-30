@@ -3692,6 +3692,7 @@ fn undo_group(
 ) -> Result<String, String> {
     let _reads = crate::dat::rename_apply::identity::ReuseReads::enter();
     let _windows = crate::dat::rename_apply::executor::WindowGuard::enter();
+    let _ = crate::dat::rename_apply::journal::take_journal_folder_reads();
     let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
     let Some(found) = journals
         .iter()
@@ -3782,6 +3783,11 @@ fn undo_group(
     if !failures.is_empty() {
         return Err(partly_undone_message(journal_dir, &group.id, &failures));
     }
+    log::info!(
+        "undo of a rename in {} parts: the History folder was read in full {} times",
+        steps.len(),
+        crate::dat::rename_apply::journal::take_journal_folder_reads()
+    );
     let applied = steps.len();
     // MORPHEUS 2026-12-25: "part", never "step"; no empty suffix.
     Ok(if applied >= group.of {
