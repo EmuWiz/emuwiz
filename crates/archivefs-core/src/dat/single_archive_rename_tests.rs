@@ -299,8 +299,8 @@ mod renamed {
         }
     }
 
-    fn sum(path: &Path) -> String {
-        format!("{:x}", Sha256::digest(fs::read(path).unwrap()))
+    fn sum(path: &Path) -> Vec<u8> {
+        Sha256::digest(fs::read(path).unwrap()).to_vec()
     }
 
     fn held(result: Result<GameRenamePreview, Refusal>) -> (Option<RefusalKind>, String) {
