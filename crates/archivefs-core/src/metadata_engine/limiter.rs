@@ -39,6 +39,7 @@ const MAX_STATE_BYTES: u64 = 256 * 1024;
 const DAY_SECONDS: u64 = 24 * 60 * 60;
 const MINUTE_SECONDS: u64 = 60;
 const DEFAULT_PAUSE_SECONDS: u64 = 60;
+const AUTOMATIC_LIMIT: &str = "the daily limit for automatic artwork is reached";
 const UNREADABLE_STATE_HOLD_SECONDS: u64 = 60;
 /// What a held request without a known time is told to wait: short, because
 /// the hold is ours (a slot, the person) and not the provider's.
@@ -519,6 +520,8 @@ pub struct RequestLimiter {
     shared: Arc<Shared>,
     /// For one run only: the providers that refused the key or sign-in in it.
     refused: Option<Refused>,
+    /// For one run only: the person's daily limits for automatic work.
+    background_limits: Arc<BTreeMap<Provider, u32>>,
 }
 
 type Refused = Arc<Mutex<BTreeSet<Provider>>>;
@@ -558,6 +561,7 @@ impl RequestLimiter {
     pub fn with_clock(clock: Arc<dyn Clock>, state_file: Option<PathBuf>) -> Self {
         Self {
             refused: None,
+            background_limits: Arc::default(),
             shared: Arc::new(Shared {
                 inner: Mutex::new(Inner {
                     clock,
@@ -577,7 +581,23 @@ impl RequestLimiter {
         Self {
             shared: Arc::clone(&self.shared),
             refused: Some(Refused::default()),
+            background_limits: Arc::clone(&self.background_limits),
         }
+    }
+
+    /// The same counters, with daily limits that hold background requests
+    /// made through this handle. The person's own requests are not affected.
+    pub fn with_background_limits(mut self, limits: BTreeMap<Provider, u32>) -> Self {
+        self.background_limits = Arc::new(limits);
+        self
+    }
+
+    fn over_background_limit(&self, provider: Provider, priority: Priority) -> bool {
+        priority == Priority::Background
+            && self
+                .background_limits
+                .get(&provider)
+                .is_some_and(|limit| self.status(provider).used_today >= *limit)
     }
 
     /// Sets what the provider allows (from its own account answer or from
@@ -821,6 +841,14 @@ impl<T> LimitedHasheousTransport<T> {
         call: impl FnOnce() -> Result<R, HasheousRequestError>,
         status_of: impl FnOnce(&Result<R, HasheousRequestError>) -> RequestOutcome,
     ) -> Result<R, HasheousRequestError> {
+        if self
+            .limiter
+            .over_background_limit(Provider::Hasheous, self.priority)
+        {
+            return Err(HasheousRequestError::Network {
+                detail: AUTOMATIC_LIMIT.to_string(),
+            });
+        }
         let permit = match self
             .limiter
             .acquire(Provider::Hasheous, self.priority, None)
@@ -1177,6 +1205,11 @@ fn limited_call(
     priority: Priority,
     call: impl FnOnce() -> Result<HttpReply, String>,
 ) -> Result<HttpReply, String> {
+    if limiter.over_background_limit(provider, priority) {
+        // Not answered as a slow-down: that would pause the provider for the
+        // person's own requests too.
+        return Err(AUTOMATIC_LIMIT.to_string());
+    }
     match limiter.acquire(provider, priority, None) {
         Ok(permit) => settle_reply(permit, call()),
         Err(held) => {
@@ -2188,5 +2221,26 @@ mod tests {
                 .is_ok()
         );
         assert!(limiter.try_acquire(P, Priority::Background).is_ok());
+    }
+
+    #[test]
+    fn a_daily_limit_holds_automatic_requests_and_not_the_persons() {
+        let (limiter, _) = limiter(limits(2));
+        let run = limiter
+            .for_one_run()
+            .with_background_limits(BTreeMap::from([(P, 1)]));
+        assert!(!run.over_background_limit(P, Priority::Background));
+        run.try_acquire(P, Priority::Background)
+            .unwrap()
+            .finish(RequestOutcome::Success);
+        assert!(run.over_background_limit(P, Priority::Background));
+        assert!(!run.over_background_limit(P, Priority::Foreground));
+        assert!(!limiter.over_background_limit(P, Priority::Background));
+        let none = limiter
+            .clone()
+            .with_background_limits(BTreeMap::from([(P, 0)]));
+        assert!(none.over_background_limit(P, Priority::Background));
+        // Nothing is paused for anyone.
+        assert!(limiter.try_acquire(P, Priority::Foreground).is_ok());
     }
 }
