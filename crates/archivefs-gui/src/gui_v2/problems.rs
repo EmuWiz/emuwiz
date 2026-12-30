@@ -443,7 +443,7 @@ fn path_is_present(game: &Game) -> bool {
     // Storage that may stop answering is not asked game by game, and never
     // from here: only a file on this computer's own disks is looked at.
     if !crate::storage_gate::in_place(&game.archive.absolute_path) {
-        return !game.storage.is_some_and(FolderState::holds_nothing);
+        return !game.storage.is_some_and(FolderState::cannot_be_reached);
     }
     if archivefs_core::archive_kind_is_directory_item(&game.archive.archive_kind) {
         game.archive.absolute_path.is_dir()
