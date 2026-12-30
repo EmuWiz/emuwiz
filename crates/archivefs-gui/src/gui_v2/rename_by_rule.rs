@@ -2712,6 +2712,7 @@ impl super::App {
             WhyAction::Route(route) => self.rename_route(route),
             WhyAction::Check(paths) => self.rename_rule.check_these(paths),
             WhyAction::CleanUp => super::cleanup_folders_ui::open(context),
+            WhyAction::Folders => self.go(super::routes::Route::LibraryFolders),
             // Handled on the page itself (the tidy rule), never sent here.
             WhyAction::Tidy => {}
             WhyAction::UseList { platform, list } => {

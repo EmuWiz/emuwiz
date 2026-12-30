@@ -3325,7 +3325,10 @@ fn a_shared_folder_listing_still_refuses_a_case_only_clash() {
     super::run_cache::scoped(|| {
         for (old, _, _) in &games {
             let refused = preview_game_rename(&lib.db, old, "taken", 1, &none()).unwrap_err();
-            assert!(refused.contains("only by case"), "{refused}");
+            assert!(
+                refused.contains("\"TAKEN.nes\"") && refused.contains("only in capital letters"),
+                "{refused}"
+            );
         }
     });
     std::fs::remove_file(&taken).unwrap();

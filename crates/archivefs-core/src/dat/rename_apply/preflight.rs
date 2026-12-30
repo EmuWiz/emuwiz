@@ -324,9 +324,7 @@ pub fn run_preflight(
                         super::identity::link_identity_matches(&proof, &actual))
                     && std::fs::read_link(&entry.destination_path).is_ok_and(|target| target == *expected_target)));
         if !own_link {
-            failures.push(PreflightFailure::DestinationExists {
-                name: entry.proposed_basename.clone(),
-            });
+            failures.push(taken_by(entry));
         }
     } else {
         // Case-only collision re-checked against the live destination
@@ -366,6 +364,35 @@ pub fn run_preflight(
     } else {
         Err(failures)
     }
+}
+
+/// Which file is at the new name. A drive that ignores capital letters finds
+/// "GAME.bin" when asked for "Game.bin", so the folder's own spelling is named.
+fn taken_by(entry: &TransactionEntry) -> PreflightFailure {
+    let wanted = entry.proposed_basename.clone();
+    let names: Vec<String> = entry
+        .destination_path
+        .parent()
+        .and_then(|parent| std::fs::read_dir(parent).ok())
+        .into_iter()
+        .flat_map(|names| names.flatten())
+        .map(|name| name.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.eq_ignore_ascii_case(&wanted))
+        .collect();
+    match names.into_iter().find(|name| *name != wanted) {
+        // Only when that spelling is the one the drive found.
+        Some(existing) if same_file(&entry.destination_path, &existing) => {
+            PreflightFailure::DestinationCaseCollision { wanted, existing }
+        }
+        _ => PreflightFailure::DestinationExists { name: wanted },
+    }
+}
+
+/// Whether `name`, beside `path`, is the very file `path` leads to.
+fn same_file(path: &Path, name: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |path: &Path| std::fs::symlink_metadata(path).map(|m| (m.dev(), m.ino()));
+    matches!((id(path), id(&path.with_file_name(name))), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Proves a mutation destination is beneath a single persisted library root,
@@ -637,6 +664,7 @@ mod tests {
         let source = dir.path().join("a.bin");
         std::fs::write(&source, b"data").unwrap();
         std::fs::write(dir.path().join("GAME.bin"), b"other").unwrap();
+        let _insensitive = ForcedCase::insensitive();
         let entry = entry(&source, &dir.path().join("Game.bin"));
         let approved = BTreeSet::from([source.to_string_lossy().into_owned()]);
         let trusted = TrustedRoots::from_paths([dir.path()]);
@@ -649,6 +677,12 @@ mod tests {
         assert!(!says_name_is_taken(
             &PreflightFailure::SourceMissing.reason()
         ));
+        // On a drive that ignores capital letters the new name itself leads
+        // to that file; one file with two names stands in for it here.
+        std::fs::hard_link(dir.path().join("GAME.bin"), dir.path().join("Game.bin")).unwrap();
+        let failures =
+            run_preflight(&entry, &options(&approved, &trusted, &BTreeSet::new(), 1)).unwrap_err();
+        assert_eq!(failures[0].reason(), reason);
     }
 
     #[test]

@@ -2986,6 +2986,13 @@ fn plain_cause(cause: &str) -> Cause {
             detail: Some(cause.to_string()),
         };
     }
+    // Already said in plain words, its details apart.
+    if let Some((words, detail)) = cause.split_once(DETAILS_MARK) {
+        return Cause {
+            words: words.trim().trim_end_matches('.').to_string(),
+            detail: Some(detail.replace(DETAILS_MARK, " ").trim().to_string()),
+        };
+    }
     let mut cause = cause.to_string();
     for tail in ["Nothing was changed.", "Nothing was changed"] {
         if let Some(stripped) = cause.trim_end().strip_suffix(tail) {
