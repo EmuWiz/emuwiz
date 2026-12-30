@@ -149,7 +149,7 @@ fn an_incomplete_inspection_withdraws_verified_in_the_blue_library_until_a_resca
     let profile = Profile::build();
 
     // 1. A completed scan: detector-owned platform, saved identity report,
-    //    shown as Verified with no click.
+    //    shown as identified from the file itself with no click.
     profile.scan("stale-inspection-first");
     let verified = profile.row();
     assert_eq!(
@@ -165,9 +165,15 @@ fn an_incomplete_inspection_withdraws_verified_in_the_blue_library_until_a_resca
     assert_eq!(library.games.len(), 1);
     let game = &library.games[0];
     assert!(game.identified, "{game:?}");
-    assert_eq!(game.identity_summary(), "Verified");
+    assert_eq!(
+        game.identity_summary(),
+        super::library::IDENTIFIED_FROM_FILE_ONLY
+    );
     let strings = painted_library(library);
-    assert!(has(&strings, "Verified"), "{strings:?}");
+    assert!(
+        has(&strings, "Identified from the file itself"),
+        "{strings:?}"
+    );
 
     // 2. A scan that cannot read the file: size and mtime are unchanged, the
     //    saved report is kept, but it no longer counts as current.

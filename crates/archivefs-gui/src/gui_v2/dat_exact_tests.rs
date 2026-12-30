@@ -583,7 +583,12 @@ fn scan_time_identity_still_verifies_and_needs_no_dat_row() {
     });
     let game = Game::from_archive(archive);
     assert!(game.identified);
-    assert_eq!(game.identity_summary(), "Verified");
+    // Identified from the file itself with no catalogue row: settled, but it
+    // never wears the word "Verified".
+    assert_eq!(
+        game.identity_summary(),
+        super::library::IDENTIFIED_FROM_FILE_ONLY
+    );
     assert!(game.dat_exact_label().is_none());
 }
 
