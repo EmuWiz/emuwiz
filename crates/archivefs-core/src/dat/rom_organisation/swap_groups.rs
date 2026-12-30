@@ -498,6 +498,7 @@ fn one_batch(
     hops: &[&Hop],
     group: &RenameGroup,
 ) -> Result<String, String> {
+    let began = std::time::Instant::now();
     let mut previews = Vec::with_capacity(hops.len());
     for hop in hops {
         let name = hop
@@ -513,9 +514,10 @@ fn one_batch(
             save_locations,
         )?);
     }
+    let previewed = began.elapsed();
     let refs: Vec<&GameRenamePreview> = previews.iter().collect();
     let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
-    apply_game_rename_batch_in_group(
+    let made = apply_game_rename_batch_in_group(
         &refs,
         &approval,
         database,
@@ -524,7 +526,16 @@ fn one_batch(
         save_locations,
         Some(group),
     )
-    .map(|outcome| outcome.transaction.transaction_id)
+    .map(|outcome| outcome.transaction.transaction_id);
+    log::info!(
+        "swap rename step {} of {}: {} moves, {:.1} s making each move's preview, {:.1} s applying",
+        group.step,
+        group.of,
+        hops.len(),
+        previewed.as_secs_f64(),
+        (began.elapsed() - previewed).as_secs_f64()
+    );
+    made
 }
 
 /// Puts back the steps made, last first, and says how it went.
