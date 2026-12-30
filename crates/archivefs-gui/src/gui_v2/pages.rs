@@ -326,6 +326,7 @@ impl App {
         self.hold_exit_during_undo(context);
         self.recording_integrity.retain_route(&self.router.current);
         self.game_enhancements.retain_route(&self.router.current);
+        super::frame_watch::checkpoint("shell: exit holds and route retain");
         // Presentation only: a no-op unless the Simple v1 preference changed.
         if self.simple.apply_zoom_shortcuts(context) {
             self.preferences_dirty = Some(std::time::Instant::now());
@@ -333,10 +334,13 @@ impl App {
         self.simple.sync_style(context);
         // Database status's upgrade may finish while another page is shown.
         self.tools.database.settle(context);
+        super::frame_watch::checkpoint("shell: database settle");
         self.poll_library_upgrade(context);
+        super::frame_watch::checkpoint("shell: library upgrade poll");
         // The saved emulator-maintenance schedule, whichever page is open (on
         // the one path every frame takes, so tests reach it too).
         self.tick_emulator_maintenance(context);
+        super::frame_watch::checkpoint("shell: emulator maintenance tick");
         // Blue's folder scan and database upgrade write the catalogue; the
         // native Sources page must not start its own writer meanwhile. Set
         // here, on the one path every frame takes (eframe and tests alike).
@@ -360,21 +364,27 @@ impl App {
         if self.library_reload_due(asked) {
             self.load(false);
         }
+        super::frame_watch::checkpoint("shell: library reload check");
         super::simple_shell::prepare_keyboard_reveal(context);
+        super::frame_watch::checkpoint("shell: keyboard reveal");
         // Before anything is drawn: a file chosen for a page the person has
         // left is dropped, not handed to the page now showing.
         crate::ui::picker::set_page(context, format!("{:?}", self.router.current));
         if self.show_manual_viewer(context) || self.show_text_guide_viewer(context) {
             return;
         }
+        super::frame_watch::checkpoint("shell: manual and guide viewers");
         if self.show_big_picture(context) {
             return;
         }
         self.drive_pad_shell(context);
+        super::frame_watch::checkpoint("shell: controller shell");
         crate::ui::picker::show(context);
+        super::frame_watch::checkpoint("shell: file picker");
         // Escape and Alt+Left, after the viewers, Big Picture and the
         // controller keyboard above have had their keys.
         self.apply_back_keys(context);
+        super::frame_watch::checkpoint("shell: back keys");
         if context.input(|input| input.modifiers.alt && input.key_pressed(egui::Key::Home)) {
             self.go(Route::Home);
         }
