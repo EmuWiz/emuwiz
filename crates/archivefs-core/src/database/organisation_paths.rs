@@ -985,6 +985,32 @@ fn archive_ids(
 fn fingerprint(c: &Connection, a: &Association) -> std::result::Result<bool, String> {
     c.query_row("SELECT EXISTS(SELECT 1 FROM scan_fingerprints WHERE source_folder_id=?1 AND relative_path=?2)", params![a.folder, a.relative], |r| r.get(0)).map_err(|e| e.to_string())
 }
+/// Moves what a scan remembers of a file (its size, date and title) with the
+/// file, once the library entry is at `to`. A note already there belongs to a
+/// file that is gone: every caller proved that no library entry held the place
+/// and that the move filled it, and the next scan reads whatever is there. It
+/// goes even when the moved file has no note of its own, because it would
+/// describe the wrong file.
+fn move_scan_note(
+    c: &Connection,
+    from: &Association,
+    to: &Association,
+) -> std::result::Result<(), String> {
+    if (from.folder, &from.relative) == (to.folder, &to.relative) {
+        return Ok(());
+    }
+    c.execute(
+        "DELETE FROM scan_fingerprints WHERE source_folder_id=?1 AND relative_path=?2",
+        params![to.folder, to.relative],
+    )
+    .map_err(|e| e.to_string())?;
+    c.execute(
+        "UPDATE scan_fingerprints SET source_folder_id=?1,relative_path=?2 WHERE source_folder_id=?3 AND relative_path=?4",
+        params![to.folder, to.relative, from.folder, from.relative],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
 fn association(c: &Connection, path: &Path) -> std::result::Result<Association, String> {
     if !path.is_absolute()
         || path.components().any(|p| {
@@ -1237,6 +1263,8 @@ pub(crate) fn bind_again_with_content(
             let mut binding = binding.clone();
             binding.proofs.clear();
             binding.disc_sets.clear();
+            // A scan since the preview may have noted the file.
+            binding.fingerprint = false;
             serde_json::to_value(binding).map_err(|e| e.to_string())
         };
         if without_proofs(&shown)? != without_proofs(&now)? {
@@ -1431,9 +1459,11 @@ impl CatalogueMove {
                 return Err(format!("catalogue {t} path associations changed"));
             }
         }
-        if fingerprint(&c, at)? != b.fingerprint || (leftover.is_none() && fingerprint(&c, free)?) {
-            return Err("catalogue fingerprint path collision or stale association".into());
-        }
+        // Scan notes (`scan_fingerprints`) decide nothing here. Whether the
+        // game has one may change with any scan, and one at the free path has
+        // no library entry (checked above): a file that is gone left it.
+        // [`move_scan_note`] settles both in the commit. A file on disk at the
+        // free path is still refused by the move itself.
         if already {
             // Recovery found the move's catalogue change already visible.
             // Visible is not durable: a process that died after SQLite
@@ -1524,9 +1554,7 @@ impl CatalogueMove {
             if changed != 1 {
                 return Err("catalogue compare-and-swap failed".into());
             }
-            if b.fingerprint {
-                self.connection.execute("UPDATE scan_fingerprints SET source_folder_id=?1,relative_path=?2 WHERE source_folder_id=?3 AND relative_path=?4",params![to.folder,to.relative,from.folder,from.relative]).map_err(|e|e.to_string())?;
-            }
+            move_scan_note(&self.connection, from, to)?;
             // The shown title follows the file name only while it was the
             // title the scan derived from the old name: a title the person
             // chose, or one set by anything else, is never overwritten. The
@@ -1537,9 +1565,7 @@ impl CatalogueMove {
                 crate::file_name_titles(Path::new(OsStr::from_bytes(&to.absolute)));
             if old_title != new_title && !b.keep_title {
                 self.connection.execute("UPDATE archives SET display_name=?1,normalized_name=?2 WHERE id=?3 AND display_name=?4",params![new_title,new_search,b.archive,old_title]).map_err(|e|e.to_string())?;
-                if b.fingerprint {
-                    self.connection.execute("UPDATE scan_fingerprints SET display_name=?1,normalized_name=?2 WHERE source_folder_id=?3 AND relative_path=?4 AND display_name=?5",params![new_title,new_search,to.folder,to.relative,old_title]).map_err(|e|e.to_string())?;
-                }
+                self.connection.execute("UPDATE scan_fingerprints SET display_name=?1,normalized_name=?2 WHERE source_folder_id=?3 AND relative_path=?4 AND display_name=?5",params![new_title,new_search,to.folder,to.relative,old_title]).map_err(|e|e.to_string())?;
             }
             if let Some(exchange) = &self.leftover {
                 leftover::take_place(&self.connection, exchange, to, from)?;
@@ -1707,13 +1733,11 @@ impl CatalogueMove {
             .map_err(e)?;
             Some(change.platform.clone())
         };
-        if self.binding.fingerprint {
-            c.execute(
-                "UPDATE scan_fingerprints SET platform=?1 WHERE source_folder_id=?2 AND relative_path=?3",
-                params![platform, at.folder, at.relative],
-            )
-            .map_err(e)?;
-        }
+        c.execute(
+            "UPDATE scan_fingerprints SET platform=?1 WHERE source_folder_id=?2 AND relative_path=?3",
+            params![platform, at.folder, at.relative],
+        )
+        .map_err(e)?;
         Ok(())
     }
 }
@@ -2319,13 +2343,7 @@ impl FolderCatalogueMove {
             if changed != 1 {
                 return Err("the library record for this folder changed; nothing was moved".into());
             }
-            if row.fingerprint {
-                c.execute(
-                    "UPDATE scan_fingerprints SET source_folder_id=?1,relative_path=?2 WHERE source_folder_id=?3 AND relative_path=?4",
-                    params![to.folder, to.relative, from.folder, from.relative],
-                )
-                .map_err(|e| e.to_string())?;
-            }
+            move_scan_note(c, from, to)?;
             for (table, column) in PROJECTIONS {
                 c.execute(
                     &format!("UPDATE {table} SET {column}=?1 WHERE {column}=?2"),

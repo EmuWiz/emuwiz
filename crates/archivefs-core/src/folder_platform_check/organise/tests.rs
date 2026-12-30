@@ -493,6 +493,10 @@ fn a_chosen_folder_row_moves_with_its_library_path_and_undo_restores_it() {
         panic!("expected a move, got {:?}", previews[0].1);
     };
     assert_eq!(plan.rows.len(), 1);
+    // A folder that is gone left its scan note at the new place.
+    let sql = rusqlite::Connection::open(lib.db.path()).unwrap();
+    let relative = plan.destination.strip_prefix(&lib.root).unwrap();
+    sql.execute("INSERT INTO scan_fingerprints(source_folder_id,relative_path,size_bytes,modified_time_ns,archive_kind,display_name,normalized_name,scanner_version,parser_version,cache_version,updated_at) SELECT id,?1,1,1,'zip','noted','noted','scanner','parser',1,'original' FROM source_folders", [relative.as_os_str().as_encoded_bytes()]).unwrap();
     let mut record = folder_move::apply(plan, lib.db.path(), &lib.journal).unwrap();
     assert!(
         lib.db

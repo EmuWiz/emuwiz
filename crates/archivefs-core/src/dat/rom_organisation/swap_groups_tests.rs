@@ -207,6 +207,45 @@ fn two_games_swap_names_with_one_undo() {
     assert!(id.unwrap().is_some());
 }
 
+/// Each game's scan note goes round with it, also when a file that is gone
+/// left a note at the free name the swap passes through.
+#[test]
+fn a_swap_and_its_undo_pass_a_left_over_scan_note_at_the_free_name() {
+    let names = ["Game [a].nes", "Game [a2].nes"];
+    let lib = Ring::new(&names);
+    let sql = rusqlite::Connection::open(lib.db.path()).unwrap();
+    let note = |place: &str, mark: i64| {
+        sql.execute("INSERT INTO scan_fingerprints(source_folder_id,relative_path,size_bytes,modified_time_ns,archive_kind,display_name,normalized_name,scanner_version,parser_version,cache_version,updated_at) SELECT id,?1,1,?2,'direct_game_image','noted','noted','scanner','parser',1,'original' FROM source_folders", rusqlite::params![place.as_bytes(), mark]).unwrap();
+    };
+    let notes = || -> Vec<(String, i64)> {
+        let mut stmt = sql.prepare("SELECT CAST(relative_path AS TEXT),modified_time_ns FROM scan_fingerprints ORDER BY modified_time_ns").unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    note("nes/Game [a].nes", 1);
+    note("nes/Game [a2].nes", 2);
+    let (before, noted) = (lib.listing(), notes());
+    let ids = lib.apply(&lib.previews(&names)).unwrap();
+    assert_eq!(
+        notes(),
+        [
+            ("nes/Game [a2].nes".to_string(), 1),
+            ("nes/Game [a].nes".to_string(), 2),
+        ]
+    );
+    let record = crate::dat::rename_apply::read_journal(
+        &crate::dat::rename_apply::journal_path(&lib.journal(), &ids[0]).unwrap(),
+    )
+    .unwrap();
+    let free = record.entries[0].destination_path.file_name().unwrap();
+    note(&format!("nes/{}", free.to_string_lossy()), 3);
+    undo_rename_group(&lib.journal(), &ids[0], &AtomicBool::new(false)).unwrap();
+    assert_eq!(lib.listing(), before);
+    assert_eq!(notes(), noted);
+}
+
 #[test]
 fn three_games_in_a_ring_take_each_others_names_and_undo_restores_them() {
     let names = ["T [a].nes", "T [a2].nes", "T [a3].nes"];
