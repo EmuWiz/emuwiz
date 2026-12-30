@@ -45,6 +45,11 @@ pub enum Action {
     /// A shared original once every game file that carried its stem has
     /// moved on, and every copy is made.
     Remove,
+    /// A shared original whose name a renamed game's own picture needs.
+    /// Proposed only when it is proven to have been there since before the
+    /// rename, so it belonged to the games that had that name then, and each
+    /// of them gets an identical copy under its new name.
+    GiveWay,
 }
 
 /// One proposal.
@@ -143,6 +148,13 @@ pub fn list_pictures(journal_dir: &Path, operation: &str) -> PictureListing {
             }
         }
     }
+    // When the rename began: a file written before then, and never put there
+    // by the rename itself, is what had that name then.
+    let began = mine
+        .iter()
+        .map(|(_, journal)| journal.created_at_unix)
+        .min()
+        .unwrap_or(0);
     // Where each picture has been, from the records, oldest first.
     let mut recorded: Vec<(PathBuf, PathBuf, (u64, u64, u64))> =
         recorded_artwork(Target::RomMedia, journal_dir, &ids);
@@ -272,7 +284,12 @@ pub fn list_pictures(journal_dir: &Path, operation: &str) -> PictureListing {
                             });
                         }
                         out.shared.push(at.clone());
-                        if outsiders == 0 && every_place_made && !at_temporary {
+                        if outsiders == 0
+                            && every_place_made
+                            && !at_temporary
+                            && !recorded.iter().any(|(_, to, _)| to == &at)
+                            && written_before(&at, began)
+                        {
                             given_up.insert(at.clone());
                         }
                         let still_carried = outsiders > 0
@@ -339,7 +356,8 @@ pub fn list_pictures(journal_dir: &Path, operation: &str) -> PictureListing {
             && given_up.contains(&line.from)
             && out.moves.iter().any(|(_, to)| to == &line.from)
         {
-            line.action = Action::Remove;
+            line.action = Action::GiveWay;
+            line.evidence = Evidence::Proven;
         }
     }
     let freed: BTreeSet<PathBuf> = out
@@ -349,7 +367,7 @@ pub fn list_pictures(journal_dir: &Path, operation: &str) -> PictureListing {
         .chain(
             out.lines
                 .iter()
-                .filter(|line| line.action == Action::Remove)
+                .filter(|line| line.action == Action::GiveWay)
                 .map(|line| &line.from),
         )
         .cloned()
@@ -359,8 +377,27 @@ pub fn list_pictures(journal_dir: &Path, operation: &str) -> PictureListing {
         .iter()
         .cloned()
         .partition(|(_, to)| std::fs::symlink_metadata(to).is_ok() && !freed.contains(to));
+    // A move whose place stays taken is a conflict, with both files named.
+    for line in &mut out.lines {
+        if line.action == Action::Move
+            && blocked
+                .iter()
+                .any(|(from, to)| from == &line.from && line.to.as_ref() == Some(to))
+        {
+            line.action = Action::Conflict;
+        }
+    }
     out.blocked = blocked;
     out
+}
+
+/// Whether the file at `path` was last written before `unix_seconds`.
+fn written_before(path: &Path, unix_seconds: u64) -> bool {
+    std::fs::symlink_metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .is_some_and(|since| since.as_secs() < unix_seconds)
 }
 
 /// Whether two files hold the same bytes (read only).

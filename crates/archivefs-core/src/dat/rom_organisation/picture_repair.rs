@@ -2,8 +2,9 @@
 //! person has approved it: there is one planner, so the preview shows what
 //! the repair does.
 //!
-//! Nothing is deleted and nothing is overwritten. A shared original that must
-//! give up its name is kept beside it as `<name>.before-repair`. The whole
+//! Nothing is overwritten and no content is lost. The one file that is taken
+//! away is a shared original that must give up its name, and only once an
+//! identical copy of it is in place for every game it belonged to. The whole
 //! plan is saved before the first change, with each file's checksum, so a
 //! repair that was cut short carries on from what is on disk, running it
 //! again does nothing, and Undo puts every file back. Rename journals are
@@ -17,7 +18,6 @@ use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-const SET_ASIDE: &str = ".before-repair";
 const PASSING: &str = ".repairing";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,6 +26,8 @@ pub enum StepKind {
     Copy,
     /// Renames `from` to `to`, in the same folder.
     Move,
+    /// Takes `from` away; `to` is one of the identical copies made of it.
+    GiveWay,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,17 +97,30 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
             _ => {}
         }
     }
-    // Names that will be free.
+    // Names that will be free: only when every copy of the original is in
+    // the plan or already there, byte for byte.
     let mut freed = BTreeSet::new();
     for line in &listing.lines {
-        if line.action == Action::Remove {
-            let aside = with_suffix(&line.from, SET_ASIDE);
-            if !there(&aside)
-                && let Some(found) = step(StepKind::Move, &line.from, aside)
-            {
-                freed.insert(line.from.clone());
-                plan.steps.push(found);
-            }
+        if line.action != Action::GiveWay {
+            continue;
+        }
+        let Some(sha256) = checksum(&line.from) else {
+            continue;
+        };
+        let kept = listing.lines.iter().find_map(|other| {
+            let to = other.to.as_ref()?;
+            let copied = other.action == Action::Copy
+                || (other.action == Action::Reuse && checksum(to).as_ref() == Some(&sha256));
+            (other.from == line.from && copied).then(|| to.clone())
+        });
+        if let Some(to) = kept {
+            freed.insert(line.from.clone());
+            plan.steps.push(Step {
+                kind: StepKind::GiveWay,
+                from: line.from.clone(),
+                to,
+                sha256,
+            });
         }
     }
     let mut waiting: Vec<(PathBuf, PathBuf, PathBuf)> = listing
@@ -172,6 +187,8 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
         }
         plan.conflicts.push((original, to));
     }
+    plan.conflicts.sort();
+    plan.conflicts.dedup();
     plan
 }
 
@@ -250,7 +267,8 @@ fn carry_out(plan: &RepairPlan) -> RepairReport {
     };
     let done = |number: usize| {
         let step = &plan.steps[number];
-        checksum(&step.to).as_deref() == Some(step.sha256.as_str())
+        let has = |path: &Path| checksum(path).as_deref() == Some(step.sha256.as_str());
+        has(&step.to) && (step.kind != StepKind::GiveWay || !has(&step.from))
     };
     // Everything up to the last step found done was done, also where a later
     // one has since moved the file on.
@@ -268,6 +286,10 @@ fn carry_out(plan: &RepairPlan) -> RepairReport {
             continue;
         }
         let result = match step.kind {
+            StepKind::GiveWay if checksum(&step.to).as_deref() == Some(step.sha256.as_str()) => {
+                std::fs::remove_file(&step.from).map_err(|error| error.to_string())
+            }
+            StepKind::GiveWay => Err("its copy is not in place; it stays".to_string()),
             StepKind::Copy if !there(&step.to) => {
                 copy_new(&step.from, &step.to).map_err(|error| error.to_string())
             }
@@ -313,6 +335,8 @@ pub fn undo(journal_dir: &Path, operation: &str) -> Result<RepairReport, String>
             continue;
         }
         let result = match step.kind {
+            StepKind::GiveWay if there(&step.from) => continue,
+            StepKind::GiveWay => copy_new(&step.to, &step.from).map_err(|error| error.to_string()),
             StepKind::Copy => std::fs::remove_file(&step.to).map_err(|error| error.to_string()),
             StepKind::Move => {
                 rename_noreplace(&step.to, &step.from).map_err(|error| error.to_string())

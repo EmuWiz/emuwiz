@@ -47,7 +47,7 @@ fn a_parked_picture_takes_the_name_a_shared_one_gives_up_and_undo_returns_it_all
         lines: vec![
             line(Action::Copy, &shared, Some(covers.join("A.png"))),
             line(Action::Copy, &shared, Some(covers.join("B.png"))),
-            line(Action::Remove, &shared, None),
+            line(Action::GiveWay, &shared, None),
         ],
         moves: vec![(parked.clone(), shared.clone())],
         ..PictureListing::default()
@@ -61,7 +61,6 @@ fn a_parked_picture_takes_the_name_a_shared_one_gives_up_and_undo_returns_it_all
         ("A.png", "shared picture"),
         ("B.png", "shared picture"),
         ("Y.png", "x picture"),
-        ("Y.png.before-repair", "shared picture"),
     ]
     .map(|(name, bytes)| (name.to_string(), bytes.to_string()));
     assert_eq!(files(&covers), expected);
