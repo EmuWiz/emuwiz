@@ -278,6 +278,10 @@ pub enum IdentityKind {
     N64Cic,
     /// CIC-specific validation result for the N64 header's CRC1/CRC2 fields.
     N64CrcValidation,
+    /// The cartridge header's own internal name (20 raw characters, usually
+    /// upper case). A candidate read from the file, trimmed and nothing
+    /// more: never a catalogue match and never verified.
+    N64ImageName,
     /// The PC Engine CD-ROM² / TurboGrafx-CD IPL boot-record signature was
     /// present and structurally valid. Platform/media evidence only - it
     /// carries no serial, title or release identity (the IPL header has
@@ -351,6 +355,7 @@ impl fmt::Display for IdentityKind {
             Self::ThreeDoDiscId => "3DO disc identity",
             Self::N64Cic => "N64 CIC",
             Self::N64CrcValidation => "N64 CRC1/CRC2 validation",
+            Self::N64ImageName => "N64 internal name from its header",
             Self::PceCdBootStructure => "PC Engine CD boot structure",
             Self::NeoGeoCdBootStructure => "Neo Geo CD boot structure",
             Self::NesHeader => "NES header",
@@ -2724,6 +2729,20 @@ fn push_n64_canonical_evidence(report: &mut GameIdentityReport, bytes: &[u8]) {
          physical-file SHA-256, and identical across z64/v64/n64 dumps of the same ROM",
         "byte-order detection + n64_byte_order::normalize_to_z64",
     ));
+    if let Some(name) = parse_n64_header(&normalized.bytes)
+        .map(|header| header.image_name)
+        .filter(|name| !name.is_empty() && name.chars().all(|c| c.is_ascii_graphic() || c == ' '))
+    {
+        report.evidence.push(evidence(
+            report,
+            IdentityKind::N64ImageName,
+            IdentityStatus::Candidate,
+            Some(name),
+            IdentityConfidence::StructuredMetadata,
+            "the cartridge header's own 20-character internal name, trimmed; not checked against any catalogue, so never verified",
+            "n64_header_evidence::parse_n64_header",
+        ));
+    }
     let Some(cic) = cic_lookup(&normalized.bytes) else {
         return;
     };
@@ -13022,6 +13041,41 @@ mod tests {
         );
         assert!(report.complete);
         assert_eq!(fs::read(&path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn n64_internal_name_is_a_trimmed_candidate_never_verified_in_any_byte_order() {
+        let mut z64 = synthetic_z64_rom();
+        z64[0x20..0x34].copy_from_slice(b"SUPER MARIO 64      ");
+        for (label, bytes) in [
+            ("z64", z64.clone()),
+            ("v64", to_v64(&z64)),
+            ("n64", to_n64(&z64)),
+        ] {
+            let directory = FixtureDir::new(&format!("loose-n64-name-{label}"));
+            let path = write_fixture(&directory, &format!("game.{label}"), &bytes);
+            let report = inspect_catalogued_game_identity(&path, Some("N64"));
+            let item = report
+                .evidence
+                .iter()
+                .find(|item| item.kind == IdentityKind::N64ImageName)
+                .unwrap_or_else(|| panic!("{label}: no internal name"));
+            assert_eq!(item.value.as_deref(), Some("SUPER MARIO 64"), "{label}");
+            assert_eq!(item.status, IdentityStatus::Candidate, "{label}");
+            assert_eq!(report.verified_value(IdentityKind::N64ImageName), None);
+        }
+        // Not text: nothing is guessed.
+        let mut odd = synthetic_z64_rom();
+        odd[0x20..0x34].copy_from_slice(&[0xff; 20]);
+        let directory = FixtureDir::new("loose-n64-name-odd");
+        let path = write_fixture(&directory, "game.z64", &odd);
+        let report = inspect_catalogued_game_identity(&path, Some("N64"));
+        assert!(
+            report
+                .evidence
+                .iter()
+                .all(|i| i.kind != IdentityKind::N64ImageName)
+        );
     }
 
     #[test]

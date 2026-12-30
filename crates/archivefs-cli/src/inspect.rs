@@ -303,6 +303,7 @@ fn category(kind: IdentityKind) -> &'static str {
         | LooseRomTitle
         | N64Cic
         | N64CrcValidation
+        | N64ImageName
         | PceCdBootStructure
         | NeoGeoCdBootStructure
         | PspStandalonePbp

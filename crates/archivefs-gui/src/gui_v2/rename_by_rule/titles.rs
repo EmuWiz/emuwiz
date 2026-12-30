@@ -178,7 +178,12 @@ pub(super) fn detected_from_report(
     report
         .evidence
         .iter()
-        .filter(|item| item.kind == IdentityKind::DolphinDiscTitle)
+        .filter(|item| {
+            matches!(
+                item.kind,
+                IdentityKind::DolphinDiscTitle | IdentityKind::N64ImageName
+            )
+        })
         .filter_map(|item| item.value.as_deref())
         .find_map(|text| clean_new_title(text).ok())
 }
