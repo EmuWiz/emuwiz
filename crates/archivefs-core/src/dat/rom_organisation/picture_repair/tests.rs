@@ -117,3 +117,27 @@ fn a_different_file_in_the_way_keeps_both() {
     assert_eq!(plan.conflicts.len(), 1);
     assert_eq!(std::fs::read_to_string(other).unwrap(), "someone else's");
 }
+
+#[test]
+fn a_duplicate_goes_only_once_its_twin_has_the_name_and_undo_brings_it_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = write(dir.path(), "a (swapping).png", "same");
+    let second = write(dir.path(), "b (swapping).png", "same");
+    let before = files(dir.path());
+    let name = dir.path().join("x.png");
+    let listing = PictureListing {
+        lines: vec![line(Action::Duplicate, &second, Some(name.clone()))],
+        moves: vec![(first, name)],
+        ..PictureListing::default()
+    };
+    let journal = tempfile::tempdir().unwrap();
+    save(journal.path(), &steps_of("twin", &listing)).unwrap();
+    let done = repair(journal.path(), "twin").unwrap();
+    assert_eq!((done.made, done.failed.len()), (2, 0), "{done:?}");
+    assert_eq!(
+        files(dir.path()),
+        [("x.png".to_string(), "same".to_string())]
+    );
+    undo(journal.path(), "twin").unwrap();
+    assert_eq!(files(dir.path()), before);
+}

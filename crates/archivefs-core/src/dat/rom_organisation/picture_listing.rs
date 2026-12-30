@@ -50,6 +50,9 @@ pub enum Action {
     /// rename, so it belonged to the games that had that name then, and each
     /// of them gets an identical copy under its new name.
     GiveWay,
+    /// A proven stuck picture byte-identical to the one placed at the name
+    /// both claim: taken away once that one is there.
+    Duplicate,
 }
 
 /// One proposal.
@@ -76,6 +79,11 @@ pub struct PictureListing {
     /// Pictures of titles carried by more than one game file: left, for the
     /// person to choose.
     pub shared: Vec<PathBuf>,
+    /// Names claimed by several byte-identical pictures: one is placed.
+    pub contested_identical: usize,
+    /// Names claimed by different pictures: a conflict unless one claim is
+    /// proven and the others are not.
+    pub contested_different: usize,
     /// Games for which no picture could be found.
     pub without_picture: usize,
 }
@@ -401,13 +409,24 @@ fn one_claim_each(out: &mut PictureListing) {
     out.lines.retain(|line| {
         line.action != Action::Move || seen.insert((line.from.clone(), line.to.clone()))
     });
-    let mut claims: BTreeMap<PathBuf, Vec<bool>> = BTreeMap::new();
+    let mut claims: BTreeMap<PathBuf, Vec<(PathBuf, bool)>> = BTreeMap::new();
     for line in &out.lines {
         if let (Action::Move, Some(to)) = (line.action, &line.to) {
             claims
                 .entry(to.clone())
                 .or_default()
-                .push(line.evidence == Evidence::Proven);
+                .push((line.from.clone(), line.evidence == Evidence::Proven));
+        }
+    }
+    // For a name all of whose claimants hold the same bytes, the one placed.
+    let mut placed: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    for (to, all) in claims.iter().filter(|(_, all)| all.len() > 1) {
+        if all[1..].iter().all(|(from, _)| same_bytes(&all[0].0, from)) {
+            out.contested_identical += 1;
+            let first = all.iter().find(|(_, proven)| *proven).unwrap_or(&all[0]);
+            placed.insert(to.clone(), first.0.clone());
+        } else {
+            out.contested_different += 1;
         }
     }
     let mut refused = BTreeSet::new();
@@ -417,8 +436,26 @@ fn one_claim_each(out: &mut PictureListing) {
         };
         let all = &claims[to];
         let proven = line.evidence == Evidence::Proven;
-        if all.len() > 1 && !(proven && all.iter().filter(|p| **p).count() == 1) {
-            line.action = Action::Conflict;
+        let refuse = match placed.get(to) {
+            Some(winner) => {
+                if winner != &line.from {
+                    line.action = if proven {
+                        Action::Duplicate
+                    } else {
+                        Action::Reuse
+                    };
+                }
+                winner != &line.from
+            }
+            None => {
+                let lone = proven && all.iter().filter(|(_, p)| *p).count() == 1;
+                if all.len() > 1 && !lone {
+                    line.action = Action::Conflict;
+                }
+                all.len() > 1 && !lone
+            }
+        };
+        if refuse {
             refused.insert((line.from.clone(), to.clone()));
         }
     }
@@ -476,5 +513,21 @@ mod claim_tests {
             .filter(|line| line.action == Action::Conflict)
             .count();
         assert_eq!((out.lines.len(), conflicts), (4, 3));
+    }
+
+    #[test]
+    fn identical_claimants_are_one_picture_and_not_a_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        for name in ["a", "b"] {
+            std::fs::write(dir.path().join(name), "same").unwrap();
+        }
+        let mut out = PictureListing::default();
+        claim(&mut out, &path("a"), &path("x"), Evidence::Proven);
+        claim(&mut out, &path("b"), &path("x"), Evidence::Proven);
+        one_claim_each(&mut out);
+        assert_eq!((out.contested_identical, out.contested_different), (1, 0));
+        assert_eq!(out.moves.len(), 1);
+        assert_eq!(out.lines[1].action, Action::Duplicate);
     }
 }

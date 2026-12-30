@@ -194,6 +194,16 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
         }
         plan.conflicts.push((original, to));
     }
+    // A duplicate goes only after the identical picture has taken the name.
+    for line in &listing.lines {
+        if line.action == Action::Duplicate
+            && let Some(to) = &line.to
+            && taken.contains(to)
+        {
+            plan.steps
+                .extend(step(StepKind::GiveWay, &line.from, to.clone()));
+        }
+    }
     plan.conflicts.sort();
     plan.conflicts.dedup();
     plan

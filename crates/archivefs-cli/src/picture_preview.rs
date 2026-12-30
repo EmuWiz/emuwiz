@@ -48,6 +48,11 @@ pub fn run(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
         out,
         "{giving_way} shared originals give way to a renamed game's own picture."
     );
+    let _ = writeln!(
+        out,
+        "Names claimed by more than one picture: {} identical (one is used), {} different (kept, for you to choose).",
+        listing.contested_identical, listing.contested_different
+    );
     for line in &listing.lines {
         let action = match line.action {
             Action::Move => "MOVE",
@@ -56,6 +61,7 @@ pub fn run(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
             Action::Conflict => "CONFLICT (different file there: keep both)",
             Action::Retain => "KEEP (another game file still carries this name)",
             Action::Remove => "REMOVE ORIGINAL (no game file carries this name)",
+            Action::Duplicate => "DUPLICATE (identical picture placed at that name)",
             Action::GiveWay => "GIVE WAY (identical copies made; the name goes to another game)",
         };
         let evidence = match line.evidence {
