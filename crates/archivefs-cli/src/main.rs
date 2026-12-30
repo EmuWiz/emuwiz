@@ -8132,6 +8132,13 @@ mod tests {
             &["play-history"],
             &["play-history", "clear", "--yes"],
             &["play-history", "off"],
+            &[
+                "rename-picture-preview",
+                "--journal",
+                "/j",
+                "--operation",
+                "x",
+            ],
         ] {
             assert!(invocation(read_only), "{read_only:?}");
         }
