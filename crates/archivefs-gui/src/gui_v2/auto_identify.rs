@@ -938,6 +938,16 @@ impl State {
         self.counts_receiver.is_some() && !self.stopped_for_session
     }
 
+    /// A count that never finishes, for a page test that needs one running.
+    #[cfg(test)]
+    pub(super) fn pretend_counting_for_test(
+        &mut self,
+    ) -> std::sync::mpsc::Sender<Result<CollectionCounts, String>> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.counts_receiver = Some(receiver);
+        sender
+    }
+
     /// The numbers shown are being counted again.
     pub(super) fn counting_again(&self) -> bool {
         self.counts.is_some()
