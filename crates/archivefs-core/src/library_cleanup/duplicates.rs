@@ -307,10 +307,18 @@ pub struct SystemSavings {
     pub unproven_bytes: u64,
 }
 
-/// Reads the library's present files and groups them.
+/// Reads the library's present files and groups them. Records that are missing,
+/// were replaced by a rename or belong to a folder no longer in the settings
+/// are not among them. For a worker thread, never the window's.
 pub fn find_duplicate_files(db: &Database, evidence: &CopyEvidence) -> Result<DuplicateFiles> {
     let files = db.present_files_for_duplicates()?;
-    let mut found = group_duplicates(&files, evidence);
+    let mut evidence = evidence.clone();
+    let same = crate::database::group_same_game_contents(&files, &db.verified_game_contents()?);
+    evidence.packed.extend(
+        same.into_iter()
+            .map(|group| group.files.into_iter().map(|file| file.path).collect()),
+    );
+    let mut found = group_duplicates(&files, &evidence);
     found.numbered = numbered_pairs(&db.numbered_names()?, &files, &found.groups);
     Ok(found)
 }

@@ -443,8 +443,9 @@ pub fn catalogue_choices(
     if compatible.is_empty() {
         return Ok(Vec::new());
     }
-    let games: BTreeSet<i64> = db
-        .load_archives()?
+    // Current games only: never records of a removed folder or an old
+    // location (one rule for every page: crate::record_standing).
+    let games: BTreeSet<i64> = crate::record_standing::load_current_archives(db, db.path())?
         .into_iter()
         .filter(|game| {
             game.platform.as_deref().is_some_and(|name| {
@@ -480,8 +481,9 @@ fn games_of(
     compatible: &[Compatible],
     platform: &str,
 ) -> crate::Result<(BTreeSet<i64>, BTreeSet<i64>, BTreeSet<i64>)> {
-    let games: BTreeSet<i64> = db
-        .load_archives()?
+    // Current games only: never records of a removed folder or an old
+    // location (one rule for every page: crate::record_standing).
+    let games: BTreeSet<i64> = crate::record_standing::load_current_archives(db, db.path())?
         .into_iter()
         .filter(|game| {
             game.platform.as_deref().is_some_and(|name| {

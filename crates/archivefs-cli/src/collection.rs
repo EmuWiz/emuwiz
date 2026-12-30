@@ -68,6 +68,9 @@ pub fn run(args: Vec<String>) -> Outcome {
     if command.as_deref() == Some("settle") {
         return settle(args.collect());
     }
+    if command.as_deref() == Some("standings") {
+        return standings(args.collect());
+    }
     if command.as_deref() != Some("reconcile") {
         return Err(format!(
             "unknown collection command {:?}\n\n{USAGE}",
@@ -764,6 +767,71 @@ fn rename_eligibility(
                 "skipped_in_fuse_mounts": skipped_fuse,
                 "seconds": started.elapsed().as_secs(),
                 "outcome": outcome,
+            })
+        );
+    }
+    Ok(())
+}
+
+const STANDINGS_USAGE: &str = "emuwiz-cli collection standings --database FILE [--times N]
+
+Works out which records of the library at FILE are current games, missing,
+unavailable or history, N times in a row (default 3), as every page does.
+Prints how many of each, the time each call took and how many folder looks it
+took: after the first call, a call with nothing changed takes none. Meant for
+a COPY of a library; nothing is written.";
+
+/// Measures the shared record classification on a library copy.
+fn standings(args: Vec<String>) -> Outcome {
+    use archivefs_core::record_standing::{self, RecordStanding};
+    let mut database = None;
+    let mut times = 3usize;
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" | "help" => {
+                println!("{STANDINGS_USAGE}");
+                return Ok(());
+            }
+            "--database" => {
+                database = Some(absolute(&args.next().ok_or("--database needs a file")?))
+            }
+            "--times" => times = args.next().ok_or("--times needs a number")?.parse()?,
+            other => return Err(format!("unknown option {other:?}\n\n{STANDINGS_USAGE}").into()),
+        }
+    }
+    let database = database.ok_or("--database is required (a copy of a library)")?;
+    let db = archivefs_core::Database::open_read_only(&database)?;
+    let began = std::time::Instant::now();
+    let archives = db.load_archives()?;
+    let loaded = began.elapsed();
+    for call in 1..=times.max(1) {
+        let looks_before = record_standing::folder_looks_taken();
+        let at = std::time::Instant::now();
+        let standings = record_standing::library_record_standings(&db, &database, &archives)?;
+        let seconds = at.elapsed().as_secs_f64();
+        let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+        for standing in standings.values() {
+            let label = match standing {
+                RecordStanding::Current => "current".to_string(),
+                RecordStanding::Missing => "missing".to_string(),
+                RecordStanding::Unavailable { removed_folder } => {
+                    format!("unavailable (removed folder: {removed_folder})")
+                }
+                RecordStanding::Obsolete(why) => format!("history: {why:?}"),
+            };
+            *counts.entry(label).or_default() += 1;
+        }
+        println!(
+            "{}",
+            serde_json::json!({
+                "kind": "standings",
+                "call": call,
+                "records": archives.len(),
+                "load_seconds": loaded.as_secs_f64(),
+                "seconds": seconds,
+                "folder_looks": record_standing::folder_looks_taken() - looks_before,
+                "counts": counts,
             })
         );
     }

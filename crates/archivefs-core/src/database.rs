@@ -192,7 +192,9 @@ pub use collection_records::{CollectionRecordRow, CollectionSourceFolder};
 pub(crate) mod combine_records;
 mod duplicate_files_reads;
 mod folder_cleanup_reads;
-pub use duplicate_files_reads::{NumberedName, PresentFile};
+pub use duplicate_files_reads::{
+    NumberedName, PresentFile, SameContentsGroup, VerifiedContents, group_same_game_contents,
+};
 pub(crate) mod forget_missing;
 pub(crate) mod platform_corrections;
 pub use platform_corrections::{
