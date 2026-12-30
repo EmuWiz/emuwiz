@@ -1215,7 +1215,7 @@ mod tests {
             "Gradius (1987)(Konami)(JP)(Rev 1)(Side A)"
         );
         // A list of countries is countries, not languages.
-        let index_lists = index(&[
+        let index_lists = self::index(&[
             "Gradius (1987)(Konami)(Japan)",
             "Gradius (1987)(Konami)(Europe)",
         ]);
@@ -1228,7 +1228,7 @@ mod tests {
         assert_eq!(lists[0].entry_name, "Gradius (1987)(Konami)(Europe)");
         // A shared language never hides another country, a shared disk
         // never hides another side, and one naming style matches another.
-        let index_mixed = index(&[
+        let index_mixed = self::index(&[
             "Gradius (1987)(Konami)(USA)(En)",
             "Gradius (1987)(Konami)(Disk 1 of 2)(Side B)",
             "Gradius (1987)(Konami)(JP)(Disk 1 of 2)(Side A)",
@@ -1249,7 +1249,7 @@ mod tests {
             "Gradius (1987)(Konami)(JP)(Disk 1 of 2)(Side A)"
         );
         // Languages beside the same region are no contradiction.
-        let index_eu = index(&["Gradius (1987)(Konami)(Europe)"]);
+        let index_eu = self::index(&["Gradius (1987)(Konami)(Europe)"]);
         assert_eq!(
             suggest(
                 "Gradius (1987)(Konami)(Europe)(En,Fr,De).zip",
