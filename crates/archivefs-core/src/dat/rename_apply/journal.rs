@@ -538,8 +538,27 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// The journal's `state`, read without building the rest of the document.
+/// `None` when the bytes are not an object with a state this build knows.
+fn state_only(bytes: &[u8]) -> Option<TransactionState> {
+    #[derive(serde::Deserialize)]
+    struct OnlyState {
+        state: TransactionState,
+    }
+    serde_json::from_slice::<OnlyState>(bytes)
+        .ok()
+        .map(|only| only.state)
+}
+
 fn check_finalise_transition(path: &Path, next: &RenameTransaction) -> Result<(), ArchiveFsError> {
-    let old = match read_regular_journal(path) {
+    let read = read_regular_journal(path);
+    // Fast path: only the "state" member is built; the rest of the (many MB)
+    // journal is scanned past, not turned into a value tree. Anything this
+    // does not parse as an object with a readable state takes the full path
+    // below, exactly as before.
+    let fast = read.as_ref().ok().and_then(|bytes| state_only(bytes));
+    let old = match read {
+        Ok(_) if fast.is_some() => fast,
         Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
             Ok(value) => match serde_json::from_value::<TransactionState>(value["state"].clone()) {
                 Ok(state) => Some(state),
