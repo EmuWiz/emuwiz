@@ -215,6 +215,9 @@ fn decide(
     };
     for n in 1..=MOST_NUMBERS {
         let name = format!("{stem} ({n}){extension}");
+        if name == own {
+            return Resolution::AlreadyNumbered;
+        }
         if free(&name) {
             return Resolution::Numbered {
                 name,
@@ -380,10 +383,12 @@ mod tests {
             ),
             Resolution::AlreadyNumbered
         );
-        // Without EmuWiz's own record the look of a name decides nothing.
+        // Without EmuWiz's own record the look of a name decides nothing: a
+        // game that is some other title is numbered past the "(1)" that exists.
+        std::fs::write(dir.path().join("Other.nes"), "o").unwrap();
         let Resolution::Numbered { name, .. } = resolve(
             dir.path(),
-            "Game (1).nes",
+            "Other.nes",
             "Game.nes",
             NamePolicy::KeepBoth,
             None,
@@ -392,6 +397,18 @@ mod tests {
             panic!()
         };
         assert_eq!(name, "Game (2).nes");
+        // The game that already has the number's name keeps it, record or not.
+        assert_eq!(
+            resolve(
+                dir.path(),
+                "Game (1).nes",
+                "Game.nes",
+                NamePolicy::KeepBoth,
+                None,
+                &none
+            ),
+            Resolution::AlreadyNumbered
+        );
     }
 
     #[test]
