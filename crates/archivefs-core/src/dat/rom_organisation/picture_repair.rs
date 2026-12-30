@@ -2,9 +2,10 @@
 //! person has approved it: there is one planner, so the preview shows what
 //! the repair does.
 //!
-//! Nothing is overwritten and no content is lost. The one file that is taken
-//! away is a shared original that must give up its name, and only once an
-//! identical copy of it is in place for every game it belonged to. The whole
+//! Nothing is overwritten and nothing is deleted. A redundant original (one
+//! that must give up its name, or a duplicate) is moved into EmuWiz's
+//! quarantine folder, and only once an identical copy is in place under the
+//! correct name. Disposing of quarantined files is a separate, approved step. The whole
 //! plan is saved before the first change, with each file's checksum, so a
 //! repair that was cut short carries on from what is on disk, running it
 //! again does nothing, and Undo puts every file back. Rename journals are
@@ -26,7 +27,8 @@ pub enum StepKind {
     Copy,
     /// Renames `from` to `to`, in the same folder.
     Move,
-    /// Takes `from` away; `to` is one of the identical copies made of it.
+    /// Moves the redundant original `from` into quarantine; `to` is a verified
+    /// identical copy under its correct name.
     GiveWay,
 }
 
@@ -37,6 +39,9 @@ pub struct Step {
     pub to: PathBuf,
     /// Of the file as it was planned.
     pub sha256: String,
+    /// Where a redundant original is kept.
+    #[serde(default)]
+    pub quarantine: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +84,12 @@ fn there(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok()
 }
 
+/// The quarantine place of a picture or manual: directly beneath the folder
+/// that holds its media folder. `None` when it has no such folder or name.
+fn kept_at(from: &Path, sha256: &str) -> Option<PathBuf> {
+    crate::repair::quarantine::quarantine_path(from.parent()?.parent()?, sha256, from).ok()
+}
+
 /// The steps for `listing`, in the order they can be made.
 #[must_use]
 pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
@@ -92,6 +103,7 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
             from: from.to_path_buf(),
             to,
             sha256,
+            quarantine: None,
         })
     };
     // Copies first, while every original is where it was.
@@ -134,6 +146,7 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
                 kind: StepKind::GiveWay,
                 from: line.from.clone(),
                 to,
+                quarantine: kept_at(&line.from, &sha256),
                 sha256,
             });
         }
@@ -158,6 +171,7 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
                     from: at.clone(),
                     to: to.clone(),
                     sha256,
+                    quarantine: None,
                 });
                 taken.insert(to.clone());
                 freed.insert(at.clone());
@@ -198,6 +212,7 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
                 from: at,
                 to: original.clone(),
                 sha256,
+                quarantine: None,
             });
         }
         plan.conflicts.push((original, to));
@@ -210,8 +225,12 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
                 || plan.steps.iter().any(|made| &made.to == to)
                 || checksum(to).is_some_and(|sum| Some(sum) == checksum(&line.from)))
         {
-            plan.steps
-                .extend(step(StepKind::GiveWay, &line.from, to.clone()));
+            plan.steps.extend(
+                step(StepKind::GiveWay, &line.from, to.clone()).map(|mut gives| {
+                    gives.quarantine = kept_at(&gives.from, &gives.sha256);
+                    gives
+                }),
+            );
         }
     }
     plan.alternatives.clone_from(&listing.alternatives);
@@ -300,7 +319,10 @@ fn carry_out(plan: &RepairPlan) -> RepairReport {
     let done = |number: usize| {
         let step = &plan.steps[number];
         let has = |path: &Path| checksum(path).as_deref() == Some(step.sha256.as_str());
-        has(&step.to) && (step.kind != StepKind::GiveWay || !has(&step.from))
+        match step.kind {
+            StepKind::GiveWay => step.quarantine.as_deref().is_some_and(has),
+            _ => has(&step.to),
+        }
     };
     // Everything up to the last step found done was done, also where a later
     // one has since moved the file on.
@@ -319,7 +341,7 @@ fn carry_out(plan: &RepairPlan) -> RepairReport {
         }
         let result = match step.kind {
             StepKind::GiveWay if checksum(&step.to).as_deref() == Some(step.sha256.as_str()) => {
-                std::fs::remove_file(&step.from).map_err(|error| error.to_string())
+                quarantine(step)
             }
             StepKind::GiveWay => Err("its copy is not in place; it stays".to_string()),
             StepKind::Copy if !there(&step.to) => {
@@ -336,6 +358,51 @@ fn carry_out(plan: &RepairPlan) -> RepairReport {
         }
     }
     report
+}
+
+/// Moves a redundant original into its quarantine place, never over a file
+/// there and never through a link.
+fn quarantine(step: &Step) -> Result<(), String> {
+    let Some(kept) = &step.quarantine else {
+        return Err("it has no quarantine place; it stays".to_string());
+    };
+    let folders: Vec<&Path> = kept.ancestors().skip(1).take(2).collect();
+    for folder in folders.into_iter().rev() {
+        match std::fs::create_dir(folder) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.to_string()),
+        }
+        if !std::fs::symlink_metadata(folder).is_ok_and(|meta| meta.is_dir()) {
+            return Err("the quarantine folder is not a plain folder; it stays".to_string());
+        }
+    }
+    rename_noreplace(&step.from, kept).map_err(|error| error.to_string())
+}
+
+/// Every alternative picture a repair has kept: (the name, the file beside
+/// it), from the saved repairs, for the artwork page to list and offer.
+#[must_use]
+pub fn alternatives_of(journal_dir: &Path) -> Vec<(PathBuf, PathBuf)> {
+    let folder = super::playlist_follow::record_folder(journal_dir);
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(PathBuf, PathBuf)> = entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|x| x == "picture-repair")
+        })
+        .filter_map(|entry| serde_json::from_slice(&std::fs::read(entry.path()).ok()?).ok())
+        .flat_map(|plan: RepairPlan| plan.alternatives)
+        .filter(|(_, beside)| there(beside))
+        .collect();
+    found.sort();
+    found.dedup();
+    found
 }
 
 /// Repairs the pictures and manuals of the rename `operation`. The first call
@@ -368,6 +435,24 @@ pub fn undo(journal_dir: &Path, operation: &str) -> Result<RepairReport, String>
     let mut report = RepairReport::default();
     for step in plan.steps.iter().rev() {
         let has = |path: &Path| checksum(path).as_deref() == Some(step.sha256.as_str());
+        if step.kind == StepKind::GiveWay {
+            let kept = step.quarantine.as_deref();
+            match kept {
+                Some(kept) if has(kept) && !there(&step.from) => {
+                    match rename_noreplace(kept, &step.from) {
+                        Ok(()) => report.made += 1,
+                        Err(why) => report.failed.push((kept.into(), why.to_string())),
+                    }
+                }
+                // Never moved.
+                _ if has(&step.from) => {}
+                _ => {
+                    let why = "it could not be taken back from quarantine";
+                    report.failed.push((step.from.clone(), why.to_string()));
+                }
+            }
+            continue;
+        }
         if !has(&step.to) {
             // Never made, or a copy since changed (it stays). A moved or
             // taken file that is at neither place did not come back.
@@ -378,8 +463,7 @@ pub fn undo(journal_dir: &Path, operation: &str) -> Result<RepairReport, String>
             continue;
         }
         let result = match step.kind {
-            StepKind::GiveWay if there(&step.from) => continue,
-            StepKind::GiveWay => copy_new(&step.to, &step.from).map_err(|error| error.to_string()),
+            StepKind::GiveWay => continue,
             StepKind::Copy => std::fs::remove_file(&step.to).map_err(|error| error.to_string()),
             StepKind::Move => {
                 rename_noreplace(&step.to, &step.from).map_err(|error| error.to_string())

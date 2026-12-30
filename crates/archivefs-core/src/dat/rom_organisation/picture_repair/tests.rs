@@ -119,27 +119,33 @@ fn a_different_file_in_the_way_keeps_both() {
 }
 
 #[test]
-fn a_duplicate_goes_only_once_its_twin_has_the_name_and_undo_brings_it_back() {
+fn a_duplicate_goes_to_quarantine_only_once_its_twin_has_the_name_and_undo_returns_it() {
     let dir = tempfile::tempdir().unwrap();
-    let first = write(dir.path(), "a (swapping).png", "same");
-    let second = write(dir.path(), "b (swapping).png", "same");
-    let before = files(dir.path());
-    let name = dir.path().join("x.png");
+    let covers = dir.path().join("covers");
+    std::fs::create_dir(&covers).unwrap();
+    let first = write(&covers, "a (swapping).png", "same");
+    let second = write(&covers, "b (swapping).png", "same");
+    let before = files(&covers);
+    let name = covers.join("x.png");
     let listing = PictureListing {
         lines: vec![line(Action::Duplicate, &second, Some(name.clone()))],
         moves: vec![(first, name)],
         ..PictureListing::default()
     };
     let journal = tempfile::tempdir().unwrap();
-    save(journal.path(), &steps_of("twin", &listing)).unwrap();
+    let plan = steps_of("twin", &listing);
+    let kept = plan.steps[1].quarantine.clone().unwrap();
+    assert!(kept.starts_with(dir.path().join(".emuwiz-quarantine")));
+    save(journal.path(), &plan).unwrap();
     let done = repair(journal.path(), "twin").unwrap();
     assert_eq!((done.made, done.failed.len()), (2, 0), "{done:?}");
-    assert_eq!(
-        files(dir.path()),
-        [("x.png".to_string(), "same".to_string())]
-    );
-    undo(journal.path(), "twin").unwrap();
-    assert_eq!(files(dir.path()), before);
+    assert_eq!(files(&covers), [("x.png".to_string(), "same".to_string())]);
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "same");
+    let again = repair(journal.path(), "twin").unwrap();
+    assert_eq!((again.made, again.failed.len()), (0, 0), "{again:?}");
+    let back = undo(journal.path(), "twin").unwrap();
+    assert_eq!(back.failed.len(), 0, "{back:?}");
+    assert_eq!(files(&covers), before);
 }
 
 #[test]

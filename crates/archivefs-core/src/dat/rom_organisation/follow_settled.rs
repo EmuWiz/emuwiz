@@ -14,7 +14,8 @@ pub struct Settled {
     pub repair_operation: String,
     pub created: Vec<PathBuf>,
     pub moved: Vec<(PathBuf, PathBuf)>,
-    pub removed: Vec<PathBuf>,
+    /// (original, where it is kept, the identical copy under its correct name)
+    pub quarantined: Vec<(PathBuf, PathBuf, PathBuf)>,
     /// (the name, the different picture kept beside it)
     pub alternatives: Vec<(PathBuf, PathBuf)>,
     /// Kept both: the file that stayed, and the name it could not take.
@@ -62,7 +63,11 @@ pub(super) fn settle(journal_dir: &Path, plan: &RepairPlan) -> Result<usize, Str
         match step.kind {
             StepKind::Copy => record.created.push(step.to.clone()),
             StepKind::Move => record.moved.push((step.from.clone(), step.to.clone())),
-            StepKind::GiveWay => record.removed.push(step.from.clone()),
+            StepKind::GiveWay => record.quarantined.extend(
+                step.quarantine
+                    .clone()
+                    .map(|kept| (step.from.clone(), kept, step.to.clone())),
+            ),
         }
     }
     let text = serde_json::to_vec(&record).map_err(|error| error.to_string())?;

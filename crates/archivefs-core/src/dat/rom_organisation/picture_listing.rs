@@ -283,10 +283,10 @@ pub fn list_pictures(journal_dir: &Path, operation: &str) -> PictureListing {
                         // game's new name, never over a different file; the
                         // original goes only when nothing carries its stem.
                         let mut every_place_made = true;
-                        for (_, to) in &owners {
-                            let Some(new_stem) = stem(to) else {
-                                continue;
-                            };
+                        // A parked picture also goes back to the name a game
+                        // outside the rename still has.
+                        let stays = (at_temporary && outsiders > 0).then(|| old_stem.clone());
+                        for new_stem in owners.iter().filter_map(|(_, to)| stem(to)).chain(stays) {
                             let want = named(&media, &new_stem, kind);
                             if want == at {
                                 continue;
@@ -415,7 +415,33 @@ pub fn list_pictures(journal_dir: &Path, operation: &str) -> PictureListing {
     }
     out.moves.retain(|one| !blocked.contains(one));
     keep_both(&mut out);
+    retire_parked(&mut out);
     out
+}
+
+/// A shared picture under a temporary name belongs to no game by that name:
+/// once every place it is wanted has its own copy, the original goes into
+/// quarantine instead of staying parked for ever.
+fn retire_parked(out: &mut PictureListing) {
+    let mut served: BTreeMap<PathBuf, bool> = BTreeMap::new();
+    for line in &out.lines {
+        if line.action == Action::Retain {
+            continue;
+        }
+        let copied = matches!(
+            line.action,
+            Action::Copy | Action::AlternativeCopy | Action::Reuse
+        );
+        *served.entry(line.from.clone()).or_insert(true) &= copied;
+    }
+    for line in &mut out.lines {
+        let parked =
+            stem(&line.from).is_some_and(|stem| stem.to_string_lossy().contains(" (swapping"));
+        if line.action == Action::Retain && parked && served.get(&line.from) == Some(&true) {
+            line.action = Action::GiveWay;
+            line.evidence = Evidence::Proven;
+        }
+    }
 }
 
 /// Every picture refused its name is kept beside it under an alternative one:
@@ -439,7 +465,9 @@ fn keep_both(out: &mut PictureListing) {
                 1 => " (alternative)".to_string(),
                 n => format!(" (alternative {n})"),
             };
-            let mut name = std::ffi::OsString::from(format!("{stem}{marker}."));
+            let mut name = stem.clone();
+            name.push(&marker);
+            name.push(".");
             name.push(kind);
             let beside = to.with_file_name(name);
             let there = std::fs::symlink_metadata(&beside).is_ok();

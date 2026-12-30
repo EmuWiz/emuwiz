@@ -236,13 +236,23 @@ pub fn quarantine_destination(
     proof: &DuplicateContentProof,
     redundant_source: &Path,
 ) -> Result<PathBuf, String> {
+    quarantine_path(trusted_root, &proof.hash, redundant_source)
+}
+
+/// [`quarantine_destination`] for a file whose content hash is already known:
+/// the one place and naming every quarantined file has.
+pub(crate) fn quarantine_path(
+    trusted_root: &Path,
+    content_hash: &str,
+    redundant_source: &Path,
+) -> Result<PathBuf, String> {
     let Some(basename) = redundant_source.file_name().and_then(|name| name.to_str()) else {
         return Err(format!(
             "'{}' has no usable basename",
             redundant_source.display()
         ));
     };
-    let content_bucket = &proof.hash[..proof.hash.len().min(16)];
+    let content_bucket = &content_hash[..content_hash.len().min(16)];
     if !is_safe_basename(content_bucket) {
         return Err("the proof's content hash is not a safe directory name".to_string());
     }

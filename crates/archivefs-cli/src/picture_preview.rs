@@ -2,10 +2,11 @@
 //! which games traded names lie, and where they belong. Read only: it opens
 //! no database, takes no lock and writes, renames and fetches nothing.
 use archivefs_core::dat::rom_organisation::picture_listing::{
-    Action, DEFAULT_PICTURE_RULE, Evidence, list_pictures,
+    Action, DEFAULT_PICTURE_RULE, Evidence, Line, list_pictures,
 };
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub fn run(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
     let (mut journal, mut operation) = (None, None);
@@ -59,6 +60,7 @@ pub fn run(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
         listing.alternatives.len()
     );
     let _ = writeln!(out, "Rule: {}", DEFAULT_PICTURE_RULE);
+    out.push_str(&accounting(&listing.lines));
     for line in &listing.lines {
         let action = match line.action {
             Action::Move => "MOVE",
@@ -66,11 +68,13 @@ pub fn run(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
             Action::Reuse => "REUSE (identical file already there)",
             Action::Conflict => "CONFLICT (different file there: keep both)",
             Action::Retain => "KEEP (another game file still carries this name)",
-            Action::Remove => "REMOVE ORIGINAL (no game file carries this name)",
-            Action::Duplicate => "DUPLICATE (identical picture placed at that name)",
+            Action::Remove => "LEFT (no game file carries this name; the repair keeps it)",
+            Action::Duplicate => {
+                "DUPLICATE (identical picture placed; original to recovery storage)"
+            }
             Action::AlternativeCopy => "COPY AS ALTERNATIVE (a different picture has the name)",
             Action::AlternativeMove => "MOVE AS ALTERNATIVE (a different picture has the name)",
-            Action::GiveWay => "GIVE WAY (identical copies made; the name goes to another game)",
+            Action::GiveWay => "GIVE WAY (identical copies made; original to recovery storage)",
         };
         let evidence = match line.evidence {
             Evidence::Proven => "PROVEN",
@@ -87,4 +91,65 @@ pub fn run(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
         };
     }
     Ok(out)
+}
+
+/// Files, not rows: one picture shared by several games has several rows.
+fn accounting(lines: &[Line]) -> String {
+    let mut actions: BTreeMap<&str, (usize, BTreeSet<&Path>)> = BTreeMap::new();
+    let mut parked: BTreeMap<&Path, BTreeSet<&str>> = BTreeMap::new();
+    let mut retired = BTreeSet::new();
+    for line in lines {
+        let action = match line.action {
+            Action::Move => "move",
+            Action::Copy => "copy",
+            Action::AlternativeMove => "move as alternative",
+            Action::AlternativeCopy => "copy as alternative",
+            Action::Reuse => "reuse identical",
+            Action::Retain => "keep",
+            Action::Remove => "left",
+            Action::Duplicate => "duplicate",
+            Action::GiveWay => "give way",
+            Action::Conflict => "conflict",
+        };
+        let found = actions.entry(action).or_default();
+        found.0 += 1;
+        found.1.insert(&line.from);
+        if matches!(line.action, Action::Duplicate | Action::GiveWay) {
+            retired.insert(line.from.as_path());
+        }
+        if line.from.to_string_lossy().contains(" (swapping") {
+            parked.entry(&line.from).or_default().insert(action);
+        }
+    }
+    let mut out = String::new();
+    for (action, (rows, files)) in actions {
+        let _ = writeln!(out, "  {action}: {} files, {rows} rows", files.len());
+    }
+    let _ = writeln!(
+        out,
+        "{} redundant originals go to recovery storage (.emuwiz-quarantine); none is deleted.",
+        retired.len()
+    );
+    let mut ends: BTreeMap<&str, usize> = BTreeMap::new();
+    for found in parked.values() {
+        let end = [
+            ("move", "take a game's name"),
+            ("move as alternative", "are kept as alternatives"),
+            ("duplicate", "are identical copies, to recovery storage"),
+            (
+                "give way",
+                "are copied to each game, then to recovery storage",
+            ),
+            ("conflict", "are in conflict"),
+        ]
+        .into_iter()
+        .find(|(action, _)| found.contains(action))
+        .map_or("stay under the temporary name", |(_, words)| words);
+        *ends.entry(end).or_default() += 1;
+    }
+    let _ = writeln!(out, "Files under temporary names: {}", parked.len());
+    for (end, count) in ends {
+        let _ = writeln!(out, "  {count} {end}");
+    }
+    out
 }
