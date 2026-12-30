@@ -88,6 +88,7 @@ pub mod catalogue_supersession;
 pub mod cheat_finder;
 pub mod cheat_placement;
 pub mod collection_intelligence;
+pub mod core_bios_setup;
 pub mod custom_emulator;
 /// Daedalus: evidence-driven diagnosis of emulator launch problems.
 pub mod daedalus;
