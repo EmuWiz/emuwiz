@@ -144,9 +144,11 @@ impl CoverageStore {
     /// Changes whenever anything was recorded: counts are read again then.
     pub fn generation(&self) -> Result<u64, String> {
         self.connection
-            .query_row("SELECT value FROM generation", [], |row| row.get(0))
+            .query_row("SELECT value FROM generation", [], |row| {
+                row.get::<_, i64>(0)
+            })
             .optional()
-            .map(Option::unwrap_or_default)
+            .map(|value| value.unwrap_or_default().max(0) as u64)
             .map_err(text)
     }
 
@@ -171,7 +173,7 @@ impl CoverageStore {
                 // total() answers with a real number, also over no rows.
                 let number = |index: usize| row.get::<_, f64>(index).map(|value| value as u64);
                 let mut counts = CoverageCounts {
-                    total: row.get(0)?,
+                    total: row.get::<_, i64>(0)?.max(0) as u64,
                     no_artwork: number(1)?,
                     incomplete: number(2)?,
                     ..CoverageCounts::default()
