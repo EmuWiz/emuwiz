@@ -3443,6 +3443,67 @@ mod tests {
         );
     }
 
+    /// Two games that trade names, each with a cover and a screenshot in the
+    /// folders beside them: the pictures go with their games, and one Undo
+    /// puts games and pictures back (the pictures stayed swapped before).
+    #[test]
+    fn the_artwork_of_games_that_trade_names_follows_and_one_undo_puts_it_back() {
+        use archivefs_core::dat::rom_organisation::name_sources::CandidateName;
+        let (f, games) = fixture(&[("", "alpha.nes"), ("", "beta.nes")]);
+        let nes = f.root.join("nes");
+        for folder in ["covers", "screenshots"] {
+            std::fs::create_dir_all(nes.join(folder)).unwrap();
+            for name in ["alpha", "beta"] {
+                std::fs::write(
+                    nes.join(folder).join(format!("{name}.png")),
+                    format!("{folder} of {name}"),
+                )
+                .unwrap();
+            }
+        }
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "never-matches".into();
+        for (game, stem) in [(&games[0], "beta"), (&games[1], "alpha")] {
+            state.overrides.insert(
+                game.path.clone(),
+                NameSource::Candidate(CandidateName {
+                    stem: stem.into(),
+                    label: "Verified catalogue".into(),
+                    status: CandidateStatus::Applicable,
+                    audited: None,
+                    disc_tracks: Vec::new(),
+                }),
+            );
+        }
+        let listing = |nes: &std::path::Path| {
+            let mut out = std::collections::BTreeMap::new();
+            for folder in ["", "covers", "screenshots"] {
+                for entry in std::fs::read_dir(nes.join(folder)).unwrap().flatten() {
+                    if entry.path().is_file() {
+                        out.insert(
+                            format!("{folder}/{}", entry.file_name().to_string_lossy()),
+                            std::fs::read_to_string(entry.path()).unwrap_or_default(),
+                        );
+                    }
+                }
+            }
+            out
+        };
+        let before = listing(&nes);
+        state.start_preview(games.clone());
+        wait(&mut state);
+        state.start_apply();
+        wait(&mut state);
+        let applied = listing(&nes);
+        assert_ne!(applied, before, "{:?}", state.message);
+        assert_eq!(applied["covers/alpha.png"], "covers of beta");
+        assert_eq!(applied["screenshots/beta.png"], "screenshots of alpha");
+        state.start_undo();
+        wait(&mut state);
+        assert_eq!(listing(&nes), before, "{:?}", state.message);
+    }
+
     /// Undo stopped after the games came back but before the artwork did (the
     /// app closed): pressing Undo again, or the next start, finishes it.
     #[test]
