@@ -470,9 +470,7 @@ fn still_one_copy(
         holders
             .and_then(|holders| holders.get(&pair.old))
             .is_some_and(|held| {
-                held.same.len() == 1
-                    && held.same.contains(&pair.twin)
-                    && !(held.unread && pair.basis == Basis::SameContentsByRomm)
+                held.same.len() == 1 && held.same.contains(&pair.twin) && !held.unread
             })
     };
     Ok(chunk

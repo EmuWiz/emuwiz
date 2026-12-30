@@ -306,8 +306,9 @@ fn romm_checksums_combine_nothing_unless_chosen() {
     use crate::library_cleanup::folders::reconcile_proven_moves_after_scan;
     use crate::library_cleanup::{CleanupGroup, preview_cleanup};
     let mut lib = library();
-    lib.moved_to(&["renamed.zip"]);
-    lib.romm_read(&[("old/game.zip", GAME), ("new/renamed.zip", GAME)]);
+    // The same name, so that the look after a scan meets the pair too.
+    lib.moved_to(&["game.zip"]);
+    lib.romm_read(&[("old/game.zip", GAME), ("new/game.zip", GAME)]);
     let mut list = lib.look().0;
     list.use_romm = false;
     assert_eq!(list.romm_moves(), 1);

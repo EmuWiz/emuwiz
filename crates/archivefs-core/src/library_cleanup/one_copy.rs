@@ -76,7 +76,7 @@ pub(crate) fn holders<'a>(
 
 /// Takes out of `found.clear` every match by contents of which there are
 /// several present files, and returns the old records with such contents. A
-/// match by RomM's checksums alone also goes when another file may be a copy.
+/// match also goes when another file was never read and may be a copy.
 /// `part`: `rows` are not the whole library, which is then read for this.
 pub(crate) fn keep_single_copies(
     db: &Database,
@@ -123,7 +123,8 @@ pub(crate) fn keep_single_copies(
         .map(|(id, _)| *id)
         .collect();
     let may_be_several = |m: &relocation::Match| {
-        m.basis == Basis::SameContentsByRomm && held.get(&m.old).is_some_and(|held| held.unread)
+        matches!(m.basis, Basis::SameChecksum | Basis::SameContentsByRomm)
+            && held.get(&m.old).is_some_and(|held| held.unread)
     };
     let (out, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut found.clear)
         .into_iter()

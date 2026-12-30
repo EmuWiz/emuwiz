@@ -472,3 +472,25 @@ fn combining_a_moved_game_keeps_the_title_the_person_gave_it_and_undo_restores_b
     assert_eq!(title_of(&db, other), "Old Other");
     assert_eq!(title_of(&db, other_twin), "New Other");
 }
+
+/// A present file of that size with no checksum may be a second copy.
+#[test]
+fn a_file_of_the_same_size_without_a_checksum_leaves_the_pairs_by_contents_alone() {
+    let (_dir, mut db, mut pairs, _path) = moved_library();
+    for (n, pair) in pairs.iter_mut().enumerate().skip(1) {
+        pair.basis = Basis::SameChecksum;
+        for id in [pair.old, pair.twin] {
+            db.connection
+                .execute(
+                    "UPDATE archives SET archive_hash=?2 WHERE id=?1",
+                    rusqlite::params![id, n.to_string().repeat(64)],
+                )
+                .unwrap();
+        }
+    }
+    let cancel = AtomicBool::new(false);
+    let result = db
+        .combine_records(&pairs, Path::new("b"), &mut |_, _| {}, &cancel)
+        .unwrap();
+    assert_eq!((result.combined, result.changed), (1, 2));
+}

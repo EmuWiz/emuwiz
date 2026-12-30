@@ -1050,7 +1050,9 @@ pub fn clean_up_folders(
 
 /// "Clean Up Everything": one run over the whole of `list`
 /// ([`FolderList::everything`] counts it). Proven moves are combined, the old
-/// records that hold nothing are retired for the folders in `old`
+/// records that hold nothing are retired for the folders in `old`: those the
+/// person ticked, which for a folder whose drive was never recorded is their
+/// word that no drive is missing
 /// ([`EmptyRecords`] says which qualify) and, with `empty_folders`, the empty
 /// folders games left are removed. Moves only RomM's checksums show are
 /// combined when the person chose that ([`FolderList::use_romm`]). A match by name, size and date is never a
