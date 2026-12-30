@@ -385,6 +385,7 @@ fn existing_destination_is_a_conflict() {
 
 #[test]
 fn case_only_destination_is_a_conflict() {
+    let _insensitive = crate::dat::rename_apply::preflight::ForcedCase::insensitive();
     let dir = tempfile::tempdir().unwrap();
     let master = dir.path().join("roms");
     let source = dir.path().join("library");
