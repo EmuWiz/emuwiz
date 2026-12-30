@@ -405,57 +405,74 @@ pub fn list_pictures(journal_dir: &Path, operation: &str) -> PictureListing {
 /// title), a proven claim beats one taken from a file name; equal claims are
 /// all conflicts, for the person to choose.
 fn one_claim_each(out: &mut PictureListing) {
+    let claiming = |action| matches!(action, Action::Move | Action::Copy);
     let mut seen = BTreeSet::new();
     out.lines.retain(|line| {
-        line.action != Action::Move || seen.insert((line.from.clone(), line.to.clone()))
+        !claiming(line.action)
+            || seen.insert((
+                line.action == Action::Move,
+                line.from.clone(),
+                line.to.clone(),
+            ))
     });
-    let mut claims: BTreeMap<PathBuf, Vec<(PathBuf, bool)>> = BTreeMap::new();
+    // (from, proven, is a move)
+    let mut claims: BTreeMap<PathBuf, Vec<(PathBuf, bool, bool)>> = BTreeMap::new();
     for line in &out.lines {
-        if let (Action::Move, Some(to)) = (line.action, &line.to) {
-            claims
-                .entry(to.clone())
-                .or_default()
-                .push((line.from.clone(), line.evidence == Evidence::Proven));
+        if let (true, Some(to)) = (claiming(line.action), &line.to) {
+            claims.entry(to.clone()).or_default().push((
+                line.from.clone(),
+                line.evidence == Evidence::Proven,
+                line.action == Action::Move,
+            ));
         }
     }
     // For a name all of whose claimants hold the same bytes, the one placed.
-    let mut placed: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    let mut placed: BTreeMap<PathBuf, (PathBuf, bool)> = BTreeMap::new();
     for (to, all) in claims.iter().filter(|(_, all)| all.len() > 1) {
-        if all[1..].iter().all(|(from, _)| same_bytes(&all[0].0, from)) {
+        if all[1..]
+            .iter()
+            .all(|(from, ..)| same_bytes(&all[0].0, from))
+        {
             out.contested_identical += 1;
-            let first = all.iter().find(|(_, proven)| *proven).unwrap_or(&all[0]);
-            placed.insert(to.clone(), first.0.clone());
+            // A proven move first: it clears the file it comes from.
+            let first = all
+                .iter()
+                .min_by_key(|(_, proven, moves)| (!proven, !moves))
+                .unwrap_or(&all[0]);
+            placed.insert(to.clone(), (first.0.clone(), first.2));
         } else {
             out.contested_different += 1;
         }
     }
     let mut refused = BTreeSet::new();
     for line in &mut out.lines {
-        let (Action::Move, Some(to)) = (line.action, &line.to) else {
+        let (true, Some(to)) = (claiming(line.action), &line.to) else {
             continue;
         };
+        let moving = line.action == Action::Move;
         let all = &claims[to];
         let proven = line.evidence == Evidence::Proven;
         let refuse = match placed.get(to) {
-            Some(winner) => {
-                if winner != &line.from {
-                    line.action = if proven {
+            Some((winner, winner_moves)) => {
+                let lost = winner != &line.from || *winner_moves != moving;
+                if lost {
+                    line.action = if proven && moving {
                         Action::Duplicate
                     } else {
                         Action::Reuse
                     };
                 }
-                winner != &line.from
+                lost
             }
             None => {
-                let lone = proven && all.iter().filter(|(_, p)| *p).count() == 1;
+                let lone = proven && all.iter().filter(|(_, p, _)| *p).count() == 1;
                 if all.len() > 1 && !lone {
                     line.action = Action::Conflict;
                 }
                 all.len() > 1 && !lone
             }
         };
-        if refuse {
+        if refuse && moving {
             refused.insert((line.from.clone(), to.clone()));
         }
     }
@@ -529,5 +546,21 @@ mod claim_tests {
         assert_eq!((out.contested_identical, out.contested_different), (1, 0));
         assert_eq!(out.moves.len(), 1);
         assert_eq!(out.lines[1].action, Action::Duplicate);
+    }
+
+    #[test]
+    fn two_different_copies_wanting_one_name_are_both_left_to_the_person() {
+        let mut out = PictureListing::default();
+        for from in ["a", "b"] {
+            out.lines.push(Line {
+                action: Action::Copy,
+                from: from.into(),
+                to: Some("x".into()),
+                evidence: Evidence::Inferred,
+            });
+        }
+        one_claim_each(&mut out);
+        assert!(out.lines.iter().all(|line| line.action == Action::Conflict));
+        assert_eq!(out.contested_different, 1);
     }
 }

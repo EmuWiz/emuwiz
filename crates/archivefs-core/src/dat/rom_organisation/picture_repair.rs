@@ -117,7 +117,12 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
         let kept = listing.lines.iter().find_map(|other| {
             let to = other.to.as_ref()?;
             let copied = other.action == Action::Copy
-                || (other.action == Action::Reuse && checksum(to).as_ref() == Some(&sha256));
+                || (other.action == Action::Reuse
+                    && (checksum(to).as_ref() == Some(&sha256)
+                        || plan
+                            .steps
+                            .iter()
+                            .any(|made| &made.to == to && made.sha256 == sha256)));
             (other.from == line.from && copied).then(|| to.clone())
         });
         if let Some(to) = kept {
@@ -198,7 +203,7 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
     for line in &listing.lines {
         if line.action == Action::Duplicate
             && let Some(to) = &line.to
-            && taken.contains(to)
+            && (taken.contains(to) || plan.steps.iter().any(|made| &made.to == to))
         {
             plan.steps
                 .extend(step(StepKind::GiveWay, &line.from, to.clone()));
