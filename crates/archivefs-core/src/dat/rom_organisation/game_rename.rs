@@ -5631,8 +5631,7 @@ pub(crate) fn other_library_stems(
     source: &Path,
     stem: &str,
 ) -> Result<Vec<(PathBuf, String)>, String> {
-    Ok(database
-        .present_archive_paths_named_after(stem)
+    Ok(super::run_cache::present_paths_named_after(database, stem)
         .map_err(|error| format!("could not read the library: {error}"))?
         .into_iter()
         .filter(|path| path != source)
