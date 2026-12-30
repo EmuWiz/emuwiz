@@ -1,3 +1,4 @@
+use super::super::picture_listing::Approved;
 use super::super::picture_listing::Line;
 use super::*;
 
@@ -55,12 +56,7 @@ fn a_parked_picture_takes_the_name_a_shared_one_gives_up_and_undo_returns_it_all
     let journal = dir.path().join("journal");
     let plan = steps_of("one", &listing);
     save(&journal, &plan).unwrap();
-    let first = repair(
-        &journal,
-        "one",
-        &super::super::picture_listing::Approved::none(),
-    )
-    .unwrap();
+    let first = repair(&journal, "one", &Approved::none()).unwrap();
     assert_eq!((first.made, first.failed.len()), (4, 0), "{first:?}");
     let expected = [
         ("A.png", "shared picture"),
@@ -69,13 +65,8 @@ fn a_parked_picture_takes_the_name_a_shared_one_gives_up_and_undo_returns_it_all
     ]
     .map(|(name, bytes)| (name.to_string(), bytes.to_string()));
     assert_eq!(files(&covers), expected);
-    let again = repair(
-        &journal,
-        "one",
-        &super::super::picture_listing::Approved::none(),
-    )
-    .unwrap();
-    assert_eq!((again.made, again.already), (0, 4), "{again:?}");
+    let again = repair(&journal, "one", &Approved::none()).unwrap();
+    assert_eq!((again.made, again.already), (0, 0), "{again:?}");
     assert_eq!(files(&covers), expected);
     let back = undo(&journal, "one").unwrap();
     assert_eq!((back.made, back.failed.len()), (4, 0), "{back:?}");
@@ -100,12 +91,7 @@ fn a_repair_cut_short_anywhere_finishes_and_a_ring_of_names_is_followed() {
         for step in &plan.steps[..cut] {
             rename_noreplace(&step.from, &step.to).unwrap();
         }
-        let report = repair(
-            &journal,
-            "ring",
-            &super::super::picture_listing::Approved::none(),
-        )
-        .unwrap();
+        let report = repair(&journal, "ring", &Approved::none()).unwrap();
         assert_eq!((report.made, report.failed.len()), (3 - cut, 0), "{cut}");
         assert_eq!(
             std::fs::read_to_string(dir.path().join("one.png")).unwrap(),
@@ -152,21 +138,11 @@ fn a_duplicate_goes_to_quarantine_only_once_its_twin_has_the_name_and_undo_retur
     let kept = plan.steps[1].quarantine.clone().unwrap();
     assert!(kept.starts_with(dir.path().join(".emuwiz-quarantine")));
     save(journal.path(), &plan).unwrap();
-    let done = repair(
-        journal.path(),
-        "twin",
-        &super::super::picture_listing::Approved::none(),
-    )
-    .unwrap();
+    let done = repair(journal.path(), "twin", &Approved::none()).unwrap();
     assert_eq!((done.made, done.failed.len()), (2, 0), "{done:?}");
     assert_eq!(files(&covers), [("x.png".to_string(), "same".to_string())]);
     assert_eq!(std::fs::read_to_string(&kept).unwrap(), "same");
-    let again = repair(
-        journal.path(),
-        "twin",
-        &super::super::picture_listing::Approved::none(),
-    )
-    .unwrap();
+    let again = repair(journal.path(), "twin", &Approved::none()).unwrap();
     assert_eq!((again.made, again.failed.len()), (0, 0), "{again:?}");
     let back = undo(journal.path(), "twin").unwrap();
     assert_eq!(back.failed.len(), 0, "{back:?}");
@@ -183,14 +159,41 @@ fn undo_says_when_a_moved_picture_did_not_come_back() {
     };
     let journal = tempfile::tempdir().unwrap();
     save(journal.path(), &steps_of("changed", &listing)).unwrap();
-    repair(
-        journal.path(),
-        "changed",
-        &super::super::picture_listing::Approved::none(),
-    )
-    .unwrap();
+    repair(journal.path(), "changed", &Approved::none()).unwrap();
     write(dir.path(), "x.png", "edited since");
     let back = undo(journal.path(), "changed").unwrap();
     assert_eq!((back.made, back.failed.len()), (0, 1), "{back:?}");
     assert!(saved_plan(journal.path(), "changed").unwrap().is_some());
+}
+
+#[test]
+fn a_second_repair_has_its_own_undo_and_an_unchanged_one_does_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let covers = dir.path().join("covers");
+    std::fs::create_dir(&covers).unwrap();
+    let journal = dir.path().join("journal");
+    let moving = |from: &str, to: &str| PictureListing {
+        moves: vec![(covers.join(from), covers.join(to))],
+        ..PictureListing::default()
+    };
+    let names = || {
+        files(&covers)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>()
+    };
+    write(&covers, "a.png", "a");
+    write(&covers, "b.png", "b");
+    for (from, to) in [("a.png", "x.png"), ("b.png", "y.png")] {
+        save(&journal, &steps_of("two", &moving(from, to))).unwrap();
+        let done = repair(&journal, "two", &Approved::none()).unwrap();
+        assert_eq!((done.made, done.failed.len()), (1, 0), "{done:?}");
+    }
+    assert_eq!(rounds(&journal, "two").unwrap().len(), 2);
+    let again = repair(&journal, "two", &Approved::All).unwrap();
+    assert_eq!((again.made, again.already), (0, 0), "{again:?}");
+    assert_eq!(rounds(&journal, "two").unwrap().len(), 2);
+    assert_eq!(undo(&journal, "two").unwrap().made, 1);
+    assert_eq!(names(), ["b.png", "x.png"]);
+    assert_eq!(placed(&journal, "two"), [covers.join("x.png")].into());
 }

@@ -238,6 +238,7 @@ pub fn list_pictures_approving(
     };
     let mut out = PictureListing::default();
     let mut done: BTreeSet<PathBuf> = BTreeSet::new();
+    let repaired = super::picture_repair::placed(journal_dir, operation);
     // Shared originals only the renamed games had, every copy of them made.
     let mut given_up: BTreeSet<PathBuf> = BTreeSet::new();
     // Each folder is listed once and its pictures indexed by name; the games
@@ -295,6 +296,10 @@ pub fn list_pictures_approving(
                         continue;
                     }
                     if !done.insert(at.clone()) {
+                        continue;
+                    }
+                    if repaired.contains(&at) {
+                        out.in_place += 1;
                         continue;
                     }
                     let owners: Vec<&(&PathBuf, &PathBuf)> = owners_of

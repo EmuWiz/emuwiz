@@ -204,7 +204,18 @@ pub fn repair(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
         (None, true) => picture_repair::take_back(&journal, &operation)?,
         _ => return Err(format!("Nothing was run.\n{USAGE}").into()),
     };
-    let mut out = format!(
+    let left = picture_repair::rounds(&journal, &operation)?.len();
+    let mut out = if report.made == 0 && report.already == 0 && report.failed.is_empty() {
+        "Nothing new to do; nothing was changed.\n".to_string()
+    } else {
+        String::new()
+    };
+    let _ = writeln!(
+        out,
+        "Undo takes back the latest repair only; {left} repair(s) are recorded."
+    );
+    let _ = write!(
+        out,
         "{} changes made, {} already done, {} failed, {} conflicts kept both.\n",
         report.made,
         report.already,

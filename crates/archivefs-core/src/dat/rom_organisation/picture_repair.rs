@@ -54,6 +54,9 @@ pub struct RepairPlan {
     /// (the name, the different picture kept beside it): for a later choice.
     #[serde(default)]
     pub alternatives: Vec<(PathBuf, PathBuf)>,
+    /// Every step was made: a later repair plans afresh.
+    #[serde(default)]
+    pub finished: bool,
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -251,35 +254,81 @@ fn saved_at(journal_dir: &Path, operation: &str) -> Result<PathBuf, String> {
     Ok(folder.join(format!("{operation}.picture-repair")))
 }
 
-/// The saved repair of `operation`, when one was started.
-pub fn saved_plan(journal_dir: &Path, operation: &str) -> Result<Option<RepairPlan>, String> {
+/// The repairs of `operation`, the latest last.
+pub fn rounds(journal_dir: &Path, operation: &str) -> Result<Vec<RepairPlan>, String> {
     // No repair can be saved under a name that is not a rename's.
     let Ok(path) = saved_at(journal_dir, operation) else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     match std::fs::read(path) {
         Ok(text) => serde_json::from_slice(&text)
-            .map(Some)
             .map_err(|error| format!("The saved repair could not be read: {error}")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(error) => Err(format!("The saved repair could not be read: {error}")),
     }
 }
 
+/// The latest repair of `operation`, when one was started.
+pub fn saved_plan(journal_dir: &Path, operation: &str) -> Result<Option<RepairPlan>, String> {
+    Ok(rounds(journal_dir, operation)?.pop())
+}
+
+/// Saves `plan` as the latest repair: in place of an unfinished one, else as a
+/// further one.
 fn save(journal_dir: &Path, plan: &RepairPlan) -> Result<(), String> {
-    let path = saved_at(journal_dir, &plan.operation)?;
+    let mut all = rounds(journal_dir, &plan.operation)?;
+    if all.last().is_some_and(|last| !last.finished) {
+        all.pop();
+    }
+    all.push(plan.clone());
+    write_rounds(journal_dir, &plan.operation, &all)
+}
+
+fn write_rounds(journal_dir: &Path, operation: &str, all: &[RepairPlan]) -> Result<(), String> {
+    let path = saved_at(journal_dir, operation)?;
     let fail = |error: std::io::Error| format!("The repair could not be saved first: {error}");
     let folder = path.parent().unwrap_or(journal_dir);
     std::fs::create_dir_all(folder).map_err(fail)?;
     let partial = with_suffix(&path, ".partial");
     let mut file = std::fs::File::create(&partial).map_err(fail)?;
-    file.write_all(&serde_json::to_vec(plan).map_err(|error| error.to_string())?)
+    file.write_all(&serde_json::to_vec(all).map_err(|error| error.to_string())?)
         .map_err(fail)?;
     file.sync_all().map_err(fail)?;
     std::fs::rename(&partial, &path).map_err(fail)?;
     std::fs::File::open(folder)
         .and_then(|folder| folder.sync_all())
         .map_err(fail)
+}
+
+/// Where earlier repairs of `operation` left pictures. Those are settled: a
+/// later look never takes one for an old picture of the game whose former name
+/// it now has.
+pub(super) fn placed(journal_dir: &Path, operation: &str) -> BTreeSet<PathBuf> {
+    let mut placed = BTreeSet::new();
+    for step in rounds(journal_dir, operation)
+        .unwrap_or_default()
+        .iter()
+        .flat_map(|plan| &plan.steps)
+    {
+        match step.kind {
+            StepKind::Copy => {
+                placed.insert(step.to.clone());
+            }
+            StepKind::Move => {
+                placed.remove(&step.from);
+                // Stepping aside, and back from there, places nothing.
+                if step.to != with_suffix(&step.from, PASSING)
+                    && step.from != with_suffix(&step.to, PASSING)
+                {
+                    placed.insert(step.to.clone());
+                }
+            }
+            StepKind::GiveWay => {
+                placed.remove(&step.from);
+            }
+        }
+    }
+    placed
 }
 
 fn copy_new(from: &Path, to: &Path) -> std::io::Result<()> {
@@ -397,7 +446,8 @@ pub fn alternatives_of(journal_dir: &Path) -> Vec<(PathBuf, PathBuf)> {
                 .is_some_and(|x| x == "picture-repair")
         })
         .filter_map(|entry| serde_json::from_slice(&std::fs::read(entry.path()).ok()?).ok())
-        .flat_map(|plan: RepairPlan| plan.alternatives)
+        .flat_map(|all: Vec<RepairPlan>| all)
+        .flat_map(|plan| plan.alternatives)
         .filter(|(_, beside)| there(beside))
         .collect();
     found.sort();
@@ -405,29 +455,41 @@ pub fn alternatives_of(journal_dir: &Path) -> Vec<(PathBuf, PathBuf)> {
     found
 }
 
-/// Repairs the pictures and manuals of the rename `operation`. The first call
-/// plans and saves; a later one finishes that same plan and changes nothing
-/// once it is finished.
+fn next_plan(
+    journal_dir: &Path,
+    operation: &str,
+    approved: &Approved,
+) -> Result<RepairPlan, String> {
+    Ok(match saved_plan(journal_dir, operation)? {
+        Some(plan) if !plan.finished => plan,
+        _ => steps_of(
+            operation,
+            &list_pictures_approving(journal_dir, operation, approved),
+        ),
+    })
+}
+
+/// Repairs the pictures and manuals of the rename `operation`: finishes a
+/// repair that was cut short, else does what is still outstanding as a further
+/// repair with its own Undo. With nothing outstanding nothing is changed or
+/// recorded.
 pub fn repair(
     journal_dir: &Path,
     operation: &str,
     approved: &Approved,
 ) -> Result<RepairReport, String> {
-    let plan = match saved_plan(journal_dir, operation)? {
-        Some(plan) => plan,
-        None => {
-            let plan = steps_of(
-                operation,
-                &list_pictures_approving(journal_dir, operation, approved),
-            );
-            if !plan.steps.is_empty() {
-                save(journal_dir, &plan)?;
-            }
-            plan
-        }
-    };
+    let mut plan = next_plan(journal_dir, operation, approved)?;
+    if plan.steps.is_empty() {
+        return Ok(RepairReport {
+            conflicts: plan.conflicts,
+            ..RepairReport::default()
+        });
+    }
+    save(journal_dir, &plan)?;
     let report = carry_out(&plan);
-    if report.failed.is_empty() && !plan.steps.is_empty() {
+    if report.failed.is_empty() {
+        plan.finished = true;
+        save(journal_dir, &plan)?;
         settle::settle(journal_dir, &plan)?;
     }
     Ok(report)
@@ -464,13 +526,7 @@ pub fn preview_fingerprint(
     operation: &str,
     approved: &Approved,
 ) -> Result<String, String> {
-    Ok(fingerprint(&match saved_plan(journal_dir, operation)? {
-        Some(plan) => plan,
-        None => steps_of(
-            operation,
-            &list_pictures_approving(journal_dir, operation, approved),
-        ),
-    }))
+    Ok(fingerprint(&next_plan(journal_dir, operation, approved)?))
 }
 
 /// Whether anything that reads or writes these files is open.
@@ -500,8 +556,7 @@ pub fn apply(
     if preview_fingerprint(journal_dir, operation, approved)? != expected {
         return Err(
             "This is not what the preview showed (the files or the ticked folders have \
-                    changed, or a repair was already made: undo it to choose again). Nothing \
-                    was changed."
+                    changed). Preview again; nothing was changed."
                 .to_string(),
         );
     }
@@ -515,10 +570,12 @@ pub fn take_back(journal_dir: &Path, operation: &str) -> Result<RepairReport, St
     undo(journal_dir, operation)
 }
 
-/// Puts back everything the repair of `operation` made: moved files return to
+/// Takes back the latest repair of `operation`; earlier ones stay until it is
+/// their turn. Puts back everything that repair made: moved files return to
 /// their names, and a copy it made is removed only while it is still that copy.
 pub fn undo(journal_dir: &Path, operation: &str) -> Result<RepairReport, String> {
-    let Some(plan) = saved_plan(journal_dir, operation)? else {
+    let mut all = rounds(journal_dir, operation)?;
+    let Some(plan) = all.pop() else {
         return Ok(RepairReport::default());
     };
     let mut report = RepairReport::default();
@@ -564,10 +621,13 @@ pub fn undo(journal_dir: &Path, operation: &str) -> Result<RepairReport, String>
         }
     }
     if report.failed.is_empty() {
-        settle::unsettle(journal_dir, operation)?;
-        let path = saved_at(journal_dir, operation)?;
-        std::fs::remove_file(&path)
-            .map_err(|error| format!("The saved repair could not be cleared: {error}"))?;
+        if all.is_empty() {
+            settle::unsettle(journal_dir, operation)?;
+            std::fs::remove_file(saved_at(journal_dir, operation)?)
+                .map_err(|error| format!("The saved repair could not be cleared: {error}"))?;
+        } else {
+            write_rounds(journal_dir, operation, &all)?;
+        }
     }
     Ok(report)
 }
