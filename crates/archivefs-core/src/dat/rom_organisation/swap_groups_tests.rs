@@ -588,3 +588,39 @@ fn thousands_of_plain_renames_and_chains_never_get_a_ring_only_real_pairs_do() {
     assert!(found.iter().all(|ring| ring.len() == 2));
     assert_eq!(found.iter().map(Vec::len).sum::<usize>(), 600);
 }
+
+#[test]
+fn a_batch_reads_the_journal_the_batch_before_it_sealed() {
+    let names = ["A [a].nes", "A [b].nes"];
+    let lib = Ring::new(&names);
+    let previews = lib.previews(&names);
+    let seen_before = crate::dat::rom_organisation::run_cache::scoped(|| {
+        crate::dat::rom_organisation::run_cache::journals(&lib.journal())
+            .0
+            .len()
+    });
+    assert_eq!(seen_before, 0);
+    // The first batch alone, as a run stopped after it.
+    CRASH_AFTER.with(|crash| crash.set(Some(1)));
+    let stopped = lib.apply_in_chunks(&previews, 1);
+    CRASH_AFTER.with(|crash| crash.set(None));
+    assert!(stopped.is_err());
+    // The next batch's scope is new: it reads the sealed journal, and a scope
+    // that is still open keeps what it read when it began.
+    let seen_after = crate::dat::rom_organisation::run_cache::scoped(|| {
+        crate::dat::rom_organisation::run_cache::journals(&lib.journal())
+            .0
+            .len()
+    });
+    assert_eq!(seen_after, 1);
+    let held = crate::dat::rom_organisation::run_cache::scoped(|| {
+        let first = crate::dat::rom_organisation::run_cache::journals(&lib.journal())
+            .0
+            .len();
+        let again = crate::dat::rom_organisation::run_cache::journals(&lib.journal())
+            .0
+            .len();
+        (first, again)
+    });
+    assert_eq!(held, (1, 1));
+}
