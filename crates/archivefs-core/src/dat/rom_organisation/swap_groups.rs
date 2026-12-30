@@ -508,21 +508,32 @@ fn one_batch(
     group: &RenameGroup,
 ) -> Result<String, String> {
     let began = std::time::Instant::now();
-    let mut previews = Vec::with_capacity(hops.len());
-    for hop in hops {
-        let name = hop
-            .to
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or("A new name is not text.")?;
-        previews.push(preview_game_rename(
-            database,
-            &hop.from,
-            name,
-            1,
-            save_locations,
-        )?);
-    }
+    // One scope for the whole batch's previews: the library folders, each
+    // folder's listing and sidecar texts, the History journals and the save
+    // folders are read once for the batch, not once per move. Nothing is
+    // renamed inside it; the batch is applied after it ends.
+    let make = || -> Result<Vec<GameRenamePreview>, String> {
+        let mut previews = Vec::with_capacity(hops.len());
+        for hop in hops {
+            let name = hop
+                .to
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or("A new name is not text.")?;
+            previews.push(preview_game_rename(
+                database,
+                &hop.from,
+                name,
+                1,
+                save_locations,
+            )?);
+        }
+        Ok(previews)
+    };
+    let previews = match database.with_path_lookup(|| super::run_cache::scoped(&make)) {
+        Ok(done) => done?,
+        Err(_) => super::run_cache::scoped(&make)?,
+    };
     let previewed = began.elapsed();
     let times = super::game_rename::take_preview_times();
     let refs: Vec<&GameRenamePreview> = previews.iter().collect();
