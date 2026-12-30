@@ -230,8 +230,14 @@ pub fn error_kind(path: &Path, error: &io::Error) -> ErrorKind {
         return ErrorKind::Missing;
     };
     match std::fs::read_dir(folder) {
-        Ok(mut entries) if entries.next().is_some() => ErrorKind::Missing,
-        Ok(_) => ErrorKind::CollectionAway,
+        Ok(entries) => {
+            let mut entries = entries;
+            if entries.next().is_some() {
+                ErrorKind::Missing
+            } else {
+                ErrorKind::CollectionAway
+            }
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => ErrorKind::CollectionAway,
         Err(error) if error.kind() == io::ErrorKind::PermissionDenied => ErrorKind::Denied,
         Err(_) => ErrorKind::Offline,
