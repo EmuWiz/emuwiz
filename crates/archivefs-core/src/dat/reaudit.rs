@@ -2418,16 +2418,18 @@ pub(crate) fn note_predates_chd_file_rules(path: &Path, note_time: &str) -> bool
     super::disk_audit::is_chd_path(path) && note_time < CHD_FILE_RULES_FROM
 }
 
-/// X68000 "catalogues disagree" notes written before a DIM image matched
-/// exactly by two lists was named by the primary one are asked again, as a
-/// failure that can pass is (once, after the usual wait). Only those notes:
-/// no other X68000 answer and no other system is touched.
-const DIM_NAMING_FROM: &str = "2027-01-01T00:00:00Z";
+/// Ends every X68000 "catalogues disagree" note written since a DIM image
+/// matched exactly by two lists is named by the primary one.
+const DIM_IMAGES_COMPARED: &str = " (disk images compared)";
 
+/// An X68000 "catalogues disagree" note written before that rule (it lacks
+/// [`DIM_IMAGES_COMPARED`]): asked again, as a failure that can pass is
+/// (after the usual wait), then settled by the marked note it leaves. Only
+/// those notes: no other X68000 answer and no other system is touched.
 fn disagreement_before_dim_naming(note: &crate::database::DatRecheckAttempt) -> bool {
     note.dat_source_id == catalogue_set_key(super::dim_contents::PLATFORM)
         && note.reason.starts_with(CATALOGUES_DISAGREE)
-        && note.attempted_at.as_str() < DIM_NAMING_FROM
+        && !note.reason.ends_with(DIM_IMAGES_COMPARED)
 }
 
 /// Disagreements saved in the wording used before exact hashes settled names
@@ -3467,8 +3469,16 @@ fn run_pool_set(
                     to_save.entry(index).or_default().insert(*id, path.clone());
                 }
             }
-            Settled::Ambiguous(why) => {
+            Settled::Ambiguous(mut why) => {
                 totals.ambiguous += 1;
+                // Marks an X68000 disagreement made by the rule that names a
+                // DIM image matched exactly by two lists: such a note stays
+                // settled; an unmarked older one is asked again.
+                if super::dim_contents::is_x68000(Some(&group.platform))
+                    && why.starts_with(CATALOGUES_DISAGREE)
+                {
+                    why.push_str(DIM_IMAGES_COMPARED);
+                }
                 outcome.settled_notes.push((*id, path, why));
             }
             Settled::NotListed(facts) => not_listed.push((*id, path, *facts)),

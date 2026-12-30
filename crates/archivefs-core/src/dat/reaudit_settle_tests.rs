@@ -291,6 +291,22 @@ fn only_x68000_disagreements_saved_before_the_dim_naming_rule_are_asked_again() 
     };
     let later = 2_000_000_000;
     let disagree = format!("{CATALOGUES_DISAGREE}A says x; B says y");
+    // Written by the old code after any date: still asked again.
+    let mut late = note(crate::dat::dim_contents::PLATFORM, disagree.clone());
+    late.attempted_at = "2027-02-01T00:00:00Z".into();
+    assert_eq!(
+        prior_attempt(&late, Some(&catalogue), &path, later),
+        Some(PriorAttempt::RetryDue)
+    );
+    // Written by the new code: settled.
+    let marked = note(
+        crate::dat::dim_contents::PLATFORM,
+        format!("{disagree}{DIM_IMAGES_COMPARED}"),
+    );
+    assert_eq!(
+        prior_attempt(&marked, Some(&catalogue), &path, later),
+        Some(PriorAttempt::Settled)
+    );
     let ask =
         |n: &crate::database::DatRecheckAttempt| prior_attempt(n, Some(&catalogue), &path, later);
     assert_eq!(
