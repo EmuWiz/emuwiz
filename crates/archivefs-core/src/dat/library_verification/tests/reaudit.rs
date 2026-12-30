@@ -3890,10 +3890,11 @@ mod first_matching {
             let registry = c.registry();
             let inputs = inputs_for(&registry, &c.f);
             let configured = crate::dat::configured_catalogues::configured_catalogues(inputs);
-            let chosen = c.dats[0].0.clone();
+            // Two of the system's four lists: tried together.
+            let chosen = [c.dats[0].0.clone(), c.dats[1].0.clone()];
             let request = TrialRequest {
                 platform: C64.into(),
-                source_ids: vec![chosen.clone()],
+                source_ids: chosen.to_vec(),
                 scope: TrialScope::Unmatched,
             };
             assert!(matches!(
@@ -3917,8 +3918,8 @@ mod first_matching {
                     .groups
                     .iter()
                     .flat_map(|g| &g.pool)
-                    .all(|one| one.source_id == chosen),
-                "only the chosen list is asked"
+                    .all(|one| chosen.contains(&one.source_id)),
+                "only the chosen lists are asked"
             );
             let rows_before = c.identity_rows();
             c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
@@ -3929,18 +3930,23 @@ mod first_matching {
                 "no result saved, none changed"
             );
             let notes = c.f.notes();
-            assert!(
-                notes.iter().any(|n| n.archive_id == before[0].0
-                    && n.dat_source_id == chosen
-                    && n.reason == crate::dat::reaudit::TRIED_NOT_LISTED),
-                "{notes:?}"
-            );
+            for list in &chosen {
+                assert!(
+                    notes.iter().any(|n| n.archive_id == before[0].0
+                        && &n.dat_source_id == list
+                        && n.reason == crate::dat::reaudit::TRIED_NOT_LISTED),
+                    "{notes:?}"
+                );
+            }
             // The selector shows the list as tried, with the game unmatched.
             let db = crate::Database::open_read_only(&c.f.db).unwrap();
             let choices =
                 crate::dat::catalogue_trial::catalogue_choices(&db, inputs, &configured, C64)
                     .unwrap();
-            let row = choices.iter().find(|one| one.source_id == chosen).unwrap();
+            let row = choices
+                .iter()
+                .find(|one| one.source_id == chosen[0])
+                .unwrap();
             assert!(row.counts.unmatched >= 1, "{row:?}");
         }
 

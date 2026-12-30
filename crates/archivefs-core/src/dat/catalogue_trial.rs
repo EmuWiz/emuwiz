@@ -156,6 +156,41 @@ pub struct LikelyMatch {
     pub why_not_verified: String,
 }
 
+/// Where a game's name stands. Three states that no page may merge
+/// (owner, 2026-12-30): a suggestion, a name the person accepted or edited,
+/// and an identity a catalogue verified from the file's contents. Accepting
+/// or editing a name never makes the contents verified; only an exact
+/// catalogue match by a check does.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NameStanding {
+    /// Offered by EmuWiz from evidence; nothing has been decided.
+    Suggested(LikelyMatch),
+    /// The person decided the name. `edited` when they changed what was
+    /// suggested or typed their own; `from` the suggestion it began with.
+    OwnerAccepted {
+        name: String,
+        edited: bool,
+        from: Option<LikelyMatch>,
+    },
+    /// The person turned the suggestion down and left the file as it is.
+    /// The same suggestion is not offered again until its evidence changes
+    /// (kept by Rename Games, schema 34 `library_name_approvals`).
+    OwnerRejected { suggested_name: String },
+    /// A catalogue lists the file's contents exactly.
+    CatalogueVerified {
+        source_id: String,
+        entry_name: String,
+    },
+}
+
+impl NameStanding {
+    /// Whether the game's contents are proven: true only for a catalogue
+    /// match, whatever the person decided about the name.
+    pub fn contents_verified(&self) -> bool {
+        matches!(self, Self::CatalogueVerified { .. })
+    }
+}
+
 /// One catalogue that fits the system, as the selector names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Compatible {
@@ -524,27 +559,28 @@ pub fn plan_trial(
     if games.is_empty() {
         return Ok(TrialPlan::Nothing);
     }
-    let only: HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue> = configured
-        .iter()
-        .filter(|(id, _)| chosen.contains(id.as_str()))
-        .map(|(id, catalogue)| (id.clone(), catalogue.clone()))
-        .collect();
     let platform = crate::canonical_platform_for_alias(&request.platform)
         .map(str::to_string)
         .unwrap_or_else(|| request.platform.clone());
+    let subset = chosen.len() < compatible.len();
     let mut plan = crate::dat::reaudit::plan_first_matching_in(
         database_path,
-        &only,
+        configured,
         &|name| crate::dat::catalogue_selection::resolve_catalogue_for_platform(name, inputs),
-        &|id| crate::dat::configured_catalogues::resolve_configured_catalogue_in(&only, id, inputs),
+        &|id| {
+            crate::dat::configured_catalogues::resolve_configured_catalogue_in(
+                configured, id, inputs,
+            )
+        },
         crate::dat::reaudit::FirstMatchScope {
             platform: Some(&platform),
             games: Some(&games),
             archive_mounts: true,
+            sources: subset.then_some(&chosen),
             ..Default::default()
         },
     )?;
-    if chosen.len() < compatible.len() {
+    if subset {
         for group in &mut plan.plan.groups {
             if !group.pool.is_empty() {
                 group.chosen_only = true;
@@ -661,6 +697,43 @@ mod tests {
     #[test]
     fn a_trial_tries_every_kind_of_game_unless_told_otherwise() {
         assert_eq!(TrialScope::default(), TrialScope::Both);
+    }
+
+    #[test]
+    fn an_accepted_or_edited_name_never_counts_as_verified_contents() {
+        let suggestion = LikelyMatch {
+            source_id: "a".into(),
+            entry_name: "Game (Europe)".into(),
+            proposed_name: "Game (Europe).zip".into(),
+            evidence: vec![MatchEvidence::Title {
+                ours: "game".into(),
+                theirs: "Game".into(),
+            }],
+            strength: Strength::Strong,
+            why_not_verified: "The catalogue lists the disc's tracks, not this archive.".into(),
+        };
+        assert!(!NameStanding::Suggested(suggestion.clone()).contents_verified());
+        for edited in [false, true] {
+            let accepted = NameStanding::OwnerAccepted {
+                name: "Game (Europe).zip".into(),
+                edited,
+                from: Some(suggestion.clone()),
+            };
+            assert!(!accepted.contents_verified());
+        }
+        assert!(
+            !NameStanding::OwnerRejected {
+                suggested_name: "Game (Europe).zip".into()
+            }
+            .contents_verified()
+        );
+        assert!(
+            NameStanding::CatalogueVerified {
+                source_id: "a".into(),
+                entry_name: "Game (Europe)".into(),
+            }
+            .contents_verified()
+        );
     }
 
     #[test]

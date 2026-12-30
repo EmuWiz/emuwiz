@@ -597,6 +597,10 @@ pub struct FirstMatchScope<'a> {
     pub archive_mounts: bool,
     /// Raised to give planning up (it then fails with [`PLANNING_STOPPED`]).
     pub stop: Option<&'a std::sync::atomic::AtomicBool>,
+    /// Only these catalogues (source IDs) of each system, chosen by the
+    /// person in the catalogue selector; the others are left out, not
+    /// counted as unusable. `None`: every catalogue of the system.
+    pub sources: Option<&'a BTreeSet<String>>,
 }
 
 /// What a planning call that was asked to stop answers. Nothing was saved.
@@ -957,6 +961,7 @@ pub fn plan_first_matching_in(
                 resolve,
                 &mut first.not_eligible,
                 scope.stop,
+                scope.sources,
             )
         });
         if fresh {
@@ -1222,6 +1227,7 @@ fn catalogues_for(
     resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
     not_eligible: &mut Vec<(String, String, String)>,
     stop: Option<&std::sync::atomic::AtomicBool>,
+    sources: Option<&BTreeSet<String>>,
 ) -> Result<Choice, FirstMatchWait> {
     let unbindable = || {
         FirstMatchWait::CatalogueUnusable(
@@ -1298,6 +1304,12 @@ fn catalogues_for(
         let configured = catalogues
             .values()
             .find(|c| c.reference == candidate.reference);
+        // Left out by the person's choice: not asked, and not a fault.
+        if let (Some(only), Some(one)) = (sources, configured)
+            && !only.contains(&one.source_id)
+        {
+            continue;
+        }
         let Some((source_id, name, sha256)) =
             configured.and_then(|c| bindable(&c.source_id, catalogues))
         else {
@@ -2469,6 +2481,7 @@ pub fn current_choice(catalogues: &ReauditCatalogues, platform: &str) -> Option<
         &|p| catalogues.for_platform(p),
         &|id| catalogues.resolve_in(&configured, id),
         &mut Vec::new(),
+        None,
         None,
     )
     .ok()?;
