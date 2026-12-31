@@ -1626,9 +1626,14 @@ fn every_label_fits_its_row_at_every_window_and_step() {
                 }
                 let layout = settled(&context, &mut app, size);
                 let metrics = crate::gui_v2::simple_shell::shell_metrics(size[0], size[1]);
+                // The clean-up window has its entry's name as its title, and
+                // covers the sidebar of a narrow window.
+                let over = library_cleanup_ui::is_open()
+                    .then(|| window_rect(&context, "clean-up-library"));
                 let labels: Vec<_> = text_bounds(&layout, destination.label())
                     .into_iter()
                     .filter(|rect| rect.min.x < metrics.sidebar)
+                    .filter(|rect| !over.is_some_and(|window| window.contains_rect(*rect)))
                     .collect();
                 if metrics.rail {
                     // Icons only; the label is the hover text and accessible name.

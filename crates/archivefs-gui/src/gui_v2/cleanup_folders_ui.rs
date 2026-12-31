@@ -981,6 +981,10 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         ui.spinner();
                         ui.label(looking_line(state.progress.as_ref(), state.everywhere));
                     });
+                    ui.label(
+                        "EmuWiz is finding out where your moved games are now. With a large library \
+                         this takes a few minutes. Nothing is changed while it looks.",
+                    );
                 }
                 Stage::Ready => {
                     let Some(list) = state.list.as_ref() else {

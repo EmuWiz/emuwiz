@@ -5824,6 +5824,16 @@ fn activity_and_the_status_bar_name_the_same_unlisted_work() {
         ["Cleaning up your library", "Counting your collection…"]
     );
     assert_eq!(app.change_to_wait_for(), Some("a library clean-up"));
+    // Also before a background job that Activity lists.
+    let artwork = app.activity.queue("Preparing artwork", Route::Home, false);
+    app.activity.start(artwork);
+    let bar = text(&pump_imagery(&context, &mut app, [1280.0, 720.0]));
+    assert!(
+        bar.iter().any(|value| value == "Cleaning up your library")
+            && !bar.iter().any(|value| value == "1 job running"),
+        "{bar:?}"
+    );
+    app.activity.jobs.clear();
     super::cleanup_folders_ui::reset();
     let strings = text(&pump_imagery(&context, &mut app, [1280.0, 720.0]));
     assert!(
