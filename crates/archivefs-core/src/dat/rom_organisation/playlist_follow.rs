@@ -1833,10 +1833,11 @@ fn what_still_waits(
     rings: &std::collections::BTreeSet<&str>,
 ) -> Option<Waiting> {
     use crate::es_de_gamelist_relink as es_de;
-    if let Some(home) = home {
-        if es_de::es_de_root(home).join("gamelists").is_dir() && es_de::es_de_may_be_running() {
-            return Some(Waiting::EsDeOpen);
-        }
+    if let Some(home) = home
+        && es_de::es_de_root(home).join("gamelists").is_dir()
+        && es_de::es_de_may_be_running()
+    {
+        return Some(Waiting::EsDeOpen);
     }
     // An open RetroArch holds back only its own playlists: the pictures,
     // manuals and other lists are judged first, and it is named last, when
