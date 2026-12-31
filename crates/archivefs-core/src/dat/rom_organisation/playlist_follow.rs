@@ -774,12 +774,7 @@ fn follow_folder_stage(
             lines.push(format!(
                 "{} left with the previous name: {}.",
                 report.skipped.len(),
-                report
-                    .skipped
-                    .iter()
-                    .map(|(file, why)| format!("{} ({why})", file.display()))
-                    .collect::<Vec<_>>()
-                    .join("; ")
+                skipped_words(&report.skipped)
             ));
         }
         lines.extend(record_event_for(
@@ -802,8 +797,8 @@ fn follow_folder_stage(
             if report.items == 1 { "y" } else { "ies" }
         ));
     }
-    for (file, why) in &report.skipped {
-        lines.push(format!("Not changed {}: {why}.", file.display()));
+    if !report.skipped.is_empty() {
+        lines.push(format!("Not changed {}.", skipped_words(&report.skipped)));
     }
     if !report.rewritten.is_empty() || !report.skipped.is_empty() {
         lines.extend(record_event_for(
@@ -2295,15 +2290,26 @@ pub fn summary_line(report: &RelinkReport) -> Option<String> {
             "{} RetroArch playlist{} not updated: {}",
             report.skipped.len(),
             if report.skipped.len() == 1 { "" } else { "s" },
-            report
-                .skipped
-                .iter()
-                .map(|(file, why)| format!("{} ({why})", file.display()))
-                .collect::<Vec<_>>()
-                .join("; ")
+            skipped_words(&report.skipped)
         ));
     }
     (!parts.is_empty()).then(|| format!("{}.", parts.join(". ")))
+}
+
+/// Files that were not changed, each with its reason: the first three, then
+/// "and N more", so a notice about a thousand files stays one readable line.
+/// The full list stays in the follow record.
+pub(crate) fn skipped_words(skipped: &[(PathBuf, String)]) -> String {
+    const SHOWN: usize = 3;
+    let mut words: Vec<String> = skipped
+        .iter()
+        .take(SHOWN)
+        .map(|(file, why)| format!("{} ({why})", file.display()))
+        .collect();
+    if skipped.len() > SHOWN {
+        words.push(format!("and {} more", skipped.len() - SHOWN));
+    }
+    words.join("; ")
 }
 
 // Tested end to end with real renames in `game_rename_tests.rs`.
@@ -2311,6 +2317,29 @@ pub fn summary_line(report: &RelinkReport) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_list_of_files_not_changed_is_cut_to_three_and_a_count() {
+        let many: Vec<(PathBuf, String)> = (0..1000)
+            .map(|n| {
+                (
+                    PathBuf::from(format!("/g/{n}.png")),
+                    "in the way".to_string(),
+                )
+            })
+            .collect();
+        let words = skipped_words(&many);
+        assert_eq!(
+            words,
+            "/g/0.png (in the way); /g/1.png (in the way); /g/2.png (in the way); and 997 more"
+        );
+        assert!(!words.contains("/g/3.png"));
+        assert_eq!(
+            skipped_words(&many[..2]),
+            "/g/0.png (in the way); /g/1.png (in the way)"
+        );
+        assert_eq!(skipped_words(&[]), "");
+    }
 
     fn step(moves: &[(&str, &str)]) -> BTreeMap<PathBuf, PathBuf> {
         moves

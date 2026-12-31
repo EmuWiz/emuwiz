@@ -289,7 +289,7 @@ fn crash_after(names: &[&str], step: usize) {
         note_path_exists(&lib),
         "step {step}: a ring left part-way is on record"
     );
-    let settled = settle(&lib.journal(), false);
+    let settled = settle(&lib.journal(), false, false, None);
     assert_eq!(settled.len(), 1, "step {step}");
     if step == names.len() + 1 {
         assert!(matches!(settled[0], Settled::Finished(_)), "{settled:?}");
@@ -302,7 +302,7 @@ fn crash_after(names: &[&str], step: usize) {
         assert_eq!(lib.listing(), before, "step {step}: every name is back");
     }
     assert!(!note_path_exists(&lib), "step {step}: settled once");
-    assert!(settle(&lib.journal(), false).is_empty());
+    assert!(settle(&lib.journal(), false, false, None).is_empty());
 }
 
 fn note_path_exists(lib: &Ring) -> bool {
@@ -436,7 +436,7 @@ fn a_crash_in_the_middle_of_two_rings_puts_every_name_back() {
         CRASH_AFTER.with(|crash| crash.set(None));
         assert!(stopped.is_err());
         assert_eq!(lib.listing().len(), 5, "step {step}: every file once");
-        let settled = settle(&lib.journal(), false);
+        let settled = settle(&lib.journal(), false, false, None);
         assert!(matches!(settled[..], [Settled::PutBack(_)]), "{settled:?}");
         assert_eq!(lib.listing(), before, "step {step}");
     }
@@ -507,6 +507,48 @@ fn a_swap_of_a_program_that_is_gone_is_settled_at_start_and_one_running_is_not()
         "{settled:?}"
     );
     assert_eq!(lib.listing(), before, "every name is back");
+}
+
+/// A rename the person was offered a choice about on the Rename Games card is
+/// not put back behind their back when EmuWiz starts; once they have chosen,
+/// it is settled.
+#[test]
+fn a_ring_whose_rename_waits_on_the_card_is_settled_only_after_the_choice() {
+    let names = ["C [a].nes", "C [a2].nes", "C [a3].nes"];
+    let lib = Ring::new(&names);
+    let before = lib.listing();
+    let previews = lib.previews(&names);
+    CRASH_AFTER.with(|crash| crash.set(Some(2)));
+    assert!(lib.apply(&previews).is_err());
+    CRASH_AFTER.with(|crash| crash.set(None));
+    let middle = lib.listing();
+    assert_ne!(middle, before, "left part-way");
+    let note = std::fs::read_dir(note_folder(&lib.journal()))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let group = group_of(&note);
+    // The run's request is open: the card offers Undo it / Leave it.
+    super::super::bulk_request::BulkRequest::new(group.clone(), &previews)
+        .save(&lib.journal())
+        .unwrap();
+    let waiting = settle_unfinished(&lib.journal());
+    assert!(
+        matches!(waiting.as_slice(), [Settled::Waiting(..)]),
+        "{waiting:?}"
+    );
+    assert_eq!(lib.listing(), middle, "nothing changed before the choice");
+    assert!(note_path_exists(&lib), "the ring stays on record");
+    // The person chose: the ring is settled.
+    let settled = settle_after_choice(&lib.journal(), &group);
+    assert!(
+        matches!(settled.as_slice(), [Settled::PutBack(_)]),
+        "{settled:?}"
+    );
+    assert_eq!(lib.listing(), before, "every name is back");
+    assert!(!note_path_exists(&lib));
 }
 
 fn group_of(note: &Path) -> String {
@@ -611,7 +653,7 @@ fn rings_are_renamed_block_by_block_so_few_files_wait_under_a_temporary_name() {
     assert_eq!(waiting, 2, "{middle:?}");
     assert_eq!(middle["A [a].nes"], "content of A [b].nes");
     assert_eq!(middle["B [b].nes"], "content of B [a].nes");
-    let settled = settle(&lib.journal(), false);
+    let settled = settle(&lib.journal(), false, false, None);
     assert!(matches!(settled[..], [Settled::PutBack(_)]), "{settled:?}");
     assert_eq!(lib.listing(), before);
 }
