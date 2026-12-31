@@ -2255,6 +2255,9 @@ impl NativeWorkflows {
                 | ReadinessAction::AddArcadeFolder
         ) {
             self.setup_for_game = Some(game_id);
+            // The refusal that sent the player here is answered by whatever
+            // they choose; it must not outlive the choice.
+            self.disc_play_refused = None;
         }
         if action == ReadinessAction::PrepareCopy {
             self.recover_game = Some(game_id);
