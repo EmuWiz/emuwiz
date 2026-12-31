@@ -623,6 +623,9 @@ pub fn journal_dir_or_refusal<E: std::fmt::Display>(
 /// before the write and committed after it. A changed, missing or legacy
 /// unsealed journal is refused and left exactly as found.
 pub fn write_journal(dir: &Path, transaction: &RenameTransaction) -> Result<(), ArchiveFsError> {
+    // Files or folders a journal names are moving: kept display answers
+    // about them may no longer hold.
+    display_read::forget_kept();
     if !dir.is_absolute() {
         return Err(ArchiveFsError::Config(JOURNAL_DIR_UNAVAILABLE.into()));
     }
@@ -883,6 +886,13 @@ pub mod display_read {
                 });
             }
             read
+        }
+
+        /// Folders are looked at as in [`DisplayRead::begin`], bounded, but
+        /// afresh: no answer kept from an earlier read is used or kept. For
+        /// a read whose result decides writes (playlist follow-up).
+        pub fn begin_fresh() -> Self {
+            Self::open_with(crate::bounded_paths::PathGate::new(), false)
         }
 
         /// [`DisplayRead::begin`] with this gate (its own mount table), for
@@ -1289,6 +1299,9 @@ pub(super) fn checkpoint_journal(
     dir: &Path,
     tx: &mut RenameTransaction,
 ) -> Result<(), ArchiveFsError> {
+    // Every apply, Undo and organise step records here (compact or not):
+    // kept display answers about the folders it moves may no longer hold.
+    display_read::forget_kept();
     super::gate_pause::told_record(tx);
     #[cfg(target_os = "linux")]
     if let Some(result) = super::compact_recovery::enrolled_checkpoint(dir, tx) {

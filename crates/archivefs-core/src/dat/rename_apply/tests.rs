@@ -1098,6 +1098,11 @@ fn a_later_display_read_reuses_folder_answers_until_they_are_forgotten() {
         read_journal(&path).is_err(),
         "a read for writing looks afresh"
     );
+    // ...a fresh display read (one that decides writes) never uses it...
+    {
+        let _read = DisplayRead::begin_fresh();
+        assert!(read_journal(&path).is_err(), "a fresh read looks again");
+    }
     // ...and once forgotten, a display read looks again.
     forget_kept();
     let _read = DisplayRead::begin();
