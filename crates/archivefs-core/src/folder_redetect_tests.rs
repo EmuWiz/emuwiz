@@ -1085,14 +1085,27 @@ fn a_name_that_begins_like_two_systems_offers_none_of_them_first() {
 }
 
 #[test]
-fn a_detector_guess_gives_way_to_a_name_only_folder_and_nothing_is_retired() {
+fn a_mega_drive_guess_on_a_shared_ending_stays_and_keeps_play() {
     let mut lib = Lib::new();
     // The installed app labelled a raw dump under project-egg "Mega Drive" from a
-    // `SEGA` header: only a detector guess.
+    // `SEGA` header. `.bin` is an ending playable systems use too, so the
+    // label stays and so does Play (owner, 31 Dec 2026). A `.md` there is not
+    // listed as a game at all, so only detection can meet one (see
+    // platform::tests::a_mega_drive_bin_or_md_in_a_folder_only_folder_stays_mega_drive).
+    for folder in ["fairchild-channel-f", "mega-duck-slash-cougar-boy"] {
+        for name in ["Game.bin"] {
+            lib.game(
+                &format!("{folder}/{name}"),
+                Some(("MegaDrive", "registry_detector")),
+            );
+        }
+    }
     lib.game(
         "project-egg/Package.bin",
         Some(("MegaDrive", "registry_detector")),
     );
+    // A game with no system yet is named by the folder.
+    lib.game("project-egg/Nothing.bin", None);
     // The same guess under a folder that names a REAL Mega Drive stays alone;
     // so do a verified identification and a person's own choice.
     lib.game(
@@ -1110,8 +1123,19 @@ fn a_detector_guess_gives_way_to_a_name_only_folder_and_nothing_is_retired() {
     let before = lib.db.all_folder_games().unwrap().len();
     let looked = lib.look().unwrap();
     assert_eq!(looked.set, 1);
+    for path in [
+        "project-egg/Package.bin",
+        "fairchild-channel-f/Game.bin",
+        "mega-duck-slash-cougar-boy/Game.bin",
+    ] {
+        assert_eq!(
+            lib.system_of(path),
+            Some(("MegaDrive".into(), "registry_detector".into())),
+            "{path}"
+        );
+    }
     assert_eq!(
-        lib.system_of("project-egg/Package.bin").map(|s| s.0),
+        lib.system_of("project-egg/Nothing.bin").map(|s| s.0),
         Some("Project EGG".to_string())
     );
     assert_eq!(
@@ -1124,20 +1148,18 @@ fn a_detector_guess_gives_way_to_a_name_only_folder_and_nothing_is_retired() {
     );
     // Nothing was removed or retired: the same games are all still there.
     assert_eq!(lib.db.all_folder_games().unwrap().len(), before);
-    // One Undo puts the guesses back.
+    // One Undo takes the folder's system back off the game that had none.
     assert_eq!(undo(&mut lib.db, &lib.db_path, &lib.store).unwrap(), 1);
-    assert_eq!(
-        lib.system_of("project-egg/Package.bin"),
-        Some(("MegaDrive".into(), "registry_detector".into()))
-    );
+    assert_eq!(lib.system_of("project-egg/Nothing.bin"), None);
 }
 
 #[test]
 fn a_ds_row_under_a_dsiware_folder_keeps_its_system_and_so_its_play() {
     let mut lib = Lib::new();
-    // The folder names a system the registry holds by name only, with no
-    // route to play it. The game already has a playable system: an upgrade
-    // never takes that away, so its label stays Nintendo DS.
+    // A DSi folder names no system in r13, and a folder that names a system
+    // with no route to play it never takes a playable system away (owner,
+    // 31 Dec 2026), so the label stays Nintendo DS. A catalogue match and a
+    // person's own choice under such a folder stay too.
     lib.game(
         "nintendo-dsiware/Game.nds",
         Some(("Nintendo DS", "registry_detector")),
@@ -1147,7 +1169,33 @@ fn a_ds_row_under_a_dsiware_folder_keeps_its_system_and_so_its_play() {
         Some(("Nintendo DS", "registry_detector")),
     );
     lib.game("aleck64/Game.z64", Some(("N64", "registry_detector")));
+    lib.game("fds/Disk.fds", Some(("NES", "registry_detector")));
+    lib.game("fds/Matched.fds", Some(("NES", "header_identity")));
+    lib.game(
+        "aleck64/Chosen.z64",
+        Some(("N64", crate::database::MANUAL_PLATFORM_SOURCE)),
+    );
+    lib.game(
+        "aleck64/Guess.z64",
+        Some(("N64", crate::unsystemed_folders::GUESS_SOURCE)),
+    );
     assert_eq!(lib.look().unwrap().set, 0);
+    assert_eq!(
+        lib.system_of("fds/Disk.fds").map(|s| s.0),
+        Some("NES".to_string())
+    );
+    assert_eq!(
+        lib.system_of("fds/Matched.fds").map(|s| s.1),
+        Some("header_identity".to_string())
+    );
+    assert_eq!(
+        lib.system_of("aleck64/Chosen.z64").map(|s| s.1),
+        Some(crate::database::MANUAL_PLATFORM_SOURCE.to_string())
+    );
+    assert_eq!(
+        lib.system_of("aleck64/Guess.z64").map(|s| s.0),
+        Some("N64".to_string())
+    );
     for path in [
         "nintendo-dsiware/Game.nds",
         "nintendo-dsi/Game.dsi",
@@ -1171,13 +1219,19 @@ fn a_misfiled_game_under_a_name_only_folder_keeps_its_label() {
     // A `.nes` under sg1000 is not one of that system's file endings.
     lib.game("sg1000/Misfiled.nes", Some(("NES", "registry_detector")));
     lib.game("sg1000/Game.sg", Some(("MegaDrive", "registry_detector")));
-    assert_eq!(lib.look().unwrap().set, 1);
+    lib.game("sg1000/Unlabelled.sg", None);
+    assert_eq!(lib.look().unwrap().set, 2);
     assert_eq!(
         lib.system_of("sg1000/Misfiled.nes"),
         Some(("NES".into(), "registry_detector".into()))
     );
+    // A detector guess on one of the folder system's own endings is corrected.
     assert_eq!(
         lib.system_of("sg1000/Game.sg").map(|s| s.0),
+        Some("SG-1000".to_string())
+    );
+    assert_eq!(
+        lib.system_of("sg1000/Unlabelled.sg").map(|s| s.0),
         Some("SG-1000".to_string())
     );
 }

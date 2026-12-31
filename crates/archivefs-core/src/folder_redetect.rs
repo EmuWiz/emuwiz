@@ -350,10 +350,10 @@ pub fn from_folder_names(
         // One rule for what a folder name may change, shared with the write.
         let open =
             crate::database::confirmed_folders::folder_name_may_set(&game.current, &platform);
-        // A detector guess gives way only for a file the name-only table
-        // lists for that system; a misfiled file, or a system the table has
-        // no endings for (DSi, Aleck 64: their rows keep the playable
-        // system), keeps its label.
+        // A detector guess gives way only for a file whose ending belongs to
+        // that system alone (owner, 31 Dec 2026); a `.bin` or `.md`, a
+        // misfiled file, or a system with no such ending (Aleck 64, a
+        // Famicom Disk System `.fds`) keeps its playable label.
         let detector_guess = game
             .current
             .as_ref()
