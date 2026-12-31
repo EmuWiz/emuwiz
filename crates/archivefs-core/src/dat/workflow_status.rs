@@ -818,7 +818,9 @@ impl WorkflowStatus {
             (Overall::Paused, format!("{}{also}", hold.sentence()))
         } else if needed > 0 {
             (Overall::NeedsYou, format!("{}.", need_you(needed)))
-        } else if !counted_all {
+        } else if !counted_all || facts.games_updating {
+            // Still counting (or the counts are being updated): never
+            // "Ready" over system cards that say "Checking…".
             (
                 Overall::Counting,
                 "Checking your catalogues and games\u{2026}".into(),
@@ -1798,6 +1800,19 @@ mod tests {
         assert_eq!(status.headline, "Everything is ready.");
         assert_eq!(status.next_step(), None, "no button stands out");
         assert_eq!(status.why_paused(), None);
+    }
+
+    /// While the game counts are being updated the headline says so, never
+    /// "Ready" above system cards that say "Checking…" (owner, r10).
+    #[test]
+    fn the_headline_is_not_ready_while_the_games_are_being_updated() {
+        let mut facts = counted_facts();
+        facts.games_updating = true;
+        let status = WorkflowStatus::new(facts.clone());
+        assert_eq!(status.overall, Overall::Counting);
+        assert!(!status.headline.contains("ready"), "{}", status.headline);
+        facts.games_updating = false;
+        assert_eq!(WorkflowStatus::new(facts).overall, Overall::Ready);
     }
 
     #[test]
