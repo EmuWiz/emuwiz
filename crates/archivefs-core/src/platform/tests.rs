@@ -3683,11 +3683,22 @@ fn a_bin_in_a_project_egg_folder_is_never_given_a_system_from_its_bytes() {
         detect_platform_report(&DetectionRequest::new(&target, tree.path()).inspecting_content());
     assert_eq!(report.platform, Some("Project EGG"));
     assert_eq!(report.deciding_source, Some(DetectionSource::FolderAlias));
+    // Listed under the folder's own system (never as Mega Drive): the row is
+    // the folder's, not verified, from its name alone.
     assert_eq!(
         crate::archive_kind_in_root(&target, tree.path()),
-        None,
-        "a `.bin` under another system's folder is not a Mega Drive ROM"
+        Some(crate::ArchiveKind::DirectGameImage),
+        "a `.bin` under project-egg is listed, as a package of that folder"
     );
+    assert_eq!(
+        crate::detect_platform_from_folder_alias_with_match(&target, tree.path())
+            .map(|(platform, _)| platform),
+        Some("Project EGG")
+    );
+    // A folder that names a system the scan has no listing for still drops
+    // the guess: nothing is invented for it.
+    let elsewhere = tree.file("zeebo/Some.bin", &package);
+    assert_eq!(crate::archive_kind_in_root(&elsewhere, tree.path()), None);
 
     // Control: the same bytes in a folder that names nothing still read as before.
     let control = tree.file("unsorted/mystery.bin", &package);
