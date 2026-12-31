@@ -528,7 +528,12 @@ fn the_count_and_the_list_of_folders_agree_with_a_removed_game_folder() {
     set_folders(std::slice::from_ref(&f.root));
     // Only the file that is still there is a game; the others are old records.
     agree((2, 2));
+    // Removed outside EmuWiz: found by the background pass (never by a
+    // page visit), after which the count and the folder list read the same
+    // refreshed snapshot.
     std::fs::remove_file(old.join("still.bin")).unwrap();
+    let pass = crate::record_standing::refresh_external_changes();
+    assert!(pass.changed >= 1, "{pass:?}");
     agree((1, 1));
     set_folders(&both);
     agree((2, 4));
