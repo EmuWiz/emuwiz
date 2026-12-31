@@ -1732,6 +1732,63 @@ pub(super) fn history_rows(ui: &mut egui::Ui, runs: &[FolderCleanupRun]) {
 mod everything_tests {
     use super::*;
 
+    /// Owner, r12: a removal nothing proves is never selected for anyone. The
+    /// old entries here are the only trace of their games.
+    #[test]
+    fn select_all_never_ticks_a_folder_whose_old_entries_are_the_only_trace_of_a_game() {
+        use archivefs_core::library_cleanup::folders;
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let games = root.join("games");
+        let system = games.join("system");
+        fs::create_dir_all(&system).unwrap();
+        for number in 0..10 {
+            let name = format!("game {number}.zip");
+            fs::write(system.join(&name), &name).unwrap();
+        }
+        let config = archivefs_core::Config {
+            configured_source_roots: None,
+            source_folders: vec![games.clone()],
+            mount_root: root.join("mounts"),
+            ratarmount_bin: "ratarmount".into(),
+            master_rom_root: None,
+        };
+        let mut db =
+            archivefs_core::Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        archivefs_core::scan_and_persist(&mut db, &config, "test").unwrap();
+        for number in [3, 4] {
+            fs::remove_file(system.join(format!("game {number}.zip"))).unwrap();
+        }
+        let left = system.join("left empty");
+        fs::create_dir(&left).unwrap();
+        archivefs_core::scan_and_persist(&mut db, &config, "test").unwrap();
+        let places = folders::Places {
+            library_roots: vec![games],
+            protected: Vec::new(),
+            journal_dir: root.join("journals"),
+        };
+        let list = folders::folder_list_everywhere(
+            &db,
+            &archivefs_core::bounded_paths::PathGate::new(),
+            &places,
+            &AtomicBool::new(false),
+            &|_| {},
+        )
+        .unwrap();
+        let of = |folder: &std::path::Path| {
+            list.rows
+                .iter()
+                .find(|row| row.folder == folder)
+                .unwrap_or_else(|| panic!("no row for {}: {list:?}", folder.display()))
+        };
+        // It can still be ticked by hand.
+        let gone = of(&system);
+        assert!(gone.eligible());
+        assert_eq!((gone.retire_count(), gone.retired_possible_moves), (2, 0));
+        assert_eq!(select_all(&list), BTreeSet::from([of(&left).key.clone()]));
+    }
+
     /// Owner, r12: one obvious safe action, and nothing uncertain in it.
     #[test]
     fn the_main_button_cleans_up_proven_moves_and_asks_again_for_anything_more() {
