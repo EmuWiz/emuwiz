@@ -1,7 +1,8 @@
 //! Writes and removes the records [`super::super::follow_settled`] reads.
 
+use super::super::follow_left::{a_name_clash, first_failure};
 use super::super::follow_settled::file;
-use super::super::follow_waiting::{Waiting, note_of};
+use super::super::follow_waiting::{Waiting, keep_failed, note_of};
 use super::super::playlist_follow::{
     FollowKind, PlaylistEvent, Target, append_event, events_of, mark_follow_pending, record_folder,
 };
@@ -40,7 +41,8 @@ fn of_the_rename(journal_dir: &Path, operation: &str) -> Vec<String> {
 
 /// Settles the marks of `plan`'s rename that wait for a picture: the record is
 /// made durable first, and only then is the mark removed. Marks waiting for a
-/// list, or for anything else, stay.
+/// list, or for anything else, stay. A rename with a file that failed for a
+/// reason of its own keeps (or gets) a mark that names it.
 pub(super) fn settle(journal_dir: &Path, plan: &RepairPlan) -> Result<usize, String> {
     let mut record = Settled {
         repair_operation: plan.operation.clone(),
@@ -63,12 +65,27 @@ pub(super) fn settle(journal_dir: &Path, plan: &RepairPlan) -> Result<usize, Str
     let mut settled = 0;
     for id in of_the_rename(journal_dir, &plan.operation) {
         leftovers_repaired(journal_dir, &id, plan)?;
-        let waits_for_a_picture =
-            note_of(journal_dir, &id).is_some_and(|note| matches!(note.why, Waiting::Artwork(_)));
-        if !waits_for_a_picture {
+        let waits_for_a_picture = note_of(journal_dir, &id)
+            .is_some_and(|note| matches!(note.why, Waiting::Artwork(_) | Waiting::Failed { .. }));
+        let failed = followed(journal_dir, &id).and_then(|event| {
+            let failure = first_failure(&event.skipped)?.clone();
+            Some((failure, event.moves))
+        });
+        if !waits_for_a_picture && failed.is_none() {
             continue;
         }
-        record.mark = std::fs::read_to_string(file(journal_dir, &id, "pending")).map_err(fail)?;
+        // The mark as it was before any repair: an earlier round's record has
+        // it, else the mark itself.
+        record.mark = match std::fs::read(file(journal_dir, &id, "settled")) {
+            Ok(text) => {
+                serde_json::from_slice::<Settled>(&text)
+                    .map_err(|error| error.to_string())?
+                    .mark
+            }
+            Err(_) => {
+                std::fs::read_to_string(file(journal_dir, &id, "pending")).unwrap_or_default()
+            }
+        };
         let text = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
         let path = file(journal_dir, &id, "settled");
         let partial = file(journal_dir, &id, "settled-partial");
@@ -79,6 +96,11 @@ pub(super) fn settle(journal_dir: &Path, plan: &RepairPlan) -> Result<usize, Str
         std::fs::File::open(record_folder(journal_dir))
             .and_then(|folder| folder.sync_all())
             .map_err(fail)?;
+        if let Some(((failed, why), moves)) = failed {
+            let why = Waiting::Failed { file: failed, why };
+            keep_failed(journal_dir, &id, &why, &moves.into_iter().collect());
+            continue;
+        }
         match std::fs::remove_file(file(journal_dir, &id, "pending")) {
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(fail(error)),
             _ => {}
@@ -91,8 +113,9 @@ pub(super) fn settle(journal_dir: &Path, plan: &RepairPlan) -> Result<usize, Str
 /// After the repair was undone: its renames wait again.
 pub(super) fn unsettle(journal_dir: &Path, operation: &str) -> Result<(), String> {
     for id in of_the_rename(journal_dir, operation) {
-        wait_again(journal_dir, &id)?;
+        // The mark as it was is put back last, over the plain one.
         leftovers_wait_again(journal_dir, &id)?;
+        wait_again(journal_dir, &id)?;
     }
     Ok(())
 }
@@ -102,13 +125,6 @@ fn followed(journal_dir: &Path, id: &str) -> Option<PlaylistEvent> {
     events_of(journal_dir, id).into_iter().rev().find(|event| {
         event.target == Target::RomMedia && event.kind == FollowKind::Follow && !event.planned
     })
-}
-
-/// The follow's own words for a name another file or game held.
-fn a_name_clash(said: &str) -> bool {
-    said == "two renamed games share this name"
-        || said.ends_with(" shares the name")
-        || said.contains(" already exists and was kept")
 }
 
 /// The follow left pictures of this step behind and the repair has dealt with

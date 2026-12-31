@@ -53,6 +53,25 @@ impl Left {
     }
 }
 
+/// The follow's own words for a name another file or game held.
+pub(super) fn a_name_clash(said: &str) -> bool {
+    said == "two renamed games share this name"
+        || said.ends_with(" shares the name")
+        || said.contains(" already exists and was kept")
+}
+
+/// The first of `skipped` that failed for a reason of its own: neither left on
+/// purpose nor a name clash, and not known to be gone from a folder that can
+/// be looked in.
+pub(super) fn first_failure(skipped: &[(PathBuf, String)]) -> Option<&(PathBuf, String)> {
+    skipped.iter().find(|(file, why)| {
+        let gone = std::fs::symlink_metadata(file)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            && file.parent().is_some_and(Path::is_dir);
+        Left::from_recorded(why).is_none() && !a_name_clash(why) && !gone
+    })
+}
+
 /// What one rename's latest done picture follow left.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StepLeft {

@@ -1916,6 +1916,18 @@ fn what_still_waits(
             )),
         }
     };
+    // A failure of its own is said as one, with what was said of it.
+    let failed = followed.is_some().then(|| {
+        history_ids.iter().find_map(|id| {
+            let event = events_of(journal_dir, id).into_iter().rev().find(|event| {
+                event.target == Target::RomMedia && event.kind == kind && !event.planned
+            })?;
+            super::follow_left::first_failure(&event.skipped).cloned()
+        })
+    });
+    if let Some((file, why)) = failed.flatten() {
+        return Some(Waiting::Failed { file, why });
+    }
     if let Some(file) = followed.iter().flatten().flatten().next() {
         return Some(held(file, Waiting::Artwork(file.clone())));
     }

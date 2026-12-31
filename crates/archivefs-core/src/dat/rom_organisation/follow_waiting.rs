@@ -21,6 +21,12 @@ pub enum Waiting {
     List(PathBuf),
     /// This picture or manual still has its old name.
     Artwork(PathBuf),
+    /// This picture or manual failed for a reason of its own, after which a
+    /// repair does not settle its rename.
+    Failed {
+        file: PathBuf,
+        why: String,
+    },
     /// A drive the games or lists are on did not answer.
     DriveAway,
     /// Some of the games are at neither their old nor their new name.
@@ -42,6 +48,7 @@ impl Waiting {
             // the button, and (a drive) when it answers again.
             Self::List(_)
             | Self::Artwork(_)
+            | Self::Failed { .. }
             | Self::DriveAway
             | Self::GamesNotFound
             | Self::RenameUnfinished
@@ -54,6 +61,7 @@ impl Waiting {
     pub fn place(&self) -> Option<&Path> {
         match self {
             Self::Folder(path) | Self::List(path) | Self::Artwork(path) => Some(path),
+            Self::Failed { file, .. } => Some(file),
             _ => None,
         }
     }
@@ -68,6 +76,9 @@ impl Waiting {
             }
             Self::List(_) => "a game list could not be read or changed".into(),
             Self::Artwork(_) => "a picture or manual could not be renamed".into(),
+            Self::Failed { why, .. } => {
+                format!("a picture or manual could not be dealt with: {why}")
+            }
             other => other.words(),
         }
     }
@@ -91,6 +102,9 @@ impl Waiting {
                 )
             }
             Self::Artwork(file) => format!("{} could not be renamed", file.display()),
+            Self::Failed { file, why } => {
+                format!("{} could not be dealt with: {why}", file.display())
+            }
             Self::DriveAway => {
                 "a drive did not answer. EmuWiz finishes them once it is back".into()
             }
@@ -141,6 +155,25 @@ pub(super) fn note(
     if !path.is_file() || super::follow_settled::is_settled(journal_dir, history_id) {
         return;
     }
+    write_note(history_id, &path, why, moves);
+}
+
+/// Marks `history_id` as waiting for a failure, also over a repair's record:
+/// such a mark always counts (see [`super::follow_settled::is_settled`]).
+pub(super) fn keep_failed(
+    journal_dir: &Path,
+    history_id: &str,
+    why: &Waiting,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) {
+    let path = mark(journal_dir, history_id);
+    if !path.is_file() {
+        super::playlist_follow::mark_follow_pending(journal_dir, history_id);
+    }
+    write_note(history_id, &path, why, moves);
+}
+
+fn write_note(history_id: &str, path: &Path, why: &Waiting, moves: &BTreeMap<PathBuf, PathBuf>) {
     let note = WaitingNote {
         why: why.clone(),
         games: moves.len(),
@@ -153,9 +186,9 @@ pub(super) fn note(
     // Into the mark itself, which is never away for a moment. Best effort: cut
     // short, only the reason is lost (it no longer reads), never the mark.
     if let Ok(text) = serde_json::to_string(&note)
-        && std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str())
+        && std::fs::read_to_string(path).ok().as_deref() != Some(text.as_str())
     {
-        super::playlist_follow::write_mark(history_id, &path, text.as_bytes());
+        super::playlist_follow::write_mark(history_id, path, text.as_bytes());
     }
 }
 
@@ -184,9 +217,12 @@ fn stat_of(path: &Path) -> (bool, u64, Option<std::time::SystemTime>) {
 
 fn dependence(journal_dir: &Path, history_id: &str, why: Option<&Waiting>) -> Dependence {
     let path = match why {
-        Some(Waiting::Folder(path) | Waiting::List(path) | Waiting::Artwork(path)) => {
-            Some(stat_of(path))
-        }
+        Some(
+            Waiting::Folder(path)
+            | Waiting::List(path)
+            | Waiting::Artwork(path)
+            | Waiting::Failed { file: path, .. },
+        ) => Some(stat_of(path)),
         _ => None,
     };
     let mark = std::fs::metadata(mark(journal_dir, history_id))

@@ -1110,7 +1110,7 @@ fn a_picture_left_alone_in_a_finished_ring_keeps_the_mark_and_is_not_planned_by_
         &crate::retroarch_playlist_relink::RelinkReport {
             skipped: vec![(
                 lib.folder.join("covers").join("L [a].png"),
-                "its name is shared".into(),
+                "two renamed games share this name".into(),
             )],
             ..Default::default()
         },
@@ -1181,7 +1181,7 @@ fn renames_caught_up_together_each_keep_only_their_own_leftover() {
     let left = lib.folder.join("covers").join("T [a].png");
     for (number, (step, moves)) in steps.iter().take(2).enumerate() {
         let skipped = if number == 0 {
-            vec![(left.clone(), "its name is shared".into())]
+            vec![(left.clone(), "two renamed games share this name".into())]
         } else {
             Vec::new()
         };
@@ -2012,4 +2012,78 @@ fn a_repair_leaves_a_shared_name_picture_alone_and_keeps_the_one_wanting_its_pla
     );
     assert_eq!(read("A [a].png").as_deref(), Some("first game's"));
     assert_eq!(read("A [a] (alternative).png"), None);
+}
+
+/// A repair never settles away a file that failed for a reason of its own: its
+/// rename keeps a mark naming it, the others are settled, and Undo puts the
+/// earlier mark back.
+#[test]
+fn a_repair_keeps_the_mark_of_a_rename_with_a_failed_file() {
+    use crate::dat::rom_organisation::follow_waiting::{Waiting, note, note_of};
+    use crate::dat::rom_organisation::picture_listing::Approved;
+    use crate::dat::rom_organisation::picture_repair::{repair, undo};
+    use crate::dat::rom_organisation::playlist_follow::{
+        FollowKind, PlaylistEvent, Target, append_event, mark_follow_pending, pending_follow_ids,
+        record_folder,
+    };
+    let lib = Ring::new(&["A [a].nes", "A [a2].nes", "A [a3].nes"]);
+    let covers = lib.folder.join("covers");
+    std::fs::create_dir_all(&covers).unwrap();
+    let at = |name: &str| covers.join(name);
+    std::fs::write(at("A [a3] (swapping).png"), "third game's").unwrap();
+    std::fs::write(at("Failed.png"), "never moved").unwrap();
+    let previews = lib.previews(&["A [a].nes", "A [a2].nes", "A [a3].nes"]);
+    let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+    let journal = lib.journal();
+    let applied = apply_rings(
+        &refs,
+        &lib.db,
+        &journal,
+        &RetroArchSaveLocations::default(),
+        1000,
+        &AtomicBool::new(false),
+        Hooks {
+            parent: "failed-kept",
+            after_batch: &mut |_| {},
+            progress: &mut |_| {},
+        },
+    );
+    assert!(applied.results.iter().all(|(_, result)| result.is_ok()));
+    let id = applied.ids[0].clone();
+    let event = PlaylistEvent {
+        target: Target::RomMedia,
+        kind: FollowKind::Follow,
+        at_unix: 1,
+        moves: vec![(lib.path("A [a].nes"), lib.path("A [a2].nes"))],
+        retroarch_running: false,
+        items: 0,
+        rewritten: Vec::new(),
+        skipped: vec![(at("Failed.png"), "it could not be renamed".into())],
+        planned: false,
+        identities: Vec::new(),
+        moved_entries: Vec::new(),
+        romm: Vec::new(),
+        tag_steps: Vec::new(),
+    };
+    append_event(&record_folder(&journal), &id, &event).unwrap();
+    mark_follow_pending(&journal, &id);
+    let before = Waiting::Artwork(at("Failed.png"));
+    note(&journal, &id, &before, &BTreeMap::new());
+
+    let report = repair(&journal, "failed-kept", &Approved::none()).unwrap();
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert_eq!(pending_follow_ids(&journal), vec![id.clone()]);
+    let kept = note_of(&journal, &id).unwrap();
+    assert_eq!(
+        kept.why,
+        Waiting::Failed {
+            file: at("Failed.png"),
+            why: "it could not be renamed".into()
+        }
+    );
+    assert_eq!(kept.places.len(), 1, "{kept:?}");
+
+    let report = undo(&journal, "failed-kept").unwrap();
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert_eq!(note_of(&journal, &id).unwrap().why, before);
 }
