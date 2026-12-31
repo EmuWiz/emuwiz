@@ -193,6 +193,34 @@ fn a_playlist_is_of_the_system_of_its_discs() {
     assert_eq!(platforms.get(&row.source).map(String::as_str), Some("PSX"));
 }
 
+/// Two systems in one folder: a playlist there is of neither for certain, so
+/// a rename of either one system leaves it alone.
+#[test]
+fn a_playlist_beside_games_of_two_systems_is_left_out_of_a_one_system_rename() {
+    let names = ["a_X.nes", "b_X.nes", "set_X.nes"];
+    for order in [["GameBoy", "AmstradGX4000"], ["AmstradGX4000", "GameBoy"]] {
+        let (f, mut state, paths) = previewed(&[
+            (names[0], order[0]),
+            (names[1], order[1]),
+            (names[2], "GameBoy"),
+        ]);
+        // The third row stands for a set: the library has no game at its path.
+        state.last_games.truncate(2);
+        state.platforms.remove(&paths[2]);
+        know_systems_of(&mut state.platforms, &state.last_games, &state.rows);
+        assert_eq!(state.platform_of(&paths[2]), "");
+        state.rename_only = Some("GameBoy".into());
+        assert_eq!(state.asked_count(), 1);
+        state.start_apply();
+        wait(&mut state);
+        let game_boy = order.iter().position(|s| *s == "GameBoy").unwrap();
+        assert!(!exists(&f, names[game_boy]), "{:?}", state.message);
+        assert!(exists(&f, names[1 - game_boy]) && exists(&f, names[2]));
+        let left: Vec<_> = state.rows.iter().map(|row| row.source.clone()).collect();
+        assert_eq!(left, [paths[1 - game_boy].clone(), paths[2].clone()]);
+    }
+}
+
 /// The games at work just before each file moves, during a real rename.
 fn at_work_during(f: &Fixture, state: &RuleState) -> Vec<Vec<PathBuf>> {
     use archivefs_core::dat::rename_apply::gate_pause::hooks::BEFORE_FILE_CHANGE;

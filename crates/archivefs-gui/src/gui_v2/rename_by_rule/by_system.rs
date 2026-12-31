@@ -160,7 +160,9 @@ impl RuleState {
 }
 
 /// A row can stand for a game under another path (the playlist that leads its
-/// discs): it is of the system of the games beside it.
+/// discs): it is of the system of the games beside it. Where those are of
+/// several systems nothing tells whose it is, so it stays without one and is
+/// never part of a rename of one system.
 pub(super) fn know_systems_of(
     platforms: &mut HashMap<PathBuf, String>,
     games: &[RuleGame],
@@ -174,13 +176,19 @@ pub(super) fn know_systems_of(
     if unknown.is_empty() {
         return;
     }
-    let beside: HashMap<Option<&Path>, &String> = games
-        .iter()
-        .map(|game| (game.path.parent(), &game.platform))
-        .collect();
+    let mut beside: HashMap<Option<&Path>, BTreeSet<&str>> = HashMap::new();
+    for game in games {
+        beside
+            .entry(game.path.parent())
+            .or_default()
+            .insert(&game.platform);
+    }
     for path in unknown {
-        if let Some(system) = beside.get(&path.parent()) {
-            platforms.insert(path.to_path_buf(), (*system).clone());
+        if let Some(systems) = beside.get(&path.parent())
+            && systems.len() == 1
+            && let Some(system) = systems.first()
+        {
+            platforms.insert(path.to_path_buf(), (*system).to_owned());
         }
     }
 }
