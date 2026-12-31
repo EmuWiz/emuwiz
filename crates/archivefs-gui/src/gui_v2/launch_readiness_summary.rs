@@ -2409,7 +2409,7 @@ pub(crate) fn action_label(action: ReadinessAction) -> &'static str {
         ReadinessAction::AddArcadeFolder => "Add a ROM or BIOS folder",
         ReadinessAction::OpenActivity => "Open Activity",
         ReadinessAction::PlayWithoutCheats => "Play without cheats",
-        ReadinessAction::PlayFromZip => "Play from ZIP",
+        ReadinessAction::PlayFromZip => "Play from archive",
         ReadinessAction::PrepareCopy => "Prepare a copy",
         ReadinessAction::LookUpOnline => super::hasheous_check::SHORTCUT_LABEL,
         ReadinessAction::UseOtherCopy(_) => "Use the other copy instead",

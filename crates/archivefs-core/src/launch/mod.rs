@@ -365,8 +365,9 @@ pub use dolphin_command::{
 pub use dolphin_execution::{
     DolphinLaunchCommandFacts, DolphinLaunchExecutionError, DolphinLaunchExitReport,
     DolphinLaunchPreflightError, DolphinLaunchPreflightErrorKind, DolphinLaunchRequest,
-    DolphinLaunchSpawnError, LaunchedDolphinProcess, preflight_and_launch_dolphin,
-    preflight_dolphin_launch, spawn_dolphin,
+    DolphinLaunchSpawnError, LaunchedDolphinProcess, dolphin_archive_request,
+    launch_dolphin_from_archive, preflight_and_launch_dolphin, preflight_dolphin_launch,
+    spawn_dolphin,
 };
 pub use dosbox_autoexec::{
     ApprovalMismatch, DosBoxGameReview, DosBoxReviewProblem, DosBoxStartApproval, ReviewedStart,
