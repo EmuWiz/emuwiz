@@ -1653,10 +1653,22 @@ pub fn events_of(journal_dir: &Path, history_id: &str) -> Vec<PlaylistEvent> {
 /// lines; only those saying History could not record something are repeated.
 pub fn summarise(events: &[PlaylistEvent], lines: &[String]) -> Option<String> {
     let (mut media, mut lists, mut playlists, mut romm, mut held) = (0, 0, 0, 0, 0);
+    // A picture that went by way of a temporary name, or in several steps, is
+    // one picture: counted by the file it is, not by its moves.
+    let mut pictures = std::collections::BTreeSet::new();
     let mut left: Vec<String> = Vec::new();
     for event in events.iter().filter(|event| !event.planned) {
         match event.target {
-            Target::RomMedia | Target::EsDeMedia => media += event.items,
+            Target::RomMedia | Target::EsDeMedia => {
+                let known = event.identities.len() == event.rewritten.len()
+                    && event.identities.iter().all(|id| *id != (0, 0, 0));
+                if known && !event.identities.is_empty() {
+                    let undo = event.kind == FollowKind::Undo;
+                    pictures.extend(event.identities.iter().map(|id| (undo, *id)));
+                } else {
+                    media += event.items;
+                }
+            }
             Target::RomGamelist | Target::EsDe => lists += event.items,
             Target::RetroArch => playlists += event.items,
             Target::Romm => romm += event.romm.len(),
@@ -1674,6 +1686,7 @@ pub fn summarise(events: &[PlaylistEvent], lines: &[String]) -> Option<String> {
             )
         }));
     }
+    media += pictures.len();
     let mut said = Vec::new();
     if media + lists + playlists > 0 {
         said.push(format!(
@@ -1704,7 +1717,17 @@ pub fn summarise(events: &[PlaylistEvent], lines: &[String]) -> Option<String> {
     }
     let mut unrecorded: Vec<&String> = lines
         .iter()
-        .filter(|line| line.contains("could not be recorded"))
+        .filter(|line| {
+            line.contains("could not be recorded")
+                // Lists left for later: said once, never lost in the account.
+                || [
+                    HOME_LISTS_WAIT,
+                    HOME_LISTS_WAIT_UNDO,
+                    HOME_LISTS_NOT_NOTED,
+                    HOME_LISTS_NOT_NOTED_UNDO,
+                ]
+                .contains(&line.as_str())
+        })
         .collect();
     unrecorded.dedup();
     said.extend(unrecorded.into_iter().cloned());
@@ -2787,5 +2810,50 @@ mod list_backup_tests {
         assert!(follow_turn_within(&journal, short).is_none());
         drop(other);
         assert!(follow_turn_within(&journal, short).is_some());
+    }
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+
+    fn pictures(kind: FollowKind, moves: &[(&str, &str, u64)]) -> PlaylistEvent {
+        PlaylistEvent {
+            target: Target::RomMedia,
+            kind,
+            at_unix: 0,
+            moves: Vec::new(),
+            retroarch_running: false,
+            items: moves.len(),
+            rewritten: moves
+                .iter()
+                .map(|(from, to, _)| (PathBuf::from(from), PathBuf::from(to)))
+                .collect(),
+            skipped: Vec::new(),
+            planned: false,
+            identities: moves.iter().map(|(_, _, inode)| (1, *inode, 5)).collect(),
+            moved_entries: Vec::new(),
+            romm: Vec::new(),
+            tag_steps: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_picture_moved_by_way_of_a_temporary_name_is_counted_once() {
+        let events = [
+            pictures(FollowKind::Follow, &[("a", "t", 1), ("b", "a", 2)]),
+            pictures(FollowKind::Follow, &[("t", "b", 1)]),
+        ];
+        let said = summarise(&events, &[]).unwrap();
+        assert!(
+            said.contains("Followed: 2 artwork or manual file(s)"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn lists_left_for_later_are_still_said_in_the_account() {
+        let said = summarise(&[], &[HOME_LISTS_WAIT.to_string()]).unwrap();
+        assert_eq!(said, HOME_LISTS_WAIT);
     }
 }
