@@ -458,7 +458,21 @@ pub fn list_pictures_approving(
         }
     }
     out.moves.retain(|one| !blocked.contains(one));
-    keep_both(&mut out, &own, &displaced);
+    // A name whose present picture is going is free: only the claimants for
+    // it are in question.
+    let leaving: BTreeSet<PathBuf> = out
+        .moves
+        .iter()
+        .map(|(from, _)| from.clone())
+        .chain(
+            out.lines
+                .iter()
+                .filter(|line| line.action == Action::GiveWay)
+                .map(|line| line.from.clone()),
+        )
+        .collect();
+    let settled: BTreeSet<PathBuf> = own.union(&leaving).cloned().collect();
+    keep_both(&mut out, &settled, &displaced);
     retire_parked(&mut out);
     out
 }
@@ -845,6 +859,16 @@ mod claim_tests {
         assert_eq!(out.moves, [(path("a.png"), beside)]);
         assert_eq!(out.lines[0].action, Action::AlternativeMove);
         assert_eq!(out.lines[1].action, Action::Duplicate);
+
+        // Where nobody knows whose the picture at the name is, both stay.
+        out.lines[0] = Line {
+            action: Action::Conflict,
+            from: path("a.png"),
+            to: Some(path("x.png")),
+            evidence: Evidence::Proven,
+        };
+        keep_both(&mut out, &BTreeSet::new(), &BTreeSet::new());
+        assert_eq!(out.lines[0].action, Action::Conflict);
     }
 }
 
