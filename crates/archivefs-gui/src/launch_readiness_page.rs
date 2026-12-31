@@ -2968,6 +2968,17 @@ impl StandaloneLaunchState {
             started.map(|(game, program)| launch_choice::UseClaim::xemu(&game, &program));
     }
 
+    #[cfg(test)]
+    pub(crate) fn refused_at_once_for_test(&mut self, path: &Path, why: &str) {
+        let (sender, receiver) = mpsc::channel();
+        let _ = sender.send(Err(why.to_owned()));
+        self.tracked = Some((
+            path.into(),
+            "sameboy".into(),
+            StandaloneLaunchStage::Starting(receiver),
+        ));
+    }
+
     pub(crate) fn start(&mut self, request: StandaloneLaunchRequest) {
         let offered = self.offer.take();
         self.start_with_claim(request, offered);
