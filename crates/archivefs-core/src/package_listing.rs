@@ -39,6 +39,49 @@ const LISTED: &[(&str, &[&str])] = &[
     ("Yamaha Copera", &["bin", "md"]),
 ];
 
+/// The systems the registry holds by folder name alone: no signature, no
+/// emulator route. A folder that names one of them corrects an earlier
+/// extension or header GUESS made for a file in it (a Mega Drive label from a
+/// `SEGA` header under `project-egg`, N64 for an Aleck 64 `.z64`), and nothing
+/// stronger: see `folder_redetect::from_folder_names`.
+const NAME_ONLY: &[&str] = &[
+    "Aleck 64",
+    "Channel F",
+    "CreatiVision",
+    "Famicom Disk System",
+    "Game Pocket Computer",
+    "Game.com",
+    "Gizmondo",
+    "Leapster",
+    "Mega Duck",
+    "My Vision",
+    "NUON",
+    "Nintendo DSi",
+    "Nintendo DSiWare",
+    "Pasopia",
+    "Project EGG",
+    "RCA Studio II",
+    "SC-3000",
+    "SG-1000",
+    "Sanyo MBC-550",
+    "Sharp MZ",
+    "Sharp MZ-2200",
+    "Sharp X1",
+    "Sufami Turbo",
+    "TI-99/4A",
+    "Telenova Compis",
+    "V.Smile",
+    "Videopac G7400",
+    "Visicom",
+    "Yamaha Copera",
+    "Zeebo",
+];
+
+/// Whether the registry knows `platform` by its folder name alone.
+pub(crate) fn is_name_only(platform: &str) -> bool {
+    NAME_ONLY.contains(&platform)
+}
+
 /// The file endings listed under a folder that names `platform`.
 pub(crate) fn endings_for(platform: &str) -> &'static [&'static str] {
     LISTED
@@ -81,6 +124,19 @@ mod tests {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), LISTED.len(), "a system is listed twice");
+    }
+
+    #[test]
+    fn the_name_only_systems_are_registry_systems_without_an_emulator_route() {
+        for id in NAME_ONLY {
+            let platform = platform_by_id(id).unwrap_or_else(|| panic!("{id} is not registered"));
+            assert!(platform.preferred_emulator.is_none(), "{id}");
+            assert!(platform.magic.is_empty(), "{id} has a signature");
+        }
+        assert_eq!(NAME_ONLY.len(), 30);
+        for (id, _) in LISTED {
+            assert!(is_name_only(id), "{id} is listed but not name-only");
+        }
     }
 
     #[test]
