@@ -244,3 +244,48 @@ fn the_media_look_tells_its_progress_and_stops_when_cancelled() {
     assert!(stopped.renames.is_empty(), "a stopped look finds nothing");
     assert_eq!(after_stop, 0, "a stopped look tells nothing more");
 }
+
+#[test]
+fn list_backups_go_to_the_recovery_folder_one_per_list_per_operation() {
+    use crate::dat::rom_organisation::playlist_follow::follow_in_home;
+    let folder = renamed();
+    let games = folder.temp.path().join("gamegear");
+    let journal = folder.temp.path().join("journal");
+    let first = BTreeMap::from([(games.join("Old & Bold.gg"), games.join("New.gg"))]);
+    let second = BTreeMap::from([(games.join("Other.gg"), games.join("Other2.gg"))]);
+    std::fs::rename(games.join("Other.gg"), games.join("Other2.gg")).unwrap();
+    // Two chunks of one operation rewrite the same list.
+    follow_in_home(None, &journal, &["one"], FollowKind::Follow, &first);
+    follow_in_home(None, &journal, &["one"], FollowKind::Follow, &second);
+    let beside: Vec<_> = std::fs::read_dir(&games)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".emuwiz-before-"))
+        .collect();
+    assert!(beside.is_empty(), "no backup is left beside the games");
+    let kept: Vec<_> = walk(
+        &folder
+            .temp
+            .path()
+            .join("journal-retroarch-playlists/list-backups"),
+    );
+    assert_eq!(kept.len(), 1, "one backup per list per operation: {kept:?}");
+    assert_eq!(
+        std::fs::read_to_string(&kept[0]).unwrap(),
+        LIST,
+        "it is the list as it was before the operation"
+    );
+    let now = std::fs::read_to_string(games.join("gamelist.xml")).unwrap();
+    assert!(now.contains("New.gg") && now.contains("Other2.gg"), "{now}");
+}
+
+fn walk(folder: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(folder)
+        .map(|read| {
+            read.flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_file())
+                .collect()
+        })
+        .unwrap_or_default()
+}

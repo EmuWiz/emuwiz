@@ -1719,6 +1719,19 @@ pub(super) fn still_waits(
     what_still_waits(home, journal_dir, history_ids, kind, moves)
 }
 
+/// The operation (one Apply) the rename `id` belongs to: its group's parent or
+/// id, else the rename's own id. One small file read.
+fn operation_of(journal_dir: &Path, id: &str) -> String {
+    let own = || id.to_string();
+    let Some(name) = crate::dat::rename_apply::journal::journal_file_name(id) else {
+        return own();
+    };
+    crate::dat::rename_apply::journal::read_journal(&journal_dir.join(name))
+        .ok()
+        .and_then(|journal| super::game_rename::rename_group_of(&journal))
+        .map_or_else(own, |group| group.operation().to_string())
+}
+
 /// What is left to do for `moves`, if anything: a list held by an open app, or
 /// a file or gamelist beside the games that still has the other name.
 fn what_still_waits(
@@ -2065,6 +2078,24 @@ fn follow_in_home_locked(
             .to_string(),
         );
     }
+    // Backups of the lists this follow rewrites go to EmuWiz's own recovery
+    // folder (never beside the games, where a frontend or RomM scans them),
+    // one per list per operation: the first, made before the operation's
+    // first change, is the one kept.
+    let _backups = history_ids.first().map(|id| {
+        crate::es_de_gamelist_relink::BackupHome::enter(
+            record_folder(journal_dir).join("list-backups"),
+            format!(
+                "{}-{}",
+                operation_of(journal_dir, id),
+                if kind == FollowKind::Undo {
+                    "undo"
+                } else {
+                    "follow"
+                }
+            ),
+        )
+    });
     let es_de_open = home.is_some() && crate::es_de_gamelist_relink::es_de_may_be_running();
     // Without a home folder (tests) no ES-DE of the person's is in play, so
     // whatever else runs on this computer is not looked at.

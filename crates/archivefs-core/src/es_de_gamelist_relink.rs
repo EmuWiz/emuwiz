@@ -425,10 +425,103 @@ pub(crate) fn seal_within(path: &Path, limit: usize) -> Result<Seal, String> {
     })
 }
 
+thread_local! {
+    static BACKUP_HOME: std::cell::RefCell<Option<(PathBuf, String)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While held, the backups [`keep_backup`] makes go to `folder` (EmuWiz's own
+/// recovery storage, outside every folder a game program scans), one per list
+/// per `operation`: a later write of the same list in the same operation keeps
+/// the backup already there (the list as it was before the operation), never
+/// another. Held by the follow of a rename; without it a backup is kept beside
+/// the list as before.
+pub struct BackupHome(());
+
+impl BackupHome {
+    pub fn enter(folder: PathBuf, operation: String) -> Self {
+        BACKUP_HOME.with(|home| *home.borrow_mut() = Some((folder, operation)));
+        Self(())
+    }
+}
+
+impl Drop for BackupHome {
+    fn drop(&mut self) {
+        BACKUP_HOME.with(|home| *home.borrow_mut() = None);
+    }
+}
+
+/// The file name a list's backup has in the recovery folder: the operation and
+/// the list's whole path, so lists of the same name in other folders never meet.
+fn recovery_name(operation: &str, file: &Path) -> String {
+    use std::hash::{Hash, Hasher};
+    let flat: String = file
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c == '/' || c == '\\' { '_' } else { c })
+        .collect();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    file.hash(&mut hasher);
+    let flat: String = flat
+        .chars()
+        .rev()
+        .take(120)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("{operation}.{:016x}.{flat}.emuwiz-before", hasher.finish())
+}
+
+/// [`keep_backup`] into the recovery folder `home`: the first backup of this
+/// list in this operation is kept, a later request answers with it.
+fn keep_backup_in(
+    home: &Path,
+    operation: &str,
+    file: &Path,
+    bytes: &[u8],
+    stamp: u64,
+) -> Result<PathBuf, String> {
+    use crate::dat::rename_apply::noclobber::{NoClobberError, rename_noreplace};
+    use std::io::Write;
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(home)
+        .map_err(|e| format!("could not keep a backup: {e}"))?;
+    let backup = home.join(recovery_name(operation, file));
+    let staging = home.join(format!(".staging-{}-{stamp}", std::process::id()));
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&staging)
+        .and_then(|mut out| {
+            out.write_all(bytes)?;
+            out.sync_all()
+        })
+        .map_err(|e| format!("could not keep a backup: {e}"))?;
+    match rename_noreplace(&staging, &backup) {
+        Ok(()) => Ok(backup),
+        // The list's first backup of this operation is already there.
+        Err(NoClobberError::DestinationExists) => {
+            let _ = std::fs::remove_file(&staging);
+            Ok(backup)
+        }
+        Err(error) => {
+            let _ = std::fs::remove_file(&staging);
+            Err(format!("could not keep a backup: {error}"))
+        }
+    }
+}
+
 /// Keeps `bytes` beside `file` as `<name>.emuwiz-before-<stamp>[-n]`: staged
 /// in a file of its own, then renamed into place without ever replacing one.
 /// Only that staging file is ever removed, never a backup.
 fn keep_backup(file: &Path, bytes: &[u8], stamp: u64) -> Result<PathBuf, String> {
+    if let Some((home, operation)) = BACKUP_HOME.with(|home| home.borrow().clone()) {
+        return keep_backup_in(&home, &operation, file, bytes, stamp);
+    }
     use crate::dat::rename_apply::noclobber::{NoClobberError, rename_noreplace};
     use std::io::Write;
     let name = file
