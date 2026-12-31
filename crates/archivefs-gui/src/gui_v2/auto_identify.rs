@@ -2205,19 +2205,22 @@ impl super::App {
                 let snapshot = crate::dat_catalogue_picker::load_inventory_snapshot()
                     .map_err(|e| e.to_string())?;
                 archivefs_core::phase_log::mark("count: catalogue inventory loaded");
-                // Avoid re-running carry_results_over if startup carry-over
-                // already completed this session.
-                if !relink_reported.load(Ordering::Relaxed) {
-                    carry_results_over(
-                        &database,
-                        snapshot.inputs(),
-                        &results_moved,
-                        &relink_reported,
-                    );
-                    archivefs_core::phase_log::mark(
-                        "count: saved results carried over to the installed lists",
-                    );
-                }
+                // A newer pack names every list again: results of a list
+                // whose content is the same move to its new id, unread. The
+                // start did this already, on its own; this is for a list
+                // update that arrives while EmuWiz runs (nothing left to move
+                // costs one index read). Never skipped because the start
+                // reported: that flag is also set by every finished count, so
+                // a later update's results would stay under the old list ids.
+                carry_results_over(
+                    &database,
+                    snapshot.inputs(),
+                    &results_moved,
+                    &relink_reported,
+                );
+                archivefs_core::phase_log::mark(
+                    "count: saved results carried over to the installed lists",
+                );
                 let (note, counted) =
                     archivefs_core::dat::catalogue_change::paths().map_err(|e| e.to_string())?;
                 let (counts, planned) =
