@@ -1797,7 +1797,8 @@ impl RuleState {
         }
         self.message = Some(self.resume.with_account(message));
         if let Ok((_, journal, _)) = self.locations() {
-            self.permissions.refresh_pending(&journal);
+            self.permissions
+                .refresh_pending(&journal, &self.last_transaction);
         }
         Some(renamed)
     }
@@ -2404,7 +2405,9 @@ impl App {
         if !self.rename_rule.permissions.checked {
             self.rename_rule.permissions.checked = true;
             if let Ok((_, journal, _)) = self.rename_rule.locations() {
-                self.rename_rule.permissions.refresh_pending(&journal);
+                self.rename_rule
+                    .permissions
+                    .refresh_pending(&journal, &self.rename_rule.last_transaction);
             }
         }
         if !self.rename_rule.rows.is_empty() {

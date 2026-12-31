@@ -114,8 +114,8 @@ impl PermissionCheck {
     /// Asks workers what still waits and what repairs left. The second lists
     /// game folders, so it is not asked again and again while something waits,
     /// and a drive that does not answer never holds back the first.
-    pub fn refresh_pending(&mut self, journal: &std::path::Path) {
-        self.refresh_waiting(journal);
+    pub fn refresh_pending(&mut self, journal: &std::path::Path, just_made: &[String]) {
+        self.refresh_waiting(journal, just_made);
         if self.looking_left.is_some() {
             return;
         }
@@ -129,15 +129,15 @@ impl PermissionCheck {
 
     /// Asks a worker what still waits; the answer is taken by
     /// [`RuleState::poll_permissions`] when it is ready.
-    fn refresh_waiting(&mut self, journal: &std::path::Path) {
+    fn refresh_waiting(&mut self, journal: &std::path::Path, just_made: &[String]) {
         self.looked = Some(std::time::Instant::now());
         if self.looking.is_some() {
             return;
         }
-        let journal = journal.to_path_buf();
+        let (journal, just_made) = (journal.to_path_buf(), just_made.to_vec());
         let (sender, receiver) = channel();
         std::thread::spawn(move || {
-            let _ = sender.send(follow_overview::read(&journal));
+            let _ = sender.send(follow_overview::read(&journal, &just_made));
         });
         self.looking = Some(receiver);
     }
@@ -215,7 +215,8 @@ impl RuleState {
                 .is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(5))
             && let Ok((_, journal, _)) = self.locations()
         {
-            self.permissions.refresh_waiting(&journal);
+            self.permissions
+                .refresh_waiting(&journal, &self.last_transaction);
         }
         let receiver = self.permissions.finishing.as_ref()?;
         let (result, waiting) = match receiver.try_recv() {
@@ -240,6 +241,7 @@ impl RuleState {
         // The person asked: whatever failed before is tried again now.
         follow_waiting::forget_failures(&journal);
         let places = self.permissions.finishing_places.clone();
+        let just_made = self.last_transaction.clone();
         // What the page shows waiting, until the worker has looked itself.
         *places
             .lock()
@@ -248,14 +250,14 @@ impl RuleState {
             *places
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                follow_overview::read(&journal);
+                follow_overview::read(&journal, &just_made);
             let line = follow::finish_follows(home.as_deref(), &journal, None);
             // Still waiting after this try: not repeated by itself until
             // what it depended on changes (the button tries again).
             for id in follow::pending_follow_ids(&journal) {
                 follow_waiting::remember_failure(&journal, &id);
             }
-            let _ = sender.send((line, follow_overview::read(&journal)));
+            let _ = sender.send((line, follow_overview::read(&journal, &just_made)));
         });
         self.permissions.finishing = Some(receiver);
     }
@@ -384,7 +386,6 @@ pub(super) fn show_pending(ui: &mut egui::Ui, state: &mut RuleState, busy: bool)
         ui,
         &state.permissions.waiting,
         &state.permissions.left,
-        &state.last_transaction,
         busy,
     )
 }
@@ -397,9 +398,8 @@ mod finish_words_tests {
     fn finished_is_said_only_when_nothing_is_left_waiting() {
         let done = finish_words(Some("3 lists were updated.".into()), &Overview::default());
         assert!(done.starts_with("Finished") && done.ends_with("3 lists were updated."));
-        let left = Overview {
-            waiting: vec![waiting_status::tests::waiting("ZX Spectrum", 4)],
-        };
+        let left =
+            waiting_status::tests::overview(vec![waiting_status::tests::waiting("ZX Spectrum", 4)]);
         let said = finish_words(Some("The drive did not answer.".into()), &left);
         assert!(!said.contains("Finished"), "{said}");
         assert!(said.ends_with("The drive did not answer."));
@@ -434,9 +434,7 @@ mod hold_tests {
     fn spectrum() -> Overview {
         let mut waiting = waiting_status::tests::waiting("ZX Spectrum", 4);
         waiting.folder = Some("/games/zxs".into());
-        Overview {
-            waiting: vec![waiting],
-        }
+        waiting_status::tests::overview(vec![waiting])
     }
 
     #[test]
@@ -461,9 +459,7 @@ mod hold_tests {
         let mut unknown = waiting_status::tests::waiting("", 0);
         (unknown.folder, unknown.system) = (None, None);
         let mut check = PermissionCheck::default();
-        let _running = check.pretend_finishing(Overview {
-            waiting: vec![unknown],
-        });
+        let _running = check.pretend_finishing(waiting_status::tests::overview(vec![unknown]));
         assert!(!check.holds(&files(&["/games/gb/A.gb"])));
     }
 }
