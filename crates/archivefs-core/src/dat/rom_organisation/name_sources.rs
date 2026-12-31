@@ -649,6 +649,9 @@ pub enum SkipKind {
     /// Another file already has the new name (often a correctly named copy
     /// of the same game: a duplicate). Nothing is overwritten.
     DestinationExists,
+    /// The new name is held by a file with exactly the same bytes: an extra
+    /// copy of a game already named correctly. Left as it is; not a decision.
+    ExtraCopy,
     /// A file whose name differs from the new name only by case exists.
     CaseOnly,
     /// Another game in the same list would get the same name.
@@ -698,6 +701,7 @@ impl RuleRow {
                 ConflictKind::CaseOnlyExists | ConflictKind::CaseOnlyInPlan,
             )) => SkipKind::CaseOnly,
             Some(RefusalKind::Conflict(ConflictKind::SameNameInPlan)) => SkipKind::SameNameInList,
+            Some(RefusalKind::ExtraCopy) => SkipKind::ExtraCopy,
             Some(RefusalKind::SaveNameTaken) => SkipKind::SaveNameTaken,
             Some(RefusalKind::TitleOnly(_)) => SkipKind::ArchiveTitleOnly,
             // This page's own reasons: its own words, defined beside it.

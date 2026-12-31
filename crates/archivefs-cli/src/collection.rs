@@ -760,6 +760,10 @@ fn rename_eligibility(
                     }
                     let key = match &row.preview {
                         Ok(_) => "ready to rename".to_string(),
+                        Err(_) if row.refusal == Some(game_rename::RefusalKind::ExtraCopy) => {
+                            "extra copy of a game already named correctly: left as it is"
+                                .to_string()
+                        }
                         Err(why) if why == name_sources::NAME_UNCHANGED => {
                             "already named".to_string()
                         }
