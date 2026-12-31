@@ -2220,6 +2220,15 @@ impl NativeWorkflows {
         }
     }
 
+    /// [`Self::show_disc_play_refusal`] for the compact card of `game_id`.
+    pub(super) fn show_card_disc_refusal(&mut self, ui: &mut egui::Ui, game_id: i64) {
+        if self.selected_game == Some(game_id)
+            && let Some(selected) = self.selected.clone()
+        {
+            self.show_disc_play_refusal(ui, game_id, &selected);
+        }
+    }
+
     /// Recheck runs in place; every other action routes to its workflow.
     pub(super) fn readiness_action_route(
         &mut self,
