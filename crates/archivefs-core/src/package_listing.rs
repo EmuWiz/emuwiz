@@ -199,7 +199,7 @@ mod tests {
             "unsupported"
         ));
         assert!(current(
-            Path::new("/lib/zeebo/art/Texture.dds"),
+            Path::new("/lib/zeebo/art/Texture.xyz"),
             root,
             "unsupported"
         ));
