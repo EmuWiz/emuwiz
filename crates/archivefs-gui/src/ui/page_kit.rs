@@ -749,11 +749,18 @@ mod tests {
         for (width, wrapping) in [(560.0, false), (340.0, false), (340.0, true)] {
             let context = egui::Context::default();
             let mut rect = egui::Rect::NOTHING;
+            let mut seen = String::new();
             let text = "Not in use: the folder at this place is not the one you confirmed, so its games keep the system EmuWiz finds";
             let out = context.run(egui::RawInput::default(), |context| {
                 egui::CentralPanel::default().show(context, |ui| {
                     ui.set_max_width(width);
                     let mut chip = |ui: &mut egui::Ui| {
+                        seen = format!(
+                            "available {} vertical {} wrap {}",
+                            ui.available_width(),
+                            ui.layout().is_vertical(),
+                            ui.layout().main_wrap
+                        );
                         rect = status_chip(ui, text, Chip::Attention).rect;
                     };
                     if wrapping {
@@ -766,7 +773,11 @@ mod tests {
                     }
                 });
             });
-            assert!(rect.width() <= width + 1.0, "{} in {width}", rect.width());
+            assert!(
+                rect.width() <= width + 1.0,
+                "{} in {width} ({seen}, wrapping {wrapping})",
+                rect.width()
+            );
             // More than one line, whatever the font size: compared with the
             // same chip holding a short word, not with a fixed pixel count.
             let mut one_line = egui::Rect::NOTHING;
