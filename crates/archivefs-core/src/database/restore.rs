@@ -660,6 +660,9 @@ pub fn restore_database(
     ) {
         log::warn!("safety backup {}: {reason}", emergency.display());
     }
+    if let Err(reason) = crate::confirmed_playback::back_up(&plan.live_database_path, &emergency) {
+        log::warn!("safety backup {}: {reason}", emergency.display());
+    }
 
     let staging = stage_replacement(plan, &staged)
         .and_then(|schema| {
@@ -785,6 +788,18 @@ pub fn restore_database(
     if !confirmations.is_empty() {
         receipt.message.push(' ');
         receipt.message.push_str(&confirmations);
+    }
+    // The games confirmed as working, too. Rolling this restore back leaves
+    // them: an answer for a record that is not there is simply not shown.
+    match crate::confirmed_playback::restore(&plan.live_database_path, &plan.selected_backup_path) {
+        Ok(0) => {}
+        Ok(added) => receipt.message.push_str(&format!(
+            " Your confirmation that a game works was put back for {added} {}.",
+            if added == 1 { "game" } else { "games" }
+        )),
+        Err(reason) => receipt.message.push_str(&format!(
+            " The games you confirmed as working were not restored from this backup: {reason}"
+        )),
     }
     log.publish(&receipt);
     receipt.message.push_str(&log.suffix());
