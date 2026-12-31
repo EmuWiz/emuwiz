@@ -1946,12 +1946,7 @@ fn a_repair_leaves_a_shared_name_picture_alone_and_keeps_the_one_wanting_its_pla
     );
     assert!(applied.results.iter().all(|(_, result)| result.is_ok()));
     // History says the follow left these two behind.
-    let id = applied.results[0]
-        .1
-        .as_ref()
-        .unwrap()
-        .transaction_id
-        .clone();
+    let id = applied.ids[0].clone();
     let left_by_follow = PlaylistEvent {
         target: Target::RomMedia,
         kind: FollowKind::Follow,
