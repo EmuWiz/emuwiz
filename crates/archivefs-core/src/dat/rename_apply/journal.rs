@@ -538,8 +538,27 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// The journal's `state`, read without building the rest of the document.
+/// `None` when the bytes are not an object with a state this build knows.
+fn state_only(bytes: &[u8]) -> Option<TransactionState> {
+    #[derive(serde::Deserialize)]
+    struct OnlyState {
+        state: TransactionState,
+    }
+    serde_json::from_slice::<OnlyState>(bytes)
+        .ok()
+        .map(|only| only.state)
+}
+
 fn check_finalise_transition(path: &Path, next: &RenameTransaction) -> Result<(), ArchiveFsError> {
-    let old = match read_regular_journal(path) {
+    let read = read_regular_journal(path);
+    // Fast path: only the "state" member is built; the rest of the (many MB)
+    // journal is scanned past, not turned into a value tree. Anything this
+    // does not parse as an object with a readable state takes the full path
+    // below, exactly as before.
+    let fast = read.as_ref().ok().and_then(|bytes| state_only(bytes));
+    let old = match read {
+        Ok(_) if fast.is_some() => fast,
         Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
             Ok(value) => match serde_json::from_value::<TransactionState>(value["state"].clone()) {
                 Ok(state) => Some(state),
@@ -621,23 +640,33 @@ pub fn write_journal(dir: &Path, transaction: &RenameTransaction) -> Result<(), 
         ))
     })?;
     let path = dir.join(name);
-    check_finalise_transition(&path, transaction)?;
-    let body = serde_json::to_string_pretty(transaction).map_err(|error| {
+    timed(Phase::Check, || {
+        check_finalise_transition(&path, transaction)
+    })?;
+    let body = timed(Phase::Serialise, || {
+        serde_json::to_string_pretty(transaction)
+    })
+    .map_err(|error| {
         ArchiveFsError::Config(format!(
             "failed to serialize rename transaction journal: {error}"
         ))
     })?;
-    let intent = super::seal::begin(dir, &path, transaction).map_err(ArchiveFsError::Config)?;
+    let intent = timed(Phase::SealBegin, || {
+        super::seal::begin(dir, &path, transaction)
+    })
+    .map_err(ArchiveFsError::Config)?;
     #[cfg(test)]
     if let Some(hook) = super::seal::hooks::AFTER_INTENT.with(|hook| hook.borrow_mut().take()) {
         hook();
     }
-    crate::atomic_write_text(&path, &format!("{body}\n"))?;
+    timed(Phase::AtomicWrite, || {
+        crate::atomic_write_text(&path, &format!("{body}\n"))
+    })?;
     #[cfg(test)]
     if let Some(hook) = super::seal::hooks::BEFORE_COMMIT.with(|hook| hook.borrow_mut().take()) {
         hook().map_err(ArchiveFsError::Config)?;
     }
-    super::seal::commit(intent).map_err(ArchiveFsError::Config)
+    timed(Phase::SealCommit, || super::seal::commit(intent)).map_err(ArchiveFsError::Config)
 }
 
 /// Why a journal could not be used, for a caller that has to tell a storage
@@ -1110,6 +1139,57 @@ thread_local! {
     /// (journal writes, nanoseconds in them, bytes written) by this thread
     /// since the last [`take_checkpoint_stats`].
     static CHECKPOINTS: std::cell::Cell<(u32, u128, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
+}
+
+/// The parts of an apply whose time is told per step (see [`timed`]).
+#[derive(Clone, Copy)]
+pub enum Phase {
+    Check,
+    Serialise,
+    SealBegin,
+    AtomicWrite,
+    SealCommit,
+    Bind,
+    ValidateBound,
+}
+
+const PHASE_NAMES: [&str; 7] = [
+    "previous state check",
+    "serialise",
+    "seal begin",
+    "atomic write",
+    "seal commit",
+    "catalogue bind",
+    "catalogue validate",
+];
+
+thread_local! {
+    static PHASE_NANOS: std::cell::Cell<[u128; 7]> = const { std::cell::Cell::new([0; 7]) };
+}
+
+/// Runs `work` and adds its time to `phase` for this thread. Permanent and
+/// cheap (two clock reads); the numbers are read by [`take_phase_report`].
+pub fn timed<T>(phase: Phase, work: impl FnOnce() -> T) -> T {
+    let began = std::time::Instant::now();
+    let out = work();
+    let spent = began.elapsed().as_nanos();
+    PHASE_NANOS.with(|cell| {
+        let mut all = cell.get();
+        all[phase as usize] += spent;
+        cell.set(all);
+    });
+    out
+}
+
+/// "name seconds, name seconds, ..." of this thread since the last call; then reset.
+pub fn take_phase_report() -> String {
+    let all = PHASE_NANOS.with(std::cell::Cell::take);
+    PHASE_NAMES
+        .iter()
+        .zip(all)
+        .map(|(name, nanos)| format!("{name} {:.2} s", nanos as f64 / 1e9))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// What this thread's journal checkpoints cost since the last call: how many,

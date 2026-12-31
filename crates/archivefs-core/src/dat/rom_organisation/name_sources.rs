@@ -377,6 +377,8 @@ pub struct PreviewControl {
     /// first batch finishes.
     pub step: std::sync::atomic::AtomicUsize,
     pub steps: std::sync::atomic::AtomicUsize,
+    /// The step that ends the block under way (see `swap_groups::Progress`).
+    pub block_end: std::sync::atomic::AtomicUsize,
     /// While an Apply runs: games that already have their new names, the
     /// part under way included (told at each record checkpoint).
     pub renamed_now: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -405,6 +407,8 @@ pub struct RenameProgress {
     pub stage: Option<super::swap_groups::Stage>,
     pub step: usize,
     pub of: usize,
+    /// Where a Stop asked now takes effect: after this step.
+    pub block_end: usize,
     pub games_done: usize,
     /// Games in all; 0 while it is not known (show no bar then).
     pub games_total: usize,
@@ -433,6 +437,7 @@ impl PreviewControl {
                     stage: None,
                     step: 0,
                     of: 0,
+                    block_end: 0,
                     games_done: 0,
                     games_total,
                     words: String::new(),
@@ -465,6 +470,7 @@ impl PreviewControl {
             stage: Some(stage),
             step,
             of,
+            block_end: self.block_end.load(Relaxed).max(step),
             games_done,
             games_total,
             words,

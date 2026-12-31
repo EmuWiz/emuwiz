@@ -339,6 +339,23 @@ fn scope_of(moves: &BTreeMap<PathBuf, PathBuf>) -> Vec<PathBuf> {
 /// follow-ups will write. `home` adds ES-DE's own artwork; `None` in tests.
 /// Read only: nothing is created, changed or fixed.
 pub fn check(moves: &BTreeMap<PathBuf, PathBuf>, home: Option<&Path>) -> PreflightReport {
+    check_watching(
+        moves,
+        home,
+        &mut |_, _| {},
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+}
+
+/// [`check`] that tells `progress(done, of)` while it looks for the artwork
+/// and manuals beside the games (the long part on a big library) and stops
+/// early once `cancel` is set; the report is then not to be used.
+pub fn check_watching(
+    moves: &BTreeMap<PathBuf, PathBuf>,
+    home: Option<&Path>,
+    progress: &mut dyn FnMut(usize, usize),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> PreflightReport {
     let mut c = Checker {
         report: PreflightReport {
             user: current_user(),
@@ -366,7 +383,7 @@ pub fn check(moves: &BTreeMap<PathBuf, PathBuf>, home: Option<&Path>) -> Preflig
     }
     step("the games' folders", &mut since);
     // Artwork and manuals beside the games.
-    let media = super::playlist_follow::media_beside(moves);
+    let media = super::playlist_follow::media_beside_watching(moves, progress, cancel);
     step("artwork and manuals found beside the games", &mut since);
     for (from, to) in media {
         let system = system_for(&from, moves);
