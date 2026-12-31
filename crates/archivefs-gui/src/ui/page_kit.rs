@@ -767,7 +767,21 @@ mod tests {
                 });
             });
             assert!(rect.width() <= width + 1.0, "{} in {width}", rect.width());
-            assert!(rect.height() > 45.0, "{} high", rect.height());
+            // More than one line, whatever the font size: compared with the
+            // same chip holding a short word, not with a fixed pixel count.
+            let mut one_line = egui::Rect::NOTHING;
+            let _ = egui::Context::default().run(egui::RawInput::default(), |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    ui.set_max_width(width);
+                    one_line = status_chip(ui, "Ready", Chip::Attention).rect;
+                });
+            });
+            assert!(
+                rect.height() > one_line.height() * 1.5,
+                "{} high, a short chip is {}",
+                rect.height(),
+                one_line.height()
+            );
             let whole = out.shapes.iter().any(|shape| match &shape.shape {
                 egui::Shape::Text(drawn) => drawn.galley.text() == text && !drawn.galley.elided,
                 _ => false,
