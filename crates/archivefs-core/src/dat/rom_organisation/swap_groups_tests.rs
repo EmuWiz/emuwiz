@@ -1157,6 +1157,65 @@ fn a_picture_left_alone_in_a_finished_ring_keeps_the_mark_and_is_not_planned_by_
     assert_eq!(covers_of(&lib), followed, "no picture moved meanwhile");
 }
 
+/// Renames caught up together are each judged on their own moves: the
+/// picture one step leaves is its mark's reason, and another step with
+/// nothing left clears, whatever the first one's file is (window 2026-12-31:
+/// one Spectrum manual was written into all 48 waiting marks, 8 of them of
+/// other systems).
+#[test]
+fn renames_caught_up_together_each_keep_only_their_own_leftover() {
+    use crate::dat::rom_organisation::follow_waiting::{Waiting, note_of};
+    use crate::dat::rom_organisation::playlist_follow as follow;
+    let (lib, journal, _ids, followed) = followed_ring("T");
+    let journals = crate::dat::rename_apply::journal::list_journals(&journal).0;
+    let mut steps: Vec<(String, BTreeMap<PathBuf, PathBuf>)> = journals
+        .iter()
+        .filter_map(|journal| {
+            follow::ring_moves(journal, &journals)
+                .filter(|(forward, _)| !forward.is_empty())
+                .map(|(forward, _)| (journal.transaction_id.clone(), forward))
+        })
+        .collect();
+    steps.sort();
+    assert!(steps.len() >= 2, "a ring has several steps");
+    let left = lib.folder.join("covers").join("T [a].png");
+    for (number, (step, moves)) in steps.iter().take(2).enumerate() {
+        let skipped = if number == 0 {
+            vec![(left.clone(), "its name is shared".into())]
+        } else {
+            Vec::new()
+        };
+        follow::record_event_for(
+            follow::Target::RomMedia,
+            &journal,
+            &[step.as_str()],
+            follow::FollowKind::Follow,
+            moves,
+            &crate::retroarch_playlist_relink::RelinkReport {
+                skipped,
+                ..Default::default()
+            },
+        );
+        follow::mark_follow_pending(&journal, step);
+    }
+    let both: Vec<String> = steps.iter().take(2).map(|(step, _)| step.clone()).collect();
+    follow::finish_follows(None, &journal, Some(&both));
+    let pending = follow::pending_follows(&journal);
+    assert!(
+        pending.contains(&both[0]),
+        "its picture is left: {pending:?}"
+    );
+    assert!(
+        !pending.contains(&both[1]),
+        "the other has nothing left and is not held by it: {pending:?}"
+    );
+    assert_eq!(
+        note_of(&journal, &both[0]).map(|note| note.why),
+        Some(Waiting::Artwork(left))
+    );
+    assert_eq!(covers_of(&lib), followed, "no picture moved");
+}
+
 /// One title in two formats (the same name as .nes and as .sfc) with one
 /// picture between them, each file in a ring of its own: the picture must not
 /// be left under a temporary name, whatever is done with it.
