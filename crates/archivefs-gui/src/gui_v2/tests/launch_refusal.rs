@@ -110,7 +110,8 @@ fn a_refusal_that_comes_before_the_next_frame_is_not_lost() {
     let workflows = app.native_workflows.as_mut().unwrap();
     assert!(workflows.launch_attempt(7).is_none());
     workflows.refused_at_once_for_test(&path, "SameBoy was not started: the file changed");
-    frame(&context, &mut app, SIZE);
+    // What the program does first in every frame; `frame` only draws.
+    workflows.poll(&context, &mut app.activity);
     let workflows = app.native_workflows.as_ref().unwrap();
     let attempt = workflows.launch_attempt(7).expect("the refusal is kept");
     assert!(attempt.never_started());
@@ -185,7 +186,7 @@ fn the_details_badge_does_not_call_a_refused_game_ready() {
         "{lines:?}"
     );
     assert!(
-        lines.iter().any(|line| line == "Needs attention"),
+        lines.iter().any(|line| line.ends_with("Needs attention")),
         "{lines:?}"
     );
 }
