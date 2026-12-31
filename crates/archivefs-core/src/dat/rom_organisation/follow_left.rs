@@ -78,7 +78,14 @@ impl StepLeft {
     /// The same, keeping only what is still at its place now. Looks at files.
     #[must_use]
     pub fn still_there(&self) -> Self {
-        let there = |file: &Path| std::fs::symlink_metadata(file).is_ok();
+        // Only a file that is really gone is dropped: a folder that does not
+        // answer or cannot be read says nothing about the file in it.
+        let there = |file: &Path| {
+            std::fs::symlink_metadata(file).map_or_else(
+                |error| error.kind() != std::io::ErrorKind::NotFound,
+                |_| true,
+            )
+        };
         Self {
             id: self.id.clone(),
             left: self
@@ -103,7 +110,10 @@ impl StepLeft {
     pub fn put_right(&self) -> usize {
         self.handled
             .iter()
-            .filter(|file| std::fs::symlink_metadata(file).is_err())
+            .filter(|file| {
+                std::fs::symlink_metadata(file)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+            })
             .count()
     }
 }
