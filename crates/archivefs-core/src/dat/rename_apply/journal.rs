@@ -623,6 +623,9 @@ pub fn journal_dir_or_refusal<E: std::fmt::Display>(
 /// before the write and committed after it. A changed, missing or legacy
 /// unsealed journal is refused and left exactly as found.
 pub fn write_journal(dir: &Path, transaction: &RenameTransaction) -> Result<(), ArchiveFsError> {
+    // Files or folders a journal names are moving: kept display answers
+    // about them may no longer hold.
+    display_read::forget_kept();
     if !dir.is_absolute() {
         return Err(ArchiveFsError::Config(JOURNAL_DIR_UNAVAILABLE.into()));
     }
@@ -758,6 +761,87 @@ pub mod display_read {
         records_only: bool,
         /// A folder whose drive did not answer is where the journal says.
         silent_as_recorded: bool,
+        /// The mount table this read started with, when the read uses the
+        /// answers kept between reads ([`KEPT`]); `None` for a read with its
+        /// own gate (tests), which keeps nothing.
+        mounts: Option<u64>,
+    }
+
+    /// Folder answers kept between display reads, so opening the Library or
+    /// History again does not look at every folder again (owner, r11:
+    /// calculate once, reuse, refresh when circumstances change). Dropped
+    /// when the mount table changes; each answer is used for at most
+    /// [`KEEP`]. Only real answers are kept: a folder that did not answer is
+    /// asked again next time. Display only, like every answer here: every
+    /// path that writes looks afresh outside a display read.
+    /// Kept answers, by mount table: when each was found.
+    type KeptAnswers = (u64, HashMap<Key, (Kept, std::time::Instant)>);
+    static KEPT: std::sync::Mutex<Option<KeptAnswers>> = std::sync::Mutex::new(None);
+    /// A kept answer's key: the folder; under test also the thread, so tests
+    /// running side by side (each writing journals, which forgets) never
+    /// see or clear each other's answers.
+    type Key = (Option<std::thread::ThreadId>, PathBuf);
+    fn key(path: &Path) -> Key {
+        #[cfg(test)]
+        let thread = Some(std::thread::current().id());
+        #[cfg(not(test))]
+        let thread = None;
+        (thread, path.to_path_buf())
+    }
+    type Kept = Result<PathBuf, std::io::ErrorKind>;
+
+    /// How long a kept folder answer is used.
+    pub const KEEP: std::time::Duration = std::time::Duration::from_secs(300);
+
+    fn mount_table() -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::fs::read_to_string("/proc/self/mountinfo")
+            .unwrap_or_default()
+            .hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn kept(mounts: u64, path: &Path) -> Option<Kept> {
+        let kept = KEPT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (table, answers) = kept.as_ref()?;
+        if *table != mounts {
+            return None;
+        }
+        answers
+            .get(&key(path))
+            .filter(|(_, at)| at.elapsed() < KEEP)
+            .map(|(answer, _)| answer.clone())
+    }
+
+    fn keep(mounts: u64, path: &Path, answer: &Kept) {
+        let mut kept = KEPT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kept.as_ref().is_none_or(|(table, _)| *table != mounts) {
+            *kept = Some((mounts, HashMap::new()));
+        }
+        if let Some((_, answers)) = kept.as_mut() {
+            answers.insert(key(path), (answer.clone(), std::time::Instant::now()));
+        }
+    }
+
+    /// Forgets every kept folder answer (after EmuWiz itself moved or
+    /// renamed folders, say): the next display read looks again.
+    pub fn forget_kept() {
+        let mut kept = KEPT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cfg!(test) {
+            let mine = key(Path::new("")).0;
+            if let Some((_, answers)) = kept.as_mut() {
+                answers.retain(|(thread, _), _| *thread != mine);
+            }
+        } else {
+            *kept = None;
+        }
     }
 
     thread_local! {
@@ -809,7 +893,23 @@ pub mod display_read {
         }
 
         fn open(records_only: bool) -> Self {
-            Self::open_with(crate::bounded_paths::PathGate::new(), records_only)
+            let read = Self::open_with(crate::bounded_paths::PathGate::new(), records_only);
+            if read.outer {
+                let mounts = mount_table();
+                SCOPE.with(|scope| {
+                    if let Some(scope) = scope.borrow_mut().as_mut() {
+                        scope.mounts = Some(mounts);
+                    }
+                });
+            }
+            read
+        }
+
+        /// Folders are looked at as in [`DisplayRead::begin`], bounded, but
+        /// afresh: no answer kept from an earlier read is used or kept. For
+        /// a read whose result decides writes (playlist follow-up).
+        pub fn begin_fresh() -> Self {
+            Self::open_with(crate::bounded_paths::PathGate::new(), false)
         }
 
         /// [`DisplayRead::begin`] with this gate (its own mount table), for
@@ -830,6 +930,7 @@ pub mod display_read {
                     answers: HashMap::new(),
                     records_only,
                     silent_as_recorded: false,
+                    mounts: None,
                 });
                 true
             });
@@ -864,10 +965,19 @@ pub mod display_read {
             if let Some(answer) = scope.answers.get(path) {
                 return answer.clone();
             }
+            if let Some(answer) = scope.mounts.and_then(|mounts| kept(mounts, path)) {
+                scope
+                    .answers
+                    .insert(path.to_path_buf(), Some(answer.clone()));
+                return Some(answer);
+            }
             let owned = path.to_path_buf();
             let answer = scope.gate.ask(path, move || {
                 std::fs::canonicalize(owned).map_err(|e| e.kind())
             });
+            if let (Some(mounts), Some(found)) = (scope.mounts, &answer) {
+                keep(mounts, path, found);
+            }
             let answer = match answer {
                 None if scope.silent_as_recorded => Some(Ok(path.to_path_buf())),
                 answer => answer,
@@ -1206,6 +1316,9 @@ pub(super) fn checkpoint_journal(
     dir: &Path,
     tx: &mut RenameTransaction,
 ) -> Result<(), ArchiveFsError> {
+    // Every apply, Undo and organise step records here (compact or not):
+    // kept display answers about the folders it moves may no longer hold.
+    display_read::forget_kept();
     super::gate_pause::told_record(tx);
     #[cfg(target_os = "linux")]
     if let Some(result) = super::compact_recovery::enrolled_checkpoint(dir, tx) {
