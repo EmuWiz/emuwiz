@@ -1953,8 +1953,7 @@ fn verification_tag(verification: VerificationLevel) -> &'static [u8] {
 pub fn load_catalogue_evidence_read_only(path: &Path) -> Result<Vec<CatalogueGameEvidence>> {
     let database = Database::open_read_only(path)
         .map_err(|error| PatchManagerError::Catalogue(error.to_string()))?;
-    let archives = database
-        .load_archives()
+    let archives = crate::record_standing::load_current_archives(&database, path)
         .map_err(|error| PatchManagerError::Catalogue(error.to_string()))?;
     database
         .close()

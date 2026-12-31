@@ -1,4 +1,4 @@
-//! What EmuWiz knows about copies, in one place for the whole program: the six
+//! What EmuWiz knows about copies, in one place for the whole program: the
 //! figures on Clean Up Library and on Duplicates come from one reading through
 //! [`archivefs_core::library_cleanup::duplicates`]. Presentation only: nothing
 //! here deletes, moves or merges a file or a record.
@@ -152,10 +152,15 @@ pub(super) fn size_words(bytes: u64) -> String {
     }
 }
 
+/// Nothing was compared, and no saved checksum tells of identical files.
+fn not_compared(found: &DuplicateFiles, kind: CopyKind) -> bool {
+    kind == CopyKind::Identical && !found.compared && found.of(kind).next().is_none()
+}
+
 /// One kind's figure in words.
 pub(super) fn figure_line(found: &DuplicateFiles, kind: CopyKind) -> String {
     let figure = found.figure(kind);
-    if kind == CopyKind::Identical && !found.compared {
+    if not_compared(found, kind) {
         return format!("{}: not compared yet", kind.label());
     }
     let files = if figure.files == 1 { "file" } else { "files" };
@@ -177,7 +182,7 @@ pub(super) fn figure_line(found: &DuplicateFiles, kind: CopyKind) -> String {
 
 /// The figure on its button: how many files.
 fn figure_chip(found: &DuplicateFiles, kind: CopyKind) -> String {
-    if kind == CopyKind::Identical && !found.compared {
+    if not_compared(found, kind) {
         return figure_line(found, kind);
     }
     format!("{}: {}", kind.label(), found.figure(kind).files)
@@ -198,7 +203,7 @@ pub(super) fn take_wanted(context: &egui::Context) -> Option<CopyKind> {
     context.data_mut(|data| data.remove_temp::<CopyKind>(wanted()))
 }
 
-/// The six figures, each a button that shows its files on Duplicates.
+/// The figures, each a button that shows its files on Duplicates.
 /// `chosen` is the one shown there now.
 pub(super) fn figures(ui: &mut egui::Ui, chosen: Option<CopyKind>) {
     LOOK.with_borrow_mut(|look| figures_of(ui, chosen, look));
@@ -300,7 +305,9 @@ fn files_of(ui: &mut egui::Ui, found: &DuplicateFiles, kind: CopyKind) {
     ui.label(kind.meaning());
     ui.label("Each file is counted once. Moving a copy to quarantine frees nothing yet.");
     if kind == CopyKind::Identical && !found.compared {
-        ui.label("Choose Find duplicates below to compare the files.");
+        ui.label("Choose Find duplicates on the Duplicates page to compare the files.");
+    }
+    if not_compared(found, kind) {
         return;
     }
     let groups: Vec<_> = found.of(kind).collect();
@@ -323,6 +330,9 @@ fn files_of(ui: &mut egui::Ui, found: &DuplicateFiles, kind: CopyKind) {
                 let lead = if *file == 0 { "\u{2022}" } else { "   =" };
                 let why = match (&groups[*group].why, file) {
                     (Some(why), 0) => format!("  \u{2014} {why}"),
+                    (None, 0) if groups[*group].by_checksum => {
+                        "  \u{2014} by their saved checksums".to_owned()
+                    }
                     _ => String::new(),
                 };
                 ui.add(
@@ -375,13 +385,14 @@ mod tests {
                 ],
                 system: None,
                 why: None,
+                by_checksum: false,
             }],
             compared: false,
             numbered: Vec::new(),
         };
         assert_eq!(
             figure_line(&found, CopyKind::Container),
-            "Same game contents: 2 files in 1 group, 1.5 MB beyond one of each"
+            "Same game contents, packed differently: 2 files in 1 group, 1.5 MB beyond one of each"
         );
         assert_eq!(
             figure_line(&found, CopyKind::Identical),

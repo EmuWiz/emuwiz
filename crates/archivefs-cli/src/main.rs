@@ -1437,7 +1437,8 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
             let json = args.any(|arg| arg == "--json");
             let database_path = default_database_path()?;
             let database = Database::open_read_only(&database_path)?;
-            let archives = database.load_archives()?;
+            let archives =
+                archivefs_core::record_standing::load_current_archives(&database, &database_path)?;
             let report = catalogue_health_report(&archives);
             if json {
                 print_health_report_json(&report)?;
@@ -4499,8 +4500,9 @@ fn build_library_entries(
         return Ok(Vec::new());
     }
     let database = Database::open_read_only(database_path)?;
-    Ok(database
-        .load_archives()?
+    let archives =
+        archivefs_core::record_standing::load_current_archives(&database, database_path)?;
+    Ok(archives
         .iter()
         .filter(|archive| !unknown_only || persisted_archive_has_unknown_platform(archive))
         .map(LibraryArchiveView::from)
@@ -5574,8 +5576,9 @@ fn run_library_duplicates_preview(
     let config = archivefs_core::Config::load_default()?;
     let trusted =
         archivefs_core::safe_read::TrustedRoots::from_paths(config.source_folders.clone());
-    let candidates: Vec<PathBuf> = database
-        .load_archives()?
+    let archives =
+        archivefs_core::record_standing::load_current_archives(&database, database_path)?;
+    let candidates: Vec<PathBuf> = archives
         .into_iter()
         .filter(|archive| archive.last_verified_missing_at.is_none())
         .filter(|archive| !archivefs_core::archive_kind_is_directory_item(&archive.archive_kind))

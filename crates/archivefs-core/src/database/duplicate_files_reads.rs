@@ -110,6 +110,92 @@ impl Database {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbered_files_are_read_and_an_older_library_simply_has_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_or_create(dir.path().join("library.sqlite3")).unwrap();
+        // As before the table existed, then with the agreed columns.
+        db.connection
+            .execute_batch("DROP TABLE IF EXISTS library_numbered_names")
+            .unwrap();
+        assert_eq!(db.numbered_names().unwrap(), []);
+        db.connection
+            .execute_batch(
+                "CREATE TABLE library_numbered_names (archive_id INTEGER PRIMARY KEY, \
+                 wanted_name BLOB NOT NULL, number INTEGER NOT NULL, beside_path BLOB NOT NULL, \
+                 beside_archive_id INTEGER, transaction_id TEXT NOT NULL, created_at TEXT NOT NULL); \
+                 INSERT INTO library_numbered_names VALUES \
+                 (4, CAST('A.nes' AS BLOB), 1, CAST('/g/A.nes' AS BLOB), NULL, 't', 'now'), \
+                 (5, CAST('B.nes' AS BLOB), 2, CAST('/g/B.nes' AS BLOB), 9, 't', 'now');",
+            )
+            .unwrap();
+        let name = |archive_id, beside: &str, beside_archive_id| NumberedName {
+            archive_id,
+            beside_path: beside.into(),
+            beside_archive_id,
+        };
+        assert_eq!(
+            db.numbered_names().unwrap(),
+            [name(4, "/g/A.nes", None), name(5, "/g/B.nes", Some(9))]
+        );
+    }
+
+    /// Through the library, as the Duplicates page asks.
+    #[test]
+    fn one_game_packed_and_unpacked_is_listed_and_old_records_are_not() {
+        use crate::library_cleanup::duplicates::{CopyEvidence, CopyKind, find_duplicate_files};
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Database::open_or_create(dir.path().join("library.sqlite3")).unwrap();
+        let folders = ["now", "removed"].map(|name| dir.path().join(name));
+        for folder in &folders {
+            std::fs::create_dir(folder).unwrap();
+        }
+        db.register_source_folders(&folders).unwrap();
+        let sources = db.list_source_folders().unwrap();
+        for (folder, name) in [(0, "A.zip"), (0, "A.nes"), (0, "Gone.nes"), (1, "Old.nes")] {
+            let path = folders[folder].join(name);
+            std::fs::write(&path, name).unwrap();
+            let archive = Archive::from_path_in_root(&path, &folders[folder]).unwrap();
+            let source = sources.iter().find(|s| s.path == folders[folder]).unwrap();
+            let id = db
+                .upsert_archive(source.id, &folders[folder], &archive)
+                .unwrap()
+                .archive_id;
+            // Each was matched to one game by the checksum of its contents.
+            let facts = r#"{"hash_evidence":{"matched_algorithm":"SHA-1","matched_value":"AB"}}"#;
+            db.connection
+                .execute(
+                    "INSERT INTO library_dat_identities (archive_id, dat_source_id, \
+                     verification_state, completeness, audited_at, facts_json, created_at, \
+                     updated_at) VALUES (?1, 't', 'verified_single_match', 'exhaustive', 'now', \
+                     ?2, 'now', 'now')",
+                    params![id, facts],
+                )
+                .unwrap();
+        }
+        db.connection
+            .execute_batch(
+                "UPDATE archives SET last_verified_missing_at = 'now' \
+                 WHERE CAST(absolute_path_cached AS TEXT) LIKE '%Gone.nes'; \
+                 UPDATE source_folders SET removed_from_config_at = 'now' \
+                 WHERE id = (SELECT source_folder_id FROM archives \
+                 WHERE CAST(absolute_path_cached AS TEXT) LIKE '%Old.nes');",
+            )
+            .unwrap();
+        let found = find_duplicate_files(&db, &CopyEvidence::default()).unwrap();
+        let [group] = &found.groups[..] else {
+            panic!("one group: {found:?}")
+        };
+        assert_eq!(group.kind, CopyKind::Container);
+        let names: Vec<_> = group.files.iter().map(|(path, _)| path.clone()).collect();
+        assert_eq!(names, ["A.nes", "A.zip"].map(|name| folders[0].join(name)));
+    }
+}
+
 /// Files whose verified game contents are the same although the files differ
 /// (the same game in a .zip and unpacked, or packed differently). A listing
 /// only: identical contents do not prove the same physical copy, nothing is
@@ -336,40 +422,5 @@ mod same_contents_tests {
         // Algorithms are never mixed.
         let mixed = [verified(1, "SHA-1", "v"), verified(2, "SHA-256", "v")];
         assert!(group_same_game_contents(&files[..2], &mixed).is_empty());
-    }
-}
-
-#[cfg(test)]
-mod numbered_name_tests {
-    use super::*;
-
-    #[test]
-    fn numbered_files_are_read_and_an_older_library_simply_has_none() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Database::open_or_create(dir.path().join("library.sqlite3")).unwrap();
-        // As before the table existed, then with the agreed columns.
-        db.connection
-            .execute_batch("DROP TABLE IF EXISTS library_numbered_names")
-            .unwrap();
-        assert_eq!(db.numbered_names().unwrap(), []);
-        db.connection
-            .execute_batch(
-                "CREATE TABLE library_numbered_names (archive_id INTEGER PRIMARY KEY, \
-                 wanted_name BLOB NOT NULL, number INTEGER NOT NULL, beside_path BLOB NOT NULL, \
-                 beside_archive_id INTEGER, transaction_id TEXT NOT NULL, created_at TEXT NOT NULL); \
-                 INSERT INTO library_numbered_names VALUES \
-                 (4, CAST('A.nes' AS BLOB), 1, CAST('/g/A.nes' AS BLOB), NULL, 't', 'now'), \
-                 (5, CAST('B.nes' AS BLOB), 2, CAST('/g/B.nes' AS BLOB), 9, 't', 'now');",
-            )
-            .unwrap();
-        let name = |archive_id, beside: &str, beside_archive_id| NumberedName {
-            archive_id,
-            beside_path: beside.into(),
-            beside_archive_id,
-        };
-        assert_eq!(
-            db.numbered_names().unwrap(),
-            [name(4, "/g/A.nes", None), name(5, "/g/B.nes", Some(9))]
-        );
     }
 }

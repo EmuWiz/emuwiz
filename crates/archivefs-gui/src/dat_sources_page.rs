@@ -10451,7 +10451,9 @@ fn audit_targets_for(
     let Ok(database) = archivefs_core::Database::open_read_only(database_path) else {
         return folder_walk(confirmed);
     };
-    let Ok(archives) = database.load_archives() else {
+    let Ok(archives) =
+        archivefs_core::record_standing::load_current_archives(&database, database_path)
+    else {
         return folder_walk(confirmed);
     };
     // Only this platform's rows. A row with no platform, or another platform,

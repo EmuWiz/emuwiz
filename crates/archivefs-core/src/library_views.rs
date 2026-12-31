@@ -3138,7 +3138,7 @@ fn load_catalogue_for_planning_at(
     database_path: &Path,
 ) -> Result<(Vec<PersistedArchive>, Vec<SourceFolderRecord>)> {
     let database = Database::open_read_only(database_path)?;
-    let archives = database.load_archives()?;
+    let archives = crate::record_standing::load_current_archives(&database, database_path)?;
     let source_folders = database.list_source_folders()?;
     Ok((archives, source_folders))
 }

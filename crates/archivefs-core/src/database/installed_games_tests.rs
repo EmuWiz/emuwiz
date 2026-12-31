@@ -493,7 +493,10 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // `SELECT display_name FROM archives WHERE id = ?1` that reads a name back by id.
     // Test code only; none plans a change to any game.
     // 44th: test code only, a scratch library set back to an earlier version's Xbox filing.
-    ("database.rs", 44),
+    // 45th to 47th: read only, for one run of renames: the names of the present files once, and a
+    // name or path read back by id. They answer the question reviewed above (which present files
+    // have the same name, so that a rename never shares a save); none plans a change.
+    ("database.rs", 47),
     ("database/amiga_adf_identity.rs", 1),
     // The missing files of one scanned source folder, read only; no installed game is in one.
     ("database/arrivals.rs", 1),
@@ -533,7 +536,8 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     ("database/folder_cleanup_reads.rs", 5),
     // Clean Up Library's duplicate files, read only: the present files of the game folders in
     // the settings (installed games left out by kind), never planning a change.
-    ("database/duplicate_files_reads.rs", 1),
+    // 2nd: test code only, the made-up folder a test takes out of the settings.
+    ("database/duplicate_files_reads.rs", 2),
     // Removing a source folder's records when the person chose it: the folder's own
     // records are selected and deleted by source_folder_id (installed games have their
     // own installer source, never a game folder); the other two are its test fixture.

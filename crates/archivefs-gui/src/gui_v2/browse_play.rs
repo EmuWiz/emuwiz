@@ -953,7 +953,7 @@ impl App {
                             row(ui, "Missing games, hidden", b.missing_hidden, "Their files were gone at the last scan. The records and saved information are kept. Use Show missing games to list them.");
                         }
                         row(ui, "Older versions replaced by a current game", b.older_versions, "Kept for history. A current record replaces each of them.");
-                        row(ui, "Records of removed folders", b.removed_locations, "Their folder was removed from the library and the files are no longer there. Kept, not deleted.");
+                        row(ui, "Records of removed folders", b.removed_locations, "Their folder was removed from the library, and the files are no longer there or could not be checked. Kept, not deleted.");
                         ui.strong("Total records");
                         ui.label(RichText::new(thousands(b.records)).monospace().strong());
                         ui.end_row();
@@ -3916,16 +3916,23 @@ pub(super) fn retired_note(library: &super::library::Library) -> Option<(String,
             .filter(|r| **r == reason)
             .count()
     };
+    let mut detail = format!(
+        "Their library location was removed. Kept in the database, not deleted. {} have a file with the same name in your library that could not be confirmed as the same game; {} were not found in your library.",
+        thousands(count(Retirement::UnresolvedCopies)),
+        thousands(count(Retirement::NotFoundAnywhere))
+    );
+    if !library.retired_unanswered.is_empty() {
+        detail.push_str(&format!(
+            " {} are on storage that isn't connected or can't be checked, so their files may still be there. Add their folder again to list them.",
+            thousands(library.retired_unanswered.len())
+        ));
+    }
     Some((
         format!(
             "{} older records not listed",
             thousands(library.retired.len())
         ),
-        format!(
-            "Their library location was removed. Kept in the database, not deleted. {} have a file with the same name in your library that could not be confirmed as the same game; {} were not found in your library.",
-            thousands(count(Retirement::UnresolvedCopies)),
-            thousands(count(Retirement::NotFoundAnywhere))
-        ),
+        detail,
     ))
 }
 

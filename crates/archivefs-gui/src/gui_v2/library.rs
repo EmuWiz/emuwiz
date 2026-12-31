@@ -25,7 +25,7 @@ use archivefs_core::dat::rom_organisation::switch_kind;
 use archivefs_core::dat::workflow_status::VerifiedNow;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -962,6 +962,9 @@ pub(super) struct Library {
     /// current row confidently replaces: kept for provenance, not listed.
     pub retired: Vec<Game>,
     pub retired_reasons: HashMap<i64, archivefs_core::catalogue_supersession::Retirement>,
+    /// The rows of [`Self::retired`] whose storage gave no answer, so whether
+    /// their file is still there is not known.
+    pub(super) retired_unanswered: HashSet<i64>,
     /// What the identity classification needs beyond the rows themselves.
     pub identity_context: IdentityContext,
     /// What is stored about each installed game (hidden and no-longer-
@@ -1064,6 +1067,7 @@ impl Library {
         &mut self,
         renames: &[(std::path::PathBuf, std::path::PathBuf)],
         configured_sources: Option<&std::collections::HashSet<i64>>,
+        unanswered: &HashSet<i64>,
         is_absent: impl Fn(&std::path::Path) -> bool,
     ) {
         let archives: Vec<PersistedArchive> = (self.games.iter())
@@ -1071,10 +1075,11 @@ impl Library {
             .chain(&self.retired)
             .map(|game| game.archive.clone())
             .collect();
-        self.take_split(Self::with_history_retiring(
+        self.take_split(Self::split(
             archives,
             renames,
             configured_sources,
+            unanswered,
             is_absent,
         ));
     }
@@ -1097,6 +1102,7 @@ impl Library {
             historical_of,
             retired,
             retired_reasons,
+            retired_unanswered,
             ..
         } = rebuilt;
         self.games = games;
@@ -1113,6 +1119,7 @@ impl Library {
         self.historical_of = historical_of;
         self.retired = retired;
         self.retired_reasons = retired_reasons;
+        self.retired_unanswered = retired_unanswered;
         for game in &mut self.games {
             game.installed_unchecked = self.installed.get(&game.archive.id).is_some_and(|row| {
                 row.last_check == archivefs_core::InstalledCheck::CouldNotBeChecked
@@ -1282,6 +1289,26 @@ impl Library {
         configured_sources: Option<&std::collections::HashSet<i64>>,
         is_absent: impl Fn(&std::path::Path) -> bool,
     ) -> Self {
+        Self::split(
+            archives,
+            renames,
+            configured_sources,
+            &HashSet::new(),
+            is_absent,
+        )
+    }
+
+    /// [`Self::with_history_retiring`]; the rows of `unanswered` (records of a
+    /// removed folder whose storage gave no answer) are set aside with the
+    /// retired ones, as every other page leaves them out
+    /// ([`archivefs_core::record_standing`]).
+    fn split(
+        archives: Vec<PersistedArchive>,
+        renames: &[(std::path::PathBuf, std::path::PathBuf)],
+        configured_sources: Option<&std::collections::HashSet<i64>>,
+        unanswered: &HashSet<i64>,
+        is_absent: impl Fn(&std::path::Path) -> bool,
+    ) -> Self {
         use archivefs_core::catalogue_supersession as supersession;
         let links = supersession::hiding_supersessions(&archives, renames, configured_sources);
         let retired_reasons: HashMap<i64, supersession::Retirement> = configured_sources
@@ -1293,9 +1320,15 @@ impl Library {
                 .collect()
             })
             .unwrap_or_default();
-        let (retired, archives): (Vec<_>, Vec<_>) = archives
-            .into_iter()
-            .partition(|archive| retired_reasons.contains_key(&archive.id));
+        let (retired, archives): (Vec<_>, Vec<_>) = archives.into_iter().partition(|archive| {
+            retired_reasons.contains_key(&archive.id)
+                || (unanswered.contains(&archive.id) && !links.contains_key(&archive.id))
+        });
+        let retired_unanswered = retired
+            .iter()
+            .map(|archive| archive.id)
+            .filter(|id| !retired_reasons.contains_key(id))
+            .collect();
         let (old, current): (Vec<_>, Vec<_>) = archives
             .into_iter()
             .partition(|archive| links.contains_key(&archive.id));
@@ -1311,6 +1344,7 @@ impl Library {
             historical,
             retired,
             retired_reasons,
+            retired_unanswered,
             ..Self::default()
         };
         library.platforms = platform_projection
