@@ -20,7 +20,7 @@ use crate::zip_cartridge_stage::StagedCartridge;
 /// Prefix of the unpacked copies' folders, `<prefix><owner pid>-<random>`.
 const PREFIX: &str = "emuwiz-disc-play-";
 /// Space left free after unpacking.
-const RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
+pub(crate) const RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
 /// A full original Xbox disc dump, and where its game partition starts. xemu
 /// boots the partition, not the whole dump.
 const XBOX_FULL_DUMP_BYTES: u64 = 7_825_162_240;
@@ -425,6 +425,7 @@ mod tests {
             mode,
             keep_folder: Some(dir.join("kept")),
             limit_gb: 1,
+            ..DiscPlaySettings::default()
         }
     }
 
