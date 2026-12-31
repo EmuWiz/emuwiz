@@ -1741,7 +1741,7 @@ mod everything_tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let games = root.join("games");
-        let system = games.join("system");
+        let system = games.join("nes");
         fs::create_dir_all(&system).unwrap();
         for number in 0..10 {
             let name = format!("game {number}.zip");
