@@ -1916,9 +1916,15 @@ fn what_still_waits(
             )),
         }
     };
-    // A failure of its own is said as one, with what was said of it.
+    // After a repair, a failure of its own is said as one, with what was said
+    // of it.
+    let repaired = |id: &&str| {
+        ["settled", "repaired"]
+            .iter()
+            .any(|kind| super::follow_settled::file(journal_dir, id, kind).exists())
+    };
     let failed = followed.is_some().then(|| {
-        history_ids.iter().find_map(|id| {
+        history_ids.iter().copied().filter(repaired).find_map(|id| {
             let event = events_of(journal_dir, id).into_iter().rev().find(|event| {
                 event.target == Target::RomMedia && event.kind == kind && !event.planned
             })?;
