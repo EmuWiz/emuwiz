@@ -563,7 +563,10 @@ mod tests {
             Some(nintendo_disc_head_ok),
         )
         .unwrap_err();
-        assert!(error.contains("does not start like a GameCube or Wii disc"), "{error}");
+        assert!(
+            error.contains("does not start like a GameCube or Wii disc"),
+            "{error}"
+        );
         assert!(last_done < total as u64, "unpacked {last_done} of {total}");
         assert_eq!(std::fs::read_dir(&play).unwrap().count(), 0);
         // Without the check the same file is unpacked in full.
