@@ -1327,7 +1327,7 @@ fn undo_of_an_interrupted_ring_run_takes_back_the_pictures_of_every_part_that_ra
         &["U [a].nes", "U [a2].nes", "U [a3].nes", "U [a4].nes"],
         &["V [a].nes", "V [b].nes"],
     ];
-    for stop_after in [2_usize, 3, 4] {
+    for (stop_after, mid_part) in [(2_usize, false), (3, false), (4, false), (3, true)] {
         let names: Vec<&str> = rings.iter().flat_map(|ring| ring.iter().copied()).collect();
         let lib = Ring::new(&names);
         let pictures = |lib: &Ring| {
@@ -1410,13 +1410,27 @@ fn undo_of_an_interrupted_ring_run_takes_back_the_pictures_of_every_part_that_ra
         CRASH_AFTER.with(|crash| crash.set(None));
         assert!(
             !applied.ids.is_empty(),
-            "stop {stop_after}: some parts finished"
+            "stop {stop_after} mid {mid_part}: some parts finished"
         );
         assert_ne!(
             pictures(&lib),
             pictures_before,
-            "stop {stop_after}: followed"
+            "stop {stop_after} mid {mid_part}: followed"
         );
+        if mid_part {
+            // The kill came inside the last finished part: its final moves
+            // were being made (journal says Applying, the files are there).
+            let mut last = crate::dat::rename_apply::journal::list_journals(&journal)
+                .0
+                .into_iter()
+                .max_by_key(|transaction| transaction.created_at_unix)
+                .expect("a journal");
+            let count = last.entries.len();
+            for entry in last.entries.iter_mut().skip(count / 2) {
+                entry.state = crate::dat::rename_apply::model::EntryState::Applying;
+            }
+            crate::dat::rename_apply::journal::write_journal(&journal, &last).unwrap();
+        }
         // What the page does: undo the whole operation, then follow back
         // every part of it.
         let all: Vec<String> = crate::dat::rename_apply::journal::list_journals(&journal)
@@ -1429,8 +1443,16 @@ fn undo_of_an_interrupted_ring_run_takes_back_the_pictures_of_every_part_that_ra
             &all,
             &AtomicBool::new(false),
         );
-        assert!(report.all_back, "stop {stop_after}: {}", report.words);
-        assert_eq!(games(&lib), games_before, "stop {stop_after}: games");
+        assert!(
+            report.all_back,
+            "stop {stop_after} mid {mid_part}: {}",
+            report.words
+        );
+        assert_eq!(
+            games(&lib),
+            games_before,
+            "stop {stop_after} mid {mid_part}: games"
+        );
         let all_parts: Vec<String> = follow::bulk_transactions(&journal, &all)
             .iter()
             .map(|transaction| transaction.transaction_id.clone())
@@ -1439,11 +1461,11 @@ fn undo_of_an_interrupted_ring_run_takes_back_the_pictures_of_every_part_that_ra
         assert_eq!(
             pictures(&lib),
             pictures_before,
-            "stop {stop_after}: every picture is back with its game"
+            "stop {stop_after} mid {mid_part}: every picture is back with its game"
         );
         assert!(
             follow::pending_follows(&journal).is_empty(),
-            "stop {stop_after}: nothing is left pending: {:?}",
+            "stop {stop_after} mid {mid_part}: nothing is left pending: {:?}",
             follow::pending_follows(&journal)
         );
     }
