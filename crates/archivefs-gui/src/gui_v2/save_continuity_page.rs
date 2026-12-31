@@ -377,11 +377,9 @@ fn load_with(root: &Path, library: Option<&Path>) -> Loaded {
             // Newest first.
             game.last = game.last.max(played_at(record));
             game.count += 1;
-            if may_be_confirmed(record) {
-                if game.finished.is_none() {
-                    game.finished = Some(record.session_id.clone());
-                    game.finished_with = Some(Setup::from(&record.launch));
-                }
+            if game.finished.is_none() && may_be_confirmed(record) {
+                game.finished = Some(record.session_id.clone());
+                game.finished_with = Some(Setup::from(&record.launch));
             }
         }
     }
