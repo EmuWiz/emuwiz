@@ -56,6 +56,10 @@ pub struct RepairPlan {
     /// (the name, the different picture kept beside it): for a later choice.
     #[serde(default)]
     pub alternatives: Vec<(PathBuf, PathBuf)>,
+    /// (picture, why) of those the plan leaves where they are: kept in
+    /// History, never recorded as dealt with.
+    #[serde(default)]
+    pub left: Vec<(PathBuf, String)>,
     /// Every step was made: a later repair plans afresh.
     #[serde(default)]
     pub finished: bool,
@@ -239,10 +243,52 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
             );
         }
     }
+    plan.left = left_by(listing, &plan);
     plan.alternatives.clone_from(&listing.alternatives);
     plan.conflicts.sort();
     plan.conflicts.dedup();
     plan
+}
+
+const LEFT_SHARED: &str = "its name is also the name of a game that was not renamed";
+const LEFT_CONFLICT: &str = "a different picture has the name";
+const LEFT_PROBABLE: &str = "matched by file name only";
+const LEFT_UNKNOWN: &str = "whose picture it is could not be told";
+
+fn under_temporary_name(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().contains(" (swapping"))
+}
+
+/// The pictures of `listing` that no step of `plan` takes from where they are
+/// and that still want something, each with the first reason that applies.
+fn left_by(listing: &PictureListing, plan: &RepairPlan) -> Vec<(PathBuf, String)> {
+    let of = |action: Action| {
+        listing
+            .lines
+            .iter()
+            .filter(move |line| line.action == action)
+            .map(|line| &line.from)
+    };
+    let why = listing
+        .name_shared
+        .iter()
+        .map(|from| (from, LEFT_SHARED))
+        .chain(of(Action::Conflict).map(|from| (from, LEFT_CONFLICT)))
+        .chain(plan.conflicts.iter().map(|(from, _)| (from, LEFT_CONFLICT)))
+        .chain(listing.probable.iter().map(|l| (&l.from, LEFT_PROBABLE)))
+        .chain(
+            of(Action::Retain)
+                .filter(|from| under_temporary_name(from))
+                .map(|from| (from, LEFT_UNKNOWN)),
+        );
+    let taken: BTreeSet<&PathBuf> = plan.steps.iter().map(|step| &step.from).collect();
+    let mut left = std::collections::BTreeMap::new();
+    for (from, reason) in why.filter(|(from, _)| !taken.contains(from)) {
+        left.entry(from.clone())
+            .or_insert_with(|| reason.to_string());
+    }
+    left.into_iter().collect()
 }
 
 fn saved_at(journal_dir: &Path, operation: &str) -> Result<PathBuf, String> {

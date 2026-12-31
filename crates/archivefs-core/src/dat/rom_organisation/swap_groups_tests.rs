@@ -1850,6 +1850,9 @@ fn the_counts_of_a_run_come_from_its_journals_and_never_go_negative() {
 fn a_repair_leaves_a_shared_name_picture_alone_and_keeps_the_one_wanting_its_place_beside_it() {
     use crate::dat::rom_organisation::picture_listing::{Approved, list_pictures};
     use crate::dat::rom_organisation::picture_repair::{repair, undo};
+    use crate::dat::rom_organisation::playlist_follow::{
+        FollowKind, PlaylistEvent, Target, append_event, events_of, record_folder,
+    };
     let lib = Ring::new(&["A [a].nes", "A [a2].nes", "A [a3].nes", "A [a2].sfc"]);
     let covers = lib.folder.join("covers");
     std::fs::create_dir_all(&covers).unwrap();
@@ -1882,6 +1885,32 @@ fn a_repair_leaves_a_shared_name_picture_alone_and_keeps_the_one_wanting_its_pla
         },
     );
     assert!(applied.results.iter().all(|(_, result)| result.is_ok()));
+    // History says the follow left these two behind.
+    let id = applied.results[0]
+        .1
+        .as_ref()
+        .unwrap()
+        .transaction_id
+        .clone();
+    let left_by_follow = PlaylistEvent {
+        target: Target::RomMedia,
+        kind: FollowKind::Follow,
+        at_unix: 1,
+        moves: Vec::new(),
+        retroarch_running: false,
+        items: 0,
+        rewritten: Vec::new(),
+        skipped: vec![
+            (at("A [a].png"), "shared".into()),
+            (at("A [a3] (swapping).png"), "shared".into()),
+        ],
+        planned: false,
+        identities: Vec::new(),
+        moved_entries: Vec::new(),
+        romm: Vec::new(),
+        tag_steps: Vec::new(),
+    };
+    append_event(&record_folder(&journal), &id, &left_by_follow).unwrap();
     let listing = list_pictures(&journal, "shared-left");
     assert!(
         listing.name_shared.contains(&at("A [a].png")),
@@ -1897,6 +1926,15 @@ fn a_repair_leaves_a_shared_name_picture_alone_and_keeps_the_one_wanting_its_pla
         Some("third game's")
     );
     assert_eq!(read("A [a3] (swapping).png"), None);
+    // What the repair left is still said to be left; the other is not.
+    let latest = events_of(&journal, &id).pop().unwrap();
+    assert_eq!(
+        latest.skipped,
+        vec![(
+            at("A [a].png"),
+            "its name is also the name of a game that was not renamed".to_string()
+        )]
+    );
 
     let report = undo(&journal, "shared-left").unwrap();
     assert!(report.failed.is_empty(), "{report:?}");
