@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 use super::super::tests::{Fixture, card_frame, click, fixture_with, state_for, text_rect, wait};
 use super::super::*;
 use super::*;
+use archivefs_core::dat::rom_organisation::name_sources::CandidateStatus;
 
 /// One game of each named system, previewed with "_X" taken out of its name.
 fn previewed(games: &[(&str, &str)]) -> (Fixture, RuleState, Vec<PathBuf>) {
