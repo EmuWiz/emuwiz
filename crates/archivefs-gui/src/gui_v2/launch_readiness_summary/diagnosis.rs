@@ -1318,7 +1318,9 @@ impl Attempt {
         matches!(
             self,
             Self::CouldNotStart { cause, reason, .. }
-                if *cause != StartFailure::CheatsRefused && !reason.is_empty()
+                // A named cause says enough by itself.
+                if matches!(cause, StartFailure::Stopped(_))
+                    || (*cause != StartFailure::CheatsRefused && !reason.is_empty())
         )
     }
 
