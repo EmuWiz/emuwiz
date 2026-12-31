@@ -3940,7 +3940,7 @@ pub fn undo_rename_groups_report(
     for (_, id) in &picks {
         match undo_rename_group(journal_dir, id, cancel) {
             Ok(words) => {
-                if words.starts_with("Undone: all") {
+                if words.starts_with("Undone:") {
                     parts_back += parts_of.get(id).copied().unwrap_or(1);
                     groups_back += 1;
                 }
