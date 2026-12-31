@@ -1753,7 +1753,7 @@ impl RuleState {
     /// the same drives and list; they go on by themselves after it.
     pub(super) fn hold_previews(&self, hold: bool) {
         use std::sync::atomic::Ordering::Relaxed;
-        // The same control serves an Apply, which is never held.
+        // Only the preview's own control: an Apply has another and is never held.
         if self.previewing.is_some()
             && let Some(control) = &self.control
         {
