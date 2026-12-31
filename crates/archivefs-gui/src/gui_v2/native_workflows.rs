@@ -188,6 +188,9 @@ pub(super) struct NativeWorkflows {
     disc_choice: Option<disc_save_choice::DiscChoice>,
     /// The game whose Play was refused because its BIOS check never answered.
     play_check_failed: Option<i64>,
+    /// A disc Play that was refused before anything was unpacked: the file and
+    /// the plain reason, shown on the card and the details page it was pressed on.
+    disc_play_refused: Option<(PathBuf, String)>,
     /// The game whose Play was cancelled at the save question: nothing was started.
     choice_cancelled: Option<(i64, std::time::Instant)>,
     /// The game whose "Use … instead" saved nothing, because the copies
@@ -962,6 +965,7 @@ impl NativeWorkflows {
             disc_check: None,
             disc_choice: None,
             play_check_failed: None,
+            disc_play_refused: None,
             choice_cancelled: None,
             copies_changed: None,
             plain_next: false,
@@ -1436,6 +1440,16 @@ impl NativeWorkflows {
                     "Nothing was started",
                     "You cancelled at the save question. Your saves are unchanged. Press Play to be asked again.",
                     crate::ui::components::StatusTone::Info,
+                );
+            }
+            if let Some((file, why)) = &self.disc_play_refused
+                && self.selected.as_ref() == Some(file)
+            {
+                crate::ui::components::banner(
+                    ui,
+                    "The disc was not started",
+                    why,
+                    crate::ui::components::StatusTone::Warning,
                 );
             }
             if self.play_check_failed == Some(game_id) {
@@ -2464,6 +2478,7 @@ impl NativeWorkflows {
     ) -> PlayOutcome {
         self.play_asked = None;
         self.play_shown_firmware = None;
+        self.disc_play_refused = None;
         let Some(zip) = self.selected.clone() else {
             return PlayOutcome::Blocked;
         };
@@ -2489,19 +2504,18 @@ impl NativeWorkflows {
             &self.app.emulator_readiness,
             &system,
         ) else {
-            self.app.launch_standalone.refuse_disc_zip(
-                zip,
-                adapter,
-                format!(
-                    "EmuWiz cannot tell which {emulator} to start this disc with: none is ready, or more than one could start. Choose one in Emulator Setup, then press Play again. Nothing was unpacked."
-                ),
+            let why = format!(
+                "EmuWiz cannot tell which {emulator} to start this disc with: none is ready, or more than one could start. Choose one in Emulator Setup, then press Play again. Nothing was unpacked."
             );
+            self.disc_play_refused = Some((zip.clone(), why.clone()));
+            self.app.launch_standalone.refuse_disc_zip(zip, adapter, why);
             return PlayOutcome::Blocked;
         };
         if ps2 {
             match launch_readiness_page::zip_pcsx2_firmware(input) {
                 Ok(now) => roots = roots.with_pcsx2_firmware(shown.unwrap_or(now)),
                 Err(why) => {
+                    self.disc_play_refused = Some((zip.clone(), why.clone()));
                     self.app
                         .launch_standalone
                         .refuse_disc_zip(zip, adapter, why);

@@ -96,7 +96,7 @@ const MODES: [(DiscPlayMode, &str, &str); 4] = [
 ];
 
 pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
-    ui.collapsing("Play from ZIP (Xbox and Xbox 360 discs)", |ui| {
+    ui.collapsing("Play discs from a ZIP or a 7z or RAR", |ui| {
         let pass = ui.ctx().cumulative_pass_nr();
         let reopened = state
             .last_pass
