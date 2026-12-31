@@ -56,7 +56,9 @@ impl TitleOnly {
             Self::Split => {
                 "this archive comes in several files, which are only found together by their names"
             }
-            Self::Mounted => "this archive is being read in place, so its name must stay",
+            Self::Mounted => {
+                "this archive is, or may be, in use by a folder that shows archives as folders (Ratarmount), so its name must stay"
+            }
             Self::Remote => {
                 "this archive is on storage where EmuWiz cannot confirm that the file is unchanged"
             }
