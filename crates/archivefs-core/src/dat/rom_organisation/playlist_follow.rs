@@ -1345,6 +1345,7 @@ pub fn finish_follows(
                     kind,
                     &moves,
                     &ring_steps,
+                    &[],
                 ));
             }
         }
@@ -1377,10 +1378,13 @@ pub fn finish_follows(
                 kind,
                 moves,
                 &ring_steps,
+                &[],
             ));
         }
         let history_ids: Vec<&str> = batches.iter().map(|(id, _, _)| *id).collect();
-        let moves = compose_moves(batches.into_iter().map(|(_, _, moves)| moves));
+        let own: Vec<(&str, &BTreeMap<PathBuf, PathBuf>)> =
+            batches.iter().map(|(id, _, moves)| (*id, moves)).collect();
+        let moves = compose_moves(batches.iter().map(|(_, _, moves)| moves.clone()));
         lines.extend(follow_in_home_locked(
             FollowStage::Lists,
             home,
@@ -1390,6 +1394,7 @@ pub fn finish_follows(
             kind,
             &moves,
             &ring_steps,
+            &own,
         ));
     }
     if games_away {
@@ -2070,6 +2075,7 @@ pub fn follow_in_home(
         kind,
         moves,
         &std::collections::BTreeSet::new(),
+        &[],
     )
 }
 
@@ -2095,6 +2101,7 @@ pub fn follow_in_home_stage(
         kind,
         moves,
         &std::collections::BTreeSet::new(),
+        &[],
     )
 }
 
@@ -2188,6 +2195,7 @@ fn follow_in_home_locked(
     kind: FollowKind,
     moves: &BTreeMap<PathBuf, PathBuf>,
     rings: &std::collections::BTreeSet<&str>,
+    own: &[(&str, &BTreeMap<PathBuf, PathBuf>)],
 ) -> Option<String> {
     if moves.is_empty() {
         return None;
@@ -2283,13 +2291,25 @@ fn follow_in_home_locked(
                 record_romm_predictions(&cache, journal_dir, recorded_under, kind, moves)
             })
         }));
-        let waits = what_still_waits(home, journal_dir, history_ids, kind, moves, rings);
+        // Many renames judged together (the lists of a catch-up) are still
+        // each judged on their own moves: one rename's left-over file is
+        // never written into another's mark, whatever system it is of. When
+        // nothing waits for all of them together, nothing waits for any.
+        let together = what_still_waits(home, journal_dir, history_ids, kind, moves, rings);
         for id in history_ids {
+            let own_waits;
+            let waits = match own.iter().find(|(one, _)| one == id) {
+                Some((_, own_moves)) if together.is_some() && history_ids.len() > 1 => {
+                    own_waits = what_still_waits(home, journal_dir, &[id], kind, own_moves, rings);
+                    own_waits.as_ref()
+                }
+                _ => together.as_ref(),
+            };
             let kept = keep.iter().find(|(kept, _)| kept == id);
             // A game not settled (its rename unfinished, or at neither name)
             // is said before an open RetroArch, which holds back only the
             // playlists.
-            let why = match (waits.as_ref(), kept.map(|(_, why)| why)) {
+            let why = match (waits, kept.map(|(_, why)| why)) {
                 (Some(Waiting::RetroArchOpen), Some(unsettled)) => Some(unsettled),
                 (waits, kept) => waits.or(kept),
             };
