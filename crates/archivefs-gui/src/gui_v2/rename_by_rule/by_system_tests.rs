@@ -303,3 +303,24 @@ fn no_other_games_can_be_chosen_while_a_rename_runs() {
     app.rename_from_platform("NES");
     assert_ne!(app.canonical_organisation.scope(), before.as_ref());
 }
+
+/// What an earlier rename did is not in the way of the one that runs.
+#[test]
+fn a_running_rename_names_its_system_and_hides_the_earlier_result() {
+    let (_f, mut state, paths) = previewed(&[("a_X.nes", "GameBoy")]);
+    state.last_transaction = vec!["t1".into()];
+    state.last_rename_words = "3 games on NES".into();
+    let ctx = egui::Context::default();
+    let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+    assert!(text_rect(&output, "Undo this rename").is_some());
+    let (_sender, receiver) = std::sync::mpsc::channel();
+    state.applying = Some(receiver);
+    state.apply_total = 1;
+    let control = Arc::new(PreviewControl::default());
+    control.set_at_work(&paths);
+    state.apply_control = Some(control);
+    let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+    assert!(text_rect(&output, "Undo this rename").is_none());
+    let now = format!("Now renaming: {}", display_name_for("GameBoy"));
+    assert!(text_rect(&output, &now).is_some());
+}

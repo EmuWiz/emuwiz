@@ -261,7 +261,10 @@ fn progress_and_result(
     busy: bool,
     actions: &mut CardActions,
 ) {
-    if state.message.is_some() || state.last_rename_shown() || state.permissions.pending > 0 {
+    // While games are being renamed, what an earlier rename did (and its Undo,
+    // which cannot be pressed) is not in the way of how far this one is.
+    let last_shown = state.last_rename_shown() && state.applying.is_none();
+    if state.message.is_some() || last_shown || state.permissions.pending > 0 {
         egui::Frame::new()
             .fill(blue::INSET)
             .stroke(egui::Stroke::new(1.0_f32, blue::CYAN.gamma_multiply(0.7)))
@@ -276,7 +279,7 @@ fn progress_and_result(
                 if permissions::show_pending(ui, state, busy) {
                     actions.finish_pending = true;
                 }
-                if state.last_rename_shown() {
+                if last_shown {
                     if !state.last_rename_words.is_empty() {
                         ui.label(format!(
                             "The last rename: {}. Undo covers every system in it, not only the one open now.",

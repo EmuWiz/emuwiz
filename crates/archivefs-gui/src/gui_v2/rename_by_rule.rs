@@ -1425,6 +1425,7 @@ impl RuleState {
             return;
         }
         let rows = self.take_rows_to_rename();
+        self.message = None;
         let keep_title = self.keep_title;
         let chunk = if self.apply_chunk == 0 {
             APPLY_CHUNK

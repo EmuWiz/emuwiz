@@ -166,7 +166,7 @@ fn scope_card(
         // so this row must stay short enough at 150%.
         match state.scope() {
             Some(scope) => {
-                page_kit::status_chip(ui, &format!("Renaming {}", scope.label()), Chip::Neutral)
+                page_kit::status_chip(ui, &format!("Chosen: {}", scope.label()), Chip::Neutral)
             }
             None => page_kit::status_chip(ui, "Choose games or a platform", Chip::Attention),
         };

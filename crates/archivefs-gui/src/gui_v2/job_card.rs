@@ -229,11 +229,17 @@ pub(super) fn show_inline(ui: &mut egui::Ui, job: &Job) -> JobCardResponse {
     // Whole words, and the room the bar has: a fixed 260 px ended
     // "Identifying games in the bac…" in the middle of a word.
     let room = ui.available_width();
-    let title =
-        super::title_fit::fit_words(ui, &text.title, &font, (room * 0.4).clamp(260.0, 520.0));
+    // A phase that goes on from the title ("Renaming games: Game Gear") is
+    // said in its place: the bar has one line for both.
+    let whole = text
+        .phase
+        .as_ref()
+        .filter(|phase| phase.starts_with(&text.title))
+        .unwrap_or(&text.title);
+    let title = super::title_fit::fit_words(ui, whole, &font, (room * 0.4).clamp(260.0, 520.0));
     ui.separator();
     ui.label(egui::RichText::new(title).strong())
-        .on_hover_text(&text.title);
+        .on_hover_text(whole);
     let detail = text.counts.clone().or_else(|| text.phase.clone());
     if let Some(detail) = detail {
         let shown =
