@@ -15,6 +15,7 @@ mod diagnosis;
 pub(crate) mod file_was_found;
 mod flatpak_graphics;
 pub(crate) mod known_unplayable;
+pub(crate) mod play_facts;
 pub(crate) mod route_truth;
 pub(crate) mod source_availability;
 pub(crate) mod text_damage;
@@ -2693,6 +2694,9 @@ pub(crate) fn show(
         }
         show_ipf_plugin_install(ui, summary);
         ui.collapsing("Readiness details", |ui| {
+            for (question, answer) in play_facts::PlayFacts::of(summary).lines() {
+                ui.label(format!("{question}: {answer}"));
+            }
             if tucked
                 && ui
                     .button(action_label(ReadinessAction::LookUpOnline))
