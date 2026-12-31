@@ -136,9 +136,11 @@ pub fn record_standings(
 /// * nothing at all for records of folders in the settings (their missing
 ///   mark comes from the scans) or for records an applied rename replaced;
 /// * for records of a removed folder: one listing per folder they are in
-///   (never one look per record), each bounded, kept and looked at again only
-///   when its folder's change time moved, checked at most every
-///   [`FOLDER_RECHECK`];
+///   (never one look per record), each bounded and kept; on every later call
+///   only each kept folder's change time is looked at (one bounded look per
+///   folder, never a listing), and a folder whose change time moved is
+///   listed again, so a file removed outside EmuWiz is never counted from
+///   an old listing;
 /// * never inside network storage or a collection mount (Ratarmount): told
 ///   from the mount table alone, such records are "unavailable" unread.
 ///
@@ -226,9 +228,11 @@ pub fn library_record_standings(
 
 use std::sync::{Arc, Mutex};
 
-/// How often a kept folder listing is checked for a change (one look at
-/// its change time).
-pub const FOLDER_RECHECK: std::time::Duration = std::time::Duration::from_secs(300);
+/// How long a kept folder listing goes without its change-time check. Zero:
+/// every call checks (one bounded look per kept folder), so the count and
+/// every page agree with the folder as it is now, also after a change made
+/// outside EmuWiz.
+pub const FOLDER_RECHECK: std::time::Duration = std::time::Duration::ZERO;
 
 /// What the kept answer was worked out from.
 #[derive(Clone, PartialEq, Eq, Default)]
