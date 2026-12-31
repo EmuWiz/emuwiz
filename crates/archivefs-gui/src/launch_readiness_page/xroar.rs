@@ -208,7 +208,10 @@ impl Request {
             || fresh.file_identity != self.evidence.file_identity
             || fresh.matches != self.evidence.matches
         {
-            return Err("XRoar was not started: the cassette changed since it was verified".into());
+            return Err(archivefs_core::launch::stop_cause::refused(
+                archivefs_core::launch::stop_cause::StopCause::GameFileChanged,
+                "XRoar was not started: the cassette changed since it was verified",
+            ));
         }
         let profile = archivefs_core::patch_manager::discover_xroar_profiles(roots)
             .profiles

@@ -94,13 +94,23 @@ impl Request {
             .profiles
             .into_iter()
             .find(|profile| &profile.profile_id == profile_id)
-            .ok_or("The selected DeSmuME profile was not rediscovered. Recheck emulator setup.")?;
+            .ok_or_else(|| {
+                archivefs_core::launch::stop_cause::refused(
+                    archivefs_core::launch::stop_cause::StopCause::EmulatorMissing,
+                    "The selected DeSmuME profile was not rediscovered. Recheck emulator setup.",
+                )
+            })?;
         let binding =
             resolve_desmume_native_launch_binding(&profile).map_err(|error| error.detail)?;
         let request = DesmumeLaunchRequest {
             selected_content_path: path.clone(),
             expected_platform_id: "Nintendo DS".into(),
-            expected_game_key: self.plan.game_key.ok_or("Game identity is unresolved.")?,
+            expected_game_key: self.plan.game_key.ok_or_else(|| {
+                archivefs_core::launch::stop_cause::refused(
+                    archivefs_core::launch::stop_cause::StopCause::IdentityUnknown,
+                    "Game identity is unresolved.",
+                )
+            })?,
             profile_id: profile_id.clone(),
             expected_executable: binding.executable.clone(),
             content_identity: self.content_identity,
@@ -137,9 +147,17 @@ fn capture(path: &Path) -> Result<CapturedFileIdentity, String> {
 
 fn cartridge_code(path: &Path, authorized_file: &CapturedFileIdentity) -> Result<String, String> {
     let (mut file, opened) = archivefs_core::launch::linked_content::open_content_file(path)
-        .map_err(|error| format!("Nintendo DS cartridge could not be opened: {error}"))?;
+        .map_err(|error| {
+            archivefs_core::launch::stop_cause::refused(
+                archivefs_core::launch::stop_cause::StopCause::GameFileMissing,
+                format!("Nintendo DS cartridge could not be opened: {error}"),
+            )
+        })?;
     if opened != *authorized_file {
-        return Err("Nintendo DS cartridge changed during identity inspection.".into());
+        return Err(archivefs_core::launch::stop_cause::refused(
+            archivefs_core::launch::stop_cause::StopCause::GameFileChanged,
+            "Nintendo DS cartridge changed during identity inspection.",
+        ));
     }
     let mut header = [0_u8; 0x200];
     file.read_exact(&mut header)
@@ -212,9 +230,10 @@ fn fresh_identity(
         archivefs_core::launch::stop_cause::note(
             archivefs_core::launch::stop_cause::StopCause::IdentityChanged,
         );
-        return Err(
-            "Content platform evidence conflicts with Nintendo DS. Rescan before launching.".into(),
-        );
+        return Err(archivefs_core::launch::stop_cause::refused(
+            archivefs_core::launch::stop_cause::StopCause::IdentityChanged,
+            "Content platform evidence conflicts with Nintendo DS. Rescan before launching.",
+        ));
     }
     // The general game identity inspector does not yet parse Nintendo DS.
     // Its verified launch key is the NTR-prefixed cartridge game code, which
@@ -223,7 +242,10 @@ fn fresh_identity(
         archivefs_core::launch::stop_cause::note(
             archivefs_core::launch::stop_cause::StopCause::IdentityChanged,
         );
-        return Err("Nintendo DS game code no longer matches the selected game.".into());
+        return Err(archivefs_core::launch::stop_cause::refused(
+            archivefs_core::launch::stop_cause::StopCause::IdentityChanged,
+            "Nintendo DS game code no longer matches the selected game.",
+        ));
     }
     Ok(CanonicalIdentityStatus::Resolved(
         archivefs_core::launch::ResolvedIdentity {

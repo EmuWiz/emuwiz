@@ -1359,6 +1359,11 @@ impl Attempt {
                 cause: StartFailure::Stopped(stop),
                 ..
             } => stop_words(*stop).0,
+            // Nothing ran, so nothing says that the emulator is at fault.
+            Self::CouldNotStart {
+                cause: StartFailure::Refused,
+                ..
+            } => stop_words(StopCause::Other).0,
             Self::CouldNotStart { .. } => "The emulator could not be started.",
             Self::EndedQuickly { .. } => QUICK_CLOSE_EMULATOR,
         }

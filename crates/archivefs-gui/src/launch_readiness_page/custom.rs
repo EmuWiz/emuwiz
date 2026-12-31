@@ -100,19 +100,28 @@ impl Request {
             &self.emulator.id,
         ))?;
         if current != self.emulator {
-            return Err(format!(
-                "{} was changed after this offer. Recheck the game.",
-                current.name
+            return Err(archivefs_core::launch::stop_cause::refused(
+                archivefs_core::launch::stop_cause::StopCause::EmulatorChanged,
+                format!(
+                    "{} was changed after this offer. Recheck the game.",
+                    current.name
+                ),
             ));
         }
         if program_identity(&current) != self.program {
-            return Err(format!(
-                "The program for {} changed after this offer. Recheck the game.",
-                current.name
+            return Err(archivefs_core::launch::stop_cause::refused(
+                archivefs_core::launch::stop_cause::StopCause::EmulatorChanged,
+                format!(
+                    "The program for {} changed after this offer. Recheck the game.",
+                    current.name
+                ),
             ));
         }
         if capture(&self.game)? != self.identity {
-            return Err("The game file changed after this offer. Recheck the game.".into());
+            return Err(archivefs_core::launch::stop_cause::refused(
+                archivefs_core::launch::stop_cause::StopCause::GameFileChanged,
+                "The game file changed after this offer. Recheck the game.",
+            ));
         }
         archivefs_core::launch::custom_start::start(&current, &self.game)
     }

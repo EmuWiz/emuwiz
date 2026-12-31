@@ -400,14 +400,18 @@ impl Request {
             .resolved_path
             .as_ref()
             .ok_or("No direct cartridge path is available.")?;
-        let platform = plan
-            .platform_id
-            .as_deref()
-            .ok_or("Game platform is unresolved.")?;
-        let _ = plan
-            .game_key
-            .as_ref()
-            .ok_or("Game identity is unresolved.")?;
+        let platform = plan.platform_id.as_deref().ok_or_else(|| {
+            archivefs_core::launch::stop_cause::refused(
+                archivefs_core::launch::stop_cause::StopCause::IdentityUnknown,
+                "Game platform is unresolved.",
+            )
+        })?;
+        let _ = plan.game_key.as_ref().ok_or_else(|| {
+            archivefs_core::launch::stop_cause::refused(
+                archivefs_core::launch::stop_cause::StopCause::IdentityUnknown,
+                "Game identity is unresolved.",
+            )
+        })?;
         let extension = match platform {
             "Game Boy" => "gb",
             "Game Boy Color" => "gbc",
@@ -581,7 +585,12 @@ fn capture(path: &Path) -> Result<CapturedFileIdentity, String> {
 
 fn fresh_identity(path: &Path, platform: &str) -> Result<CanonicalIdentityStatus, String> {
     let report = crate::selected_evidence_page::gather_selected_evidence_fast(path, Some(platform))
-        .map_err(|e| format!("mGBA identity could not be rechecked: {e}"))?;
+        .map_err(|e| {
+            archivefs_core::launch::stop_cause::refused(
+                archivefs_core::launch::stop_cause::StopCause::GameNotRead,
+                format!("mGBA identity could not be rechecked: {e}"),
+            )
+        })?;
     let content = &report.identity_result.content;
     if matches!(
         content.outcome,
@@ -591,7 +600,10 @@ fn fresh_identity(path: &Path, platform: &str) -> Result<CanonicalIdentityStatus
         archivefs_core::launch::stop_cause::note(
             archivefs_core::launch::stop_cause::StopCause::IdentityChanged,
         );
-        return Err("Content platform evidence conflicts with the selected game. Rescan it before launching.".into());
+        return Err(archivefs_core::launch::stop_cause::refused(
+            archivefs_core::launch::stop_cause::StopCause::IdentityChanged,
+            "Content platform evidence conflicts with the selected game. Rescan it before launching.",
+        ));
     }
     Ok(archivefs_core::launch::canonical_identity_from_game_report(&report.game_identity_report).0)
 }
@@ -615,14 +627,18 @@ fn review(
         .resolved_path
         .as_ref()
         .ok_or("No direct cartridge path is available.")?;
-    let platform = plan
-        .platform_id
-        .as_deref()
-        .ok_or("Game platform is unresolved.")?;
-    let game_key = plan
-        .game_key
-        .as_ref()
-        .ok_or("Game identity is unresolved.")?;
+    let platform = plan.platform_id.as_deref().ok_or_else(|| {
+        archivefs_core::launch::stop_cause::refused(
+            archivefs_core::launch::stop_cause::StopCause::IdentityUnknown,
+            "Game platform is unresolved.",
+        )
+    })?;
+    let game_key = plan.game_key.as_ref().ok_or_else(|| {
+        archivefs_core::launch::stop_cause::refused(
+            archivefs_core::launch::stop_cause::StopCause::IdentityUnknown,
+            "Game identity is unresolved.",
+        )
+    })?;
     let profile = discover_mgba_profiles(&roots)
         .profiles
         .into_iter()

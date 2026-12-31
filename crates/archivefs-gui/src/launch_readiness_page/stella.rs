@@ -103,13 +103,23 @@ impl Request {
             .profiles
             .into_iter()
             .find(|profile| &profile.profile_id == profile_id)
-            .ok_or("The selected Stella profile was not rediscovered. Recheck emulator setup.")?;
+            .ok_or_else(|| {
+                archivefs_core::launch::stop_cause::refused(
+                    archivefs_core::launch::stop_cause::StopCause::EmulatorMissing,
+                    "The selected Stella profile was not rediscovered. Recheck emulator setup.",
+                )
+            })?;
         let binding =
             resolve_stella_native_launch_binding(&profile).map_err(|error| error.detail)?;
         let request = StellaLaunchRequest {
             selected_content_path: path.clone(),
             expected_platform_id: "Atari2600".into(),
-            expected_game_key: self.plan.game_key.ok_or("Game identity is unresolved.")?,
+            expected_game_key: self.plan.game_key.ok_or_else(|| {
+                archivefs_core::launch::stop_cause::refused(
+                    archivefs_core::launch::stop_cause::StopCause::IdentityUnknown,
+                    "Game identity is unresolved.",
+                )
+            })?,
             profile_id: profile_id.clone(),
             expected_executable: binding.executable.clone(),
             content_identity: self.content_identity,
@@ -151,10 +161,18 @@ fn fresh_identity(
 ) -> Result<CanonicalIdentityStatus, String> {
     // A path-based evidence read may block if this ROM is replaced by a FIFO.
     // Read and hash one validated, nonblocking regular-file handle instead.
-    let (file, opened) = archivefs_core::launch::linked_content::open_content_file(path)
-        .map_err(|error| format!("Atari 2600 cartridge could not be opened safely: {error}"))?;
+    let (file, opened) =
+        archivefs_core::launch::linked_content::open_content_file(path).map_err(|error| {
+            archivefs_core::launch::stop_cause::refused(
+                archivefs_core::launch::stop_cause::StopCause::GameFileMissing,
+                format!("Atari 2600 cartridge could not be opened safely: {error}"),
+            )
+        })?;
     if opened != *authorized_file || content_capture(path)? != opened {
-        return Err("Atari 2600 cartridge changed since launch was selected.".into());
+        return Err(archivefs_core::launch::stop_cause::refused(
+            archivefs_core::launch::stop_cause::StopCause::GameFileChanged,
+            "Atari 2600 cartridge changed since launch was selected.",
+        ));
     }
     if archivefs_core::zip_cartridge_stage::is_zipped_cartridge_request(path, "Atari2600") {
         // A ZIP: the one ROM inside is extracted into a private temporary
@@ -167,21 +185,36 @@ fn fresh_identity(
                     format!("The game inside this ZIP could not be checked: {error:?}")
                 })?;
         if content_capture(path)? != opened {
-            return Err("Atari 2600 ZIP changed during identity inspection.".into());
+            return Err(archivefs_core::launch::stop_cause::refused(
+                archivefs_core::launch::stop_cause::StopCause::GameFileChanged,
+                "Atari 2600 ZIP changed during identity inspection.",
+            ));
         }
-        let bytes = std::fs::read(staged.path())
-            .map_err(|error| format!("The game inside this ZIP could not be read: {error}"))?;
+        let bytes = std::fs::read(staged.path()).map_err(|error| {
+            archivefs_core::launch::stop_cause::refused(
+                archivefs_core::launch::stop_cause::StopCause::GameNotRead,
+                format!("The game inside this ZIP could not be read: {error}"),
+            )
+        })?;
         return resolve_if_key_matches(&bytes, expected_key);
     }
     let mut bytes = Vec::new();
     file.take(archivefs_core::game_identity::MAX_LOOSE_ROM_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| format!("Atari 2600 cartridge could not be read: {error}"))?;
+        .map_err(|error| {
+            archivefs_core::launch::stop_cause::refused(
+                archivefs_core::launch::stop_cause::StopCause::GameNotRead,
+                format!("Atari 2600 cartridge could not be read: {error}"),
+            )
+        })?;
     if bytes.len() as u64 > archivefs_core::game_identity::MAX_LOOSE_ROM_BYTES {
         return Err("Atari 2600 cartridge exceeds the supported identity size.".into());
     }
     if content_capture(path)? != opened {
-        return Err("Atari 2600 cartridge changed during identity inspection.".into());
+        return Err(archivefs_core::launch::stop_cause::refused(
+            archivefs_core::launch::stop_cause::StopCause::GameFileChanged,
+            "Atari 2600 cartridge changed during identity inspection.",
+        ));
     }
     resolve_if_key_matches(&bytes, expected_key)
 }
@@ -195,9 +228,10 @@ fn resolve_if_key_matches(
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     if actual_key != expected_key {
-        return Err(
-            "Fresh Atari 2600 cartridge identity no longer matches the selected game.".into(),
-        );
+        return Err(archivefs_core::launch::stop_cause::refused(
+            archivefs_core::launch::stop_cause::StopCause::IdentityChanged,
+            "Fresh Atari 2600 cartridge identity no longer matches the selected game.",
+        ));
     }
     Ok(CanonicalIdentityStatus::Resolved(
         archivefs_core::launch::ResolvedIdentity {

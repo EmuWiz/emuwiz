@@ -167,7 +167,10 @@ impl Request {
         if capture(&self.executable.path)? != self.executable
             || firmware(&self.core.expected_rom_directory)? != self.firmware
         {
-            return Err("Tsugaru executable or firmware changed after review. Check again before launching.".into());
+            return Err(archivefs_core::launch::stop_cause::refused(
+                archivefs_core::launch::stop_cause::StopCause::EmulatorChanged,
+                "Tsugaru executable or firmware changed after review. Check again before launching.",
+            ));
         }
         preflight_and_launch_tsugaru(&self.core, &self.roots, current).map_err(|e| match e {
             archivefs_core::launch::tsugaru_execution::TsugaruLaunchExecutionError::Preflight(
@@ -262,7 +265,7 @@ pub(super) fn show(ui: &mut egui::Ui, plan: &LaunchPlan, state: &mut StandaloneL
                     profiles.into_iter().map(|p| {
                         let result = selected.as_deref().ok_or("No selected media candidate is available. Configure the profile and refresh launch readiness.".into())
                             .and_then(|path| { let verified = super::native_cd_identity::verify(path)?;
-                                if !matches!(identity, CanonicalIdentityStatus::Unknown) && identity != verified { return Err("The current catalogue identity differs from the launch plan. Refresh readiness.".into()); }
+                                if !matches!(identity, CanonicalIdentityStatus::Unknown) && identity != verified { return Err(archivefs_core::launch::stop_cause::refused(archivefs_core::launch::stop_cause::StopCause::IdentityChanged, "The current catalogue identity differs from the launch plan. Refresh readiness.")); }
                                 Request::inspect(path, &verified, &roots, &p.profile_id) });
                         (p.profile_id, result)
                     }).collect()

@@ -50,7 +50,10 @@ impl Request {
             }
         };
         if plan.game_key.is_none() {
-            return Err("Game identity is unresolved. Recheck this game.".into());
+            return Err(archivefs_core::launch::stop_cause::refused(
+                archivefs_core::launch::stop_cause::StopCause::IdentityUnknown,
+                "Game identity is unresolved. Recheck this game.",
+            ));
         }
         let path = candidate
             .content
@@ -101,25 +104,33 @@ impl Request {
             .resolved_path
             .as_ref()
             .ok_or("Cartridge path is unavailable.")?;
-        let expected_key = self
-            .plan
-            .game_key
-            .as_deref()
-            .ok_or("Game identity is unresolved.")?;
+        let expected_key = self.plan.game_key.as_deref().ok_or_else(|| {
+            archivefs_core::launch::stop_cause::refused(
+                archivefs_core::launch::stop_cause::StopCause::IdentityUnknown,
+                "Game identity is unresolved.",
+            )
+        })?;
         fresh_identity(path, expected_key, &self.content_identity)?;
         let profile = discover_sameboy_profiles(&roots)
             .profiles
             .into_iter()
             .find(|profile| &profile.profile_id == profile_id)
-            .ok_or("The selected SameBoy profile was not rediscovered. Recheck emulator setup.")?;
+            .ok_or_else(|| {
+                archivefs_core::launch::stop_cause::refused(
+                    archivefs_core::launch::stop_cause::StopCause::EmulatorMissing,
+                    "The selected SameBoy profile was not rediscovered. Recheck emulator setup.",
+                )
+            })?;
         let binding =
             resolve_sameboy_native_launch_binding(&profile).map_err(|error| error.detail)?;
         let request = SameBoyPreflightRequest {
             selected_content_path: path.clone(),
-            expected_platform_id: self
-                .plan
-                .platform_id
-                .ok_or("Game platform is unresolved.")?,
+            expected_platform_id: self.plan.platform_id.ok_or_else(|| {
+                archivefs_core::launch::stop_cause::refused(
+                    archivefs_core::launch::stop_cause::StopCause::IdentityUnknown,
+                    "Game platform is unresolved.",
+                )
+            })?,
             profile_id: profile_id.clone(),
             expected_executable: binding.executable,
             expected_content_identity: Some(self.content_identity),
@@ -164,26 +175,45 @@ fn fresh_identity(
     expected_key: &str,
     authorized_file: &CapturedFileIdentity,
 ) -> Result<(), String> {
-    let (file, opened) = archivefs_core::launch::linked_content::open_content_file(path)
-        .map_err(|error| format!("SameBoy cartridge could not be opened safely: {error}"))?;
+    let (file, opened) =
+        archivefs_core::launch::linked_content::open_content_file(path).map_err(|error| {
+            archivefs_core::launch::stop_cause::refused(
+                archivefs_core::launch::stop_cause::StopCause::GameFileMissing,
+                format!("SameBoy cartridge could not be opened safely: {error}"),
+            )
+        })?;
     if opened != *authorized_file || content_capture(path)? != opened {
-        return Err("SameBoy cartridge changed since launch was selected.".into());
+        return Err(archivefs_core::launch::stop_cause::refused(
+            archivefs_core::launch::stop_cause::StopCause::GameFileChanged,
+            "SameBoy cartridge changed since launch was selected.",
+        ));
     }
     let mut bytes = Vec::new();
     file.take(archivefs_core::game_identity::MAX_LOOSE_ROM_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|error| format!("SameBoy cartridge could not be read: {error}"))?;
+        .map_err(|error| {
+            archivefs_core::launch::stop_cause::refused(
+                archivefs_core::launch::stop_cause::StopCause::GameNotRead,
+                format!("SameBoy cartridge could not be read: {error}"),
+            )
+        })?;
     if bytes.len() as u64 > archivefs_core::game_identity::MAX_LOOSE_ROM_BYTES
         || content_capture(path)? != opened
     {
-        return Err("SameBoy cartridge is too large or changed during identity inspection.".into());
+        return Err(archivefs_core::launch::stop_cause::refused(
+            archivefs_core::launch::stop_cause::StopCause::GameFileChanged,
+            "SameBoy cartridge is too large or changed during identity inspection.",
+        ));
     }
     let actual_key = Sha256::digest(&bytes)
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     if actual_key != expected_key {
-        return Err("Fresh cartridge identity no longer matches the selected game.".into());
+        return Err(archivefs_core::launch::stop_cause::refused(
+            archivefs_core::launch::stop_cause::StopCause::IdentityChanged,
+            "Fresh cartridge identity no longer matches the selected game.",
+        ));
     }
     Ok(())
 }
@@ -353,6 +383,29 @@ mod tests {
             assert_eq!(exit_failure(report).is_some(), code != 0);
             assert_eq!(std::fs::read(game).unwrap(), before);
         }
+    }
+
+    #[test]
+    fn a_refusal_before_the_emulators_own_check_names_its_cause_too() {
+        use archivefs_core::launch::stop_cause::{StopCause, take};
+        // Reads the row's link answer as a background worker does.
+        let _worker = crate::storage_gate::as_worker();
+        let (_dir, roots, mut plan, candidate) = fixture(0);
+        plan.game_key = Some("another game".into());
+        let request = Request::offer(&plan, &candidate).unwrap();
+        let _ = take();
+        assert!(request.execute_with_roots(roots).is_err());
+        assert_eq!(take(), Some(StopCause::IdentityChanged));
+
+        let (_dir, roots, plan, candidate) = fixture(0);
+        let request = Request::offer(&plan, &candidate).unwrap();
+        std::fs::write(
+            candidate.content.resolved_path.as_ref().unwrap(),
+            b"changed",
+        )
+        .unwrap();
+        assert!(request.execute_with_roots(roots).is_err());
+        assert_eq!(take(), Some(StopCause::GameFileChanged));
     }
 
     #[test]

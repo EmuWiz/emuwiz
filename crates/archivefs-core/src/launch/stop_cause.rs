@@ -59,6 +59,13 @@ pub fn note(cause: StopCause) {
     NOTED.set(Some(cause));
 }
 
+/// The sentence `text` of a refusal met before the emulator's own check, with
+/// its cause noted on this thread.
+pub fn refused(cause: StopCause, text: impl Into<String>) -> String {
+    note(cause);
+    text.into()
+}
+
 /// The cause noted last on this thread; it is taken once.
 pub fn take() -> Option<StopCause> {
     NOTED.take()

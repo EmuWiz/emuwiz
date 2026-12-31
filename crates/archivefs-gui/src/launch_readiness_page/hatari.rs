@@ -244,7 +244,10 @@ pub(crate) fn catalogue_request(
     tos_refs: &dyn Fn(Option<&Path>) -> Vec<archivefs_core::patch_manager::HatariTosReference>,
 ) -> Result<(HatariLaunchRequest, CanonicalIdentityStatus), String> {
     if capture(path)? != content_identity {
-        return Err("The Atari ST disk changed since Play was offered; recheck it.".into());
+        return Err(archivefs_core::launch::stop_cause::refused(
+            archivefs_core::launch::stop_cause::StopCause::GameFileChanged,
+            "The Atari ST disk changed since Play was offered; recheck it.",
+        ));
     }
     let identity = archivefs_core::launch::recheck_tosec_disk_identity(
         database,
@@ -285,7 +288,12 @@ pub(crate) fn request_for_identity(
         .profiles
         .into_iter()
         .find(|profile| profile.profile_id == profile_id && profile.config_path == config_path)
-        .ok_or("The selected Hatari profile was not rediscovered. Recheck emulator setup.")?;
+        .ok_or_else(|| {
+            archivefs_core::launch::stop_cause::refused(
+                archivefs_core::launch::stop_cause::StopCause::EmulatorMissing,
+                "The selected Hatari profile was not rediscovered. Recheck emulator setup.",
+            )
+        })?;
     let executable = profile
         .executable_candidates
         .first()

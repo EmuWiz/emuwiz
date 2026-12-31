@@ -88,10 +88,12 @@ impl DirectRequest {
         if plan.platform_id.as_deref() != Some("Dreamcast") {
             return Err("Flycast requires a verified Dreamcast identity.".into());
         }
-        let game_key = plan
-            .game_key
-            .clone()
-            .ok_or("Game identity is unresolved. Recheck this game.")?;
+        let game_key = plan.game_key.clone().ok_or_else(|| {
+            archivefs_core::launch::stop_cause::refused(
+                archivefs_core::launch::stop_cause::StopCause::IdentityUnknown,
+                "Game identity is unresolved. Recheck this game.",
+            )
+        })?;
         let path = candidate
             .content
             .resolved_path
@@ -116,13 +118,21 @@ impl DirectRequest {
         let roots = FlycastProfileDiscoveryRoots::from_environment()
             .map_err(|e| format!("Flycast profile roots are unavailable: {e}"))?;
         if content_capture(&self.path)? != self.file {
-            return Err("The disc file changed since Play was offered. Recheck this game.".into());
+            return Err(archivefs_core::launch::stop_cause::refused(
+                archivefs_core::launch::stop_cause::StopCause::GameFileChanged,
+                "The disc file changed since Play was offered. Recheck this game.",
+            ));
         }
         let profile = discover_flycast_profiles(&roots)
             .profiles
             .into_iter()
             .find(|p| p.profile_id == self.profile_id)
-            .ok_or("The selected Flycast profile was not rediscovered. Recheck emulator setup.")?;
+            .ok_or_else(|| {
+                archivefs_core::launch::stop_cause::refused(
+                    archivefs_core::launch::stop_cause::StopCause::EmulatorMissing,
+                    "The selected Flycast profile was not rediscovered. Recheck emulator setup.",
+                )
+            })?;
         let binding = resolve_flycast_native_launch_binding(&profile)
             .map_err(|e| format!("Flycast cannot be used: {}", e.detail))?;
         let report = archivefs_core::game_identity::inspect_catalogued_game_identity(
@@ -134,10 +144,10 @@ impl DirectRequest {
         match &identity {
             CanonicalIdentityStatus::Resolved(id) if id.game_key == self.game_key => {}
             _ => {
-                return Err(
-                    "Fresh disc identity no longer matches the selected game. Recheck this game."
-                        .into(),
-                );
+                return Err(archivefs_core::launch::stop_cause::refused(
+                    archivefs_core::launch::stop_cause::StopCause::IdentityChanged,
+                    "Fresh disc identity no longer matches the selected game. Recheck this game.",
+                ));
             }
         }
         let product = facts
@@ -163,9 +173,10 @@ impl DirectRequest {
                 archivefs_core::launch::stop_cause::said(&e, text)
             })?;
         if content_capture(&self.path)? != self.file {
-            return Err(
-                "The disc file changed during the launch check. Nothing was started.".into(),
-            );
+            return Err(archivefs_core::launch::stop_cause::refused(
+                archivefs_core::launch::stop_cause::StopCause::GameFileChanged,
+                "The disc file changed during the launch check. Nothing was started.",
+            ));
         }
         // The live VMU screen: listen first, and add Flycast's switches only
         // if listening worked. Off or a taken port leaves the command exactly
@@ -314,7 +325,10 @@ impl Context {
         let (identity, facts) =
             archivefs_core::launch::evidence_bridge::canonical_identity_from_game_report(&report);
         let CanonicalIdentityStatus::Resolved(id) = &identity else {
-            return Err("Dreamcast identity is unresolved or conflicting".into());
+            return Err(archivefs_core::launch::stop_cause::refused(
+                archivefs_core::launch::stop_cause::StopCause::IdentityUnknown,
+                "Dreamcast identity is unresolved or conflicting",
+            ));
         };
         let product = facts
             .iter()
