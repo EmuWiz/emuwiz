@@ -598,12 +598,17 @@ impl RuleState {
                 if let Some((_, why)) = done.skipped.first() {
                     line += &format!(" {} left as they were: {why}", done.skipped.len());
                 }
-                for (path, title) in &applied {
+                for (path, _) in &applied {
                     self.titles.typed.remove(path);
                     self.titles.accepted.remove(path);
                     self.titles.detected.forget(path);
-                    for game in self.last_games.iter_mut().filter(|g| g.path == *path) {
-                        game.title = title.clone();
+                }
+                // One pass: a search of the library per title held the window.
+                let titles: HashMap<&PathBuf, &String> =
+                    applied.iter().map(|(path, title)| (path, title)).collect();
+                for game in &mut self.last_games {
+                    if let Some(title) = titles.get(&game.path) {
+                        game.title = (*title).clone();
                     }
                 }
                 let games = self.last_games.clone();
@@ -710,11 +715,12 @@ pub(super) const OWN_TITLE_HOVER: &str =
 pub(super) fn controls(ui: &mut egui::Ui, state: &mut RuleState, busy: bool) {
     // Two passes over every game, each frame: kept while nothing they read changed.
     let state_name = format!(
-        "{:?}:{}",
+        "{:?}:{}:{}",
         state.effective_kind(),
-        state.titles.accepted.len() + state.titles.detected.len()
+        state.titles.accepted.len() + state.titles.detected.len(),
+        state.titles.typed.len()
     );
-    let count = state.memoised(format!("titles-pending:{state_name}"), || {
+    let count_now = || {
         pending(
             &state.rows,
             &state.excluded,
@@ -722,7 +728,14 @@ pub(super) fn controls(ui: &mut egui::Ui, state: &mut RuleState, busy: bool) {
             &state.titles,
         )
         .len()
-    });
+    };
+    let name = format!("titles-pending:{state_name}");
+    // The number in the question is the number that changes, never an old one.
+    let count = if state.titles.confirming {
+        state.memoised_exact(name, count_now)
+    } else {
+        state.memoised(name, count_now)
+    };
     let suggested: Vec<PathBuf> = state.memoised(format!("titles-suggested:{state_name}"), || {
         state
             .rows

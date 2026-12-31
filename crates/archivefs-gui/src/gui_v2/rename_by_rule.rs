@@ -978,6 +978,12 @@ pub(super) type CoverPainter<'a> =
 pub(super) struct RuleState {
     /// Whole-list answers drawn every frame, kept for a moment on a long list.
     memo: std::cell::RefCell<frame_memo::FrameMemo>,
+    /// The page showed an answer that waits for its turn to be worked out.
+    old_answers: std::cell::Cell<bool>,
+    /// One of them is older than a change to the list: in the frame being
+    /// drawn, and what the page says of it.
+    behind: std::cell::Cell<bool>,
+    behind_said: std::cell::Cell<bool>,
     /// Names suggested for games no catalogue verified, and the ones turned
     /// down. Never identity, never saved.
     suggestions: suggestions::Suggestions,
@@ -1310,6 +1316,7 @@ impl RuleState {
     pub fn start_preview(&mut self, games: Vec<RuleGame>) {
         self.message = None;
         self.rows.clear();
+        self.another_list();
         self.begin_whole_preview();
         let (database, _, saves) = match self.locations() {
             Ok(paths) => paths,
@@ -2129,7 +2136,7 @@ impl RuleState {
     }
 
     pub fn ready_count(&self) -> usize {
-        self.memoised("ready".to_owned(), || self.ready_count_now())
+        self.memoised_exact("ready".to_owned(), || self.ready_count_now())
     }
 
     fn ready_count_now(&self) -> usize {
@@ -5918,8 +5925,8 @@ mod second_copy_tests {
     }
 
     /// The page asks for every pill, the list and the advice on every frame. On
-    /// a long list those are worked out about once a second, not once per ask:
-    /// thirty asks in a frame look through the rows once.
+    /// a long list those are kept while nothing changed: thirty asks in a frame
+    /// look through the rows once.
     #[test]
     fn a_long_list_is_looked_through_once_for_many_asks_in_a_frame() {
         let rows = (0..frame_memo::LONG_LIST + 100)
@@ -5947,8 +5954,8 @@ mod second_copy_tests {
         std::thread::sleep(std::time::Duration::from_millis(1100));
         state.listed();
         assert_eq!(state.worked_out(), before, "kept while nothing changed");
-        // A row replaced in place is seen at once.
-        state.rows_changed_in_place();
+        // Another list is seen at once.
+        state.another_list();
         state.listed();
         assert_eq!(state.worked_out(), before + 1);
         // A short list is always answered fresh.
