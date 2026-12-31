@@ -3607,3 +3607,38 @@ fn dragon_collection_folders_resolve_to_the_dragon_platform() {
         );
     }
 }
+
+/// Owner, 31 Dec 2026: a valid Mega Drive cartridge is listed whatever folder
+/// it is in; a folder name is a hint, never a filter. A text file with the
+/// same ending is still never a game.
+#[test]
+fn a_mega_drive_cartridge_is_listed_whatever_folder_it_is_in() {
+    let tree = TempTree::new("md-in-other-folders");
+    let mut rom = vec![0_u8; 0x200];
+    rom[0x100..0x10f].copy_from_slice(b"SEGA MEGA DRIVE");
+    for folder in [
+        "fairchild-channel-f",
+        "mega-duck-slash-cougar-boy",
+        "project-egg",
+        "zeebo",
+        "unsorted",
+    ] {
+        let file = tree.file(&format!("{folder}/Game.md"), &rom);
+        assert_eq!(
+            crate::archive_kind_in_root(&file, tree.path()),
+            Some(crate::ArchiveKind::MegaDriveRom),
+            "{folder}/Game.md is not listed"
+        );
+    }
+    for folder in ["fairchild-channel-f", "project-egg", "unsorted"] {
+        let readme = tree.file(
+            &format!("{folder}/README.md"),
+            b"# Notes\nnot a cartridge\n",
+        );
+        assert_eq!(
+            crate::archive_kind_in_root(&readme, tree.path()),
+            None,
+            "{folder}/README.md"
+        );
+    }
+}
