@@ -385,6 +385,51 @@ fn first_time_plans_skip_remote_games_until_they_are_included() {
     });
 }
 
+/// r13: a ZIP on network storage a plan leaves out is not opened to learn
+/// its kind (it could never be noted, so every count opened it again). It
+/// waits as remote storage, not read: never as 'no catalogue available'.
+/// Included, it is opened and judged by its kind as before.
+#[test]
+fn a_remote_zip_left_out_is_not_opened_for_its_kind() {
+    use std::sync::atomic::Ordering;
+    let w = World::new(false).unwrap();
+    let zip = crate::synthetic_media::stored_zip(&[("disk.hdf", b"hard disk image")]);
+    std::fs::write(w.remote.join("disk.zip"), zip).unwrap();
+    w.f.add(4, "remote/disk.zip", None, Some("ZX Spectrum"));
+    assert!(storage_is_weak(&w.remote.join("disk.zip")));
+    let notes = crate::dat::zip_kinds::ZipKinds::beside(&w.f.db);
+    let before = notes.opened.load(Ordering::Relaxed);
+
+    let left_out = w.first(FirstMatchScope::default());
+    assert!(
+        matches!(
+            left_out.waiting_games.get(&4),
+            Some((_, FirstMatchWait::RemoteStorage))
+        ),
+        "{:?}",
+        left_out.waiting_games.get(&4)
+    );
+    assert_eq!(notes.opened.load(Ordering::Relaxed), before, "not opened");
+
+    let included = w.first(FirstMatchScope {
+        include_remote: true,
+        ..Default::default()
+    });
+    assert!(
+        matches!(
+            included.waiting_games.get(&4),
+            Some((_, FirstMatchWait::KindNotListed))
+        ),
+        "{:?}",
+        included.waiting_games.get(&4)
+    );
+    assert_eq!(
+        notes.opened.load(Ordering::Relaxed),
+        before + 1,
+        "opened once"
+    );
+}
+
 #[test]
 fn recheck_plans_skip_remote_games_until_they_are_included() {
     on_each_storage(|w| {

@@ -1056,8 +1056,23 @@ pub fn plan_first_matching_in(
                 .or_insert_with(|| super::zip_kinds::backing_digest(&sources))
         });
         let notes = on_disk.as_ref().map(|seen| (&*zip_kinds.0, seen, backing));
+        // Decided before the ZIP is opened: a ZIP on network storage this plan
+        // leaves out is not opened just to learn its kind (it can never be
+        // noted for later, so every count opened it again). Its kind stays
+        // unknown and it waits below as remote storage, not read: never as
+        // 'no catalogue available', never as missing.
+        let include_remote = scope.include_remote
+            || scope.game.is_some()
+            || scope.games.is_some()
+            || archive_mounts
+                .as_ref()
+                .is_some_and(|mounts| mounts.readable(&archive.absolute_path));
         let at = std::time::Instant::now();
-        let kind_not_listed = no_catalogue_lists_kind(&archive.absolute_path, kinds, notes);
+        let unread_remote_zip = !include_remote
+            && is_zip(&archive.absolute_path)
+            && crate::identity_source::hashing::is_remote(&archive.absolute_path);
+        let kind_not_listed =
+            !unread_remote_zip && no_catalogue_lists_kind(&archive.absolute_path, kinds, notes);
         spent.kinds += at.elapsed();
         if kind_not_listed {
             wait((Some(platform.to_string()), FirstMatchWait::KindNotListed));
@@ -1082,12 +1097,6 @@ pub fn plan_first_matching_in(
             continue;
         }
         // Last, so what is left out here is exactly what including it reads.
-        let include_remote = scope.include_remote
-            || scope.game.is_some()
-            || scope.games.is_some()
-            || archive_mounts
-                .as_ref()
-                .is_some_and(|mounts| mounts.readable(&archive.absolute_path));
         let at = std::time::Instant::now();
         let cost = remote_cost(&archive.absolute_path, include_remote);
         spent.storage += at.elapsed();
@@ -2681,6 +2690,12 @@ fn rom_kinds(resolved: &ResolvedCatalogue, platform: &str) -> BTreeSet<String> {
 pub(crate) const KINDS_NEEDING_THEIR_OWN_LIST: &[&str] = &[
     "hdf", "lha", "lzh", "dim", "xdf", "d88", "d77", "hdm", "2hd",
 ];
+
+/// Whether `path` is named as a ZIP (the only kind a plan opens to learn).
+fn is_zip(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+}
 
 /// Whether `path` is of a kind no catalogue of its system lists (see
 /// [`KINDS_NEEDING_THEIR_OWN_LIST`]); `kinds` are the extensions the lists

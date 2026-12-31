@@ -802,10 +802,10 @@ impl PathGate {
         if crate::recovery::prepared_media::filesystem_pretended() {
             return Some(look());
         }
-        let bounded = {
-            let mut state = self.state.lock().unwrap_or_else(|held| held.into_inner());
-            self.bounded_mount(&mut state, path)
-        };
+        // The walk through the path's links takes no lock: four threads
+        // judging a large library each walked under it in turn (r13
+        // measurement: 38 s of 44 s thread time for 105,389 looks).
+        let bounded = self.bounded_mount(path);
         {
             let Some((mount, local)) = bounded else {
                 // Asked directly; a slow one is named (by its top folders
@@ -1068,8 +1068,8 @@ impl PathGate {
     /// EmuWiz's own), with whether it is a local disk. Chosen by where the
     /// path really is: links are followed step by step on the drives asked
     /// directly, never into a bounded one.
-    fn bounded_mount(&self, state: &mut State, path: &Path) -> Option<(PathBuf, bool)> {
-        let real = self.through_links(state, path);
+    fn bounded_mount(&self, path: &Path) -> Option<(PathBuf, bool)> {
+        let real = self.through_links(path);
         let mount = self.storage.mount_point_of(&real).unwrap_or(Path::new("/"));
         let local = self.storage.class_of(&real) == StorageClass::Local;
         let bounded = match &self.bound_local {
@@ -1096,8 +1096,7 @@ impl PathGate {
     /// directly only (nothing on a bounded drive is touched): how the saves
     /// under a folder reached through a link were recorded.
     pub fn real_spelling(&self, path: &Path) -> PathBuf {
-        let mut state = self.state.lock().unwrap_or_else(|held| held.into_inner());
-        self.through_links(&mut state, path)
+        self.through_links(path)
     }
 
     /// Whether looks under `path` (spelt as it really is) are bounded.
@@ -1114,17 +1113,30 @@ impl PathGate {
     /// step is on a drive asked directly (only a link itself is read, never
     /// what it points at); from the first bounded drive on, the rest is as
     /// spelt. Folders are remembered for the gate.
-    fn through_links(&self, state: &mut State, path: &Path) -> PathBuf {
+    /// The walk itself holds no lock: the state is locked only to read and
+    /// to remember a folder, never while a link is looked at. As before, a
+    /// folder is remembered by how it was spelt, as where it really is; on
+    /// every look that real folder and the last name are walked from `/`
+    /// (each component looked at), so a link that later appears in the real
+    /// folder or as the last name is followed. A link changed in the spelling
+    /// that was remembered is not seen until the gate is made again, exactly
+    /// as before this change.
+    fn through_links(&self, path: &Path) -> PathBuf {
         if !path.is_absolute() || self.points.contains(path) {
             return path.to_path_buf();
         }
         let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
             return path.to_path_buf();
         };
-        let folder = match state.folders.get(folder) {
-            Some(known) => known.clone(),
+        let known = {
+            let state = self.state.lock().unwrap_or_else(|held| held.into_inner());
+            state.folders.get(folder).cloned()
+        };
+        let folder = match known {
+            Some(known) => known,
             None => {
                 let real = self.follow(folder, 0);
+                let mut state = self.state.lock().unwrap_or_else(|held| held.into_inner());
                 state.folders.insert(folder.to_path_buf(), real.clone());
                 real
             }
@@ -1738,6 +1750,60 @@ mod tests {
         let here = std::thread::current().id();
         assert_ne!(
             gate.ask(&link.join("a.srm"), || std::thread::current().id()),
+            Some(here),
+            "asked on the share's thread"
+        );
+    }
+
+    /// r13: the walk through links takes no lock, so many threads may ask
+    /// at once. Each answer is what one thread alone gets, and a link made as
+    /// the last name after its folder was remembered is still followed, onto
+    /// the share's own thread (the remembered real folder and the last name
+    /// are walked on every look).
+    #[test]
+    fn links_are_followed_alike_from_many_threads_and_a_new_link_is_seen() {
+        let home = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(home.path()).unwrap();
+        std::fs::create_dir_all(base.join("real/dir")).unwrap();
+        std::fs::write(base.join("real/dir/f.txt"), b"x").unwrap();
+        std::os::unix::fs::symlink(base.join("real"), base.join("link")).unwrap();
+        std::os::unix::fs::symlink("f.txt", base.join("real/dir/f.link")).unwrap();
+        let gate = std::sync::Arc::new(gate("/net-lockless-test", 100));
+        let asked = [
+            (base.join("link/dir/f.txt"), base.join("real/dir/f.txt")),
+            (base.join("link/dir/f.link"), base.join("real/dir/f.txt")),
+            (base.join("real/dir/f.link"), base.join("real/dir/f.txt")),
+            (base.join("link/dir/none"), base.join("real/dir/none")),
+        ];
+        for (path, real) in &asked {
+            assert_eq!(&gate.real_spelling(path), real, "{}", path.display());
+        }
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let (gate, asked) = (gate.clone(), asked.clone());
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        for (path, real) in &asked {
+                            assert_eq!(&gate.real_spelling(path), real);
+                        }
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        // Its folder is remembered; the link made now is still followed.
+        let late = base.join("link/dir/late");
+        assert_eq!(gate.real_spelling(&late), base.join("real/dir/late"));
+        std::os::unix::fs::symlink("/net-lockless-test/x", base.join("real/dir/late")).unwrap();
+        assert_eq!(
+            gate.real_spelling(&late),
+            PathBuf::from("/net-lockless-test/x")
+        );
+        let here = std::thread::current().id();
+        assert_ne!(
+            gate.ask(&late, || std::thread::current().id()),
             Some(here),
             "asked on the share's thread"
         );
