@@ -805,18 +805,22 @@ pub fn launch_dolphin_from_archive(
     known_game_id: Option<&str>,
 ) -> Result<LaunchedDolphinProcess, String> {
     let request = dolphin_archive_request(staged.path(), profile, roots)?;
-    if let Some(known) = known_game_id
-        && known != request.expected_game_id
-    {
-        return Err(
-            "the disc in this archive is not the game the library has for it. Nothing was started."
-                .into(),
-        );
-    }
+    check_known_game_id(known_game_id, &request.expected_game_id)?;
     let mut process =
         preflight_and_launch_dolphin(&request, roots).map_err(|error| format!("{error:?}"))?;
     process.staged = Some(staged);
     Ok(process)
+}
+
+/// The unpacked disc must be the game the library has for the archive.
+pub(crate) fn check_known_game_id(known: Option<&str>, found: &str) -> Result<(), String> {
+    match known {
+        Some(known) if known != found => Err(
+            "the disc in this archive is not the game the library has for it. Nothing was started."
+                .into(),
+        ),
+        _ => Ok(()),
+    }
 }
 
 /// The launch request for a disc image unpacked from an archive. Starts
@@ -867,6 +871,18 @@ pub fn preflight_and_launch_dolphin(
 ) -> Result<LaunchedDolphinProcess, DolphinLaunchExecutionError> {
     let command = preflight_dolphin_launch(request, roots)?;
     Ok(spawn_dolphin(command)?)
+}
+
+#[cfg(test)]
+mod archive_route_tests {
+    use super::check_known_game_id;
+
+    #[test]
+    fn a_disc_that_is_not_the_librarys_game_starts_nothing() {
+        assert!(check_known_game_id(Some("GALE01"), "GM4E01").is_err());
+        assert!(check_known_game_id(Some("GALE01"), "GALE01").is_ok());
+        assert!(check_known_game_id(None, "GALE01").is_ok());
+    }
 }
 
 #[cfg(test)]

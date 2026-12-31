@@ -115,12 +115,7 @@ pub(crate) fn inspect(path: &Path) -> Option<KnownUnplayable> {
     } else if has_extension(path, "7z") || has_extension(path, "rar") {
         // A link into storage that has not been agreed to is never opened to
         // look inside: that would download it.
-        let trusted = archivefs_core::scan_links::library_link_roots(path);
-        if archivefs_core::safe_read::library_link_cause(path, &trusted).is_some() {
-            return None;
-        }
-        archivefs_core::disc_archive_stage::disc_in_archive(path)
-            .ok()
+        archivefs_core::disc_archive_stage::local_disc_in_archive(path)
             .map(|_| KnownUnplayable::DiscInArchive)
     } else if has_extension(path, "pkg") {
         let mut header = [0_u8; 8];

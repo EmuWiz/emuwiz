@@ -18,6 +18,10 @@ pub(crate) struct DiscProgress {
     pub(super) done: AtomicU64,
     pub(super) total: AtomicU64,
     pub(super) cancel: AtomicBool,
+    /// Why a way other than the one chosen was used, once known.
+    pub(super) note: std::sync::Mutex<Option<String>>,
+    /// A 7z or RAR is being prepared (the words say "archive", not "ZIP").
+    pub(super) archive: AtomicBool,
 }
 
 #[derive(Clone, Debug)]
@@ -324,12 +328,24 @@ impl DiscZipRequest {
             progress.done.store(done, Ordering::Relaxed);
         };
         let staged = if archive {
-            archivefs_core::disc_archive_stage::stage_disc_archive_for_play(
+            progress.archive.store(true, Ordering::Relaxed);
+            let game_key = match &self.roots {
+                DiscZipRoots::Dolphin(setup) => setup.known_game_id.as_deref(),
+                _ => None,
+            };
+            let mode = settings.mode_for(platform, game_key);
+            archivefs_core::disc_archive_stage::stage_disc_archive_with(
                 &self.zip,
                 &archivefs_core::disc_archive_stage::archive_play_folder()?,
                 &settings,
+                mode,
                 &progress.cancel,
                 &mut report,
+                &mut |reason| {
+                    if let Ok(mut note) = progress.note.lock() {
+                        *note = Some(reason.to_string());
+                    }
+                },
             )?
         } else {
             disc_zip_stage::stage_disc_for_play(
@@ -448,15 +464,25 @@ pub(super) fn show(context: &egui::Context, progress: &DiscProgress) {
         .show(context, |ui| {
             let done = progress.done.load(Ordering::Relaxed);
             let total = progress.total.load(Ordering::Relaxed);
+            let what = if progress.archive.load(Ordering::Relaxed) {
+                "archive"
+            } else {
+                "ZIP"
+            };
             if total == 0 {
-                ui.label("Opening the ZIP. An uncompressed disc is played in place and can take several minutes to appear.");
+                ui.label(format!(
+                    "Opening the {what}. A disc played in place can take several minutes to appear."
+                ));
             } else {
                 ui.label(format!(
-                    "Unpacking the disc: {:.1} of {:.1} GB. Your ZIP is not changed.",
+                    "Unpacking the disc: {:.1} of {:.1} GB. Your {what} is not changed.",
                     done as f64 / 1e9,
                     total as f64 / 1e9
                 ));
                 ui.add(egui::ProgressBar::new(done as f32 / total as f32).desired_width(420.0));
+            }
+            if let Some(reason) = progress.note.lock().ok().and_then(|note| note.clone()) {
+                ui.weak(reason);
             }
             if ui.button("Cancel").clicked() {
                 progress.cancel.store(true, Ordering::Relaxed);

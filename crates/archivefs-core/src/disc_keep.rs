@@ -46,6 +46,11 @@ pub struct DiscPlaySettings {
     pub limit_gb: u64,
     /// The largest disc image unpacked for one play from a 7z or RAR, in GB.
     pub temporary_limit_gb: u64,
+    /// The way chosen for one system (its name as the library files it),
+    /// used where a game has no choice of its own.
+    pub per_system: std::collections::BTreeMap<String, DiscPlayMode>,
+    /// The way chosen for one game (its game key); the most specific choice.
+    pub per_game: std::collections::BTreeMap<String, DiscPlayMode>,
 }
 
 impl Default for DiscPlaySettings {
@@ -55,6 +60,8 @@ impl Default for DiscPlaySettings {
             keep_folder: None,
             limit_gb: DEFAULT_LIMIT_GB,
             temporary_limit_gb: DEFAULT_TEMPORARY_LIMIT_GB,
+            per_system: Default::default(),
+            per_game: Default::default(),
         }
     }
 }
@@ -86,6 +93,16 @@ impl DiscPlaySettings {
             Some(_) => Err("the folder for kept copies must be a full path".into()),
             None => Ok(crate::disc_zip_stage::emuwiz_cache()?.join("disc-kept")),
         }
+    }
+
+    /// The way to make this game's disc openable: the game's own choice, else
+    /// its system's, else the general one.
+    pub fn mode_for(&self, system: &str, game_key: Option<&str>) -> DiscPlayMode {
+        game_key
+            .and_then(|key| self.per_game.get(key))
+            .or_else(|| self.per_system.get(system))
+            .copied()
+            .unwrap_or(self.mode)
     }
 
     pub fn temporary_limit_bytes(&self) -> u64 {
@@ -321,4 +338,46 @@ pub fn remove_kept(kept: &Path, folder: &Path) -> Result<(), String> {
     let _ = std::fs::remove_file(folder.join(UNFINISHED_FILE));
     // Fails, and leaves it, if anything else has been put inside.
     std::fs::remove_dir(folder).map_err(|error| format!("the folder was left: {error}"))
+}
+
+#[cfg(test)]
+mod preference_tests {
+    use super::*;
+
+    #[test]
+    fn the_games_choice_beats_the_systems_which_beats_the_general_one() {
+        let mut settings = DiscPlaySettings::default();
+        assert_eq!(
+            settings.mode_for("GameCube", Some("GALE01")),
+            DiscPlayMode::Automatic
+        );
+        settings
+            .per_system
+            .insert("GameCube".into(), DiscPlayMode::Temporary);
+        assert_eq!(
+            settings.mode_for("GameCube", Some("GALE01")),
+            DiscPlayMode::Temporary
+        );
+        assert_eq!(
+            settings.mode_for("Wii", Some("RSBE01")),
+            DiscPlayMode::Automatic
+        );
+        settings
+            .per_game
+            .insert("GALE01".into(), DiscPlayMode::Mount);
+        assert_eq!(
+            settings.mode_for("GameCube", Some("GALE01")),
+            DiscPlayMode::Mount
+        );
+        assert_eq!(
+            settings.mode_for("GameCube", Some("GM4E01")),
+            DiscPlayMode::Temporary
+        );
+        // Saved settings from before these choices existed still load.
+        let old: DiscPlaySettings = serde_json::from_str(r#"{"mode":"mount"}"#).unwrap();
+        assert_eq!(old.mode_for("Wii", None), DiscPlayMode::Mount);
+        let round: DiscPlaySettings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(round, settings);
+    }
 }
