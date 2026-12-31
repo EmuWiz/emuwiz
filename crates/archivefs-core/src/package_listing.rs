@@ -171,4 +171,37 @@ mod tests {
             Path::new("/project-egg/lib")
         ));
     }
+
+    #[test]
+    fn a_file_an_earlier_scan_skipped_is_looked_at_again_once_the_table_lists_it() {
+        let root = Path::new("/lib");
+        let current = crate::non_archive_verdict_is_still_current_in_root;
+        // Noted "unsupported" or "ambiguous" before, now listed: not current.
+        assert!(!current(
+            Path::new("/lib/sg1000/Game.sg"),
+            root,
+            "unsupported"
+        ));
+        assert!(!current(
+            Path::new("/lib/project-egg/Pkg.bin"),
+            root,
+            "ambiguous"
+        ));
+        // The same endings elsewhere, and other endings here, stay as noted.
+        assert!(current(
+            Path::new("/lib/unsorted/Game.sg"),
+            root,
+            "unsupported"
+        ));
+        assert!(current(
+            Path::new("/lib/sg1000/Game.nes"),
+            root,
+            "unsupported"
+        ));
+        assert!(current(
+            Path::new("/lib/zeebo/art/Texture.dds"),
+            root,
+            "unsupported"
+        ));
+    }
 }
