@@ -274,7 +274,8 @@ fn record_lines(summary: &CleanupSummary, so_far: bool) -> Vec<String> {
     );
     part(
         r.probable,
-        "games that probably moved: one match by name, size and system, contents not checked"
+        "games that probably moved: one match by name, size and system. The old file is no \
+         longer there to compare, so this cannot be proven"
             .into(),
     );
     part(
@@ -339,6 +340,15 @@ fn removed_folder_words(folder: &backend::RemovedFolder) -> String {
         parts.join("; "),
     )
 }
+
+/// What the three groups on this window are, which are easily confused.
+const GROUPS: [&str; 3] = [
+    "Proven moves: one game file, listed at its old place and its new one. EmuWiz's own rename \
+     proves it, or the same checksum when the old file is gone and only one such file is here. Combining keeps one entry.",
+    "Probable matches: this may be the same, but only the name, size and system agree. They are never combined. \
+     Clean Up Everything can remove the old record when it holds nothing.",
+    "Duplicate files: two or more real files on your drives. They are reviewed on their own, above.",
+];
 
 fn line(ui: &mut egui::Ui, count: usize, what: &str) {
     if count > 0 {
@@ -503,14 +513,14 @@ fn folders_card(ui: &mut egui::Ui) {
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.label(
-            "\u{2022} Clean Up Everything does all that is certain in one go. You see the counts \
-             first and nothing changes until you confirm; Stop and Undo work as usual.",
+            "\u{2022} Clean Up Everything combines the games it can prove moved and removes old records \
+             with nothing on them, all in one go. You see the counts first; one backup and one Undo cover it all.",
         );
         ui.label(
             "\u{2022} Clean Up Empty / Moved Folders shows removed, moved and empty folders, how \
              many library records each still has, and cleans up the ones you tick, with one Undo.",
         );
-        ui.label("No game files are deleted.");
+        ui.label("No game file is deleted or moved: only EmuWiz's own records of your games change.");
     });
 }
 
@@ -569,7 +579,7 @@ fn summary_body(ui: &mut egui::Ui, summary: &CleanupSummary) -> bool {
     } else {
         if relocated > 0 {
             ui.strong(format!(
-                "{relocated} moved games can be combined with their new location"
+                "{relocated} moved games can be combined with their new location: choose Clean Up Everything"
             ));
         } else {
             ui.strong(
@@ -580,6 +590,13 @@ fn summary_body(ui: &mut egui::Ui, summary: &CleanupSummary) -> bool {
         for words in record_lines(summary, left_out.is_some()) {
             ui.label(words);
         }
+        egui::CollapsingHeader::new("What is the difference?")
+            .id_salt("cleanup-groups-explained")
+            .show(ui, |ui| {
+                for words in GROUPS {
+                    ui.label(words);
+                }
+            });
         line(
             ui,
             summary.empty_or_removed_sources,
@@ -589,7 +606,7 @@ fn summary_body(ui: &mut egui::Ui, summary: &CleanupSummary) -> bool {
     if !summary.temporarily_unavailable.is_empty() {
         ui.add_space(6.0);
         egui::CollapsingHeader::new(
-            "Storage left alone for now",
+            "Storage not reached: these games are not counted as missing",
         )
         .default_open(false)
         .show(ui, |ui| {
@@ -623,30 +640,6 @@ fn summary_actions(ui: &mut egui::Ui, summary: &CleanupSummary, next: &mut Optio
     {
         *next = Some(Box::new(move |s, c| preview(s, c, CleanupGroup::All)));
     }
-    if summary.relocated.clear > 0
-        && ui
-            .button(format!(
-                "Combine {} content-checked matches",
-                summary.relocated.clear
-            ))
-            .clicked()
-    {
-        *next = Some(Box::new(move |s, c| {
-            preview(s, c, CleanupGroup::RelocatedClear)
-        }));
-    }
-    if summary.relocated.probable > 0
-        && ui
-            .button(format!(
-                "Review {} probable matches (not content-checked)",
-                summary.relocated.probable
-            ))
-            .clicked()
-    {
-        *next = Some(Box::new(move |s, c| {
-            preview(s, c, CleanupGroup::RelocatedProbable)
-        }));
-    }
     if let Some(last) = last_receipt()
         && ui.button("Undo the last clean-up").clicked()
     {
@@ -658,9 +651,6 @@ fn confirm_body(ui: &mut egui::Ui, plan: &CleanupPlan) {
     ui.label(NEVER);
     ui.add_space(6.0);
     ui.strong("Review before anything changes");
-    if plan.group == CleanupGroup::RelocatedProbable {
-        ui.label("Probable matches: the file names, sizes and systems agree, but the contents were not checked. One backup is taken first, and History can undo this.");
-    }
     ui.label(format!(
         "{} records will be removed and {} combined with their new location. {} stay as they are.",
         plan.counts.remove, plan.counts.combine, plan.counts.keep

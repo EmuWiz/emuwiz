@@ -193,7 +193,7 @@ pub(crate) mod combine_records;
 mod duplicate_files_reads;
 mod folder_cleanup_reads;
 pub use duplicate_files_reads::{
-    PresentFile, SameContentsGroup, VerifiedContents, group_same_game_contents,
+    NumberedName, PresentFile, SameContentsGroup, VerifiedContents, group_same_game_contents,
 };
 pub(crate) mod forget_missing;
 pub(crate) mod platform_corrections;
@@ -5281,7 +5281,7 @@ pub fn says_scan_was_not_saved(message: &str) -> bool {
     message.contains(SCAN_COMMIT_FAILED) && says_library_is_busy(message)
 }
 
-fn db_error(context: &str, error: rusqlite::Error) -> ArchiveFsError {
+pub(crate) fn db_error(context: &str, error: rusqlite::Error) -> ArchiveFsError {
     if let Some(message) = busy_message(context, &error) {
         return ArchiveFsError::Database(message);
     }

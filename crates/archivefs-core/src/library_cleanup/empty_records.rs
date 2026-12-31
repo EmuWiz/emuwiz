@@ -53,7 +53,8 @@ pub struct EmptyGroup {
     pub drive_known: bool,
     /// One present game has the same name, size and date.
     pub likely_elsewhere: usize,
-    /// Present games have the same name only, or several fit.
+    /// Present games have the same name and size, but another date, or several
+    /// fit.
     pub same_name: usize,
     pub examples: Vec<PathBuf>,
     pub(super) ids: Vec<i64>,
@@ -72,11 +73,17 @@ pub struct EmptyRecords {
     pub groups: Vec<EmptyGroup>,
     /// No present game has the name: the record is the only trace of it.
     pub only_trace: usize,
+    /// Present games have the name, but none is known to have the size too: it
+    /// may have been another version.
+    pub other_size: usize,
     /// The title is not the file's name: someone or something set it.
     pub own_title: usize,
     /// An identity report, checksum, check result, save, cheat or other
     /// history names it, or details or a picture are kept for it.
     pub holds_something: usize,
+    /// One of EmuWiz's own history files could not be read, so any record could
+    /// be named in it: nothing is retired.
+    pub not_readable: usize,
     /// The drive did not answer, or it was not shown that the file has gone.
     pub not_shown: usize,
     /// Records of folders taken out of the settings that cannot be judged now.
@@ -123,16 +130,21 @@ impl EmptyRecords {
 
 /// Sorts `candidates` into what can be retired and what stays. Reads the
 /// records, EmuWiz's own history files and folder listings; no game file.
+/// Also gives the records kept for what they are: something is on them, or
+/// they are the only trace of a game. `marked` are the records the library
+/// itself holds something for.
 pub(super) fn sort(
     db: &Database,
     gate: &PathGate,
     rows: &[Row],
     active: &HashSet<i64>,
+    marked: &HashSet<i64>,
     candidates: Vec<Candidate>,
-) -> Result<EmptyRecords> {
+) -> Result<(EmptyRecords, HashSet<i64>)> {
     let mut out = EmptyRecords::default();
+    let mut kept = HashSet::new();
     if candidates.is_empty() {
-        return Ok(out);
+        return Ok((out, kept));
     }
     let mut present: HashMap<&OsStr, Vec<SizeAndDate>> = HashMap::new();
     let mut dates: HashMap<i64, SizeAndDate> = HashMap::new();
@@ -146,7 +158,6 @@ pub(super) fn sort(
                 .push((row.size, row.modified));
         }
     }
-    let marked = db.records_with_marks()?;
     let paths: HashSet<&Path> = candidates.iter().map(|c| c.path.as_path()).collect();
     // Corrections and pictures a person chose are kept by the game's path.
     let stored = db.path().parent().and_then(|data| {
@@ -155,8 +166,8 @@ pub(super) fn sort(
             .ok()
     });
     let (Some(named), Some(stored)) = (named_in_history(db.path(), &paths), stored) else {
-        out.holds_something = paths.len();
-        return Ok(out);
+        out.not_readable = paths.len();
+        return Ok((out, kept));
     };
     let stored: HashSet<PathBuf> = stored.into_iter().map(Path::to_path_buf).collect();
     let mut by_root: BTreeMap<(PathBuf, i64), Vec<Candidate>> = BTreeMap::new();
@@ -166,19 +177,27 @@ pub(super) fn sort(
             || stored.contains(&candidate.path)
         {
             out.holds_something += 1;
+            kept.insert(candidate.id);
         } else if !candidate.scan_title {
             out.own_title += 1;
-        } else if !candidate
+            kept.insert(candidate.id);
+        } else if let Some(here) = candidate
             .path
             .file_name()
-            .is_some_and(|name| present.contains_key(name))
+            .and_then(|name| present.get(name))
         {
-            out.only_trace += 1;
+            let size = dates.get(&candidate.id).and_then(|was| was.0);
+            if size.is_some() && here.iter().any(|now| now.0 == size) {
+                by_root
+                    .entry((candidate.root.clone(), candidate.source))
+                    .or_default()
+                    .push(candidate);
+            } else {
+                out.other_size += 1;
+            }
         } else {
-            by_root
-                .entry((candidate.root.clone(), candidate.source))
-                .or_default()
-                .push(candidate);
+            out.only_trace += 1;
+            kept.insert(candidate.id);
         }
     }
     for ((folder, source), candidates) in by_root {
@@ -238,7 +257,76 @@ pub(super) fn sort(
             out.groups.push(group);
         }
     }
-    Ok(out)
+    Ok((out, kept))
+}
+
+/// Which of `records` (id and path) are still old records with nothing on them
+/// that are not the only trace of a game: asked inside the transaction that
+/// removes them, as [`sort`] asked before. Whether the file is still gone is
+/// asked there too.
+pub(crate) fn still_empty(
+    connection: &rusqlite::Connection,
+    database: &Path,
+    records: &[(i64, &Path)],
+) -> Result<HashSet<i64>> {
+    let paths: HashSet<&Path> = records.iter().map(|(_, path)| *path).collect();
+    let stored = database.parent().and_then(|data| {
+        MetadataStore::new(&data.join(ENGINE_DIRECTORY_NAME))
+            .paths_stored(paths.iter().copied())
+            .ok()
+    });
+    let (Some(named), Some(stored)) = (named_in_history(database, &paths), stored) else {
+        return Ok(HashSet::new());
+    };
+    let stored: HashSet<PathBuf> = stored.into_iter().map(Path::to_path_buf).collect();
+    let marked = crate::database::forget_missing::marked_records(connection)?;
+    let read = |error| crate::database::db_error("look at old records again", error);
+    let mut statement = connection
+        .prepare(
+            "SELECT a.id, a.absolute_path_cached, a.size_bytes, a.display_name, \
+             a.last_verified_missing_at IS NULL AND s.removed_from_config_at IS NULL \
+             AND lower(s.source_role)='games' \
+             FROM archives a JOIN source_folders s ON s.id=a.source_folder_id \
+             WHERE a.archive_kind <> 'installed_game'",
+        )
+        .map_err(read)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Vec<u8>>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, bool>(4)?,
+            ))
+        })
+        .map_err(read)?;
+    let asked: HashMap<i64, &Path> = records.iter().copied().collect();
+    let mut present: HashSet<(std::ffi::OsString, i64)> = HashSet::new();
+    let mut old: Vec<(i64, std::ffi::OsString, i64)> = Vec::new();
+    for row in rows {
+        let (id, path, size, title, is_present) = row.map_err(read)?;
+        let path =
+            PathBuf::from(<std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(path));
+        let (Some(name), Some(size)) = (path.file_name(), size) else {
+            continue;
+        };
+        if is_present {
+            present.insert((name.to_os_string(), size));
+        } else if asked.get(&id) == Some(&path.as_path())
+            && !marked.contains(&id)
+            && !named.contains(&path)
+            && !stored.contains(&path)
+            && crate::database::forget_missing::title_from_scan(&title, &path)
+        {
+            old.push((id, name.to_os_string(), size));
+        }
+    }
+    Ok(old
+        .into_iter()
+        .filter(|(_, name, size)| present.contains(&(name.clone(), *size)))
+        .map(|(id, _, _)| id)
+        .collect())
 }
 
 /// Folders beside the library that name files without keeping anything for

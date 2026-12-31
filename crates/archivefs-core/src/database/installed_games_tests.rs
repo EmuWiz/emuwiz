@@ -561,7 +561,9 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // record's names by its own id, and the update that writes it looks up the record's source
     // folder and path by id inside the same statement. Neither selects a set of rows, so
     // neither can plan a change to an installed game.
-    ("database/combine_records.rs", 14),
+    // 15th: read only, inside the transaction: whether another present file has the contents of
+    // a game to combine; installed games excluded.
+    ("database/combine_records.rs", 15),
     // Read-only by id: names the path of the record a kept result belonged to, as a line of
     // the history row written before a relink moves the result to another list; it selects no
     // set of library rows and plans no change to any game.
@@ -581,6 +583,9 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     ("database/system_choices.rs", 1),
     ("database/tosec_disk_identity.rs", 1),
     ("lib.rs", 1),
+    // Read only, inside the transaction that removes: which records still hold nothing.
+    // Installed games excluded.
+    ("library_cleanup/empty_records.rs", 1),
 ];
 
 fn count_row_selections(folder: &Path, root: &Path, found: &mut BTreeMap<String, usize>) {

@@ -11,7 +11,7 @@ use std::path::Path;
 
 use super::relocation::{Basis, Match, Relocation, Row, same_hash};
 use crate::catalogue_reconciliation::{StrongHash, StrongHashAlgorithm};
-use crate::identity_source::earlier_checksums::{Checksums, EarlierChecksums};
+use crate::identity_source::earlier_checksums::{Checksums, EarlierChecksums, KeptFile};
 use crate::{Database, Result};
 
 /// The checksums RomM read, of earlier imports and of the current one.
@@ -24,16 +24,51 @@ pub(crate) struct RommChecksums {
 impl RommChecksums {
     /// Reads those beside the library at `database`; `wanted` says whether
     /// any of the earlier ones matters, as the current import can be large.
-    pub(crate) fn load(database: &Path, wanted: impl Fn(&Checksums) -> bool) -> Self {
+    /// `more` counts as one of the earlier ones, for a preview.
+    pub(crate) fn load(
+        database: &Path,
+        more: Option<&KeptFile>,
+        wanted: impl Fn(&Checksums) -> bool,
+    ) -> Self {
         let Some(kept) = EarlierChecksums::beside(database) else {
             return Self::default();
         };
-        let earlier = kept.load();
+        let mut earlier = kept.load();
+        if let Some(more) = more {
+            earlier.add_all(more);
+        }
         if earlier.is_empty() || !wanted(&earlier) {
             return Self::default();
         }
         let now = kept.current_import();
         Self { earlier, now }
+    }
+
+    /// [`Self::load`], when one of the old records of `rows` has one.
+    pub(crate) fn for_records(
+        database: &Path,
+        rows: &[Row],
+        active: &HashSet<i64>,
+        more: Option<&KeptFile>,
+    ) -> Self {
+        Self::load(database, more, |earlier| {
+            rows.iter().filter(|row| row.is_old(active)).any(|old| {
+                old.size
+                    .is_some_and(|size| earlier.sha1(&old.path, size).is_some())
+            })
+        })
+    }
+
+    /// What RomM read at the place of a file that has gone.
+    pub(crate) fn at_old_place(&self, path: &Path, size: u64) -> Option<&str> {
+        self.earlier.sha1(path, size)
+    }
+
+    /// What RomM read of a file that is there.
+    pub(crate) fn now_at(&self, path: &Path, size: u64) -> Option<&str> {
+        self.now
+            .sha1(path, size)
+            .or_else(|| self.earlier.sha1(path, size))
     }
 
     /// Whether RomM read, at `old`, the contents `twin` has now. The caller
@@ -51,22 +86,19 @@ impl RommChecksums {
         twin_hashes
             .iter()
             .any(|hash| hash.algorithm == StrongHashAlgorithm::Sha1 && hash.hex == was)
-            || self
-                .now
-                .sha1(twin, size)
-                .or_else(|| self.earlier.sha1(twin, size))
-                == Some(was)
+            || self.now_at(twin, size) == Some(was)
     }
 }
 
 /// Adds to `found.clear` every old record whose contents are those of exactly
-/// one present record, and takes it out of the uncertain groups. Among several
-/// files of the same contents only one of the old file's own name counts.
+/// one present record of its size and date, and takes it out of the uncertain
+/// groups. That no other copy exists is seen to by [`super::one_copy`].
 /// Records once listed side by side are a file and its copy, not a move.
 pub(crate) fn add_proven(
     db: &Database,
     rows: &[Row],
     active: &HashSet<i64>,
+    read: &RommChecksums,
     found: &mut Relocation,
 ) -> Result<()> {
     let proven: HashSet<i64> = found
@@ -77,14 +109,8 @@ pub(crate) fn add_proven(
         .collect();
     let olds: Vec<&Row> = rows
         .iter()
-        .filter(|row| row.missing && !row.installed && !proven.contains(&row.id))
+        .filter(|row| row.is_old(active) && !proven.contains(&row.id))
         .collect();
-    let read = RommChecksums::load(db.path(), |earlier| {
-        olds.iter().any(|old| {
-            old.size
-                .is_some_and(|size| earlier.sha1(&old.path, size).is_some())
-        })
-    });
     let mut present: HashMap<(u64, i64), Vec<&Row>> = HashMap::new();
     for row in rows
         .iter()
@@ -109,12 +135,7 @@ pub(crate) fn add_proven(
                     && read.same_contents(&old.path, &twin.path, size, &twin.hashes)
             })
             .collect();
-        let named: Vec<&Row> = same
-            .iter()
-            .copied()
-            .filter(|twin| twin.path.file_name() == old.path.file_name())
-            .collect();
-        let (([twin], _) | (_, [twin])) = (same.as_slice(), named.as_slice()) else {
+        let [twin] = same.as_slice() else {
             continue;
         };
         if !super::folders::separate_copy(db, old.id, twin.id)? {

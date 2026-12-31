@@ -140,8 +140,59 @@ pub(crate) fn recorded_files(dirs: &[PathBuf]) -> HashMap<PathBuf, RecordedFile>
         .collect()
 }
 
+type Read = HashMap<PathBuf, Vec<Arc<Kept>>>;
+
+thread_local! {
+    /// What one operation has read ([`ReadOnce`]).
+    static READ: std::cell::RefCell<Option<Read>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While held, journals are read once on this thread. One started inside
+/// another belongs to it.
+pub(crate) struct ReadOnce {
+    outermost: bool,
+    /// Only the thread that started it may end it.
+    _here: std::marker::PhantomData<*const ()>,
+}
+
+impl ReadOnce {
+    pub(crate) fn start() -> Self {
+        let outermost = READ.with_borrow_mut(|read| {
+            let none = read.is_none();
+            read.get_or_insert_with(HashMap::new);
+            none
+        });
+        Self {
+            outermost,
+            _here: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for ReadOnce {
+    fn drop(&mut self) {
+        if self.outermost {
+            READ.set(None);
+        }
+    }
+}
+
 /// The journals of `dir` that can be trusted now, as they were read.
 fn kept_journals(dir: &Path) -> Vec<Arc<Kept>> {
+    let known = READ.with_borrow(|read| read.as_ref().and_then(|read| read.get(dir)).cloned());
+    if let Some(known) = known {
+        return known;
+    }
+    let found = kept_journals_now(dir);
+    READ.with_borrow_mut(|read| {
+        if let Some(read) = read {
+            read.insert(dir.to_path_buf(), found.clone());
+        }
+    });
+    found
+}
+
+fn kept_journals_now(dir: &Path) -> Vec<Arc<Kept>> {
     // A folder with compact records has readers of its own, and what they
     // answer does not depend on the journal file alone.
     #[cfg(target_os = "linux")]

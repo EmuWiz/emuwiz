@@ -18,6 +18,7 @@ use archivefs_core::library_cleanup::folders::{
     self as backend, FolderCleanup, FolderCleanupRun, FolderKind, FolderList, FolderUndo, Places,
 };
 use archivefs_core::library_cleanup::kept_reasons::KeptReasons;
+use archivefs_core::library_cleanup::romm_import::{self, ChecksumPreview};
 use eframe::egui;
 
 enum Stage {
@@ -27,9 +28,9 @@ enum Stage {
     Confirm,
     /// "Clean Up Everything": what is certain only, all of it at once.
     ConfirmEverything,
-    /// The old records that hold nothing, of the folders ticked for it.
-    ConfirmEmptyRecords,
     Working,
+    /// What a chosen file of RomM checksums would add.
+    Checksums(ChecksumPreview),
     Done(FolderCleanup),
     Undone(FolderUndo),
     Failed(String),
@@ -40,6 +41,11 @@ enum Msg {
     Progress(CleanupProgress),
     Cleaned(Result<FolderCleanup, String>),
     Undone(Result<FolderUndo, String>),
+    /// The file dialog was closed without a file.
+    NoFile,
+    Checksums(Result<ChecksumPreview, String>),
+    /// Checksums were kept or taken out: look again with what is there now.
+    ChecksumsChanged(Result<(), String>),
 }
 
 struct State {
@@ -62,6 +68,12 @@ struct State {
     everything_first: bool,
     /// Folders whose empty old records are ticked for removal.
     empty_records: BTreeSet<PathBuf>,
+    /// Files of RomM checksums the person added.
+    added_checksums: usize,
+    look_again: bool,
+    /// The person chose to use RomM checksums just now: the next look starts
+    /// with them on. Every other look starts with them off.
+    romm_chosen: bool,
 }
 
 thread_local! {
@@ -88,6 +100,9 @@ impl State {
             everything_empty: false,
             everything_first: false,
             empty_records: BTreeSet::new(),
+            added_checksums: 0,
+            look_again: false,
+            romm_chosen: false,
         }
     }
 }
@@ -146,6 +161,12 @@ fn start(
 /// Looks at the records and, for empty folders, in the folders games left.
 fn look(state: &mut State, ctx: &egui::Context) {
     look_with(state, ctx, false);
+}
+
+/// Keeps the checksums of the preview; the person just chose to use them.
+fn use_chosen_checksums(state: &mut State, ctx: &egui::Context) {
+    state.romm_chosen = true;
+    use_checksums(state, ctx);
 }
 
 /// Looks at the records and through every library folder for empty ones.
@@ -255,12 +276,97 @@ fn clean_up(state: &mut State, ctx: &egui::Context) {
     });
 }
 
+/// Asks for a file of RomM checksums and counts what it would resolve.
+fn choose_checksums(state: &mut State, ctx: &egui::Context) {
+    state.stage = Stage::Looking;
+    state.everywhere = false;
+    start(state, ctx, move |cancel, say| {
+        let Some(file) = rfd::FileDialog::new()
+            .set_title("Choose a file with RomM checksums")
+            .add_filter("RomM checksums", &["json"])
+            .pick_file()
+        else {
+            say(Msg::NoFile);
+            return;
+        };
+        let result = (|| {
+            let db = archivefs_core::Database::open_read_only(database_path()?)
+                .map_err(|e| e.to_string())?;
+            romm_import::preview(&db, &gate(), &file, &cancel, &|p| say(Msg::Progress(p)))
+                .map_err(plain)
+        })();
+        say(Msg::Checksums(result));
+    });
+}
+
+fn use_checksums(state: &mut State, ctx: &egui::Context) {
+    let Stage::Checksums(preview) = std::mem::replace(&mut state.stage, Stage::Working) else {
+        return;
+    };
+    start(state, ctx, move |_, say| {
+        let result = (|| {
+            let db = archivefs_core::Database::open_read_only(database_path()?)
+                .map_err(|e| e.to_string())?;
+            romm_import::add(&db, &preview).map_err(plain)
+        })();
+        say(Msg::ChecksumsChanged(result));
+    });
+}
+
+fn take_out_checksums(state: &mut State, ctx: &egui::Context) {
+    state.stage = Stage::Working;
+    start(state, ctx, move |_, say| {
+        let result = (|| {
+            let db = archivefs_core::Database::open_read_only(database_path()?)
+                .map_err(|e| e.to_string())?;
+            romm_import::take_out(&db).map(|_| ()).map_err(plain)
+        })();
+        say(Msg::ChecksumsChanged(result));
+    });
+}
+
+/// What the preview of a file of checksums says.
+fn checksum_lines(preview: &ChecksumPreview) -> [String; 2] {
+    [
+        format!("The file holds {} checksums.", preview.checksums),
+        match preview.resolves {
+            0 => "They would not resolve any more old records.".to_string(),
+            1 => "They would show where 1 more old record's game moved to.".to_string(),
+            n => format!("They would show where the games of {n} more old records moved to."),
+        },
+    ]
+}
+
+/// The optional RomM checksums, closed until asked for.
+fn checksums_card(ui: &mut egui::Ui, added: usize) -> Option<fn(&mut State, &egui::Context)> {
+    let mut asked: Option<fn(&mut State, &egui::Context)> = None;
+    egui::CollapsingHeader::new("Use checksums from an earlier RomM import (optional)")
+        .default_open(added > 0)
+        .show(ui, |ui| {
+            ui.label(
+                "If you have an EmuWiz file from an earlier RomM import, its checksums can show \
+                 where more of your old records' games went. You see how many first. Only the \
+                 checksums are kept; nothing is downloaded, and your game details stay as they are.",
+            );
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Choose a file\u{2026}").clicked() {
+                    asked = Some(choose_checksums);
+                }
+                if added > 0 && ui.button("Take out the checksums I added").clicked() {
+                    asked = Some(take_out_checksums);
+                }
+            });
+        });
+    asked
+}
+
 /// Clean Up Everything: one run for all that is certain in the list.
 fn clean_everything(state: &mut State, ctx: &egui::Context) {
     let Some(list) = state.list.clone() else {
         return;
     };
     let empty_folders = state.everything_empty;
+    let old = state.empty_records.clone();
     state.stage = Stage::Working;
     start(state, ctx, move |cancel, say| {
         let result = (|| {
@@ -272,34 +378,8 @@ fn clean_everything(state: &mut State, ctx: &egui::Context) {
                 &gate(),
                 &places,
                 &list,
+                &old,
                 empty_folders,
-                &mut |p| say(Msg::Progress(p)),
-                &cancel,
-            )
-            .map_err(plain)
-        })();
-        say(Msg::Cleaned(result));
-    });
-}
-
-/// Removes the empty old records of the ticked folders, after the question.
-fn remove_empty_records(state: &mut State, ctx: &egui::Context) {
-    let Some(list) = state.list.clone() else {
-        return;
-    };
-    let chosen = state.empty_records.clone();
-    state.stage = Stage::Working;
-    start(state, ctx, move |cancel, say| {
-        let result = (|| {
-            let places = Places::live()?;
-            let mut db = archivefs_core::Database::open_existing(database_path()?)
-                .map_err(|e| e.to_string())?;
-            backend::retire_empty_records(
-                &mut db,
-                &gate(),
-                &places,
-                &list,
-                &chosen,
                 &mut |p| say(Msg::Progress(p)),
                 &cancel,
             )
@@ -320,10 +400,10 @@ fn everything_card(ui: &mut egui::Ui, totals: &backend::EverythingTotals, empty:
         let kept = kept_lines(&totals.kept);
         if !kept.is_empty() {
             egui::CollapsingHeader::new(format!(
-                "Why {} old records are kept",
+                "What is known of the {} records without proof",
                 totals.kept.total()
             ))
-            .default_open(true)
+            .default_open(false)
             .show(ui, |ui| {
                 for line in kept {
                     ui.label(line);
@@ -339,6 +419,25 @@ fn everything_card(ui: &mut egui::Ui, totals: &backend::EverythingTotals, empty:
     });
 }
 
+/// The moves only an earlier RomM import shows: with their own count, and
+/// left alone unless ticked.
+fn romm_choice(ui: &mut egui::Ui, found: usize, chosen: &mut bool) {
+    if found == 0 {
+        return;
+    }
+    ui.checkbox(
+        chosen,
+        format!(
+            "Also combine {} found by checksums from an earlier RomM import (optional)",
+            plural(found, "moved game", "moved games")
+        ),
+    );
+    ui.weak(
+        "For each, the old file is gone and only one file here has the same contents. \
+         Your game details are not overwritten.",
+    );
+}
+
 /// "Clean Up Everything (n)…". True when it is asked for.
 fn everything_button(ui: &mut egui::Ui, totals: &backend::EverythingTotals) -> bool {
     let n = totals.records() + totals.empty_folders;
@@ -347,7 +446,7 @@ fn everything_button(ui: &mut egui::Ui, totals: &backend::EverythingTotals) -> b
     })
     .inner
     .on_hover_text(
-        "Only what is certain: proven moves and games certainly gone. One History entry and one Undo. No game file is deleted.",
+        "Combines the records of proven moves and removes old records with nothing on them. One backup, one History entry and one Undo. No game file is deleted or moved.",
     )
     .clicked()
 }
@@ -393,33 +492,69 @@ pub(super) fn kept_lines(kept: &KeptReasons) -> Vec<String> {
 
 /// The plain-words lines of the entries (counts always shown, also zero).
 pub(super) fn everything_lines(totals: &backend::EverythingTotals) -> Vec<String> {
+    let proofs = &totals.proofs;
     let mut lines = vec![
         format!(
-            "Repair moved games: {} (EmuWiz's rename history or the same checksum shows where they went; their identity, details and collections go with them)",
+            "Combine moved games: {}. Their identity, details, collections and history go with them.",
             totals.combine
         ),
         format!(
-            "Remove confirmed missing entries: {} (the drive is connected and the file is gone)",
-            totals.missing
+            "Remove old records with nothing on them: {}. Their files were already gone.",
+            totals.retire
         ),
         format!(
-            "Records of folders taken out of your settings: {} (nothing proves where their games went; never part of Clean Up Everything: look at the folder in the list below)",
-            totals.obsolete
+            "Keep: {}. Something is on them, or they are the only trace of a game.",
+            totals.preserved
         ),
-        format!(
-            "Review possible moves: {} (same name and size only, or a whole folder gone at once; never part of Clean Up Everything: tick them in the list below)",
-            totals.left_for_review
-        ),
-        format!(
-            "Left alone: {} records whose drive may not be connected (it does not answer, or most games of a folder went at once)",
-            totals.not_connected
-        ),
+        format!("Not certain, so left as they are: {}", totals.uncertain),
     ];
-    if totals.drive_busy > 0 {
+    if totals.waiting > 0 {
         lines.push(format!(
-            "Drive busy: {} records not checked yet; nothing is offered for them. Press Look again in a moment",
-            totals.drive_busy
+            "Records that could be removed too, if you tick their folder below: {}",
+            totals.waiting
         ));
+    }
+    if totals.romm_waiting > 0 {
+        lines.push(format!(
+            "Could be combined if you tick the RomM checksums below: {}",
+            totals.romm_waiting
+        ));
+    }
+    let proven: Vec<String> = [
+        (proofs.renamed, "EmuWiz's own rename history"),
+        (
+            proofs.same_checksum,
+            "the same checksum, with only one such file here",
+        ),
+        (
+            proofs.romm,
+            "a checksum RomM read earlier, with only one such file here",
+        ),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, by)| format!("{count} by {by}"))
+    .collect();
+    if !proven.is_empty() {
+        lines[0].push_str(&format!(" Shown by: {}.", proven.join("; ")));
+    }
+    for (count, why) in [
+        (
+            totals.copies,
+            "you have the same game in more than one place, so these are copies and not a move. The files are on the Duplicates page",
+        ),
+        (
+            totals.not_connected,
+            "their drive may not be connected, so nobody can say that the files are gone",
+        ),
+        (
+            totals.drive_busy,
+            "their drive did not answer yet. Press Look again in a moment",
+        ),
+    ] {
+        if count > 0 {
+            lines.push(format!("  Of all that stay, {count}: {why}"));
+        }
     }
     lines
 }
@@ -473,8 +608,21 @@ fn poll(state: &mut State) {
     }
     for msg in messages {
         match msg {
+            Msg::NoFile => {
+                state.stage = Stage::List;
+                state.job = None;
+            }
+            Msg::Checksums(Ok(preview)) => {
+                state.stage = Stage::Checksums(preview);
+                state.job = None;
+            }
+            Msg::ChecksumsChanged(Ok(())) => {
+                state.job = None;
+                state.look_again = true;
+            }
             Msg::Progress(progress) => state.progress = Some(progress),
-            Msg::Listed(Ok(list)) => {
+            Msg::Listed(Ok(mut list)) => {
+                list.use_romm = std::mem::take(&mut state.romm_chosen);
                 state.chosen = match &state.focus {
                     Some(folder) => list
                         .rows
@@ -484,13 +632,14 @@ fn poll(state: &mut State) {
                         .collect(),
                     None => BTreeSet::new(),
                 };
-                state.stage = after_look(
-                    std::mem::take(&mut state.everything_first),
-                    &list.everything(state.everything_empty),
-                );
                 state.empty_records =
                     super::cleanup_empty_records_ui::ticked_first(&list.empty_records);
+                state.stage = after_look(
+                    std::mem::take(&mut state.everything_first),
+                    &list.everything(state.everything_empty, &state.empty_records),
+                );
                 state.list = Some(list);
+                state.added_checksums = database_path().map_or(0, |path| romm_import::added(&path));
                 state.job = None;
             }
             Msg::Cleaned(Ok(done)) => {
@@ -504,6 +653,15 @@ fn poll(state: &mut State) {
                 state.reload = true;
             }
             // Stopped by the person: there is nothing to explain.
+            Msg::Checksums(Err(_))
+                if state
+                    .cancel
+                    .as_ref()
+                    .is_some_and(|cancel| cancel.load(Ordering::Relaxed)) =>
+            {
+                state.stage = Stage::List;
+                state.job = None;
+            }
             Msg::Listed(Err(_))
                 if state
                     .cancel
@@ -513,7 +671,11 @@ fn poll(state: &mut State) {
                 state.stage = Stage::Closed;
                 state.job = None;
             }
-            Msg::Listed(Err(e)) | Msg::Cleaned(Err(e)) | Msg::Undone(Err(e)) => {
+            Msg::Listed(Err(e))
+            | Msg::Cleaned(Err(e))
+            | Msg::Undone(Err(e))
+            | Msg::Checksums(Err(e))
+            | Msg::ChecksumsChanged(Err(e)) => {
                 state.stage = Stage::Failed(e);
                 state.job = None;
             }
@@ -543,7 +705,17 @@ fn plural(count: usize, one: &str, many: &str) -> String {
     }
 }
 
-const NO_FILES: &str = "No game files are deleted: only EmuWiz's own library records change, after one backup, and empty folders with nothing at all in them are removed. One Undo in History puts everything back.";
+/// Said first on the list and on both pages that ask, before any count.
+const NO_FILES: &str =
+    "No game file is deleted or moved. Only EmuWiz's own records of your games change.";
+const BACK_AGAIN: &str =
+    "EmuWiz makes one backup first, and one Undo in History puts everything back.";
+
+fn no_files(ui: &mut egui::Ui) {
+    ui.strong(NO_FILES);
+    ui.weak(BACK_AGAIN);
+    ui.add_space(4.0);
+}
 
 /// Draws the window. True when the library should be read again.
 pub(super) fn show(ctx: &egui::Context) -> bool {
@@ -552,10 +724,14 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
             return std::mem::take(&mut state.reload);
         }
         poll(state);
+        if std::mem::take(&mut state.look_again) {
+            look(state, ctx);
+        }
         let mut close = false;
         let mut action: Option<fn(&mut State, &egui::Context)> = None;
         let mut next: Option<Stage> = None;
         let mut undo_receipt: Option<PathBuf> = None;
+        let mut use_romm = state.list.as_ref().is_some_and(|list| list.use_romm);
         let escape = super::cleanup_window::show(
             ctx,
             "clean-up-folders",
@@ -574,17 +750,23 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                     let Some(list) = state.list.as_ref() else {
                         return;
                     };
+                    no_files(ui);
                     everything_card(
                         ui,
-                        &list.everything(state.everything_empty),
+                        &list.everything(state.everything_empty, &state.empty_records),
                         &mut state.everything_empty,
                     );
+                    romm_choice(ui, list.romm_moves(), &mut use_romm);
                     ui.add_space(6.0);
                     super::cleanup_empty_records_ui::card(
                         ui,
                         &list.empty_records,
                         &mut state.empty_records,
                     );
+                    ui.add_space(6.0);
+                    if let Some(asked) = checksums_card(ui, state.added_checksums) {
+                        action = Some(asked);
+                    }
                     ui.add_space(6.0);
                     super::cleanup_duplicates_ui::card(ui);
                     ui.add_space(6.0);
@@ -634,7 +816,7 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         "Clean up {}?",
                         plural(t.folders, "folder", "folders")
                     ));
-                    ui.add_space(4.0);
+                    no_files(ui);
                     if t.combine > 0 {
                         ui.label(format!(
                             "• {} combined with the record of their new place (shown by EmuWiz's rename history or the same checksum). Their identity, details, collections and system choice go with them.",
@@ -643,7 +825,7 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                     }
                     if t.retire > 0 {
                         ui.label(format!(
-                            "• {} removed from the library: their files are gone from where they were.",
+                            "• {} removed from the library: their files were already gone from where they were.",
                             plural(t.retire, "old record is", "old records are")
                         ));
                     }
@@ -685,47 +867,30 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                                 });
                             });
                     }
-                    ui.add_space(6.0);
-                    ui.strong(NO_FILES);
                 }
                 Stage::ConfirmEverything => {
                     let Some(list) = state.list.as_ref() else {
                         return;
                     };
-                    let t = list.everything(state.everything_empty);
+                    let t = list.everything(state.everything_empty, &state.empty_records);
                     ui.strong("Clean Up Everything?");
-                    ui.add_space(4.0);
-                    ui.label(format!(
-                        "• {} combined with the record of their new place.",
-                        plural(t.combine, "moved game is", "moved games are")
-                    ));
-                    ui.label(format!(
-                        "• {} of games certainly gone removed from the library.",
-                        plural(t.missing, "record", "records")
-                    ));
+                    no_files(ui);
+                    for line in everything_lines(&t) {
+                        ui.label(line);
+                    }
                     if state.everything_empty {
                         ui.label(format!(
-                            "• {} removed from disk: they hold no file of any kind.",
-                            plural(t.empty_folders, "empty folder is", "empty folders are")
+                            "Also remove {} from disk. They hold no file of any kind.",
+                            plural(t.empty_folders, "empty folder", "empty folders")
                         ));
                     }
-                    ui.label(format!(
-                        "Left as they are: {} for review (possible moves), {} of folders taken out of your settings, {} whose drive may not be connected. Records holding an identity, details, saves or a collection are kept.",
-                        plural(t.left_for_review, "record", "records"),
-                        plural(t.obsolete, "record", "records"),
-                        plural(t.not_connected, "record", "records")
-                    ));
                     ui.add_space(6.0);
-                    ui.strong(NO_FILES);
-                }
-                Stage::ConfirmEmptyRecords => {
-                    if let Some(list) = state.list.as_ref() {
-                        super::cleanup_empty_records_ui::confirm(
-                            ui,
-                            &list.empty_records,
-                            &state.empty_records,
-                        );
-                    }
+                    romm_choice(ui, list.romm_moves(), &mut use_romm);
+                    super::cleanup_empty_records_ui::card(
+                        ui,
+                        &list.empty_records,
+                        &mut state.empty_records,
+                    );
                 }
                 Stage::Working => {
                     ui.horizontal(|ui| {
@@ -738,6 +903,14 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                             None => ui.label("Working…"),
                         };
                     });
+                }
+                Stage::Checksums(preview) => {
+                    ui.strong("Use these RomM checksums?");
+                    ui.add_space(4.0);
+                    for line in checksum_lines(preview) {
+                        ui.label(line);
+                    }
+                    ui.label("Using them changes none of your records. EmuWiz looks again and shows the new counts before you clean up.");
                 }
                 Stage::Done(done) => {
                     ui.strong(if done.stopped.is_some() {
@@ -755,6 +928,12 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         ui.label(format!(
                             "{} left as they were: the drive gave no clear answer, so nobody can say the files are gone",
                             plural(done.not_checked, "old record", "old records")
+                        ));
+                    }
+                    if done.changed > 0 {
+                        ui.label(format!(
+                            "{} left as they were: something about them changed since the counts were shown",
+                            plural(done.changed, "old record", "old records")
                         ));
                     }
                     if done.folders_removed > 0 {
@@ -795,15 +974,11 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                             close |= ui.button("Close").clicked();
                             return;
                         };
-                        if everything_button(ui, &list.everything(state.everything_empty)) {
-                            next = Some(Stage::ConfirmEverything);
-                        }
-                        if super::cleanup_empty_records_ui::button(
+                        if everything_button(
                             ui,
-                            &list.empty_records,
-                            &state.empty_records,
+                            &list.everything(state.everything_empty, &state.empty_records),
                         ) {
-                            next = Some(Stage::ConfirmEmptyRecords);
+                            next = Some(Stage::ConfirmEverything);
                         }
                         let folders = list.totals(&state.chosen).folders;
                         if ui
@@ -843,16 +1018,16 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         }
                     }
                     Stage::ConfirmEverything => {
-                        if ui.button("Clean Up Everything").clicked() {
+                        let ready = state.list.as_ref().is_some_and(|list| {
+                            !list
+                                .everything(state.everything_empty, &state.empty_records)
+                                .nothing_to_do()
+                        });
+                        if ui
+                            .add_enabled(ready, egui::Button::new("Clean Up Everything"))
+                            .clicked()
+                        {
                             action = Some(clean_everything);
-                        }
-                        if ui.button("Back").clicked() {
-                            next = Some(Stage::List);
-                        }
-                    }
-                    Stage::ConfirmEmptyRecords => {
-                        if ui.button("Remove the old records").clicked() {
-                            action = Some(remove_empty_records);
                         }
                         if ui.button("Back").clicked() {
                             next = Some(Stage::List);
@@ -863,6 +1038,17 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                             && let Some(cancel) = &state.cancel
                         {
                             cancel.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    Stage::Checksums(preview) => {
+                        if ui
+                            .add_enabled(preview.resolves > 0, egui::Button::new("Use them"))
+                            .clicked()
+                        {
+                            action = Some(use_chosen_checksums);
+                        }
+                        if ui.button("Back").clicked() {
+                            next = Some(Stage::List);
                         }
                     }
                     Stage::Done(done) => {
@@ -891,6 +1077,9 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
             }
             state.job = None;
             close = true;
+        }
+        if let Some(list) = state.list.as_mut() {
+            list.use_romm = use_romm;
         }
         if let Some(stage) = next {
             state.stage = stage;
@@ -1000,10 +1189,16 @@ fn draw_list(ui: &mut egui::Ui, list: &FolderList, chosen: &mut BTreeSet<String>
                         ui.label(line);
                         let mut what = Vec::new();
                         if row.combine_count() > 0 {
-                            what.push(format!("{} to combine", row.combine_count()));
+                            what.push(format!(
+                                "{} to combine",
+                                plural(row.combine_count(), "record", "records")
+                            ));
                         }
                         if row.retire_count() > 0 {
-                            what.push(format!("{} to remove", row.retire_count()));
+                            what.push(format!(
+                                "{} to remove",
+                                plural(row.retire_count(), "record", "records")
+                            ));
                         }
                         if row.retired_possible_moves > 0 {
                             what.push(format!(
@@ -1065,12 +1260,12 @@ pub(super) fn history_rows(ui: &mut egui::Ui, runs: &[FolderCleanupRun]) {
                 )
             } else {
                 format!(
-                    "{}: folder clean-up of {}: {} combined, {} removed, {} empty folders removed",
+                    "{}: folder clean-up of {}: {} combined, {} removed, {} removed",
                     run.created_at,
                     plural(run.folders, "folder", "folders"),
-                    run.combined,
-                    run.retired,
-                    run.empty_folders
+                    plural(run.combined, "moved game", "moved games"),
+                    plural(run.retired, "record", "records"),
+                    plural(run.empty_folders, "empty folder", "empty folders")
                 )
             };
             if run.stopped.is_some() {
@@ -1100,7 +1295,7 @@ mod everything_tests {
     #[test]
     fn clean_up_everything_shows_its_counts_to_confirm_first() {
         let something = backend::EverythingTotals {
-            missing: 2,
+            retire: 2,
             ..Default::default()
         };
         let nothing = backend::EverythingTotals::default();
@@ -1190,6 +1385,106 @@ mod everything_tests {
         );
     }
 
+    /// The texts `show` draws in a window of this height, with their place.
+    fn drawn(stage: Stage, list: FolderList, height: f32) -> Vec<(String, egui::Rect)> {
+        reset();
+        with_state(|state| {
+            state.stage = stage;
+            state.list = Some(list);
+            state.everything_empty = true;
+        });
+        let ctx = egui::Context::default();
+        let mut output = egui::FullOutput::default();
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, height),
+                )),
+                ..Default::default()
+            };
+            output = ctx.run(input, |ctx| {
+                show(ctx);
+            });
+        }
+        reset();
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some((
+                    text.galley.text().to_owned(),
+                    text.galley
+                        .rect
+                        .translate(text.pos.to_vec2())
+                        .intersect(shape.clip_rect),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Owner, r11: removing EmuWiz's records is never taken for deleting
+    /// game files.
+    #[test]
+    fn every_page_says_first_that_no_game_file_is_deleted_or_moved() {
+        let list = || {
+            let mut list = FolderList::default();
+            list.empty_records.only_trace = 3;
+            list
+        };
+        for (name, stage) in [
+            ("list", (|| Stage::List) as fn() -> Stage),
+            ("folders", || Stage::Confirm),
+            ("everything", || Stage::ConfirmEverything),
+        ] {
+            let small = drawn(stage(), list(), 720.0);
+            let (_, place) = small
+                .iter()
+                .find(|(text, _)| text == NO_FILES)
+                .unwrap_or_else(|| panic!("{name}: {small:?}"));
+            assert!(place.height() > 5.0, "{name}: seen without scrolling");
+            for (text, at) in &small {
+                let first = !text.to_lowercase().contains("remove") || at.top() > place.top();
+                assert!(first, "{name}: {text}");
+            }
+            let all = drawn(stage(), list(), 4000.0);
+            for (text, _) in &all {
+                removes_records(text);
+            }
+            if name != "folders" {
+                assert!(
+                    all.iter()
+                        .any(|(text, _)| text.contains("Remove old records"))
+                );
+            }
+        }
+    }
+
+    /// Whatever is removed is a record, or a folder with nothing in it.
+    fn removes_records(text: &str) {
+        let lower = text.to_lowercase();
+        assert!(
+            !lower.contains("remove") || lower.contains("record") || lower.contains("empty folder"),
+            "{text}"
+        );
+        assert!(!lower.contains("delete") || text == NO_FILES, "{text}");
+    }
+
+    #[test]
+    fn every_line_with_counts_names_records_as_what_is_removed() {
+        let lines = everything_lines(&backend::EverythingTotals {
+            retire: 5,
+            waiting: 4,
+            stays: 4,
+            ..Default::default()
+        });
+        assert!(lines.iter().any(|line| line.contains("already gone")));
+        for line in lines {
+            removes_records(&line);
+        }
+    }
+
     #[test]
     fn a_refusal_is_said_in_its_own_words() {
         let error = archivefs_core::ArchiveFsError::Config("Nothing was changed.".into());
@@ -1197,47 +1492,49 @@ mod everything_tests {
     }
 
     #[test]
-    fn every_entry_has_its_count_and_possible_moves_are_never_part_of_it() {
+    fn every_entry_has_its_count_and_what_stays_says_why() {
         let totals = backend::EverythingTotals {
             combine: 3,
-            missing: 680,
-            obsolete: 13_398,
-            empty_folders: 0,
-            left_for_review: 12_675,
+            proofs: backend::Proofs {
+                renamed: 2,
+                romm: 1,
+                ..Default::default()
+            },
+            retire: 680,
+            stays: 40,
+            preserved: 25,
+            uncertain: 12,
+            waiting: 3,
+            copies: 12,
             not_connected: 9,
-            drive_busy: 0,
             kept: KeptReasons {
-                same_name_size_date: 1_917,
+                same_name_size_date: 714,
                 nothing_like_it: 6,
                 ..KeptReasons::default()
             },
+            ..Default::default()
         };
         let kept = kept_lines(&totals.kept);
         assert_eq!(kept.len(), 2, "only reasons that have any: {kept:?}");
-        assert!(kept[0].starts_with("1917: ") && kept[0].contains("not compared"));
-        assert!(kept[1].starts_with("6: nothing"));
+        assert!(kept[0].starts_with("714: ") && kept[0].contains("not compared"));
         let lines = everything_lines(&totals);
-        assert!(lines[0].starts_with("Repair moved games: 3 "), "{lines:?}");
-        assert!(lines[1].starts_with("Remove confirmed missing entries: 680 "));
-        assert!(lines[2].contains(": 13398 (nothing proves"));
-        assert!(lines[2].contains("never part of Clean Up Everything"));
-        assert_eq!(totals.records(), 683, "only what is certain");
-        assert!(lines[3].contains("never part of Clean Up Everything"));
-        assert!(lines[4].starts_with("Left alone: 9 records whose drive may not"));
-        assert_eq!(
-            lines.len(),
-            5,
-            "a busy drive is only mentioned when there is one"
-        );
-        let busy = everything_lines(&backend::EverythingTotals {
-            drive_busy: 12,
-            ..Default::default()
-        });
-        assert!(busy[5].starts_with("Drive busy: 12 records not checked yet"));
-        let zero = everything_lines(&backend::EverythingTotals::default());
+        assert!(lines[0].starts_with("Combine moved games: 3."), "{lines:?}");
+        assert!(lines[0].contains("2 by EmuWiz's own rename history; 1 by a checksum RomM"));
+        assert!(lines[1].starts_with("Remove old records with nothing on them: 680."));
+        assert!(lines[2].starts_with("Keep: 25.") && lines[3].ends_with("left as they are: 12"));
         assert!(
-            zero[0].starts_with("Repair moved games: 0 "),
-            "zero is said, not hidden"
+            lines[4].starts_with("Records that") && lines[4].ends_with("below: 3"),
+            "{lines:?}"
+        );
+        assert!(lines[5].contains("stay, 12: ") && lines[5].contains("copies"));
+        assert!(lines[6].contains("stay, 9: ") && lines[6].contains("not be connected"));
+        assert_eq!(lines.len(), 7, "a busy drive only when there is one");
+        assert_eq!(totals.records(), 683);
+        let zero = everything_lines(&backend::EverythingTotals::default());
+        assert_eq!(zero.len(), 4, "nothing waits for a tick");
+        assert!(
+            zero[0].starts_with("Combine moved games: 0."),
+            "zero is said"
         );
     }
 }

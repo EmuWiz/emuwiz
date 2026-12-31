@@ -24,9 +24,11 @@ pub mod duplicates;
 pub mod empty_records;
 pub mod folders;
 pub mod kept_reasons;
+pub(crate) mod one_copy;
 mod recorded_files;
 pub mod relocation;
 pub(crate) mod romm_checksums;
+pub mod romm_import;
 
 pub(crate) use recorded_files::describes as describes_recorded_file;
 
@@ -318,6 +320,7 @@ pub fn summarize_library_cleanup(
     use std::sync::atomic::Ordering;
 
     let started = std::time::Instant::now();
+    let _once = crate::catalogue_supersession::read_journals_once();
     let mut marks: Vec<(&str, u128)> = Vec::new();
     let mut mark = |what, since: &mut std::time::Instant| {
         marks.push((what, since.elapsed().as_millis()));
@@ -335,7 +338,10 @@ pub fn summarize_library_cleanup(
     );
     mark("matches", &mut since);
     recorded_files::add_proven(db, gate, &rows, &active, &roots, &mut found)?;
-    romm_checksums::add_proven(db, &rows, &active, &mut found)?;
+    // RomM's checksums show no move here: following them is the person's own
+    // choice in Clean Up Everything. They still tell copies apart.
+    let read = romm_checksums::RommChecksums::for_records(db.path(), &rows, &active, None);
+    one_copy::keep_single_copies(db, &rows, &active, &read, false, &mut found)?;
     drop_unproven_old_places(db, &mut found, &rows, &active, &roots, gate)?;
     mark("old places", &mut since);
     let by_id: HashMap<i64, &relocation::Row> = rows.iter().map(|row| (row.id, row)).collect();
@@ -517,8 +523,11 @@ const MAX_FOLDERS_CHECKED: usize = 2000;
 /// Keeps only the matches whose old file is seen to be gone now. A folder
 /// taken out of the settings is never scanned again: its drive, when one was
 /// recorded, must be there and not hold the file ([`look_for_all`]). A folder
-/// of the settings was judged by its scan; here a file that came back since,
-/// or a drive that gives no clear answer, holds the match.
+/// of the settings was judged by its scan, the drives mounted inside it too;
+/// here a file that came back since, or a drive that gives no clear answer,
+/// holds the match. The same contents alone are no proof of a move: for those
+/// a drive must have been recorded for the folder, in the settings or not, and
+/// be there now.
 fn drop_unproven_old_places(
     db: &Database,
     found: &mut relocation::Relocation,
@@ -530,22 +539,27 @@ fn drop_unproven_old_places(
     let by_id: std::collections::HashMap<i64, &relocation::Row> =
         rows.iter().map(|row| (row.id, row)).collect();
     // One bounded look for each folder, not one for each record.
-    let mut asked: std::collections::BTreeMap<i64, (Vec<i64>, Vec<PathBuf>)> =
+    let mut asked: std::collections::BTreeMap<(i64, bool), (Vec<i64>, Vec<PathBuf>)> =
         std::collections::BTreeMap::new();
     for m in &found.clear {
         if let Some(old) = by_id.get(&m.old) {
-            let (ids, paths) = asked.entry(old.source_id).or_default();
+            let by_contents = matches!(
+                m.basis,
+                relocation::Basis::SameChecksum | relocation::Basis::SameContentsByRomm
+            );
+            let (ids, paths) = asked.entry((old.source_id, by_contents)).or_default();
             ids.push(old.id);
             paths.push(old.path.clone());
         }
     }
     let mut gone: std::collections::HashSet<i64> = std::collections::HashSet::new();
-    for (source, (ids, paths)) in asked {
+    for ((source, by_contents), (ids, paths)) in asked {
         let Some(root) = roots.get(&source).cloned() else {
             continue;
         };
         let folder = root.clone();
-        let states = if active.contains(&source) {
+        let in_settings = active.contains(&source);
+        let states = if in_settings && !by_contents {
             gate.ask_while_progressing(&root, move |progress| {
                 let gone_now = |path: &PathBuf| {
                     progress.tick();
@@ -564,10 +578,13 @@ fn drop_unproven_old_places(
                 .catalogue_source_binding(source)?
                 .and_then(|(json, _)| serde_json::from_str::<SourceRootBinding>(&json).ok());
             gate.ask_while_progressing(&root, move |progress| {
-                look_for_all(&folder, recorded.as_ref(), false, &paths, &mut || {
-                    progress.tick()
-                })
-                .states
+                let looked =
+                    look_for_all(&folder, recorded.as_ref(), in_settings, &paths, &mut || {
+                        progress.tick()
+                    });
+                let proven = looked.drive_proven || !by_contents;
+                let states = looked.states.into_iter();
+                states.map(|s| s.on_recorded_drive(proven)).collect()
             })
         };
         let states: Vec<StorageState> = states.unwrap_or_default();
@@ -576,6 +593,31 @@ fn drop_unproven_old_places(
     }
     found.clear.retain(|m| gone.contains(&m.old));
     Ok(())
+}
+
+/// The pairs whose old file is still seen to be gone.
+fn still_gone(
+    db: &Database,
+    gate: &PathGate,
+    pairs: Vec<crate::database::combine_records::CombinePair>,
+) -> Result<Vec<crate::database::combine_records::CombinePair>> {
+    let ids: Vec<i64> = pairs.iter().map(|pair| pair.old).collect();
+    let (rows, active, roots) = relocation::load_rows_by_id(db, &ids)?;
+    let clear = pairs.iter().map(|pair| relocation::Match {
+        old: pair.old,
+        twin: pair.twin,
+        basis: pair.basis,
+    });
+    let mut found = relocation::Relocation {
+        clear: clear.collect(),
+        ..Default::default()
+    };
+    drop_unproven_old_places(db, &mut found, &rows, &active, &roots, gate)?;
+    let gone: std::collections::HashSet<i64> = found.clear.iter().map(|m| m.old).collect();
+    Ok(pairs
+        .into_iter()
+        .filter(|pair| gone.contains(&pair.old))
+        .collect())
 }
 
 fn pair_of(found: &relocation::Match) -> crate::database::combine_records::CombinePair {
@@ -619,7 +661,7 @@ fn pairs_among(
         ));
     }
     let never = AtomicBool::new(false);
-    let looked = classified(db, gate, only, &Follow::new(&never, &|_| {}))?;
+    let looked = classified(db, gate, only, false, None, &Follow::new(&never, &|_| {}))?;
     let by_id: std::collections::HashMap<i64, &relocation::Row> =
         looked.rows.iter().map(|row| (row.id, row)).collect();
     let wanted_checked = group == CleanupGroup::RelocatedClear;
@@ -653,13 +695,20 @@ struct Classified {
     active: std::collections::HashSet<i64>,
     /// Neither side on storage that is away, and the records do not disagree.
     clear: Vec<relocation::Match>,
+    /// Old records whose contents several present files have: copies.
+    copies: std::collections::HashSet<i64>,
 }
 
 /// Every match among the records (or the given ones), proven or probable.
+/// `follow_romm`: also the moves only RomM's checksums show, which are never
+/// combined unless the person chose it. `more`: checksums to count as well,
+/// for a preview.
 fn classified(
     db: &Database,
     gate: &PathGate,
     only: Option<&[i64]>,
+    follow_romm: bool,
+    more: Option<&crate::identity_source::earlier_checksums::KeptFile>,
     follow: &Follow,
 ) -> Result<Classified> {
     follow.at("Reading your library's records", 0, 0)?;
@@ -677,7 +726,12 @@ fn classified(
     follow.at("Following EmuWiz's rename history", 0, 0)?;
     recorded_files::add_proven(db, gate, &rows, &active, &roots, &mut found)?;
     follow.at("Comparing the checksums RomM read", 0, 0)?;
-    romm_checksums::add_proven(db, &rows, &active, &mut found)?;
+    let read = romm_checksums::RommChecksums::for_records(db.path(), &rows, &active, more);
+    if follow_romm {
+        romm_checksums::add_proven(db, &rows, &active, &read, &mut found)?;
+    }
+    let copies =
+        one_copy::keep_single_copies(db, &rows, &active, &read, only.is_some(), &mut found)?;
     drop_unproven_old_places(db, &mut found, &rows, &active, &roots, gate)?;
     let by_id: std::collections::HashMap<i64, &relocation::Row> =
         rows.iter().map(|row| (row.id, row)).collect();
@@ -706,6 +760,7 @@ fn classified(
         rows,
         active,
         clear,
+        copies,
     })
 }
 
@@ -785,6 +840,11 @@ pub fn apply_cleanup(
         },
         cancel,
     )?;
+    if result.combined == 0 && result.changed > 0 {
+        return Err(ArchiveFsError::Config(
+            "The library changed since you looked. Nothing was changed; look again.".into(),
+        ));
+    }
     // A failure or a cancel after some chunks still returns the receipt, so
     // what was done can be undone.
     let stopped = result.failed.clone().or_else(|| {

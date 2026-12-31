@@ -41,6 +41,13 @@ pub struct Row {
 }
 
 impl Row {
+    /// A record of what was: its file was found gone, or its folder was taken
+    /// out of the settings, where no scan looks for its file any more. That
+    /// the file has gone is still to be shown.
+    pub(crate) fn is_old(&self, active: &HashSet<i64>) -> bool {
+        !self.installed && (self.missing || !active.contains(&self.source_id))
+    }
+
     fn file_name(&self) -> Option<&std::ffi::OsStr> {
         self.path.file_name()
     }
@@ -191,7 +198,7 @@ pub(crate) fn classify_with_renames(
         .iter()
         // An old record may belong to a folder since taken out of the
         // library: that is where a moved collection's records are left.
-        .filter(|r| r.missing && !r.installed)
+        .filter(|r| r.is_old(active))
         .collect();
     stale.sort_by_key(|r| r.id);
     let by_path: HashMap<&std::path::Path, &Row> = rows
@@ -291,6 +298,10 @@ pub(crate) fn classify_with_renames(
             _ => {}
         }
     }
+    // Nobody saw that these files are gone: of them only a proof is taken.
+    let unseen: HashSet<i64> = rows.iter().filter(|r| !r.missing).map(|r| r.id).collect();
+    out.clear
+        .retain(|m| m.basis.is_proof() || !unseen.contains(&m.old));
     out
 }
 

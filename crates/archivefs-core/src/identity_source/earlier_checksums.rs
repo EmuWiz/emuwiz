@@ -27,12 +27,89 @@ struct Kept {
     sha1: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct KeptFile {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct KeptFile {
     format_version: u32,
     /// When the import they come from was made.
     imported_at_unix_seconds: i64,
     checksums: Vec<Kept>,
+}
+
+/// The largest file of checksums that is read.
+const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+/// What the name of a file the person added starts with.
+const ADDED: &str = "added-";
+
+impl KeptFile {
+    /// Reads a file the person points to: one of these files, or a RomM
+    /// import as EmuWiz saves it. Only paths, sizes and SHA-1s are taken.
+    pub(crate) fn read(path: &Path) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct Import {
+            provider: Option<String>,
+            imported_at_unix_seconds: i64,
+            records: Vec<ImportRecord>,
+        }
+        let no = |why: &str| Err(format!("{why} Nothing was changed."));
+        match fs::metadata(path) {
+            Ok(meta) if !meta.is_file() => return no("That is not a file."),
+            Ok(meta) if meta.len() > MAX_FILE_BYTES => return no("That file is too large."),
+            Ok(_) => {}
+            Err(_) => return no("That file could not be opened."),
+        }
+        let Ok(bytes) = fs::read(path) else {
+            return no("That file could not be read.");
+        };
+        let mut file = if let Ok(file) = serde_json::from_slice::<Self>(&bytes) {
+            if file.format_version != FORMAT_VERSION {
+                return no("That file was written by another version of EmuWiz.");
+            }
+            file
+        } else if let Ok(import) = serde_json::from_slice::<Import>(&bytes) {
+            if import.provider.is_some_and(|provider| provider != "romm") {
+                return no("That file is an import from another service, not from RomM.");
+            }
+            Self {
+                format_version: FORMAT_VERSION,
+                imported_at_unix_seconds: import.imported_at_unix_seconds,
+                checksums: import
+                    .records
+                    .into_iter()
+                    .filter_map(|record| {
+                        let sha1 = sha1_of(&record.hashes)?.to_string();
+                        Some(Kept {
+                            path: record.archivefs_path?,
+                            size_bytes: record.file_size_bytes?,
+                            sha1,
+                        })
+                    })
+                    .collect(),
+            }
+        } else {
+            return no("That file holds no RomM checksums that EmuWiz can read.");
+        };
+        file.checksums.retain(|kept| {
+            kept.path.is_absolute()
+                && StrongHash::new(StrongHashAlgorithm::Sha1, &kept.sha1).is_some()
+        });
+        if file.checksums.is_empty() {
+            return no("That file holds no RomM checksums of your games.");
+        }
+        Ok(file)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.checksums.len()
+    }
+}
+
+/// The fields needed of a record of an import.
+#[derive(Deserialize)]
+struct ImportRecord {
+    archivefs_path: Option<PathBuf>,
+    file_size_bytes: Option<u64>,
+    #[serde(default)]
+    hashes: Vec<super::model::ExternalHash>,
 }
 
 /// SHA-1 by path and size. A path at which two different contents of one size
@@ -50,6 +127,12 @@ impl Checksums {
             None => of_path.push((size, Some(hash.hex))),
             Some((_, known)) if known.as_deref() == Some(hash.hex.as_str()) => {}
             Some((_, known)) => *known = None,
+        }
+    }
+
+    pub(crate) fn add_all(&mut self, file: &KeptFile) {
+        for kept in &file.checksums {
+            self.add(kept.path.clone(), kept.size_bytes, &kept.sha1);
         }
     }
 
@@ -103,9 +186,7 @@ impl EarlierChecksums {
                 .and_then(|file| serde_json::from_reader::<_, KeptFile>(BufReader::new(file)).ok());
             match read {
                 Some(file) if file.format_version == FORMAT_VERSION => {
-                    for kept in file.checksums {
-                        all.add(kept.path, kept.size_bytes, &kept.sha1);
-                    }
+                    all.add_all(&file);
                 }
                 _ => log::warn!("a file of earlier RomM checksums could not be read; left out"),
             }
@@ -118,14 +199,7 @@ impl EarlierChecksums {
     pub(crate) fn current_import(&self) -> Checksums {
         #[derive(Deserialize)]
         struct Import {
-            records: Vec<Record>,
-        }
-        #[derive(Deserialize)]
-        struct Record {
-            archivefs_path: Option<PathBuf>,
-            file_size_bytes: Option<u64>,
-            #[serde(default)]
-            hashes: Vec<super::model::ExternalHash>,
+            records: Vec<ImportRecord>,
         }
         let mut all = Checksums::default();
         let import = fs::read(self.provider.join(CACHE_FILE_NAME))
@@ -139,6 +213,49 @@ impl EarlierChecksums {
             }
         }
         all
+    }
+
+    /// Keeps `file`, which the person chose, beside the others. The same
+    /// checksums added twice are one file. Returns its name.
+    pub(crate) fn add(&self, file: &KeptFile) -> std::io::Result<String> {
+        use sha2::{Digest, Sha256};
+        let bytes = serde_json::to_vec(file)?;
+        let digest: String = Sha256::digest(&bytes)
+            .iter()
+            .take(8)
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let name = format!("{ADDED}{digest}.json");
+        let directory = self.provider.join(DIRECTORY);
+        fs::create_dir_all(&directory)?;
+        let mut written = tempfile::NamedTempFile::new_in(&directory)?;
+        written.write_all(&bytes)?;
+        written.as_file().sync_all()?;
+        match written.persist_noclobber(directory.join(&name)) {
+            Ok(_) => Ok(name),
+            Err(failed) if failed.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(name),
+            Err(failed) => Err(failed.error),
+        }
+    }
+
+    /// The names of the files the person added.
+    pub(crate) fn added(&self) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(self.provider.join(DIRECTORY))
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| is_added(name))
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Takes out one file the person added; never one EmuWiz kept itself.
+    pub(crate) fn take_out(&self, name: &str) -> std::io::Result<()> {
+        if !is_added(name) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        fs::remove_file(self.provider.join(DIRECTORY).join(name))
     }
 
     /// Before `next` replaces `previous`: keeps the checksums of the paths
@@ -200,6 +317,12 @@ impl EarlierChecksums {
             }
         }
     }
+}
+
+fn is_added(name: &str) -> bool {
+    name.strip_prefix(ADDED)
+        .and_then(|rest| rest.strip_suffix(".json"))
+        .is_some_and(|digest| digest.len() == 16 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 fn sha1_of(hashes: &[super::model::ExternalHash]) -> Option<&str> {

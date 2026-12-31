@@ -2541,6 +2541,7 @@ fn many_duplicates() -> archivefs_core::library_cleanup::duplicates::DuplicateFi
             })
             .collect(),
         compared: true,
+        numbered: Vec::new(),
     }
 }
 

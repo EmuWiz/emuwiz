@@ -128,6 +128,93 @@ pub struct Figure {
     pub extra_bytes: u64,
 }
 
+/// What is known of a file kept with a number and the file that had its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumberedState {
+    /// Found by the checks above to belong together, or apart.
+    Known(CopyKind),
+    /// Nothing has read both files yet.
+    NotCompared,
+    /// The file that had the name is not in the library any more.
+    OtherGone,
+}
+
+impl NumberedState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Known(kind) => kind.label(),
+            Self::NotCompared => "Not compared yet",
+            Self::OtherGone => "The other file is no longer there",
+        }
+    }
+}
+
+/// A file kept with a number, with the file that had the name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NumberedPair {
+    pub path: PathBuf,
+    pub beside: PathBuf,
+    pub state: NumberedState,
+}
+
+/// Pure: what the evidence at hand says of each numbered file. Nothing is
+/// read, and a number in a name proves nothing.
+pub fn numbered_pairs(
+    names: &[crate::database::NumberedName],
+    files: &[PresentFile],
+    groups: &[DuplicateGroup],
+) -> Vec<NumberedPair> {
+    let by_id: HashMap<i64, &PresentFile> = files.iter().map(|file| (file.id, file)).collect();
+    let by_path: HashMap<&Path, &PresentFile> = files
+        .iter()
+        .map(|file| (file.path.as_path(), file))
+        .collect();
+    let mut group_of: HashMap<&Path, usize> = HashMap::new();
+    for (index, group) in groups.iter().enumerate() {
+        for (path, _) in &group.files {
+            group_of.insert(path.as_path(), index);
+        }
+    }
+    names
+        .iter()
+        .filter_map(|name| {
+            let own = by_id.get(&name.archive_id)?;
+            // An entry follows its file; the path is for a file without one.
+            let beside = match name.beside_archive_id {
+                Some(id) => by_id.get(&id),
+                None => by_path.get(name.beside_path.as_path()),
+            }
+            .filter(|beside| beside.id != own.id);
+            let state = match beside {
+                None => NumberedState::OtherGone,
+                Some(beside) => {
+                    let group = |file: &PresentFile| group_of.get(file.path.as_path()).copied();
+                    let checked = |file: &PresentFile| {
+                        file.checked_sha1.clone().filter(|sha1| !sha1.is_empty())
+                    };
+                    match (group(own), group(beside)) {
+                        (Some(a), Some(b)) if a == b && groups[a].kind != CopyKind::Unproven => {
+                            NumberedState::Known(groups[a].kind)
+                        }
+                        _ => match (checked(own), checked(beside)) {
+                            (Some(a), Some(b)) if a == b => {
+                                NumberedState::Known(CopyKind::Container)
+                            }
+                            (Some(_), Some(_)) => NumberedState::Known(CopyKind::Different),
+                            _ => NumberedState::NotCompared,
+                        },
+                    }
+                }
+            };
+            Some(NumberedPair {
+                path: own.path.clone(),
+                beside: beside.map_or_else(|| name.beside_path.clone(), |file| file.path.clone()),
+                state,
+            })
+        })
+        .collect()
+}
+
 /// The files of the library that have to do with each other.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DuplicateFiles {
@@ -135,6 +222,9 @@ pub struct DuplicateFiles {
     /// Whether files were compared byte for byte; without it there are no
     /// [`CopyKind::Identical`] groups to show.
     pub compared: bool,
+    /// Files a rename kept with a number, each beside the file that had the
+    /// name. Listed apart: a pair may also be in one of the groups.
+    pub numbered: Vec<NumberedPair>,
 }
 
 impl DuplicateFiles {
@@ -197,10 +287,10 @@ pub struct SystemSavings {
 
 /// Reads the library's present files and groups them.
 pub fn find_duplicate_files(db: &Database, evidence: &CopyEvidence) -> Result<DuplicateFiles> {
-    Ok(group_duplicates(
-        &db.present_files_for_duplicates()?,
-        evidence,
-    ))
+    let files = db.present_files_for_duplicates()?;
+    let mut found = group_duplicates(&files, evidence);
+    found.numbered = numbered_pairs(&db.numbered_names()?, &files, &found.groups);
+    Ok(found)
 }
 
 /// Systems whose file names are part of a set's identity: arcade sets depend
@@ -382,6 +472,7 @@ pub fn group_duplicates(files: &[PresentFile], evidence: &CopyEvidence) -> Dupli
     DuplicateFiles {
         groups,
         compared: evidence.compared,
+        numbered: Vec::new(),
     }
 }
 
@@ -494,6 +585,59 @@ mod tests {
             count(&found, CopyKind::Unproven) == 0,
             "one unchecked file is no group: {found:?}"
         );
+    }
+
+    #[test]
+    fn a_numbered_file_is_told_from_the_evidence_alone() {
+        let files = [
+            file(1, "/g/A.nes", 10, Some("a")),
+            file(2, "/g/A (1).nes", 10, Some("a")),
+            file(3, "/g/B.nes", 10, Some("b")),
+            file(4, "/g/B (1).nes", 11, Some("c")),
+            file(5, "/g/C.nes", 10, None),
+            file(6, "/g/C (1).nes", 10, Some("d")),
+            file(7, "/g/D (1).nes", 10, None),
+            file(9, "/h/E renamed.nes", 10, Some("e")),
+            file(8, "/g/E (1).nes", 10, Some("e")),
+        ];
+        let name = |archive_id, beside: &str, beside_archive_id| crate::database::NumberedName {
+            archive_id,
+            beside_path: beside.into(),
+            beside_archive_id,
+        };
+        let names = [
+            name(2, "/g/A.nes", Some(1)),
+            name(4, "/g/B.nes", Some(3)),
+            name(6, "/g/C.nes", None),
+            name(7, "/g/D.nes", None),
+            // The other file was renamed since: its entry leads to it.
+            name(8, "/g/E.nes", Some(9)),
+            // A numbered file that is gone itself is not listed.
+            name(99, "/g/F.nes", None),
+        ];
+        let found = group_duplicates(&files, &CopyEvidence::default());
+        let pairs = numbered_pairs(&names, &files, &found.groups);
+        let states: Vec<_> = pairs.iter().map(|pair| pair.state).collect();
+        assert_eq!(
+            states,
+            [
+                NumberedState::Known(CopyKind::Container),
+                NumberedState::Known(CopyKind::Different),
+                NumberedState::NotCompared,
+                NumberedState::OtherGone,
+                NumberedState::Known(CopyKind::Container),
+            ]
+        );
+        assert_eq!(pairs[4].beside, PathBuf::from("/h/E renamed.nes"));
+        // Read completely: the strongest answer wins.
+        let evidence = CopyEvidence {
+            compared: true,
+            identical: vec![(vec!["/g/C.nes".into(), "/g/C (1).nes".into()], None)],
+            ..CopyEvidence::default()
+        };
+        let found = group_duplicates(&files, &evidence);
+        let pairs = numbered_pairs(&names, &files, &found.groups);
+        assert_eq!(pairs[2].state, NumberedState::Known(CopyKind::Identical));
     }
 
     #[test]

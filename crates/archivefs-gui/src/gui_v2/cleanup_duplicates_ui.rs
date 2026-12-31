@@ -6,7 +6,7 @@ use std::cell::RefCell;
 use std::sync::mpsc::{Receiver, channel};
 
 use archivefs_core::library_cleanup::duplicates::{
-    CopyEvidence, CopyKind, DuplicateFiles, find_duplicate_files,
+    CopyEvidence, CopyKind, DuplicateFiles, NumberedPair, NumberedState, find_duplicate_files,
 };
 use eframe::egui;
 
@@ -232,7 +232,7 @@ fn figures_of(ui: &mut egui::Ui, chosen: Option<CopyKind>, look: &mut Look) {
             ui.label(format!("Could not look for duplicate files: {why}"));
         }
         Look::Found(found) => {
-            if found.groups.is_empty() && chosen.is_none() {
+            if found.groups.is_empty() && found.numbered.is_empty() && chosen.is_none() {
                 ui.label(if found.compared {
                     "No copies found."
                 } else {
@@ -255,8 +255,42 @@ fn figures_of(ui: &mut egui::Ui, chosen: Option<CopyKind>, look: &mut Look) {
             if let Some(kind) = chosen {
                 files_of(ui, found, kind);
             }
+            numbered(ui, &found.numbered);
         }
     }
+}
+
+/// The files a rename kept with a number, each with what is known of it.
+fn numbered(ui: &mut egui::Ui, pairs: &[NumberedPair]) {
+    if pairs.is_empty() {
+        return;
+    }
+    egui::CollapsingHeader::new(format!("Kept with a number ({})", pairs.len()))
+        .id_salt("copies-kept-with-a-number")
+        .show(ui, |ui| {
+            ui.label("A rename gave these files a number, because another file already had the name. Both files were kept.");
+            if pairs.iter().any(|pair| pair.state == NumberedState::NotCompared) {
+                ui.label("Find duplicates on the Duplicates page compares files; only identical ones can be moved to quarantine there.");
+            }
+            let height = ui.text_style_height(&egui::TextStyle::Body);
+            egui::ScrollArea::both()
+                .id_salt("copies-kept-with-a-number-list")
+                .max_height(260.0)
+                .auto_shrink([false, true])
+                .show_rows(ui, height, pairs.len(), |ui, rows| {
+                    for pair in &pairs[rows] {
+                        ui.add(
+                            egui::Label::new(format!(
+                                "{}: {}  \u{2014} beside {}",
+                                pair.state.label(),
+                                pair.path.display(),
+                                pair.beside.display()
+                            ))
+                            .extend(),
+                        );
+                    }
+                });
+        });
 }
 
 /// The files of one kind, drawn only where the list is looked at.
@@ -343,6 +377,7 @@ mod tests {
                 why: None,
             }],
             compared: false,
+            numbered: Vec::new(),
         };
         assert_eq!(
             figure_line(&found, CopyKind::Container),
