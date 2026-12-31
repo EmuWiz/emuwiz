@@ -2,8 +2,9 @@
 //!
 //! Taken from what the process log already holds about a launch (the program
 //! and its arguments) and from the files themselves. Nothing is started and
-//! nothing is changed. A program that cannot be told for certain (a script, a
-//! launcher in front of the emulator) gives no build rather than a guess.
+//! nothing is changed. A launcher in front of the emulator gives no build
+//! rather than a guess. A wrapper script is kept as itself: a change of the
+//! script is seen, but not a change of the program it hands over to.
 //!
 //! A build is a Flatpak's deployed commit or the SHA-256 of the program file,
 //! so a copy or a new file date is no change and an update is one.
@@ -25,7 +26,7 @@ const MAX_PROGRAM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_METAINFO_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Programs that start another one: their own build says nothing about it.
-const LAUNCHERS: [&str; 14] = [
+const LAUNCHERS: [&str; 20] = [
     "env",
     "gamemoderun",
     "mangohud",
@@ -33,6 +34,12 @@ const LAUNCHERS: [&str; 14] = [
     "ionice",
     "taskset",
     "systemd-run",
+    "setarch",
+    "setsid",
+    "stdbuf",
+    "timeout",
+    "unshare",
+    "gamescope",
     "bwrap",
     "firejail",
     "sh",
@@ -49,10 +56,22 @@ pub enum Program {
     File {
         path: PathBuf,
     },
+    /// A script that starts the emulator. It is never run or followed to
+    /// find out which one, so only the script itself is known.
+    Script {
+        path: PathBuf,
+    },
     /// `app` is the application's folder in the Flatpak installation.
     Flatpak {
         app: PathBuf,
     },
+}
+
+impl Program {
+    /// Only the script is known, not the emulator behind it.
+    pub fn is_script(&self) -> bool {
+        matches!(self, Self::Script { .. })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -64,7 +83,7 @@ pub struct CoreBuild {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RanWith {
     pub program: Program,
-    /// The Flatpak's commit, or the SHA-256 of the program file.
+    /// The Flatpak's commit, or the SHA-256 of the program file or script.
     pub build: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -73,20 +92,42 @@ pub struct RanWith {
     pub core: Option<CoreBuild>,
 }
 
+/// What is there now, compared with what was played with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    /// The same emulator and the same core.
+    Same,
+    /// A change was seen.
+    Changed,
+    /// Neither can be told.
+    Unknown,
+}
+
 impl RanWith {
-    /// Whether the same emulator version and the same core are there now. A
-    /// rebuild that says it is the same version is no change. `None`: that
-    /// cannot be told now (a drive that is not connected, for example).
-    pub fn is_still_installed(&self) -> Option<bool> {
-        let (build, version) = look_at(&self.program)?;
-        let same_program = build == self.build || version.is_some() && version == self.version;
-        if !same_program {
-            return Some(false);
+    /// How the emulator and core that are there now compare with these. A
+    /// Flatpak is its commit; a program file that is another one but is named
+    /// as the same version is no change. `Unknown` also for what cannot be
+    /// looked at now (a drive that is not connected, for example).
+    pub fn standing(&self) -> Standing {
+        let Some((build, version)) = look_at(&self.program) else {
+            return Standing::Unknown;
+        };
+        let same_name = matches!(self.program, Program::File { .. })
+            && version.is_some()
+            && version == self.version;
+        if build != self.build && !same_name {
+            return Standing::Changed;
         }
-        match &self.core {
-            Some(core) => Some(hash_of(&core.path)? == core.sha256),
-            None => Some(true),
+        match self.core.as_ref().map(|core| (hash_of(&core.path), core)) {
+            Some((None, _)) => return Standing::Unknown,
+            Some((Some(now), core)) if now != core.sha256 => return Standing::Changed,
+            _ => {}
         }
+        // The script is as it was; the program behind it may not be.
+        if self.program.is_script() {
+            return Standing::Unknown;
+        }
+        Standing::Same
     }
 }
 
@@ -131,7 +172,11 @@ pub fn describe(
     let is_retroarch = launch.emulator == "RetroArch";
     let core = is_retroarch.then(|| core_of(process)).flatten();
     launch.core = core.as_deref().and_then(core_name);
-    let program = if launch.profile == "flatpak" {
+    let is_flatpak = process
+        .executable
+        .file_name()
+        .is_some_and(|n| n == "flatpak");
+    let program = if is_flatpak {
         flatpak_app(process, flatpak_id)
     } else {
         program_file(process)
@@ -152,8 +197,9 @@ pub fn describe(
         .and_then(|path| Some((hash_of(&path)?, path)))
         .filter(|(_, path)| unchanged_since(started_unix, std::slice::from_ref(path)))
         .map(|(sha256, path)| CoreBuild { path, sha256 });
-    // RetroArch without a known core is only half of what was played with.
-    if is_retroarch && core.is_none() {
+    // RetroArch without a known core is only half of what was played with. A
+    // script never vouches for the emulator, so there it takes nothing away.
+    if is_retroarch && core.is_none() && !program.is_script() {
         return;
     }
     launch.ran_with = Some(RanWith {
@@ -167,7 +213,7 @@ pub fn describe(
 /// What an update of the program puts something new in the place of.
 fn places_of(program: &Program) -> Vec<PathBuf> {
     match program {
-        Program::File { path } => vec![path.clone()],
+        Program::File { path } | Program::Script { path } => vec![path.clone()],
         Program::Flatpak { app } => vec![app.join("current"), app.join("current/active")],
     }
 }
@@ -187,18 +233,45 @@ fn unchanged_since(started_unix: Option<i64>, places: &[PathBuf]) -> bool {
 }
 
 fn program_file(process: &StartedProcess) -> Option<Program> {
-    let name = process.executable.file_name()?.to_str()?;
-    if LAUNCHERS.contains(&name) || !process.executable.is_absolute() {
+    let mut path = process.executable.as_path();
+    // `setarch -R PROGRAM` is how EmuWiz itself starts beebjit.
+    if path.file_name()? == "setarch"
+        && let [switch, program, ..] = process.arguments.as_slice()
+        && switch == "-R"
+    {
+        path = Path::new(program);
+    }
+    if LAUNCHERS.contains(&path.file_name()?.to_str()?) || !path.is_absolute() {
         return None;
+    }
+    if let Some(app) = flatpak_export(path) {
+        return Some(Program::Flatpak { app });
     }
     // Through a link, so that a link set to another version is a change.
-    let real = std::fs::canonicalize(&process.executable).ok()?;
-    if LAUNCHERS.contains(&real.file_name()?.to_str()?) || is_script(&real)? {
+    let real = std::fs::canonicalize(path).ok()?;
+    if LAUNCHERS.contains(&real.file_name()?.to_str()?) {
         return None;
     }
-    Some(Program::File {
-        path: process.executable.clone(),
+    let path = path.to_path_buf();
+    Some(if is_script(&real)? {
+        Program::Script { path }
+    } else {
+        Program::File { path }
     })
+}
+
+/// The application's folder, when `path` is the launcher that Flatpak itself
+/// makes for it: `exports/bin/ID`, a link into the active `app/ID`.
+fn flatpak_export(path: &Path) -> Option<PathBuf> {
+    let installation = path.parent()?.parent()?.parent()?;
+    let id = path.file_name()?;
+    if path != installation.join("exports/bin").join(id) {
+        return None;
+    }
+    let app = installation.join("app").join(id);
+    let real = std::fs::canonicalize(path).ok()?;
+    let active = std::fs::canonicalize(app.join("current/active")).ok()?;
+    real.starts_with(active).then_some(app)
 }
 
 fn is_script(path: &Path) -> Option<bool> {
@@ -253,6 +326,7 @@ fn flatpak_app_in(
 /// The build that is there now, and its version when it states one.
 fn look_at(program: &Program) -> Option<(String, Option<String>)> {
     match program {
+        Program::Script { path } => Some((hash_of(path)?, None)),
         Program::File { path } => {
             let real = std::fs::canonicalize(path).ok()?;
             let version = [real.as_path(), path.as_path()]
@@ -374,31 +448,31 @@ mod tests {
         let launch = described(&process);
         assert_eq!(launch.core.as_deref(), Some("snes9x"));
         let ran = launch.ran_with.unwrap();
-        assert_eq!(ran.is_still_installed(), Some(true));
+        assert_eq!(ran.standing(), Standing::Same);
 
         // The same bytes with a new date.
         std::fs::remove_file(&core).unwrap();
         std::fs::write(&core, "core one").unwrap();
-        assert_eq!(ran.is_still_installed(), Some(true));
+        assert_eq!(ran.standing(), Standing::Same);
         std::fs::write(&core, "core two, newer").unwrap();
-        assert_eq!(ran.is_still_installed(), Some(false));
+        assert_eq!(ran.standing(), Standing::Changed);
         std::fs::write(&core, "core one").unwrap();
         std::fs::write(&program, "\x7fELF two, newer").unwrap();
-        assert_eq!(ran.is_still_installed(), Some(false));
+        assert_eq!(ran.standing(), Standing::Changed);
         // Not there to be looked at is not a change that was seen.
         std::fs::remove_file(&program).unwrap();
-        assert_eq!(ran.is_still_installed(), None);
+        assert_eq!(ran.standing(), Standing::Unknown);
     }
 
     #[test]
-    fn a_script_a_launcher_or_an_unknown_core_gives_no_build() {
+    fn a_launcher_or_an_unknown_core_gives_no_build() {
         let dir = tempfile::tempdir().unwrap();
         let (mut known, program, _) = retroarch(dir.path());
         known.arguments = vec!["/g.sfc".into()];
         assert_eq!(described(&known).ran_with, None, "no core named");
-        let (known, ..) = retroarch(dir.path());
+        // A script without a core named is still kept, as the script.
         std::fs::write(&program, "#!/bin/sh\nexec other").unwrap();
-        assert_eq!(described(&known).ran_with, None);
+        assert!(described(&known).ran_with.is_some());
         let env = dir.path().join("env");
         std::fs::write(&env, "\x7fELF").unwrap();
         let mut launch = SessionLaunch {
@@ -413,6 +487,42 @@ mod tests {
             Some(i64::MAX),
         );
         assert_eq!(launch.ran_with, None);
+    }
+
+    /// Owner, 2026-12-31: the script is kept by its own path and hash. While
+    /// it is unchanged nothing is known about the program behind it.
+    #[test]
+    fn a_wrapper_script_is_kept_as_itself_and_never_vouches_for_the_emulator() {
+        let dir = tempfile::tempdir().unwrap();
+        let (process_, program, core) = retroarch(dir.path());
+        // Names a Flatpak: that is not followed either.
+        let script = "#!/bin/sh\nexec flatpak run org.libretro.RetroArch \"$@\"\n";
+        std::fs::write(&program, script).unwrap();
+        let mut launch = SessionLaunch {
+            emulator: "RetroArch".into(),
+            profile: "flatpak".into(),
+            ..Default::default()
+        };
+        let known_id = Some("org.libretro.RetroArch");
+        describe(&mut launch, &process_, known_id, Some(i64::MAX));
+        assert_eq!(launch.emulator_version, None);
+        let ran = launch.ran_with.unwrap();
+        let path = program.clone();
+        assert_eq!(ran.program, Program::Script { path });
+        assert_eq!(ran.build, hash_of(&program).unwrap());
+        assert_eq!(ran.standing(), Standing::Unknown);
+        std::fs::write(&core, "core two, newer").unwrap();
+        assert_eq!(ran.standing(), Standing::Changed, "its core can be seen");
+        std::fs::write(&core, "core one").unwrap();
+        std::fs::write(&program, format!("{script}# edited\n")).unwrap();
+        assert_eq!(ran.standing(), Standing::Changed);
+
+        // What EmuWiz puts in front itself is looked past, and only that.
+        let setarch = Path::new("/usr/bin/setarch");
+        let started = process(setarch, &["-R", program.to_str().unwrap(), "-0", "/g"]);
+        let path = program.clone();
+        assert_eq!(program_file(&started), Some(Program::Script { path }));
+        assert_eq!(program_file(&process(setarch, &["x86_64", "/g"])), None);
     }
 
     /// The files are read a moment after the start: an update landing in
@@ -450,7 +560,7 @@ mod tests {
     }
 
     #[test]
-    fn a_flatpak_is_its_commit_and_the_same_version_rebuilt_is_no_change() {
+    fn a_flatpak_is_its_app_and_installed_commit_and_not_a_wrapper() {
         let dir = tempfile::tempdir().unwrap();
         let installation = dir.path().join("flatpak");
         let app = installation.join("app/org.example.Emu");
@@ -474,16 +584,33 @@ mod tests {
         let program = find(&["run", "--filesystem=/g:ro", "org.example.Emu", "/g"]).unwrap();
         let (build, version) = look_at(&program).unwrap();
         assert_eq!((build.as_str(), version.as_deref()), ("aaa", Some("1.2")));
+        // The small script Flatpak itself makes to start it is that Flatpak.
+        let bin = app.join("x86_64/stable/aaa/export/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("org.example.Emu"), "#!/bin/sh\n").unwrap();
+        let exports = installation.join("exports/bin");
+        std::fs::create_dir_all(&exports).unwrap();
+        let export = exports.join("org.example.Emu");
+        std::os::unix::fs::symlink(
+            "../../app/org.example.Emu/current/active/export/bin/org.example.Emu",
+            &export,
+        )
+        .unwrap();
+        assert_eq!(
+            program_file(&process(&export, &[])).as_ref(),
+            Some(&program)
+        );
         let ran = RanWith {
             program,
             build,
             version,
             core: None,
         };
+        assert_eq!(ran.standing(), Standing::Same);
         deploy("bbb", "1.2");
-        assert_eq!(ran.is_still_installed(), Some(true));
-        deploy("ccc", "1.3");
-        assert_eq!(ran.is_still_installed(), Some(false));
+        assert_eq!(ran.standing(), Standing::Changed, "another commit");
+        deploy("aaa", "1.2");
+        assert_eq!(ran.standing(), Standing::Same);
         assert_eq!(find(&["run", "--branch=beta", "org.example.Emu"]), None);
         assert_eq!(find(&["run", "org.example.Other"]), None);
     }

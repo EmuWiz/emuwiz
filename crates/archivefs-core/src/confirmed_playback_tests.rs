@@ -1,5 +1,6 @@
 use super::*;
 use crate::database::combine_records::tests::moved_library;
+use crate::save_continuity::ran_with::Program;
 use crate::save_continuity::session::{SessionGame, SessionJournal};
 use std::sync::atomic::AtomicBool;
 
@@ -51,6 +52,44 @@ fn an_answer_is_kept_per_setup_updated_and_taken_back() {
     // A game that is not in the library cannot be found again later.
     let outside = session(dir.path(), None, "RetroArch", None);
     assert!(!store.confirm(&outside, 1).unwrap());
+}
+
+/// Nothing on record is "cannot tell", and never a change.
+#[test]
+fn what_an_answer_does_not_say_is_no_change() {
+    let old = Setup {
+        emulator: "RetroArch".into(),
+        profile: "native".into(),
+        ..Default::default()
+    };
+    assert_eq!(old.standing(), Standing::Unknown);
+    let with_core = |core: &str| Setup {
+        core: Some(core.into()),
+        ..old.clone()
+    };
+    assert!(!old.differs_from(&with_core("snes9x")));
+    assert!(with_core("bsnes").differs_from(&with_core("snes9x")));
+    let other = Setup {
+        emulator: "SameBoy".into(),
+        ..old.clone()
+    };
+    assert!(other.differs_from(&old));
+
+    // Through a script or directly: whether that is another one is unknown.
+    let started_as = |program: Program| Setup {
+        ran_with: Some(RanWith {
+            program,
+            build: "1".into(),
+            version: None,
+            core: None,
+        }),
+        ..old.clone()
+    };
+    let script = started_as(Program::Script { path: "/s".into() });
+    let one = started_as(Program::File { path: "/a".into() });
+    let two = started_as(Program::File { path: "/b".into() });
+    assert!(!script.differs_from(&one) && !one.differs_from(&script));
+    assert!(one.differs_from(&two));
 }
 
 #[test]

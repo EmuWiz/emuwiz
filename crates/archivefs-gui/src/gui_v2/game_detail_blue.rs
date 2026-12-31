@@ -10,7 +10,7 @@ use eframe::egui::{self, RichText};
 mod look;
 mod showcase;
 
-pub(super) use look::{CONFIRMED, IT_WORKED, WHY_CONFIRM, tool_tile};
+pub(super) use look::{IT_WORKED, WHY_CONFIRM, confirmed_label, tool_tile};
 
 use super::{library::Game, simple_shell::palette};
 use crate::ui::{

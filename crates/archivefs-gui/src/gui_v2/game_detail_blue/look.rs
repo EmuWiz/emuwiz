@@ -7,6 +7,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use archivefs_core::patch_manager::KnownFit;
+use archivefs_core::save_continuity::ran_with::Standing;
 use eframe::egui::{self, Rect, RichText, Sense, Stroke, vec2};
 
 use crate::gui_v2::{
@@ -28,13 +29,34 @@ use crate::ui::{
 const MUSEUM_NAMES: usize = 3;
 
 /// The person said so; EmuWiz never does.
-pub(in crate::gui_v2) const CONFIRMED: &str = "You confirmed it works";
-/// It worked with another version, core or emulator than there is now, or
-/// EmuWiz cannot tell.
+const CONFIRMED: &str = "You confirmed it works";
+/// Only where a change of the version, core or emulator was seen.
 const CONFIRMED_BEFORE: &str = "Previously confirmed working";
+const CONFIRMED_UNCHECKED: &str = "You confirmed it works (emulator version can't be checked)";
 pub(in crate::gui_v2) const NOT_CONFIRMED: &str = "Started before, not confirmed";
 pub(in crate::gui_v2) const IT_WORKED: &str = "It worked";
 pub(in crate::gui_v2) const WHY_CONFIRM: &str = "Optional. EmuWiz sees that the emulator opened, not whether the game played properly. This keeps your answer.";
+
+/// The words for a confirmation, and why where they say less than "it works".
+pub(in crate::gui_v2) fn confirmed_label(
+    standing: Standing,
+) -> (&'static str, Option<&'static str>) {
+    match standing {
+        Standing::Same => (CONFIRMED, None),
+        Standing::Changed => (
+            CONFIRMED_BEFORE,
+            Some(
+                "The emulator or its core is not the one you confirmed. Your confirmation is kept.",
+            ),
+        ),
+        Standing::Unknown => (
+            CONFIRMED_UNCHECKED,
+            Some(
+                "EmuWiz cannot tell whether the emulator was updated since. Your confirmation is kept.",
+            ),
+        ),
+    }
+}
 
 /// What was played with, and when the person confirmed it.
 pub(in crate::gui_v2) fn confirmed_words(
@@ -320,15 +342,15 @@ impl App {
             return;
         };
         let (mut said, mut taken_back) = (None, None);
-        let current = plays.confirmed_now;
         if let Some(confirmed) = &plays.confirmed {
-            if current {
-                ui.label(RichText::new(CONFIRMED).color(blue::OK));
-            } else {
-                ui.label(RichText::new(CONFIRMED_BEFORE).color(blue::BODY_TEXT))
-                    .on_hover_text(
-                        "The emulator or its core is not the one you confirmed, or EmuWiz cannot tell. Your confirmation is kept.",
-                    );
+            let (words, why) = confirmed_label(plays.standing);
+            let color = match plays.standing {
+                Standing::Same => blue::OK,
+                Standing::Changed | Standing::Unknown => blue::BODY_TEXT,
+            };
+            let label = ui.label(RichText::new(words).color(color));
+            if let Some(why) = why {
+                label.on_hover_text(why);
             }
             ui.label(RichText::new(confirmed_words(confirmed)).color(blue::BODY_TEXT));
             if ui

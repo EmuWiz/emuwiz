@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Database;
 use crate::media_set::player_confirmed::StoreLock;
-use crate::save_continuity::ran_with::RanWith;
+use crate::save_continuity::ran_with::{RanWith, Standing};
 use crate::save_continuity::session::{SessionLaunch, SessionRecord};
 
 /// The store's file name, beside the library database.
@@ -50,25 +50,38 @@ pub struct Setup {
 }
 
 impl Setup {
-    /// Whether the emulator and core it was confirmed with are the ones
-    /// installed now. What cannot be told is not claimed.
-    pub fn is_still_installed(&self) -> bool {
+    /// How the emulator and core installed now compare with those it was
+    /// confirmed with. Nothing on record: that cannot be told.
+    pub fn standing(&self) -> Standing {
         self.ran_with
             .as_ref()
-            .is_some_and(|ran| ran.is_still_installed() == Some(true))
+            .map_or(Standing::Unknown, RanWith::standing)
     }
 
-    /// The same emulator copy and core, of whatever version.
-    pub fn same_emulator_and_core(&self, other: &Self) -> bool {
-        let place = |setup: &Self| {
-            setup.ran_with.as_ref().map(|ran| {
-                let core = ran.core.as_ref().map(|core| core.path.clone());
-                (ran.program.clone(), core)
-            })
+    /// Another emulator, copy or core than `other`, of whatever version.
+    /// Only a difference that is on record: what one of them does not say is
+    /// no difference.
+    pub fn differs_from(&self, other: &Self) -> bool {
+        fn differ<T: PartialEq>(one: Option<T>, other: Option<T>) -> bool {
+            matches!((one, other), (Some(one), Some(other)) if one != other)
+        }
+        fn said(text: &str) -> Option<&str> {
+            (!text.is_empty()).then_some(text)
+        }
+        // Which emulator a script starts is not on record either.
+        let program = |setup: &Self| {
+            let ran = setup.ran_with.as_ref()?;
+            (!ran.program.is_script()).then(|| ran.program.clone())
         };
-        (&self.emulator, &self.profile, &self.core)
-            == (&other.emulator, &other.profile, &other.core)
-            && place(self) == place(other)
+        let core = |setup: &Self| {
+            let core = setup.ran_with.as_ref()?.core.as_ref()?;
+            Some(core.path.clone())
+        };
+        differ(said(&self.emulator), said(&other.emulator))
+            || differ(said(&self.profile), said(&other.profile))
+            || differ(self.core.as_ref(), other.core.as_ref())
+            || differ(program(self), program(other))
+            || differ(core(self), core(other))
     }
 }
 

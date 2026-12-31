@@ -28,6 +28,7 @@ use archivefs_core::confirmed_playback::{Confirmation, ConfirmedPlayback, Setup}
 use archivefs_core::save_continuity::play_history::{
     PlayHistory, held_snapshots, recovery_available, safety_outcome,
 };
+use archivefs_core::save_continuity::ran_with::Standing;
 use archivefs_core::save_continuity::session::{
     SaveChange, SaveTracking, SessionEnd, SessionJournal, SessionRecord, SessionState,
     read_recorded_sessions,
@@ -55,7 +56,7 @@ const SESSIONS_COUNTED: usize = 1000;
 const READ_AGAIN: Duration = Duration::from_secs(15);
 
 /// One game's plays.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Plays {
     pub last: i64,
     pub count: usize,
@@ -66,25 +67,55 @@ pub(super) struct Plays {
     /// The person's own word that the game worked: for what it is played
     /// with now, if there is one, else the newest.
     pub confirmed: Option<Confirmation>,
-    /// That word is about the emulator and core as they are now.
-    pub confirmed_now: bool,
+    /// How the emulator and core of that word compare with those of now.
+    pub standing: Standing,
     /// The newest finished play has its answer already.
     pub finished_answered: bool,
 }
 
+impl Default for Plays {
+    fn default() -> Self {
+        Self {
+            last: 0,
+            count: 0,
+            finished: None,
+            finished_with: None,
+            confirmed: None,
+            standing: Standing::Unknown,
+            finished_answered: false,
+        }
+    }
+}
+
 impl Plays {
     /// `given`: newest first. An answer stays whatever happens to the
-    /// emulator; it is only about "now" while the emulator copy and core the
-    /// game was last played with are still the ones that were confirmed.
-    /// Looks at files: for a worker only.
+    /// emulator. It is `Changed` only where a change was seen: in the
+    /// confirmed emulator or core, or to another one the game was last
+    /// played with. Looks at files: for a worker only.
     fn choose_confirmed(&mut self, given: &[Confirmation]) {
-        let current = given.iter().find(|one| {
-            self.finished_with
+        let last = self.finished_with.as_ref();
+        // Which emulator was played last is not on record.
+        let last_unknown = last.is_some_and(|last| {
+            last.ran_with
                 .as_ref()
-                .is_none_or(|last| last.same_emulator_and_core(&one.setup))
-                && one.setup.is_still_installed()
+                .is_none_or(|ran| ran.program.is_script())
         });
-        self.confirmed_now = current.is_some();
+        let of_what_is_played: Vec<(&Confirmation, Standing)> = given
+            .iter()
+            .filter(|one| last.is_none_or(|last| !last.differs_from(&one.setup)))
+            .map(|one| (one, one.setup.standing()))
+            .collect();
+        // One that still holds; else the newest, and what is known of it.
+        let current = of_what_is_played
+            .iter()
+            .find(|(_, standing)| *standing == Standing::Same)
+            .or(of_what_is_played.first());
+        self.standing = match current {
+            Some((_, Standing::Same)) if last_unknown => Standing::Unknown,
+            Some((_, standing)) => *standing,
+            None => Standing::Changed,
+        };
+        let current = current.map(|(one, _)| *one);
         self.finished_answered = given
             .iter()
             .any(|one| self.finished_with.as_ref() == Some(&one.setup));
@@ -115,6 +146,8 @@ pub(super) struct ShownSession {
     pub game_shown: bool,
     /// A snapshot taken for it is still kept.
     pub recovery_available: bool,
+    /// The person said it worked: how what it ran with compares with now.
+    pub confirmed: Option<Standing>,
 }
 
 impl std::ops::Deref for ShownSession {
@@ -404,6 +437,9 @@ fn load_with(root: &Path, library: Option<&Path>) -> Loaded {
             .map(|(record, game_shown)| ShownSession {
                 game_shown,
                 recovery_available: recovery_available(&record, &held),
+                confirmed: record
+                    .confirmed_working_unix
+                    .map(|_| Setup::from(&record.launch).standing()),
                 record,
             })
             .collect(),
@@ -984,6 +1020,8 @@ mod tests {
         state.confirm(&context, &id, true);
         let confirmed = settle(&mut state).confirmed.unwrap();
         assert_eq!(confirmed.setup.emulator, "SameBoy");
+        // Nothing was noted of what ran: that is no change.
+        assert_eq!(settle(&mut state).standing, Standing::Unknown);
         state.confirm(&context, &id, false);
         assert_eq!(settle(&mut state), launched, "the play itself stays");
         // One that cannot be written is said, not shown as kept.
@@ -1055,36 +1093,97 @@ mod tests {
         assert_eq!(plays().confirmed, None);
         keep_answer(&root, Some(&library), &first).unwrap();
         let now = plays();
-        assert!(now.confirmed_now && now.finished_answered);
+        assert!(now.standing == Standing::Same && now.finished_answered);
         assert_eq!(now.confirmed.unwrap().setup.core.as_deref(), Some("snes9x"));
 
         // The core is updated: still confirmed, but for the one before.
         std::fs::write(&core, "core 2, newer").unwrap();
         let now = plays();
-        assert!(now.confirmed.is_some() && !now.confirmed_now);
+        assert!(now.confirmed.is_some() && now.standing == Standing::Changed);
         // Played with it, and it worked too.
         let second = play();
         assert!(!plays().finished_answered);
         keep_answer(&root, Some(&library), &second).unwrap();
-        assert!(plays().confirmed_now);
+        assert_eq!(plays().standing, Standing::Same);
         // Back on the first core: that one was confirmed as well.
         std::fs::write(&core, "core 1").unwrap();
-        assert!(plays().confirmed_now);
+        assert_eq!(plays().standing, Standing::Same);
         std::fs::write(&core, "core 2, newer").unwrap();
 
         // Without any history the answers are still there.
         std::fs::remove_dir_all(root.join("sessions")).unwrap();
         let cleared = plays();
         assert_eq!((cleared.count, cleared.finished.as_deref()), (0, None));
-        assert!(cleared.confirmed_now);
+        assert_eq!(cleared.standing, Standing::Same);
         std::fs::write(&program, "\x7fELF 2, newer").unwrap();
         for _ in 0..2 {
             let now = plays();
-            assert!(!now.confirmed_now);
+            assert_eq!(now.standing, Standing::Changed);
             let setup = now.confirmed.unwrap().setup;
             take_back(&root, Some(&library), game, &setup).unwrap();
         }
         assert_eq!(plays().confirmed, None);
+    }
+
+    /// Owner, 2026-12-31: "Previously" only where a change was seen.
+    #[test]
+    fn it_worked_on_a_wrapper_launched_game_says_at_once_that_it_cannot_be_checked() {
+        use super::super::game_detail_blue::confirmed_label;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("save-continuity");
+        let library = dir.path().join("library.sqlite3");
+        let game = library_with_one_game(dir.path(), &library);
+        let wrapper = dir.path().join("mame");
+        std::fs::write(&wrapper, "#!/bin/sh\nexec /usr/games/mame \"$@\"\n").unwrap();
+        let journal = SessionJournal::open(&root, "dev").unwrap();
+        let asked = SessionGame {
+            title: "Game".into(),
+            library_id: Some(game),
+            ..Default::default()
+        };
+        let mut launch = SessionLaunch {
+            emulator: "mame".into(),
+            profile: "native".into(),
+            ..Default::default()
+        };
+        let process = archivefs_core::launch::process_log::StartedProcess {
+            sequence: 1,
+            pid: u32::MAX,
+            start_ticks: None,
+            executable: wrapper.clone(),
+            arguments: vec!["game".into()],
+            exit: None,
+            gate_token: None,
+        };
+        archivefs_core::save_continuity::ran_with::describe(
+            &mut launch,
+            &process,
+            None,
+            Some(i64::MAX),
+        );
+        let id = journal
+            .request(asked, launch, Vec::new())
+            .unwrap()
+            .session_id;
+        journal.mark_started(&id, 72, &Nothing).unwrap();
+        journal
+            .mark_ended(&id, ExitObservation::Code(0), None, &Nothing)
+            .unwrap();
+        let labels = || {
+            let loaded = load_with(&root, Some(&library));
+            assert_eq!(loaded.problem, None);
+            let plays = &loaded.plays[&game];
+            assert!(plays.confirmed.is_some());
+            let row = loaded.sessions[0].confirmed.unwrap();
+            (confirmed_label(plays.standing).0, confirmed_label(row).0)
+        };
+        keep_answer(&root, Some(&library), &id).unwrap();
+        let unchecked = "You confirmed it works (emulator version can't be checked)";
+        assert_eq!(labels(), (unchecked, unchecked));
+        std::fs::write(&wrapper, "#!/bin/sh\nexec /opt/mame \"$@\"\n").unwrap();
+        let before = "Previously confirmed working";
+        assert_eq!(labels(), (before, before));
+        assert_eq!(confirmed_label(Standing::Same).0, "You confirmed it works");
     }
 
     /// Taken back is taken back: no mark left in the history returns it.
