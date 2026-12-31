@@ -1356,7 +1356,21 @@ fn undo_of_an_interrupted_ring_run_takes_back_the_pictures_of_every_part_that_ra
                 .unwrap();
             }
         }
-        let games_before = lib.listing();
+        // The games only: the folder also holds the picture folders.
+        let games = |lib: &Ring| -> BTreeMap<String, String> {
+            std::fs::read_dir(&lib.folder)
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.path().is_file())
+                .map(|entry| {
+                    (
+                        entry.file_name().to_string_lossy().into_owned(),
+                        std::fs::read_to_string(entry.path()).unwrap(),
+                    )
+                })
+                .collect()
+        };
+        let games_before = games(&lib);
         let pictures_before = pictures(&lib);
         let mut previews = Vec::new();
         for (number, ring) in rings.iter().enumerate() {
@@ -1416,7 +1430,7 @@ fn undo_of_an_interrupted_ring_run_takes_back_the_pictures_of_every_part_that_ra
             &AtomicBool::new(false),
         );
         assert!(report.all_back, "stop {stop_after}: {}", report.words);
-        assert_eq!(lib.listing(), games_before, "stop {stop_after}: games");
+        assert_eq!(games(&lib), games_before, "stop {stop_after}: games");
         let all_parts: Vec<String> = follow::bulk_transactions(&journal, &all)
             .iter()
             .map(|transaction| transaction.transaction_id.clone())
