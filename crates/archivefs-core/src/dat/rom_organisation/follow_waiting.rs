@@ -49,6 +49,29 @@ impl Waiting {
         }
     }
 
+    /// The folder, game list or picture the reason names; `None` for the rest.
+    #[must_use]
+    pub fn place(&self) -> Option<&Path> {
+        match self {
+            Self::Folder(path) | Self::List(path) | Self::Artwork(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    /// The reason without the place it names (see [`Self::place`]): readable
+    /// alone, after a bullet, and starting in lower case like `words`.
+    #[must_use]
+    pub fn words_without_place(&self) -> String {
+        match self {
+            Self::Folder(_) => {
+                "your account may not change a folder these games are in; EmuWiz finishes the updates by itself once it may".into()
+            }
+            Self::List(_) => "a game list could not be read or changed".into(),
+            Self::Artwork(_) => "a picture or manual could not be renamed".into(),
+            other => other.words(),
+        }
+    }
+
     fn words(&self) -> String {
         match self {
             Self::EsDeOpen => {
@@ -418,6 +441,32 @@ mod tests {
 
     fn moves() -> BTreeMap<PathBuf, PathBuf> {
         BTreeMap::from([("/g/snes/a.zip".into(), "/g/snes/b.zip".into())])
+    }
+
+    #[test]
+    fn a_reason_can_be_read_without_its_place() {
+        let folder = PathBuf::from("/g/snes/secret");
+        for why in [
+            Waiting::Folder(folder.clone()),
+            Waiting::List(folder.clone()),
+            Waiting::Artwork(folder.clone()),
+        ] {
+            assert_eq!(why.place(), Some(folder.as_path()));
+            let words = why.words_without_place();
+            assert!(!words.contains("secret") && !words.contains('/'), "{words}");
+            assert!(
+                words.chars().next().is_some_and(char::is_lowercase),
+                "{words}"
+            );
+        }
+        for why in [
+            Waiting::EsDeOpen,
+            Waiting::RetroArchOpen,
+            Waiting::DriveAway,
+        ] {
+            assert_eq!(why.place(), None);
+            assert_eq!(why.words_without_place(), why.words());
+        }
     }
 
     #[test]
