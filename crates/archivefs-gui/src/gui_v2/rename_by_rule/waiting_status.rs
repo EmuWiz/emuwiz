@@ -84,13 +84,14 @@ fn is_current(one: &WaitingInSystem, just_made: &[String]) -> bool {
     just_made.iter().any(|id| one.renames.contains(id))
 }
 
-/// The line, and everything behind it. Whether "Finish them now" was pressed.
+/// The line, and everything behind it. Whether "Finish pending" was pressed.
 pub(super) fn show(ui: &mut egui::Ui, all: &Overview, just_made: &[String], busy: bool) -> bool {
     ui.add(egui::Label::new(line(all)).wrap());
     ui.label("The games themselves are renamed, and you can go on renaming.");
     let mut pressed = false;
     ui.add_enabled_ui(!busy, |ui| {
-        pressed = page_kit::secondary_button(ui, "Finish them now").clicked();
+        pressed = page_kit::secondary_button(ui, "Finish pending artwork and game list updates")
+            .clicked();
     });
     egui::CollapsingHeader::new("Details")
         .id_salt("rename-waiting-details")

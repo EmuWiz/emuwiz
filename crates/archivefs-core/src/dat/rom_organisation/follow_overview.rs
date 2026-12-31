@@ -269,6 +269,32 @@ mod tests {
     }
 
     #[test]
+    fn a_rename_of_several_systems_waits_in_those_and_in_no_other() {
+        let dir = tempfile::tempdir().unwrap();
+        rename(
+            dir.path(),
+            "1-1",
+            &[("zxs/A.tap", "zxs/B.tap"), ("gb/C.gb", "gb/D.gb")],
+        );
+        let found = read(dir.path());
+        assert!(found.meets([Path::new("/games/zxs/Z.tap")]));
+        assert!(found.meets([Path::new("/games/gb/Z.gb")]));
+        assert!(!found.meets([Path::new("/games/snes/Z.sfc")]));
+    }
+
+    /// Settled with files left as they are by rule: not waiting, in the way
+    /// of nothing.
+    #[test]
+    fn a_settled_rename_is_in_the_way_of_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        rename(dir.path(), "1-1", &[("zxs/A.tap", "zxs/B.tap")]);
+        assert!(read(dir.path()).meets([Path::new("/games/zxs/Z.tap")]));
+        let settled = super::super::follow_settled::file(dir.path(), "1-1", "settled");
+        std::fs::write(settled, "{}").unwrap();
+        assert_eq!(read(dir.path()), Overview::default());
+    }
+
+    #[test]
     fn the_system_folder_is_found_wherever_the_library_starts() {
         let at = |file: &str, root: &str| {
             let folder = system_folder(Path::new(file), Path::new(root));

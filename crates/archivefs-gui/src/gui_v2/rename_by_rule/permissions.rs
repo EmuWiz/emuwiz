@@ -28,9 +28,8 @@ pub(super) struct PermissionCheck {
     looking: Option<Receiver<Overview>>,
     /// The artwork and game list updates still waiting, by system.
     pub waiting: Overview,
-    /// The systems a running "Finish them now" works on. `None` until its worker has looked: then it is
-    /// treated as holding everything, briefly.
-    finishing_places: std::sync::Arc<std::sync::Mutex<Option<Overview>>>,
+    /// The systems a running "Finish pending" works on.
+    finishing_places: std::sync::Arc<std::sync::Mutex<Overview>>,
     looked: Option<std::time::Instant>,
     /// The day EmuWiz last read RomM's list, when it ever did.
     pub romm_read_on: Option<String>,
@@ -76,12 +75,11 @@ impl PermissionCheck {
         self.finishing.is_some()
     }
 
-    /// A "Finish them now" that never ends, working on `places` (`None`: its
-    /// worker has not looked yet). The returned sender keeps it running.
+    /// A "Finish pending" that never ends, working on `places`. The returned sender keeps it running.
     #[cfg(test)]
     pub(super) fn pretend_finishing(
         &mut self,
-        places: Option<Overview>,
+        places: Overview,
     ) -> std::sync::mpsc::Sender<(Option<String>, Overview)> {
         let (sender, receiver) = channel();
         self.finishing = Some(receiver);
@@ -92,7 +90,7 @@ impl PermissionCheck {
         sender
     }
 
-    /// Whether a running "Finish them now" works in a system any of `files`
+    /// Whether a running "Finish pending" works in a system any of `files`
     /// is in: only then may their rename not start. What merely waits holds
     /// nothing, and one system never holds the renaming of another.
     pub fn holds(&self, files: &BTreeSet<PathBuf>) -> bool {
@@ -103,9 +101,7 @@ impl PermissionCheck {
             .finishing_places
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        places
-            .as_ref()
-            .is_none_or(|places| places.meets(files.iter().map(PathBuf::as_path)))
+        places.meets(files.iter().map(PathBuf::as_path))
     }
 
     /// Asks a worker what still waits; the answer is taken by
@@ -200,7 +196,7 @@ impl RuleState {
         Some(finish_words(result, &self.permissions.waiting))
     }
 
-    /// "Finish them now": the same catch-up
+    /// "Finish pending": the same catch-up
     /// EmuWiz runs at start-up, from the page.
     pub(super) fn start_finish_pending(&mut self) {
         let Ok((_, journal, _)) = self.locations() else {
@@ -211,14 +207,15 @@ impl RuleState {
         // The person asked: whatever failed before is tried again now.
         follow_waiting::forget_failures(&journal);
         let places = self.permissions.finishing_places.clone();
+        // What the page shows waiting, until the worker has looked itself.
         *places
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self.permissions.waiting.clone();
         std::thread::spawn(move || {
             *places
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(follow_overview::read(&journal));
+                follow_overview::read(&journal);
             let line = follow::finish_follows(home.as_deref(), &journal, None);
             // Still waiting after this try: not repeated by itself until
             // what it depended on changes (the button tries again).
@@ -231,7 +228,7 @@ impl RuleState {
     }
 }
 
-/// What to say when "Finish them now" ended. It says "Finished" only when
+/// What to say when "Finish pending" ended. It says "Finished" only when
 /// nothing is left waiting; what is left is on the line below this message,
 /// and what happened is among the message's details.
 pub(super) fn finish_words(line: Option<String>, left: &Overview) -> String {
@@ -415,18 +412,22 @@ mod hold_tests {
             ..Default::default()
         };
         assert!(!check.holds(&zxs), "what only waits holds nothing");
-        let _running = check.pretend_finishing(Some(spectrum()));
+        let _running = check.pretend_finishing(spectrum());
         assert!(check.holds(&zxs));
         assert!(!check.holds(&gb), "an unrelated system is free");
         assert!(check.holds(&zxs.union(&gb).cloned().collect()));
-        let _second = check.pretend_finishing(Some(Overview::default()));
+        let _second = check.pretend_finishing(Overview::default());
         assert!(!check.holds(&zxs), "nothing waits, nothing to hold");
     }
 
     #[test]
-    fn a_finish_that_has_not_looked_yet_holds_everything() {
+    fn a_rename_of_no_known_system_holds_nothing_else() {
+        let mut unknown = waiting_status::tests::waiting("", 0);
+        (unknown.folder, unknown.system) = (None, None);
         let mut check = PermissionCheck::default();
-        let _first = check.pretend_finishing(None);
-        assert!(check.holds(&files(&["/games/gb/A.gb"])));
+        let _running = check.pretend_finishing(Overview {
+            waiting: vec![unknown],
+        });
+        assert!(!check.holds(&files(&["/games/gb/A.gb"])));
     }
 }

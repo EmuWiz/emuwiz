@@ -1406,7 +1406,7 @@ impl RuleState {
                 return;
             }
         };
-        // A "Finish them now" that works in the same systems is still
+        // A "Finish pending" that works in the same systems is still
         // running: wait for it. One working on other systems never holds this.
         let files = permissions::files_of(self);
         if self.permissions.holds(&files) {
@@ -2712,7 +2712,7 @@ pub(super) struct CardActions {
     pub apply: bool,
     pub undo: bool,
     pub rechoose: bool,
-    /// "Finish them now": the waiting artwork and game list updates.
+    /// "Finish pending artwork and game list updates".
     pub finish_pending: bool,
     /// Read RomM's list again before renaming.
     pub refresh_romm: bool,
