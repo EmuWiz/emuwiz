@@ -720,8 +720,9 @@ pub struct ExtraCopy {
 }
 
 impl RuleRow {
-    /// The extra copy this row is, when it is one (proved when it was
-    /// previewed); the kept file is the one that has the wanted name.
+    /// The extra copy this row is, when it is one: the kept file is the one
+    /// that has the wanted name, and both files are compared again now. READS
+    /// FILES: call it on a worker, never while a page draws.
     pub fn extra_copy(&self) -> Option<ExtraCopy> {
         if self.refusal != Some(super::game_rename::RefusalKind::ExtraCopy) {
             return None;
@@ -746,7 +747,10 @@ impl RuleRow {
     }
 }
 
-/// Every extra copy among the rows, in row order.
+/// Every extra copy among the rows, in row order. READS FILES: each row's two
+/// files are compared byte for byte again, so call it on a worker, never while
+/// a page draws. To only count the extra copies, count the rows whose
+/// `refusal` is `RefusalKind::ExtraCopy`: that reads nothing.
 pub fn extra_copies<'a>(rows: impl IntoIterator<Item = &'a RuleRow>) -> Vec<ExtraCopy> {
     rows.into_iter().filter_map(RuleRow::extra_copy).collect()
 }
