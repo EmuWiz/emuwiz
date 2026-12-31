@@ -83,9 +83,12 @@ pub fn disc_in_archive(archive: &Path) -> Result<DiscInArchive, String> {
 /// without reading remote storage (or at all): nothing is opened then, because
 /// looking inside would download it.
 pub fn local_disc_in_archive(archive: &Path) -> Option<DiscInArchive> {
-    let trusted = crate::scan_links::library_link_roots(archive);
-    if crate::safe_read::library_link_cause(archive, &trusted).is_some() {
-        return None;
+    let is_link = std::fs::symlink_metadata(archive).is_ok_and(|m| m.file_type().is_symlink());
+    if is_link {
+        let trusted = crate::scan_links::library_link_roots(archive);
+        if crate::safe_read::library_link_cause(archive, &trusted).is_some() {
+            return None;
+        }
     }
     disc_in_archive(archive).ok()
 }
