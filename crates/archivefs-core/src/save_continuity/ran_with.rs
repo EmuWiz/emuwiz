@@ -6,8 +6,10 @@
 //! rather than a guess. A wrapper script is kept as itself: a change of the
 //! script is seen, but not a change of the program it hands over to.
 //!
-//! A build is a Flatpak's deployed commit or the SHA-256 of the program file,
-//! so a copy or a new file date is no change and an update is one.
+//! A build is a Flatpak's deployed commit or a fingerprint of the program
+//! file, so a copy or a new file date is no change and an update is one. What
+//! version a file's name states is shown, but decides nothing: names stay
+//! when the file behind them is replaced.
 
 use std::collections::HashMap;
 use std::os::unix::fs::MetadataExt;
@@ -21,9 +23,16 @@ use crate::launch::version_probe::{hash_regular_file, hex};
 
 use super::session::SessionLaunch;
 
-/// Larger programs are not read for this.
-const MAX_PROGRAM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const MAX_METAINFO_BYTES: u64 = 4 * 1024 * 1024;
+/// Up to this size a file is read whole.
+const WHOLE_BYTES: u64 = 8 * 1024 * 1024;
+/// Of a larger one: its start (an ELF's build id; in an AppImage where the
+/// packed files begin, with the time they were packed), its end (the table of
+/// all packed files) and pieces evenly spread between the two.
+const START_BYTES: u64 = 2 * 1024 * 1024;
+const END_BYTES: u64 = 1024 * 1024;
+const PIECE_BYTES: u64 = 64 * 1024;
+const PIECES: u64 = 16;
 
 /// Programs that start another one: their own build says nothing about it.
 const LAUNCHERS: [&str; 20] = [
@@ -77,13 +86,13 @@ impl Program {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CoreBuild {
     pub path: PathBuf,
-    pub sha256: String,
+    pub build: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RanWith {
     pub program: Program,
-    /// The Flatpak's commit, or the SHA-256 of the program file or script.
+    /// The Flatpak's commit, or the fingerprint of the program file or script.
     pub build: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -104,23 +113,22 @@ pub enum Standing {
 }
 
 impl RanWith {
-    /// How the emulator and core that are there now compare with these. A
-    /// Flatpak is its commit; a program file that is another one but is named
-    /// as the same version is no change. `Unknown` also for what cannot be
-    /// looked at now (a drive that is not connected, for example).
+    /// How the emulator and core that are there now compare with these.
+    /// `Unknown` also for what cannot be looked at now (a drive that is not
+    /// connected, for example).
     pub fn standing(&self) -> Standing {
-        let Some((build, version)) = look_at(&self.program) else {
-            return Standing::Unknown;
-        };
-        let same_name = matches!(self.program, Program::File { .. })
-            && version.is_some()
-            && version == self.version;
-        if build != self.build && !same_name {
-            return Standing::Changed;
+        match build_of(&self.program) {
+            None => return Standing::Unknown,
+            Some(now) if now != self.build => return Standing::Changed,
+            Some(_) => {}
         }
-        match self.core.as_ref().map(|core| (hash_of(&core.path), core)) {
+        match self
+            .core
+            .as_ref()
+            .map(|core| (fingerprint_of(&core.path), core))
+        {
             Some((None, _)) => return Standing::Unknown,
-            Some((Some(now), core)) if now != core.sha256 => return Standing::Changed,
+            Some((Some(now), core)) if now != core.build => return Standing::Changed,
             _ => {}
         }
         // The script is as it was; the program behind it may not be.
@@ -184,9 +192,10 @@ pub fn describe(
     let Some(program) = program else {
         return;
     };
-    let Some((build, version)) = look_at(&program) else {
+    let Some(build) = build_of(&program) else {
         return;
     };
+    let version = version_of(&program);
     // Asked after the read, so that a change during it is seen too.
     if !unchanged_since(started_unix, &places_of(&program)) {
         return;
@@ -194,9 +203,9 @@ pub fn describe(
     launch.emulator_version = version.clone();
     let core = core
         .filter(|path| path.is_absolute())
-        .and_then(|path| Some((hash_of(&path)?, path)))
+        .and_then(|path| Some((fingerprint_of(&path)?, path)))
         .filter(|(_, path)| unchanged_since(started_unix, std::slice::from_ref(path)))
-        .map(|(sha256, path)| CoreBuild { path, sha256 });
+        .map(|(build, path)| CoreBuild { path, build });
     // RetroArch without a known core is only half of what was played with. A
     // script never vouches for the emulator, so there it takes nothing away.
     if is_retroarch && core.is_none() && !program.is_script() {
@@ -323,22 +332,28 @@ fn flatpak_app_in(
         .map(|app| Program::Flatpak { app })
 }
 
-/// The build that is there now, and its version when it states one.
-fn look_at(program: &Program) -> Option<(String, Option<String>)> {
+/// The build that is there now.
+fn build_of(program: &Program) -> Option<String> {
     match program {
-        Program::Script { path } => Some((hash_of(path)?, None)),
-        Program::File { path } => {
-            let real = std::fs::canonicalize(path).ok()?;
-            let version = [real.as_path(), path.as_path()]
-                .iter()
-                .find_map(|path| path.file_name()?.to_str().and_then(version_in_name));
-            Some((hash_of(path)?, version))
-        }
+        Program::File { path } | Program::Script { path } => fingerprint_of(path),
         Program::Flatpak { app } => {
             let commit = std::fs::read_link(app.join("current/active")).ok()?;
-            let commit = commit.file_name()?.to_str()?.to_owned();
-            Some((commit, flatpak_version(app)))
+            Some(commit.file_name()?.to_str()?.to_owned())
         }
+    }
+}
+
+/// The version it states, for the person to read.
+fn version_of(program: &Program) -> Option<String> {
+    match program {
+        Program::Script { .. } => None,
+        Program::File { path } => {
+            let real = std::fs::canonicalize(path).ok()?;
+            [real.as_path(), path.as_path()]
+                .iter()
+                .find_map(|path| path.file_name()?.to_str().and_then(version_in_name))
+        }
+        Program::Flatpak { app } => flatpak_version(app),
     }
 }
 
@@ -373,37 +388,73 @@ fn flatpak_version(app: &Path) -> Option<String> {
     (!version.is_empty() && version.len() <= 64).then(|| version.to_owned())
 }
 
-/// A file as it was when it was read: size, time and place on the disk.
+/// A file as it was when it was read: size, last change as the system itself
+/// keeps it (ctime: also set when the date is put back), place on the disk.
 type Stamp = (u64, i64, i64, u64, u64);
 
-/// The SHA-256 of a file. Read once for as long as it is unchanged.
-fn hash_of(path: &Path) -> Option<String> {
+/// What tells one build of a file from another. Read once for as long as the
+/// file is unchanged, and never more than about 8 MiB of it: an emulator can
+/// be hundreds of megabytes and has just been started. It recognises updates;
+/// it is no proof that two files are the same to the last byte.
+fn fingerprint_of(path: &Path) -> Option<String> {
     static KNOWN: Mutex<Option<HashMap<PathBuf, (Stamp, String)>>> = Mutex::new(None);
     let real = std::fs::canonicalize(path).ok()?;
     let metadata = std::fs::metadata(&real).ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_PROGRAM_BYTES {
+    if !metadata.is_file() {
         return None;
     }
     let stamp = (
         metadata.len(),
-        metadata.mtime(),
-        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
         metadata.ino(),
         metadata.dev(),
     );
     if let Ok(known) = KNOWN.lock()
-        && let Some((then, sha256)) = known.as_ref().and_then(|known| known.get(&real))
+        && let Some((then, fingerprint)) = known.as_ref().and_then(|known| known.get(&real))
         && *then == stamp
     {
-        return Some(sha256.clone());
+        return Some(fingerprint.clone());
     }
-    let sha256 = hex(&hash_regular_file(&real).ok()?);
+    let read = if metadata.len() <= WHOLE_BYTES {
+        hash_regular_file(&real)
+    } else {
+        hash_pieces(&real, metadata.len())
+    };
+    let fingerprint = hex(&read.ok()?);
     if let Ok(mut known) = KNOWN.lock() {
         known
             .get_or_insert_default()
-            .insert(real, (stamp, sha256.clone()));
+            .insert(real, (stamp, fingerprint.clone()));
     }
-    Some(sha256)
+    Some(fingerprint)
+}
+
+/// SHA-256 of a large file's size, start, spread pieces and end.
+fn hash_pieces(path: &Path, size: u64) -> std::io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::{FileExt, OpenOptionsExt};
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let mut hash = Sha256::new();
+    hash.update(size.to_le_bytes());
+    let between = size - START_BYTES - END_BYTES - PIECE_BYTES;
+    let pieces = (0..PIECES).map(|n| {
+        let at = START_BYTES + between / (PIECES - 1) * n;
+        (at, PIECE_BYTES)
+    });
+    let mut buffer = Vec::new();
+    for (at, length) in std::iter::once((0, START_BYTES))
+        .chain(pieces)
+        .chain([(size - END_BYTES, END_BYTES)])
+    {
+        buffer.resize(length as usize, 0);
+        file.read_exact_at(&mut buffer, at)?;
+        hash.update(&buffer);
+    }
+    Ok(hash.finalize().into())
 }
 
 #[cfg(test)]
@@ -464,6 +515,42 @@ mod tests {
         assert_eq!(ran.standing(), Standing::Unknown);
     }
 
+    /// Owner, 2026-12-31: another AppImage under the same name is a change,
+    /// and a large one is not read whole to see that.
+    #[test]
+    fn a_replaced_appimage_is_a_change_whatever_version_its_name_states() {
+        use std::os::unix::fs::FileExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("Emu-1.2-x86_64.AppImage");
+        let size = 40 * 1024 * 1024;
+        let make = || {
+            std::fs::write(&program, "\x7fELF").unwrap();
+            let file = std::fs::File::options().write(true).open(&program).unwrap();
+            file.set_len(size).unwrap();
+            file
+        };
+        make();
+        let mut launch = SessionLaunch {
+            emulator: "Emu".into(),
+            profile: "native".into(),
+            ..Default::default()
+        };
+        describe(&mut launch, &process(&program, &[]), None, Some(i64::MAX));
+        assert_eq!(launch.emulator_version.as_deref(), Some("1.2"));
+        let ran = launch.ran_with.unwrap();
+        make();
+        assert_eq!(ran.standing(), Standing::Same, "the same file put again");
+        // Where a new build shows: its start, a piece between, its end.
+        for at in [1024 * 1024, START_BYTES, size - 1] {
+            make().write_all_at(b"x", at).unwrap();
+            assert_eq!(ran.standing(), Standing::Changed, "{at}");
+        }
+        make().set_len(size + 1).unwrap();
+        assert_eq!(ran.standing(), Standing::Changed);
+        make();
+        assert_eq!(ran.standing(), Standing::Same);
+    }
+
     #[test]
     fn a_launcher_or_an_unknown_core_gives_no_build() {
         let dir = tempfile::tempdir().unwrap();
@@ -509,7 +596,7 @@ mod tests {
         let ran = launch.ran_with.unwrap();
         let path = program.clone();
         assert_eq!(ran.program, Program::Script { path });
-        assert_eq!(ran.build, hash_of(&program).unwrap());
+        assert_eq!(ran.build, fingerprint_of(&program).unwrap());
         assert_eq!(ran.standing(), Standing::Unknown);
         std::fs::write(&core, "core two, newer").unwrap();
         assert_eq!(ran.standing(), Standing::Changed, "its core can be seen");
@@ -582,7 +669,8 @@ mod tests {
             flatpak_app_in(std::slice::from_ref(&installation), arguments, None)
         };
         let program = find(&["run", "--filesystem=/g:ro", "org.example.Emu", "/g"]).unwrap();
-        let (build, version) = look_at(&program).unwrap();
+        let build = build_of(&program).unwrap();
+        let version = version_of(&program);
         assert_eq!((build.as_str(), version.as_deref()), ("aaa", Some("1.2")));
         // The small script Flatpak itself makes to start it is that Flatpak.
         let bin = app.join("x86_64/stable/aaa/export/bin");
