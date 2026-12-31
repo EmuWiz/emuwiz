@@ -1239,7 +1239,6 @@ impl RuleState {
             || self.resume.busy()
             || self.undoing.is_some()
             || self.rechecking.is_some()
-            || self.permissions.busy()
             || self.titles.busy()
             || self.check_games.busy()
     }
@@ -1252,7 +1251,6 @@ impl RuleState {
             || self.resume.busy()
             || self.undoing.is_some()
             || self.rechecking.is_some()
-            || self.permissions.busy()
             || self.titles.busy()
     }
 
@@ -1383,6 +1381,15 @@ impl RuleState {
                 return;
             }
         };
+        // A "Finish pending" that works on games in the same folders is still
+        // running: wait for it. One working on other systems never holds this.
+        let folders = permissions::destination_folders(self);
+        if self.permissions.holds(&folders) {
+            self.message = Some(
+                "The artwork and game lists of an earlier rename in these folders are still being finished. Try again in a moment. Nothing was changed.".into(),
+            );
+            return;
+        }
         if self.previewed_at.is_none_or(|at| {
             at.elapsed() > archivefs_core::dat::rom_organisation::game_rename::APPROVAL_LIFETIME
         }) {

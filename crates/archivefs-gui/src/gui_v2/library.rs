@@ -84,6 +84,9 @@ pub(super) struct LibraryBreakdown {
     pub(super) grouped: usize,
     /// Hidden by the chosen system, search or other filters.
     pub(super) filtered: usize,
+    /// Second copies of a file that has its own card (the same recorded
+    /// SHA-1 and size): listed on that card, not hidden by a filter.
+    pub(super) copies: usize,
     /// Games whose files were gone at the last scan, hidden until asked for.
     pub(super) missing_hidden: usize,
     /// Storage not looked at yet: missing and unreachable are not known.
@@ -104,6 +107,7 @@ impl LibraryBreakdown {
         self.shown
             + self.grouped
             + self.filtered
+            + self.copies
             + self.missing_hidden
             + self.older_versions
             + self.removed_locations
@@ -142,11 +146,14 @@ impl Library {
         };
         let before_grouping = before_grouping.min(games - missing_hidden);
         let shown = shown.min(before_grouping);
+        let hidden = games - missing_hidden - before_grouping;
+        let copies = self.copy_of.len().min(hidden);
         LibraryBreakdown {
             records: games + self.historical.len() + self.retired.len(),
             shown,
             grouped: before_grouping - shown,
-            filtered: games - missing_hidden - before_grouping,
+            filtered: hidden - copies,
+            copies,
             missing_hidden,
             older_versions: self.historical.len(),
             removed_locations: self.retired.len(),
@@ -2195,6 +2202,13 @@ mod tests {
         assert_eq!(hidden.grouped, 1);
         assert_eq!(hidden.shown, 4);
         assert_eq!(hidden.accounted(), hidden.records);
+        // Two of the three hidden are second copies of a file with its own card.
+        library.copy_of.insert(2, 1);
+        library.copy_of.insert(3, 1);
+        let with_copies = library.breakdown(5, 4, false);
+        assert_eq!((with_copies.copies, with_copies.filtered), (2, 1));
+        assert_eq!(with_copies.accounted(), with_copies.records);
+        library.copy_of.clear();
         // Showing missing games: nothing is hidden for that reason.
         let listed = library.breakdown(10, 10, true);
         assert_eq!(

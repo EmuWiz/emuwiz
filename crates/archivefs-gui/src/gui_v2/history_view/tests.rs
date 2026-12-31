@@ -1518,7 +1518,7 @@ fn a_partly_undone_or_stopped_bulk_rename_says_what_is_back() {
     assert_eq!(bulk.undo, UndoStatus::Available);
     assert_eq!(bulk.transaction_id, "a", "Undo opens a step still renamed");
     assert!(
-        bulk.summary.contains("stopped after 3 of 4 steps"),
+        bulk.summary.contains("stopped after 2 of 4 parts"),
         "{}",
         bulk.summary
     );

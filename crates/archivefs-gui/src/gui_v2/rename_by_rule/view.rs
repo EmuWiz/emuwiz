@@ -339,7 +339,7 @@ fn progress_and_result(
             ui.label(egui::RichText::new(words).size(page_kit::BODY));
         }
         if state.apply_cancel_requested() {
-            ui.label("Stopping after this part.");
+            ui.label(stopping_words(state.apply_step()));
         } else if page_kit::secondary_button(ui, "Stop after this part")
             .on_hover_text("Games already renamed keep their new names until you Undo.")
             .clicked()
@@ -355,6 +355,20 @@ fn progress_and_result(
             state.cancel_preview();
         }
     }
+}
+
+/// What the page says once Stop was pressed: the stop takes effect at the end
+/// of the part being renamed, not at once, and nothing already done is undone.
+pub(super) fn stopping_words(step: Option<(usize, usize)>) -> String {
+    let when = match step {
+        Some((step, steps)) if steps > 1 && step > 0 => {
+            format!("It stops at the end of part {step} of {steps}")
+        }
+        _ => "It stops at the end of the part being renamed".to_string(),
+    };
+    format!(
+        "Stop asked. {when}, not at once. Games already renamed keep their new names until you Undo."
+    )
 }
 
 /// How many rows a filter lists, whatever the system filter says.
@@ -2495,5 +2509,22 @@ mod empty_rule_and_bulk_names_tests {
         assert!(words.contains(", renamed at "), "{words}");
         let one = state.describe_rename(&[a]);
         assert!(one.starts_with("1 game on "), "{one}");
+    }
+}
+
+#[cfg(test)]
+mod stop_words_tests {
+    use super::stopping_words;
+
+    #[test]
+    fn stop_says_when_it_takes_effect_and_that_done_games_stay_renamed() {
+        assert_eq!(
+            stopping_words(Some((3, 9))),
+            "Stop asked. It stops at the end of part 3 of 9, not at once. Games already renamed keep their new names until you Undo."
+        );
+        let early = stopping_words(Some((0, 9)));
+        assert!(early.contains("end of the part being renamed"), "{early}");
+        assert!(stopping_words(None).contains("not at once"));
+        assert!(stopping_words(Some((1, 1))).contains("end of the part being renamed"));
     }
 }

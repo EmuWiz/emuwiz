@@ -944,6 +944,7 @@ impl App {
                         };
                         row(ui, "Games and archives shown now", b.shown, "The list on the Games page right now.");
                         row(ui, "Versions, updates and DLC shown under one game", b.grouped, "One per Game shows a single row for several versions of a game. Turn it off in View to list every file. Wii U updates and DLC are shown on their game's page.");
+                        row(ui, "Identical copies shown on one card", b.copies, "The same file recorded twice (same size and SHA-1): one card stands for both. Nothing was removed.");
                         row(ui, "Hidden by your system, search or filters", b.filtered, "Choose All systems and clear the search to list them.");
                         if b.storage_pending {
                             ui.label("Missing games, hidden").on_hover_text("Known once your storage has been looked at.");

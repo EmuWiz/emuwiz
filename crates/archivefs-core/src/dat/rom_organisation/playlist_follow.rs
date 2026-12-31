@@ -1152,6 +1152,11 @@ pub fn pending_follow_count(journal_dir: &Path) -> usize {
     pending_follows(journal_dir).len()
 }
 
+/// The ids of the renames whose artwork or lists still wait.
+pub fn pending_follow_ids(journal_dir: &Path) -> Vec<String> {
+    pending_follows(journal_dir)
+}
+
 pub(super) fn pending_follows(journal_dir: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(record_folder(journal_dir)) else {
         return Vec::new();
