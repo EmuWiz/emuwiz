@@ -142,6 +142,10 @@ pub fn plan_access(mode: DiscPlayMode, ratarmount_installed: bool) -> AccessPlan
 /// Makes the disc openable by the chosen method, falling back from Mount to
 /// unpacking (with the reason) when the mount cannot be made. `note` is told
 /// any reason a method other than the chosen one was used.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one call per play, each argument a distinct callback or setting"
+)]
 pub fn stage_disc_archive_with(
     archive: &Path,
     folder: &Path,
@@ -150,6 +154,7 @@ pub fn stage_disc_archive_with(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64, u64),
     note: &mut dyn FnMut(&str),
+    head_check: Option<HeadCheck>,
 ) -> Result<StagedCartridge, String> {
     let plan = plan_access(mode, crate::archive_mount_stage::ratarmount_installed());
     if let Some(reason) = &plan.note {
@@ -164,7 +169,7 @@ pub fn stage_disc_archive_with(
             )),
         }
     }
-    stage_disc_archive_for_play(archive, folder, settings, cancel, progress)
+    stage_disc_archive_checked(archive, folder, settings, cancel, progress, head_check)
 }
 
 /// The disc image served in place by Ratarmount, read-only. The archive is
@@ -219,6 +224,56 @@ pub fn stage_disc_archive_for_play(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<StagedCartridge, String> {
+    stage_disc_archive_checked(archive, folder, settings, cancel, progress, None)
+}
+
+/// A look at the first bytes of the disc image while it unpacks: `Err` is the
+/// plain reason the image is not the kind of disc the emulator plays.
+pub type HeadCheck = fn(&[u8]) -> Result<(), String>;
+
+/// How many bytes at the start of the image the check is given.
+pub const HEAD_BYTES: usize = 0x40;
+
+/// The first bytes of a GameCube or Wii disc image: a raw disc (its magic
+/// words at 0x18 and 0x1C) or one of the container formats Dolphin reads.
+/// Judged on the head alone, so a file that is not a disc is refused after
+/// the first chunk and not after unpacking all of it.
+pub fn nintendo_disc_head_ok(head: &[u8]) -> Result<(), String> {
+    const WII: [u8; 4] = [0x5D, 0x1C, 0x9E, 0xA3];
+    const GAMECUBE: [u8; 4] = [0xC2, 0x33, 0x9F, 0x3D];
+    const CONTAINERS: [&[u8; 4]; 7] = [
+        b"RVZ\x01",
+        b"WIA\x01",
+        b"WBFS",
+        b"CISO",
+        &[0x01, 0xC0, 0x0B, 0xB1],
+        &[0xB1, 0x0B, 0xC0, 0x01],
+        &[0xA2, 0x37, 0x05, 0xFE],
+    ];
+    if head.len() < 0x20 {
+        return Err(NOT_A_NINTENDO_DISC.into());
+    }
+    let magic = &head[..4];
+    let raw = head[0x18..0x1C] == WII || head[0x1C..0x20] == GAMECUBE;
+    let container = CONTAINERS.iter().any(|known| magic == known.as_slice())
+        || magic == [0xFE, 0x05, 0x37, 0xA2];
+    if raw || container {
+        Ok(())
+    } else {
+        Err(NOT_A_NINTENDO_DISC.into())
+    }
+}
+
+const NOT_A_NINTENDO_DISC: &str = "the disc image in this archive does not start like a GameCube or Wii disc, so it was not unpacked any further. Nothing was started and your archive was not changed.";
+
+fn stage_disc_archive_checked(
+    archive: &Path,
+    folder: &Path,
+    settings: &DiscPlaySettings,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64, u64),
+    head_check: Option<HeadCheck>,
+) -> Result<StagedCartridge, String> {
     if cancel.load(std::sync::atomic::Ordering::Relaxed) {
         return Err("cancelled".into());
     }
@@ -261,6 +316,8 @@ pub fn stage_disc_archive_for_play(
         disagrees_with_catalogue: false,
     };
     let cache = dir.path().join("unpacking");
+    let refused: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+    let checked = std::cell::Cell::new(head_check.is_none());
     let staged = stage_member(
         &StageRequest {
             archive,
@@ -272,10 +329,29 @@ pub fn stage_disc_archive_for_play(
             max_cache_bytes: limit,
         },
         cancel,
-        &mut |done, total| progress(done, total.unwrap_or(disc.size)),
+        &mut |done, total| {
+            // The first chunk is in the private file: look at its head once,
+            // and stop at once when it is not a disc.
+            if !checked.get()
+                && done >= HEAD_BYTES as u64
+                && let Some(check) = head_check
+            {
+                checked.set(true);
+                if let Some(head) = read_unpacking_head(&cache)
+                    && let Err(why) = check(&head)
+                {
+                    *refused.borrow_mut() = Some(why);
+                    cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            progress(done, total.unwrap_or(disc.size));
+        },
     )
     .map_err(|error| match error {
-        StageError::Cancelled => "cancelled".to_string(),
+        StageError::Cancelled => refused
+            .borrow_mut()
+            .take()
+            .unwrap_or_else(|| "cancelled".to_string()),
         other => other.explain(),
     })?;
     let target = dir.path().join(
@@ -288,6 +364,26 @@ pub fn stage_disc_archive_for_play(
         .and_then(|()| std::fs::remove_dir_all(&cache))
         .map_err(|error| error.to_string())?;
     Ok(StagedCartridge::copied(dir, target))
+}
+
+/// The first bytes of the file being unpacked into `cache`.
+fn read_unpacking_head(cache: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let entry = std::fs::read_dir(cache.join("tmp"))
+        .ok()?
+        .filter_map(Result::ok)
+        .find(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))?;
+    let mut head = vec![0_u8; HEAD_BYTES];
+    let mut file = std::fs::File::open(entry.path()).ok()?;
+    let mut filled = 0;
+    while filled < head.len() {
+        match file.read(&mut head[filled..]) {
+            Ok(0) | Err(_) => break,
+            Ok(count) => filled += count,
+        }
+    }
+    head.truncate(filled);
+    Some(head)
 }
 
 /// Removes copies a crash left: their EmuWiz is gone and no process has a
@@ -452,6 +548,59 @@ mod tests {
                 .unwrap_err()
                 .contains("no disc image")
         );
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_disc_is_refused_after_its_first_chunk() {
+        let temp = tempfile::tempdir().unwrap();
+        let play = temp.path().join("play");
+        std::fs::create_dir(&play).unwrap();
+        let total = 24 * 1024 * 1024;
+        let one = archive(temp.path(), &[("Game.iso", total)]);
+        let mut last_done = 0_u64;
+        let error = stage_disc_archive_checked(
+            &one,
+            &play,
+            &settings(1),
+            &AtomicBool::new(false),
+            &mut |done, _| last_done = done,
+            Some(nintendo_disc_head_ok),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("does not start like a GameCube or Wii disc"),
+            "{error}"
+        );
+        assert!(last_done < total as u64, "unpacked {last_done} of {total}");
+        assert_eq!(std::fs::read_dir(&play).unwrap().count(), 0);
+        // Without the check the same file is unpacked in full.
+        let staged = stage_disc_archive_checked(
+            &one,
+            &play,
+            &settings(1),
+            &AtomicBool::new(false),
+            &mut |_, _| {},
+            None,
+        )
+        .unwrap();
+        assert!(staged.path().is_file());
+    }
+
+    #[test]
+    fn the_head_of_a_gamecube_or_wii_disc_or_container_passes() {
+        let mut gamecube = vec![0_u8; 0x40];
+        gamecube[0x1C..0x20].copy_from_slice(&[0xC2, 0x33, 0x9F, 0x3D]);
+        let mut wii = vec![0_u8; 0x40];
+        wii[0x18..0x1C].copy_from_slice(&[0x5D, 0x1C, 0x9E, 0xA3]);
+        let mut rvz = vec![0_u8; 0x40];
+        rvz[..4].copy_from_slice(b"RVZ\x01");
+        let mut wbfs = vec![0_u8; 0x40];
+        wbfs[..4].copy_from_slice(b"WBFS");
+        for head in [&gamecube, &wii, &rvz, &wbfs] {
+            assert!(nintendo_disc_head_ok(head).is_ok());
+        }
+        assert!(nintendo_disc_head_ok(&[0_u8; 0x40]).is_err());
+        assert!(nintendo_disc_head_ok(b"short").is_err());
     }
 
     #[test]
