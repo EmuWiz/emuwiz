@@ -5861,8 +5861,15 @@ pub(crate) fn archive_kind_in_root(path: &Path, source_root: &Path) -> Option<Ar
     // A folder that names a *different* platform is a positive refusal, not
     // merely an absence of support: a `.gen` inside a ScummVM game directory
     // is a resource file, whatever its extension suggests.
-    let contradicted = detect_platform_from_folder_alias_with_match(path, source_root)
-        .is_some_and(|(platform, _)| platform != "MegaDrive");
+    //
+    // A folder that names a system EmuWiz knows by its name alone (Channel F,
+    // Mega Duck, Project EGG...) is only a hint (owner, 31 Dec 2026): a file
+    // there that carries a real Mega Drive cartridge header is still listed,
+    // so it is never silently left out. Without that header it is not.
+    let folder_says = detect_platform_from_folder_alias_with_match(path, source_root)
+        .map(|(platform, _)| platform);
+    let folder_only = folder_says.is_some_and(package_listing::is_name_only);
+    let contradicted = folder_says.is_some_and(|platform| platform != "MegaDrive") && !folder_only;
     if contradicted {
         return None;
     }
@@ -5875,7 +5882,7 @@ pub(crate) fn archive_kind_in_root(path: &Path, source_root: &Path) -> Option<Ar
     });
     let header_match = !nested_match
         && !source_root_match
-        && !named_elsewhere
+        && (folder_only || !named_elsewhere)
         && has_mega_drive_cartridge_header(path);
     (nested_match || source_root_match || header_match).then_some(ArchiveKind::MegaDriveRom)
 }
