@@ -105,9 +105,10 @@ fn installation_choice_resolves_ambiguity_and_stale_choice_never_launches_the_ot
     let first = ready.fixture.path("bin/retroarch");
     ready.environment.path =
         Some(std::env::join_paths([first.parent().unwrap(), second.parent().unwrap()]).unwrap());
-    let error = preflight(&ready).unwrap_err();
-    assert_eq!(error.kind, LaunchPreflightErrorKind::ExecutableAmbiguous);
-    assert!(error.detail.contains("Emulator Setup"));
+    // No choice saved at all (owner 2026-12-31): the first program on PATH
+    // starts, and the game's card says so with a "Choose…" button. Only a
+    // saved choice that is stale or unavailable refuses, below.
+    assert_eq!(preflight(&ready).unwrap().executable, first);
     ready.environment.explicit_executables = vec![second.clone()];
     ready.request.expected_executable_binding =
         Some(RetroArchExecutableBinding::capture(second.clone()).unwrap());
