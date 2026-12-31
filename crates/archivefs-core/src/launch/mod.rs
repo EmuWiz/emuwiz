@@ -573,7 +573,7 @@ pub use resource_grants::{
 };
 pub use retroarch_command::{
     RetroArchCommand, RetroArchCommandPlan, RetroArchCommandSelection,
-    build_retroarch_command_plan, build_retroarch_command_plan_with_grants,
+    build_retroarch_command_plan, build_retroarch_command_plan_with_grants, unchosen_native_copy,
 };
 pub use retroarch_resource_projection::{
     RetroArchBiosRequirement, RetroArchProjectionError, RetroArchProjectionReceipt,

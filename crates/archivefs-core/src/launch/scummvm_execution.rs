@@ -207,13 +207,13 @@ pub fn preflight_scummvm_launch(
                 "fresh ScummVM identity conflicted",
             ));
         }
-        // Fresh `--detect` was inconclusive (e.g. unknown variant or multi-target
-        // folder that standalone ScummVM launches directly). Preserve the
-        // distinction: never manufacture a ResolvedIdentity, never pass a stale
-        // game ID that could cross-associate saves/cheats, and never allow
-        // trainers without verified identity; permit ordinary playback via
-        // ScummVM's own `--auto-detect`.
-        (None, _) if request.trainer.is_none() => {
+        // Fresh `--detect` found no game ID. A slow drive is waited for
+        // (nothing starts; press Play again). A game that HAD a verified ID
+        // and that detection can no longer confirm stays refused, as does any
+        // trainer launch. Only a game that never had a verified ID (its key
+        // is an `unverified:` one) may start on ScummVM's own `--auto-detect`,
+        // never as a verified identity and never sharing another game's saves.
+        (None, _) => {
             let slow = report
                 .evidence
                 .iter()
@@ -222,6 +222,14 @@ pub fn preflight_scummvm_launch(
                 return Err(error(
                     ScummVmLaunchPreflightErrorKind::ScummVmGameIdUnavailable,
                     "ScummVM did not finish looking at the game's folder in time (the drive may still be waking up). Nothing was started; press Play again.",
+                ));
+            }
+            if request.trainer.is_some()
+                || !crate::launch::unverified_media::is_unverified_key(&request.expected_game_key)
+            {
+                return Err(error(
+                    ScummVmLaunchPreflightErrorKind::ScummVmGameIdUnavailable,
+                    "fresh ScummVM detection did not provide a verified engine:game ID",
                 ));
             }
             crate::launch::scummvm_command::build_scummvm_unverified_launch_command(

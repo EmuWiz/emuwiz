@@ -842,6 +842,7 @@ pub(crate) fn project_gated(
     {
         summary.chosen_copy_aside = chosen_copy_aside(plan);
     }
+    attach_unchosen_retroarch_copy_note(&mut summary, input);
     if let LaunchReadinessInput::Plan { plan, .. } = input
         && !matches!(
             summary.status,
@@ -1130,6 +1131,55 @@ fn attach_pcsx2_choice_note(summary: &mut GameReadinessSummary, input: &LaunchRe
         summary.note = Some(note.clone());
         summary.details.push(details.clone());
     }
+}
+
+/// One plain line when Play will start the first of several different native
+/// RetroArch programs because none is chosen (owner 2026-12-31: remembered
+/// preferences win; with none, say which copy and keep the choice reachable).
+fn attach_unchosen_retroarch_copy_note(
+    summary: &mut GameReadinessSummary,
+    input: &LaunchReadinessInput,
+) {
+    let LaunchReadinessInput::Plan {
+        plan,
+        retroarch: Some(context),
+        ..
+    } = input
+    else {
+        return;
+    };
+    if !matches!(
+        summary.status,
+        ReadinessPresentationState::Ready | ReadinessPresentationState::ReadyWithWarnings
+    ) || summary.chosen_copy_aside.is_some()
+    {
+        return;
+    }
+    let Some(candidate) = selected_candidate(plan) else {
+        return;
+    };
+    let LaunchTarget::RetroArchCore { profile, .. } = &candidate.target else {
+        return;
+    };
+    if let Some(copy) = context.unchosen_native_copy(*profile) {
+        // Shown like the other copy notes, with a small button that opens
+        // Emulator Setup at the copies list (the route the disc card uses).
+        summary.chosen_copy_aside = Some(ChosenCopyAside {
+            line: unchosen_copy_line(&copy),
+            fixes: vec![(ReadinessAction::SetUpEmulator, UNCHOSEN_COPY_BUTTON.into())],
+        });
+    }
+}
+
+/// The button on that line.
+pub(crate) const UNCHOSEN_COPY_BUTTON: &str = "Choose…";
+
+/// The line itself; the choice is made in Emulator Setup ("Use this installation").
+pub(crate) fn unchosen_copy_line(copy: &std::path::Path) -> String {
+    format!(
+        "Several RetroArch copies are installed and none is chosen: Play starts {}.",
+        copy.display()
+    )
 }
 
 fn attach_findings(summary: &mut GameReadinessSummary, input: &LaunchReadinessInput) {

@@ -549,3 +549,72 @@ fn trainer_duplicate_savepaths_are_rejected_in_application_and_target_domains() 
         assert_eq!(std::fs::read_to_string(config).unwrap(), text);
     }
 }
+
+#[cfg(unix)]
+fn unverified_request(root: &std::path::Path, output: &str) -> ScummVmLaunchRequest {
+    let folder = root.join("odd-game");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("resource.dat"), b"content").unwrap();
+    ScummVmLaunchRequest {
+        offered_content: None,
+        selected_game_folder: folder,
+        expected_game_key: "unverified:scummvm:0000".into(),
+        expected_executable: executable_fixture(root, output),
+        trainer: None,
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_inconclusive_detect_starts_scummvm_on_its_own_auto_detect_without_a_verified_id() {
+    let root = tempfile::tempdir().unwrap();
+    let request = unverified_request(root.path(), "nothing recognisable here");
+    let command = preflight_scummvm_launch(&request).unwrap();
+    assert_eq!(command.arguments[0], "-p");
+    assert_eq!(command.arguments[2], "--auto-detect");
+    assert!(command.selection.game_id.starts_with("unverified:scummvm:"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_inconclusive_detect_never_starts_a_trainer_launch() {
+    let root = tempfile::tempdir().unwrap();
+    let mut request = trainer_request(root.path());
+    request.expected_executable = executable_fixture(root.path(), "nothing recognisable here");
+    let error = preflight_scummvm_launch(&request).unwrap_err();
+    assert_eq!(
+        error.kind,
+        ScummVmLaunchPreflightErrorKind::ScummVmGameIdUnavailable
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_detect_that_times_out_waits_and_starts_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    // The fixture prints through printf; closing its quote runs a long sleep.
+    let request = unverified_request(root.path(), "x'; sleep 20; echo '");
+    crate::scummvm_detection::TEST_DETECTION_TIMEOUT
+        .with(|wait| wait.set(Some(std::time::Duration::from_millis(400))));
+    let outcome = preflight_scummvm_launch(&request);
+    crate::scummvm_detection::TEST_DETECTION_TIMEOUT.with(|wait| wait.set(None));
+    let error = outcome.unwrap_err();
+    assert_eq!(
+        error.kind,
+        ScummVmLaunchPreflightErrorKind::ScummVmGameIdUnavailable
+    );
+    assert!(error.detail.contains("waking up"), "{}", error.detail);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_verified_game_that_detection_no_longer_confirms_is_refused_not_auto_detected() {
+    let root = tempfile::tempdir().unwrap();
+    let mut request = unverified_request(root.path(), "nothing recognisable here");
+    request.expected_game_key = "sci:monkey".into();
+    let error = preflight_scummvm_launch(&request).unwrap_err();
+    assert_eq!(
+        error.kind,
+        ScummVmLaunchPreflightErrorKind::ScummVmGameIdUnavailable
+    );
+}

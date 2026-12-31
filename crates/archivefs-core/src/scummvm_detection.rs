@@ -24,6 +24,9 @@ thread_local! {
     /// Lets a test shrink [`SOURCE_DISCOVERY_BUDGET`] on its own thread.
     pub(crate) static TEST_SOURCE_BUDGET: std::cell::Cell<Option<Duration>> =
         const { std::cell::Cell::new(None) };
+    /// Lets a test shrink the detector's wait (scan or launch) on its own thread.
+    pub(crate) static TEST_DETECTION_TIMEOUT: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Total wall-clock time one source's ScummVM discovery may take across all
@@ -141,6 +144,10 @@ pub fn with_launch_patience<R>(work: impl FnOnce() -> R) -> R {
 }
 
 fn detection_timeout() -> Duration {
+    #[cfg(test)]
+    if let Some(wait) = TEST_DETECTION_TIMEOUT.with(std::cell::Cell::get) {
+        return wait;
+    }
     if PATIENT.with(std::cell::Cell::get) {
         LAUNCH_DETECTION_TIMEOUT
     } else {
