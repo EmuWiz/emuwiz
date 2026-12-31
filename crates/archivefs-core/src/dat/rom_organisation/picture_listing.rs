@@ -77,9 +77,11 @@ impl Approved {
 }
 
 /// The rule that decides which of two different pictures takes a name.
-pub const DEFAULT_PICTURE_RULE: &str = "A picture already at the name stays; otherwise one \
-     EmuWiz's records tie to the game is used before one matched by file name, and between equals \
-     the one whose present file name comes first in the alphabet. The others are kept beside it.";
+pub const DEFAULT_PICTURE_RULE: &str = "A picture the rename records show is another game's \
+     moves on to that game. A game's own picture at the name stays; where whose it is cannot be \
+     told, both are left. Between two claims, one EmuWiz's records tie to the game is used before \
+     one matched by file name, then the first present file name in the alphabet, and the others \
+     are kept beside it.";
 
 /// One proposal.
 #[derive(Debug, Clone, PartialEq, Eq)]
