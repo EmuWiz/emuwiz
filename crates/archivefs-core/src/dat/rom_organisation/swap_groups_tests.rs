@@ -1126,7 +1126,7 @@ fn a_picture_left_alone_in_a_finished_ring_keeps_the_mark_and_is_not_planned_by_
                 .collect::<Vec<_>>()
         )
     };
-    follow::finish_follows(None, &journal, Some(&[step.clone()]));
+    follow::finish_follows(None, &journal, Some(std::slice::from_ref(&step)));
     assert_eq!(
         covers_of(&lib),
         followed,
@@ -1137,6 +1137,24 @@ fn a_picture_left_alone_in_a_finished_ring_keeps_the_mark_and_is_not_planned_by_
         "{}",
         say("the mark stays while a picture is left for the repair")
     );
+    // The picture repair has dealt with it and records a later done follow
+    // with nothing left: the next catch-up lets the mark go, and still moves
+    // no picture.
+    follow::record_event_for(
+        follow::Target::RomMedia,
+        &journal,
+        &[step.as_str()],
+        follow::FollowKind::Follow,
+        &moves,
+        &crate::retroarch_playlist_relink::RelinkReport::default(),
+    );
+    follow::finish_follows(None, &journal, Some(std::slice::from_ref(&step)));
+    assert!(
+        !follow::pending_follows(&journal).contains(&step),
+        "{}",
+        say("the mark goes once the repair has recorded its follow")
+    );
+    assert_eq!(covers_of(&lib), followed, "no picture moved meanwhile");
 }
 
 /// One title in two formats (the same name as .nes and as .sfc) with one
