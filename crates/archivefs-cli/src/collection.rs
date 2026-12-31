@@ -731,6 +731,9 @@ fn rename_eligibility(
             ..Default::default()
         };
         let mut outcome: BTreeMap<String, usize> = BTreeMap::new();
+        // For a game whose new name is taken: what is at that name, by counts
+        // only (never a name). Read-only.
+        let mut taken_by: BTreeMap<&'static str, usize> = BTreeMap::new();
         let started = std::time::Instant::now();
         name_sources::preview_by_rule_streaming(
             &db,
@@ -744,6 +747,17 @@ fn rename_eligibility(
             Some(&control),
             &mut |rows| {
                 for row in rows {
+                    if matches!(
+                        row.refusal,
+                        Some(game_rename::RefusalKind::Conflict(
+                            archivefs_core::dat::rom_organisation::model::ConflictKind::DestinationExists
+                        ))
+                    ) && let Some(proposed) = &row.proposed
+                    {
+                        *taken_by
+                            .entry(what_holds_the_name(&row.source, &proposed.stem))
+                            .or_default() += 1;
+                    }
                     let key = match &row.preview {
                         Ok(_) => "ready to rename".to_string(),
                         Err(why) if why == name_sources::NAME_UNCHANGED => {
@@ -767,10 +781,65 @@ fn rename_eligibility(
                 "skipped_in_fuse_mounts": skipped_fuse,
                 "seconds": started.elapsed().as_secs(),
                 "outcome": outcome,
+                "name_taken_by": taken_by,
             })
         );
     }
     Ok(())
+}
+
+/// Reads until `buffer` is full or the file ends: how many bytes it got.
+fn fill(file: &mut std::fs::File, buffer: &mut [u8]) -> std::io::Result<usize> {
+    use std::io::Read;
+    let mut got = 0;
+    while got < buffer.len() {
+        match file.read(&mut buffer[got..])? {
+            0 => break,
+            n => got += n,
+        }
+    }
+    Ok(got)
+}
+
+/// What holds the new name of a game whose rename would be refused because
+/// the name is taken: a file with the same bytes (a second copy), another
+/// file, or something that cannot be compared. Reads only; the answer is a
+/// category, never a name.
+fn what_holds_the_name(source: &Path, stem: &str) -> &'static str {
+    const LARGEST: u64 = 256 * 1024 * 1024;
+    let mut name = std::ffi::OsString::from(stem);
+    if let Some(extension) = source.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    let there = source.with_file_name(name);
+    let (Ok(a), Ok(b)) = (std::fs::metadata(source), std::fs::metadata(&there)) else {
+        return "cannot be read";
+    };
+    if !a.is_file() || !b.is_file() {
+        return "is not a file";
+    }
+    if a.len() != b.len() {
+        return "another file (different size)";
+    }
+    if a.len() > LARGEST {
+        return "too large to compare";
+    }
+    let (Ok(mut x), Ok(mut y)) = (std::fs::File::open(source), std::fs::File::open(&there)) else {
+        return "cannot be read";
+    };
+    let (mut left, mut right) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    loop {
+        let (Ok(n), Ok(m)) = (fill(&mut x, &mut left), fill(&mut y, &mut right)) else {
+            return "cannot be read";
+        };
+        if n != m || left[..n] != right[..m] {
+            return "another file (same size, different bytes)";
+        }
+        if n == 0 {
+            return "a copy with the same bytes";
+        }
+    }
 }
 
 const STANDINGS_USAGE: &str = "emuwiz-cli collection standings --database FILE [--times N]
