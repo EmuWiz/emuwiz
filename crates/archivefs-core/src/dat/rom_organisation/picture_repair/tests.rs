@@ -149,6 +149,33 @@ fn a_duplicate_goes_to_quarantine_only_once_its_twin_has_the_name_and_undo_retur
     assert_eq!(files(&covers), before);
 }
 
+/// A destination that already holds the same bytes does not show that a step
+/// ran: Undo of a repair cut short after any step gives back what was there.
+#[test]
+fn undo_of_a_repair_cut_short_takes_no_unrun_step_for_a_run_one() {
+    for cut in 0..=2 {
+        let dir = tempfile::tempdir().unwrap();
+        let one = write(dir.path(), "one.png", "same");
+        let two = write(dir.path(), "two.png", "same");
+        let listing = PictureListing {
+            moves: vec![(one, two.clone()), (two, dir.path().join("three.png"))],
+            ..PictureListing::default()
+        };
+        let before = files(dir.path());
+        let journal = tempfile::tempdir().unwrap();
+        let plan = steps_of("chain", &listing);
+        assert_eq!(plan.steps.len(), 2);
+        save(journal.path(), &plan).unwrap();
+        for step in &plan.steps[..cut] {
+            rename_noreplace(&step.from, &step.to).unwrap();
+        }
+        let back = undo(journal.path(), "chain").unwrap();
+        assert_eq!(back.failed, [], "{cut}");
+        assert_eq!(files(dir.path()), before, "{cut}");
+        assert!(saved_plan(journal.path(), "chain").unwrap().is_none());
+    }
+}
+
 #[test]
 fn undo_says_when_a_moved_picture_did_not_come_back() {
     let dir = tempfile::tempdir().unwrap();
