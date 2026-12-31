@@ -73,6 +73,12 @@ fn left_words(one: &LeftInSystem) -> String {
             reasons.join(", ")
         );
     }
+    if !one.failed.is_empty() {
+        words = format!(
+            "{words}, {} could not be put right",
+            number(one.failed.len())
+        );
+    }
     words
 }
 
@@ -171,14 +177,25 @@ fn details(ui: &mut egui::Ui, all: &Overview, left: &[LeftInSystem], just_made: 
             }
         }
     }
-    let files: Vec<(&Path, Left)> = left
+    let mut failed: BTreeMap<&str, usize> = BTreeMap::new();
+    for why in left.iter().flat_map(|one| one.failed.values()) {
+        *failed.entry(why).or_default() += 1;
+    }
+    if !failed.is_empty() {
+        ui.strong("Could not be put right");
+        for (why, files) in failed {
+            let words = format!("\u{2022} {why} ({})", count(files, "file", "files"));
+            ui.add(egui::Label::new(words).wrap());
+        }
+    }
+    let kept: BTreeSet<Left> = left
         .iter()
-        .flat_map(|one| one.left.iter().map(|(file, why)| (file.as_path(), *why)))
+        .flat_map(|one| one.left.values().copied())
         .collect();
-    if !files.is_empty() {
+    if !kept.is_empty() {
         ui.strong("Left as they are");
         for why in Left::ALL {
-            if files.iter().any(|(_, one)| *one == why) {
+            if kept.contains(&why) {
                 let words = format!("\u{2022} {}: {}", short(why), why.recorded());
                 ui.add(egui::Label::new(words).wrap());
             }
@@ -200,6 +217,12 @@ fn details(ui: &mut egui::Ui, all: &Overview, left: &[LeftInSystem], just_made: 
                     ui.label(format!("Rename {id}: its system is not known."));
                 }
             }
+            let failed = left.iter().flat_map(|one| &one.failed);
+            let kept = left.iter().flat_map(|one| &one.left);
+            let files: Vec<(&str, &Path)> = failed
+                .map(|(file, _)| ("could not be put right", file.as_path()))
+                .chain(kept.map(|(file, why)| (short(*why), file.as_path())))
+                .collect();
             // Thousands of files are possible: only the rows in view are drawn.
             let row = ui.text_style_height(&egui::TextStyle::Body);
             egui::ScrollArea::both()
@@ -207,8 +230,8 @@ fn details(ui: &mut egui::Ui, all: &Overview, left: &[LeftInSystem], just_made: 
                 .max_height(220.0)
                 .auto_shrink([false, true])
                 .show_rows(ui, row, files.len(), |ui, range| {
-                    for (file, why) in &files[range] {
-                        let words = format!("{}: {}", short(*why), file.display());
+                    for (why, file) in &files[range] {
+                        let words = format!("{why}: {}", file.display());
                         ui.add(egui::Label::new(words).extend());
                     }
                 });
@@ -250,8 +273,9 @@ pub(super) mod tests {
                 .iter()
                 .map(|(file, why)| (file.into(), *why))
                 .collect(),
+            failed: BTreeMap::new(),
         };
-        let left = [
+        let mut left = [
             left("PC-8800", &[]),
             left(
                 "ZX Spectrum",
@@ -262,13 +286,16 @@ pub(super) mod tests {
                 ],
             ),
         ];
+        left[0]
+            .failed
+            .insert("d".into(), "it could not be read".into());
         assert_eq!(
             lines(&all, &left),
             [
                 "ZX Spectrum: artwork or game lists not finished for 4,002 games; 1,200 pictures and manuals put right, 3 left as they are (shared name 2, not matched 1).",
                 "Game Boy: artwork or game lists not finished for 1 game.",
                 "System not known: artwork or game lists not finished for 1 rename.",
-                "PC-8800: 1,200 pictures and manuals put right.",
+                "PC-8800: 1,200 pictures and manuals put right, 1 could not be put right.",
             ]
         );
     }

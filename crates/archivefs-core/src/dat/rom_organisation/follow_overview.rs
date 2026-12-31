@@ -195,7 +195,7 @@ pub fn read(journal_dir: &Path) -> Overview {
 
 /// What picture repairs did in one system, and what they left on purpose.
 /// Nothing waits for these files and they are in the way of nothing.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LeftInSystem {
     /// As [`WaitingInSystem::system`].
     pub system: Option<String>,
@@ -203,6 +203,9 @@ pub struct LeftInSystem {
     pub put_right: usize,
     /// Files left as they are, each once, for as long as they are there.
     pub left: BTreeMap<PathBuf, Left>,
+    /// Files that were to be dealt with and could not be, with the recorded
+    /// words. These are warnings.
+    pub failed: BTreeMap<PathBuf, String>,
 }
 
 /// The part of a repair's record that says what it did. One repair writes the
@@ -217,8 +220,8 @@ struct Repaired {
 
 /// `files` without those that are certainly gone. A folder that does not
 /// answer, or whose drive is away, says nothing: its files stay listed.
-fn still_there(files: BTreeMap<PathBuf, Left>) -> BTreeMap<PathBuf, Left> {
-    let mut folders: BTreeMap<PathBuf, BTreeMap<PathBuf, Left>> = BTreeMap::new();
+fn still_there<T>(files: BTreeMap<PathBuf, T>) -> BTreeMap<PathBuf, T> {
+    let mut folders: BTreeMap<PathBuf, BTreeMap<PathBuf, T>> = BTreeMap::new();
     for (file, why) in files {
         let folder = file.parent().unwrap_or(&file).to_path_buf();
         folders.entry(folder).or_default().insert(file, why);
@@ -239,8 +242,10 @@ fn still_there(files: BTreeMap<PathBuf, Left>) -> BTreeMap<PathBuf, Left> {
 /// with are read. Lists the folders of the files left: for a worker.
 #[must_use]
 pub fn read_left(journal_dir: &Path) -> Vec<LeftInSystem> {
+    /// Left on purpose, or a failure in the recorded words.
+    type Why = Result<Left, String>;
     let mut repaired = BTreeSet::new();
-    let mut left: BTreeMap<PathBuf, (Left, PathBuf)> = BTreeMap::new();
+    let mut left: BTreeMap<PathBuf, (Why, PathBuf)> = BTreeMap::new();
     let mut right: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
     let entries = std::fs::read_dir(super::playlist_follow::record_folder(journal_dir));
     for entry in entries.into_iter().flatten().flatten() {
@@ -249,17 +254,24 @@ pub fn read_left(journal_dir: &Path) -> Vec<LeftInSystem> {
             repaired.insert(id.to_owned());
         }
     }
+    let waiting = super::playlist_follow::pending_follow_ids(journal_dir);
     let _records = DisplayRead::records_only();
     for id in &repaired {
         let root = journal_path(journal_dir, id)
             .and_then(|path| facts_of(&path))
             .map(|facts| facts.root.clone())
             .unwrap_or_default();
-        for (file, why) in left_of_step(journal_dir, id)
-            .into_iter()
-            .flat_map(|step| step.left)
-        {
-            left.insert(file, (why, root.clone()));
+        if let Some(step) = left_of_step(journal_dir, id) {
+            // A repair ends its rename's mark even when a file failed. Where
+            // the mark is still there, the rename is told as not finished.
+            if !waiting.contains(id) {
+                for (file, why) in step.other {
+                    left.insert(file, (Err(why), root.clone()));
+                }
+            }
+            for (file, why) in step.left {
+                left.entry(file).or_insert((Ok(why), root.clone()));
+            }
         }
         let done = std::fs::read(super::follow_settled::file(journal_dir, id, "settled"))
             .ok()
@@ -269,31 +281,25 @@ pub fn read_left(journal_dir: &Path) -> Vec<LeftInSystem> {
             right.extend(moved.chain(done.created).map(|file| (file, root.clone())));
         }
     }
-    let there = still_there(
-        left.iter()
-            .map(|(file, (why, _))| (file.clone(), *why))
-            .collect(),
-    );
     let system = |file: &Path, root: &Path| system_folder(file, root).as_deref().map(shown);
-    let mut found: BTreeMap<Option<String>, (usize, BTreeMap<PathBuf, Left>)> = BTreeMap::new();
+    let mut found: BTreeMap<Option<String>, LeftInSystem> = BTreeMap::new();
     for (file, root) in &right {
-        found.entry(system(file, root)).or_default().0 += 1;
+        found.entry(system(file, root)).or_default().put_right += 1;
     }
-    for (file, why) in there {
-        let root = &left[&file].1;
-        found
-            .entry(system(&file, root))
-            .or_default()
-            .1
-            .insert(file, why);
+    for (file, (why, root)) in still_there(left) {
+        let at = found.entry(system(&file, &root)).or_default();
+        match why {
+            Ok(why) => {
+                at.left.insert(file, why);
+            }
+            Err(why) => {
+                at.failed.insert(file, why);
+            }
+        }
     }
     found
         .into_iter()
-        .map(|(system, (put_right, left))| LeftInSystem {
-            system,
-            put_right,
-            left,
-        })
+        .map(|(system, found)| LeftInSystem { system, ..found })
         .collect()
 }
 
@@ -451,6 +457,47 @@ mod tests {
             .map(|file| file.file_name().unwrap().to_str().unwrap())
             .collect();
         assert_eq!(names, ["here.png", "unknown.png"]);
+    }
+
+    /// A repair ends the mark of its rename. A file it could not deal with is
+    /// still told, apart from those left on purpose.
+    #[test]
+    fn a_failure_is_told_when_nothing_waits_any_more() {
+        use super::super::playlist_follow as follow;
+        let dir = tempfile::tempdir().unwrap();
+        let (journals, covers) = (dir.path().join("journals"), dir.path().join("covers"));
+        for folder in [&journals, &covers] {
+            std::fs::create_dir(folder).unwrap();
+        }
+        let (shared, broken) = (covers.join("a.png"), covers.join("b.png"));
+        for file in [&shared, &broken] {
+            std::fs::write(file, "").unwrap();
+        }
+        rename(&journals, "1-1", &[("zxs/A.tap", "zxs/B.tap")]);
+        follow::record_event_for(
+            follow::Target::RomMedia,
+            &journals,
+            &["1-1"],
+            follow::FollowKind::Follow,
+            &BTreeMap::from([("/games/zxs/A.tap".into(), "/games/zxs/B.tap".into())]),
+            &crate::retroarch_playlist_relink::RelinkReport {
+                skipped: vec![
+                    (shared.clone(), Left::SharedName.recorded().into()),
+                    (broken.clone(), "it could not be renamed".into()),
+                ],
+                ..Default::default()
+            },
+        );
+        let settled = super::super::follow_settled::file(&journals, "1-1", "settled");
+        std::fs::write(settled, "{}").unwrap();
+        assert_eq!(read(&journals), Overview::default());
+        let found = read_left(&journals);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].left, BTreeMap::from([(shared, Left::SharedName)]));
+        assert_eq!(
+            found[0].failed,
+            BTreeMap::from([(broken, "it could not be renamed".to_string())])
+        );
     }
 
     /// One repair writes the same record beside each of its renames: what it
