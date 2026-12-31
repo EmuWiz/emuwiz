@@ -1549,6 +1549,33 @@ pub fn discovery_roots(source: &Path, catalogued: &[PathBuf]) -> Vec<PathBuf> {
     discovery_roots_reporting(source, catalogued, None).0
 }
 
+/// Folders that look like a pack that is not connected: a catalogued game is
+/// gone from disk and the nearest folder that still exists above it (below
+/// `source`) is empty, the way an unmounted Ratarmount folder is. Such games
+/// are unavailable, not missing, and are never searched for or re-catalogued.
+pub fn disconnected_pack_folders(source: &Path, catalogued: &[PathBuf]) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = Vec::new();
+    for game in catalogued {
+        if fs::symlink_metadata(game).is_ok() || !game.starts_with(source) {
+            continue;
+        }
+        let Some(existing) = game
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| *dir != source && dir.starts_with(source))
+            .find(|dir| fs::symlink_metadata(dir).is_ok())
+        else {
+            continue;
+        };
+        let empty = fs::read_dir(existing).is_ok_and(|mut entries| entries.next().is_none());
+        if empty && !found.iter().any(|known| known == existing) {
+            found.push(existing.to_path_buf());
+        }
+    }
+    found.sort();
+    found
+}
+
 /// True when `path` lies inside a mounted pack under a ScummVM folder: some
 /// folder between it and the nearest ScummVM-named folder is on another
 /// filesystem (a Ratarmount mount of zips, say). Games inside such a mount are
@@ -2044,6 +2071,21 @@ mod tests {
             discovery_roots(&library, &[]),
             vec![library.join("dos/Monkey Island"), library.join("pc/KQ5")]
         );
+    }
+
+    #[test]
+    fn an_empty_folder_where_games_were_catalogued_is_a_disconnected_pack() {
+        let dir = std::env::temp_dir().join(format!("pack-gone-{}", std::process::id()));
+        let source = dir.join("scummvm");
+        let _ = fs::remove_dir(source.join("ratarmount"));
+        fs::create_dir_all(source.join("ratarmount")).unwrap();
+        fs::create_dir_all(source.join("kept/game")).unwrap();
+        let gone = source.join("ratarmount/a.zip/Game");
+        let kept_gone = source.join("kept/removed");
+        let there = source.join("kept/game");
+        let found = disconnected_pack_folders(&source, &[gone, kept_gone, there]);
+        assert_eq!(found, vec![source.join("ratarmount")]);
+        let _ = fs::remove_dir(source.join("ratarmount"));
     }
 
     #[test]

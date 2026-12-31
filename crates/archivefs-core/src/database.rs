@@ -13462,6 +13462,21 @@ fn scan_and_persist_folders_transaction(
             let cache_path = scummvm_discovery_cache_path(database.path());
             let mut cache = load_scummvm_discovery_cache(&cache_path);
             let catalogued_games = catalogued_scummvm_game_folders(database, &folder.path);
+            // A pack that is not connected (its mount is gone) leaves its
+            // games unavailable: never called missing, never searched for.
+            let disconnected = crate::scummvm_detection::disconnected_pack_folders(
+                &folder.path,
+                &catalogued_games,
+            );
+            if !disconnected.is_empty() {
+                scummvm_incomplete = true;
+                for pack in disconnected {
+                    scummvm_report.errors.push((
+                        pack,
+                        "this pack is not connected (the folder is empty); its games are unavailable, not missing, and are checked again when it is connected".into(),
+                    ));
+                }
+            }
             // The budget covers choosing the roots too.
             let budget = crate::scummvm_detection::source_discovery_budget();
             let budget_started = std::time::Instant::now();
