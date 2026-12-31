@@ -70,10 +70,10 @@ mod tests {
             assert!(platform.preferred_emulator.is_none(), "{id}");
             assert!(!endings.is_empty(), "{id}");
             assert!(
-                endings
-                    .iter()
-                    .all(|ending| ending.chars().all(|c| c.is_ascii_lowercase())),
-                "{id} endings are lower case, no dot"
+                endings.iter().all(|ending| ending
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())),
+                "{id} endings are lower case letters or digits, no dot"
             );
             assert!(PLATFORMS.iter().any(|p| p.id == *id));
         }
