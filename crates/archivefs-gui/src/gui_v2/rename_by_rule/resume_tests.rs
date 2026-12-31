@@ -629,38 +629,24 @@ fn the_card_offers_each_button_when_it_applies() {
 
     read(&mut app);
     let shown = texts(&mut app);
-    assert!(has(&shown, "Resume") && has(&shown, "Undo it"), "{shown:?}");
-    assert!(!has(&shown, "Skip and Continue") && !has(&shown, "Retry Failed"));
+    assert!(
+        has(&shown, "Undo it") && has(&shown, "Leave it as it is"),
+        "{shown:?}"
+    );
+    assert!(
+        !has(&shown, "Resume") && !has(&shown, "Skip and Continue") && !has(&shown, "Retry Failed"),
+        "the card offers no Resume: {shown:?}"
+    );
+    assert!(
+        shown
+            .iter()
+            .any(|t| t.contains("can then be applied again")),
+        "{shown:?}"
+    );
     assert!(
         !shown.iter().any(|t| t.contains("until you press Undo")),
         "Undo is not called the only way: {shown:?}"
     );
-    assert!(
-        shown.iter().any(|t| t.contains(" finished and ")),
-        "{shown:?}"
-    );
-    assert!(
-        !shown
-            .iter()
-            .any(|t| t.contains("not reached") || t.contains("the new name")),
-        "one count, of the whole rename: {shown:?}"
-    );
-
-    let id = app.interrupted_renames[0].open.as_ref().unwrap().id.clone();
-    app.rename_rule = take_up(&f, &id, Choice::Resume);
-    read(&mut app);
-    let shown = texts(&mut app);
-    assert!(has(&shown, "Skip and Continue"), "{shown:?}");
-    assert!(shown.iter().any(|t| t.contains("e_X.nes: ")), "{shown:?}");
-
-    app.rename_rule = take_up(&f, &id, Choice::SkipAndContinue);
-    read(&mut app);
-    let shown = texts(&mut app);
-    assert!(
-        has(&shown, "Retry Failed") && has(&shown, "Undo it"),
-        "{shown:?}"
-    );
-    assert!(!has(&shown, "Resume"), "{shown:?}");
 }
 
 fn moved_count(f: &Fixture) -> usize {
@@ -1268,4 +1254,13 @@ fn undo_of_games_with_saves_does_not_rewrite_the_record_for_every_file() {
     assert_eq!(tree(&f.root), before);
     // Four windows of 32 files and a few writes for each; per file it was 120.
     assert!(writes.get() < 30, "{} writes for 120 files", writes.get());
+}
+
+#[test]
+fn a_message_never_points_to_a_card_that_is_not_there() {
+    let said = "An earlier rename did not finish. Press Undo on the card at the top of Rename Games: nothing was changed.";
+    assert_eq!(super::resume::card_pointer(said, true), said);
+    let without = super::resume::card_pointer(said, false);
+    assert!(!without.contains("card at the top"), "{without}");
+    assert!(without.contains("History"), "{without}");
 }

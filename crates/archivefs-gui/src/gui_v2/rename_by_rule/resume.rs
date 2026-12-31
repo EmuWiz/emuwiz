@@ -327,6 +327,33 @@ pub(super) fn take_up(
     ))
 }
 
+/// Whether the card offers Resume, Skip and Continue and Retry Failed. Off for
+/// the r11 cut (window finding 2026-12-31: Resume undid the parts that had
+/// run, the opposite of its label, with the card gone); Undo it, Leave it as
+/// it is and History stay.
+pub(in crate::gui_v2) const RESUME_ON_CARD: bool = false;
+
+/// What the card says instead.
+pub(in crate::gui_v2) const AGAIN_AFTER_UNDO: &str =
+    "Undo puts the old names back; the rename can then be applied again from the preview.";
+
+/// The refusal's "card at the top" pointer, only while a card is shown there.
+pub(in crate::gui_v2) fn card_pointer(
+    message: &str,
+    card_shown: bool,
+) -> std::borrow::Cow<'_, str> {
+    const POINTER: &str = "Press Undo on the card at the top of Rename Games";
+    if card_shown || !message.contains(POINTER) {
+        return message.into();
+    }
+    message
+        .replace(
+            POINTER,
+            "Open History and press Undo on the interrupted rename",
+        )
+        .into()
+}
+
 /// Games that got their new names some other way: Undo has no record of them.
 fn otherwise_words(count: usize) -> String {
     format!(
@@ -437,7 +464,8 @@ impl App {
         self.rename_rule.start_undo();
     }
 
-    /// The card at the top of Rename Games for a rename that is not finished:
+    /// The card at the top of Rename Games for a rename that is not finished
+    /// (Resume is not offered on it, see [`RESUME_ON_CARD`]):
     /// what the journal says, Resume and its two companions, Undo, and
     /// History.
     pub(super) fn interrupted_rename_card(&mut self, ui: &mut egui::Ui, busy: bool) {
@@ -468,7 +496,7 @@ impl App {
                 });
                 ui.label(super::interrupted_choice_words(&shown));
             }
-            if let Some(open) = &shown.open {
+            if let Some(open) = shown.open.as_ref().filter(|_| RESUME_ON_CARD) {
                 ui.label(offer_words(open));
                 let lines = if asks.is_empty() {
                     problem_lines(
@@ -486,8 +514,11 @@ impl App {
                     ui.label(format!("\u{2022} {line}"));
                 }
             }
+            if shown.open.is_some() && !RESUME_ON_CARD {
+                ui.label(AGAIN_AFTER_UNDO);
+            }
             ui.horizontal_wrapped(|ui| {
-                if let Some(open) = &shown.open {
+                if let Some(open) = shown.open.as_ref().filter(|_| RESUME_ON_CARD) {
                     if open.can_resume()
                         && ui
                             .button("Resume")

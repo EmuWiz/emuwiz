@@ -1009,6 +1009,9 @@ pub(super) struct RuleState {
     pub last_rename_systems: std::collections::BTreeSet<String>,
     /// The person hid the card. History still holds the rename and its Undo.
     pub last_rename_hidden: bool,
+    /// The interrupted-rename card is on this page now: a message may point
+    /// to it only then.
+    pub card_shown: bool,
     /// The last Undo of it did not finish: the card with its Undo is then
     /// needed to recover, so neither hiding it nor the open system matters.
     pub undo_unfinished: bool,
@@ -2280,6 +2283,7 @@ impl App {
             || self.canonical_organisation_job.is_some()
             // The Organise Library page is moving games or putting them back.
             || self.folder_check.organise.changing();
+        self.rename_rule.card_shown = !busy && !self.interrupted_renames.is_empty();
         self.interrupted_rename_card(ui, busy);
         self.poll_rename_list(ui.ctx());
         if std::mem::take(&mut self.rename_rule.away_for_catalogues) {

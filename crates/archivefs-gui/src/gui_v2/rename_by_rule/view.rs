@@ -270,7 +270,8 @@ fn progress_and_result(
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 if let Some(message) = &state.message {
-                    page_kit::result_with_details(ui, message, "rename-result-details");
+                    let message = super::resume::card_pointer(message, state.card_shown);
+                    page_kit::result_with_details(ui, &message, "rename-result-details");
                 }
                 if permissions::show_pending(ui, state, busy) {
                     actions.finish_pending = true;
