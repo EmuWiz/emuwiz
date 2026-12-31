@@ -6,8 +6,10 @@
 use std::cell::RefCell;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
 
-use archivefs_core::library_cleanup::{self as backend, CleanupReceipt};
+use archivefs_core::library_cleanup::folders::FolderCleanupRun;
+use archivefs_core::library_cleanup::{self as backend, CleanupReceipt, CombineRun};
 use eframe::egui;
 
 use super::browse_play::thousands;
@@ -182,58 +184,123 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
     })
 }
 
+/// The clean-ups History lists, read on a worker: their receipts hold every
+/// record that changed and can be several megabytes each.
+#[derive(Default)]
+struct Runs {
+    folders: Vec<FolderCleanupRun>,
+    /// Combined on their own, before the window did everything in one run.
+    older: Vec<CombineRun>,
+}
+
+#[derive(Default)]
+struct RunsRead {
+    runs: Runs,
+    reading: Option<Receiver<Runs>>,
+    read_at: Option<Instant>,
+    /// A clean-up was changing the library when this was last drawn.
+    was_changing: bool,
+}
+
+thread_local! {
+    static RUNS: RefCell<RunsRead> = RefCell::default();
+}
+
+/// Often enough to show a clean-up made after a scan while History is open.
+const READ_AGAIN: Duration = Duration::from_secs(10);
+
+fn read_runs(database: &std::path::Path) -> Runs {
+    let folders = backend::folders::folder_cleanups(database);
+    // A combine that is part of a folder clean-up is undone with it.
+    let with_them = backend::folders::folder_cleanup_backups(database);
+    let mut older = backend::combine_runs(database);
+    older.retain(|run| {
+        run.part_of.is_none()
+            && run
+                .backup
+                .as_ref()
+                .is_none_or(|backup| !with_them.contains(backup))
+    });
+    Runs { folders, older }
+}
+
+impl RunsRead {
+    fn poll(&mut self, ctx: &egui::Context, changing: bool) {
+        if let Some(reading) = &self.reading {
+            match reading.try_recv() {
+                Ok(runs) => {
+                    self.runs = runs;
+                    self.reading = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.reading = None,
+            }
+        }
+        let ended = std::mem::replace(&mut self.was_changing, changing) && !changing;
+        let old = self.read_at.is_none_or(|at| at.elapsed() >= READ_AGAIN);
+        if changing || !(ended || old) {
+            return;
+        }
+        let Ok(database) = database_path() else {
+            return;
+        };
+        self.read_at = Some(Instant::now());
+        let (send, receive) = channel();
+        self.reading = Some(receive);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = send.send(read_runs(&database));
+            ctx.request_repaint();
+        });
+    }
+}
+
 /// Earlier clean-ups, on the History page, each with its Undo.
 pub(super) fn history_section(ui: &mut egui::Ui) {
-    let Ok(database) = database_path() else {
-        return;
-    };
-    let folder_runs = backend::folders::folder_cleanups(&database);
-    // A combine that is part of a folder clean-up is undone with it.
-    let in_folder_runs = backend::folders::folder_cleanup_backups(&database);
-    let runs: Vec<_> = backend::combine_runs(&database)
-        .into_iter()
-        .filter(|run| {
-            run.part_of.is_none()
-                && run
-                    .backup
-                    .as_ref()
-                    .is_none_or(|backup| !in_folder_runs.contains(backup))
-        })
-        .collect();
-    if runs.is_empty() && folder_runs.is_empty() {
-        return;
-    }
-    egui::CollapsingHeader::new(format!(
-        "Library clean-ups ({})",
-        runs.len() + folder_runs.len()
-    ))
-    .default_open(true)
-    .show(ui, |ui| {
-        super::cleanup_folders_ui::history_rows(ui, &folder_runs);
-        for run in runs {
-            ui.horizontal(|ui| {
-                ui.label(format!(
-                    "{}: {} moved games combined{}",
-                    run.created_at,
-                    run.records,
-                    if run.undone { " (undone)" } else { "" }
-                ));
-                if !run.undone && ui.button("Undo").clicked() {
-                    let ctx = ui.ctx().clone();
-                    STATE.with_borrow_mut(|state| {
-                        if state.job.is_none() {
-                            let receipt = CleanupReceipt {
-                                path: run.receipt.clone(),
-                                backup: run.backup.clone().unwrap_or_default(),
-                                removed: 0,
-                                merged: run.records,
-                                stopped: None,
-                            };
-                            undo(state, &ctx, receipt);
-                        }
-                    });
+    let changing = changing();
+    RUNS.with_borrow_mut(|read| {
+        read.poll(ui.ctx(), changing);
+        let Runs { folders, older } = &read.runs;
+        if older.is_empty() && folders.is_empty() {
+            return;
+        }
+        egui::CollapsingHeader::new(format!(
+            "Library clean-ups ({})",
+            older.len() + folders.len()
+        ))
+        .id_salt("library-clean-ups")
+        .default_open(true)
+        .show(ui, |ui| {
+            super::cleanup_folders_ui::history_rows(ui, folders);
+            for run in older {
+                older_row(ui, run);
+            }
+        });
+    });
+}
+
+fn older_row(ui: &mut egui::Ui, run: &CombineRun) {
+    ui.horizontal(|ui| {
+        if !run.undone && ui.button("Undo").clicked() {
+            let ctx = ui.ctx().clone();
+            STATE.with_borrow_mut(|state| {
+                if state.job.is_none() {
+                    let receipt = CleanupReceipt {
+                        path: run.receipt.clone(),
+                        backup: run.backup.clone().unwrap_or_default(),
+                        removed: 0,
+                        merged: run.records,
+                        stopped: None,
+                    };
+                    undo(state, &ctx, receipt);
                 }
             });
         }
+        ui.label(format!(
+            "{}: {} moved games joined with their new place{}",
+            super::confirmed_folders_page::friendly_chosen_time(&run.created_at),
+            thousands(run.records),
+            if run.undone { " (undone)" } else { "" }
+        ));
     });
 }

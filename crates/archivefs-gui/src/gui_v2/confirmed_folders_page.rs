@@ -1446,7 +1446,7 @@ fn choices_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Option<F
 }
 
 /// `2026-12-22T04:57:07Z` as `2026-12-22 04:57 UTC`.
-fn friendly_chosen_time(saved: &str) -> String {
+pub(super) fn friendly_chosen_time(saved: &str) -> String {
     match saved.split_once('T') {
         Some((date, time)) if time.len() >= 5 => format!("{date} {} UTC", &time[..5]),
         _ => saved.to_string(),

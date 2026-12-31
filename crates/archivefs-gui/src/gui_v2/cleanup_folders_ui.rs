@@ -1180,10 +1180,24 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                 Stage::Undone(undone) => {
                     ui.strong("Everything was put back");
                     ui.label(format!(
-                        "{} put back, {} separated again, {} made again. Your game files were not touched.",
-                        plural(undone.records_restored, "entry", "entries"),
-                        plural(undone.records_separated, "joined entry", "joined entries"),
-                        plural(undone.folders_made, "empty folder", "empty folders")
+                        "{}. Your game files were not touched.",
+                        parts_words([
+                            (
+                                undone.records_separated,
+                                "moved game has its old entry again",
+                                "moved games have their old entries again",
+                            ),
+                            (
+                                undone.records_restored,
+                                "removed entry is back",
+                                "removed entries are back",
+                            ),
+                            (
+                                undone.folders_made,
+                                "empty folder was made again",
+                                "empty folders were made again",
+                            ),
+                        ])
                     ));
                 }
                 Stage::Failed(why) => {
@@ -1533,36 +1547,62 @@ fn draw_list(ui: &mut egui::Ui, list: &FolderList, chosen: &mut BTreeSet<String>
         });
 }
 
+/// The parts that are not zero, as one line.
+fn parts_words(parts: [(usize, &str, &str); 3]) -> String {
+    let said: Vec<_> = parts
+        .into_iter()
+        .filter(|(count, ..)| *count > 0)
+        .map(|(count, one, many)| plural(count, one, many))
+        .collect();
+    if said.is_empty() {
+        "nothing was changed".into()
+    } else {
+        said.join(", ")
+    }
+}
+
+/// What one clean-up did, for History.
+fn run_words(run: &FolderCleanupRun) -> String {
+    let done = parts_words([
+        (
+            run.combined,
+            "moved game joined with its new place",
+            "moved games joined with their new place",
+        ),
+        (
+            run.retired,
+            "old entry removed from the list",
+            "old entries removed from the list",
+        ),
+        (
+            run.empty_folders,
+            "empty folder removed",
+            "empty folders removed",
+        ),
+    ]);
+    if run.automatic {
+        format!("{done} (by EmuWiz after a scan; proven moves only)")
+    } else if run.everything {
+        done
+    } else {
+        format!(
+            "{done} (in {})",
+            plural(run.folders, "folder you chose", "folders you chose")
+        )
+    }
+}
+
 /// History: every folder clean-up, newest first, with its one Undo.
 pub(super) fn history_rows(ui: &mut egui::Ui, runs: &[FolderCleanupRun]) {
     for run in runs {
         // Undo first and the words wrapped after it: however long they are,
         // Undo is never pushed out of the window.
         ui.horizontal_top(|ui| {
-            let mut text = if run.automatic {
-                format!(
-                    "{}: after a scan, EmuWiz combined {} (proven by its rename history or the same checksum)",
-                    run.created_at,
-                    plural(run.combined, "moved game with its new place", "moved games with their new place")
-                )
-            } else if run.everything {
-                format!(
-                    "{}: Clean Up Everything: {} removed, {} combined, {} removed",
-                    run.created_at,
-                    plural(run.retired, "record", "records"),
-                    plural(run.combined, "moved game", "moved games"),
-                    plural(run.empty_folders, "empty folder", "empty folders")
-                )
-            } else {
-                format!(
-                    "{}: folder clean-up of {}: {} combined, {} removed, {} removed",
-                    run.created_at,
-                    plural(run.folders, "folder", "folders"),
-                    plural(run.combined, "moved game", "moved games"),
-                    plural(run.retired, "record", "records"),
-                    plural(run.empty_folders, "empty folder", "empty folders")
-                )
-            };
+            let mut text = format!(
+                "{}: {}",
+                super::confirmed_folders_page::friendly_chosen_time(&run.created_at),
+                run_words(run)
+            );
             if run.stopped.is_some() {
                 text.push_str(" (stopped part-way)");
             }
@@ -1659,6 +1699,30 @@ mod everything_tests {
         assert_eq!(lines.len(), 3, "nothing is said of what was not done");
         done.combined = 0;
         assert!(done_lines(&done, 0)[0].contains("Nothing was changed"));
+    }
+
+    #[test]
+    fn history_says_only_what_a_clean_up_did() {
+        let mut run = FolderCleanupRun {
+            receipt: "/made/up/receipt.json".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            folders: 10,
+            combined: 2258,
+            retired: 0,
+            empty_folders: 0,
+            stopped: None,
+            automatic: false,
+            everything: true,
+            undone: false,
+        };
+        assert_eq!(
+            run_words(&run),
+            "2,258 moved games joined with their new place"
+        );
+        run.retired = 1;
+        assert!(run_words(&run).ends_with(", 1 old entry removed from the list"));
+        (run.combined, run.retired) = (0, 0);
+        assert_eq!(run_words(&run), "nothing was changed");
     }
 
     #[test]
