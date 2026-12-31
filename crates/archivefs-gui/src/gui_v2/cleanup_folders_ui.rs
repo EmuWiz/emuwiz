@@ -1801,10 +1801,9 @@ mod everything_tests {
         let words = incomplete_words(&totals, &FolderList::default()).unwrap();
         assert!(words.contains("may not be complete") && words.contains("677 entries"));
         assert_eq!(offer_words(&totals, true).0, "Nothing to clean up so far");
-        let away = FolderList {
-            not_there: vec!["/games/one".into(), "/games/two".into()],
-            ..Default::default()
-        };
+        let mut away = FolderList::default();
+        away.not_there
+            .extend(["/games/one".into(), "/games/two".into()]);
         let words = incomplete_words(&Default::default(), &away).unwrap();
         assert!(words.contains("not connected: /games/one and 1 other folder."));
         let none = backend::EverythingTotals::default();
