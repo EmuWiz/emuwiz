@@ -62,6 +62,10 @@ pub struct MediaPlan {
     /// so is that file's, not the renamed game's): never moved, not a
     /// refusal.
     pub not_ours: usize,
+    /// Files an Undo could not put back only because another file sits at
+    /// the old name (a ring of games that trade names, its other part not
+    /// back yet): still owed, so the rename's mark stays until they are back.
+    pub blocked: Vec<PathBuf>,
 }
 
 /// A file's identity: device, inode and size. A rename keeps all three.
@@ -85,6 +89,7 @@ pub fn undo_plan(recorded: &[(PathBuf, PathBuf, (u64, u64, u64))]) -> MediaPlan 
         if at_to.is_none() && identity(from) == Some(*id) {
             continue; // already back
         }
+        let mut in_the_way = false;
         let why = if at_to.is_none() {
             Some(format!(
                 "{} is no longer there, so nothing was moved back",
@@ -96,6 +101,7 @@ pub fn undo_plan(recorded: &[(PathBuf, PathBuf, (u64, u64, u64))]) -> MediaPlan 
                 to.display()
             ))
         } else if std::fs::symlink_metadata(from).is_ok() {
+            in_the_way = true;
             Some(format!(
                 "{} is taken by another file, which was kept, so this file was left as it is",
                 from.display()
@@ -104,7 +110,12 @@ pub fn undo_plan(recorded: &[(PathBuf, PathBuf, (u64, u64, u64))]) -> MediaPlan 
             None
         };
         match why {
-            Some(why) => plan.refused.push((to.clone(), why)),
+            Some(why) => {
+                if in_the_way {
+                    plan.blocked.push(to.clone());
+                }
+                plan.refused.push((to.clone(), why));
+            }
             None => {
                 plan.renames.push((to.clone(), from.clone()));
                 plan.identities.push(*id);
@@ -592,6 +603,7 @@ pub fn prepare_following_tags(
             .collect(),
         refused,
         not_ours: plan.not_ours,
+        blocked: plan.blocked.clone(),
     };
     prep
 }

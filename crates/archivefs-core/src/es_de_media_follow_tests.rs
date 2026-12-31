@@ -394,3 +394,29 @@ fn a_game_already_named_like_the_new_name_blocks_the_rename() {
     assert!(plan.renames.is_empty(), "{plan:?}");
     assert!(plan.refused[0].1.contains("already has the new name"));
 }
+
+/// A picture that cannot go back because another file sits at its old name
+/// (the other part of a ring is not back yet) is reported as still owed, never
+/// as finished; one that is simply gone is not owed.
+#[test]
+fn an_undo_blocked_by_another_file_is_still_owed() {
+    let s = scratch();
+    let dir = s.roms.join("snes");
+    let (old, new, gone_old, gone_new) = (
+        dir.join("old.png"),
+        dir.join("new.png"),
+        dir.join("gone-old.png"),
+        dir.join("gone-new.png"),
+    );
+    put(&new, b"mine");
+    put(&old, b"another file's");
+    let mine = identity(&new).unwrap();
+    let missing = (0, 0, 0);
+    let plan = undo_plan(&[
+        (old.clone(), new.clone(), mine),
+        (gone_old, gone_new, missing),
+    ]);
+    assert!(plan.renames.is_empty());
+    assert_eq!(plan.blocked, vec![new], "owed: its old name is taken");
+    assert_eq!(plan.refused.len(), 2, "both are left as they are");
+}
