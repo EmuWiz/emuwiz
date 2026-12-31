@@ -1251,9 +1251,40 @@ pub(crate) struct InterruptedRename {
     /// Its Undo ran and was stopped by something in the way: the games that
     /// still have their new names.
     pub undo_stopped: Option<Vec<PathBuf>>,
+    /// The run's own totals (one source for the card, History and Resume);
+    /// `renamed`, `not_reached` and `in_flight` above come from it.
+    pub counts: Option<archivefs_core::dat::rom_organisation::game_rename::RunCounts>,
     /// The whole rename as it was approved, when it can be finished instead
     /// of undone (never for an Undo that was interrupted).
     pub open: Option<archivefs_core::dat::rom_organisation::bulk_request::OpenRequest>,
+}
+
+/// One sentence of a run's totals, the same on the recovery card, in History
+/// and in the resume note: "704 of 740 games renamed; 36 not started
+/// (stopped after 4 of 36 parts)."
+pub(crate) fn run_words(
+    counts: &archivefs_core::dat::rom_organisation::game_rename::RunCounts,
+) -> String {
+    let mut text = format!(
+        "{} of {} {} renamed",
+        counts.renamed,
+        counts.total,
+        if counts.total == 1 { "game" } else { "games" }
+    );
+    if counts.in_flight > 0 {
+        text.push_str(&format!("; {} being renamed", counts.in_flight));
+    }
+    if counts.not_started > 0 {
+        text.push_str(&format!("; {} not started", counts.not_started));
+    }
+    if counts.parts_total > 1 && counts.parts_done < counts.parts_total {
+        text.push_str(&format!(
+            " (stopped after {} of {} parts)",
+            counts.parts_done, counts.parts_total
+        ));
+    }
+    text.push('.');
+    text
 }
 
 /// The card's first line for an Undo that was itself interrupted.
@@ -1360,7 +1391,15 @@ pub(crate) fn interrupted_renames(
                 .flat_map(|b| b.entries.iter())
                 .filter(|e| is_game_entry(e) && e.state == EntryState::Applied)
                 .count();
+            let counts = key.as_deref().map(|group| {
+                archivefs_core::dat::rom_organisation::game_rename::run_counts(read, group, None)
+            });
+            let from_counts = |own: usize,
+                               pick: fn(
+                &archivefs_core::dat::rom_organisation::game_rename::RunCounts,
+            ) -> usize| { counts.as_ref().map_or(own, pick) };
             InterruptedRename {
+                counts,
                 line: if undo_interrupted {
                     INTERRUPTED_UNDO.into()
                 } else if stopped {
@@ -1387,19 +1426,27 @@ pub(crate) fn interrupted_renames(
                 finished_renamed,
                 transaction_id: t.transaction_id.clone(),
                 batches: left.iter().map(|b| b.transaction_id.clone()).collect(),
-                renamed: entries()
-                    .filter(|e| is_game_entry(e) && e.state == EntryState::Applied)
-                    .count(),
-                not_reached: left
-                    .iter()
-                    .flat_map(|b| b.entries.iter())
-                    .filter(|e| is_game_entry(e) && e.state == EntryState::Planned)
-                    .count(),
-                in_flight: left
-                    .iter()
-                    .flat_map(|b| b.entries.iter())
-                    .filter(|e| is_game_entry(e) && e.state == EntryState::Applying)
-                    .count(),
+                renamed: from_counts(
+                    entries()
+                        .filter(|e| is_game_entry(e) && e.state == EntryState::Applied)
+                        .count(),
+                    |c| c.renamed,
+                ),
+                // Games of the parts that were never journaled count too.
+                not_reached: from_counts(
+                    left.iter()
+                        .flat_map(|b| b.entries.iter())
+                        .filter(|e| is_game_entry(e) && e.state == EntryState::Planned)
+                        .count(),
+                    |c| c.not_started,
+                ),
+                in_flight: from_counts(
+                    left.iter()
+                        .flat_map(|b| b.entries.iter())
+                        .filter(|e| is_game_entry(e) && e.state == EntryState::Applying)
+                        .count(),
+                    |c| c.in_flight,
+                ),
                 stopped_at_unix: entries()
                     .flat_map(|e| [e.applied_at_unix, e.rolled_back_at_unix])
                     .flatten()
@@ -1427,6 +1474,7 @@ pub(crate) fn interrupted_renames(
             .collect();
         let with_games = parts.iter().find(|t| t.applied_count() > 0);
         found.push(InterruptedRename {
+            counts: None,
             transaction_id: with_games.map_or_else(String::new, |t| t.transaction_id.clone()),
             line: String::new(),
             batches: Vec::new(),
@@ -2239,6 +2287,29 @@ mod tests {
     /// A stopped or partly failed run (ApplyFailed with a game already moved)
     /// and a rollback a dead worker left (RollingBack) still have something to
     /// put back: they go to the rollback, never dropped without a word.
+    #[test]
+    fn a_stopped_run_is_told_in_the_numbers_of_the_whole_run() {
+        use archivefs_core::dat::rom_organisation::game_rename::RunCounts;
+        let words = run_words(&RunCounts {
+            total: 740,
+            renamed: 704,
+            in_flight: 0,
+            not_started: 36,
+            parts_done: 4,
+            parts_total: 36,
+        });
+        assert_eq!(
+            words,
+            "704 of 740 games renamed; 36 not started (stopped after 4 of 36 parts)."
+        );
+        let done = run_words(&RunCounts {
+            total: 1,
+            renamed: 1,
+            ..RunCounts::default()
+        });
+        assert_eq!(done, "1 of 1 game renamed.");
+    }
+
     #[test]
     fn a_stopped_run_and_a_half_done_rollback_are_still_undone() {
         use archivefs_core::dat::rename_apply::model::TransactionState as T;

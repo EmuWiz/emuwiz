@@ -1316,11 +1316,13 @@ impl<'a> BulkRenames<'a> {
                 .iter()
                 .filter(|other| rename_group_of(other).is_some_and(|g| g.id == *id))
                 .count();
-            if journals < group.of {
-                entry.summary.push_str(&format!(
-                    "; it stopped after {journals} of {} steps",
-                    group.of
-                ));
+            // The run's own totals: the same numbers as the recovery card.
+            let counts =
+                archivefs_core::dat::rom_organisation::game_rename::run_counts(all, id, None);
+            if counts.parts_done < counts.parts_total || counts.not_started > 0 {
+                entry
+                    .summary
+                    .push_str(&format!("; {}", super::organise::run_words(&counts)));
             }
             if journals > steps.len() {
                 entry.summary.push_str(&format!(
