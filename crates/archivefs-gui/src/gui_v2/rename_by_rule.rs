@@ -580,14 +580,23 @@ fn apply_parts(
                     })
                     .count();
                 live.store(before + now, std::sync::atomic::Ordering::Relaxed);
-                // The next game that has not got its new name yet; with none
-                // left, the last one stays named while its part is finished.
-                let next = record.entries.iter().find(|entry| {
-                    entry.state != archivefs_core::dat::rename_apply::EntryState::Applied
-                        && sources.contains(&entry.source_path)
-                });
-                if let (Some(next), Ok(mut at_work)) = (next, at_work.lock()) {
-                    *at_work = vec![next.source_path.clone()];
+                // One checkpoint covers several games, perhaps of more than
+                // one system: all of them are being renamed until the next.
+                // With none left the last ones stay named while their part
+                // is finished.
+                let under_way: Vec<_> = record
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.state == archivefs_core::dat::rename_apply::EntryState::Applying
+                            && sources.contains(&entry.source_path)
+                    })
+                    .map(|entry| entry.source_path.clone())
+                    .collect();
+                if !under_way.is_empty()
+                    && let Ok(mut at_work) = at_work.lock()
+                {
+                    *at_work = under_way;
                 }
             });
         let detailed =

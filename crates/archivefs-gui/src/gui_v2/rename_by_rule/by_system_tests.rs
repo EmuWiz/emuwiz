@@ -222,7 +222,7 @@ fn a_playlist_beside_games_of_two_systems_is_left_out_of_a_one_system_rename() {
 }
 
 /// The games at work just before each file moves, during a real rename.
-fn at_work_during(f: &Fixture, state: &RuleState) -> Vec<Vec<PathBuf>> {
+fn at_work_during(f: &Fixture, state: &RuleState, chunk: usize) -> Vec<Vec<PathBuf>> {
     use archivefs_core::dat::rename_apply::gate_pause::hooks::BEFORE_FILE_CHANGE;
     let control = PreviewControl::default();
     let seen: Arc<Mutex<Vec<Vec<PathBuf>>>> = Default::default();
@@ -237,7 +237,7 @@ fn at_work_during(f: &Fixture, state: &RuleState) -> Vec<Vec<PathBuf>> {
         &db,
         &state.rows,
         false,
-        APPLY_CHUNK,
+        chunk,
         &f.temp.path().join("journal"),
         &Default::default(),
         &control,
@@ -250,10 +250,15 @@ fn at_work_during(f: &Fixture, state: &RuleState) -> Vec<Vec<PathBuf>> {
     seen
 }
 
+/// Games written down together are renamed together: every system among them
+/// is named, not only the first.
 #[test]
-fn the_game_being_renamed_is_known_inside_one_part() {
-    let (f, state, paths) = previewed(&[("a_X.nes", "GameBoy"), ("b_X.nes", "AmstradGX4000")]);
-    let seen = at_work_during(&f, &state);
+fn the_games_being_renamed_are_known_inside_and_between_parts() {
+    let games = [("a_X.nes", "GameBoy"), ("b_X.nes", "AmstradGX4000")];
+    let (f, state, paths) = previewed(&games);
+    assert_eq!(at_work_during(&f, &state, APPLY_CHUNK), [paths]);
+    let (f, state, paths) = previewed(&games);
+    let seen = at_work_during(&f, &state, 1);
     assert_eq!(seen, [vec![paths[0].clone()], vec![paths[1].clone()]]);
 }
 
@@ -279,7 +284,7 @@ fn games_that_trade_names_are_all_at_work_together() {
     both.sort();
     state.start_preview(listed);
     wait(&mut state);
-    let seen = at_work_during(&f, &state);
+    let seen = at_work_during(&f, &state, APPLY_CHUNK);
     assert!(!seen.is_empty());
     for mut games in seen {
         games.sort();
