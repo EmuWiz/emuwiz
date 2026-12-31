@@ -34,6 +34,7 @@
 pub mod bulk_request;
 pub mod disc_set_rename;
 pub mod disc_sets;
+pub mod follow_settled;
 pub mod follow_waiting;
 mod game_groups;
 pub mod game_rename;
@@ -42,6 +43,7 @@ pub mod model;
 pub mod name_sources;
 pub mod permission_preflight;
 pub mod picture_listing;
+pub mod picture_repair;
 pub mod plan;
 pub mod playlist_follow;
 mod playlist_follow_tags;

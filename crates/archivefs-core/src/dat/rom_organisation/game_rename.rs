@@ -4138,6 +4138,36 @@ pub fn undo_rename_groups_report(
     }
     picks.sort();
     picks.reverse();
+    // A picture repair is undone first: its moves are not in the follow
+    // records, so the games stay put unless every picture came back.
+    for operation in &wanted {
+        // Every repair of it, the latest first.
+        let stuck = loop {
+            match super::picture_repair::saved_plan(journal_dir, operation) {
+                Ok(None) => break 0,
+                Ok(Some(_)) => {}
+                Err(_) => break 1,
+            }
+            match super::picture_repair::undo(journal_dir, operation) {
+                Ok(report) if report.failed.is_empty() => {}
+                Ok(report) => break report.failed.len(),
+                Err(_) => break 1,
+            }
+        };
+        if stuck > 0 {
+            return UndoReport {
+                parts_total: groups.values().map(|(_, _, parts)| parts).sum(),
+                parts_back: 0,
+                groups_total: picks.len(),
+                groups_back: 0,
+                all_back: false,
+                failed: true,
+                words: "The pictures and manuals the repair changed could not all be put back, \
+                        so the games were left where their pictures are. Nothing was overwritten."
+                    .to_string(),
+            };
+        }
+    }
     let (mut said, mut failed) = (Vec::new(), Vec::new());
     let mut parts_back = 0;
     let mut groups_back = 0;

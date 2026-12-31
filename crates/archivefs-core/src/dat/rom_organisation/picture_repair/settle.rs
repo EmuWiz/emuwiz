@@ -1,0 +1,136 @@
+//! Writes and removes the records [`super::super::follow_settled`] reads.
+
+use super::super::follow_settled::file;
+use super::super::follow_waiting::{Waiting, note_of};
+use super::super::playlist_follow::{mark_follow_pending, record_folder};
+use super::{RepairPlan, StepKind};
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settled {
+    pub repair_operation: String,
+    /// The waiting mark as it was, to be put back by Undo.
+    #[serde(default)]
+    pub mark: String,
+    pub created: Vec<PathBuf>,
+    pub moved: Vec<(PathBuf, PathBuf)>,
+    /// (original, where it is kept, the identical copy under its correct name)
+    pub quarantined: Vec<(PathBuf, PathBuf, PathBuf)>,
+    /// (the name, the different picture kept beside it)
+    pub alternatives: Vec<(PathBuf, PathBuf)>,
+    /// Kept both: the file that stayed, and the name it could not take.
+    pub conflicts: Vec<(PathBuf, PathBuf)>,
+}
+
+fn of_the_rename(journal_dir: &Path, operation: &str) -> Vec<String> {
+    let (journals, _) = crate::dat::rename_apply::journal::list_journals(journal_dir);
+    journals
+        .iter()
+        .filter(|journal| {
+            crate::dat::rom_organisation::game_rename::rename_group_of(journal)
+                .is_some_and(|group| group.operation() == operation)
+        })
+        .map(|journal| journal.transaction_id.clone())
+        .collect()
+}
+
+/// Settles the marks of `plan`'s rename that wait for a picture: the record is
+/// made durable first, and only then is the mark removed. Marks waiting for a
+/// list, or for anything else, stay.
+pub(super) fn settle(journal_dir: &Path, plan: &RepairPlan) -> Result<usize, String> {
+    let mut record = Settled {
+        repair_operation: plan.operation.clone(),
+        conflicts: plan.conflicts.clone(),
+        alternatives: plan.alternatives.clone(),
+        ..Settled::default()
+    };
+    for step in &plan.steps {
+        match step.kind {
+            StepKind::Copy => record.created.push(step.to.clone()),
+            StepKind::Move => record.moved.push((step.from.clone(), step.to.clone())),
+            StepKind::GiveWay => record.quarantined.extend(
+                step.quarantine
+                    .clone()
+                    .map(|kept| (step.from.clone(), kept, step.to.clone())),
+            ),
+        }
+    }
+    let fail = |error: std::io::Error| format!("The repair could not be recorded: {error}");
+    let mut settled = 0;
+    for id in of_the_rename(journal_dir, &plan.operation) {
+        let waits_for_a_picture =
+            note_of(journal_dir, &id).is_some_and(|note| matches!(note.why, Waiting::Artwork(_)));
+        if !waits_for_a_picture {
+            continue;
+        }
+        record.mark = std::fs::read_to_string(file(journal_dir, &id, "pending")).map_err(fail)?;
+        let text = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
+        let path = file(journal_dir, &id, "settled");
+        let partial = file(journal_dir, &id, "settled-partial");
+        let mut out = std::fs::File::create(&partial).map_err(fail)?;
+        out.write_all(&text).map_err(fail)?;
+        out.sync_all().map_err(fail)?;
+        std::fs::rename(&partial, &path).map_err(fail)?;
+        std::fs::File::open(record_folder(journal_dir))
+            .and_then(|folder| folder.sync_all())
+            .map_err(fail)?;
+        match std::fs::remove_file(file(journal_dir, &id, "pending")) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(fail(error)),
+            _ => {}
+        }
+        settled += 1;
+    }
+    Ok(settled)
+}
+
+/// After the repair was undone: its renames wait again.
+pub(super) fn unsettle(journal_dir: &Path, operation: &str) -> Result<(), String> {
+    for id in of_the_rename(journal_dir, operation) {
+        wait_again(journal_dir, &id)?;
+    }
+    Ok(())
+}
+
+/// Puts `id`'s mark back as it was, reason and all, then drops the record.
+fn wait_again(journal_dir: &Path, id: &str) -> Result<(), String> {
+    let settled = file(journal_dir, id, "settled");
+    let fail = |error: std::io::Error| format!("The warning could not be put back: {error}");
+    let record: Settled = match std::fs::read(&settled) {
+        Ok(text) => serde_json::from_slice(&text).map_err(|error| error.to_string())?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(fail(error)),
+    };
+    // The mark first: cut short, the newer mark already counts as waiting.
+    mark_follow_pending(journal_dir, id);
+    if !record.mark.is_empty() {
+        std::fs::write(file(journal_dir, id, "pending"), record.mark).map_err(fail)?;
+    }
+    std::fs::remove_file(settled).map_err(fail)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn undo_puts_the_waiting_mark_back_with_its_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        mark_follow_pending(dir.path(), "1-1");
+        let record = Settled {
+            mark: "the reason it waited".to_string(),
+            ..Settled::default()
+        };
+        std::fs::write(
+            file(dir.path(), "1-1", "settled"),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        std::fs::remove_file(file(dir.path(), "1-1", "pending")).unwrap();
+        wait_again(dir.path(), "1-1").unwrap();
+        let mark = std::fs::read_to_string(file(dir.path(), "1-1", "pending")).unwrap();
+        assert_eq!(mark, "the reason it waited");
+        assert!(!file(dir.path(), "1-1", "settled").exists());
+    }
+}

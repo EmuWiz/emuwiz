@@ -1007,7 +1007,9 @@ fn of_games(
 }
 
 fn stem_of(path: &Path) -> Option<std::ffi::OsString> {
-    path.file_stem().map(std::ffi::OsString::from)
+    let stem = path.file_stem().map(std::ffi::OsString::from)?;
+    // A kept alternative belongs to the game its name is built on.
+    Some(crate::rom_folder_media::without_alternative(&stem).0)
 }
 
 /// The (old stem, new stem) of each move, for a quick look-up.
@@ -1163,6 +1165,7 @@ pub(super) fn pending_follows(journal_dir: &Path) -> Vec<String> {
         .flatten()
         .filter(|entry| entry.path().extension().is_some_and(|x| x == "pending"))
         .filter_map(|entry| Some(entry.path().file_stem()?.to_str()?.to_string()))
+        .filter(|id| !super::follow_settled::is_settled(journal_dir, id))
         .collect();
     ids.sort_by_key(|id| natural_key(id));
     ids
@@ -1957,7 +1960,7 @@ static FOLLOWING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// start-up catch-up of one) and a rename in another would otherwise plan the
 /// same renames and append to the same records at once. Held for as long as
 /// the value lives.
-struct FollowTurn {
+pub(super) struct FollowTurn {
     _in_process: std::sync::MutexGuard<'static, ()>,
     _file: Option<std::fs::File>,
 }
@@ -1979,7 +1982,7 @@ fn follow_turn_or_mark(journal_dir: &Path, history_ids: &[&str]) -> Option<Follo
     turn
 }
 
-fn follow_turn(journal_dir: &Path) -> Option<FollowTurn> {
+pub(super) fn follow_turn(journal_dir: &Path) -> Option<FollowTurn> {
     follow_turn_within(journal_dir, TURN_WAIT)
 }
 

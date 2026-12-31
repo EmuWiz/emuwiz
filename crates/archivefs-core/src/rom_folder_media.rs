@@ -85,6 +85,30 @@ fn stem(path: &Path) -> Option<OsString> {
     path.file_stem().map(OsString::from)
 }
 
+/// The name of the picture a kept alternative belongs to, and its marker:
+/// "Game (alternative 2)" is ("Game", " (alternative 2)"). Any other name is
+/// itself, with no marker.
+pub(crate) fn without_alternative(name: &OsString) -> (OsString, String) {
+    let unmarked = || (name.clone(), String::new());
+    let Some(text) = name.to_str() else {
+        return unmarked();
+    };
+    let Some(at) = text.rfind(" (alternative") else {
+        return unmarked();
+    };
+    let number = &text[at + " (alternative".len()..];
+    let ours = number == ")"
+        || number
+            .strip_prefix(' ')
+            .and_then(|rest| rest.strip_suffix(')'))
+            .is_some_and(|digits| digits.parse::<u32>().is_ok());
+    if ours {
+        (text[..at].into(), text[at..].to_string())
+    } else {
+        unmarked()
+    }
+}
+
 /// The game lists kept beside the games.
 pub const LISTS: [&str; 2] = ["gamelist.xml", "metadata.pegasus.txt"];
 
@@ -267,7 +291,7 @@ pub fn plan_watching(
         let wanted: BTreeSet<&OsString> = names.keys().chain(names.values().flatten()).collect();
         for path in entries(&folder).into_iter().chain(inside) {
             if let Some(name) = stem(&path)
-                && wanted.contains(&name)
+                && (wanted.contains(&name) || wanted.contains(&without_alternative(&name).0))
                 && !is_dir(&path)
             {
                 beside.entry(name).or_default().push(path);
@@ -288,10 +312,16 @@ pub fn plan_watching(
         for directory in &media {
             for path in entries(directory) {
                 listed.insert(path.clone());
-                if let Some(name) = stem(&path)
-                    && names.contains_key(&name)
-                {
+                let Some(name) = stem(&path) else {
+                    continue;
+                };
+                // A kept alternative follows its game, unless a game file has
+                // that very name.
+                let owner = without_alternative(&name).0;
+                if names.contains_key(&name) {
                     files_named.entry(name).or_default().push(path);
+                } else if names.contains_key(&owner) && !beside.contains_key(&name) {
+                    files_named.entry(owner).or_default().push(path);
                 }
             }
         }
@@ -323,6 +353,11 @@ pub fn plan_watching(
             };
             for file in files {
                 let mut name = new_name.clone();
+                if let Some(own) = stem(&file)
+                    && own != old_name
+                {
+                    name.push(without_alternative(&own).1);
+                }
                 if let Some(extension) = file.extension() {
                     name.push(".");
                     name.push(extension);
