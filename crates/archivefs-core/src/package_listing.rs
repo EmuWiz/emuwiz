@@ -40,10 +40,10 @@ const LISTED: &[(&str, &[&str])] = &[
 ];
 
 /// The systems the registry holds by folder name alone: no signature, no
-/// emulator route. A folder that names one of them names only games with no
-/// system yet, or a path guess; it never takes a game, or a file, from a
-/// system that can be played (`confirmed_folders::folder_name_may_set`,
-/// `platform::detect`).
+/// emulator route. A folder that names one of them names games with no system
+/// yet or a path guess; from a system that can be played it takes only a
+/// detector guess on a file whose ending belongs to it alone
+/// (`confirmed_folders::folder_name_may_set`, `platform::detect`).
 const NAME_ONLY: &[&str] = &[
     "Aleck 64",
     "Channel F",
@@ -88,6 +88,31 @@ pub(crate) fn endings_for(platform: &str) -> &'static [&'static str] {
         .iter()
         .find(|(id, _)| *id == platform)
         .map_or(&[], |(_, endings)| *endings)
+}
+
+/// Archive endings: never a system's own, whatever a table says.
+const ARCHIVE_ENDINGS: &[&str] = &["zip", "7z", "rar", "gz", "tar", "xz", "bz2", "zst"];
+
+/// Whether `ending` (lower case, no dot) is one of `platform`'s listed endings
+/// AND belongs to that system alone: no system EmuWiz can play uses it as a
+/// file ending, and it is not an archive (owner, 31 Dec 2026: never `.bin`,
+/// `.md`, `.zip`, `.7z` or any ending a playable system also uses).
+pub(crate) fn is_own_ending(platform: &str, ending: &str) -> bool {
+    endings_for(platform).contains(&ending)
+        && !ARCHIVE_ENDINGS.contains(&ending)
+        && !crate::platform::PLATFORMS.iter().any(|other| {
+            other.id != platform
+                && !is_name_only(other.id)
+                && (other.has_strong_extension(ending) || other.has_weak_extension(ending))
+        })
+}
+
+/// Whether `path` ends in one of `platform`'s own endings ([`is_own_ending`]).
+/// A system with no entry has none, so no file has them.
+pub(crate) fn has_listed_ending(platform: &str, path: &Path) -> bool {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|ending| is_own_ending(platform, &ending.to_ascii_lowercase()))
 }
 
 /// Whether the nearest folder above `path` (inside `source_root`) names a

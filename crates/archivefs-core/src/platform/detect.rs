@@ -415,10 +415,18 @@ pub fn detect_platform_report(request: &DetectionRequest<'_>) -> PlatformDetecti
 
     // A folder that names a system EmuWiz knows by its folder name alone (no
     // emulator route) never outranks what the file itself shows for a
-    // playable system (owner, 31 Dec 2026): a `.fds` under `fds/` stays NES,
-    // a `.nds` under a DSi folder stays Nintendo DS. Such a folder names only
-    // files that show nothing better.
-    if let Some(folder) = folder_platform.filter(|id| crate::package_listing::is_name_only(id)) {
+    // playable system (owner, 31 Dec 2026): a `.fds` under `fds/` stays NES.
+    // The one exception the owner allowed: a file with an ending that belongs
+    // to that system alone (an `.sg` under `sg1000`); never `.bin`, `.md`, an
+    // archive or any ending a playable system also uses.
+    let listed_here = |folder: &str| {
+        extension.as_deref().is_some_and(|ending| {
+            crate::package_listing::is_own_ending(folder, &ending.to_ascii_lowercase())
+        })
+    };
+    if let Some(folder) =
+        folder_platform.filter(|id| crate::package_listing::is_name_only(id) && !listed_here(id))
+    {
         let file_shows_playable = evidence.iter().any(|item| {
             matches!(
                 item.source,

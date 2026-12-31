@@ -1085,11 +1085,23 @@ fn a_name_that_begins_like_two_systems_offers_none_of_them_first() {
 }
 
 #[test]
-fn a_name_only_folder_never_moves_a_playable_label_and_names_a_game_without_one() {
+fn a_mega_drive_guess_on_a_shared_ending_stays_and_keeps_play() {
     let mut lib = Lib::new();
     // The installed app labelled a raw dump under project-egg "Mega Drive" from a
-    // `SEGA` header. Project EGG has no emulator route, so the label stays and
-    // so does Play (owner, 31 Dec 2026).
+    // `SEGA` header. `.bin` is an ending playable systems use too, so the
+    // label stays and so does Play (owner, 31 Dec 2026).
+    for folder in ["fairchild-channel-f", "mega-duck-slash-cougar-boy"] {
+        for name in ["Game.bin", "Game.md"] {
+            lib.game(
+                &format!("{folder}/{name}"),
+                Some(("MegaDrive", "registry_detector")),
+            );
+        }
+    }
+    lib.game(
+        "project-egg/Game.md",
+        Some(("MegaDrive", "registry_detector")),
+    );
     lib.game(
         "project-egg/Package.bin",
         Some(("MegaDrive", "registry_detector")),
@@ -1113,10 +1125,20 @@ fn a_name_only_folder_never_moves_a_playable_label_and_names_a_game_without_one(
     let before = lib.db.all_folder_games().unwrap().len();
     let looked = lib.look().unwrap();
     assert_eq!(looked.set, 1);
-    assert_eq!(
-        lib.system_of("project-egg/Package.bin"),
-        Some(("MegaDrive".into(), "registry_detector".into()))
-    );
+    for path in [
+        "project-egg/Package.bin",
+        "project-egg/Game.md",
+        "fairchild-channel-f/Game.bin",
+        "fairchild-channel-f/Game.md",
+        "mega-duck-slash-cougar-boy/Game.bin",
+        "mega-duck-slash-cougar-boy/Game.md",
+    ] {
+        assert_eq!(
+            lib.system_of(path),
+            Some(("MegaDrive".into(), "registry_detector".into())),
+            "{path}"
+        );
+    }
     assert_eq!(
         lib.system_of("project-egg/Nothing.bin").map(|s| s.0),
         Some("Project EGG".to_string())
@@ -1203,15 +1225,15 @@ fn a_misfiled_game_under_a_name_only_folder_keeps_its_label() {
     lib.game("sg1000/Misfiled.nes", Some(("NES", "registry_detector")));
     lib.game("sg1000/Game.sg", Some(("MegaDrive", "registry_detector")));
     lib.game("sg1000/Unlabelled.sg", None);
-    assert_eq!(lib.look().unwrap().set, 1);
+    assert_eq!(lib.look().unwrap().set, 2);
     assert_eq!(
         lib.system_of("sg1000/Misfiled.nes"),
         Some(("NES".into(), "registry_detector".into()))
     );
-    // A playable label stays even for one of the folder system's own endings.
+    // A detector guess on one of the folder system's own endings is corrected.
     assert_eq!(
-        lib.system_of("sg1000/Game.sg"),
-        Some(("MegaDrive".into(), "registry_detector".into()))
+        lib.system_of("sg1000/Game.sg").map(|s| s.0),
+        Some("SG-1000".to_string())
     );
     assert_eq!(
         lib.system_of("sg1000/Unlabelled.sg").map(|s| s.0),

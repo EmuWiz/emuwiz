@@ -3701,20 +3701,27 @@ fn a_folder_only_system_never_takes_a_file_that_shows_a_playable_system() {
 }
 
 #[test]
-fn a_bin_in_a_project_egg_folder_is_listed_and_keeps_what_its_bytes_show() {
+fn a_mega_drive_bin_or_md_in_a_folder_only_folder_stays_mega_drive() {
     let tree = TempTree::new("project-egg-bin");
-    // The bytes look like a Mega Drive header. The folder names a system with
-    // no emulator route, so it does not outrank them (owner, 31 Dec 2026): a
-    // file is never given a system it cannot be played as over one its own
-    // bytes show.
+    // A real Mega Drive header. `.bin` and `.md` are endings playable systems
+    // use too, so a folder naming a system with no emulator route never takes
+    // the file (owner, 31 Dec 2026).
     let mut package = vec![0_u8; 0x200];
     package[0x100..0x10f].copy_from_slice(b"SEGA MEGA DRIVE");
+    for folder in [
+        "project-egg",
+        "fairchild-channel-f",
+        "mega-duck-slash-cougar-boy",
+    ] {
+        for name in ["Game.bin", "Game.md"] {
+            let file = tree.file(&format!("{folder}/{name}"), &package);
+            let report = detect_platform_report(
+                &DetectionRequest::new(&file, tree.path()).inspecting_content(),
+            );
+            assert_eq!(report.platform, Some("MegaDrive"), "{folder}/{name}");
+        }
+    }
     let target = tree.file("project-egg/Some Package.bin", &package);
-
-    let report =
-        detect_platform_report(&DetectionRequest::new(&target, tree.path()).inspecting_content());
-    assert_ne!(report.platform, Some("Project EGG"));
-    assert_ne!(report.deciding_source, Some(DetectionSource::FolderAlias));
     // Still listed as a package of that folder, so it is not lost.
     assert_eq!(
         crate::archive_kind_in_root(&target, tree.path()),
