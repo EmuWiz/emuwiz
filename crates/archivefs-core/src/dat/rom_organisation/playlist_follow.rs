@@ -1265,6 +1265,10 @@ pub fn finish_follows(
     // name, or a different file at each): the others follow, the mark stays
     // and is never removed meanwhile.
     let mut unsettled: Vec<(&str, Waiting)> = Vec::new();
+    // Steps of a finished (or wholly put back) ring whose moves come from the
+    // journals: their artwork is not worked out again from names when History
+    // already records it followed (see [`artwork_already_followed`]).
+    let mut ring_steps: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for id in &ids {
         let Some(transaction) = journals.iter().find(|j| &j.transaction_id == id) else {
             // Gone for good only when every journal could be read: one that
@@ -1302,7 +1306,10 @@ pub fn finish_follows(
         // settled. The journal says what each step did, so for a whole ring
         // that is finished (or wholly put back) the steps' own moves stand.
         let (forward, back, unsettled_here) = match ring_moves(transaction, &journals) {
-            Some((forward, back)) => (forward, back, None),
+            Some((forward, back)) => {
+                ring_steps.insert(id.as_str());
+                (forward, back, None)
+            }
             None => (forward, back, unsettled_here),
         };
         if let Some(why) = unsettled_here {
@@ -1318,14 +1325,26 @@ pub fn finish_follows(
                 // Artwork follows below, in step order.
                 later[slot].push((id.as_str(), group_step(transaction), moves));
             } else {
+                // A ring step whose artwork History already records as
+                // followed goes on with the lists only: the pictures are not
+                // moved a second time (a name is free again, or held by
+                // another game's picture, once the ring is over).
+                let stage = if ring_steps.contains(id.as_str())
+                    && artwork_already_followed(journal_dir, id, kind, &moves)
+                {
+                    FollowStage::Lists
+                } else {
+                    FollowStage::All
+                };
                 lines.extend(follow_in_home_locked(
-                    FollowStage::All,
+                    stage,
                     home,
                     journal_dir,
                     &[id.as_str()],
                     &unsettled,
                     kind,
                     &moves,
+                    &ring_steps,
                 ));
             }
         }
@@ -1346,6 +1365,9 @@ pub fn finish_follows(
             batches.sort_by(|a, b| a.1.0.cmp(&b.1.0).then(b.1.1.cmp(&a.1.1)));
         }
         for (id, _, moves) in &batches {
+            if ring_steps.contains(*id) && artwork_already_followed(journal_dir, id, kind, moves) {
+                continue;
+            }
             lines.extend(follow_in_home_locked(
                 FollowStage::Artwork,
                 home,
@@ -1354,6 +1376,7 @@ pub fn finish_follows(
                 &unsettled,
                 kind,
                 moves,
+                &ring_steps,
             ));
         }
         let history_ids: Vec<&str> = batches.iter().map(|(id, _, _)| *id).collect();
@@ -1366,6 +1389,7 @@ pub fn finish_follows(
             &unsettled,
             kind,
             &moves,
+            &ring_steps,
         ));
     }
     if games_away {
@@ -1391,6 +1415,48 @@ pub fn finish_follows(
         };
     }
     (!lines.is_empty()).then(|| lines.join(" "))
+}
+
+/// What History records of the artwork and manuals beside the games for this
+/// step: `None` when no change of that kind was really done, otherwise
+/// `Some(first file left behind)`. The latest done event of the kind decides,
+/// so a picture repair that records a later event without leftovers ends it.
+/// With `moves`, the event must cover every one of them. Only used for a step
+/// of a finished ring: there the file at a name is another game's once the
+/// ring is over, so working the pictures out from names again would move
+/// correct ones a second time (three seen on the owner's Spectrum run); what
+/// an earlier pass left alone cannot be planned from names afterwards and
+/// belongs to the picture repair.
+fn followed_artwork(
+    journal_dir: &Path,
+    id: &str,
+    kind: FollowKind,
+    moves: Option<&BTreeMap<PathBuf, PathBuf>>,
+) -> Option<Option<PathBuf>> {
+    events_of(journal_dir, id)
+        .iter()
+        .rev()
+        .find(|event| {
+            event.target == Target::RomMedia
+                && event.kind == kind
+                && !event.planned
+                && moves.is_none_or(|moves| {
+                    moves
+                        .iter()
+                        .all(|(from, to)| event.moves.iter().any(|(f, t)| f == from && t == to))
+                })
+        })
+        .map(|event| event.skipped.first().map(|(file, _)| file.clone()))
+}
+
+/// [`followed_artwork`] as a yes or no: the pictures are not worked out again.
+fn artwork_already_followed(
+    journal_dir: &Path,
+    id: &str,
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) -> bool {
+    followed_artwork(journal_dir, id, kind, Some(moves)).is_some()
 }
 
 /// The moves of one step of a ring of games that trade names, when the whole
@@ -1746,7 +1812,14 @@ pub(super) fn still_waits(
     kind: FollowKind,
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> Option<Waiting> {
-    what_still_waits(home, journal_dir, history_ids, kind, moves)
+    what_still_waits(
+        home,
+        journal_dir,
+        history_ids,
+        kind,
+        moves,
+        &std::collections::BTreeSet::new(),
+    )
 }
 
 /// What is left to do for `moves`, if anything: a list held by an open app, or
@@ -1757,6 +1830,7 @@ fn what_still_waits(
     history_ids: &[&str],
     kind: FollowKind,
     moves: &BTreeMap<PathBuf, PathBuf>,
+    rings: &std::collections::BTreeSet<&str>,
 ) -> Option<Waiting> {
     use crate::es_de_gamelist_relink as es_de;
     if let Some(home) = home {
@@ -1803,13 +1877,32 @@ fn what_still_waits(
         .collect();
     pointed.extend(crate::rom_folder_media::folder_moves(moves));
     pointed.extend(renamed_before(journal_dir, history_ids, kind, moves));
-    let left = match kind {
-        FollowKind::Follow => crate::rom_folder_media::plan(moves),
-        FollowKind::Undo => crate::es_de_media_follow::undo_plan(&of_games(
-            recorded_artwork(Target::RomMedia, journal_dir, history_ids),
-            moves,
-        )),
+    // Steps of a finished ring whose pictures History records as followed are
+    // not judged by name (each name holds another game's picture): what an
+    // earlier pass left alone is the picture repair's work, and keeps the mark.
+    let followed: Option<Vec<Option<PathBuf>>> = (!history_ids.is_empty()
+        && history_ids.iter().all(|id| rings.contains(id)))
+    .then(|| {
+        history_ids
+            .iter()
+            .map(|id| followed_artwork(journal_dir, id, kind, None))
+            .collect()
+    })
+    .flatten();
+    let left = if followed.is_some() {
+        Default::default()
+    } else {
+        match kind {
+            FollowKind::Follow => crate::rom_folder_media::plan(moves),
+            FollowKind::Undo => crate::es_de_media_follow::undo_plan(&of_games(
+                recorded_artwork(Target::RomMedia, journal_dir, history_ids),
+                moves,
+            )),
+        }
     };
+    if let Some(file) = followed.iter().flatten().flatten().next() {
+        return Some(held(file, Waiting::Artwork(file.clone())));
+    }
     if let Some((file, _)) = left.renames.first() {
         return Some(held(file, Waiting::Artwork(file.clone())));
     }
@@ -1961,6 +2054,7 @@ pub fn follow_in_home(
         &[],
         kind,
         moves,
+        &std::collections::BTreeSet::new(),
     )
 }
 
@@ -1977,7 +2071,16 @@ pub fn follow_in_home_stage(
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> Option<String> {
     let _one_at_a_time = follow_turn_or_mark(journal_dir, history_ids)?;
-    follow_in_home_locked(stage, home, journal_dir, history_ids, &[], kind, moves)
+    follow_in_home_locked(
+        stage,
+        home,
+        journal_dir,
+        history_ids,
+        &[],
+        kind,
+        moves,
+        &std::collections::BTreeSet::new(),
+    )
 }
 
 /// Following changes the records, the artwork and the lists beside the games.
@@ -2059,6 +2162,8 @@ fn follow_turn_within(journal_dir: &Path, wait: std::time::Duration) -> Option<F
 
 /// `keep`: ids whose mark stays even when this follow is complete (a game
 /// whose whereabouts are not settled); their mark is never removed here.
+/// `rings`: ids of finished-ring steps, whose pictures are not judged by name.
+#[allow(clippy::too_many_arguments)]
 fn follow_in_home_locked(
     stage: FollowStage,
     home: Option<&Path>,
@@ -2067,6 +2172,7 @@ fn follow_in_home_locked(
     keep: &[(&str, Waiting)],
     kind: FollowKind,
     moves: &BTreeMap<PathBuf, PathBuf>,
+    rings: &std::collections::BTreeSet<&str>,
 ) -> Option<String> {
     if moves.is_empty() {
         return None;
@@ -2162,7 +2268,7 @@ fn follow_in_home_locked(
                 record_romm_predictions(&cache, journal_dir, recorded_under, kind, moves)
             })
         }));
-        let waits = what_still_waits(home, journal_dir, history_ids, kind, moves);
+        let waits = what_still_waits(home, journal_dir, history_ids, kind, moves, rings);
         for id in history_ids {
             let kept = keep.iter().find(|(kept, _)| kept == id);
             match waits.as_ref().or(kept.map(|(_, why)| why)) {

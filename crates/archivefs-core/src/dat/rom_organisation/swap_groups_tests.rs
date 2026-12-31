@@ -989,6 +989,174 @@ fn the_pictures_of_longer_rings_follow_their_games_batch_by_batch() {
     }
 }
 
+/// A ring of three with a cover each, renamed step by step with each step's
+/// pictures followed as the page does. Returns the library, its journal
+/// folder, the steps' ids and the covers as the follows left them.
+fn followed_ring(prefix: &str) -> (Ring, PathBuf, Vec<String>, BTreeMap<String, String>) {
+    use crate::dat::rom_organisation::playlist_follow as follow;
+    let names = [
+        format!("{prefix} [a].nes"),
+        format!("{prefix} [a2].nes"),
+        format!("{prefix} [a3].nes"),
+    ];
+    let ring: Vec<&str> = names.iter().map(String::as_str).collect();
+    let lib = Ring::new(&ring);
+    std::fs::create_dir_all(lib.folder.join("covers")).unwrap();
+    for name in &ring {
+        let stem = name.trim_end_matches(".nes");
+        std::fs::write(
+            lib.folder.join("covers").join(format!("{stem}.png")),
+            format!("cover of {stem}"),
+        )
+        .unwrap();
+    }
+    let previews = lib.previews_of(&ring, &format!("ring-catch-up-{prefix}"));
+    let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+    let journal = lib.journal();
+    let mut ids: Vec<String> = Vec::new();
+    let applied = apply_rings(
+        &refs,
+        &lib.db,
+        &journal,
+        &RetroArchSaveLocations::default(),
+        1,
+        &AtomicBool::new(false),
+        Hooks {
+            parent: "catch-up-test",
+            after_batch: &mut |id| {
+                ids.push(id.to_string());
+                let journals = crate::dat::rename_apply::journal::list_journals(&journal).0;
+                let moves: BTreeMap<PathBuf, PathBuf> = journals
+                    .iter()
+                    .filter(|journal| journal.transaction_id == id)
+                    .flat_map(follow::applied_moves)
+                    .collect();
+                follow::follow_in_home_stage(
+                    follow::FollowStage::Artwork,
+                    None,
+                    &journal,
+                    &[id],
+                    follow::FollowKind::Follow,
+                    &moves,
+                );
+            },
+            progress: &mut |_| {},
+        },
+    );
+    assert!(applied.results.iter().all(|(_, result)| result.is_ok()));
+    let followed = covers_of(&lib);
+    assert!(
+        followed.keys().all(|name| !name.contains("(swapping")),
+        "{followed:?}"
+    );
+    (lib, journal, ids, followed)
+}
+
+fn covers_of(lib: &Ring) -> BTreeMap<String, String> {
+    std::fs::read_dir(lib.folder.join("covers"))
+        .unwrap()
+        .flatten()
+        .map(|entry| {
+            (
+                entry.file_name().to_string_lossy().into_owned(),
+                std::fs::read_to_string(entry.path()).unwrap(),
+            )
+        })
+        .collect()
+}
+
+/// The catch-up that runs when a mark's reason ends (RetroArch closed) must not
+/// work the pictures of a finished ring out from names a second time: each
+/// name then holds another game's picture, and the picture would move again.
+#[test]
+fn the_catch_up_of_a_finished_ring_does_not_move_its_followed_pictures_again() {
+    use crate::dat::rom_organisation::playlist_follow as follow;
+    let (lib, journal, ids, followed) = followed_ring("K");
+    for id in &ids {
+        follow::mark_follow_pending(&journal, id);
+    }
+    // The reason that held the mark is over: the catch-up runs.
+    follow::finish_follows(None, &journal, Some(&ids[..]));
+    assert_eq!(covers_of(&lib), followed, "no picture moved a second time");
+    assert!(
+        follow::pending_follows(&journal).is_empty(),
+        "nothing is owed: the marks are gone"
+    );
+}
+
+/// A step whose earlier pass left a picture alone (a shared name): the
+/// catch-up still does not plan it from names, and the mark stays until the
+/// picture repair records it done.
+#[test]
+fn a_picture_left_alone_in_a_finished_ring_keeps_the_mark_and_is_not_planned_by_name() {
+    use crate::dat::rom_organisation::playlist_follow as follow;
+    let (lib, journal, ids, followed) = followed_ring("L");
+    let journals = crate::dat::rename_apply::journal::list_journals(&journal).0;
+    // A step of the finished ring, with the moves the catch-up takes for it.
+    let (step, moves) = journals
+        .iter()
+        .find_map(|journal| {
+            follow::ring_moves(journal, &journals)
+                .filter(|(forward, _)| !forward.is_empty())
+                .map(|(forward, _)| (journal.transaction_id.clone(), forward))
+        })
+        .expect("a finished ring has steps");
+    follow::record_event_for(
+        follow::Target::RomMedia,
+        &journal,
+        &[step.as_str()],
+        follow::FollowKind::Follow,
+        &moves,
+        &crate::retroarch_playlist_relink::RelinkReport {
+            skipped: vec![(
+                lib.folder.join("covers").join("L [a].png"),
+                "its name is shared".into(),
+            )],
+            ..Default::default()
+        },
+    );
+    follow::mark_follow_pending(&journal, &step);
+    let say = |what: &str| {
+        format!(
+            "{what}: step {step}, batch ids {ids:?}, pending {:?}, events {:?}",
+            follow::pending_follows(&journal),
+            follow::events_of(&journal, &step)
+                .iter()
+                .map(|event| (event.target, event.kind, event.planned, event.skipped.len()))
+                .collect::<Vec<_>>()
+        )
+    };
+    follow::finish_follows(None, &journal, Some(std::slice::from_ref(&step)));
+    assert_eq!(
+        covers_of(&lib),
+        followed,
+        "a skipped picture is not planned by name"
+    );
+    assert!(
+        follow::pending_follows(&journal).contains(&step),
+        "{}",
+        say("the mark stays while a picture is left for the repair")
+    );
+    // The picture repair has dealt with it and records a later done follow
+    // with nothing left: the next catch-up lets the mark go, and still moves
+    // no picture.
+    follow::record_event_for(
+        follow::Target::RomMedia,
+        &journal,
+        &[step.as_str()],
+        follow::FollowKind::Follow,
+        &moves,
+        &crate::retroarch_playlist_relink::RelinkReport::default(),
+    );
+    follow::finish_follows(None, &journal, Some(std::slice::from_ref(&step)));
+    assert!(
+        !follow::pending_follows(&journal).contains(&step),
+        "{}",
+        say("the mark goes once the repair has recorded its follow")
+    );
+    assert_eq!(covers_of(&lib), followed, "no picture moved meanwhile");
+}
+
 /// One title in two formats (the same name as .nes and as .sfc) with one
 /// picture between them, each file in a ring of its own: the picture must not
 /// be left under a temporary name, whatever is done with it.
