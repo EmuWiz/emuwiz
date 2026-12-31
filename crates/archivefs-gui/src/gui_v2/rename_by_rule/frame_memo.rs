@@ -20,6 +20,10 @@ use std::time::{Duration, Instant};
 
 use super::RuleState;
 
+pub(super) const COUNTS_BEHIND: &str =
+    "Still counting: some of these numbers are a few seconds behind.";
+pub(super) const COUNTS_CURRENT: &str = "These numbers are up to date.";
+
 /// Lists shorter than this are answered fresh every frame.
 pub(super) const LONG_LIST: usize = 5_000;
 /// How long an answer is kept when nothing in [`Key`] changed: a backstop for
@@ -141,6 +145,9 @@ impl RuleState {
             };
             if waits && !memo.its_turn(kept, started) {
                 self.old_answers.set(true);
+                if kept.key != key {
+                    self.behind.set(true);
+                }
                 return answer.clone();
             }
         }
@@ -200,6 +207,22 @@ impl RuleState {
         if self.old_answers.take() {
             context.request_repaint_after(Duration::from_millis(100));
         }
+        let behind = self.behind.take();
+        if self.behind_said.replace(behind) != behind {
+            context.request_repaint();
+        }
+    }
+
+    /// Whether the counts shown are final. On a long list it is always said,
+    /// so that the page does not move when it changes.
+    pub(super) fn counts_line(&self) -> Option<&'static str> {
+        (self.rows.len() >= LONG_LIST).then(|| {
+            if self.behind_said.get() {
+                COUNTS_BEHIND
+            } else {
+                COUNTS_CURRENT
+            }
+        })
     }
 
     #[cfg(test)]

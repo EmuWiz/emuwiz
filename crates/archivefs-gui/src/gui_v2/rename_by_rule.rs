@@ -980,6 +980,10 @@ pub(super) struct RuleState {
     memo: std::cell::RefCell<frame_memo::FrameMemo>,
     /// The page showed an answer that waits for its turn to be worked out.
     old_answers: std::cell::Cell<bool>,
+    /// One of them is older than a change to the list: in the frame being
+    /// drawn, and what the page says of it.
+    behind: std::cell::Cell<bool>,
+    behind_said: std::cell::Cell<bool>,
     /// Names suggested for games no catalogue verified, and the ones turned
     /// down. Never identity, never saved.
     suggestions: suggestions::Suggestions,

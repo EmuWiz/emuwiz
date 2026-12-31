@@ -1,4 +1,5 @@
 use super::super::check_games::GameOutcome;
+use super::super::frame_memo::{COUNTS_BEHIND, COUNTS_CURRENT};
 use super::*;
 
 const CDTV: &str = "Commodore CDTV";
@@ -448,6 +449,9 @@ fn counts_wait_their_turn_and_what_a_rename_covers_does_not() {
     let mut state = long_page();
     let before = waiting(&state, CDTV);
     assert_eq!(state.ready_count(), 0);
+    let context = eframe::egui::Context::default();
+    state.draw_again_for_old_answers(&context);
+    assert_eq!(state.counts_line(), Some(COUNTS_CURRENT));
     state.hold_old_answers(true);
     let (path, more) = (PathBuf::from("/g/more.bin"), row("/g/more.bin"));
     state.rows.push(more);
@@ -455,10 +459,16 @@ fn counts_wait_their_turn_and_what_a_rename_covers_does_not() {
     let looks = state.worked_out();
     assert_eq!(waiting(&state, CDTV), before, "not its turn yet");
     assert_eq!(state.worked_out(), looks);
+    state.draw_again_for_old_answers(&context);
+    assert_eq!(state.counts_line(), Some(COUNTS_BEHIND), "the page says so");
     state.ready_count();
     assert_eq!(state.worked_out(), looks + 1, "counted at once");
     state.hold_old_answers(false);
     state.settles(before.unnamed + 1, |state| waiting(state, CDTV).unnamed);
+    state.draw_again_for_old_answers(&context);
+    waiting(&state, CDTV);
+    state.draw_again_for_old_answers(&context);
+    assert_eq!(state.counts_line(), Some(COUNTS_CURRENT));
     // Another list: nothing of the old one is shown for a moment.
     state.rows.pop();
     state.hold_old_answers(true);

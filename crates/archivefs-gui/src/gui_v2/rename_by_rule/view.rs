@@ -559,6 +559,13 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
             }
         }
     });
+    if let Some(line) = state.counts_line() {
+        ui.label(
+            egui::RichText::new(line)
+                .size(page_kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+        );
+    }
 }
 
 fn side_entry(ui: &mut egui::Ui, word: &str, number: usize, chosen: bool) -> bool {
