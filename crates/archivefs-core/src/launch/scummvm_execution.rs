@@ -146,12 +146,23 @@ pub fn preflight_scummvm_launch(
 
     let binding = resolve_scummvm_native_launch_binding_at(&request.expected_executable)
         .map_err(|detail| error(ScummVmLaunchPreflightErrorKind::BindingUnavailable, detail))?;
-    let report = inspect_scummvm_directory_with_executable(folder, &binding.executable);
+    // The drive may be asleep: a launch waits longer than a library scan.
+    let report = crate::scummvm_detection::with_launch_patience(|| {
+        inspect_scummvm_directory_with_executable(folder, &binding.executable)
+    });
     let (identity, facts) = canonical_identity_from_game_report(&report);
     let verified_id = report.verified_scummvm_game_id().ok_or_else(|| {
+        let slow = report
+            .evidence
+            .iter()
+            .any(|evidence| evidence.diagnostic.contains("timed out"));
         error(
             ScummVmLaunchPreflightErrorKind::ScummVmGameIdUnavailable,
-            "fresh ScummVM detection did not provide a verified engine:game ID",
+            if slow {
+                "ScummVM did not finish looking at the game's folder in time (the drive may still be waking up). Nothing was started; press Play again."
+            } else {
+                "fresh ScummVM detection did not provide a verified engine:game ID"
+            },
         )
     })?;
     let CanonicalIdentityStatus::Resolved(resolved) = &identity else {

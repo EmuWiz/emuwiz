@@ -122,6 +122,31 @@ pub const MAX_DETECTION_OUTPUT: usize = 64 * 1024;
 const MAX_FOLDER_ENTRIES: usize = 100_000;
 const MAX_FOLDER_DEPTH: usize = 32;
 const DETECTION_TIMEOUT: Duration = Duration::from_secs(15);
+/// What a launch waits for ScummVM to look at the game's folder. A drive that
+/// has gone to sleep (a USB hard disk) can take longer than a scan allows
+/// before it answers its first read: a cold folder of 230 files took 16 s.
+const LAUNCH_DETECTION_TIMEOUT: Duration = Duration::from_secs(120);
+
+thread_local! {
+    static PATIENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `work` with detection waiting as long as a launch may (the drive may
+/// be waking up). Only the calling thread is affected.
+pub fn with_launch_patience<R>(work: impl FnOnce() -> R) -> R {
+    let before = PATIENT.with(|flag| flag.replace(true));
+    let result = work();
+    PATIENT.with(|flag| flag.set(before));
+    result
+}
+
+fn detection_timeout() -> Duration {
+    if PATIENT.with(std::cell::Cell::get) {
+        LAUNCH_DETECTION_TIMEOUT
+    } else {
+        DETECTION_TIMEOUT
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScummVmDetectedGame {
@@ -356,7 +381,7 @@ fn detect_output(
     let result = run_detector_with_messages(
         executable,
         &[config_arg, path_arg, OsString::from("--detect")],
-        DETECTION_TIMEOUT,
+        detection_timeout(),
         MAX_DETECTION_OUTPUT,
     );
     let _ = fs::remove_file(&config);
@@ -875,7 +900,7 @@ fn spawn_tolerating_transient_text_busy(command: &mut Command) -> io::Result<std
 }
 
 fn run_detector(executable: &Path, args: &[OsString]) -> Result<Vec<u8>, ScummVmDetectionError> {
-    run_detector_bounded(executable, args, DETECTION_TIMEOUT, MAX_DETECTION_OUTPUT)
+    run_detector_bounded(executable, args, detection_timeout(), MAX_DETECTION_OUTPUT)
 }
 
 fn run_detector_bounded(
@@ -1854,6 +1879,15 @@ impl OsStringAppend for OsString {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_launch_waits_longer_than_a_scan_for_a_sleeping_drive() {
+        assert_eq!(detection_timeout(), DETECTION_TIMEOUT);
+        let inside = with_launch_patience(detection_timeout);
+        assert_eq!(inside, LAUNCH_DETECTION_TIMEOUT);
+        assert!(LAUNCH_DETECTION_TIMEOUT > Duration::from_secs(16));
+        assert_eq!(detection_timeout(), DETECTION_TIMEOUT);
+    }
+
     #[test]
     fn a_scummvm_signature_only_nominates_folders_holding_engine_data_files() {
         let root = tempfile::tempdir().unwrap();
