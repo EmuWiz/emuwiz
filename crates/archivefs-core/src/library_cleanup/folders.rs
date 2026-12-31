@@ -171,6 +171,13 @@ impl FolderRow {
     pub fn eligible(&self) -> bool {
         self.why_not.is_none()
     }
+    /// Nothing in it needs a person's own look: only proven moves, or an
+    /// empty folder games left. A folder with records to remove never is:
+    /// nothing proves where those games went, and a record may be the only
+    /// trace of one. Nor is an empty folder directly in a game folder.
+    pub fn is_plain(&self) -> bool {
+        self.eligible() && self.retire.is_empty() && !(self.is_empty_folder() && self.top_level)
+    }
     /// Records combined with their current record.
     pub fn combine_count(&self) -> usize {
         self.combine.len()

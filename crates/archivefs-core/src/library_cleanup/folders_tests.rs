@@ -261,6 +261,14 @@ fn everything_certain_is_cleaned_up_in_one_run_and_possible_moves_stay() {
         folder_list_everywhere(db, &gate, places, &cancel, &|_| {}).unwrap()
     };
     let list = look(&lib.db, &lib.places);
+    // "Select all eligible" goes by this: what stays here, stays there too.
+    let plain: Vec<_> = list.rows.iter().filter(|row| row.is_plain()).collect();
+    assert!(plain.iter().any(|row| left_empty(row)));
+    assert!(plain.iter().all(|row| row.retire_count() == 0));
+    assert!(list.rows.iter().any(|row| row.eligible()
+        && row.retire_count() > 0
+        && row.retired_possible_moves == 0
+        && !row.is_plain()));
     let totals = list.everything(true, &BTreeSet::new());
     assert_eq!(
         totals,

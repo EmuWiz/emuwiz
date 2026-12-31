@@ -778,22 +778,18 @@ fn undo(state: &mut State, ctx: &egui::Context, receipt: PathBuf) {
     });
 }
 
-/// Every eligible row, except empty folders directly in a game folder (a
-/// system's folder waiting for its first game, perhaps).
-/// "Select all eligible": the folders whose clean-up is plain. Folders with
-/// records that may have moved (a game of the same name and size is
-/// elsewhere) and empty folders directly in a game folder (perhaps waiting
-/// for a system's first game) are ticked by hand or with their own button.
+/// "Select all eligible": the folders whose clean-up is plain
+/// ([`FolderRow::is_plain`]). Folders with records to remove, and empty
+/// folders directly in a game folder (perhaps waiting for a system's first
+/// game), are ticked by hand or with their own button.
+///
+/// [`FolderRow::is_plain`]: archivefs_core::library_cleanup::folders::FolderRow::is_plain
 fn select_all(list: &FolderList) -> BTreeSet<String> {
     list.rows
         .iter()
-        .filter(|row| row.eligible() && !by_hand(row))
+        .filter(|row| row.is_plain())
         .map(|row| row.key.clone())
         .collect()
-}
-
-fn by_hand(row: &archivefs_core::library_cleanup::folders::FolderRow) -> bool {
-    (row.is_empty_folder() && row.top_level) || row.retired_possible_moves > 0
 }
 
 /// The eligible folders whose records may have moved.
@@ -843,10 +839,7 @@ fn poll(state: &mut State) {
                         .iter()
                         .filter(|row| {
                             // Never a removal: only what is proven.
-                            row.eligible()
-                                && row.retire_count() == 0
-                                && !by_hand(row)
-                                && row.folder.starts_with(folder)
+                            row.is_plain() && row.folder.starts_with(folder)
                         })
                         .map(|row| row.key.clone())
                         .collect(),
@@ -1473,8 +1466,8 @@ fn folders_part(
         if ui
             .button(format!("Select all eligible ({plain})"))
             .on_hover_text(
-                "Ticks the folders whose clean-up is plain. Folders whose games may have moved, \
-                 and empty folders directly in a game folder, are ticked by hand.",
+                "Ticks the folders where nothing is removed from your list: games that moved for \
+                 certain, and empty folders games left. Any other folder is ticked by hand.",
             )
             .clicked()
         {
@@ -1534,7 +1527,7 @@ fn draw_list(ui: &mut egui::Ui, list: &FolderList, chosen: &mut BTreeSet<String>
     let hand = list
         .rows
         .iter()
-        .filter(|row| row.eligible() && by_hand(row))
+        .filter(|row| row.eligible() && !row.is_plain())
         .count();
     if list.rows.is_empty() {
         ui.strong("Nothing to clean up: no folder has out-of-date records, and no empty folders were found.");
@@ -1547,9 +1540,9 @@ fn draw_list(ui: &mut egui::Ui, list: &FolderList, chosen: &mut BTreeSet<String>
     ));
     if hand > 0 {
         ui.weak(format!(
-            "{} of them are ticked by hand: their games may have moved, or they are empty \
-             folders directly in a game folder.",
-            hand
+            "{} to tick by hand: old entries would be removed there, or it is an empty folder \
+             directly in a game folder.",
+            plural(hand, "folder is", "folders are")
         ));
     }
     if list.looked_everywhere {
