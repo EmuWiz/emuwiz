@@ -5860,8 +5860,10 @@ pub(crate) fn archive_kind_in_root(path: &Path, source_root: &Path) -> Option<Ar
     // A folder that states another system in words ("project egg", or a name
     // such as "microsoft_xbox360_f_part1") is the same refusal: a `.bin` there
     // is never given a system from a content guess.
-    let named_elsewhere =
-        platform::other_system::other_system_from_folders(path, "MegaDrive").is_some();
+    // Only the folders inside the source root count: nothing above it takes part.
+    let named_elsewhere = path.strip_prefix(source_root).is_ok_and(|inside| {
+        platform::other_system::other_system_from_folders(inside, "MegaDrive").is_some()
+    });
     let header_match = !nested_match
         && !source_root_match
         && !named_elsewhere
