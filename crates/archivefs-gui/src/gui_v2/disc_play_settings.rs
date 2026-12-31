@@ -96,7 +96,7 @@ const MODES: [(DiscPlayMode, &str, &str); 4] = [
 ];
 
 pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
-    ui.collapsing("Play from ZIP (Xbox and Xbox 360 discs)", |ui| {
+    ui.collapsing("Play discs from a ZIP or a 7z or RAR", |ui| {
         let pass = ui.ctx().cumulative_pass_nr();
         let reopened = state
             .last_pass
@@ -140,6 +140,52 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State) {
                     .suffix(" GB"),
             );
         });
+        ui.add_space(6.0);
+        ui.strong("Discs in a 7z or RAR");
+        ui.weak(
+            "These cannot be played from directly. Automatic unpacks the one disc image to a temporary copy in EmuWiz's cache, checks the space first, and removes it when the game closes. Choose Mount for a system to try Ratarmount instead; if it cannot be used, EmuWiz says why and unpacks.",
+        );
+        ui.horizontal(|ui| {
+            ui.label("Largest disc unpacked for one play:");
+            ui.add(
+                egui::DragValue::new(&mut settings.temporary_limit_gb)
+                    .range(1..=100_000)
+                    .suffix(" GB"),
+            );
+        });
+        for system in ["GameCube", "Wii", "PS2", "PSP"] {
+            ui.horizontal(|ui| {
+                ui.label(format!("{system}:"));
+                let current = settings.per_system.get(system).copied();
+                let name = |mode: Option<DiscPlayMode>| match mode {
+                    None => "Use the setting above",
+                    Some(DiscPlayMode::Mount) => "Mount (Ratarmount)",
+                    Some(DiscPlayMode::Temporary) => "Temporary extraction",
+                    Some(_) => "Automatic",
+                };
+                egui::ComboBox::from_id_salt(("archive-way", system))
+                    .selected_text(name(current))
+                    .show_ui(ui, |ui| {
+                        for option in [
+                            None,
+                            Some(DiscPlayMode::Automatic),
+                            Some(DiscPlayMode::Mount),
+                            Some(DiscPlayMode::Temporary),
+                        ] {
+                            if ui.selectable_label(current == option, name(option)).clicked() {
+                                match option {
+                                    Some(mode) => {
+                                        settings.per_system.insert(system.to_string(), mode);
+                                    }
+                                    None => {
+                                        settings.per_system.remove(system);
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
+        }
         let changed = *settings != before;
         let moved = settings.keep_folder != before.keep_folder;
         let limit = settings.limit_bytes();
