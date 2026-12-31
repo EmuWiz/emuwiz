@@ -4142,6 +4142,17 @@ mod tests {
         assert_eq!(shown("anything else"), "anything else");
         let part = shown_for("game 1.7z.001", "anything else");
         assert_eq!(part, names::KEEPS_ITS_NAME_ROW);
+        // The row in the list says the same, never the reason of a split one.
+        let in_row = |name: &str, why: &str| {
+            let mut row = synthetic_row(1, Vec::new());
+            row.source = std::path::Path::new("/library").join(name);
+            row.preview = Err(why.into());
+            assert!(titles::row_title_only(&row), "{name}");
+            titles::row_title_only_reason(&row).to_string()
+        };
+        assert!(in_row("game 1.7z", names::NO_VERIFIED_NAME).contains("Check this game first"));
+        assert_eq!(in_row("game 1.rar", "anything else"), "anything else");
+        assert_eq!(in_row("game 1.7z.001", "x"), names::KEEPS_ITS_NAME_ROW);
         // An extracted game's program file keeps its name for its own reason.
         let mut row = synthetic_row(1, Vec::new());
         row.source = "/library/xbox/Made Up Game/default.xbe".into();

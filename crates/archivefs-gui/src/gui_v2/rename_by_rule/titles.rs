@@ -326,6 +326,19 @@ pub(super) fn title_only_reason(path: &Path) -> &'static str {
     }
 }
 
+/// The same for a row: one whole 7z or RAR says what its own check found, not
+/// what holds for an archive in several files.
+pub(super) fn row_title_only_reason(row: &RuleRow) -> &str {
+    match &row.preview {
+        Err(why) if !title_only(&row.source) && why == NO_VERIFIED_NAME => CHECK_IT_FIRST,
+        Err(why) if !title_only(&row.source) => why,
+        _ => title_only_reason(&row.source),
+    }
+}
+
+/// A 7z or RAR that no current check matched to one game.
+const CHECK_IT_FIRST: &str = "Not matched to one game yet, so the file keeps its name. Check this game first; its library title can change now.";
+
 /// A game in a collection archive, or a 7z or RAR file, is never offered a
 /// file rename. A game still waiting for a catalogue check keeps saying so,
 /// so it can be checked; one with several names keeps asking which it is.
@@ -641,7 +654,7 @@ pub(super) fn cell(
                         egui::RichText::new(format!(
                             "Title: {}. {}",
                             row.title,
-                            title_only_reason(&row.source)
+                            row_title_only_reason(row)
                         ))
                         .size(page_kit::SMALL)
                         .color(blue::DIM_TEXT),
