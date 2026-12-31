@@ -515,7 +515,7 @@ fn source_root(archive: &PersistedArchive) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn names(listing: &Listing) -> Vec<String> {
@@ -533,6 +533,14 @@ mod tests {
     /// The snapshot is read, not looked at again: a file removed outside
     /// EmuWiz shows once the background pass found the change; EmuWiz's own
     /// moves forget just their folders at once (and move the generation).
+    /// Sets `folder`'s change time to an hour ago (tests only).
+    pub(crate) fn set_folder_time_in_the_past(folder: &Path) {
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        std::fs::File::open(folder)
+            .and_then(|dir| dir.set_modified(hour_ago))
+            .expect("set the folder's time");
+    }
+
     #[test]
     fn the_snapshot_changes_by_the_background_pass_or_by_emuwizs_own_moves() {
         let dir = tempfile::tempdir().unwrap();
@@ -540,6 +548,10 @@ mod tests {
         std::fs::create_dir(&folder).unwrap();
         std::fs::write(folder.join("a.bin"), b"a").unwrap();
         std::fs::write(folder.join("b.bin"), b"b").unwrap();
+        // A change time well in the past, so the removal below always moves
+        // it (file times tick coarsely; a removal in the same tick as the
+        // listing would otherwise leave the time as it was).
+        set_folder_time_in_the_past(&folder);
         let gate = crate::bounded_paths::PathGate::new();
         let list = || folder_listing(&gate, &folder, Some(dir.path()));
         assert_eq!(names(&list()), ["a.bin", "b.bin"]);
