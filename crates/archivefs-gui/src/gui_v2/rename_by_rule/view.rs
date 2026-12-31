@@ -269,7 +269,7 @@ fn progress_and_result(
     // While games are being renamed, what an earlier rename did (and its Undo,
     // which cannot be pressed) is not in the way of how far this one is.
     let last_shown = state.last_rename_shown() && state.applying.is_none();
-    if state.message.is_some() || last_shown || state.permissions.pending > 0 {
+    if state.message.is_some() || last_shown || state.permissions.any_to_show() {
         egui::Frame::new()
             .fill(blue::INSET)
             .stroke(egui::Stroke::new(1.0_f32, blue::CYAN.gamma_multiply(0.7)))

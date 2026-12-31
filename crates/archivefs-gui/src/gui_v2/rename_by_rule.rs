@@ -1413,12 +1413,12 @@ impl RuleState {
                 return;
             }
         };
-        // A "Finish pending" that works on games in the same folders is still
+        // A "Finish pending" that works in the same systems is still
         // running: wait for it. One working on other systems never holds this.
-        let folders = permissions::destination_folders(self);
-        if self.permissions.holds(&folders) {
+        let files = permissions::files_of(self);
+        if self.permissions.holds(&files) {
             self.message = Some(
-                "The artwork and game lists of an earlier rename in these folders are still being finished. Try again in a moment. Nothing was changed.".into(),
+                "The artwork and game lists of an earlier rename of this system are still being finished. Try again in a moment. Nothing was changed.".into(),
             );
             return;
         }
@@ -1804,7 +1804,8 @@ impl RuleState {
         }
         self.message = Some(self.resume.with_account(message));
         if let Ok((_, journal, _)) = self.locations() {
-            self.permissions.refresh_pending(&journal);
+            self.permissions
+                .refresh_pending(&journal, &self.last_transaction);
         }
         Some(renamed)
     }
@@ -2411,7 +2412,9 @@ impl App {
         if !self.rename_rule.permissions.checked {
             self.rename_rule.permissions.checked = true;
             if let Ok((_, journal, _)) = self.rename_rule.locations() {
-                self.rename_rule.permissions.refresh_pending(&journal);
+                self.rename_rule
+                    .permissions
+                    .refresh_pending(&journal, &self.rename_rule.last_transaction);
             }
         }
         if !self.rename_rule.rows.is_empty() {
@@ -2991,6 +2994,7 @@ mod resume_tests;
 mod suggestions;
 pub(super) mod titles;
 mod view;
+mod waiting_status;
 mod why_not_ready;
 pub(super) use view::{setup_open, show_rule_card};
 

@@ -507,23 +507,30 @@ pub fn list_pictures_approving(
                 .map(|line| line.from.clone()),
         )
         .collect();
-    share_names(&mut out, &shared_wants, &leaving, approved);
-    let settled: BTreeSet<PathBuf> = own.union(&leaving).chain(&shared_wants).cloned().collect();
+    let left_alone = share_names(&mut out, &shared_wants, &leaving, approved);
+    leave_alone(&mut out, &left_alone);
+    let settled: BTreeSet<PathBuf> = own
+        .union(&leaving)
+        .chain(&shared_wants)
+        .chain(&left_alone)
+        .cloned()
+        .collect();
     keep_both(&mut out, &settled, &displaced);
     retire_parked(&mut out);
     out
 }
 
 /// A name a renamed game shares with a game file that was not renamed can
-/// show one picture only. The one there stays and the renamed game's is kept
-/// beside it, unless the person chose for its folder that the renamed game's
-/// takes the name and the one there is kept beside it.
+/// show one picture only. The one there stays, and the renamed game's picture
+/// is left exactly where it is, unless the person chose for its folder that it
+/// takes the name and the one there is kept beside it. Returns the pictures
+/// left that way.
 fn share_names(
     out: &mut PictureListing,
     shared_wants: &BTreeSet<PathBuf>,
     leaving: &BTreeSet<PathBuf>,
     approved: &Approved,
-) {
+) -> BTreeSet<PathBuf> {
     let mut held: Vec<(usize, PathBuf, PathBuf)> = Vec::new();
     for (number, line) in out.lines.iter().enumerate() {
         let (Action::Conflict, Some(to), Evidence::Proven) = (line.action, &line.to, line.evidence)
@@ -539,9 +546,10 @@ fn share_names(
     }
     let Approved::Taking { shared, .. } = approved else {
         out.name_shared = held.into_iter().map(|(_, from, _)| from).collect();
-        return;
+        return out.name_shared.clone();
     };
     let mut taken = BTreeSet::new();
+    let mut moving = BTreeSet::new();
     for (number, from, to) in held {
         out.name_shared.insert(from.clone());
         // Only a move can follow the other picture out of the way.
@@ -557,6 +565,7 @@ fn share_names(
             continue;
         };
         taken.insert(to.clone());
+        moving.insert(from.clone());
         out.lines[number].action = Action::Move;
         let aside = Line {
             action: Action::AlternativeMove,
@@ -575,6 +584,46 @@ fn share_names(
         out.moves.push((to.clone(), beside.clone()));
         out.moves.push((from, to.clone()));
         out.alternatives.push((to, beside));
+    }
+    out.name_shared.difference(&moving).cloned().collect()
+}
+
+/// Takes every step of the pictures in `left` out of the plan: each gets one
+/// row saying it stays. A move into the name one of them holds is refused the
+/// name, so that its picture is kept beside it instead.
+fn leave_alone(out: &mut PictureListing, left: &BTreeSet<PathBuf>) {
+    let mut wanted: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    out.lines.retain(|line| {
+        let stays = left.contains(&line.from);
+        if stays
+            && line.action == Action::Conflict
+            && let Some(to) = &line.to
+        {
+            wanted
+                .entry(line.from.clone())
+                .or_insert_with(|| to.clone());
+        }
+        !stays
+    });
+    out.moves
+        .retain(|(from, to)| !left.contains(from) && !left.contains(to));
+    out.refused_moves.retain(|(from, _)| !left.contains(from));
+    for line in &mut out.lines {
+        if line.action == Action::Move
+            && let Some(to) = &line.to
+            && left.contains(to)
+        {
+            line.action = Action::Conflict;
+            out.refused_moves.insert((line.from.clone(), to.clone()));
+        }
+    }
+    for from in left {
+        out.lines.push(Line {
+            action: Action::Retain,
+            from: from.clone(),
+            to: wanted.remove(from),
+            evidence: Evidence::Proven,
+        });
     }
 }
 
@@ -1075,10 +1124,13 @@ mod shared_name_tests {
         let wants = [held.clone()].into();
 
         let mut left = out.clone();
-        share_names(&mut left, &wants, &BTreeSet::new(), &Approved::none());
+        let alone = share_names(&mut left, &wants, &BTreeSet::new(), &Approved::none());
         assert_eq!(left.name_shared, [stranded.clone()].into());
+        leave_alone(&mut left, &alone);
         keep_both(&mut left, &wants, &BTreeSet::new());
-        assert_eq!(left.lines[0].action, Action::AlternativeMove);
+        assert_eq!(left.lines.len(), 1);
+        assert_eq!(left.lines[0].action, Action::Retain);
+        assert!(left.moves.is_empty());
 
         let taking = Approved::Taking {
             probable: Box::new(Approved::none()),

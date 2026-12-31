@@ -56,6 +56,14 @@ pub struct RepairPlan {
     /// (the name, the different picture kept beside it): for a later choice.
     #[serde(default)]
     pub alternatives: Vec<(PathBuf, PathBuf)>,
+    /// (picture, why) of those the plan leaves where they are: kept in
+    /// History, never recorded as dealt with.
+    #[serde(default)]
+    pub left: Vec<(PathBuf, String)>,
+    /// Pictures at ordinary names the plan does not touch because a picture of
+    /// the same size is already at the name they would have.
+    #[serde(default)]
+    pub same_size_there: Vec<PathBuf>,
     /// Every step was made: a later repair plans afresh.
     #[serde(default)]
     pub finished: bool,
@@ -239,10 +247,70 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
             );
         }
     }
+    plan.left = left_by(listing, &plan);
+    plan.same_size_there = same_size_there(listing, &plan);
     plan.alternatives.clone_from(&listing.alternatives);
     plan.conflicts.sort();
     plan.conflicts.dedup();
     plan
+}
+
+const LEFT_SHARED: &str = "its name is also the name of a game that was not renamed";
+const LEFT_CONFLICT: &str = "a different picture has the name";
+const LEFT_PROBABLE: &str = "matched by file name only";
+const LEFT_UNKNOWN: &str = "whose picture it is could not be told";
+
+fn under_temporary_name(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().contains(" (swapping"))
+}
+
+/// The pictures of `listing` that no step of `plan` takes from where they are
+/// and that still want something, each with the first reason that applies.
+fn left_by(listing: &PictureListing, plan: &RepairPlan) -> Vec<(PathBuf, String)> {
+    let of = |action: Action| {
+        listing
+            .lines
+            .iter()
+            .filter(move |line| line.action == action)
+            .map(|line| &line.from)
+    };
+    let why = listing
+        .name_shared
+        .iter()
+        .map(|from| (from, LEFT_SHARED))
+        .chain(of(Action::Conflict).map(|from| (from, LEFT_CONFLICT)))
+        .chain(plan.conflicts.iter().map(|(from, _)| (from, LEFT_CONFLICT)))
+        .chain(listing.probable.iter().map(|l| (&l.from, LEFT_PROBABLE)))
+        .chain(
+            of(Action::Retain)
+                .filter(|from| under_temporary_name(from))
+                .map(|from| (from, LEFT_UNKNOWN)),
+        );
+    let taken: BTreeSet<&PathBuf> = plan.steps.iter().map(|step| &step.from).collect();
+    let mut left = std::collections::BTreeMap::new();
+    for (from, reason) in why.filter(|(from, _)| !taken.contains(from)) {
+        left.entry(from.clone())
+            .or_insert_with(|| reason.to_string());
+    }
+    left.into_iter().collect()
+}
+
+fn same_size_there(listing: &PictureListing, plan: &RepairPlan) -> Vec<PathBuf> {
+    let not: BTreeSet<&PathBuf> = plan
+        .steps
+        .iter()
+        .map(|step| &step.from)
+        .chain(plan.left.iter().map(|(from, _)| from))
+        .collect();
+    let there: BTreeSet<&PathBuf> = listing
+        .lines
+        .iter()
+        .filter(|line| line.action == Action::Reuse)
+        .map(|line| &line.from)
+        .filter(|from| !not.contains(from) && !under_temporary_name(from))
+        .collect();
+    there.into_iter().cloned().collect()
 }
 
 fn saved_at(journal_dir: &Path, operation: &str) -> Result<PathBuf, String> {
@@ -369,6 +437,11 @@ pub struct RepairReport {
     /// Files the preview took as the same by their size that are not; both
     /// were kept.
     pub differed: usize,
+    /// Of the pictures History had as skipped and no longer shows as waiting:
+    /// those not touched because a same-size picture is at the wanted name,
+    /// and the others, which needed nothing.
+    pub same_size_there: usize,
+    pub needed_nothing: usize,
 }
 
 fn carry_out(plan: &RepairPlan) -> RepairReport {
@@ -503,11 +576,14 @@ pub fn repair(
         });
     }
     save(journal_dir, &plan)?;
-    let report = carry_out(&plan);
+    let mut report = carry_out(&plan);
     if report.failed.is_empty() {
         // Settled first: cut short here, the next run resumes this repair and
         // settles again.
-        settle::settle(journal_dir, &plan)?;
+        let dropped = settle::settle(journal_dir, &plan)?;
+        let there: BTreeSet<&PathBuf> = plan.same_size_there.iter().collect();
+        report.same_size_there = dropped.iter().filter(|file| there.contains(file)).count();
+        report.needed_nothing = dropped.len() - report.same_size_there;
         plan.finished = true;
         save(journal_dir, &plan)?;
     }

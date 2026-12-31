@@ -11,9 +11,16 @@ pub(super) fn file(journal_dir: &Path, history_id: &str, kind: &str) -> PathBuf 
     record_folder(journal_dir).join(format!("{history_id}.{kind}"))
 }
 
-/// Whether `history_id` was settled and nothing has marked it since.
+/// Whether `history_id` was settled and nothing has marked it since. A mark
+/// that names a failure always counts, whatever the clock says.
 #[must_use]
 pub fn is_settled(journal_dir: &Path, history_id: &str) -> bool {
+    use super::follow_waiting::{Waiting, note_of};
+    if note_of(journal_dir, history_id)
+        .is_some_and(|note| matches!(note.why, Waiting::Failed { .. }))
+    {
+        return false;
+    }
     let written = |kind| {
         std::fs::metadata(file(journal_dir, history_id, kind))
             .and_then(|meta| meta.modified())

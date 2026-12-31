@@ -256,6 +256,13 @@ pub fn repair(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
         report.failed.len(),
         report.conflicts.len()
     );
+    if report.same_size_there + report.needed_nothing > 0 {
+        let _ = writeln!(
+            out,
+            "{} pictures at ordinary names were not touched: a same-size picture is already at the wanted name. {} more needed nothing. They are no longer shown as waiting; the earlier History entries are kept beside the new ones and Undo restores them.",
+            report.same_size_there, report.needed_nothing
+        );
+    }
     for (file, why) in &report.failed {
         let _ = writeln!(out, "FAILED\t{}\t{why}", file.display());
     }
