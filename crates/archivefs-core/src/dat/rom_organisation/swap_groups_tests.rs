@@ -1061,8 +1061,45 @@ fn the_catch_up_of_a_finished_ring_does_not_move_its_followed_pictures_again() {
         follow::mark_follow_pending(&journal, id);
     }
     // The reason that held the mark is over: the catch-up runs.
-    follow::finish_follows(None, &journal, Some(&ids));
+    follow::finish_follows(None, &journal, Some(&ids[..]));
     assert_eq!(covers(), followed, "no picture moved a second time");
+    assert!(
+        follow::pending_follows(&journal).is_empty(),
+        "nothing is owed: the marks are gone"
+    );
+    // A step whose earlier pass left a picture alone (a shared name): the
+    // catch-up still does not plan it from names, and the mark stays until the
+    // picture repair records it done.
+    let left_alone = lib.folder.join("covers").join("K [a].png");
+    let journals = crate::dat::rename_apply::journal::list_journals(&journal).0;
+    let first = journals
+        .iter()
+        .find(|journal| journal.transaction_id == ids[0])
+        .unwrap();
+    let moves: BTreeMap<PathBuf, PathBuf> = follow::applied_moves(first);
+    follow::record_event_for(
+        follow::Target::RomMedia,
+        &journal,
+        &[ids[0].as_str()],
+        follow::FollowKind::Follow,
+        &moves,
+        &crate::retroarch_playlist_relink::RelinkReport {
+            skipped: vec![(left_alone, "its name is shared".into())],
+            ..Default::default()
+        },
+    );
+    follow::mark_follow_pending(&journal, &ids[0]);
+    follow::finish_follows(None, &journal, Some(&ids[..1]));
+    assert_eq!(
+        covers(),
+        followed,
+        "a skipped picture is not planned by name"
+    );
+    assert_eq!(
+        follow::pending_follows(&journal),
+        vec![ids[0].clone()],
+        "the mark stays while a picture is left for the repair"
+    );
 }
 
 /// One title in two formats (the same name as .nes and as .sfc) with one
