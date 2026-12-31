@@ -4046,6 +4046,61 @@ pub(crate) mod multidisc {
         assert!(blocker.detail.contains("unsafe"), "{}", blocker.detail);
     }
 
+    /// Owner 2026-12-31: with several different native RetroArch copies and
+    /// no saved choice, Play says which copy it starts and the line carries a
+    /// "Choose…" button to Emulator Setup. One copy (what a saved choice
+    /// leaves), or one program under two names, says nothing.
+    #[test]
+    fn two_different_native_copies_are_named_with_a_choose_button_and_one_copy_is_silent() {
+        use crate::gui_v2::launch_readiness_summary::{
+            ReadinessAction, ReadinessFreshness, UNCHOSEN_COPY_BUTTON, project,
+        };
+        use archivefs_core::emulator_environment::EncodedPath;
+        let (plan, mut context, _, _) = fixture(&["m3u"], None);
+        let mut aside_for = |paths: &[&str]| {
+            context.environment.profiles[0].evidence.executables = paths
+                .iter()
+                .map(|path| EncodedPath::from_path(&PathBuf::from(path)))
+                .collect();
+            let input = LaunchReadinessInput::Plan {
+                plan: plan.clone(),
+                retroarch: Some(context.clone()),
+                retroarch_scanned: true,
+                standalone_scans_complete: true,
+                dolphin: None,
+                pcsx2: None,
+                duckstation: None,
+                ppsspp: None,
+                rpcs3: None,
+                xemu: None,
+                xenia: None,
+                melonds: None,
+                cemu: None,
+                flycast: None,
+                xroar: None,
+                azahar: None,
+                vita3k: None,
+                vice: None,
+                amiga_whdload: None,
+                #[cfg(target_os = "linux")]
+                shadps4: None,
+            };
+            project(&input, ReadinessFreshness::Current).chosen_copy_aside
+        };
+        let aside = aside_for(&["/usr/bin/retroarch", "/opt/retroarch/retroarch"])
+            .expect("two different copies are named");
+        assert!(aside.line.contains("/usr/bin/retroarch"), "{}", aside.line);
+        assert_eq!(
+            aside.fixes,
+            vec![(
+                ReadinessAction::SetUpEmulator,
+                UNCHOSEN_COPY_BUTTON.to_string()
+            )]
+        );
+        assert!(aside_for(&["/usr/bin/retroarch"]).is_none());
+        assert!(aside_for(&["/usr/bin/retroarch", "/usr/bin/retroarch"]).is_none());
+    }
+
     /// "Play once using …" is offered only where choosing that route once
     /// really builds a launch request, the gate "Use once" uses: with the
     /// RetroArch it would start, yes; with no RetroArch to start, no.

@@ -834,7 +834,6 @@ pub(crate) fn project_gated(
     attach_lost_saves_notice(&mut summary, input);
     attach_findings(&mut summary, input);
     attach_pcsx2_choice_note(&mut summary, input);
-    attach_unchosen_retroarch_copy_note(&mut summary, input);
     if let LaunchReadinessInput::Plan { plan, .. } = input
         && matches!(
             summary.status,
@@ -843,6 +842,7 @@ pub(crate) fn project_gated(
     {
         summary.chosen_copy_aside = chosen_copy_aside(plan);
     }
+    attach_unchosen_retroarch_copy_note(&mut summary, input);
     if let LaunchReadinessInput::Plan { plan, .. } = input
         && !matches!(
             summary.status,
@@ -1151,7 +1151,8 @@ fn attach_unchosen_retroarch_copy_note(
     if !matches!(
         summary.status,
         ReadinessPresentationState::Ready | ReadinessPresentationState::ReadyWithWarnings
-    ) {
+    ) || summary.chosen_copy_aside.is_some()
+    {
         return;
     }
     let Some(candidate) = selected_candidate(plan) else {
@@ -1161,14 +1162,22 @@ fn attach_unchosen_retroarch_copy_note(
         return;
     };
     if let Some(copy) = context.unchosen_native_copy(*profile) {
-        summary.warnings.push(unchosen_copy_line(&copy));
+        // Shown like the other copy notes, with a small button that opens
+        // Emulator Setup at the copies list (the route the disc card uses).
+        summary.chosen_copy_aside = Some(ChosenCopyAside {
+            line: unchosen_copy_line(&copy),
+            fixes: vec![(ReadinessAction::SetUpEmulator, UNCHOSEN_COPY_BUTTON.into())],
+        });
     }
 }
+
+/// The button on that line.
+pub(crate) const UNCHOSEN_COPY_BUTTON: &str = "Choose…";
 
 /// The line itself; the choice is made in Emulator Setup ("Use this installation").
 pub(crate) fn unchosen_copy_line(copy: &std::path::Path) -> String {
     format!(
-        "Several RetroArch copies are installed and none is chosen: Play starts {}. To pick another, choose a copy in Emulator Setup.",
+        "Several RetroArch copies are installed and none is chosen: Play starts {}.",
         copy.display()
     )
 }
