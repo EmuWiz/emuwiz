@@ -5,7 +5,7 @@
 //! ownership itself), and what a rename would still do is said before
 //! anything starts. Follow-ups left pending are finished with one button.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
@@ -29,6 +29,10 @@ pub(super) struct PermissionCheck {
     pub pending: usize,
     /// What they wait for, in words.
     pub waits_for: String,
+    /// Where the games of the renames a running "Finish pending" works on are
+    /// (folder names). `None` until its worker has looked: then it is
+    /// treated as holding everything, briefly.
+    finishing_places: std::sync::Arc<std::sync::Mutex<Option<follow_waiting::PendingPlaces>>>,
     looked: Option<std::time::Instant>,
     /// The day EmuWiz last read RomM's list, when it ever did.
     pub romm_read_on: Option<String>,
@@ -57,6 +61,14 @@ fn moves_of(state: &RuleState) -> BTreeMap<PathBuf, PathBuf> {
     moves
 }
 
+/// The folders (by name) the shown previews would rename games into.
+pub(super) fn destination_folders(state: &RuleState) -> BTreeSet<String> {
+    moves_of(state)
+        .values()
+        .filter_map(|new| Some(new.parent()?.file_name()?.to_string_lossy().into_owned()))
+        .collect()
+}
+
 /// The waiting count and what they wait for, read now (on a worker).
 fn waiting_now(journal: &std::path::Path) -> (usize, String) {
     let found = (
@@ -74,6 +86,36 @@ impl PermissionCheck {
 
     pub fn busy(&self) -> bool {
         self.finishing.is_some()
+    }
+
+    /// A "Finish pending" that never ends, working on `places` (`None`: its
+    /// worker has not looked yet). The returned sender keeps it running.
+    #[cfg(test)]
+    pub(super) fn pretend_finishing(
+        &mut self,
+        places: Option<follow_waiting::PendingPlaces>,
+    ) -> std::sync::mpsc::Sender<(Option<String>, usize, String)> {
+        let (sender, receiver) = channel();
+        self.finishing = Some(receiver);
+        *self
+            .finishing_places
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = places;
+        sender
+    }
+
+    /// Whether a running "Finish pending" works on games in any of `folders`:
+    /// only then may a rename into them not start. A repair of one system
+    /// never holds the renaming of another.
+    pub fn holds(&self, folders: &BTreeSet<String>) -> bool {
+        if self.finishing.is_none() {
+            return false;
+        }
+        let places = self
+            .finishing_places
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        places.as_ref().is_none_or(|places| places.meets(folders))
     }
 
     /// Asks a worker for the waiting count and words; the answer is taken by
@@ -182,8 +224,23 @@ impl RuleState {
         };
         let home = (!cfg!(test)).then(follow::home_folder).flatten();
         let (sender, receiver) = channel();
+        // The person asked: whatever failed before is tried again now.
+        follow_waiting::forget_failures(&journal);
+        let places = self.permissions.finishing_places.clone();
+        *places
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         std::thread::spawn(move || {
+            *places
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(follow_waiting::pending_places(&journal));
             let line = follow::finish_follows(home.as_deref(), &journal, None);
+            // Still waiting after this try: not repeated by itself until
+            // what it depended on changes (the button tries again).
+            for id in follow::pending_follow_ids(&journal) {
+                follow_waiting::remember_failure(&journal, &id);
+            }
             let (pending, words) = waiting_now(&journal);
             let _ = sender.send((line, pending, words));
         });
@@ -368,5 +425,48 @@ mod romm_age_tests {
         for word in ["stale", "out of date", "outdated", "first"] {
             assert!(!lower.contains(word), "{word}: nothing here tested that");
         }
+    }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+    use follow_waiting::PendingPlaces;
+
+    fn folders(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    #[test]
+    fn a_finish_on_one_system_holds_only_renames_into_its_folders() {
+        let mut check = PermissionCheck::default();
+        assert!(
+            !check.holds(&folders(&["zxs"])),
+            "nothing running holds nothing"
+        );
+        let _running = check.pretend_finishing(Some(PendingPlaces::Some(folders(&["zxs"]))));
+        assert!(check.holds(&folders(&["zxs"])));
+        assert!(
+            check.holds(&folders(&["atari2600", "zxs"])),
+            "one shared folder is enough"
+        );
+        assert!(
+            !check.holds(&folders(&["atari2600"])),
+            "an unrelated system is free"
+        );
+    }
+
+    #[test]
+    fn a_finish_that_has_not_looked_yet_or_cannot_say_where_holds_everything() {
+        let mut check = PermissionCheck::default();
+        let _first = check.pretend_finishing(None);
+        assert!(check.holds(&folders(&["atari2600"])));
+        let _second = check.pretend_finishing(Some(PendingPlaces::Anywhere));
+        assert!(check.holds(&folders(&["atari2600"])));
+        let _third = check.pretend_finishing(Some(PendingPlaces::None));
+        assert!(
+            !check.holds(&folders(&["atari2600"])),
+            "nothing waits, nothing to hold"
+        );
     }
 }

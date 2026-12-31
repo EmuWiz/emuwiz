@@ -244,8 +244,21 @@ pub(super) fn apply_steps(
                 }
             };
         let earlier = apply_swaps(db, &swaps, &[], chunk, journal, saves, control, &operation);
-        if let Some(line) = earlier.lines.first() {
-            let _ = followed.set(line.clone());
+        // One account of the whole operation from every part's History
+        // record, not the line of a single batch (24,000 files followed and
+        // the page said 1,000).
+        let events: Vec<_> = earlier
+            .ids
+            .iter()
+            .flat_map(|id| {
+                archivefs_core::dat::rom_organisation::playlist_follow::events_of(journal, id)
+            })
+            .collect();
+        if let Some(text) = archivefs_core::dat::rom_organisation::playlist_follow::summarise(
+            &events,
+            &earlier.lines,
+        ) {
+            let _ = followed.set(text);
         }
         return earlier.done;
     }
@@ -295,6 +308,9 @@ pub(super) fn apply_steps(
 pub(super) struct Earlier {
     done: Vec<(std::path::PathBuf, Result<String, String>)>,
     lines: Vec<String>,
+    /// The History ids of the parts the swaps made, so the result can be
+    /// summed over all of them.
+    ids: Vec<String>,
 }
 
 /// Said after an Apply that left pictures alone: never silently.
@@ -400,6 +416,7 @@ fn apply_swaps(
     Earlier {
         done: applied.results,
         lines,
+        ids: applied.ids.clone(),
     }
 }
 
@@ -432,6 +449,7 @@ fn apply_parts(
     use archivefs_core::dat::rom_organisation::playlist_follow as follow;
 
     let mut done = earlier.done;
+    let swap_ids = earlier.ids;
     done.reserve(previews.len());
     let mut applied = 0;
     let mut lines = earlier.lines;
@@ -618,10 +636,11 @@ fn apply_parts(
     // One batch says its own line; more give one account of
     // the whole, with everything left behind counted.
     let said = match lines.as_slice() {
-        [line] if steps == 1 => Some(line.clone()),
+        [line] if steps == 1 && swap_ids.is_empty() => Some(line.clone()),
         _ => {
             use archivefs_core::dat::rom_organisation::playlist_follow as follow;
             let mut ids: Vec<&String> = done.iter().filter_map(|(_, r)| r.as_ref().ok()).collect();
+            ids.extend(swap_ids.iter());
             ids.sort();
             ids.dedup();
             let events: Vec<_> = ids
@@ -1211,7 +1230,6 @@ impl RuleState {
             || self.resume.busy()
             || self.undoing.is_some()
             || self.rechecking.is_some()
-            || self.permissions.busy()
             || self.titles.busy()
             || self.check_games.busy()
     }
@@ -1224,7 +1242,6 @@ impl RuleState {
             || self.resume.busy()
             || self.undoing.is_some()
             || self.rechecking.is_some()
-            || self.permissions.busy()
             || self.titles.busy()
     }
 
@@ -1355,6 +1372,15 @@ impl RuleState {
                 return;
             }
         };
+        // A "Finish pending" that works on games in the same folders is still
+        // running: wait for it. One working on other systems never holds this.
+        let folders = permissions::destination_folders(self);
+        if self.permissions.holds(&folders) {
+            self.message = Some(
+                "The artwork and game lists of an earlier rename in these folders are still being finished. Try again in a moment. Nothing was changed.".into(),
+            );
+            return;
+        }
         if self.previewed_at.is_none_or(|at| {
             at.elapsed() > archivefs_core::dat::rom_organisation::game_rename::APPROVAL_LIFETIME
         }) {
