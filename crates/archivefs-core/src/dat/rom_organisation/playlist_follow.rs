@@ -1790,6 +1790,11 @@ fn what_still_waits(
     if let Some((file, _)) = left.renames.first() {
         return Some(held(file, Waiting::Artwork(file.clone())));
     }
+    // A picture that cannot go back because another file sits at its old name
+    // (the other part of a ring is not back yet) is still owed: the mark stays.
+    if let Some(file) = left.blocked.first() {
+        return Some(held(file, Waiting::Artwork(file.clone())));
+    }
     lists_beside(moves)
         .into_iter()
         .find(|list| {
