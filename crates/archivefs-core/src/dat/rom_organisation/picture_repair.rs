@@ -747,6 +747,17 @@ pub fn undo(journal_dir: &Path, operation: &str) -> Result<RepairReport, String>
     let Some(plan) = all.pop() else {
         return Ok(RepairReport::default());
     };
+    // A repair cut short is finished first: which of its steps ran cannot be
+    // told from the files once two of them hold the same bytes.
+    if !plan.finished
+        && let Some((file, why)) = carry_out(&plan).failed.first()
+    {
+        return Err(format!(
+            "The interrupted repair could not be finished ({}: {why}), so nothing was \
+             undone. Run the repair again until nothing fails, then Undo.",
+            file.display()
+        ));
+    }
     let mut report = RepairReport::default();
     for step in plan.steps.iter().rev() {
         let has = |path: &Path| checksum(path).as_deref() == Some(step.sha256.as_str());
