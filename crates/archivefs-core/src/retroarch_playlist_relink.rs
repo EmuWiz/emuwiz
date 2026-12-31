@@ -50,8 +50,18 @@ pub fn playlist_dirs(home: &Path) -> Vec<PathBuf> {
     .collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test says RetroArch is open without starting one (this thread only).
+    pub(crate) static PRETEND_RUNNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Whether a process named `retroarch` is running (read-only `/proc` scan).
 pub fn retroarch_is_running() -> bool {
+    #[cfg(test)]
+    if PRETEND_RUNNING.with(std::cell::Cell::get) {
+        return true;
+    }
     std::fs::read_dir("/proc")
         .into_iter()
         .flatten()
