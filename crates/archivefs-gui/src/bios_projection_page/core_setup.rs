@@ -29,6 +29,9 @@ pub(super) struct CoreSetup {
     /// Looked for once, when no folder is remembered yet.
     proposal: Option<core_bios_setup::Proposal>,
     proposal_asked: bool,
+    /// Set when a copy or an undo has finished: what the emulators can find in their
+    /// system folder changed, so the readiness answers built from it are due for a re-look.
+    files_changed: bool,
 }
 
 /// Worker only: folders MAME already reads ROMs and BIOS from.
@@ -98,6 +101,11 @@ impl CoreSetup {
         self.working = Some(receiver);
     }
 
+    /// True once after a copy or undo has finished.
+    pub(super) fn take_files_changed(&mut self) -> bool {
+        std::mem::take(&mut self.files_changed)
+    }
+
     /// Returns the folder the person confirmed as their BIOS collection.
     pub(super) fn show(
         &mut self,
@@ -119,6 +127,7 @@ impl CoreSetup {
                 }
                 Answer::Previews(previews) => self.previews = Some(previews),
                 Answer::Done(text) => {
+                    self.files_changed = true;
                     self.message = Some(text);
                     self.previews = None;
                 }

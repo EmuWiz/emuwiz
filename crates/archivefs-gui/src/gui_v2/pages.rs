@@ -4588,6 +4588,21 @@ impl App {
             super::setup_for_game::firmware_panel(ui, game)
         });
         workflows.show_firmware(ui);
+        // Files were copied for a RetroArch core, or taken back: look at RetroArch's folders again
+        // (a read-only look at RetroArch alone, not the library) so the game cards, which are
+        // worked out from that look, answer for what is there now.
+        if workflows
+            .app
+            .emulator_readiness
+            .bios_projection_page
+            .take_core_files_changed()
+            && !matches!(
+                workflows.app.emulator_readiness.retroarch_profiles,
+                crate::emulator_setup::RetroArchProfilesState::Scanning { .. }
+            )
+        {
+            workflows.app.start_retroarch_profile_scan(ui.ctx().clone());
+        }
         let navigation = workflows
             .app
             .emulator_readiness
