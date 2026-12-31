@@ -2508,7 +2508,9 @@ impl NativeWorkflows {
                 "EmuWiz cannot tell which {emulator} to start this disc with: none is ready, or more than one could start. Choose one in Emulator Setup, then press Play again. Nothing was unpacked."
             );
             self.disc_play_refused = Some((zip.clone(), why.clone()));
-            self.app.launch_standalone.refuse_disc_zip(zip, adapter, why);
+            self.app
+                .launch_standalone
+                .refuse_disc_zip(zip, adapter, why);
             return PlayOutcome::Blocked;
         };
         if ps2 {
