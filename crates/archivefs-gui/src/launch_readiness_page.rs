@@ -1893,6 +1893,8 @@ enum AmigaWHDLoadProcess {
 #[derive(Default)]
 pub(crate) struct AmigaWHDLoadLaunchState {
     tracked: Option<(PathBuf, String, AmigaWHDLoadStage)>,
+    /// Why the last start was refused, noted by its worker with the refusal.
+    stop: std::sync::Arc<std::sync::Mutex<Option<StopCause>>>,
     /// The one-time choice this start was made with, if any.
     claim: Option<launch_choice::UseClaim>,
     /// What a button offers its start (see [`launch_choice::ClaimedStart`]).
@@ -1958,6 +1960,12 @@ impl AmigaWHDLoadLaunchState {
         }
     }
 
+    /// What stopped the last start, when its check named it.
+    pub(crate) fn failure_stop(&self) -> Option<StopCause> {
+        self.failure_detail()?;
+        *self.stop.lock().ok()?
+    }
+
     fn start(&mut self, request: WHDLoadLaunchInput) {
         // Shared by Game Details and the Launch panel: a selection change
         // must not replace the process watcher while it is still active.
@@ -1979,10 +1987,13 @@ impl AmigaWHDLoadLaunchState {
         let promise = media_checks::promise(&path);
         let (sender, receiver) = mpsc::channel();
         let storage = path.clone();
+        self.stop = Default::default();
+        let stop = self.stop.clone();
         thread::spawn(move || {
             if let Err(changed) = still_as_checked(promise.as_ref())
                 .and_then(|()| crate::storage_gate::before_launch(&storage))
             {
+                note_stop(&stop, true);
                 let _ = sender.send(Err(changed));
                 return;
             }
@@ -2384,7 +2395,6 @@ fn within<T: Send + 'static>(
     receiver.recv_timeout(limit).ok()
 }
 
-/// On a launch's own worker: the file readiness knew is still that file.
 /// Leaves the cause this launch thread noted where the page finds it.
 fn note_stop(slot: &std::sync::Mutex<Option<StopCause>>, refused: bool) {
     let cause = archivefs_core::launch::stop_cause::take().filter(|_| refused);
@@ -2393,9 +2403,13 @@ fn note_stop(slot: &std::sync::Mutex<Option<StopCause>>, refused: bool) {
     }
 }
 
+/// On a launch's own worker: the file readiness knew is still that file.
 fn still_as_checked(promise: Option<&media_checks::Promise>) -> Result<(), String> {
     match promise {
-        Some(promise) if !promise.kept() => Err(media_checks::CHANGED_SINCE_CHECKED.into()),
+        Some(promise) if !promise.kept() => Err(archivefs_core::launch::stop_cause::refused(
+            StopCause::GameFileChanged,
+            media_checks::CHANGED_SINCE_CHECKED,
+        )),
         _ => Ok(()),
     }
 }
@@ -2455,6 +2469,7 @@ impl StandaloneLaunchState {
         if self.is_active() {
             return;
         }
+        self.stop = Default::default();
         self.tracked = Some((zip, adapter.into(), StandaloneLaunchStage::Failed(why)));
     }
 
@@ -2580,6 +2595,8 @@ impl StandaloneLaunchState {
         launch_choice::ClaimedStart::adopt_offer(self);
         let (sender, receiver) = mpsc::channel();
         let storage = content.clone();
+        self.stop = Default::default();
+        let stop = self.stop.clone();
         thread::spawn(move || {
             let result = crate::storage_gate::before_launch(&storage)
                 .and_then(|()| prepare())
@@ -2587,6 +2604,7 @@ impl StandaloneLaunchState {
                 // answer is not consulted here (`StandaloneLaunchState::start`
                 // does that for an ordinary Play).
                 .and_then(|request| StandaloneLaunchRequest::Mame(request).execute());
+            note_stop(&stop, result.is_err());
             let _ = sender.send(result);
         });
         self.tracked = Some((
@@ -2619,10 +2637,13 @@ impl StandaloneLaunchState {
         launch_choice::ClaimedStart::adopt_offer(self);
         let (sender, receiver) = mpsc::channel();
         let storage = content.clone();
+        self.stop = Default::default();
+        let stop = self.stop.clone();
         thread::spawn(move || {
             let result = crate::storage_gate::before_launch(&storage)
                 .and_then(|()| prepare())
                 .and_then(|request| launch_mame_with_cheats(&request, &cheat, &roots));
+            note_stop(&stop, result.is_err());
             let _ = sender.send(result);
         });
         self.tracked = Some((
@@ -3075,7 +3096,10 @@ impl StandaloneLaunchState {
                             crate::arcade_mame_probe::still_holds(&executable, &set)
                         })
                         .unwrap_or_else(|| {
-                            Err("The drive with this game's files isn't answering. Nothing was started.".into())
+                            Err(archivefs_core::launch::stop_cause::refused(
+                                StopCause::GameNotRead,
+                                "The drive with this game's files isn't answering. Nothing was started.",
+                            ))
                         })
                     }
                     _ => Ok(()),

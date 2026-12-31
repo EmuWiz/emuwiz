@@ -492,6 +492,10 @@ mod tests {
                 state.poll();
                 if let Some(refusal) = state.failure_detail() {
                     assert_eq!(refusal, media_checks::CHANGED_SINCE_CHECKED);
+                    assert_eq!(state.failure_stop(), Some(StopCause::GameFileChanged));
+                    // The next game's refusal does not inherit that cause.
+                    state.refuse_disc_zip("/made/up/other.zip".into(), "pcsx2", "Other".into());
+                    assert_eq!(state.failure_stop(), None);
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));

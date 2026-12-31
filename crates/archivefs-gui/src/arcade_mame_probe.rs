@@ -930,6 +930,8 @@ fn cancel_where(chosen: impl Fn(&Id) -> bool) {
 /// fingerprint), so an exchanged ZIP is refused too. A set judged without the
 /// probe holds no answer and is not refused here.
 pub(crate) fn still_holds(executable: &Path, set_dir: &Path) -> Result<(), String> {
+    // Either may have changed: only the sentence can say so.
+    use archivefs_core::launch::stop_cause::{StopCause, refused};
     let (extras, _) = configured_extra_rompaths();
     let id: Id = (
         executable.to_path_buf(),
@@ -950,7 +952,7 @@ pub(crate) fn still_holds(executable: &Path, set_dir: &Path) -> Result<(), Strin
         // No answer is held. A folder that was never probed (judged another
         // way) is not this check's to refuse; one whose answer was dropped is.
         return if was_dropped {
-            Err(changed.into())
+            Err(refused(StopCause::Other, changed))
         } else {
             Ok(())
         };
@@ -963,7 +965,7 @@ pub(crate) fn still_holds(executable: &Path, set_dir: &Path) -> Result<(), Strin
         state.dropped.insert(id);
         note_answer_dropped();
     }
-    Err(changed.into())
+    Err(refused(StopCause::Other, changed))
 }
 
 /// Stops foreground probes for any folder other than `keep`.

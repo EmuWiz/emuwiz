@@ -160,6 +160,7 @@ pub(super) fn start_with_profile(
         scratch_root: checked.env.scratch_root.clone(),
     };
     let (sender, receiver) = std::sync::mpsc::channel();
+    let stop = state.stop.clone();
     std::thread::spawn(move || {
         // The storage answers first, whichever page's button this was.
         let result =
@@ -168,6 +169,7 @@ pub(super) fn start_with_profile(
                     .map(|process| StandaloneProcess::ScummVmTrainer(Box::new(process)))
                     .map_err(|error| error.to_string())
             });
+        super::note_stop(&stop, result.is_err());
         let _ = sender.send(result);
     });
     Some(receiver)

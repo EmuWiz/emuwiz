@@ -177,6 +177,10 @@ fn a_package_replaced_after_readiness_is_refused_at_play() {
                     state.poll();
                     if let Some(refusal) = state.failure_detail() {
                         assert_eq!(refusal == media_checks::CHANGED_SINCE_CHECKED, replaced);
+                        assert_eq!(
+                            state.failure_stop() == Some(StopCause::GameFileChanged),
+                            replaced
+                        );
                         return;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(10));

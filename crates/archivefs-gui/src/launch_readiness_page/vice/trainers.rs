@@ -212,11 +212,14 @@ pub(super) fn start(state: &mut StandaloneLaunchState, request: Request, selecti
     let roots = state.cheat_roots.clone().unwrap_or_default();
     let (sender, receiver) = mpsc::channel();
     let storage = path.clone();
+    state.stop = Default::default();
+    let stop = state.stop.clone();
     thread::spawn(move || {
         // The storage answers first, whichever page's button this was.
         let result = crate::storage_gate::before_launch(&storage)
             .and_then(|()| request.launch_trainers(&selection, &roots))
             .map(|s| StandaloneProcess::ViceTrainers(Box::new(s)));
+        crate::launch_readiness_page::note_stop(&stop, result.is_err());
         let _ = sender.send(result);
     });
     state.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
