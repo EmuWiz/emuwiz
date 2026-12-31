@@ -1862,6 +1862,18 @@ impl NativeWorkflows {
         if saved.file_missing {
             launch_readiness_summary::note_file_missing(&mut summary);
         }
+        // A disc Play refused before anything was unpacked says why on the
+        // card it was pressed on, not only on the Launch page.
+        if let Some((file, why)) = &self.disc_play_refused
+            && file.as_path() == path
+        {
+            crate::ui::components::banner(
+                ui,
+                "The disc was not started",
+                why,
+                crate::ui::components::StatusTone::Warning,
+            );
+        }
         let action = launch_readiness_summary::show(ui, &summary, saved.identity_label);
         // A ready game's Play never opens the Launch page, so the remembered
         // choice can be taken back here too. Not while a game is starting.
