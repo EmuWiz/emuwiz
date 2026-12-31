@@ -596,6 +596,8 @@ fn proven_pairs(db: &Database, looked: &super::Classified) -> Result<Vec<Pair>> 
 /// The record rows: Forget's classification of every record, with the
 /// chosen-retirement rule, grouped by folder. Without `offer_empty` the old
 /// records with nothing on them are not sorted, and none is offered.
+/// `preserved` then counts only the marked records: never show it from such a
+/// look.
 fn record_rows(
     db: &Database,
     gate: &PathGate,

@@ -84,6 +84,8 @@ impl App {
     /// rename page's "Organise is running" notice once that is over.
     pub(super) fn sync_organise_lockout(&mut self) {
         self.folder_check.organise.other_change = self.change_to_wait_for();
+        self.rename_rule
+            .hold_previews(super::library_cleanup_ui::working());
         if !self.folder_check.organise.changing()
             && self.organisation.busy_notice.as_deref() == Some(ORGANISE_RUNNING_NOTICE)
         {

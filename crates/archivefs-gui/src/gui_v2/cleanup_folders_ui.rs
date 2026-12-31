@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use archivefs_core::library_cleanup::CleanupProgress;
 use archivefs_core::library_cleanup::folders::{
@@ -65,9 +65,9 @@ struct State {
     job: Option<Receiver<Msg>>,
     cancel: Option<Arc<AtomicBool>>,
     progress: Option<CleanupProgress>,
+    /// When the running work began, for the time it says.
+    since: Option<std::time::Instant>,
     reload: bool,
-    /// The look goes through every game folder, not only those games left.
-    everywhere: bool,
     /// The clean-up also removes the empty folders games left (off by
     /// default: the rest are database repairs only).
     everything_empty: bool,
@@ -104,8 +104,8 @@ impl State {
             job: None,
             cancel: None,
             progress: None,
+            since: None,
             reload: false,
-            everywhere: false,
             everything_empty: false,
             to_games: false,
             empty_records: BTreeSet::new(),
@@ -136,7 +136,8 @@ pub(super) fn show_list_for_test(list: FolderList) {
 #[cfg(test)]
 pub(super) fn pretend_cleaning_for_test() {
     with_state(|state| {
-        let (_, receive) = channel();
+        let (send, receive) = channel();
+        std::mem::forget(send);
         state.stage = Stage::Working;
         state.job = Some(receive);
     });
@@ -188,6 +189,7 @@ fn start(
     state.cancel = Some(cancel.clone());
     state.job = Some(receive);
     state.progress = None;
+    state.since = Some(std::time::Instant::now());
     let ctx = ctx.clone();
     std::thread::spawn(move || {
         let say = |msg: Msg| {
@@ -215,7 +217,6 @@ fn look_everywhere(state: &mut State, ctx: &egui::Context) {
 }
 
 fn look_with(state: &mut State, ctx: &egui::Context, everywhere: bool) {
-    state.everywhere = everywhere;
     state.stage = Stage::Looking;
     // Interface tests look at the window; they never read a library.
     if cfg!(test) {
@@ -338,7 +339,6 @@ fn clean_up(state: &mut State, ctx: &egui::Context) {
 /// Asks for a file of RomM checksums and counts what it would resolve.
 fn choose_checksums(state: &mut State, ctx: &egui::Context) {
     state.stage = Stage::Looking;
-    state.everywhere = false;
     start(state, ctx, move |cancel, say| {
         let Some(file) = rfd::FileDialog::new()
             .set_title("Choose a file with RomM checksums")
@@ -491,30 +491,12 @@ fn offer_words(totals: &backend::EverythingTotals, incomplete: bool) -> (String,
             )
         };
     }
-    let one = n == 1;
     (
         format!(
-            "{} left an old entry behind",
+            "{} can be cleaned up",
             plural(n, "moved game", "moved games")
         ),
-        vec![
-            format!(
-                "EmuWiz knows for certain where {} now. Its list still has {} from the old place.",
-                if one {
-                    "this game is"
-                } else {
-                    "each of these games is"
-                },
-                if one {
-                    "an extra entry"
-                } else {
-                    "extra entries"
-                }
-            ),
-            "Cleaning up joins each old entry with the game's current one. The game's details, \
-             collections and history are kept."
-                .into(),
-        ],
+        Vec::new(),
     )
 }
 
@@ -535,19 +517,6 @@ fn incomplete_words(totals: &backend::EverythingTotals, list: &FolderList) -> Op
         );
     }
     None
-}
-
-/// What stays, and that nothing has to be done about it.
-fn kept_words(stays: usize) -> Option<String> {
-    (stays > 0).then(|| {
-        format!(
-            "{} kept as {}. EmuWiz is not certain what became of the file, or the entry still \
-             holds something worth keeping. You don't need to do anything about {}.",
-            plural(stays, "old entry is", "old entries are"),
-            if stays == 1 { "it is" } else { "they are" },
-            if stays == 1 { "it" } else { "them" },
-        )
-    })
 }
 
 /// The words of the main button. "\u{2026}" when it asks once more first.
@@ -830,9 +799,17 @@ fn possible_moves(list: &FolderList) -> BTreeSet<String> {
 
 fn poll(state: &mut State) {
     let mut messages = Vec::new();
+    let mut stopped = false;
     if let Some(job) = &state.job {
-        while let Ok(msg) = job.try_recv() {
-            messages.push(msg);
+        loop {
+            match job.try_recv() {
+                Ok(msg) => messages.push(msg),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    stopped = true;
+                    break;
+                }
+            }
         }
     }
     for msg in messages {
@@ -917,20 +894,143 @@ fn poll(state: &mut State) {
             }
         }
     }
+    if stopped && state.job.take().is_some() {
+        state.reload = true;
+        state.stage = Stage::Failed(unexpected_end(changes_library(&state.stage)));
+    }
 }
 
-/// What a look is doing and how far it is.
-fn looking_line(progress: Option<&CleanupProgress>, everywhere: bool) -> String {
-    match progress {
-        Some(p) if p.total > 0 => format!("{} ({} of {})", p.step, p.done, p.total),
-        Some(p) if p.done > 0 && everywhere => format!(
-            "{} ({} folders looked at; on large drives this takes a while)",
-            p.step, p.done
-        ),
-        Some(p) if p.done > 0 => format!("{} ({} folders looked at)", p.step, p.done),
-        Some(p) => format!("{}…", p.step),
-        None => "Opening your library…".to_string(),
+/// A worker that ended without saying how: never waited for any longer.
+fn unexpected_end(changing: bool) -> String {
+    if changing {
+        "The clean-up stopped unexpectedly. See History & Undo for what it did, and check again \
+         before you clean up once more."
+            .into()
+    } else {
+        "The check stopped unexpectedly. Nothing was changed. You can check again.".into()
     }
+}
+
+/// The steps of a look in their order, as the engine names them, and what a
+/// person reads. A clean-up goes through the same ones again first.
+const STEPS: [(&str, &str); 11] = [
+    (
+        "Reading your library's records",
+        "Reading EmuWiz's list of your games",
+    ),
+    (
+        "Following EmuWiz's rename history",
+        "Following the renames EmuWiz made",
+    ),
+    (
+        "Comparing the checksums RomM read",
+        "Comparing what is known about each game",
+    ),
+    (
+        "Looking whether the drives are there",
+        "Checking that your drives are connected",
+    ),
+    (
+        "Looking whether each game is still there",
+        "Checking that each game is still there",
+    ),
+    (
+        "Comparing old records with the games you have",
+        "Comparing old entries with the games you have",
+    ),
+    (
+        "Looking at the folders taken out of your settings",
+        "Looking at folders you no longer use",
+    ),
+    ("Sorting the old records", "Sorting the old entries"),
+    (
+        "Putting the folders together",
+        "Putting the results together",
+    ),
+    (
+        "Looking for old records with nothing on them",
+        "Looking at the entries EmuWiz is not certain about",
+    ),
+    ("Looking for empty folders", "Looking for empty folders"),
+];
+
+/// What the running work is doing, in a person's words, and how far it is
+/// where that is known.
+fn progress_words(progress: Option<&CleanupProgress>, changing: bool) -> (String, Option<f32>) {
+    let Some(p) = progress else {
+        return ("Opening your library\u{2026}".into(), None);
+    };
+    let share = (p.total > 0 && p.done > 0).then(|| p.done as f32 / p.total as f32);
+    let count = match (p.done, p.total) {
+        (0, _) => String::new(),
+        (done, 0) => format!(" ({})", thousands(done)),
+        (done, total) => format!(" ({} of {})", thousands(done), thousands(total)),
+    };
+    let words = match STEPS.iter().position(|(step, _)| *step == p.step) {
+        Some(at) if changing => format!("Checking everything once more: {}", STEPS[at].1),
+        Some(at) => format!("Step {} of {}: {}", at + 1, STEPS.len(), STEPS[at].1),
+        None => p.step.to_string(),
+    };
+    (format!("{words}{count}"), share)
+}
+
+fn time_words(seconds: u64) -> String {
+    match (seconds / 60, seconds % 60) {
+        (0, s) => format!("{s} seconds so far"),
+        (m, s) => format!("{m} min {s} s so far"),
+    }
+}
+
+/// The running work: what it does, how far it is and how long it has taken.
+fn progress_card(
+    ui: &mut egui::Ui,
+    progress: Option<&CleanupProgress>,
+    since: Option<std::time::Instant>,
+    changing: bool,
+) {
+    let (words, share) = progress_words(progress, changing);
+    ui.horizontal(|ui| {
+        ui.spinner();
+        ui.label(words);
+    });
+    if let Some(share) = share {
+        ui.add(egui::ProgressBar::new(share).show_percentage());
+    }
+    if let Some(since) = since {
+        ui.weak(time_words(since.elapsed().as_secs()));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(1));
+    }
+}
+
+/// The four kinds a person may confuse, each with its count and what becomes
+/// of it. Real duplicate files are not part of the clean-up at all.
+fn kinds(totals: &backend::EverythingTotals) -> [(String, String); 3] {
+    let left = totals.waiting + totals.romm_waiting;
+    let old = totals.stays.saturating_sub(left);
+    // A possible match the person chose stays one: it is never "confirmed".
+    let maybe = left + totals.retire + totals.proofs.romm;
+    let moved = totals.combine.saturating_sub(totals.proofs.romm);
+    [
+        (
+            format!("Moved games, confirmed: {}", thousands(moved)),
+            "EmuWiz knows for certain where each of these games is now. Cleaning up joins its old \
+             entry with the current one and keeps its details, collections and history."
+                .into(),
+        ),
+        (
+            format!("Possible matches, not certain: {}", thousands(maybe)),
+            "These old entries look like games you have, but nothing proves it. They are kept \
+             unless you choose otherwise."
+                .into(),
+        ),
+        (
+            format!("Old entries without a match: {}", thousands(old)),
+            "EmuWiz could not tell where these went, or they hold something worth keeping. They \
+             are kept. You don't need to do anything."
+                .into(),
+        ),
+    ]
 }
 
 fn plural(count: usize, one: &str, many: &str) -> String {
@@ -977,10 +1077,7 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
             parts.body(ui, |ui| match &state.stage {
                 Stage::Closed => {}
                 Stage::Looking => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(looking_line(state.progress.as_ref(), state.everywhere));
-                    });
+                    progress_card(ui, state.progress.as_ref(), state.since, false);
                     ui.label(
                         "EmuWiz is finding out where your moved games are now. With a large library \
                          this takes a few minutes. Nothing is changed while it looks.",
@@ -997,40 +1094,50 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                     for line in words {
                         ui.label(line);
                     }
-                    ui.add_space(6.0);
-                    if !totals.nothing_to_do() {
-                        no_files(ui);
-                    }
+                    no_files(ui);
                     if let Some(words) = incomplete {
                         ui.colored_label(ui.visuals().warn_fg_color, words);
                         if ui.button("Check again").clicked() {
                             action = Some(look);
                         }
                     }
-                    if let Some(words) = kept_words(totals.stays) {
-                        ui.add_space(6.0);
-                        ui.label(words);
+                    let [moved, maybe, old] = kinds(&totals);
+                    if totals.combine > totals.proofs.romm {
+                        kind_row(ui, &moved);
+                    }
+                    if totals.stays + totals.retire + totals.proofs.romm > 0 {
+                        kind_row(ui, &maybe);
+                        if totals.waiting + totals.romm_waiting + totals.retire > 0
+                            || list.use_romm
+                            || !list.empty_records.not_judged.is_empty()
+                        {
+                            egui::CollapsingHeader::new("Optional: review the possible matches")
+                                .id_salt("cleanup-optional")
+                                .show(ui, |ui| {
+                                    ui.label("Nothing here is chosen unless you tick it.");
+                                    romm_choice(ui, list.romm_moves(), &mut use_romm);
+                                    super::cleanup_empty_records_ui::card(
+                                        ui,
+                                        &list.empty_records,
+                                        &mut state.empty_records,
+                                    );
+                                });
+                        }
+                        kind_row(ui, &old);
+                    }
+                    kind_row(
+                        ui,
+                        &(
+                            "Duplicate files on your drives: not part of this".into(),
+                            "Real files that take up space, not entries in a list. This clean-up \
+                             never touches them."
+                                .into(),
+                        ),
+                    );
+                    if ui.button("Go to Duplicates").clicked() {
+                        super::cleanup_duplicates_ui::want_identical(ui.ctx());
                     }
                     ui.add_space(8.0);
-                    let offered: usize =
-                        list.empty_records.groups.iter().map(|group| group.count()).sum();
-                    let unsure = offered + list.romm_moves();
-                    if unsure > 0 || !list.empty_records.not_judged.is_empty() {
-                        egui::CollapsingHeader::new(format!(
-                            "Optional: review {} EmuWiz is not certain about",
-                            plural(unsure, "old entry", "old entries")
-                        ))
-                        .id_salt("cleanup-optional")
-                        .show(ui, |ui| {
-                            ui.label("Nothing here is chosen unless you tick it.");
-                            romm_choice(ui, list.romm_moves(), &mut use_romm);
-                            super::cleanup_empty_records_ui::card(
-                                ui,
-                                &list.empty_records,
-                                &mut state.empty_records,
-                            );
-                        });
-                    }
                     egui::CollapsingHeader::new("Advanced: details, folders and duplicate files")
                         .id_salt(("cleanup-advanced", state.focus.is_some()))
                         .default_open(state.focus.is_some())
@@ -1129,16 +1236,7 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                     } else {
                         ui.strong("Cleaning up your library");
                     }
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        match &state.progress {
-                            Some(p) if p.total > 0 => {
-                                ui.label(format!("{} ({} of {})", p.step, p.done, p.total))
-                            }
-                            Some(p) => ui.label(p.step),
-                            None => ui.label("Working…"),
-                        };
-                    });
+                    progress_card(ui, state.progress.as_ref(), state.since, true);
                 }
                 Stage::Checksums(preview) => {
                     ui.strong("Use these RomM checksums?");
@@ -1338,6 +1436,12 @@ fn kind_text(kind: &FolderKind) -> String {
         .next()
         .map(|first| first.to_uppercase().collect::<String>() + chars.as_str())
         .unwrap_or_default()
+}
+
+fn kind_row(ui: &mut egui::Ui, (title, meaning): &(String, String)) {
+    ui.add_space(8.0);
+    ui.strong(title);
+    ui.label(meaning);
 }
 
 /// What was asked for in the list of folders.
@@ -1660,10 +1764,24 @@ mod everything_tests {
             assert!(main_action(&more).unwrap().ends_with('\u{2026}'));
         }
         assert_eq!(main_action(&backend::EverythingTotals::default()), None);
-        let kept = kept_words(proven.stays).unwrap();
-        assert!(kept.starts_with("30,218 old entries are kept as they are."));
-        assert!(kept.contains("You don't need to do anything"));
-        assert_eq!(kept_words(0), None);
+        let kinds = kinds(&proven);
+        assert!(kinds[0].0.ends_with("confirmed: 2,258"));
+        assert!(kinds[1].0.ends_with("not certain: 13,179"));
+        assert!(kinds[2].0.ends_with("without a match: 17,039"));
+        let chosen = backend::EverythingTotals {
+            combine: 2958,
+            proofs: backend::Proofs {
+                romm: 700,
+                ..Default::default()
+            },
+            romm_waiting: 0,
+            stays: 29_518,
+            ..proven
+        };
+        assert_eq!(
+            super::kinds(&chosen).map(|kind| kind.0),
+            kinds.map(|kind| kind.0)
+        );
     }
 
     #[test]
@@ -1699,6 +1817,48 @@ mod everything_tests {
         assert_eq!(lines.len(), 3, "nothing is said of what was not done");
         done.combined = 0;
         assert!(done_lines(&done, 0)[0].contains("Nothing was changed"));
+    }
+
+    #[test]
+    fn a_clean_up_that_ends_without_a_word_is_not_waited_for() {
+        with_state(|state| {
+            let (_, receive) = channel();
+            state.stage = Stage::Working;
+            state.job = Some(receive);
+        });
+        assert!(changing() && working());
+        with_state(poll);
+        assert!(!changing() && !working(), "background work may go on");
+        with_state(|state| {
+            assert!(state.reload);
+            assert!(matches!(&state.stage, Stage::Failed(why) if why.contains("unexpectedly")));
+        });
+        close();
+        assert!(!is_open());
+        reset();
+    }
+
+    #[test]
+    fn long_work_says_which_step_it_is_at_and_how_far() {
+        let at = |step, done, total| CleanupProgress { step, done, total };
+        let (words, share) = progress_words(
+            Some(&at(
+                "Looking whether each game is still there",
+                50_000,
+                200_000,
+            )),
+            false,
+        );
+        assert_eq!(
+            words,
+            "Step 5 of 11: Checking that each game is still there (50,000 of 200,000)"
+        );
+        assert_eq!(share, Some(0.25));
+        let sorting = at("Sorting the old records", 0, 0);
+        let (words, share) = progress_words(Some(&sorting), true);
+        assert!(words.starts_with("Checking everything once more:"));
+        assert_eq!(share, None);
+        assert_eq!(time_words(80), "1 min 20 s so far");
     }
 
     #[test]
@@ -1805,21 +1965,6 @@ mod everything_tests {
         }
     }
 
-    #[test]
-    fn a_look_says_what_it_does_and_how_far_it_is() {
-        let at = |done, total| CleanupProgress {
-            done,
-            total,
-            step: "Looking",
-        };
-        assert_eq!(looking_line(Some(&at(0, 0)), false), "Looking…");
-        assert_eq!(looking_line(Some(&at(5, 9)), false), "Looking (5 of 9)");
-        assert_eq!(
-            looking_line(Some(&at(5, 0)), false),
-            "Looking (5 folders looked at)"
-        );
-    }
-
     /// The texts `show` draws in a window of this height, with their place.
     fn drawn(stage: Stage, list: FolderList, height: f32) -> Vec<(String, egui::Rect)> {
         reset();
@@ -1896,9 +2041,16 @@ mod everything_tests {
             .collect();
         let has = |words: &str| texts.iter().any(|text| text.starts_with(words));
         assert!(has(TITLE) && has("Nothing needs cleaning up"), "{texts:?}");
-        assert!(has("Optional: review") && has("Advanced"), "{texts:?}");
+        assert!(
+            has("Duplicate files on your drives") && has("Advanced"),
+            "{texts:?}"
+        );
         assert!(has(TO_GAMES), "never a dead end: {texts:?}");
-        for hidden in ["Folder by folder", "What was found", "Review duplicate"] {
+        for hidden in [
+            "Folder by folder",
+            "What was found",
+            "Review duplicate files",
+        ] {
             assert!(!has(hidden), "{hidden}: {texts:?}");
         }
     }

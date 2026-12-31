@@ -1749,6 +1749,19 @@ impl RuleState {
     }
 
     /// Asks a running preview to stop between games.
+    /// Lets a preview, and rows being made again, wait while a clean-up reads
+    /// the same drives and list; they go on by themselves after it.
+    pub(super) fn hold_previews(&self, hold: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // The same control serves an Apply, which is never held.
+        if self.previewing.is_some()
+            && let Some(control) = &self.control
+        {
+            control.paused.store(hold, Relaxed);
+        }
+        self.refresh.hold(hold);
+    }
+
     pub fn cancel_preview(&self) {
         if let Some(control) = &self.control {
             control
