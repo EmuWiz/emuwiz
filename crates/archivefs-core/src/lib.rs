@@ -9081,22 +9081,6 @@ fn platform_assignment_needs_re_evaluation(path: &Path, fingerprint: &ScanFinger
 /// - `invalid_content`: the structural gates (`.hdf`, Sinclair formats,
 ///   `.cue`, `.rpx`) are already excluded from reuse by the caller; anything
 ///   else that reached this verdict is re-inspected.
-/// [`non_archive_verdict_is_still_current`], and a file the name-only table
-/// now lists is no longer "skipped": an earlier scan noted it as unsupported
-/// or ambiguous, but under a folder that names one of those systems, with that
-/// system's own ending, it is listed. Name only, no file read; the file's
-/// fresh row replaces the note, so this happens once per file.
-fn non_archive_verdict_is_still_current_in_root(
-    path: &Path,
-    source_root: &Path,
-    verdict: &str,
-) -> bool {
-    if matches!(verdict, "unsupported" | "ambiguous") && package_listing::lists(path, source_root) {
-        return false;
-    }
-    non_archive_verdict_is_still_current(path, verdict)
-}
-
 fn non_archive_verdict_is_still_current(path: &Path, verdict: &str) -> bool {
     let extension = path
         .extension()
@@ -9120,6 +9104,22 @@ fn non_archive_verdict_is_still_current(path: &Path, verdict: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// [`non_archive_verdict_is_still_current`], and a file the name-only table
+/// now lists is no longer "skipped": an earlier scan noted it as unsupported
+/// or ambiguous, but under a folder that names one of those systems, with that
+/// system's own ending, it is listed. Name only, no file read; the file's
+/// fresh row replaces the note, so this happens once per file.
+fn non_archive_verdict_is_still_current_in_root(
+    path: &Path,
+    source_root: &Path,
+    verdict: &str,
+) -> bool {
+    if matches!(verdict, "unsupported" | "ambiguous") && package_listing::lists(path, source_root) {
+        return false;
+    }
+    non_archive_verdict_is_still_current(path, verdict)
 }
 
 /// What kind of entry a recognised game folder is, read from its own

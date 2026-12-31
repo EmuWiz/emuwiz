@@ -194,7 +194,7 @@ mod tests {
             "unsupported"
         ));
         assert!(current(
-            Path::new("/lib/sg1000/Game.nes"),
+            Path::new("/lib/sg1000/Game.xyz"),
             root,
             "unsupported"
         ));
