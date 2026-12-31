@@ -352,6 +352,14 @@ pub fn from_folder_names(
             Some((current, source)) => {
                 source == crate::unsystemed_folders::GUESS_SOURCE
                     || (source == "folder_alias" && *current != platform)
+                    // An earlier extension or header guess (a Mega Drive label
+                    // from a `SEGA` header, N64 for an Aleck 64 `.z64`) under a
+                    // folder that names a system the registry holds by name
+                    // alone. Verified, confirmed and chosen systems never
+                    // match: only this detector source.
+                    || (source == "registry_detector"
+                        && *current != platform
+                        && crate::package_listing::is_name_only(&platform))
             }
         };
         if open {

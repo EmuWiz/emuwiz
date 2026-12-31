@@ -1083,3 +1083,56 @@ fn a_name_that_begins_like_two_systems_offers_none_of_them_first() {
     let (suggested, _) = offered(&lib, "amiga-cd32-cdtv-mix");
     assert_eq!(suggested, None);
 }
+
+#[test]
+fn a_detector_guess_gives_way_to_a_name_only_folder_and_nothing_is_retired() {
+    let mut lib = Lib::new();
+    // The installed app labelled a raw dump under project-egg "Mega Drive" from a
+    // `SEGA` header, and an Aleck 64 `.z64` "N64": both only detector guesses.
+    lib.game(
+        "project-egg/Package.bin",
+        Some(("MegaDrive", "registry_detector")),
+    );
+    lib.game("aleck64/Game.z64", Some(("N64", "registry_detector")));
+    // The same guess under a folder that names a REAL Mega Drive stays alone;
+    // so do a verified identification and a person's own choice.
+    lib.game(
+        "megadrive/Sonic.bin",
+        Some(("MegaDrive", "registry_detector")),
+    );
+    lib.game(
+        "project-egg/Verified.bin",
+        Some(("MegaDrive", "header_identity")),
+    );
+    lib.game(
+        "project-egg/Chosen.bin",
+        Some(("MegaDrive", crate::database::MANUAL_PLATFORM_SOURCE)),
+    );
+    let before = lib.db.all_folder_games().unwrap().len();
+    let looked = lib.look().unwrap();
+    assert_eq!(looked.set, 2);
+    assert_eq!(
+        lib.system_of("project-egg/Package.bin").map(|s| s.0),
+        Some("Project EGG".to_string())
+    );
+    assert_eq!(
+        lib.system_of("aleck64/Game.z64").map(|s| s.0),
+        Some("Aleck 64".to_string())
+    );
+    assert_eq!(
+        lib.system_of("project-egg/Verified.bin").map(|s| s.1),
+        Some("header_identity".to_string())
+    );
+    assert_eq!(
+        lib.system_of("project-egg/Chosen.bin").map(|s| s.1),
+        Some(crate::database::MANUAL_PLATFORM_SOURCE.to_string())
+    );
+    // Nothing was removed or retired: the same games are all still there.
+    assert_eq!(lib.db.all_folder_games().unwrap().len(), before);
+    // One Undo puts the guesses back.
+    assert_eq!(undo(&mut lib.db, &lib.db_path, &lib.store).unwrap(), 2);
+    assert_eq!(
+        lib.system_of("project-egg/Package.bin"),
+        Some(("MegaDrive".into(), "registry_detector".into()))
+    );
+}
