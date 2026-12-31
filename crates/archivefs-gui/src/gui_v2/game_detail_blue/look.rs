@@ -274,12 +274,24 @@ impl App {
             });
         }
         if let Some(words) = self.detail_played(ui.ctx(), game.archive.id) {
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
                 paint_icon(ui.painter(), NavIcon::Clock, rect, blue::CYAN);
                 ui.label(RichText::new(words).color(blue::BODY_TEXT));
-                self.played_confirmation(ui, game.archive.id);
             });
+            // A line of its own, in plain words: beside the line above a chip
+            // came to lie on the artwork and could not be read.
+            // No line at all where there is nothing to say.
+            let known = self
+                .tools
+                .save_continuity
+                .loaded
+                .as_ref()
+                .and_then(|loaded| loaded.plays.get(&game.archive.id))
+                .is_some_and(|plays| plays.finished.is_some());
+            if known {
+                ui.horizontal(|ui| self.played_confirmation(ui, game.archive.id));
+            }
         }
     }
 
@@ -295,7 +307,7 @@ impl App {
         };
         let mut said = None;
         if let Some(confirmed) = &plays.confirmed {
-            page_kit::status_chip(ui, CONFIRMED, page_kit::Chip::Good)
+            ui.label(RichText::new(CONFIRMED).color(blue::OK))
                 .on_hover_text(confirmed_words(confirmed));
             if ui
                 .small_button("Take back")
@@ -305,7 +317,7 @@ impl App {
                 said = Some((confirmed.session.clone(), false));
             }
         } else if let Some(session) = &plays.finished {
-            page_kit::status_chip(ui, NOT_CONFIRMED, page_kit::Chip::Neutral);
+            ui.label(RichText::new(NOT_CONFIRMED).color(blue::BODY_TEXT));
             if ui
                 .small_button(IT_WORKED)
                 .on_hover_text(WHY_CONFIRM)
