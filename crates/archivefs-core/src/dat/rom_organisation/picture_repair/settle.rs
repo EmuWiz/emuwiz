@@ -156,6 +156,11 @@ fn leftovers_repaired(journal_dir: &Path, id: &str, plan: &RepairPlan) -> Result
     }
     let kept = file(journal_dir, id, "repaired");
     if !kept.exists() {
+        // Said so for Undo, which must not give this rename a mark it never had.
+        if !file(journal_dir, id, "pending").exists() {
+            std::fs::write(file(journal_dir, id, "unmarked"), "")
+                .map_err(|error| format!("The repair could not be recorded: {error}"))?;
+        }
         let text = serde_json::to_vec(&left).map_err(|error| error.to_string())?;
         std::fs::write(kept, text)
             .map_err(|error| format!("The repair could not be recorded: {error}"))?;
@@ -191,7 +196,13 @@ fn leftovers_wait_again(journal_dir: &Path, id: &str) -> Result<(), String> {
         ..left
     };
     append_event(&record_folder(journal_dir), id, &again)?;
-    mark_follow_pending(journal_dir, id);
+    // A mark that is there stays as it reads; none is made where none was.
+    let unmarked = file(journal_dir, id, "unmarked");
+    if unmarked.exists() {
+        std::fs::remove_file(unmarked).map_err(fail)?;
+    } else if !file(journal_dir, id, "pending").exists() {
+        mark_follow_pending(journal_dir, id);
+    }
     std::fs::remove_file(kept).map_err(fail)
 }
 
@@ -205,8 +216,14 @@ fn wait_again(journal_dir: &Path, id: &str) -> Result<(), String> {
         Err(error) => return Err(fail(error)),
     };
     // The mark first: cut short, the newer mark already counts as waiting.
-    mark_follow_pending(journal_dir, id);
-    if !record.mark.is_empty() {
+    if record.mark.is_empty() {
+        // There was none before the repair.
+        match std::fs::remove_file(file(journal_dir, id, "pending")) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(fail(error)),
+            _ => {}
+        }
+    } else {
+        mark_follow_pending(journal_dir, id);
         std::fs::write(file(journal_dir, id, "pending"), record.mark).map_err(fail)?;
     }
     std::fs::remove_file(settled).map_err(fail)
@@ -261,6 +278,7 @@ mod leftover_tests {
             tag_steps: Vec::new(),
         };
         append_event(&record_folder(&journal), "one", &event).unwrap();
+        mark_follow_pending(&journal, "one");
 
         leftovers_repaired(&journal, "one", &RepairPlan::default()).unwrap();
         let latest = followed(&journal, "one").unwrap();

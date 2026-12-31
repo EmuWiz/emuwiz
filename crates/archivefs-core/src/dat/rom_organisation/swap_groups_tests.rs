@@ -1909,7 +1909,8 @@ fn a_repair_leaves_a_shared_name_picture_alone_and_keeps_the_one_wanting_its_pla
     use crate::dat::rom_organisation::picture_listing::{Approved, list_pictures};
     use crate::dat::rom_organisation::picture_repair::{repair, undo};
     use crate::dat::rom_organisation::playlist_follow::{
-        FollowKind, PlaylistEvent, Target, append_event, events_of, record_folder,
+        FollowKind, PlaylistEvent, Target, append_event, events_of, pending_follow_ids,
+        record_folder,
     };
     let lib = Ring::new(&["A [a].nes", "A [a2].nes", "A [a3].nes", "A [a2].sfc"]);
     let covers = lib.folder.join("covers");
@@ -2007,6 +2008,8 @@ fn a_repair_leaves_a_shared_name_picture_alone_and_keeps_the_one_wanting_its_pla
     );
     assert_eq!(read("A [a].png").as_deref(), Some("first game's"));
     assert_eq!(read("A [a] (alternative).png"), None);
+    // It had no waiting mark before the repair and has none after Undo.
+    assert!(pending_follow_ids(&journal).is_empty());
 }
 
 /// A repair never settles away a file that failed for a reason of its own: its
