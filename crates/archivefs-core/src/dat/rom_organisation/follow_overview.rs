@@ -15,7 +15,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-/// What waits in one system for one reason.
+/// What waits in one system for one reason, of the rename just made or of
+/// earlier ones.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaitingInSystem {
     /// The system's folder; `None`: the rename's journal could not be read, or
@@ -23,21 +24,33 @@ pub struct WaitingInSystem {
     pub folder: Option<PathBuf>,
     /// The system as shown: its name, or its folder's where that is unknown.
     pub system: Option<String>,
-    /// `None`: the rename was cut short before a reason was noted, or an
-    /// older EmuWiz made the mark.
-    pub why: Option<Waiting>,
+    /// Whether it is of the rename just made.
+    pub current: bool,
+    /// The reason in words, without a file or folder. `None`: the rename was
+    /// cut short before one was noted, or an older EmuWiz made the mark.
+    pub why: Option<String>,
+    /// The files, lists or folders the reason is about.
+    pub places: BTreeSet<PathBuf>,
     /// Games of that system in these renames, each once.
     pub games: usize,
     /// History ids of the renames.
     pub renames: BTreeSet<String>,
-    /// When the newest of them was made; 0 when that is not known.
-    pub newest_unix: u64,
+}
+
+/// All that waits in one system, each game and rename once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemTotal {
+    pub system: Option<String>,
+    pub games: usize,
+    pub renames: usize,
 }
 
 /// Everything that waits, by system.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Overview {
     pub waiting: Vec<WaitingInSystem>,
+    /// The system with the most games first.
+    pub totals: Vec<SystemTotal>,
 }
 
 impl Overview {
@@ -60,7 +73,6 @@ impl Overview {
 
 /// What a journal says about its rename.
 struct Facts {
-    made_unix: u64,
     /// Games by system folder (see [`system_folder`]), by the names they had.
     games: BTreeMap<Option<PathBuf>, BTreeSet<PathBuf>>,
     root: PathBuf,
@@ -127,7 +139,6 @@ fn facts_in(transaction: &RenameTransaction) -> Facts {
         }
     }
     Facts {
-        made_unix: transaction.created_at_unix,
         games,
         root: root.to_path_buf(),
     }
@@ -154,43 +165,70 @@ fn facts_of(journal: &Path) -> Option<Arc<Facts>> {
     Some(facts)
 }
 
-/// What waits now, the system with the most games first.
+/// What waits now. `just_made`: the History ids of the rename just made.
 #[must_use]
-pub fn read(journal_dir: &Path) -> Overview {
+pub fn read(journal_dir: &Path, just_made: &[String]) -> Overview {
     // Only what the journals recorded: a drive that is away says nothing
     // about which system a rename was of.
     let _records = DisplayRead::records_only();
-    type Found = (BTreeSet<PathBuf>, BTreeSet<String>, u64);
-    let mut found: BTreeMap<(Option<PathBuf>, Option<Waiting>), Found> = BTreeMap::new();
+    #[derive(Default)]
+    struct Found {
+        games: BTreeSet<PathBuf>,
+        renames: BTreeSet<String>,
+        places: BTreeSet<PathBuf>,
+    }
+    type Reason = (Option<PathBuf>, bool, Option<String>);
+    let mut found: BTreeMap<Reason, Found> = BTreeMap::new();
     for id in super::playlist_follow::pending_follow_ids(journal_dir) {
         let why = note_of(journal_dir, &id).map(|note| note.why);
+        let words = why.as_ref().map(Waiting::words_without_place);
+        let place = why.as_ref().and_then(Waiting::place);
         let facts = journal_path(journal_dir, &id).and_then(|path| facts_of(&path));
-        let Some(facts) = facts.filter(|facts| !facts.games.is_empty()) else {
-            found.entry((None, why)).or_default().1.insert(id);
-            continue;
-        };
-        for (folder, games) in &facts.games {
-            let at = found.entry((folder.clone(), why.clone())).or_default();
-            at.0.extend(games.iter().cloned());
-            at.1.insert(id.clone());
-            at.2 = at.2.max(facts.made_unix);
+        let nothing = BTreeMap::from([(None, BTreeSet::new())]);
+        let games = facts
+            .as_ref()
+            .map(|facts| &facts.games)
+            .filter(|games| !games.is_empty())
+            .unwrap_or(&nothing);
+        for (folder, games) in games {
+            let current = just_made.contains(&id);
+            let at = found
+                .entry((folder.clone(), current, words.clone()))
+                .or_default();
+            at.games.extend(games.iter().cloned());
+            at.renames.insert(id.clone());
+            at.places.extend(place.map(Path::to_path_buf));
         }
     }
-    let mut waiting: Vec<WaitingInSystem> = found
+    let mut totals: BTreeMap<Option<String>, (BTreeSet<PathBuf>, BTreeSet<String>)> =
+        BTreeMap::new();
+    let mut waiting = Vec::new();
+    for ((folder, current, why), found) in found {
+        let system = folder.as_deref().map(shown);
+        let games = found.games.len();
+        let total = totals.entry(system.clone()).or_default();
+        total.0.extend(found.games);
+        total.1.extend(found.renames.iter().cloned());
+        waiting.push(WaitingInSystem {
+            folder,
+            system,
+            current,
+            why,
+            places: found.places,
+            games,
+            renames: found.renames,
+        });
+    }
+    let mut totals: Vec<SystemTotal> = totals
         .into_iter()
-        .map(
-            |((folder, why), (games, renames, newest_unix))| WaitingInSystem {
-                system: folder.as_deref().map(shown),
-                folder,
-                why,
-                games: games.len(),
-                renames,
-                newest_unix,
-            },
-        )
+        .map(|(system, (games, renames))| SystemTotal {
+            system,
+            games: games.len(),
+            renames: renames.len(),
+        })
         .collect();
-    waiting.sort_by(|a, b| b.games.cmp(&a.games).then(a.system.cmp(&b.system)));
-    Overview { waiting }
+    totals.sort_by_key(|one| std::cmp::Reverse((one.games, one.renames)));
+    Overview { waiting, totals }
 }
 
 /// What picture repairs did in one system, and what they left on purpose.
@@ -254,7 +292,6 @@ pub fn read_left(journal_dir: &Path) -> Vec<LeftInSystem> {
             repaired.insert(id.to_owned());
         }
     }
-    let waiting = super::playlist_follow::pending_follow_ids(journal_dir);
     let _records = DisplayRead::records_only();
     for id in &repaired {
         let root = journal_path(journal_dir, id)
@@ -262,12 +299,10 @@ pub fn read_left(journal_dir: &Path) -> Vec<LeftInSystem> {
             .map(|facts| facts.root.clone())
             .unwrap_or_default();
         if let Some(step) = left_of_step(journal_dir, id) {
-            // A repair ends its rename's mark even when a file failed. Where
-            // the mark is still there, the rename is told as not finished.
-            if !waiting.contains(id) {
-                for (file, why) in step.other {
-                    left.insert(file, (Err(why), root.clone()));
-                }
+            // Told whether or not the rename still has a mark: a mark names
+            // one file, and a failure is never told by nothing at all.
+            for (file, why) in step.other {
+                left.insert(file, (Err(why), root.clone()));
             }
             for (file, why) in step.left {
                 left.entry(file).or_insert((Ok(why), root.clone()));
@@ -360,27 +395,49 @@ mod tests {
         for id in ["1-1", "1-2", "1-3"] {
             super::super::follow_waiting::note(dir.path(), id, &stuck, &all);
         }
-        let found = read(dir.path());
+        let found = read(dir.path(), &[]);
         let seen: Vec<_> = found
-            .waiting
+            .totals
             .iter()
-            .map(|one| (one.folder.clone().unwrap(), one.games, one.renames.len()))
+            .map(|one| (one.system.clone().unwrap(), one.games, one.renames))
             .collect();
-        assert_eq!(
-            seen,
-            [("/games/zxs".into(), 2, 2), ("/games/snes".into(), 1, 1)]
-        );
-        assert!(found.waiting.iter().all(|one| one.newest_unix == 5));
+        let shown = |folder: &str| shown(Path::new(folder));
+        assert_eq!(seen, [(shown("zxs"), 2, 2), (shown("snes"), 1, 1)]);
         assert!(found.meets([Path::new("/games/zxs/new/Z.tap")]));
         assert!(!found.meets([Path::new("/games/gb/Z.gb")]));
         assert!(!found.meets([Path::new("/games/Z.gb")]));
+    }
+
+    /// Each rename has a file of its own that failed, for the same reason:
+    /// that is one reason, not one line for each file. A game renamed twice
+    /// is one game, and the rename just made stays apart.
+    #[test]
+    fn one_reason_is_told_once_and_the_last_rename_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        for (id, games) in [
+            ("1-1", ("zxs/A.tap", "zxs/B.tap")),
+            ("1-2", ("zxs/A.tap", "zxs/C.tap")),
+            ("1-3", ("zxs/A.tap", "zxs/D.tap")),
+        ] {
+            rename(dir.path(), id, &[games]);
+            let stuck = Waiting::Artwork(format!("/games/zxs/covers/{id}.png").into());
+            super::super::follow_waiting::note(dir.path(), id, &stuck, &BTreeMap::new());
+        }
+        let found = read(dir.path(), &["1-3".into()]);
+        let seen: Vec<_> = found
+            .waiting
+            .iter()
+            .map(|one| (one.current, one.renames.len(), one.places.len(), one.games))
+            .collect();
+        assert_eq!(seen, [(false, 2, 2, 1), (true, 1, 1, 1)]);
+        assert_eq!((found.totals[0].games, found.totals[0].renames), (1, 3));
     }
 
     #[test]
     fn a_rename_that_cannot_be_read_is_listed_and_in_the_way_of_nothing() {
         let dir = tempfile::tempdir().unwrap();
         mark_follow_pending(dir.path(), "1-9");
-        let found = read(dir.path());
+        let found = read(dir.path(), &[]);
         assert_eq!(found.waiting.len(), 1);
         assert_eq!(found.waiting[0].system, None);
         assert!(found.waiting[0].renames.contains("1-9"));
@@ -395,7 +452,7 @@ mod tests {
             "1-1",
             &[("zxs/A.tap", "zxs/B.tap"), ("gb/C.gb", "gb/D.gb")],
         );
-        let found = read(dir.path());
+        let found = read(dir.path(), &[]);
         assert!(found.meets([Path::new("/games/zxs/Z.tap")]));
         assert!(found.meets([Path::new("/games/gb/Z.gb")]));
         assert!(!found.meets([Path::new("/games/snes/Z.sfc")]));
@@ -407,10 +464,10 @@ mod tests {
     fn a_settled_rename_is_in_the_way_of_nothing() {
         let dir = tempfile::tempdir().unwrap();
         rename(dir.path(), "1-1", &[("zxs/A.tap", "zxs/B.tap")]);
-        assert!(read(dir.path()).meets([Path::new("/games/zxs/Z.tap")]));
+        assert!(read(dir.path(), &[]).meets([Path::new("/games/zxs/Z.tap")]));
         let settled = super::super::follow_settled::file(dir.path(), "1-1", "settled");
         std::fs::write(settled, "{}").unwrap();
-        assert_eq!(read(dir.path()), Overview::default());
+        assert_eq!(read(dir.path(), &[]), Overview::default());
     }
 
     #[test]
@@ -432,7 +489,7 @@ mod tests {
     fn a_game_in_no_systems_folder_is_in_the_way_of_nothing() {
         let dir = tempfile::tempdir().unwrap();
         rename(dir.path(), "1-1", &[("A.bin", "B.bin")]);
-        let found = read(dir.path());
+        let found = read(dir.path(), &[]);
         assert_eq!(
             (found.waiting[0].system.clone(), found.waiting[0].games),
             (None, 1)
@@ -459,10 +516,10 @@ mod tests {
         assert_eq!(names, ["here.png", "unknown.png"]);
     }
 
-    /// A repair ends the mark of its rename. A file it could not deal with is
-    /// still told, apart from those left on purpose.
+    /// A file a repair could not deal with is told apart from those left on
+    /// purpose, with the rename's mark and without it.
     #[test]
-    fn a_failure_is_told_when_nothing_waits_any_more() {
+    fn a_failure_is_told_with_and_without_a_mark() {
         use super::super::playlist_follow as follow;
         let dir = tempfile::tempdir().unwrap();
         let (journals, covers) = (dir.path().join("journals"), dir.path().join("covers"));
@@ -490,8 +547,12 @@ mod tests {
         );
         let settled = super::super::follow_settled::file(&journals, "1-1", "settled");
         std::fs::write(settled, "{}").unwrap();
-        assert_eq!(read(&journals), Overview::default());
+        assert_eq!(read(&journals, &[]), Overview::default());
         let found = read_left(&journals);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        mark_follow_pending(&journals, "1-1");
+        assert_eq!(read(&journals, &[]).waiting.len(), 1);
+        assert_eq!(read_left(&journals), found);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].left, BTreeMap::from([(shared, Left::SharedName)]));
         assert_eq!(
@@ -523,6 +584,6 @@ mod tests {
                 .iter()
                 .all(|one| one.put_right == 1 && one.left.is_empty())
         );
-        assert_eq!(read(&journals), Overview::default(), "nothing waits");
+        assert_eq!(read(&journals, &[]), Overview::default(), "nothing waits");
     }
 }

@@ -86,10 +86,9 @@ fn left_words(one: &LeftInSystem) -> String {
 /// how much.
 fn lines(all: &Overview, left: &[LeftInSystem]) -> Vec<String> {
     let mut systems: BTreeMap<&str, (usize, usize, Option<&LeftInSystem>)> = BTreeMap::new();
-    for one in &all.waiting {
+    for one in &all.totals {
         let at = systems.entry(shown(&one.system)).or_default();
-        at.0 += one.games;
-        at.1 += one.renames.len();
+        (at.0, at.1) = (one.games, one.renames);
     }
     for one in left {
         systems.entry(shown(&one.system)).or_default().2 = Some(one);
@@ -114,10 +113,10 @@ fn lines(all: &Overview, left: &[LeftInSystem]) -> Vec<String> {
 }
 
 fn why(one: &WaitingInSystem) -> String {
-    let words = match &one.why {
-        Some(why) => why.words_without_place(),
-        None => "not finished, and no reason was noted".into(),
-    };
+    let words = one
+        .why
+        .as_deref()
+        .unwrap_or("not finished, and no reason was noted");
     let mut letters = words.chars();
     let words: String = letters
         .next()
@@ -126,20 +125,9 @@ fn why(one: &WaitingInSystem) -> String {
     format!("{words} ({})", how_much(one.games, one.renames.len()))
 }
 
-/// Of the rename just made on this page, as against an earlier one.
-fn is_current(one: &WaitingInSystem, just_made: &[String]) -> bool {
-    just_made.iter().any(|id| one.renames.contains(id))
-}
-
 /// The lines, and everything behind them. Whether "Finish pending" was
 /// pressed.
-pub(super) fn show(
-    ui: &mut egui::Ui,
-    all: &Overview,
-    left: &[LeftInSystem],
-    just_made: &[String],
-    busy: bool,
-) -> bool {
+pub(super) fn show(ui: &mut egui::Ui, all: &Overview, left: &[LeftInSystem], busy: bool) -> bool {
     for line in lines(all, left) {
         ui.add(egui::Label::new(line).wrap());
     }
@@ -154,15 +142,15 @@ pub(super) fn show(
     }
     egui::CollapsingHeader::new("Details")
         .id_salt("rename-waiting-details")
-        .show(ui, |ui| details(ui, all, left, just_made));
+        .show(ui, |ui| details(ui, all, left));
     pressed
 }
 
-fn details(ui: &mut egui::Ui, all: &Overview, left: &[LeftInSystem], just_made: &[String]) {
+fn details(ui: &mut egui::Ui, all: &Overview, left: &[LeftInSystem]) {
     for (title, current) in [("The last rename", true), ("Earlier renames", false)] {
         let mut part: BTreeMap<&str, Vec<&WaitingInSystem>> = BTreeMap::new();
         for one in &all.waiting {
-            if is_current(one, just_made) == current {
+            if one.current == current {
                 part.entry(shown(&one.system)).or_default().push(one);
             }
         }
@@ -204,11 +192,7 @@ fn details(ui: &mut egui::Ui, all: &Overview, left: &[LeftInSystem], just_made: 
     egui::CollapsingHeader::new("Technical details")
         .id_salt("rename-waiting-technical")
         .show(ui, |ui| {
-            let places: BTreeSet<_> = all
-                .waiting
-                .iter()
-                .filter_map(|one| one.why.as_ref()?.place())
-                .collect();
+            let places: BTreeSet<_> = all.waiting.iter().flat_map(|one| &one.places).collect();
             for place in places {
                 ui.add(egui::Label::new(place.display().to_string()).wrap());
             }
@@ -241,31 +225,41 @@ fn details(ui: &mut egui::Ui, all: &Overview, left: &[LeftInSystem], just_made: 
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use archivefs_core::dat::rom_organisation::follow_waiting::Waiting;
+    use archivefs_core::dat::rom_organisation::follow_overview::SystemTotal;
 
     pub(in super::super) fn waiting(system: &str, games: usize) -> WaitingInSystem {
         WaitingInSystem {
             folder: Some(format!("/games/{system}").into()),
             system: Some(system.into()),
-            why: Some(Waiting::DriveAway),
+            current: false,
+            why: Some("a drive did not answer".into()),
+            places: BTreeSet::new(),
             games,
             renames: BTreeSet::from([format!("1-{system}")]),
-            newest_unix: 1,
         }
+    }
+
+    pub(in super::super) fn overview(waiting: Vec<WaitingInSystem>) -> Overview {
+        let totals = waiting
+            .iter()
+            .map(|one| SystemTotal {
+                system: one.system.clone(),
+                games: one.games,
+                renames: one.renames.len(),
+            })
+            .collect();
+        Overview { waiting, totals }
     }
 
     #[test]
     fn each_system_has_one_line_with_what_waits_and_what_was_left() {
         let mut unknown = waiting("", 0);
         (unknown.folder, unknown.system) = (None, None);
-        let all = Overview {
-            waiting: vec![
-                unknown,
-                waiting("Game Boy", 1),
-                waiting("ZX Spectrum", 4000),
-                waiting("ZX Spectrum", 2),
-            ],
-        };
+        let all = overview(vec![
+            unknown,
+            waiting("Game Boy", 1),
+            waiting("ZX Spectrum", 4002),
+        ]);
         let left = |system: &str, files: &[(&str, Left)]| LeftInSystem {
             system: Some(system.into()),
             put_right: 1200,
@@ -298,13 +292,5 @@ pub(super) mod tests {
                 "PC-8800: 1,200 pictures and manuals put right, 1 could not be put right.",
             ]
         );
-    }
-
-    #[test]
-    fn the_rename_just_made_is_told_apart_from_earlier_ones() {
-        let one = waiting("ZX Spectrum", 2);
-        assert!(is_current(&one, &["1-ZX Spectrum".into()]));
-        assert!(!is_current(&one, &["1-Game Boy".into()]));
-        assert!(!is_current(&one, &[]));
     }
 }
