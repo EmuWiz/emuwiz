@@ -255,6 +255,41 @@ impl RunsRead {
     }
 }
 
+/// One clean-up of the lists last read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RunAt {
+    Folders(usize),
+    Older(usize),
+}
+
+/// When each clean-up History lists was made.
+pub(super) fn run_times() -> Vec<(String, RunAt)> {
+    RUNS.with_borrow(|read| {
+        let folders = read.runs.folders.iter().enumerate();
+        let older = read.runs.older.iter().enumerate();
+        folders
+            .map(|(at, run)| (run.created_at.clone(), RunAt::Folders(at)))
+            .chain(older.map(|(at, run)| (run.created_at.clone(), RunAt::Older(at))))
+            .collect()
+    })
+}
+
+/// The line of one clean-up, with its Undo.
+pub(super) fn show_run(ui: &mut egui::Ui, run: RunAt) {
+    RUNS.with_borrow(|read| match run {
+        RunAt::Folders(at) => {
+            if let Some(run) = read.runs.folders.get(at) {
+                super::cleanup_folders_ui::history_rows(ui, std::slice::from_ref(run));
+            }
+        }
+        RunAt::Older(at) => {
+            if let Some(run) = read.runs.older.get(at) {
+                older_row(ui, run);
+            }
+        }
+    });
+}
+
 /// Earlier clean-ups, on the History page, each with its Undo.
 pub(super) fn history_section(ui: &mut egui::Ui) {
     let changing = changing();

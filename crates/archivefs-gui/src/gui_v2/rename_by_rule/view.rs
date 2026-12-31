@@ -257,6 +257,9 @@ fn names_panel(
 }
 
 /// What the last action said, its one Undo, and anything still running.
+/// Opens History with the change just made in view.
+pub(super) const SHOW_IN_HISTORY: &str = "Show it in History, with Undo";
+
 fn progress_and_result(
     ui: &mut egui::Ui,
     state: &mut RuleState,
@@ -277,6 +280,11 @@ fn progress_and_result(
                 if let Some(message) = &state.message {
                     let message = super::resume::card_pointer(message, state.card_shown);
                     page_kit::result_with_details(ui, &message, "rename-result-details");
+                    if state.titles.said == state.message
+                        && page_kit::secondary_button(ui, SHOW_IN_HISTORY).clicked()
+                    {
+                        actions.open_history = true;
+                    }
                 }
                 if permissions::show_pending(ui, state, busy) {
                     actions.finish_pending = true;

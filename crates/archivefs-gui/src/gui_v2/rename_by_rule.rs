@@ -2477,6 +2477,9 @@ impl App {
                 None => self.go(super::routes::Route::Section(super::routes::Section::Dat)),
             }
         }
+        if actions.open_history {
+            self.open_newest_history();
+        }
         if actions.use_tidy {
             self.rename_rule.kind = RuleKind::Cleanup;
             actions.preview = true;
@@ -2729,6 +2732,8 @@ pub(super) struct CardActions {
     pub open_catalogues: bool,
     /// "Tidy up names instead": the way of naming that needs no catalogue.
     pub use_tidy: bool,
+    /// Library titles were changed: open History at that change.
+    pub open_history: bool,
 }
 
 /// The rule leaves this name alone: nothing to do and nothing to look at.
