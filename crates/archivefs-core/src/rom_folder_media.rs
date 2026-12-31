@@ -92,23 +92,31 @@ pub const LISTS: [&str; 2] = ["gamelist.xml", "metadata.pegasus.txt"];
 /// system's lists or media. Listing a game folder of tens of thousands of
 /// files for every game moved out of it made the look take minutes.
 #[derive(Default)]
-pub struct SystemMemo(std::collections::HashMap<PathBuf, bool>);
+pub struct SystemMemo {
+    system: std::collections::HashMap<PathBuf, bool>,
+    media: std::collections::HashMap<PathBuf, Vec<PathBuf>>,
+}
 
 impl SystemMemo {
     fn is_system(&mut self, folder: &Path) -> bool {
-        *self
-            .0
-            .entry(folder.to_path_buf())
-            .or_insert_with(|| is_system(folder))
+        if let Some(known) = self.system.get(folder) {
+            return *known;
+        }
+        let answer = LISTS
+            .iter()
+            .any(|list| std::fs::symlink_metadata(folder.join(list)).is_ok())
+            || !self.media_of(folder).is_empty();
+        self.system.insert(folder.to_path_buf(), answer);
+        answer
     }
-}
 
-/// A folder that holds a system's lists or media.
-fn is_system(folder: &Path) -> bool {
-    LISTS
-        .iter()
-        .any(|list| std::fs::symlink_metadata(folder.join(list)).is_ok())
-        || !media_folders(folder).is_empty()
+    /// [`media_folders`] of `folder`, looked at once per operation.
+    fn media_of(&mut self, folder: &Path) -> Vec<PathBuf> {
+        self.media
+            .entry(folder.to_path_buf())
+            .or_insert_with(|| media_folders(folder))
+            .clone()
+    }
 }
 
 /// The folders whose media and lists may name a game moved from `old` to
@@ -154,6 +162,29 @@ pub fn folder_moves(moves: &BTreeMap<PathBuf, PathBuf>) -> BTreeMap<PathBuf, Pat
 /// The renames the media beside the games needs for `moves`. Read only.
 /// Games that left their folder are not followed.
 pub fn plan(moves: &BTreeMap<PathBuf, PathBuf>) -> MediaPlan {
+    plan_watching(
+        moves,
+        &mut |_, _| {},
+        &std::sync::atomic::AtomicBool::new(false),
+        true,
+    )
+}
+
+/// [`plan`] that tells `progress(done, of)` as it goes (moves looked at, then
+/// folders listed) and stops early, with what it has so far, once `cancel` is
+/// set: the caller that set it ignores the result. Each folder's facts are
+/// looked at once for the whole operation. `with_identities` false skips the
+/// per-file look that proves each file again at Apply (a permission check
+/// only needs which files would be renamed: on a cold drive that look was
+/// one stat per picture); then `identities` stays empty and a file that is
+/// not a regular file is not told apart.
+pub fn plan_watching(
+    moves: &BTreeMap<PathBuf, PathBuf>,
+    progress: &mut dyn FnMut(usize, usize),
+    cancel: &std::sync::atomic::AtomicBool,
+    with_identities: bool,
+) -> MediaPlan {
+    use std::sync::atomic::Ordering::Relaxed;
     let mut plan = MediaPlan::default();
     let mut memo = SystemMemo::default();
     // Every path a move leads to, so "is this file a move's target" is one
@@ -165,7 +196,14 @@ pub fn plan(moves: &BTreeMap<PathBuf, PathBuf>) -> MediaPlan {
     let mut above = BTreeSet::new();
     // Old name -> the extensions of the renamed files that had it.
     let mut old_kinds: BTreeMap<OsString, BTreeSet<OsString>> = BTreeMap::new();
-    for (old, new) in moves {
+    let of = moves.len();
+    for (done, (old, new)) in moves.iter().enumerate() {
+        if done % 256 == 0 {
+            if cancel.load(Relaxed) {
+                return plan;
+            }
+            progress(done, of);
+        }
         let (Some(from), Some(to)) = (stem(old), stem(new)) else {
             continue;
         };
@@ -189,8 +227,13 @@ pub fn plan(moves: &BTreeMap<PathBuf, PathBuf>) -> MediaPlan {
         }
     }
     let mut taken = BTreeSet::new();
-    for (folder, names) in folders {
-        let media = media_folders(&folder);
+    let folders_of = folders.len();
+    for (at, (folder, names)) in folders.into_iter().enumerate() {
+        if cancel.load(Relaxed) {
+            return plan;
+        }
+        progress(at, folders_of);
+        let media = memo.media_of(&folder);
         if media.is_empty() {
             continue;
         }
@@ -239,8 +282,12 @@ pub fn plan(moves: &BTreeMap<PathBuf, PathBuf>) -> MediaPlan {
             })
         };
         let mut files_named: BTreeMap<OsString, Vec<PathBuf>> = BTreeMap::new();
+        // Every name seen in the media folders, from the listing already
+        // made: whether a new name is taken needs no look at the file.
+        let mut listed: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
         for directory in &media {
             for path in entries(directory) {
+                listed.insert(path.clone());
                 if let Some(name) = stem(&path)
                     && names.contains_key(&name)
                 {
@@ -282,13 +329,27 @@ pub fn plan(moves: &BTreeMap<PathBuf, PathBuf>) -> MediaPlan {
                 }
                 let to = file.with_file_name(name);
                 let why = why.clone().or_else(|| {
-                    (std::fs::symlink_metadata(&to).is_ok() || taken.contains(&to))
+                    // On a drive where capitals make another name, a name
+                    // not in the listing is free; where they do not, only a
+                    // look at the name itself can tell.
+                    let exists = listed.contains(&to)
+                        || to.parent().is_none_or(|folder| {
+                            crate::dat::rename_apply::preflight::folder_ignores_case(folder)
+                        }) && std::fs::symlink_metadata(&to).is_ok();
+                    (exists || taken.contains(&to))
                         .then(|| format!("{} already exists and was kept", to.display()))
                 });
-                match (why, identity(&file)) {
+                let proof = if with_identities {
+                    identity(&file)
+                } else {
+                    Some((0, 0, 0))
+                };
+                match (why, proof) {
                     (None, Some(id)) => {
                         taken.insert(to.clone());
-                        plan.identities.push(id);
+                        if with_identities {
+                            plan.identities.push(id);
+                        }
                         plan.renames.push((file, to));
                     }
                     (why, _) => plan.refused.push((

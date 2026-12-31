@@ -859,9 +859,14 @@ fn base_folders(moves: &BTreeMap<PathBuf, PathBuf>) -> std::collections::BTreeSe
         .collect()
 }
 
-/// The artwork and manual renames a rename of `moves` needs beside the games.
-pub(super) fn media_beside(moves: &BTreeMap<PathBuf, PathBuf>) -> Vec<(PathBuf, PathBuf)> {
-    crate::rom_folder_media::plan(moves).renames
+/// The artwork and manual renames a rename of `moves` needs beside the games,
+/// telling its progress and honouring a cancel.
+pub(super) fn media_beside_watching(
+    moves: &BTreeMap<PathBuf, PathBuf>,
+    progress: &mut dyn FnMut(usize, usize),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Vec<(PathBuf, PathBuf)> {
+    crate::rom_folder_media::plan_watching(moves, progress, cancel, false).renames
 }
 
 /// The game lists in those folders.
@@ -1440,7 +1445,33 @@ pub(super) fn ring_moves(
                 .all(|entry| entry.state == state)
         })
     };
-    if every(EntryState::RolledBack) {
+    // A run that was stopped part-way and then put back: what moved is
+    // RolledBack, what the stop never reached is still Planned (nothing to
+    // follow back). That is "wholly put back" for the pictures too.
+    let put_back_all = {
+        let mut any_rolled_back = false;
+        let only_these = steps.iter().all(|journal| {
+            journal
+                .entries
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        entry.operation,
+                        crate::dat::rename_apply::model::TransactionOperation::RenameMove
+                    )
+                })
+                .all(|entry| match entry.state {
+                    EntryState::RolledBack => {
+                        any_rolled_back = true;
+                        true
+                    }
+                    EntryState::Planned => true,
+                    _ => false,
+                })
+        });
+        only_these && any_rolled_back
+    };
+    if every(EntryState::RolledBack) || put_back_all {
         let back = moves(EntryState::RolledBack)
             .into_iter()
             .map(|(old, new)| (new.clone(), old.clone()))
@@ -1673,6 +1704,21 @@ pub fn summarise(events: &[PlaylistEvent], lines: &[String]) -> Option<String> {
     unrecorded.dedup();
     said.extend(unrecorded.into_iter().cloned());
     (!said.is_empty()).then(|| format!("{}{details}", said.join(" ")))
+}
+
+/// [`what_still_waits`] for another module (the picture repair): `None` says
+/// nothing of the rename's lists or pictures is left to do, read now and
+/// changing nothing. Games that trade names are judged by the paths no move
+/// leads to, as the follow itself does.
+#[allow(dead_code)] // used by picture_repair once that merge lands
+pub(super) fn still_waits(
+    home: Option<&Path>,
+    journal_dir: &Path,
+    history_ids: &[&str],
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) -> Option<Waiting> {
+    what_still_waits(home, journal_dir, history_ids, kind, moves)
 }
 
 /// What is left to do for `moves`, if anything: a list held by an open app, or

@@ -2878,6 +2878,93 @@ pub fn rename_group_of(transaction: &RenameTransaction) -> Option<RenameGroup> {
         .filter(|group| group.of > 1 || group.parent.is_some())
 }
 
+/// How far a run of renames got, counted from its journals: the one source
+/// for every sentence that says it (the recovery card, History, the resume
+/// note), so they cannot disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct RunCounts {
+    /// Games of the whole run (as stamped on its parts, or the approved
+    /// request's total when the run was never journaled in full).
+    pub total: usize,
+    /// Games that have their new names.
+    pub renamed: usize,
+    /// Games EmuWiz was renaming when it stopped (not known to be either).
+    pub in_flight: usize,
+    /// Games not renamed and not being renamed: never negative.
+    pub not_started: usize,
+    /// Parts of the run that finished, and parts in all.
+    pub parts_done: usize,
+    pub parts_total: usize,
+}
+
+/// [`RunCounts`] of the run `group_id` (a group's id or its Apply's id) from
+/// `journals`. A game is one that is not a save or a companion file, and a
+/// move to a temporary name of a game that trades names does not count as
+/// that game's rename. `request_total` is the approved request's total, used
+/// when no part says how many games the run has.
+#[must_use]
+pub fn run_counts(
+    journals: &[RenameTransaction],
+    group_id: &str,
+    request_total: Option<usize>,
+) -> RunCounts {
+    use crate::database::organisation_paths::{COMPANION_KEY, SAVE_KEY};
+    let parts: Vec<(&RenameTransaction, RenameGroup)> = journals
+        .iter()
+        .filter_map(|journal| rename_group_of(journal).map(|group| (journal, group)))
+        .filter(|(_, group)| group.id == group_id || group.operation() == group_id)
+        .collect();
+    let counted = |entry: &&crate::dat::rename_apply::TransactionEntry| {
+        !entry.unknown.contains_key(COMPANION_KEY)
+            && !entry.unknown.contains_key(SAVE_KEY)
+            && !entry
+                .destination_path
+                .to_string_lossy()
+                .contains(" (swapping")
+    };
+    let of_state = |state: crate::dat::rename_apply::model::EntryState| {
+        parts
+            .iter()
+            .flat_map(|(journal, _)| journal.entries.iter())
+            .filter(counted)
+            .filter(|entry| entry.state == state)
+            .count()
+    };
+    let renamed = of_state(crate::dat::rename_apply::model::EntryState::Applied);
+    let in_flight = of_state(crate::dat::rename_apply::model::EntryState::Applying);
+    let stamped = parts
+        .iter()
+        .map(|(_, group)| group.games)
+        .max()
+        .unwrap_or(0);
+    let total = stamped
+        .max(request_total.unwrap_or(0))
+        .max(renamed + in_flight);
+    let parts_total = parts.iter().map(|(_, group)| group.of).max().unwrap_or(0);
+    let parts_done = parts
+        .iter()
+        .filter(|(journal, _)| {
+            journal.entries.iter().filter(counted).all(|entry| {
+                !matches!(
+                    entry.state,
+                    crate::dat::rename_apply::model::EntryState::Planned
+                        | crate::dat::rename_apply::model::EntryState::PreflightPassed
+                        | crate::dat::rename_apply::model::EntryState::Applying
+                        | crate::dat::rename_apply::model::EntryState::RollingBack
+                )
+            })
+        })
+        .count();
+    RunCounts {
+        total,
+        renamed,
+        in_flight,
+        not_started: total.saturating_sub(renamed + in_flight),
+        parts_done,
+        parts_total,
+    }
+}
+
 /// [`apply_game_rename_batch`] stamping the step's group on its journal.
 pub fn apply_game_rename_batch_in_group(
     previews: &[&GameRenamePreview],
@@ -3944,11 +4031,13 @@ pub fn undo_rename_groups_report(
     let mut groups_back = 0;
     for (_, id) in &picks {
         match undo_rename_group(journal_dir, id, cancel) {
+            // The outcome is the Result, never the wording: an Undo answers
+            // Ok only when everything the run changed is back (all parts, or
+            // the parts that ran when it had stopped, or nothing had changed);
+            // every partial or held state is an Err.
             Ok(words) => {
-                if words.starts_with("Undone: all") {
-                    parts_back += parts_of.get(id).copied().unwrap_or(1);
-                    groups_back += 1;
-                }
+                parts_back += parts_of.get(id).copied().unwrap_or(1);
+                groups_back += 1;
                 said.push(words);
             }
             Err(words) => failed.push(words),

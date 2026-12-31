@@ -1314,3 +1314,216 @@ fn a_case_clash_leaves_its_ring_out_and_the_other_rings_go_on() {
     assert!(intruder.exists(), "nothing of the other game was touched");
     assert!(lib.folder.join("B [a].nes").exists(), "B ring unchanged");
 }
+
+/// The owner's interrupted run: several parts of rings finished and followed
+/// (pictures renamed with their games), then the program stopped. Undo of the
+/// whole operation, then the "finish what followed" the page runs after it,
+/// must put every picture back, and leave no update pending.
+#[test]
+fn undo_of_an_interrupted_ring_run_takes_back_the_pictures_of_every_part_that_ran() {
+    use crate::dat::rom_organisation::playlist_follow as follow;
+    let rings: [&[&str]; 3] = [
+        &["T [a].nes", "T [a2].nes", "T [a3].nes"],
+        &["U [a].nes", "U [a2].nes", "U [a3].nes", "U [a4].nes"],
+        &["V [a].nes", "V [b].nes"],
+    ];
+    for stop_after in [2_usize, 3, 4] {
+        let names: Vec<&str> = rings.iter().flat_map(|ring| ring.iter().copied()).collect();
+        let lib = Ring::new(&names);
+        let pictures = |lib: &Ring| {
+            let mut found = BTreeMap::new();
+            for folder in ["covers", "screenshots"] {
+                for entry in std::fs::read_dir(lib.folder.join(folder))
+                    .unwrap()
+                    .flatten()
+                {
+                    found.insert(
+                        format!("{folder}/{}", entry.file_name().to_string_lossy()),
+                        std::fs::read_to_string(entry.path()).unwrap(),
+                    );
+                }
+            }
+            found
+        };
+        for folder in ["covers", "screenshots"] {
+            std::fs::create_dir_all(lib.folder.join(folder)).unwrap();
+            for name in &names {
+                let stem = name.trim_end_matches(".nes");
+                std::fs::write(
+                    lib.folder.join(folder).join(format!("{stem}.png")),
+                    format!("{folder} of {stem}"),
+                )
+                .unwrap();
+            }
+        }
+        // The games only: the folder also holds the picture folders.
+        let games = |lib: &Ring| -> BTreeMap<String, String> {
+            std::fs::read_dir(&lib.folder)
+                .unwrap()
+                .flatten()
+                .filter(|entry| entry.path().is_file())
+                .map(|entry| {
+                    (
+                        entry.file_name().to_string_lossy().into_owned(),
+                        std::fs::read_to_string(entry.path()).unwrap(),
+                    )
+                })
+                .collect()
+        };
+        let games_before = games(&lib);
+        let pictures_before = pictures(&lib);
+        let mut previews = Vec::new();
+        for (number, ring) in rings.iter().enumerate() {
+            previews.extend(lib.previews_of(ring, &format!("ring-{number}-{stop_after}")));
+        }
+        let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+        let journal = lib.journal();
+        CRASH_AFTER.with(|crash| crash.set(Some(stop_after)));
+        let applied = apply_rings(
+            &refs,
+            &lib.db,
+            &journal,
+            &RetroArchSaveLocations::default(),
+            2,
+            &AtomicBool::new(false),
+            Hooks {
+                parent: "interrupted-test",
+                after_batch: &mut |id| {
+                    let journals = crate::dat::rename_apply::journal::list_journals(&journal).0;
+                    let moves: BTreeMap<PathBuf, PathBuf> = journals
+                        .iter()
+                        .filter(|journal| journal.transaction_id == id)
+                        .flat_map(follow::applied_moves)
+                        .collect();
+                    follow::follow_in_home_stage(
+                        follow::FollowStage::Artwork,
+                        None,
+                        &journal,
+                        &[id],
+                        follow::FollowKind::Follow,
+                        &moves,
+                    );
+                },
+                progress: &mut |_| {},
+            },
+        );
+        CRASH_AFTER.with(|crash| crash.set(None));
+        assert!(
+            !applied.ids.is_empty(),
+            "stop {stop_after}: some parts finished"
+        );
+        assert_ne!(
+            pictures(&lib),
+            pictures_before,
+            "stop {stop_after}: followed"
+        );
+        // What the page does: undo the whole operation, then follow back
+        // every part of it.
+        let all: Vec<String> = crate::dat::rename_apply::journal::list_journals(&journal)
+            .0
+            .iter()
+            .map(|transaction| transaction.transaction_id.clone())
+            .collect();
+        let report = crate::dat::rom_organisation::game_rename::undo_rename_groups_report(
+            &journal,
+            &all,
+            &AtomicBool::new(false),
+        );
+        assert!(report.all_back, "stop {stop_after}: {}", report.words);
+        assert_eq!(games(&lib), games_before, "stop {stop_after}: games");
+        let all_parts: Vec<String> = follow::bulk_transactions(&journal, &all)
+            .iter()
+            .map(|transaction| transaction.transaction_id.clone())
+            .collect();
+        follow::finish_follows(None, &journal, Some(&all_parts));
+        assert_eq!(
+            pictures(&lib),
+            pictures_before,
+            "stop {stop_after}: every picture is back with its game"
+        );
+        assert!(
+            follow::pending_follows(&journal).is_empty(),
+            "stop {stop_after}: nothing is left pending: {:?}",
+            follow::pending_follows(&journal)
+        );
+    }
+}
+
+/// A run stopped part-way and put back leaves the moved entries RolledBack and
+/// the ones the stop never reached Planned: the pictures still go back from
+/// the journals (the owner's interrupted 8,000 run left two thirds of them).
+#[test]
+fn a_run_put_back_after_a_stop_part_way_still_says_which_pictures_go_back() {
+    use crate::dat::rename_apply::model::EntryState;
+    use crate::dat::rom_organisation::playlist_follow::ring_moves;
+    let names = ["A [a].nes", "A [b].nes", "A [c].nes"];
+    let lib = Ring::new(&names);
+    let ids = lib.apply(&lib.previews(&names)).unwrap();
+    undo_rename_group(&lib.journal(), &ids[0], &AtomicBool::new(false)).unwrap();
+    let mut journals = crate::dat::rename_apply::journal::list_journals(&lib.journal()).0;
+    let whole: Vec<usize> = journals
+        .iter()
+        .map(|journal| ring_moves(journal, &journals).unwrap().1.len())
+        .collect();
+    assert!(whole.iter().all(|n| *n >= 1), "{whole:?}");
+    // The last step never moved: its entries are still planned.
+    let last = journals.len() - 1;
+    for entry in &mut journals[last].entries {
+        entry.state = EntryState::Planned;
+    }
+    let partial = ring_moves(&journals[0], &journals).expect("a stop put back is settled");
+    assert!(partial.0.is_empty());
+    assert_eq!(partial.1.len(), whole[0]);
+    let none_moved = ring_moves(&journals[last], &journals).expect("settled too");
+    assert!(none_moved.1.is_empty() && none_moved.0.is_empty());
+}
+
+#[test]
+fn the_counts_of_a_run_come_from_its_journals_and_never_go_negative() {
+    use crate::dat::rename_apply::model::EntryState;
+    use crate::dat::rom_organisation::game_rename::{RunCounts, rename_group_of, run_counts};
+    let names = ["K [a].nes", "K [a2].nes", "K [a3].nes", "K [a4].nes"];
+    let lib = Ring::new(&names);
+    lib.apply_in_chunks(&lib.previews(&names), 1).unwrap();
+    let journals = crate::dat::rename_apply::journal::list_journals(&lib.journal()).0;
+    let group = rename_group_of(&journals[0]).expect("a group").id;
+    // A complete run: every game renamed, none left.
+    let whole = run_counts(&journals, &group, None);
+    assert_eq!(whole.total, names.len(), "{whole:?}");
+    assert_eq!(whole.renamed, names.len(), "{whole:?}");
+    assert_eq!((whole.in_flight, whole.not_started), (0, 0), "{whole:?}");
+    assert_eq!(whole.parts_done, whole.parts_total, "{whole:?}");
+    // Stopped: the last parts never ran (planned), one was in flight.
+    let mut stopped = journals.clone();
+    let count = stopped.len();
+    for (at, journal) in stopped.iter_mut().enumerate() {
+        for entry in &mut journal.entries {
+            entry.state = match at {
+                at if at + 2 < count => EntryState::Applied,
+                at if at + 1 < count => EntryState::Applying,
+                _ => EntryState::Planned,
+            };
+        }
+    }
+    let part = run_counts(&stopped, &group, None);
+    assert_eq!(part.total, names.len(), "{part:?}");
+    assert_eq!(
+        part.renamed + part.in_flight + part.not_started,
+        part.total,
+        "{part:?}"
+    );
+    assert!(part.renamed < part.total && part.parts_done < part.parts_total);
+    // Journals missing (never journaled in full): the request's total stands.
+    let none = run_counts(&[], &group, Some(740));
+    assert_eq!(
+        none,
+        RunCounts {
+            total: 740,
+            not_started: 740,
+            ..RunCounts::default()
+        }
+    );
+    // A bigger count than the total never makes "not started" negative.
+    let shrunk = run_counts(&journals, &group, Some(1));
+    assert_eq!(shrunk.not_started, 0);
+}
