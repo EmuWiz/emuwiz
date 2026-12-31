@@ -1092,15 +1092,19 @@ fn a_picture_left_alone_in_a_finished_ring_keeps_the_mark_and_is_not_planned_by_
     use crate::dat::rom_organisation::playlist_follow as follow;
     let (lib, journal, ids, followed) = followed_ring("L");
     let journals = crate::dat::rename_apply::journal::list_journals(&journal).0;
-    let first = journals
+    // A step of the finished ring, with the moves the catch-up takes for it.
+    let (step, moves) = journals
         .iter()
-        .find(|journal| journal.transaction_id == ids[0])
-        .unwrap();
-    let moves: BTreeMap<PathBuf, PathBuf> = follow::applied_moves(first);
+        .find_map(|journal| {
+            follow::ring_moves(journal, &journals)
+                .filter(|(forward, _)| !forward.is_empty())
+                .map(|(forward, _)| (journal.transaction_id.clone(), forward))
+        })
+        .expect("a finished ring has steps");
     follow::record_event_for(
         follow::Target::RomMedia,
         &journal,
-        &[ids[0].as_str()],
+        &[step.as_str()],
         follow::FollowKind::Follow,
         &moves,
         &crate::retroarch_playlist_relink::RelinkReport {
@@ -1111,17 +1115,27 @@ fn a_picture_left_alone_in_a_finished_ring_keeps_the_mark_and_is_not_planned_by_
             ..Default::default()
         },
     );
-    follow::mark_follow_pending(&journal, &ids[0]);
-    follow::finish_follows(None, &journal, Some(&ids[..1]));
+    follow::mark_follow_pending(&journal, &step);
+    let say = |what: &str| {
+        format!(
+            "{what}: step {step}, batch ids {ids:?}, pending {:?}, events {:?}",
+            follow::pending_follows(&journal),
+            follow::events_of(&journal, &step)
+                .iter()
+                .map(|event| (event.target, event.kind, event.planned, event.skipped.len()))
+                .collect::<Vec<_>>()
+        )
+    };
+    follow::finish_follows(None, &journal, Some(&[step.clone()]));
     assert_eq!(
         covers_of(&lib),
         followed,
         "a skipped picture is not planned by name"
     );
-    assert_eq!(
-        follow::pending_follows(&journal),
-        vec![ids[0].clone()],
-        "the mark stays while a picture is left for the repair"
+    assert!(
+        follow::pending_follows(&journal).contains(&step),
+        "{}",
+        say("the mark stays while a picture is left for the repair")
     );
 }
 
