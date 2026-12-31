@@ -743,57 +743,58 @@ mod tests {
 
     use super::*;
 
+    /// A chip drawn in a place `width` wide (the way a card gives room; a
+    /// bare `set_max_width` does not limit what a widget may use).
+    fn chip_in(
+        width: f32,
+        wrapping: bool,
+        text: &str,
+    ) -> (egui::Rect, Vec<egui::epaint::ClippedShape>) {
+        let context = egui::Context::default();
+        let mut rect = egui::Rect::NOTHING;
+        let out = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, 2000.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        if wrapping {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Before");
+                                rect = status_chip(ui, text, Chip::Attention).rect;
+                            });
+                        } else {
+                            rect = status_chip(ui, text, Chip::Attention).rect;
+                        }
+                    },
+                );
+            });
+        });
+        (rect, out.shapes)
+    }
+
     #[test]
     fn a_long_status_is_shown_whole_over_more_lines() {
         // A card's width at 1280 and at 1024, and a wrapping row in it.
         for (width, wrapping) in [(560.0, false), (340.0, false), (340.0, true)] {
-            let context = egui::Context::default();
-            let mut rect = egui::Rect::NOTHING;
-            let mut seen = String::new();
             let text = "Not in use: the folder at this place is not the one you confirmed, so its games keep the system EmuWiz finds";
-            let out = context.run(egui::RawInput::default(), |context| {
-                egui::CentralPanel::default().show(context, |ui| {
-                    ui.set_max_width(width);
-                    let mut chip = |ui: &mut egui::Ui| {
-                        seen = format!(
-                            "available {} vertical {} wrap {}",
-                            ui.available_width(),
-                            ui.layout().is_vertical(),
-                            ui.layout().main_wrap
-                        );
-                        rect = status_chip(ui, text, Chip::Attention).rect;
-                    };
-                    if wrapping {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label("Before");
-                            chip(ui);
-                        });
-                    } else {
-                        chip(ui);
-                    }
-                });
-            });
+            let (rect, shapes) = chip_in(width, wrapping, text);
             assert!(
                 rect.width() <= width + 1.0,
-                "{} in {width} ({seen}, wrapping {wrapping})",
+                "{} in {width} (wrapping {wrapping})",
                 rect.width()
             );
             // More than one line, whatever the font size: compared with the
             // same chip holding a short word, not with a fixed pixel count.
-            let mut one_line = egui::Rect::NOTHING;
-            let _ = egui::Context::default().run(egui::RawInput::default(), |context| {
-                egui::CentralPanel::default().show(context, |ui| {
-                    ui.set_max_width(width);
-                    one_line = status_chip(ui, "Ready", Chip::Attention).rect;
-                });
-            });
+            let (one_line, _) = chip_in(width, wrapping, "Ready");
             assert!(
                 rect.height() > one_line.height() * 1.5,
                 "{} high, a short chip is {}",
                 rect.height(),
                 one_line.height()
             );
-            let whole = out.shapes.iter().any(|shape| match &shape.shape {
+            let out_shapes = shapes;
+            let whole = out_shapes.iter().any(|shape| match &shape.shape {
                 egui::Shape::Text(drawn) => drawn.galley.text() == text && !drawn.galley.elided,
                 _ => false,
             });
