@@ -99,7 +99,11 @@ pub(super) fn suggested_stem(
     source: &std::path::Path,
 ) -> Option<Suggestion> {
     use crate::rom_organisation_page::{NameSource, choose_name};
-    let choice = choose_name(dat, None, source);
+    // One 7z or RAR is offered the name a ZIP of the same match would get;
+    // the rename itself then asks whether this file may have it.
+    let whole = archivefs_core::dat::single_archive_rename::may_ask(source);
+    let asked = whole.then(|| source.with_extension("zip"));
+    let choice = choose_name(dat, None, asked.as_deref().unwrap_or(source));
     let NameSource::VerifiedDat { catalogue } = choice.source else {
         return None;
     };
@@ -138,10 +142,11 @@ fn suggest_now(
         .ok()?
         .verified_dat_name_for_archive(archive_id, &catalogues)
         .ok()?;
-    // A 7z or RAR is never renamed by any tool, so "choose again" would be
-    // a promise nothing can keep: the ordinary rule speaks for it.
+    // For a file that is never renamed "choose again" would be a promise
+    // nothing can keep: the ordinary rule speaks for it.
     let never_renamed = archivefs_core::dat::rename_policy::name_policy_by_name(source)
-        == archivefs_core::dat::rename_policy::NamePolicy::KeepsItsName;
+        == archivefs_core::dat::rename_policy::NamePolicy::KeepsItsName
+        && !archivefs_core::dat::single_archive_rename::may_ask(source);
     if let archivefs_core::VerifiedDatName::NotUsable(why) = &dat
         && why.starts_with("you chose this title yourself")
         && !never_renamed

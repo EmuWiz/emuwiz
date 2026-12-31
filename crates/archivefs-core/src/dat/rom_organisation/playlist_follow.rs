@@ -859,9 +859,14 @@ fn base_folders(moves: &BTreeMap<PathBuf, PathBuf>) -> std::collections::BTreeSe
         .collect()
 }
 
-/// The artwork and manual renames a rename of `moves` needs beside the games.
-pub(super) fn media_beside(moves: &BTreeMap<PathBuf, PathBuf>) -> Vec<(PathBuf, PathBuf)> {
-    crate::rom_folder_media::plan(moves).renames
+/// The artwork and manual renames a rename of `moves` needs beside the games,
+/// telling its progress and honouring a cancel.
+pub(super) fn media_beside_watching(
+    moves: &BTreeMap<PathBuf, PathBuf>,
+    progress: &mut dyn FnMut(usize, usize),
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Vec<(PathBuf, PathBuf)> {
+    crate::rom_folder_media::plan_watching(moves, progress, cancel, false).renames
 }
 
 /// The game lists in those folders.
@@ -1002,7 +1007,9 @@ fn of_games(
 }
 
 fn stem_of(path: &Path) -> Option<std::ffi::OsString> {
-    path.file_stem().map(std::ffi::OsString::from)
+    let stem = path.file_stem().map(std::ffi::OsString::from)?;
+    // A kept alternative belongs to the game its name is built on.
+    Some(crate::rom_folder_media::without_alternative(&stem).0)
 }
 
 /// The (old stem, new stem) of each move, for a quick look-up.
@@ -1158,6 +1165,7 @@ pub(super) fn pending_follows(journal_dir: &Path) -> Vec<String> {
         .flatten()
         .filter(|entry| entry.path().extension().is_some_and(|x| x == "pending"))
         .filter_map(|entry| Some(entry.path().file_stem()?.to_str()?.to_string()))
+        .filter(|id| !super::follow_settled::is_settled(journal_dir, id))
         .collect();
     ids.sort_by_key(|id| natural_key(id));
     ids
@@ -1440,7 +1448,33 @@ pub(super) fn ring_moves(
                 .all(|entry| entry.state == state)
         })
     };
-    if every(EntryState::RolledBack) {
+    // A run that was stopped part-way and then put back: what moved is
+    // RolledBack, what the stop never reached is still Planned (nothing to
+    // follow back). That is "wholly put back" for the pictures too.
+    let put_back_all = {
+        let mut any_rolled_back = false;
+        let only_these = steps.iter().all(|journal| {
+            journal
+                .entries
+                .iter()
+                .filter(|entry| {
+                    matches!(
+                        entry.operation,
+                        crate::dat::rename_apply::model::TransactionOperation::RenameMove
+                    )
+                })
+                .all(|entry| match entry.state {
+                    EntryState::RolledBack => {
+                        any_rolled_back = true;
+                        true
+                    }
+                    EntryState::Planned => true,
+                    _ => false,
+                })
+        });
+        only_these && any_rolled_back
+    };
+    if every(EntryState::RolledBack) || put_back_all {
         let back = moves(EntryState::RolledBack)
             .into_iter()
             .map(|(old, new)| (new.clone(), old.clone()))
@@ -1673,6 +1707,21 @@ pub fn summarise(events: &[PlaylistEvent], lines: &[String]) -> Option<String> {
     unrecorded.dedup();
     said.extend(unrecorded.into_iter().cloned());
     (!said.is_empty()).then(|| format!("{}{details}", said.join(" ")))
+}
+
+/// [`what_still_waits`] for another module (the picture repair): `None` says
+/// nothing of the rename's lists or pictures is left to do, read now and
+/// changing nothing. Games that trade names are judged by the paths no move
+/// leads to, as the follow itself does.
+#[allow(dead_code)] // used by picture_repair once that merge lands
+pub(super) fn still_waits(
+    home: Option<&Path>,
+    journal_dir: &Path,
+    history_ids: &[&str],
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) -> Option<Waiting> {
+    what_still_waits(home, journal_dir, history_ids, kind, moves)
 }
 
 /// What is left to do for `moves`, if anything: a list held by an open app, or
@@ -1911,7 +1960,7 @@ static FOLLOWING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// start-up catch-up of one) and a rename in another would otherwise plan the
 /// same renames and append to the same records at once. Held for as long as
 /// the value lives.
-struct FollowTurn {
+pub(super) struct FollowTurn {
     _in_process: std::sync::MutexGuard<'static, ()>,
     _file: Option<std::fs::File>,
 }
@@ -1933,7 +1982,7 @@ fn follow_turn_or_mark(journal_dir: &Path, history_ids: &[&str]) -> Option<Follo
     turn
 }
 
-fn follow_turn(journal_dir: &Path) -> Option<FollowTurn> {
+pub(super) fn follow_turn(journal_dir: &Path) -> Option<FollowTurn> {
     follow_turn_within(journal_dir, TURN_WAIT)
 }
 

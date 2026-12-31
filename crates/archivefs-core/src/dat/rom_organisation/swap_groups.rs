@@ -326,6 +326,11 @@ pub fn preview_in_ring(
     generation: u64,
     save_locations: &RetroArchSaveLocations,
 ) -> Result<GameRenamePreview, String> {
+    // Its evidence is of the file under the name it was checked under, and a
+    // ring renames each file twice.
+    if crate::dat::single_archive_rename::may_ask(source) {
+        return Err("A 7z or RAR file cannot swap names with others.".into());
+    }
     let check = dry_run_name(source).ok_or("No free name was found to check the swap.")?;
     let name = check
         .file_name()

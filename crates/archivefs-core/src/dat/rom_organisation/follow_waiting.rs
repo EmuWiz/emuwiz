@@ -114,7 +114,8 @@ pub(super) fn note(
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) {
     let path = mark(journal_dir, history_id);
-    if !path.is_file() {
+    // Rewriting a settled mark would make it wait again.
+    if !path.is_file() || super::follow_settled::is_settled(journal_dir, history_id) {
         return;
     }
     let note = WaitingNote {

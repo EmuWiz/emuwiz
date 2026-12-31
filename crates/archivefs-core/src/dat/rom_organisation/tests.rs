@@ -2843,7 +2843,7 @@ fn a_7z_is_never_given_another_name_by_the_planner_or_the_builder() {
         plan.entries[0]
             .reason
             .as_deref()
-            .is_some_and(|reason| reason.contains("does not rename 7z and RAR files yet")),
+            .is_some_and(|reason| reason.contains(crate::dat::rename_policy::KEEPS_ITS_NAME_WHY)),
         "{:?}",
         plan.entries[0].reason
     );

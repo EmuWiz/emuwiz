@@ -107,6 +107,7 @@ pub mod rename_plan;
 pub mod rename_policy;
 pub mod rom_organisation;
 pub mod set;
+pub mod single_archive_rename;
 pub mod sources;
 pub mod title_choice;
 pub mod tosec_disk_identity;

@@ -219,3 +219,61 @@ fn media_named_for_an_unrenamed_copy_stays_with_it_and_is_not_reported() {
     );
     assert_eq!(plan.refused.len(), 2);
 }
+
+#[test]
+fn the_media_look_tells_its_progress_and_stops_when_cancelled() {
+    use std::sync::atomic::AtomicBool;
+    let folder = renamed();
+    let mut told = Vec::new();
+    let all = crate::rom_folder_media::plan_watching(
+        &folder.moves,
+        &mut |done, of| told.push((done, of)),
+        &AtomicBool::new(false),
+        false,
+    );
+    assert_eq!(all.renames.len(), 3, "an uncancelled look finds the media");
+    assert!(!told.is_empty(), "progress is told");
+    assert!(told.iter().all(|(done, of)| done <= of), "{told:?}");
+    let mut after_stop = 0;
+    let stopped = crate::rom_folder_media::plan_watching(
+        &folder.moves,
+        &mut |_, _| after_stop += 1,
+        &AtomicBool::new(true),
+        false,
+    );
+    assert!(stopped.renames.is_empty(), "a stopped look finds nothing");
+    assert_eq!(after_stop, 0, "a stopped look tells nothing more");
+}
+
+#[test]
+fn a_kept_alternative_picture_follows_its_game() {
+    let dir = tempfile::tempdir().unwrap();
+    let covers = dir.path().join("covers");
+    std::fs::create_dir(&covers).unwrap();
+    for name in [
+        "Old.png",
+        "Old (alternative).png",
+        "Old (alternative 2).png",
+    ] {
+        std::fs::write(covers.join(name), name).unwrap();
+    }
+    std::fs::write(dir.path().join("New.tap"), "game").unwrap();
+    let moves = std::collections::BTreeMap::from([(
+        dir.path().join("Old.tap"),
+        dir.path().join("New.tap"),
+    )]);
+    let mut renamed: Vec<_> = super::plan(&moves)
+        .renames
+        .into_iter()
+        .map(|(_, to)| to.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    renamed.sort();
+    assert_eq!(
+        renamed,
+        [
+            "New (alternative 2).png",
+            "New (alternative).png",
+            "New.png"
+        ]
+    );
+}

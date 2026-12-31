@@ -266,13 +266,13 @@ pub fn run_preflight(
             failures.push(PreflightFailure::OutsideTrustedRoot);
             return Err(failures);
         };
-        let canonical_parent = std::fs::canonicalize(source_parent).ok();
+        let canonical_parent = canonical_folder(source_parent);
         let inside = canonical_parent
             .as_deref()
             .is_some_and(|parent| options.trusted.contains_canonical(parent));
         let destination_parent_ok = link_operation.is_some()
             || destination_parent
-                .and_then(|parent| std::fs::canonicalize(parent).ok())
+                .and_then(canonical_folder)
                 .as_deref()
                 .is_some_and(|parent| options.trusted.contains_canonical(parent));
         if !inside || !destination_parent_ok {
@@ -954,4 +954,48 @@ pub enum ContentKnowledge {
     DifferentRelease,
     DifferentFormat,
     NotCompared,
+}
+
+thread_local! {
+    static CANONICAL_FOLDERS: std::cell::RefCell<Option<std::collections::HashMap<std::path::PathBuf, Option<std::path::PathBuf>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// While held, the up-front check of a whole batch remembers each folder's
+/// canonical answer: the entries of a batch share their folders, and a
+/// canonicalize is one `readlink` per path component. The check just before
+/// each move is made outside it, always fresh.
+pub struct BatchCanonical(());
+
+impl BatchCanonical {
+    pub fn enter() -> Self {
+        CANONICAL_FOLDERS
+            .with(|cache| *cache.borrow_mut() = Some(std::collections::HashMap::new()));
+        Self(())
+    }
+}
+
+impl Drop for BatchCanonical {
+    fn drop(&mut self) {
+        CANONICAL_FOLDERS.with(|cache| *cache.borrow_mut() = None);
+    }
+}
+
+fn canonical_folder(folder: &Path) -> Option<std::path::PathBuf> {
+    let remembered = CANONICAL_FOLDERS.with(|cache| {
+        cache
+            .borrow()
+            .as_ref()
+            .and_then(|known| known.get(folder).cloned())
+    });
+    if let Some(answer) = remembered {
+        return answer;
+    }
+    let answer = std::fs::canonicalize(folder).ok();
+    CANONICAL_FOLDERS.with(|cache| {
+        if let Some(known) = cache.borrow_mut().as_mut() {
+            known.insert(folder.to_path_buf(), answer.clone());
+        }
+    });
+    answer
 }

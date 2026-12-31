@@ -350,14 +350,11 @@ mod verified_name_prefill {
             ),
             Some("Ecco Jr. (USA)".into())
         );
-        // Other containers keep their name.
-        assert_eq!(
-            stem(
-                usable("Ecco Jr. (USA).gbc", "Ecco Jr. (USA)", true),
-                "/g/ecco.7z"
-            ),
-            None
-        );
+        // So is one 7z offered it (the rename asks whether it may have it);
+        // a part of a split one is not.
+        let named = |source| stem(usable("Ecco Jr. (USA).gbc", "Ecco Jr. (USA)", true), source);
+        assert_eq!(named("/g/ecco.7z"), Some("Ecco Jr. (USA)".into()));
+        assert_eq!(named("/g/ecco.part1.rar"), None);
         // A loose file whose catalogue entry has another extension.
         assert_eq!(
             stem(
@@ -379,10 +376,6 @@ mod verified_name_prefill {
             (
                 usable("Ecco Jr. (USA).gbc", "Ecco Jr. (USA)", true),
                 "/g/e.zip",
-            ),
-            (
-                usable("Ecco Jr. (USA).gbc", "Ecco Jr. (USA)", true),
-                "/g/e.7z",
             ),
             (
                 usable("Game (Europe).bin", "Game (Europe)", false),
