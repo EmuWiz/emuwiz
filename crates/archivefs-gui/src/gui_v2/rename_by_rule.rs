@@ -244,8 +244,8 @@ pub(super) fn apply_steps(
                 }
             };
         let earlier = apply_swaps(db, &swaps, &[], chunk, journal, saves, control, &operation);
-        if let Some(line) = earlier.lines.first() {
-            let _ = followed.set(line.clone());
+        if let Some(text) = followed_account(journal, &earlier, &earlier.done, &earlier.lines, 1) {
+            let _ = followed.set(text);
         }
         return earlier.done;
     }
@@ -295,6 +295,11 @@ pub(super) fn apply_steps(
 pub(super) struct Earlier {
     done: Vec<(std::path::PathBuf, Result<String, String>)>,
     lines: Vec<String>,
+    /// Every journal of the games that trade names: a game's result names only
+    /// the one that finished it.
+    swap_ids: Vec<String>,
+    /// Pictures deliberately left where they were, to be said.
+    held: Option<String>,
 }
 
 /// Said after an Apply that left pictures alone: never silently.
@@ -380,9 +385,6 @@ fn apply_swaps(
         },
     );
     control.phase.store(0, std::sync::atomic::Ordering::Relaxed);
-    if let Some(line) = held_pictures_line(&hold) {
-        lines.insert(0, line);
-    }
     if !applied.net_moves.is_empty() {
         let ids: Vec<&str> = applied.ids.iter().map(String::as_str).collect();
         let home = (!cfg!(test)).then(follow::home_folder).flatten();
@@ -400,7 +402,42 @@ fn apply_swaps(
     Earlier {
         done: applied.results,
         lines,
+        swap_ids: applied.ids,
+        held: held_pictures_line(&hold),
     }
+}
+
+/// What followed the renamed games, as one account. A single ordinary batch
+/// says its own line; several batches, or games that trade names, are counted
+/// together from their History records, as their Undo is.
+fn followed_account(
+    journal: &std::path::Path,
+    earlier: &Earlier,
+    done: &[(std::path::PathBuf, Result<String, String>)],
+    lines: &[String],
+    steps: usize,
+) -> Option<String> {
+    use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+    let account = match lines {
+        [line] if steps == 1 && earlier.swap_ids.is_empty() => Some(line.clone()),
+        _ => {
+            let mut ids: Vec<&String> = done
+                .iter()
+                .filter_map(|(_, result)| result.as_ref().ok())
+                .chain(&earlier.swap_ids)
+                .collect();
+            ids.sort();
+            ids.dedup();
+            let events: Vec<_> = ids
+                .iter()
+                .flat_map(|id| follow::events_of(journal, id))
+                .collect();
+            follow::summarise(&events, lines)
+        }
+    };
+    let said: Vec<String> = earlier.held.clone().into_iter().chain(account).collect();
+    (!said.is_empty())
+        .then(|| archivefs_core::dat::rom_organisation::game_rename::summaries_first(&said))
 }
 
 /// Which request the parts of a run belong to.
@@ -431,10 +468,11 @@ fn apply_parts(
     use archivefs_core::dat::rom_organisation::game_rename::{ApprovalSurface, approve_preview};
     use archivefs_core::dat::rom_organisation::playlist_follow as follow;
 
-    let mut done = earlier.done;
+    let mut earlier = earlier;
+    let mut done = std::mem::take(&mut earlier.done);
     done.reserve(previews.len());
     let mut applied = 0;
-    let mut lines = earlier.lines;
+    let mut lines = std::mem::take(&mut earlier.lines);
     let mut followed_ids: Vec<String> = Vec::new();
     let steps = previews.len().div_ceil(chunk);
     control
@@ -615,23 +653,7 @@ fn apply_parts(
             lines.push(line);
         }
     }
-    // One batch says its own line; more give one account of
-    // the whole, with everything left behind counted.
-    let said = match lines.as_slice() {
-        [line] if steps == 1 => Some(line.clone()),
-        _ => {
-            use archivefs_core::dat::rom_organisation::playlist_follow as follow;
-            let mut ids: Vec<&String> = done.iter().filter_map(|(_, r)| r.as_ref().ok()).collect();
-            ids.sort();
-            ids.dedup();
-            let events: Vec<_> = ids
-                .iter()
-                .flat_map(|id| follow::events_of(journal, id))
-                .collect();
-            follow::summarise(&events, &lines)
-        }
-    };
-    if let Some(text) = said {
+    if let Some(text) = followed_account(journal, &earlier, &done, &lines, steps) {
         let _ = followed.set(text);
     }
     let kept: Vec<std::path::PathBuf> = done
@@ -3585,14 +3607,19 @@ mod tests {
         let before = listing(&nes);
         state.start_preview(games.clone());
         wait(&mut state);
+        state.apply_chunk = 1;
         state.start_apply();
         wait(&mut state);
+        let applied = state.message.clone().unwrap();
+        assert!(applied.contains("4 artwork or manual file(s)"), "{applied}");
         let applied = listing(&nes);
         assert_ne!(applied, before, "{:?}", state.message);
         assert_eq!(applied["covers/alpha.png"], "covers of beta");
         assert_eq!(applied["screenshots/beta.png"], "screenshots of alpha");
         state.start_undo();
         wait(&mut state);
+        let undone = state.message.clone().unwrap();
+        assert!(undone.contains("4 artwork or manual file(s)"), "{undone}");
         assert_eq!(listing(&nes), before, "{:?}", state.message);
     }
 
