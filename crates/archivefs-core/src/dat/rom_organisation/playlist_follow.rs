@@ -1451,7 +1451,15 @@ fn followed_artwork(
                         .all(|(from, to)| event.moves.iter().any(|(f, t)| f == from && t == to))
                 })
         })
-        .map(|event| event.skipped.first().map(|(file, _)| file.clone()))
+        // What a repair left on purpose (see [`super::follow_left`]) is not
+        // left behind by the follow: only any other skipped file is.
+        .map(|event| {
+            event
+                .skipped
+                .iter()
+                .find(|(_, why)| super::follow_left::Left::from_recorded(why).is_none())
+                .map(|(file, _)| file.clone())
+        })
 }
 
 /// [`followed_artwork`] as a yes or no: the pictures are not worked out again.

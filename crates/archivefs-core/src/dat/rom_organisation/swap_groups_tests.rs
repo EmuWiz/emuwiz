@@ -1216,6 +1216,64 @@ fn renames_caught_up_together_each_keep_only_their_own_leftover() {
     assert_eq!(covers_of(&lib), followed, "no picture moved");
 }
 
+/// What a repair left on purpose holds no mark and blocks nothing, but stays
+/// listed for as long as the files are there; a skipped file with any other
+/// reason is still a warning.
+#[test]
+fn files_a_repair_left_on_purpose_hold_no_mark_but_stay_listed() {
+    use crate::dat::rom_organisation::follow_left::{Left, left_of_step};
+    use crate::dat::rom_organisation::follow_waiting::{Waiting, note_of};
+    use crate::dat::rom_organisation::playlist_follow as follow;
+    let (lib, journal, _ids, followed) = followed_ring("P");
+    let journals = crate::dat::rename_apply::journal::list_journals(&journal).0;
+    let (step, moves) = journals
+        .iter()
+        .find_map(|journal| {
+            follow::ring_moves(journal, &journals)
+                .filter(|(forward, _)| !forward.is_empty())
+                .map(|(forward, _)| (journal.transaction_id.clone(), forward))
+        })
+        .expect("a finished ring has steps");
+    let covers = lib.folder.join("covers");
+    let shared = covers.join("P [a].png");
+    let broken = covers.join("P [a2].png");
+    let record = |skipped: Vec<(PathBuf, String)>| {
+        follow::record_event_for(
+            follow::Target::RomMedia,
+            &journal,
+            &[step.as_str()],
+            follow::FollowKind::Follow,
+            &moves,
+            &crate::retroarch_playlist_relink::RelinkReport {
+                skipped,
+                ..Default::default()
+            },
+        );
+        follow::mark_follow_pending(&journal, &step);
+        follow::finish_follows(None, &journal, Some(std::slice::from_ref(&step)));
+    };
+    record(vec![(shared.clone(), Left::SharedName.recorded().into())]);
+    assert!(
+        !follow::pending_follows(&journal).contains(&step),
+        "only files left on purpose: no pending update"
+    );
+    let left = left_of_step(&journal, &step).expect("it is listed");
+    assert_eq!(left.left, vec![(shared.clone(), Left::SharedName)]);
+    assert!(left.other.is_empty());
+    assert_eq!(left.still_there().left.len(), usize::from(shared.exists()));
+    // A file that could not be handled is a warning that holds the mark.
+    record(vec![
+        (shared, Left::SharedName.recorded().into()),
+        (broken.clone(), "it could not be renamed".into()),
+    ]);
+    assert!(follow::pending_follows(&journal).contains(&step));
+    assert_eq!(
+        note_of(&journal, &step).map(|note| note.why),
+        Some(Waiting::Artwork(broken))
+    );
+    assert_eq!(covers_of(&lib), followed, "no picture moved");
+}
+
 /// One title in two formats (the same name as .nes and as .sfc) with one
 /// picture between them, each file in a ring of its own: the picture must not
 /// be left under a temporary name, whatever is done with it.
