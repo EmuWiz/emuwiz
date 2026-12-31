@@ -558,7 +558,7 @@ fn unverified_request(root: &std::path::Path, output: &str) -> ScummVmLaunchRequ
     ScummVmLaunchRequest {
         offered_content: None,
         selected_game_folder: folder,
-        expected_game_key: "sci:monkey".into(),
+        expected_game_key: "unverified:scummvm:0000".into(),
         expected_executable: executable_fixture(root, output),
         trainer: None,
     }
@@ -604,4 +604,17 @@ fn a_detect_that_times_out_waits_and_starts_nothing() {
         ScummVmLaunchPreflightErrorKind::ScummVmGameIdUnavailable
     );
     assert!(error.detail.contains("waking up"), "{}", error.detail);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_verified_game_that_detection_no_longer_confirms_is_refused_not_auto_detected() {
+    let root = tempfile::tempdir().unwrap();
+    let mut request = unverified_request(root.path(), "nothing recognisable here");
+    request.expected_game_key = "sci:monkey".into();
+    let error = preflight_scummvm_launch(&request).unwrap_err();
+    assert_eq!(
+        error.kind,
+        ScummVmLaunchPreflightErrorKind::ScummVmGameIdUnavailable
+    );
 }
