@@ -3667,7 +3667,9 @@ impl App {
                 start_remembered = Some(route);
             }
             let rows = if tight { 2 } else { 3 };
-            workflows.show_card_disc_refusal(ui, id);
+            if let Some(route) = workflows.show_card_disc_refusal(ui, id) {
+                start_remembered = Some(route);
+            }
             if let Some(note) = workflows.copies_changed_note(id) {
                 ui.colored_label(crate::ui::theme::warning(ui), note);
             }
