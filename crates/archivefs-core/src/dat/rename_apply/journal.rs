@@ -622,10 +622,21 @@ pub fn journal_dir_or_refusal<E: std::fmt::Display>(
 /// disk must be the sealed one before it may be replaced, the intent is recorded
 /// before the write and committed after it. A changed, missing or legacy
 /// unsealed journal is refused and left exactly as found.
+/// The shared library snapshot ([`crate::record_standing`]) forgets the
+/// folders this transaction moves files out of or into.
+fn forget_moved_folders(transaction: &RenameTransaction) {
+    crate::record_standing::forget_folders(transaction.entries.iter().flat_map(|entry| {
+        [entry.source_path.parent(), entry.destination_path.parent()]
+            .into_iter()
+            .flatten()
+    }));
+}
+
 pub fn write_journal(dir: &Path, transaction: &RenameTransaction) -> Result<(), ArchiveFsError> {
     // Files or folders a journal names are moving: kept display answers
     // about them may no longer hold.
     display_read::forget_kept();
+    forget_moved_folders(transaction);
     if !dir.is_absolute() {
         return Err(ArchiveFsError::Config(JOURNAL_DIR_UNAVAILABLE.into()));
     }
@@ -1319,6 +1330,7 @@ pub(super) fn checkpoint_journal(
     // Every apply, Undo and organise step records here (compact or not):
     // kept display answers about the folders it moves may no longer hold.
     display_read::forget_kept();
+    forget_moved_folders(tx);
     super::gate_pause::told_record(tx);
     #[cfg(target_os = "linux")]
     if let Some(result) = super::compact_recovery::enrolled_checkpoint(dir, tx) {

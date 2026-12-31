@@ -136,9 +136,13 @@ pub fn record_standings(
 /// * nothing at all for records of folders in the settings (their missing
 ///   mark comes from the scans) or for records an applied rename replaced;
 /// * for records of a removed folder: one listing per folder they are in
-///   (never one look per record), each bounded, kept and looked at again only
-///   when its folder's change time moved, checked at most every
-///   [`FOLDER_RECHECK`];
+///   (never one look per record), each bounded and kept in ONE snapshot that
+///   every page, count and preview reads; a call with nothing new to list
+///   looks at nothing. EmuWiz's own moves (rename, organise, Undo: every
+///   journal write) forget just the folders they touch
+///   ([`forget_folders`]); changes made outside EmuWiz are found by a paced
+///   background pass ([`refresh_external_changes`], every
+///   [`BACKGROUND_EVERY`]), never by a page visit;
 /// * never inside network storage or a collection mount (Ratarmount): told
 ///   from the mount table alone, such records are "unavailable" unread.
 ///
@@ -169,21 +173,17 @@ pub fn library_record_standings(
             ids
         },
         journals: journals.as_deref().map(journals_stamp).unwrap_or_default(),
+        generation: GENERATION.load(std::sync::atomic::Ordering::SeqCst),
         mounts: std::fs::read_to_string("/proc/self/mountinfo")
             .map(|table| fingerprint_text(&table))
             .unwrap_or_default(),
     };
-    // Kept folder listings that are due are checked first (one look at
-    // each one's change time); a changed folder is listed again below.
-    let folders_moved = folders_changed();
+    start_background_refresh();
     {
         let kept = KEPT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((kept_key, standings)) = kept.as_ref()
-            && *kept_key == key
-            && !folders_moved
-        {
+        if let Some((_, standings)) = kept.iter().find(|(kept_key, _)| *kept_key == key) {
             return Ok(standings.clone());
         }
     }
@@ -218,17 +218,137 @@ pub fn library_record_standings(
         }
     };
     let standings = Arc::new(record_standings(archives, &renames, &configured, look));
-    *KEPT
+    let mut kept = KEPT
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((key, standings.clone()));
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A few record sets are read side by side (pages, counts, the folder
+    // list): each keeps its answer from the same snapshot.
+    kept.retain(|(old, _)| old.generation == key.generation && old.mounts == key.mounts);
+    if kept.len() >= KEPT_SETS {
+        kept.remove(0);
+    }
+    kept.push((key, standings.clone()));
     Ok(standings)
 }
 
 use std::sync::{Arc, Mutex};
 
-/// How often a kept folder listing is checked for a change (one look at
-/// its change time).
-pub const FOLDER_RECHECK: std::time::Duration = std::time::Duration::from_secs(300);
+/// How often the background pass looks for changes made outside EmuWiz.
+pub const BACKGROUND_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The background pass pauses this long after each [`PASS_STEP`] looks, so
+/// it never crowds out the person's own use of a drive.
+const PASS_PAUSE: std::time::Duration = std::time::Duration::from_millis(20);
+const PASS_STEP: usize = 50;
+
+/// How many record sets keep their answer side by side.
+const KEPT_SETS: usize = 4;
+
+/// Moves on whenever the snapshot changes (a folder forgotten or found
+/// changed): a consumer that holds an answer can tell it is out of date.
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The snapshot's generation now ([`GENERATION`]).
+pub fn snapshot_generation() -> u64 {
+    GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Forgets the kept listings of `folders` (EmuWiz moved or renamed files in
+/// them): the next call lists just those again. Cheap; no drive is looked at.
+pub fn forget_folders<'a>(folders: impl IntoIterator<Item = &'a Path>) {
+    let mut forgot = false;
+    {
+        let mut kept = FOLDERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(kept) = kept.as_mut() {
+            for folder in folders {
+                forgot |= kept.remove(folder).is_some();
+            }
+        }
+    }
+    if forgot {
+        GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// What one background pass did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RefreshReport {
+    /// Kept folders whose change time was looked at.
+    pub looked: usize,
+    /// Of those, folders that changed (listed again on the next call).
+    pub changed: usize,
+    /// Of those, folders whose drive did not answer: kept as recorded.
+    pub silent: usize,
+}
+
+/// One pass over the kept folders for changes made outside EmuWiz: one
+/// bounded change-time look per folder, paced, never a listing. A changed
+/// folder is forgotten (and the generation moves); a folder whose drive does
+/// not answer keeps its listing as recorded. Network and collection mounts
+/// are never in the snapshot, so never looked at. For a worker thread.
+pub fn refresh_external_changes() -> RefreshReport {
+    let kept: Vec<(PathBuf, Option<std::time::SystemTime>)> = {
+        let folders = FOLDERS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        folders
+            .iter()
+            .flatten()
+            .map(|(folder, listed)| (folder.clone(), listed.changed))
+            .collect()
+    };
+    let gate = crate::bounded_paths::PathGate::new();
+    let mut report = RefreshReport::default();
+    let mut changed = Vec::new();
+    for (step, (folder, was)) in kept.into_iter().enumerate() {
+        if step > 0 && step % PASS_STEP == 0 {
+            std::thread::sleep(PASS_PAUSE);
+        }
+        report.looked += 1;
+        LOOKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let owned = folder.clone();
+        let now = gate.ask(&folder, move || {
+            std::fs::metadata(&owned)
+                .ok()
+                .and_then(|m| m.modified().ok())
+        });
+        match now {
+            None => report.silent += 1,
+            Some(now) if now == was => {}
+            Some(_) => changed.push(folder),
+        }
+    }
+    report.changed = changed.len();
+    forget_folders(changed.iter().map(PathBuf::as_path));
+    report
+}
+
+/// Starts the background pass once per program (never in unit tests, which
+/// call [`refresh_external_changes`] themselves).
+fn start_background_refresh() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    if cfg!(test) {
+        return;
+    }
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("record-standing-refresh".into())
+            .spawn(|| {
+                loop {
+                    std::thread::sleep(BACKGROUND_EVERY);
+                    let report = refresh_external_changes();
+                    log::debug!(
+                        "record standings: background pass looked at {} folders, {} changed, {} did not answer",
+                        report.looked,
+                        report.changed,
+                        report.silent
+                    );
+                }
+            });
+    });
+}
 
 /// What the kept answer was worked out from.
 #[derive(Clone, PartialEq, Eq, Default)]
@@ -237,17 +357,17 @@ struct Key {
     records: u64,
     configured: Vec<i64>,
     journals: (u64, u64),
+    generation: u64,
     mounts: u64,
 }
 
 type Standings = Arc<HashMap<i64, RecordStanding>>;
-static KEPT: Mutex<Option<(Key, Standings)>> = Mutex::new(None);
+static KEPT: Mutex<Vec<(Key, Standings)>> = Mutex::new(Vec::new());
 
 /// A folder's names as last listed, with its change time then.
 struct Listed {
     changed: Option<std::time::SystemTime>,
     listing: Listing,
-    checked: std::time::Instant,
 }
 
 #[derive(Clone)]
@@ -267,53 +387,6 @@ static LOOKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::n
 /// How many bounded folder looks were taken so far.
 pub fn folder_looks_taken() -> usize {
     LOOKS.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-/// Whether a kept listing is due for its change-time check and its folder
-/// changed (one bounded look per due folder): the kept answer is then
-/// worked out again, reusing every unchanged listing.
-fn folders_changed() -> bool {
-    let due: Vec<(PathBuf, Option<std::time::SystemTime>)> = {
-        let folders = FOLDERS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        folders
-            .iter()
-            .flatten()
-            .filter(|(_, listed)| listed.checked.elapsed() >= FOLDER_RECHECK)
-            .map(|(folder, listed)| (folder.clone(), listed.changed))
-            .collect()
-    };
-    if due.is_empty() {
-        return false;
-    }
-    let gate = crate::bounded_paths::PathGate::new();
-    let mut changed = false;
-    for (folder, was) in due {
-        LOOKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let owned = folder.clone();
-        let now = gate.ask(&folder, move || {
-            std::fs::metadata(&owned)
-                .ok()
-                .and_then(|m| m.modified().ok())
-        });
-        let mut folders = FOLDERS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let folders = folders.get_or_insert_with(Default::default);
-        match now {
-            Some(now) if now == was => {
-                if let Some(listed) = folders.get_mut(&folder) {
-                    listed.checked = std::time::Instant::now();
-                }
-            }
-            _ => {
-                folders.remove(&folder);
-                changed = true;
-            }
-        }
-    }
-    changed
 }
 
 /// The names in `folder`, listed once and kept. A folder that is not there
@@ -376,7 +449,6 @@ fn folder_listing(
             Listed {
                 changed,
                 listing: listing.clone(),
-                checked: std::time::Instant::now(),
             },
         );
     listing
@@ -445,6 +517,46 @@ fn source_root(archive: &PersistedArchive) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn names(listing: &Listing) -> Vec<String> {
+        let Listing::Names(names) = listing else {
+            panic!("not a listing");
+        };
+        let mut names: Vec<String> = names
+            .iter()
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The snapshot is read, not looked at again: a file removed outside
+    /// EmuWiz shows once the background pass found the change; EmuWiz's own
+    /// moves forget just their folders at once (and move the generation).
+    #[test]
+    fn the_snapshot_changes_by_the_background_pass_or_by_emuwizs_own_moves() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("old");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("a.bin"), b"a").unwrap();
+        std::fs::write(folder.join("b.bin"), b"b").unwrap();
+        let gate = crate::bounded_paths::PathGate::new();
+        let list = || folder_listing(&gate, &folder, Some(dir.path()));
+        assert_eq!(names(&list()), ["a.bin", "b.bin"]);
+        // Changed outside EmuWiz: the page still reads the snapshot...
+        std::fs::remove_file(folder.join("a.bin")).unwrap();
+        assert_eq!(names(&list()), ["a.bin", "b.bin"]);
+        // ...until the background pass finds the change.
+        let pass = refresh_external_changes();
+        assert!(pass.changed >= 1, "{pass:?}");
+        assert_eq!(names(&list()), ["b.bin"]);
+        // EmuWiz's own move forgets the folder at once.
+        std::fs::rename(folder.join("b.bin"), folder.join("c.bin")).unwrap();
+        let before = snapshot_generation();
+        forget_folders([folder.as_path()]);
+        assert!(snapshot_generation() > before);
+        assert_eq!(names(&list()), ["c.bin"]);
+    }
 
     fn row(id: i64, folder: i64, root: &str, rel: &str, kind: &str) -> PersistedArchive {
         PersistedArchive {
