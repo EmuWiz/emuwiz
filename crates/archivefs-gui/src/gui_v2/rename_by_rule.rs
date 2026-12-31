@@ -1777,7 +1777,6 @@ impl RuleState {
         Some(renamed)
     }
 
-    /// Asks a running preview to stop between games.
     /// Lets a preview, and rows being made again, wait while a clean-up reads
     /// the same drives and list; they go on by themselves after it.
     pub(super) fn hold_previews(&self, hold: bool) {
@@ -1791,6 +1790,27 @@ impl RuleState {
         self.refresh.hold(hold);
     }
 
+    /// A preview, or rows being made again, wait for a clean-up.
+    pub(super) fn preview_held(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.previewing.is_some()
+            && self
+                .control
+                .as_ref()
+                .is_some_and(|control| control.paused.load(Relaxed)))
+            || self.refresh.held()
+    }
+
+    /// A preview that never ends, for tests of what is said meanwhile.
+    #[cfg(test)]
+    pub(super) fn pretend_previewing_for_test(&mut self) {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::mem::forget(send);
+        self.previewing = Some(receive);
+        self.control = Some(std::sync::Arc::new(PreviewControl::default()));
+    }
+
+    /// Asks a running preview to stop between games.
     pub fn cancel_preview(&self) {
         if let Some(control) = &self.control {
             control

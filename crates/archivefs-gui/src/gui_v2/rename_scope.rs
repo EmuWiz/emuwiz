@@ -71,6 +71,12 @@ impl App {
     pub(super) fn library_work_line(&self) -> Option<String> {
         let organise = &self.folder_check.organise;
         let (done, total) = organise.progress.counts();
+        if !organise.changing()
+            && self.other_change_reason() == Some(PREPARING)
+            && self.rename_rule.preview_held()
+        {
+            return Some(PREVIEW_WAITS.into());
+        }
         library_work_words(
             organise.changing(),
             organise.settling,
@@ -85,7 +91,9 @@ impl App {
     pub(super) fn sync_organise_lockout(&mut self) {
         self.folder_check.organise.other_change = self.change_to_wait_for();
         self.rename_rule
-            .hold_previews(super::library_cleanup_ui::working());
+            // Also while the window waits for an answer: a preview that went on
+            // then would be in the way of the clean-up the answer starts.
+            .hold_previews(super::library_cleanup_ui::is_open());
         if !self.folder_check.organise.changing()
             && self.organisation.busy_notice.as_deref() == Some(ORGANISE_RUNNING_NOTICE)
         {
@@ -233,6 +241,8 @@ impl App {
 
 /// The words for [`App::library_work_line`], pure so they can be tested.
 pub(super) const CHECKING: &str = "checking game names";
+/// Said while a preview waits for the clean-up window.
+pub(super) const PREVIEW_WAITS: &str = "The rename preview waits until Clean Up Library is closed";
 pub(super) const PREPARING: &str = "preparing a rename preview";
 
 pub(super) fn library_work_words(

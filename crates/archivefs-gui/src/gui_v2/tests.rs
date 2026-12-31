@@ -5850,6 +5850,30 @@ fn activity_and_the_status_bar_name_the_same_unlisted_work() {
     );
 }
 
+/// Owner, r12: why does the bar name a rename preview during a clean-up?
+#[test]
+fn a_rename_preview_waits_for_as_long_as_the_clean_up_window_is_open() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    super::cleanup_folders_ui::reset();
+    app.rename_rule.pretend_previewing_for_test();
+    app.sync_organise_lockout();
+    assert!(!app.rename_rule.preview_held());
+    assert!(app.unlisted_work()[0].contains("preparing a rename preview"));
+    // The look is over and the window waits for an answer.
+    super::cleanup_folders_ui::show_list_for_test(Default::default());
+    app.sync_organise_lockout();
+    assert!(app.rename_rule.preview_held());
+    assert_eq!(
+        app.unlisted_work(),
+        ["The rename preview waits until Clean Up Library is closed"]
+    );
+    super::cleanup_folders_ui::reset();
+    app.sync_organise_lockout();
+    assert!(!app.rename_rule.preview_held());
+    assert!(app.unlisted_work()[0].contains("preparing a rename preview"));
+}
+
 #[test]
 fn gui_v2_empty_states_explain_in_plain_english() {
     let context = egui::Context::default();

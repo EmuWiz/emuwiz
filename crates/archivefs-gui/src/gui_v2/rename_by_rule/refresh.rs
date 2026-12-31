@@ -90,6 +90,12 @@ impl Refresh {
         }
     }
 
+    pub(super) fn held(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|running| running.control.paused.load(Ordering::Relaxed))
+    }
+
     fn stop(&mut self) {
         if let Some(running) = self.running.take() {
             running.control.cancel.store(true, Ordering::Relaxed);
