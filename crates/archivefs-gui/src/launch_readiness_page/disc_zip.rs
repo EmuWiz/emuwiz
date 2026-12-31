@@ -351,6 +351,8 @@ impl DiscZipRequest {
                         *note = Some(reason.to_string());
                     }
                 },
+                matches!(self.roots, DiscZipRoots::Dolphin(_))
+                    .then_some(archivefs_core::disc_archive_stage::nintendo_disc_head_ok as _),
             )?
         } else {
             disc_zip_stage::stage_disc_for_play(
