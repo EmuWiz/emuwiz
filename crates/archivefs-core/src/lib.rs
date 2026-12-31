@@ -890,6 +890,8 @@ pub mod classic_poke_family;
 /// Per-game, read-only view of classic POKE trainers (never applies anything).
 pub mod classic_trainer_evidence;
 pub mod confirmed_folders;
+/// The person's word that a game worked, kept apart from play history.
+pub mod confirmed_playback;
 /// Re-points ES-DE gamelist entries at games EmuWiz moved.
 pub mod es_de_gamelist_relink;
 /// Renames ES-DE's downloaded artwork to follow games EmuWiz moved.

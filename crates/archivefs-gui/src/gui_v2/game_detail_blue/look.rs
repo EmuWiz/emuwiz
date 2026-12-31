@@ -29,20 +29,33 @@ const MUSEUM_NAMES: usize = 3;
 
 /// The person said so; EmuWiz never does.
 pub(in crate::gui_v2) const CONFIRMED: &str = "You confirmed it works";
+/// It worked with something else than what the game was last played with.
+const CONFIRMED_BEFORE: &str = "You confirmed it worked before";
 pub(in crate::gui_v2) const NOT_CONFIRMED: &str = "Started before, not confirmed";
 pub(in crate::gui_v2) const IT_WORKED: &str = "It worked";
 pub(in crate::gui_v2) const WHY_CONFIRM: &str = "Optional. EmuWiz sees that the emulator opened, not whether the game played properly. This keeps your answer.";
 
 /// What was played with, and when the person confirmed it.
 pub(in crate::gui_v2) fn confirmed_words(
-    confirmed: &crate::gui_v2::save_continuity_page::Confirmed,
+    confirmed: &archivefs_core::confirmed_playback::Confirmation,
 ) -> String {
-    let when = crate::gui_v2::played_page::when_local(confirmed.unix);
-    if confirmed.emulator.is_empty() {
-        format!("Confirmed {when}")
-    } else {
-        format!("Played with {}, confirmed {when}", confirmed.emulator)
+    let when = crate::gui_v2::played_page::when_local(confirmed.confirmed_unix);
+    let setup = &confirmed.setup;
+    if setup.emulator.is_empty() {
+        return format!("Confirmed {when}");
     }
+    let mut with = setup.emulator.clone();
+    if setup.profile == "flatpak" {
+        with.push_str(" (Flatpak)");
+    }
+    if let Some(core) = &setup.core {
+        with.push_str(&format!(", core {core}"));
+    }
+    with.push_str(&match &setup.version {
+        Some(version) => format!(", version {version}"),
+        None => ", version not recorded".to_owned(),
+    });
+    format!("Played with {with}. Confirmed {when}.")
 }
 
 /// When a game was last played, and how often, in words.
@@ -288,9 +301,9 @@ impl App {
                 .loaded
                 .as_ref()
                 .and_then(|loaded| loaded.plays.get(&game.archive.id))
-                .is_some_and(|plays| plays.finished.is_some());
+                .is_some_and(|plays| plays.finished.is_some() || plays.confirmed.is_some());
             if known {
-                ui.horizontal(|ui| self.played_confirmation(ui, game.archive.id));
+                ui.horizontal_wrapped(|ui| self.played_confirmation(ui, game.archive.id));
             }
         }
     }
@@ -305,32 +318,48 @@ impl App {
         let Some(plays) = loaded.plays.get(&game) else {
             return;
         };
-        let mut said = None;
+        let (mut said, mut taken_back) = (None, None);
+        let current = plays.confirmed_as_last_played();
         if let Some(confirmed) = &plays.confirmed {
-            ui.label(RichText::new(CONFIRMED).color(blue::OK))
-                .on_hover_text(confirmed_words(confirmed));
+            if current {
+                ui.label(RichText::new(CONFIRMED).color(blue::OK));
+            } else {
+                ui.label(RichText::new(CONFIRMED_BEFORE).color(blue::BODY_TEXT))
+                    .on_hover_text(
+                        "Not confirmed for the emulator, core and version it was last played with.",
+                    );
+            }
+            ui.label(RichText::new(confirmed_words(confirmed)).color(blue::BODY_TEXT));
             if ui
                 .small_button("Take back")
                 .on_hover_text("Removes your confirmation. Your play history stays.")
                 .clicked()
             {
-                said = Some((confirmed.session.clone(), false));
+                taken_back = Some(confirmed.setup.clone());
             }
-        } else if let Some(session) = &plays.finished {
-            ui.label(RichText::new(NOT_CONFIRMED).color(blue::BODY_TEXT));
+        }
+        if !current && let Some(session) = &plays.finished {
+            if plays.confirmed.is_none() {
+                ui.label(RichText::new(NOT_CONFIRMED).color(blue::BODY_TEXT));
+            }
             if ui
                 .small_button(IT_WORKED)
                 .on_hover_text(WHY_CONFIRM)
                 .clicked()
             {
-                said = Some((session.clone(), true));
+                said = Some(session.clone());
             }
             if loaded.not_kept.as_ref() == Some(session) {
                 ui.label("EmuWiz could not save that. Try again.");
             }
         }
-        if let Some((session, worked)) = said {
-            history.confirm(ui.ctx(), &session, worked);
+        if let Some(problem) = &loaded.problem {
+            ui.label(problem);
+        }
+        if let Some(session) = said {
+            history.confirm(ui.ctx(), &session, true);
+        } else if let Some(setup) = taken_back {
+            history.take_back(ui.ctx(), game, setup);
         }
     }
 
@@ -347,7 +376,10 @@ impl App {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs() as i64);
         Some(played_words(
-            plays.map(|plays| plays.last),
+            // A confirmed game whose plays were cleared has none.
+            plays
+                .filter(|plays| plays.count > 0)
+                .map(|plays| plays.last),
             plays.map_or(0, |plays| plays.count),
             now,
         ))

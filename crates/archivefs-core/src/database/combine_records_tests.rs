@@ -19,7 +19,7 @@ fn count(db: &Database, sql: &str) -> i64 {
 
 /// A folder is renamed (old rows go missing, new rows appear), the old rows
 /// carry a favourite and metadata, one twin already has its own metadata.
-fn moved_library() -> (tempfile::TempDir, Database, Vec<CombinePair>, PathBuf) {
+pub(crate) fn moved_library() -> (tempfile::TempDir, Database, Vec<CombinePair>, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let games = root.join("games");

@@ -299,6 +299,8 @@ impl OperationRegistry {
                 || !name.contains(".backup")
                 // The confirmed disc orders kept beside a backup are not one.
                 || name.ends_with(crate::media_set::player_confirmed::BACKUP_SIDECAR_SUFFIX)
+                // Nor are the games confirmed as working.
+                || name.ends_with(crate::confirmed_playback::BACKUP_SIDECAR_SUFFIX)
             {
                 continue;
             }

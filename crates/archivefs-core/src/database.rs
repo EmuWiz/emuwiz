@@ -2745,6 +2745,9 @@ fn upgrade_library_database_with_migrations(
     {
         log::warn!("pre-upgrade backup {}: {reason}", backup_path.display());
     }
+    if let Err(reason) = crate::confirmed_playback::back_up(path, &backup_path) {
+        log::warn!("pre-upgrade backup {}: {reason}", backup_path.display());
+    }
 
     let migration_result = (|| {
         upgrade_stage("after-backup", path)?;
@@ -3018,6 +3021,9 @@ pub fn create_verified_library_backup_unless_stopped(
     if let Err(reason) =
         crate::media_set::player_confirmed::back_up_confirmations(path, &final_path)
     {
+        log::warn!("library backup {}: {reason}", final_path.display());
+    }
+    if let Err(reason) = crate::confirmed_playback::back_up(path, &final_path) {
         log::warn!("library backup {}: {reason}", final_path.display());
     }
     Ok(VerifiedLibraryBackup {
