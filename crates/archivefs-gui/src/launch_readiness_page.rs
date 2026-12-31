@@ -662,6 +662,20 @@ pub(crate) struct RetroArchLaunchContext {
     pub(crate) flatpak_save_grants: crate::emulator_setup::flatpak_save_grants::Snapshot,
 }
 
+impl RetroArchLaunchContext {
+    /// The program Play starts for `profile` when several different native
+    /// copies are installed and none is chosen ([`archivefs_core::launch::unchosen_native_copy`]).
+    pub(crate) fn unchosen_native_copy(&self, profile: ProfileRef) -> Option<PathBuf> {
+        self.environment
+            .profiles
+            .iter()
+            .find(|found| {
+                found.profile_kind == profile.profile_kind && found.scope == profile.scope
+            })
+            .and_then(archivefs_core::launch::unchosen_native_copy)
+    }
+}
+
 pub(crate) fn retroarch_launch_context(
     environment: &RetroArchEnvironmentReport,
 ) -> RetroArchLaunchContext {

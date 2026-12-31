@@ -42,7 +42,7 @@
 //!   blocker, as before.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::emulator_environment::EncodedPath;
 use crate::emulator_environment::retroarch::{
@@ -241,6 +241,31 @@ pub(crate) fn executable_paths(profile: &RetroArchProfile) -> Vec<&EncodedPath> 
         // returned: a script is never run.
         crate::emulator_environment::retroarch::ProfileKind::Flatpak => Vec::new(),
     }
+}
+
+/// The program Play starts when a native profile lists several DIFFERENT
+/// RetroArch programs and no saved choice narrowed them to one: the first on
+/// PATH. `None` when there is one program, or only one program under several
+/// names (the same file or a link to it), or a path that cannot be shown
+/// exactly. The play screen says so in one line.
+#[must_use]
+pub fn unchosen_native_copy(profile: &RetroArchProfile) -> Option<PathBuf> {
+    if profile.profile_kind != ProfileKind::Native {
+        return None;
+    }
+    let all = executable_paths(profile);
+    let first = all.first()?;
+    if first.lossy {
+        return None;
+    }
+    let first = PathBuf::from(&first.display);
+    all.iter()
+        .skip(1)
+        .any(|other| {
+            other.lossy
+                || !crate::emulator_install_choice::same_program(&first, Path::new(&other.display))
+        })
+        .then_some(first)
 }
 
 /// The Flatpak's own data folder (`~/.var/app/org.libretro.RetroArch`), which
@@ -1943,6 +1968,28 @@ mod tests {
                 "/retroarch/cores/mednafen_psx_libretro.so",
                 content,
             ])
+        );
+    }
+
+    #[test]
+    fn several_different_native_copies_name_the_first_on_path_and_one_program_stays_silent() {
+        let profile = |paths: Vec<&str>| report(paths, Vec::new()).profiles.remove(0);
+        // Two different programs and no saved choice: the first is named.
+        assert_eq!(
+            unchosen_native_copy(&profile(vec![
+                "/usr/bin/retroarch",
+                "/opt/retroarch/retroarch"
+            ])),
+            Some(PathBuf::from("/usr/bin/retroarch"))
+        );
+        // One program, or the same program listed twice: nothing to say.
+        assert_eq!(
+            unchosen_native_copy(&profile(vec!["/usr/bin/retroarch"])),
+            None
+        );
+        assert_eq!(
+            unchosen_native_copy(&profile(vec!["/usr/bin/retroarch", "/usr/bin/retroarch"])),
+            None
         );
     }
 }
