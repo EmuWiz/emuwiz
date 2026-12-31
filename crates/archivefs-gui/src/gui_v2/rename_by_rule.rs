@@ -1406,12 +1406,12 @@ impl RuleState {
                 return;
             }
         };
-        // A "Finish pending" that works on games in the same folders is still
+        // A "Finish them now" that works in the same systems is still
         // running: wait for it. One working on other systems never holds this.
-        let folders = permissions::destination_folders(self);
-        if self.permissions.holds(&folders) {
+        let files = permissions::files_of(self);
+        if self.permissions.holds(&files) {
             self.message = Some(
-                "The artwork and game lists of an earlier rename in these folders are still being finished. Try again in a moment. Nothing was changed.".into(),
+                "The artwork and game lists of an earlier rename of this system are still being finished. Try again in a moment. Nothing was changed.".into(),
             );
             return;
         }
@@ -2712,7 +2712,7 @@ pub(super) struct CardActions {
     pub apply: bool,
     pub undo: bool,
     pub rechoose: bool,
-    /// "Finish pending artwork and game list updates".
+    /// "Finish them now": the waiting artwork and game list updates.
     pub finish_pending: bool,
     /// Read RomM's list again before renaming.
     pub refresh_romm: bool,
@@ -2973,6 +2973,7 @@ mod resume_tests;
 mod suggestions;
 pub(super) mod titles;
 mod view;
+mod waiting_status;
 mod why_not_ready;
 pub(super) use view::{setup_open, show_rule_card};
 
