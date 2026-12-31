@@ -5,7 +5,7 @@ use super::super::follow_waiting::{Waiting, note_of};
 use super::super::playlist_follow::{
     FollowKind, PlaylistEvent, Target, append_event, events_of, mark_follow_pending, record_folder,
 };
-use super::{RepairPlan, StepKind};
+use super::{LEFT_UNKNOWN, RepairPlan, StepKind, there, under_temporary_name};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -62,7 +62,7 @@ pub(super) fn settle(journal_dir: &Path, plan: &RepairPlan) -> Result<usize, Str
     let fail = |error: std::io::Error| format!("The repair could not be recorded: {error}");
     let mut settled = 0;
     for id in of_the_rename(journal_dir, &plan.operation) {
-        leftovers_repaired(journal_dir, &id)?;
+        leftovers_repaired(journal_dir, &id, plan)?;
         let waits_for_a_picture =
             note_of(journal_dir, &id).is_some_and(|note| matches!(note.why, Waiting::Artwork(_)));
         if !waits_for_a_picture {
@@ -104,23 +104,53 @@ fn followed(journal_dir: &Path, id: &str) -> Option<PlaylistEvent> {
     })
 }
 
-/// The follow left pictures of this step behind and the repair has now dealt
-/// with them: History gets a later entry with nothing left, which is what the
-/// follow goes by. The one it replaces is kept for the repair's Undo.
-fn leftovers_repaired(journal_dir: &Path, id: &str) -> Result<(), String> {
+/// The follow's own words for a name another file or game held.
+fn a_name_clash(said: &str) -> bool {
+    said == "two renamed games share this name"
+        || said.ends_with(" shares the name")
+        || said.contains(" already exists and was kept")
+}
+
+/// The follow left pictures of this step behind and the repair has dealt with
+/// some of them: History gets a later entry, which is what the follow goes by,
+/// naming only those still there that the repair did not take, with why. The
+/// first entry replaced is kept for the repair's Undo.
+fn leftovers_repaired(journal_dir: &Path, id: &str, plan: &RepairPlan) -> Result<(), String> {
     let Some(left) = followed(journal_dir, id).filter(|event| !event.skipped.is_empty()) else {
         return Ok(());
     };
-    let text = serde_json::to_vec(&left).map_err(|error| error.to_string())?;
-    std::fs::write(file(journal_dir, id, "repaired"), text)
-        .map_err(|error| format!("The repair could not be recorded: {error}"))?;
+    let taken: std::collections::BTreeSet<&PathBuf> =
+        plan.steps.iter().map(|step| &step.from).collect();
+    let why: std::collections::BTreeMap<&PathBuf, &String> =
+        plan.left.iter().map(|(file, why)| (file, why)).collect();
+    let remaining: Vec<(PathBuf, String)> = left
+        .skipped
+        .iter()
+        .filter(|(file, _)| there(file) && !taken.contains(file))
+        .filter_map(|(file, said)| match why.get(file) {
+            Some(why) => Some((file.clone(), (*why).clone())),
+            None if under_temporary_name(file) => Some((file.clone(), LEFT_UNKNOWN.into())),
+            // A name the repair has no quarrel with: the follow's clash over
+            // it is over. Anything else it said still stands.
+            None => (!a_name_clash(said)).then(|| (file.clone(), said.clone())),
+        })
+        .collect();
+    if remaining == left.skipped {
+        return Ok(());
+    }
+    let kept = file(journal_dir, id, "repaired");
+    if !kept.exists() {
+        let text = serde_json::to_vec(&left).map_err(|error| error.to_string())?;
+        std::fs::write(kept, text)
+            .map_err(|error| format!("The repair could not be recorded: {error}"))?;
+    }
     let cleared = PlaylistEvent {
         at_unix: crate::dat::sources::now_unix(),
         items: 0,
         rewritten: Vec::new(),
         identities: Vec::new(),
         moved_entries: Vec::new(),
-        skipped: Vec::new(),
+        skipped: remaining,
         ..left
     };
     append_event(&record_folder(journal_dir), id, &cleared)
@@ -216,13 +246,13 @@ mod leftover_tests {
         };
         append_event(&record_folder(&journal), "one", &event).unwrap();
 
-        leftovers_repaired(&journal, "one").unwrap();
+        leftovers_repaired(&journal, "one", &RepairPlan::default()).unwrap();
         let latest = followed(&journal, "one").unwrap();
         assert!(latest.skipped.is_empty() && latest.rewritten.is_empty());
         assert_eq!(latest.moves, event.moves);
         // Again changes nothing: there is nothing left to answer for.
         let entries = events_of(&journal, "one").len();
-        leftovers_repaired(&journal, "one").unwrap();
+        leftovers_repaired(&journal, "one", &RepairPlan::default()).unwrap();
         assert_eq!(events_of(&journal, "one").len(), entries);
 
         leftovers_wait_again(&journal, "one").unwrap();
