@@ -6942,6 +6942,63 @@ fn a_mark_stays_while_a_different_file_is_at_the_old_name() {
 }
 
 #[test]
+fn an_open_retroarch_holds_back_only_its_playlists() {
+    use super::follow_waiting::{Waiting, due, note_of, remember_failure, waiting_words};
+    use super::playlist_follow::{finish_follows, mark_follow_pending, pending_follow_count};
+    crate::test_environment::isolate_test_data();
+    let lib = Lib::new("Old Name.nes", Some("nes"));
+    let home = lib.temp.path().join("home");
+    let list = playlist(
+        &home.join(".config/retroarch/playlists"),
+        "Nintendo - NES.lpl",
+        &[&lib.game],
+    );
+    let covers = lib.root.join("nes/covers");
+    std::fs::create_dir_all(&covers).unwrap();
+    std::fs::write(covers.join("Old Name.png"), b"picture").unwrap();
+    let preview = preview_game_rename(&lib.db, &lib.game, "New Name", 1, &none()).unwrap();
+    let outcome =
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+    let id = outcome.transaction.transaction_id.clone();
+    mark_follow_pending(&lib.journal(), &id);
+    crate::retroarch_playlist_relink::PRETEND_RUNNING.with(|open| open.set(true));
+
+    // Open: the picture follows, the playlist is left, the mark stays and
+    // says so.
+    finish_follows(Some(&home), &lib.journal(), Some(std::slice::from_ref(&id)));
+    assert!(covers.join("New Name.png").is_file(), "picture followed");
+    assert!(!covers.join("Old Name.png").exists());
+    assert_eq!(
+        listed(&list),
+        [lib.game.to_string_lossy()],
+        "playlist waits"
+    );
+    assert_eq!(pending_follow_count(&lib.journal()), 1, "mark kept");
+    assert_eq!(
+        note_of(&lib.journal(), &id).map(|note| note.why),
+        Some(Waiting::RetroArchOpen)
+    );
+    let said = waiting_words(&lib.journal());
+    assert!(
+        said.contains("pictures, manuals and other lists are done"),
+        "{said}"
+    );
+
+    // Tried once, then not again until RetroArch is closed.
+    assert_eq!(due(&lib.journal(), false), [id.clone()]);
+    remember_failure(&lib.journal(), &id);
+    assert!(due(&lib.journal(), false).is_empty());
+    assert!(due(&lib.journal(), true).is_empty());
+
+    // Closed: due again, the playlist follows, and only now the mark goes.
+    crate::retroarch_playlist_relink::PRETEND_RUNNING.with(|open| open.set(false));
+    assert_eq!(due(&lib.journal(), false), [id.clone()]);
+    finish_follows(Some(&home), &lib.journal(), Some(std::slice::from_ref(&id)));
+    assert_eq!(listed(&list), [preview.destination.to_string_lossy()]);
+    assert_eq!(pending_follow_count(&lib.journal()), 0);
+}
+
+#[test]
 fn a_damaged_playlist_naming_the_old_file_holds_the_mark() {
     use super::playlist_follow::{finish_follows, mark_follow_pending, pending_follow_count};
     crate::test_environment::isolate_test_data();

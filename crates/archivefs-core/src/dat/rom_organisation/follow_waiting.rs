@@ -55,7 +55,7 @@ impl Waiting {
                 "ES-DE is open. EmuWiz finishes them by itself once it is closed".into()
             }
             Self::RetroArchOpen => {
-                "RetroArch is open. EmuWiz finishes them by itself once it is closed".into()
+                "the pictures, manuals and other lists are done; RetroArch is open, so only its playlists wait. EmuWiz updates them by itself once RetroArch is closed".into()
             }
             Self::Folder(folder) => format!(
                 "your account may not change the folder {}. EmuWiz finishes them by itself once it may",
@@ -237,11 +237,15 @@ pub fn due(journal_dir: &Path, starting: bool) -> Vec<String> {
                 let over = *over
                     .entry(note.why.clone())
                     .or_insert_with(|| note.why.is_over());
-                over || starting
-                    && !matches!(
-                        note.why,
-                        Waiting::EsDeOpen | Waiting::RetroArchOpen | Waiting::Folder(_)
-                    )
+                // An open RetroArch holds back only its playlists: one try
+                // finishes the pictures (then it is remembered, and not
+                // repeated until RetroArch is closed).
+                over || matches!(note.why, Waiting::RetroArchOpen)
+                    || starting
+                        && !matches!(
+                            note.why,
+                            Waiting::EsDeOpen | Waiting::RetroArchOpen | Waiting::Folder(_)
+                        )
             }
             None => starting,
         })

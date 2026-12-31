@@ -1833,14 +1833,17 @@ fn what_still_waits(
     rings: &std::collections::BTreeSet<&str>,
 ) -> Option<Waiting> {
     use crate::es_de_gamelist_relink as es_de;
-    if let Some(home) = home {
-        if es_de::es_de_root(home).join("gamelists").is_dir() && es_de::es_de_may_be_running() {
-            return Some(Waiting::EsDeOpen);
-        }
-        if !playlist_dirs(home).is_empty() && retroarch_is_running() {
-            return Some(Waiting::RetroArchOpen);
-        }
+    if let Some(home) = home
+        && es_de::es_de_root(home).join("gamelists").is_dir()
+        && es_de::es_de_may_be_running()
+    {
+        return Some(Waiting::EsDeOpen);
     }
+    // An open RetroArch holds back only its own playlists: the pictures,
+    // manuals and other lists are judged first, and it is named last, when
+    // the playlists are all that is left.
+    let playlists_wait =
+        home.is_some_and(|home| !playlist_dirs(home).is_empty() && retroarch_is_running());
     if super::playlist_follow_tags::open_steps(journal_dir, history_ids) > 0 {
         return Some(Waiting::HalfDone);
     }
@@ -1864,7 +1867,7 @@ fn what_still_waits(
         .cloned()
         .collect();
     if let Some(home) = home
-        && let Some(list) = home_list_left(home, &left_behind)
+        && let Some(list) = home_list_left(home, &left_behind, playlists_wait)
     {
         return Some(held(&list, Waiting::List(list.clone())));
     }
@@ -1911,28 +1914,40 @@ fn what_still_waits(
     if let Some(file) = left.blocked.first() {
         return Some(held(file, Waiting::Artwork(file.clone())));
     }
-    lists_beside(moves)
-        .into_iter()
-        .find(|list| {
-            let Ok(text) = std::fs::read_to_string(list) else {
-                return true;
-            };
-            let folder = list.parent().unwrap_or(Path::new(""));
-            !matches!(list_text(list, &text, folder, &pointed), Ok(None))
-        })
-        .map(|list| held(&list, Waiting::List(list.clone())))
+    if let Some(list) = lists_beside(moves).into_iter().find(|list| {
+        let Ok(text) = std::fs::read_to_string(list) else {
+            return true;
+        };
+        let folder = list.parent().unwrap_or(Path::new(""));
+        !matches!(list_text(list, &text, folder, &pointed), Ok(None))
+    }) {
+        return Some(held(&list, Waiting::List(list.clone())));
+    }
+    // Everything else is done: the mark stays until the playlists really
+    // have been tried with RetroArch closed.
+    playlists_wait.then_some(Waiting::RetroArchOpen)
 }
 
 /// The first RetroArch playlist or ES-DE gamelist under `home` that could not
 /// be opened or still names a path in `left` (what these moves left
 /// behind). A list that never named these games does not hold the mark.
-fn home_list_left(home: &Path, left: &std::collections::BTreeSet<PathBuf>) -> Option<PathBuf> {
+fn home_list_left(
+    home: &Path,
+    left: &std::collections::BTreeSet<PathBuf>,
+    skip_playlists: bool,
+) -> Option<PathBuf> {
     use crate::es_de_gamelist_relink as es_de;
     if left.is_empty() {
         return None;
     }
     let opens = |file: &Path| std::fs::File::open(file).is_ok();
-    let dirs = playlist_dirs(home);
+    // While RetroArch is open its playlists are not looked at: they wait
+    // for it by name, not as a list that could not be read.
+    let dirs = if skip_playlists {
+        Vec::new()
+    } else {
+        playlist_dirs(home)
+    };
     // A playlist that opens but is not RetroArch's JSON form (damaged, half
     // written, the old six-line form) is not read by the listing below: it
     // holds the mark when its raw text names a file these moves left.
@@ -2271,7 +2286,14 @@ fn follow_in_home_locked(
         let waits = what_still_waits(home, journal_dir, history_ids, kind, moves, rings);
         for id in history_ids {
             let kept = keep.iter().find(|(kept, _)| kept == id);
-            match waits.as_ref().or(kept.map(|(_, why)| why)) {
+            // A game not settled (its rename unfinished, or at neither name)
+            // is said before an open RetroArch, which holds back only the
+            // playlists.
+            let why = match (waits.as_ref(), kept.map(|(_, why)| why)) {
+                (Some(Waiting::RetroArchOpen), Some(unsettled)) => Some(unsettled),
+                (waits, kept) => waits.or(kept),
+            };
+            match why {
                 Some(why) => follow_waiting::note(journal_dir, id, why, moves),
                 None => clear_follow_pending(journal_dir, id),
             }
