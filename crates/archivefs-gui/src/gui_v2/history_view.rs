@@ -1448,6 +1448,8 @@ pub(super) struct HistoryViewState {
     pub family: Option<Family>,
     pub search: String,
     pub shown: usize,
+    /// The entry asked for among the newest changes: brought into view once.
+    pub find: Option<String>,
     /// Cached model and the cheap fingerprint it was built from.
     pub entries: Vec<HistoryEntry>,
     pub built_for: Option<u64>,
@@ -1491,6 +1493,17 @@ pub(super) struct HeldAfterUndo {
 }
 
 impl HistoryViewState {
+    /// Makes sure the list shows this entry: no filter hides it and enough
+    /// rows are drawn.
+    fn bring_in(&mut self, id: &str) {
+        self.status = StatusFilter::All;
+        self.family = None;
+        self.search.clear();
+        if let Some(at) = self.entries.iter().position(|e| e.transaction_id == id) {
+            self.shown = self.shown.max(at + 1);
+        }
+    }
+
     /// Starts the safety check (and, for a rename or move, what happens to
     /// saves made since) for `id` off the window thread.
     pub(super) fn request_check(&mut self, id: &str) {
@@ -2059,6 +2072,11 @@ pub(super) fn fingerprint(sources: &HistorySources<'_>, library_games: usize) ->
 
 impl super::App {
     pub(super) fn history(&mut self, ui: &mut egui::Ui) {
+        let everything = self.router.current.game().is_none();
+        self.refresh_history_model();
+        if everything {
+            self.newest_changes(ui);
+        }
         super::library_cleanup_ui::history_section(ui);
         self.organisation
             .r2
@@ -2067,7 +2085,6 @@ impl super::App {
             // Read again by the next Preview, on its worker: never here.
             self.canonical_organisation.mark_sources_not_scanned();
         }
-        self.refresh_history_model();
         let game_path = self
             .router
             .current
@@ -2153,6 +2170,11 @@ impl super::App {
         self.link_repair_history.poll(ui.ctx());
         self.link_repair_history.ensure_fresh(ui.ctx(), false);
 
+        // Above the operations list, which can be many screens long.
+        if scoped_game.is_none() && self.title_history.show(ui, None) {
+            self.game_rename.reload_pending = true;
+        }
+
         ui.label("This is a record of what EmuWiz did earlier. It is history, not the current state of your files. Browsing it changes nothing.");
         if let Some(error) = self.repair_history_failed.clone() {
             ui.horizontal_wrapped(|ui| {
@@ -2193,6 +2215,10 @@ impl super::App {
             });
         }
 
+        let find = view.find.take();
+        if let Some(id) = &find {
+            view.bring_in(id);
+        }
         if !view.entries.is_empty() {
             show_filters(ui, &mut view);
         }
@@ -2262,6 +2288,9 @@ impl super::App {
                 // (sandbox pass 2026-12-04).
                 ui.scope(|ui| {
                     for entry in rows.iter().take(limit) {
+                        if find.as_ref() == Some(&entry.transaction_id) {
+                            ui.scroll_to_cursor(Some(egui::Align::TOP));
+                        }
                         show_row(
                             ui,
                             entry,
@@ -2330,10 +2359,6 @@ impl super::App {
         }
         if refresh {
             self.duckstation_history.ensure_fresh(ui.ctx(), true);
-        }
-
-        if scoped_game.is_none() && self.title_history.show(ui, None) {
-            self.game_rename.reload_pending = true;
         }
 
         // RetroArch cheat files (Cheat Finder): Undo runs here, through the

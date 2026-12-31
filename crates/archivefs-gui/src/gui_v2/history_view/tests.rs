@@ -1757,3 +1757,75 @@ fn an_unfinished_undo_with_no_game_back_counts_files() {
         "Partly undone (1 of 2 games back)"
     );
 }
+
+/// An Undo nobody finds is no Undo: a title change made after a hundred
+/// renames stands above them all, and so does a clean-up made after that.
+#[test]
+fn the_newest_change_stands_on_top_whatever_its_kind() {
+    use super::super::history_newest::{Newest, newest};
+    use super::super::library_cleanup_ui::RunAt;
+    use archivefs_core::library_titles::{TitleReceipt, TitleState};
+    // 1_700_000_000 is 2023-11-14 22:13:20 UTC.
+    let org: Vec<RenameTransaction> = (0..100)
+        .map(|n| {
+            let mut one = tx(
+                &format!("rename-{n}"),
+                TransactionState::Applied,
+                renames(1, EntryState::Applied),
+            );
+            one.created_at_unix += n;
+            one
+        })
+        .collect();
+    let entries = build_entries(&sources(&org, &[]), None);
+    let titles = [TitleReceipt {
+        id: "titles".into(),
+        created_at_unix: 1_700_000_500,
+        state: TitleState::Applied,
+        changes: Vec::new(),
+    }];
+    let runs = vec![
+        ("2023-11-14T22:30:00Z".to_owned(), RunAt::Older(0)),
+        ("2023-11-14T20:00:00Z".to_owned(), RunAt::Folders(0)),
+    ];
+    let listed = |n: u32| Newest::Listed(format!("rename-{n}"));
+    assert_eq!(
+        newest(&titles, runs, &entries),
+        [
+            Newest::CleanUp(RunAt::Older(0)),
+            Newest::Titles("titles".into()),
+            listed(99),
+            listed(98),
+            listed(97),
+        ]
+    );
+}
+
+/// "Show" beside a newest change: no filter hides its row and the list is
+/// long enough to hold it.
+#[test]
+fn an_entry_asked_for_is_in_the_list_whatever_was_filtered() {
+    let org: Vec<RenameTransaction> = (0..PAGE_SIZE as u64 + 20)
+        .map(|n| {
+            let mut one = tx(
+                &format!("rename-{n}"),
+                TransactionState::Applied,
+                renames(1, EntryState::Applied),
+            );
+            one.created_at_unix += n;
+            one
+        })
+        .collect();
+    let mut view = HistoryViewState {
+        entries: build_entries(&sources(&org, &[]), None),
+        status: StatusFilter::Failed,
+        search: "nothing like it".into(),
+        ..Default::default()
+    };
+    // The oldest: the last row of all.
+    view.bring_in("rename-0");
+    let rows = filter_entries(&view.entries, &view, None).unwrap();
+    let at = rows.iter().position(|e| e.transaction_id == "rename-0");
+    assert_eq!(at, Some(rows.len() - 1));
+    assert_eq!(view.shown, rows.len());
+}
