@@ -1089,19 +1089,18 @@ fn a_mega_drive_guess_on_a_shared_ending_stays_and_keeps_play() {
     let mut lib = Lib::new();
     // The installed app labelled a raw dump under project-egg "Mega Drive" from a
     // `SEGA` header. `.bin` is an ending playable systems use too, so the
-    // label stays and so does Play (owner, 31 Dec 2026).
+    // label stays and so does Play (owner, 31 Dec 2026). A `.md` there is not
+    // listed as a game at all, so only detection can meet one (see
+    // platform::tests::a_mega_drive_bin_or_md_in_a_folder_only_folder_stays_mega_drive).
     for folder in ["fairchild-channel-f", "mega-duck-slash-cougar-boy"] {
-        for name in ["Game.bin", "Game.md"] {
+        for name in ["Game.bin"] {
             lib.game(
                 &format!("{folder}/{name}"),
                 Some(("MegaDrive", "registry_detector")),
             );
         }
     }
-    lib.game(
-        "project-egg/Game.md",
-        Some(("MegaDrive", "registry_detector")),
-    );
+    lib.game(Some(("MegaDrive", "registry_detector")));
     lib.game(
         "project-egg/Package.bin",
         Some(("MegaDrive", "registry_detector")),
@@ -1127,11 +1126,8 @@ fn a_mega_drive_guess_on_a_shared_ending_stays_and_keeps_play() {
     assert_eq!(looked.set, 1);
     for path in [
         "project-egg/Package.bin",
-        "project-egg/Game.md",
         "fairchild-channel-f/Game.bin",
-        "fairchild-channel-f/Game.md",
         "mega-duck-slash-cougar-boy/Game.bin",
-        "mega-duck-slash-cougar-boy/Game.md",
     ] {
         assert_eq!(
             lib.system_of(path),
