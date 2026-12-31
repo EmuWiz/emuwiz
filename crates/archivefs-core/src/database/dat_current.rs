@@ -432,17 +432,47 @@ struct JudgedRow {
 
 /// Decodes and judges one row. Reads nothing but the row, the configured
 /// catalogues and its own file (through the gate).
+/// Measurement only (CHRONOS r13): where judging the saved evidence goes.
+pub(crate) mod judge_times {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    pub(crate) static ROWS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static DECODE: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static ASKS: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static ASK: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static LOOK: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static ROW: AtomicU64 = AtomicU64::new(0);
+    pub(crate) fn add(counter: &AtomicU64, since: std::time::Instant) {
+        counter.fetch_add(since.elapsed().as_nanos() as u64, Relaxed);
+    }
+    pub(crate) fn words() -> String {
+        let s = |c: &AtomicU64| c.load(Relaxed) as f64 / 1e9;
+        format!(
+            "evidence judged: {} rows; thread time: whole rows {:.1} s, decoding {:.1} s, {} file looks asked {:.1} s of which the look itself {:.1} s (the rest is the gate)",
+            ROWS.load(Relaxed),
+            s(&ROW),
+            s(&DECODE),
+            ASKS.load(Relaxed),
+            s(&ASK),
+            s(&LOOK)
+        )
+    }
+}
+
 fn judge_row(
     row: RawEvidenceRow,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
     gate: &crate::bounded_paths::PathGate,
 ) -> Result<JudgedRow> {
+    let row_at = std::time::Instant::now();
+    judge_times::ROWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let (archive_id, source_id, bytes, size_bytes, platform, ecosystem, path_bytes, audited_at) =
         row;
+    let decode_at = std::time::Instant::now();
     let saved: std::sync::Arc<crate::dat::library_identity_summary::PersistedLibraryDatIdentity> =
         std::sync::Arc::new(serde_json::from_slice(&bytes).map_err(|error| {
             ArchiveFsError::Database(format!("stored DAT evidence is unreadable: {error}"))
         })?);
+    judge_times::add(&judge_times::DECODE, decode_at);
     let path = PathBuf::from(std::ffi::OsString::from_vec(path_bytes));
     // The query already excludes rows marked stale or missing.
     // One look at the file serves both the judgement and the system (it
@@ -461,12 +491,22 @@ fn judge_row(
         },
         || {
             let (looked, at) = (saved.clone(), path.clone());
-            let look = gate.ask(&path, move || look_once(&looked, &at, could_be.is_some()))?;
+            judge_times::ASKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let ask_at = std::time::Instant::now();
+            let look = gate.ask(&path, move || {
+                let look_at = std::time::Instant::now();
+                let look = look_once(&looked, &at, could_be.is_some());
+                judge_times::add(&judge_times::LOOK, look_at);
+                look
+            });
+            judge_times::add(&judge_times::ASK, ask_at);
+            let look = look?;
             let state = look.state.clone();
             looked_once = Some(look);
             Some(state)
         },
     );
+    judge_times::add(&judge_times::ROW, row_at);
     Ok(JudgedRow {
         archive_id,
         source_id,
@@ -877,6 +917,7 @@ impl Database {
         let mut conflicting_content_sha256 = std::collections::HashSet::new();
         let mut system_unsettled = std::collections::HashSet::new();
         let mut unconfirmed: HashMap<i64, (PathBuf, Vec<(String, _)>)> = HashMap::new();
+        let read_at = std::time::Instant::now();
         let mut statement = self.connection.prepare(
             "SELECT d.archive_id, d.dat_source_id, d.facts_json, a.size_bytes, p.platform, d.dat_ecosystem, a.absolute_path_cached, d.audited_at \
              FROM library_dat_identities d JOIN archives a ON a.id = d.archive_id \
@@ -908,11 +949,24 @@ impl Database {
                 raw.push(row);
             }
         }
+        log::info!(
+            "evidence: {} rows read from the library in {:.1} s",
+            raw.len(),
+            read_at.elapsed().as_secs_f64()
+        );
         // Each row is judged on its own (decoded, its file looked at once
         // through the gate), on several threads for a large library; the
         // rows are then taken in the stored order, so the result is the
         // same either way.
-        for judged in judge_rows(raw, catalogues, gate) {
+        let rows_read = raw.len();
+        let judged_at = std::time::Instant::now();
+        let all_judged = judge_rows(raw, catalogues, gate);
+        log::info!(
+            "evidence: {rows_read} rows judged in {:.1} s on the clock; {}",
+            judged_at.elapsed().as_secs_f64(),
+            judge_times::words()
+        );
+        for judged in all_judged {
             let JudgedRow {
                 archive_id,
                 source_id,
