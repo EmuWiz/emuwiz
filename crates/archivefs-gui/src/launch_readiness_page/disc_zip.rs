@@ -22,6 +22,8 @@ pub(crate) struct DiscProgress {
     pub(super) note: std::sync::Mutex<Option<String>>,
     /// A 7z or RAR is being prepared (the words say "archive", not "ZIP").
     pub(super) archive: AtomicBool,
+    /// When the disc started being prepared, for the elapsed time shown.
+    pub(super) started: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 #[derive(Clone, Debug)]
@@ -323,6 +325,9 @@ impl DiscZipRequest {
             }
         }
         let progress = &self.progress;
+        if let Ok(mut started) = progress.started.lock() {
+            started.get_or_insert_with(std::time::Instant::now);
+        }
         let mut report = |done: u64, total: u64| {
             progress.total.store(total, Ordering::Relaxed);
             progress.done.store(done, Ordering::Relaxed);
@@ -480,6 +485,10 @@ pub(super) fn show(context: &egui::Context, progress: &DiscProgress) {
                     total as f64 / 1e9
                 ));
                 ui.add(egui::ProgressBar::new(done as f32 / total as f32).desired_width(420.0));
+            }
+            if let Some(started) = progress.started.lock().ok().and_then(|started| *started) {
+                let seconds = started.elapsed().as_secs();
+                ui.weak(format!("Elapsed: {}:{:02}", seconds / 60, seconds % 60));
             }
             if let Some(reason) = progress.note.lock().ok().and_then(|note| note.clone()) {
                 ui.weak(reason);
