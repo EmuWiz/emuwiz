@@ -1114,9 +1114,13 @@ impl PathGate {
     /// what it points at); from the first bounded drive on, the rest is as
     /// spelt. Folders are remembered for the gate.
     /// The walk itself holds no lock: the state is locked only to read and
-    /// to remember a folder, never while a link is looked at. The whole path
-    /// is still walked every time (every component, from `/`), so a link that
-    /// appeared since the folder was remembered is followed exactly as before.
+    /// to remember a folder, never while a link is looked at. As before, a
+    /// folder is remembered by how it was spelt, as where it really is; on
+    /// every look that real folder and the last name are walked from `/`
+    /// (each component looked at), so a link that later appears in the real
+    /// folder or as the last name is followed. A link changed in the spelling
+    /// that was remembered is not seen until the gate is made again, exactly
+    /// as before this change.
     fn through_links(&self, path: &Path) -> PathBuf {
         if !path.is_absolute() || self.points.contains(path) {
             return path.to_path_buf();
@@ -1752,9 +1756,10 @@ mod tests {
     }
 
     /// r13: the walk through links takes no lock, so many threads may ask
-    /// at once. Each answer is what one thread alone gets, and a link that
-    /// appears after its folder was remembered is still followed, onto the
-    /// share's own thread (the whole path is walked every time).
+    /// at once. Each answer is what one thread alone gets, and a link made as
+    /// the last name after its folder was remembered is still followed, onto
+    /// the share's own thread (the remembered real folder and the last name
+    /// are walked on every look).
     #[test]
     fn links_are_followed_alike_from_many_threads_and_a_new_link_is_seen() {
         let home = tempfile::tempdir().unwrap();
