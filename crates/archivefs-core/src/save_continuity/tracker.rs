@@ -86,6 +86,7 @@ pub fn classify_started(executable: &Path, arguments: &[String]) -> SessionLaunc
         core: None,
         emulator_version: None,
         through_launcher,
+        ran_with: None,
     };
     if name == "flatpak" {
         let emulator = flatpak_app(&mut arguments.iter().map(String::as_str))
@@ -669,6 +670,20 @@ impl LaunchTracker {
         )
     }
 
+    /// Which version, core and build it was. About the record only: a
+    /// failure is ignored.
+    fn note_ran_with(&self, session_id: &str, launch: &SessionLaunch, process: &StartedProcess) {
+        let mut seen = launch.clone();
+        let flatpak_id = FLATPAK_IDS
+            .iter()
+            .find(|(_, emulator)| *emulator == launch.emulator)
+            .map(|(id, _)| *id);
+        super::ran_with::describe(&mut seen, process, flatpak_id);
+        if seen != *launch {
+            drop(self.journal.note_ran_with(session_id, &seen));
+        }
+    }
+
     /// The gated launcher started `process`. `baseline` is what its gate
     /// read for this very start, or why it read nothing. A baseline for a
     /// different emulator or profile than the one that started is refused.
@@ -688,6 +703,7 @@ impl LaunchTracker {
             process.start_ticks,
             processes,
         )?;
+        self.note_ran_with(session_id, &launch, process);
         let unavailable = |reason: String| {
             (
                 SaveTracking::Unavailable { reason },
@@ -812,6 +828,7 @@ impl LaunchTracker {
             process.start_ticks,
             processes,
         )?;
+        self.note_ran_with(session_id, &launch, process);
         self.journal
             .judge_baselines(session_id, launch_start_unix)?;
         let its_saves: Vec<String> = self

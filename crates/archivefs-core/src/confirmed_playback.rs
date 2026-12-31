@@ -23,6 +23,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Database;
 use crate::media_set::player_confirmed::StoreLock;
+use crate::save_continuity::ran_with::RanWith;
 use crate::save_continuity::session::{SessionLaunch, SessionRecord};
 
 /// The store's file name, beside the library database.
@@ -42,6 +43,33 @@ pub struct Setup {
     pub core: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// The exact build and core file. Unknown for answers from before EmuWiz
+    /// noted it, and where it could not be told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran_with: Option<RanWith>,
+}
+
+impl Setup {
+    /// Whether the emulator and core it was confirmed with are the ones
+    /// installed now. What cannot be told is not claimed.
+    pub fn is_still_installed(&self) -> bool {
+        self.ran_with
+            .as_ref()
+            .is_some_and(|ran| ran.is_still_installed() == Some(true))
+    }
+
+    /// The same emulator copy and core, of whatever version.
+    pub fn same_emulator_and_core(&self, other: &Self) -> bool {
+        let place = |setup: &Self| {
+            setup.ran_with.as_ref().map(|ran| {
+                let core = ran.core.as_ref().map(|core| core.path.clone());
+                (ran.program.clone(), core)
+            })
+        };
+        (&self.emulator, &self.profile, &self.core)
+            == (&other.emulator, &other.profile, &other.core)
+            && place(self) == place(other)
+    }
 }
 
 impl From<&SessionLaunch> for Setup {
@@ -51,6 +79,7 @@ impl From<&SessionLaunch> for Setup {
             profile: launch.profile.clone(),
             core: launch.core.clone(),
             version: launch.emulator_version.clone(),
+            ran_with: launch.ran_with.clone(),
         }
     }
 }

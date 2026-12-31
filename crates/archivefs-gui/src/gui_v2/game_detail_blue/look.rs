@@ -29,8 +29,9 @@ const MUSEUM_NAMES: usize = 3;
 
 /// The person said so; EmuWiz never does.
 pub(in crate::gui_v2) const CONFIRMED: &str = "You confirmed it works";
-/// It worked with something else than what the game was last played with.
-const CONFIRMED_BEFORE: &str = "You confirmed it worked before";
+/// It worked with another version, core or emulator than there is now, or
+/// EmuWiz cannot tell.
+const CONFIRMED_BEFORE: &str = "Previously confirmed working";
 pub(in crate::gui_v2) const NOT_CONFIRMED: &str = "Started before, not confirmed";
 pub(in crate::gui_v2) const IT_WORKED: &str = "It worked";
 pub(in crate::gui_v2) const WHY_CONFIRM: &str = "Optional. EmuWiz sees that the emulator opened, not whether the game played properly. This keeps your answer.";
@@ -53,7 +54,7 @@ pub(in crate::gui_v2) fn confirmed_words(
     }
     with.push_str(&match &setup.version {
         Some(version) => format!(", version {version}"),
-        None => ", version not recorded".to_owned(),
+        None => ", version not known".to_owned(),
     });
     format!("Played with {with}. Confirmed {when}.")
 }
@@ -319,14 +320,14 @@ impl App {
             return;
         };
         let (mut said, mut taken_back) = (None, None);
-        let current = plays.confirmed_as_last_played();
+        let current = plays.confirmed_now;
         if let Some(confirmed) = &plays.confirmed {
             if current {
                 ui.label(RichText::new(CONFIRMED).color(blue::OK));
             } else {
                 ui.label(RichText::new(CONFIRMED_BEFORE).color(blue::BODY_TEXT))
                     .on_hover_text(
-                        "Not confirmed for the emulator, core and version it was last played with.",
+                        "The emulator or its core is not the one you confirmed, or EmuWiz cannot tell. Your confirmation is kept.",
                     );
             }
             ui.label(RichText::new(confirmed_words(confirmed)).color(blue::BODY_TEXT));
@@ -338,7 +339,9 @@ impl App {
                 taken_back = Some(confirmed.setup.clone());
             }
         }
-        if !current && let Some(session) = &plays.finished {
+        if !plays.finished_answered
+            && let Some(session) = &plays.finished
+        {
             if plays.confirmed.is_none() {
                 ui.label(RichText::new(NOT_CONFIRMED).color(blue::BODY_TEXT));
             }

@@ -63,27 +63,32 @@ pub(super) struct Plays {
     pub finished: Option<String>,
     /// What that play was started with.
     pub finished_with: Option<Setup>,
-    /// The person's own word that the game worked: for what it was last
-    /// played with, if there is one, else the newest.
+    /// The person's own word that the game worked: for what it is played
+    /// with now, if there is one, else the newest.
     pub confirmed: Option<Confirmation>,
+    /// That word is about the emulator and core as they are now.
+    pub confirmed_now: bool,
+    /// The newest finished play has its answer already.
+    pub finished_answered: bool,
 }
 
 impl Plays {
-    /// The answer is about what the game was last played with. Otherwise it
-    /// only says that the game worked before.
-    pub(super) fn confirmed_as_last_played(&self) -> bool {
-        self.confirmed
-            .as_ref()
-            .is_some_and(|given| self.finished_with.as_ref() == Some(&given.setup))
-    }
-
-    /// `given`: newest first.
+    /// `given`: newest first. An answer stays whatever happens to the
+    /// emulator; it is only about "now" while the emulator copy and core the
+    /// game was last played with are still the ones that were confirmed.
+    /// Looks at files: for a worker only.
     fn choose_confirmed(&mut self, given: &[Confirmation]) {
-        self.confirmed = given
+        let current = given.iter().find(|one| {
+            self.finished_with
+                .as_ref()
+                .is_none_or(|last| last.same_emulator_and_core(&one.setup))
+                && one.setup.is_still_installed()
+        });
+        self.confirmed_now = current.is_some();
+        self.finished_answered = given
             .iter()
-            .find(|one| self.finished_with.as_ref() == Some(&one.setup))
-            .or(given.first())
-            .cloned();
+            .any(|one| self.finished_with.as_ref() == Some(&one.setup));
+        self.confirmed = current.or(given.first()).cloned();
     }
 }
 
@@ -992,31 +997,42 @@ mod tests {
         assert_eq!(loaded.not_kept.as_deref(), Some("no-such-session"));
     }
 
-    /// Owner, 2026-12-31: a confirmation does not belong to the history. It
-    /// stays when that is cleared, and what the game is played with now is
-    /// told apart from what it once worked with.
+    /// Owner, 2026-12-31: a confirmation does not belong to the history, is
+    /// never lost to an update, and never vouches for what came after it.
     #[test]
-    fn a_confirmation_outlives_the_history_and_belongs_to_its_setup() {
+    fn a_confirmation_outlives_the_history_and_an_update_makes_it_previous() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("save-continuity");
         let library = dir.path().join("library.sqlite3");
         let game = library_with_one_game(dir.path(), &library);
+        let program = dir.path().join("retroarch");
+        let core = dir.path().join("snes9x_libretro.so");
+        std::fs::write(&program, "\x7fELF 1").unwrap();
+        std::fs::write(&core, "core 1").unwrap();
         let journal = SessionJournal::open(&root, "dev").unwrap();
-        let play = |emulator: &str| {
+        let play = || {
+            let asked = SessionGame {
+                title: "Game".into(),
+                library_id: Some(game),
+                ..Default::default()
+            };
+            let mut launch = SessionLaunch {
+                emulator: "RetroArch".into(),
+                profile: "native".into(),
+                ..Default::default()
+            };
+            let process = archivefs_core::launch::process_log::StartedProcess {
+                sequence: 1,
+                pid: u32::MAX,
+                start_ticks: None,
+                executable: program.clone(),
+                arguments: vec!["-L".into(), core.display().to_string()],
+                exit: None,
+                gate_token: None,
+            };
+            archivefs_core::save_continuity::ran_with::describe(&mut launch, &process, None);
             let id = journal
-                .request(
-                    SessionGame {
-                        title: "Game".into(),
-                        library_id: Some(game),
-                        ..Default::default()
-                    },
-                    SessionLaunch {
-                        emulator: emulator.into(),
-                        profile: "native".into(),
-                        ..Default::default()
-                    },
-                    Vec::new(),
-                )
+                .request(asked, launch, Vec::new())
                 .unwrap()
                 .session_id;
             journal.mark_started(&id, 72, &Nothing).unwrap();
@@ -1030,29 +1046,38 @@ mod tests {
             assert_eq!(loaded.problem, None);
             loaded.plays.get(&game).cloned().unwrap_or_default()
         };
-        let first = play("SameBoy");
+        let first = play();
         assert_eq!(plays().confirmed, None);
         keep_answer(&root, Some(&library), &first).unwrap();
-        assert!(plays().confirmed_as_last_played());
-
-        // Played with something else since: it worked before, no more.
-        let second = play("mGBA");
         let now = plays();
-        assert!(!now.confirmed_as_last_played());
-        assert_eq!(now.confirmed.unwrap().setup.emulator, "SameBoy");
+        assert!(now.confirmed_now && now.finished_answered);
+        assert_eq!(now.confirmed.unwrap().setup.core.as_deref(), Some("snes9x"));
+
+        // The core is updated: still confirmed, but for the one before.
+        std::fs::write(&core, "core 2, newer").unwrap();
+        let now = plays();
+        assert!(now.confirmed.is_some() && !now.confirmed_now);
+        // Played with it, and it worked too.
+        let second = play();
+        assert!(!plays().finished_answered);
         keep_answer(&root, Some(&library), &second).unwrap();
-        let now = plays();
-        assert!(now.confirmed_as_last_played());
-        assert_eq!(now.confirmed.unwrap().setup.emulator, "mGBA");
+        assert!(plays().confirmed_now);
+        // Back on the first core: that one was confirmed as well.
+        std::fs::write(&core, "core 1").unwrap();
+        assert!(plays().confirmed_now);
+        std::fs::write(&core, "core 2, newer").unwrap();
 
-        // Without any history both answers are still there.
+        // Without any history the answers are still there.
         std::fs::remove_dir_all(root.join("sessions")).unwrap();
         let cleared = plays();
         assert_eq!((cleared.count, cleared.finished.as_deref()), (0, None));
-        for emulator in ["mGBA", "SameBoy"] {
-            let given = plays().confirmed.unwrap();
-            assert_eq!(given.setup.emulator, emulator);
-            take_back(&root, Some(&library), game, &given.setup).unwrap();
+        assert!(cleared.confirmed_now);
+        std::fs::write(&program, "\x7fELF 2, newer").unwrap();
+        for _ in 0..2 {
+            let now = plays();
+            assert!(!now.confirmed_now);
+            let setup = now.confirmed.unwrap().setup;
+            take_back(&root, Some(&library), game, &setup).unwrap();
         }
         assert_eq!(plays().confirmed, None);
     }
