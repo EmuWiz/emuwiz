@@ -90,6 +90,14 @@ pub(crate) fn endings_for(platform: &str) -> &'static [&'static str] {
         .map_or(&[], |(_, endings)| *endings)
 }
 
+/// Whether `path` ends in one of `platform`'s own endings in the table. A
+/// system with no entry has none, so no file has them.
+pub(crate) fn has_listed_ending(platform: &str, path: &Path) -> bool {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|ending| endings_for(platform).contains(&ending.to_ascii_lowercase().as_str()))
+}
+
 /// Whether the nearest folder above `path` (inside `source_root`) names a
 /// system listed here and `path` ends in one of that system's endings.
 pub(crate) fn lists(path: &Path, source_root: &Path) -> bool {

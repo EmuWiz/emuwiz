@@ -350,7 +350,17 @@ pub fn from_folder_names(
         // One rule for what a folder name may change, shared with the write.
         let open =
             crate::database::confirmed_folders::folder_name_may_set(&game.current, &platform);
-        if open {
+        // A detector guess gives way only for a file the name-only table
+        // lists for that system; a misfiled file, or a system the table has
+        // no endings for (DSi, Aleck 64: their rows keep the playable
+        // system), keeps its label.
+        let detector_guess = game
+            .current
+            .as_ref()
+            .is_some_and(|(_, source)| source == "registry_detector");
+        if open
+            && (!detector_guess || crate::package_listing::has_listed_ending(&platform, &game.path))
+        {
             found.push((game.archive_id, platform.to_string()));
         }
     }
