@@ -778,7 +778,8 @@ const STANDINGS_USAGE: &str = "emuwiz-cli collection standings --database FILE [
 Works out which records of the library at FILE are current games, missing,
 unavailable or history, N times in a row (default 3), as every page does.
 Prints how many of each, the time each call took and how many folder looks it
-took: after the first call, a call with nothing changed takes none. Meant for
+took: after the first call, a call with nothing changed takes none. Then
+one background pass (the look for changes made outside EmuWiz) and its cost. Meant for
 a COPY of a library; nothing is written.";
 
 /// Measures the shared record classification on a library copy.
@@ -835,5 +836,20 @@ fn standings(args: Vec<String>) -> Outcome {
             })
         );
     }
+    // Then one background pass, as the program runs it every few minutes.
+    let looks_before = record_standing::folder_looks_taken();
+    let at = std::time::Instant::now();
+    let pass = record_standing::refresh_external_changes();
+    println!(
+        "{}",
+        serde_json::json!({
+            "kind": "background_pass",
+            "seconds": at.elapsed().as_secs_f64(),
+            "folder_looks": record_standing::folder_looks_taken() - looks_before,
+            "looked": pass.looked,
+            "changed": pass.changed,
+            "did_not_answer": pass.silent,
+        })
+    );
     Ok(())
 }
