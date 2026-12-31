@@ -1093,12 +1093,10 @@ fn a_mega_drive_guess_on_a_shared_ending_stays_and_keeps_play() {
     // listed as a game at all, so only detection can meet one (see
     // platform::tests::a_mega_drive_bin_or_md_in_a_folder_only_folder_stays_mega_drive).
     for folder in ["fairchild-channel-f", "mega-duck-slash-cougar-boy"] {
-        for name in ["Game.bin"] {
-            lib.game(
-                &format!("{folder}/{name}"),
-                Some(("MegaDrive", "registry_detector")),
-            );
-        }
+        lib.game(
+            &format!("{folder}/Game.bin"),
+            Some(("MegaDrive", "registry_detector")),
+        );
     }
     lib.game(
         "project-egg/Package.bin",
