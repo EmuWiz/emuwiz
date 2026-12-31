@@ -15,7 +15,7 @@ use std::sync::atomic::AtomicBool;
 
 use crate::archive_member::{Confidence, MemberKey, ResolvedMember, list_members};
 use crate::archive_member_stage::{StageError, StageRequest, stage_member};
-use crate::disc_keep::DiscPlaySettings;
+use crate::disc_keep::{DiscPlayMode, DiscPlaySettings};
 use crate::zip_cartridge_stage::StagedCartridge;
 
 /// Prefix of the unpacked copies' folders, `<prefix><owner pid>-<random>`.
@@ -77,6 +77,115 @@ pub fn disc_in_archive(archive: &Path) -> Result<DiscInArchive, String> {
         member: disc.name.clone(),
         size,
     })
+}
+
+/// The same, or `None` when the archive is a link that cannot be followed
+/// without reading remote storage (or at all): nothing is opened then, because
+/// looking inside would download it.
+pub fn local_disc_in_archive(archive: &Path) -> Option<DiscInArchive> {
+    let trusted = crate::scan_links::library_link_roots(archive);
+    if crate::safe_read::library_link_cause(archive, &trusted).is_some() {
+        return None;
+    }
+    disc_in_archive(archive).ok()
+}
+
+/// How the disc of an archive is made openable for one play.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchiveAccess {
+    /// Ratarmount, read-only, in place.
+    Mount,
+    /// The one image unpacked to a temporary file.
+    Extract,
+}
+
+/// The method chosen, and the specific reason when it is not the one asked for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessPlan {
+    pub method: ArchiveAccess,
+    pub note: Option<String>,
+}
+
+/// The one choice point. Automatic unpacks: a 7z or RAR cannot be read at
+/// random (reaching a byte decodes everything before it), so a mounted disc
+/// would stall on seeks; this stays until measurements on real discs say
+/// otherwise. Asking for Mount uses it when Ratarmount is installed and says
+/// why when it falls back. Keep is a ZIP setting; here it unpacks.
+pub fn plan_access(mode: DiscPlayMode, ratarmount_installed: bool) -> AccessPlan {
+    match mode {
+        DiscPlayMode::Mount if ratarmount_installed => {
+            AccessPlan { method: ArchiveAccess::Mount, note: None }
+        }
+        DiscPlayMode::Mount => AccessPlan {
+            method: ArchiveAccess::Extract,
+            note: Some(
+                "Ratarmount is not installed, so this disc is unpacked to a temporary copy instead."
+                    .into(),
+            ),
+        },
+        DiscPlayMode::Keep => AccessPlan {
+            method: ArchiveAccess::Extract,
+            note: Some(
+                "Keeping an unpacked copy is only offered for ZIP discs, so this disc is unpacked for this play only."
+                    .into(),
+            ),
+        },
+        DiscPlayMode::Automatic | DiscPlayMode::Temporary => {
+            AccessPlan { method: ArchiveAccess::Extract, note: None }
+        }
+    }
+}
+
+/// Makes the disc openable by the chosen method, falling back from Mount to
+/// unpacking (with the reason) when the mount cannot be made. `note` is told
+/// any reason a method other than the chosen one was used.
+pub fn stage_disc_archive_with(
+    archive: &Path,
+    folder: &Path,
+    settings: &DiscPlaySettings,
+    mode: DiscPlayMode,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(u64, u64),
+    note: &mut dyn FnMut(&str),
+) -> Result<StagedCartridge, String> {
+    let plan = plan_access(mode, crate::archive_mount_stage::ratarmount_installed());
+    if let Some(reason) = &plan.note {
+        note(reason);
+    }
+    if plan.method == ArchiveAccess::Mount {
+        match stage_disc_archive_mounted(archive, cancel) {
+            Ok(staged) => return Ok(staged),
+            Err(error) if error == "cancelled" => return Err(error),
+            Err(error) => note(&format!(
+                "{error} The disc is unpacked to a temporary copy instead."
+            )),
+        }
+    }
+    stage_disc_archive_for_play(archive, folder, settings, cancel, progress)
+}
+
+/// The disc image served in place by Ratarmount, read-only. The archive is
+/// only read; the mount is taken down when the play ends.
+fn stage_disc_archive_mounted(
+    archive: &Path,
+    cancel: &AtomicBool,
+) -> Result<StagedCartridge, String> {
+    use crate::game_identity::{StableFileMetadata, open_read_only_regular};
+    let disc = disc_in_archive(archive)?;
+    let file = open_read_only_regular(archive, &crate::safe_read::TrustedRoots::none())?;
+    let before = StableFileMetadata::from_file(&file).map_err(|error| error.to_string())?;
+    drop(file);
+    let mount = crate::archive_mount_stage::mount_briefly(archive, &before)?;
+    let path = mount.root().join(&disc.member);
+    let shown = std::fs::symlink_metadata(&path)
+        .is_ok_and(|meta| meta.is_file() && meta.len() == disc.size);
+    if !shown {
+        return Err("the mounted archive does not show the disc image it listed.".into());
+    }
+    if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err("cancelled".into());
+    }
+    Ok(StagedCartridge::mounted(mount, path))
 }
 
 /// What the unpacking would need on disk: the image and a margin.
@@ -374,5 +483,59 @@ mod tests {
             })
             .unwrap();
         assert_eq!((streamed, total), (700_001, 700_001));
+    }
+
+    #[test]
+    fn a_link_that_cannot_be_followed_is_never_opened_to_look_inside() {
+        let temp = tempfile::tempdir().unwrap();
+        let real = archive(temp.path(), &[("Game.iso", 4096)]);
+        let good = temp.path().join("good.7z");
+        let broken = temp.path().join("broken.7z");
+        std::os::unix::fs::symlink(&real, &good).unwrap();
+        std::os::unix::fs::symlink(temp.path().join("nowhere.7z"), &broken).unwrap();
+        assert!(local_disc_in_archive(&real).is_some());
+        assert!(local_disc_in_archive(&good).is_some());
+        assert!(local_disc_in_archive(&broken).is_none());
+    }
+
+    #[test]
+    fn a_copy_an_emulator_was_started_with_is_kept_until_that_process_ends() {
+        let temp = tempfile::tempdir().unwrap();
+        let stale = temp.path().join(format!("{PREFIX}4294967295-held"));
+        std::fs::create_dir(&stale).unwrap();
+        let image = stale.join("Game.iso");
+        std::fs::write(&image, b"x").unwrap();
+        // Stands in for the emulator: started with a file inside the folder.
+        let mut emulator = std::process::Command::new("sh")
+            .args(["-c", "sleep 30", "emulator"])
+            .arg(&image)
+            .spawn()
+            .unwrap();
+        sweep_abandoned(temp.path());
+        assert!(stale.exists(), "a copy in use must survive the sweep");
+        emulator.kill().unwrap();
+        emulator.wait().unwrap();
+        sweep_abandoned(temp.path());
+        assert!(!stale.exists());
+    }
+
+    #[test]
+    fn automatic_unpacks_and_a_mount_that_cannot_be_made_says_why() {
+        let auto = plan_access(DiscPlayMode::Automatic, true);
+        assert_eq!((auto.method, auto.note), (ArchiveAccess::Extract, None));
+        let mount = plan_access(DiscPlayMode::Mount, true);
+        assert_eq!((mount.method, mount.note), (ArchiveAccess::Mount, None));
+        let missing = plan_access(DiscPlayMode::Mount, false);
+        assert_eq!(missing.method, ArchiveAccess::Extract);
+        assert!(
+            missing
+                .note
+                .unwrap()
+                .contains("Ratarmount is not installed")
+        );
+        let keep = plan_access(DiscPlayMode::Keep, true);
+        assert_eq!(keep.method, ArchiveAccess::Extract);
+        assert!(keep.note.unwrap().contains("ZIP"));
+        assert_eq!(plan_access(DiscPlayMode::Temporary, true).note, None);
     }
 }
