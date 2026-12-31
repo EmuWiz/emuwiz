@@ -421,7 +421,7 @@ pub(in crate::gui_v2) fn offer_words(open: &OpenRequest) -> String {
     }
     if open.unknown_games > 0 {
         text.push_str(&format!(
-            " It was started by an earlier EmuWiz that did not write down the whole list, so {} of it cannot be named here: preview them again afterwards.",
+            " The saved list names only some of its games, so {} of it cannot be named here: preview them again afterwards.",
             games(open.unknown_games)
         ));
     }
