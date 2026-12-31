@@ -106,6 +106,27 @@ pub(crate) fn platform_asset_category(platform: &str) -> PlatformAssetCategory {
         | "Enterprise" | "FM Towns" | "Macintosh" | "MSX" | "MSX2" | "MSX turboR"
         | "NEC PC-8801" | "NEC PC-9801" | "Oric" | "PC" | "PC-98" | "ScummVM" | "Sharp X68000"
         | "VIC-20" | "Thomson MO" | "Thomson TO" | "ZX Spectrum" => PlatformAssetCategory::Computer,
+        "Famicom Disk System"
+        | "My Vision"
+        | "Yamaha Copera"
+        | "RCA Studio II"
+        | "Visicom"
+        | "V.Smile"
+        | "NUON"
+        | "Zeebo" => PlatformAssetCategory::Console,
+        "Mega Duck"
+        | "Nintendo DSi"
+        | "Nintendo DSiWare"
+        | "Game Pocket Computer"
+        | "Game.com"
+        | "Leapster"
+        | "Gizmondo" => PlatformAssetCategory::Handheld,
+        "SC-3000" | "Sharp MZ" | "Sharp MZ-2200" | "Sharp X1" | "TI-99/4A" | "Sanyo MBC-550"
+        | "Telenova Compis" | "Pasopia" | "Project EGG" => PlatformAssetCategory::Computer,
+        "Sufami Turbo" | "Channel F" | "SG-1000" | "Videopac G7400" | "CreatiVision" => {
+            PlatformAssetCategory::Cartridge
+        }
+        "Aleck 64" => PlatformAssetCategory::Arcade,
         "Arcade" | "Daphne" => PlatformAssetCategory::Arcade,
         "AmigaCD32" | "Commodore CDTV" | "Neo Geo CD" | "PC Engine CD" | "PC-FX"
         | "Philips CD-i" | "Sega CD" => PlatformAssetCategory::OpticalDisc,
