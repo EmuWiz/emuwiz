@@ -1100,7 +1100,6 @@ fn a_mega_drive_guess_on_a_shared_ending_stays_and_keeps_play() {
             );
         }
     }
-    lib.game(Some(("MegaDrive", "registry_detector")));
     lib.game(
         "project-egg/Package.bin",
         Some(("MegaDrive", "registry_detector")),
