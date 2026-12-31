@@ -616,19 +616,19 @@ fn names(path: &Path) -> Vec<OsString> {
         .collect()
 }
 
-fn classify(kind: &str, source: &str) -> Storage {
+fn classify(kind: &str, _source: &str) -> Storage {
     match kind {
         "ext2" | "ext3" | "ext4" | "btrfs" | "xfs" | "f2fs" | "zfs" | "bcachefs" | "jfs"
         | "reiserfs" | "vfat" | "exfat" | "ntfs" | "ntfs3" | "fuseblk" | "hfsplus" | "iso9660"
         | "udf" | "tmpfs" | "overlay" => Storage::Local,
         "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "9p" | "ceph" | "afs" | "coda" | "ncpfs"
         | "glusterfs" | "lustre" | "autofs" => Storage::Remote,
-        // What Ratarmount's FUSE library mounts as.
-        "fuse" if source == "FuseMount" || source == "ratarmount" => Storage::Remote,
-        "fuse.ratarmount" | "fuse.rclone" | "fuse.sshfs" | "fuse.s3fs" | "fuse.davfs"
-        | "fuse.glusterfs" | "fuse.decypharr" | "fuse.altmount" | "fuse.archivemount"
-        | "fuse.fuse-zip" | "fuse.gvfsd-fuse" => Storage::Remote,
-        // Including mergerfs, whose branches can be either.
+        "fuse.rclone" | "fuse.sshfs" | "fuse.s3fs" | "fuse.davfs" | "fuse.glusterfs"
+        | "fuse.decypharr" | "fuse.altmount" | "fuse.gvfsd-fuse" => Storage::Remote,
+        // Mounted archives (Ratarmount, archivemount, fuse-zip) and union/mergerfs
+        // can be backed by either local disks or remote storage; never mislabel
+        // them as remote from the mount type alone — preserve Unknown unless
+        // actual backing storage is established by ArchiveMounts.
         _ => Storage::Unknown,
     }
 }
@@ -752,20 +752,23 @@ mod tests {
         table += &line(2, 1, &root.join("plain name"), "fuse", "FuseMount");
         table += &line(3, 1, &root.join("merged"), "fuse.mergerfs", "mergerfs");
         table += &line(4, 1, &root.join("odd"), "fuse", "something");
+        table += &line(5, 1, &root.join("cloud"), "fuse.rclone", "gdrive:");
         let mounts = Mounts::parse(table.as_bytes());
         let of = |name: &str| mounts.place(&root.join(name));
         assert_eq!(of("ratarmount/a.chd").storage, Storage::Local);
-        // Never looked at: there is no such file under it.
+        // Archive FUSE mounts without established backing storage stay Unknown
+        // (never mislabelled Remote) and are still never stat'd on disk.
         assert_eq!(
             of("plain name/x.chd"),
             Place {
-                storage: Storage::Remote,
+                storage: Storage::Unknown,
                 mount_id: Some(2),
                 absent: false,
                 through_link: false
             }
         );
-        assert_eq!(of("link.chd").storage, Storage::Remote);
+        assert_eq!(of("link.chd").storage, Storage::Unknown);
+        assert_eq!(of("cloud/x.chd").storage, Storage::Remote);
         // By spelling alone, also for names that are not there.
         assert_eq!(
             mounts.mount_point_as_spelt(&root.join("plain name/no such/x.chd")),
@@ -777,6 +780,10 @@ mod tests {
         );
         assert_eq!(
             of("ratarmount/../plain name/x.chd").storage,
+            Storage::Unknown
+        );
+        assert_eq!(
+            of("ratarmount/../cloud/x.chd").storage,
             Storage::Remote
         );
         assert_eq!(of("merged/a.chd").storage, Storage::Unknown);
