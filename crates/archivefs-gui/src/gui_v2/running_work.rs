@@ -10,6 +10,11 @@ impl App {
     /// library, and the collection count. Empty when none is running.
     pub(super) fn unlisted_work(&self) -> Vec<String> {
         let mut lines = Vec::new();
+        // First: the person is waiting for this one. A rename preview made
+        // earlier may still be going on behind it.
+        if let Some(line) = super::library_cleanup_ui::work_line() {
+            lines.push(line.to_string());
+        }
         if let Some(line) = self.library_work_line() {
             lines.push(line);
         }

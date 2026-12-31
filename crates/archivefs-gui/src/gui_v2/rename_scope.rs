@@ -59,6 +59,13 @@ impl App {
         }
     }
 
+    /// [`Self::other_change_reason`], or a clean-up, which the status bar
+    /// names itself.
+    pub(super) fn change_to_wait_for(&self) -> Option<&'static str> {
+        self.other_change_reason()
+            .or_else(|| super::library_cleanup_ui::changing().then_some("a library clean-up"))
+    }
+
     /// The status bar's line while something is changing the library's files,
     /// or None when nothing is. It must never say "Ready" then.
     pub(super) fn library_work_line(&self) -> Option<String> {
@@ -76,7 +83,9 @@ impl App {
     /// Every frame: tells Organise Library what else is running, and drops the
     /// rename page's "Organise is running" notice once that is over.
     pub(super) fn sync_organise_lockout(&mut self) {
-        self.folder_check.organise.other_change = self.other_change_reason();
+        self.folder_check.organise.other_change = self.change_to_wait_for();
+        self.rename_rule
+            .hold_previews(super::library_cleanup_ui::working());
         if !self.folder_check.organise.changing()
             && self.organisation.busy_notice.as_deref() == Some(ORGANISE_RUNNING_NOTICE)
         {

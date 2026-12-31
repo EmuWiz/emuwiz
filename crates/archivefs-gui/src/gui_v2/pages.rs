@@ -405,7 +405,14 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 let running = self.activity.running();
                 let queued = self.activity.queued();
-                if running == 0 && queued == 0 {
+                // A clean-up is what the person waits for: named before any
+                // background job (Activity lists those too).
+                let cleaning_up = super::library_cleanup_ui::work_line();
+                if let Some(line) = cleaning_up {
+                    super::busy_symbol::show(ui);
+                    ui.label(line);
+                    context.request_repaint_after(std::time::Duration::from_millis(500));
+                } else if running == 0 && queued == 0 {
                     let note = self
                         .native_workflows
                         .as_ref()
@@ -439,7 +446,8 @@ impl App {
                 // would wrap the bar to three rows and crush the page, and the
                 // same job is on Activity (View Activity).
                 let mut job_card_shown = false;
-                if ui.available_width() >= 560.0
+                if cleaning_up.is_none()
+                    && ui.available_width() >= 560.0
                     && let Some(job) = self
                         .activity
                         .jobs
@@ -944,7 +952,6 @@ impl App {
         self.share_copy_evidence();
         if let Some(kind) = super::cleanup_duplicates_ui::take_wanted(context) {
             super::library_cleanup_ui::close();
-            super::cleanup_folders_ui::close();
             self.duplicate_review.kind = Some(kind);
             self.go(Route::Section(Section::Duplicates));
         }
@@ -953,6 +960,9 @@ impl App {
         }
         if super::cleanup_folders_ui::show(context) {
             self.load(false);
+        }
+        if super::cleanup_folders_ui::take_to_games() {
+            self.go(Route::BrowsePlay);
         }
         self.text_was_focused = context.text_edit_focused();
     }

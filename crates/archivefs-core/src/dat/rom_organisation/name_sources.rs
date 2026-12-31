@@ -389,6 +389,9 @@ pub struct PreviewControl {
     /// When the first step of games that trade names began (for a time left).
     pub swaps_began: std::sync::OnceLock<std::time::Instant>,
     pub cancel: std::sync::atomic::AtomicBool,
+    /// Set while something the person waits for reads the same drives: a
+    /// preview waits between two games until it is over, or it is cancelled.
+    pub paused: std::sync::atomic::AtomicBool,
     /// Archive mounts whose games are never offered a file rename. Their
     /// rows still get a proposed name, without any file being read.
     pub collection_mounts: crate::dat::archive_mounts::ArchiveMounts,
@@ -1065,6 +1068,10 @@ fn preview_by_rule_streaming_inner(
             ahead.reached(index);
         }
         if let Some(control) = control {
+            while control.paused.load(Ordering::Relaxed) && !control.cancel.load(Ordering::Relaxed)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
             if control.cancel.load(Ordering::Relaxed) {
                 break;
             }
@@ -1856,6 +1863,52 @@ mod tests {
             Some(&control),
         );
         assert!(stopped.is_empty());
+    }
+
+    /// A paused preview makes no row; it goes on, complete, when let go, and a
+    /// cancel ends it although it is paused.
+    #[test]
+    fn a_paused_preview_waits_and_then_finishes_or_is_cancelled() {
+        use std::sync::atomic::Ordering::Relaxed;
+        for cancel in [false, true] {
+            let control = std::sync::Arc::new(PreviewControl::default());
+            control.paused.store(true, Relaxed);
+            let (send, receive) = std::sync::mpsc::channel();
+            let held = control.clone();
+            let worker = std::thread::spawn(move || {
+                let dir = tempfile::tempdir().unwrap();
+                let db = crate::Database::open_or_create(dir.path().join("l.sqlite3")).unwrap();
+                let games: Vec<RuleGame> = (0..3)
+                    .map(|n| RuleGame {
+                        path: std::path::PathBuf::from(format!("/nowhere/game {n}.nes")),
+                        title: format!("game {n}"),
+                        platform: "NES".into(),
+                    })
+                    .collect();
+                let rows = preview_by_rule_with_control(
+                    &db,
+                    &games,
+                    &NameSource::Cleanup,
+                    &Default::default(),
+                    &Default::default(),
+                    1,
+                    &Default::default(),
+                    false,
+                    Some(&held),
+                );
+                send.send(rows.len()).unwrap();
+            });
+            let early = receive.recv_timeout(std::time::Duration::from_millis(400));
+            assert!(early.is_err(), "it waits");
+            if cancel {
+                control.cancel.store(true, Relaxed);
+            } else {
+                control.paused.store(false, Relaxed);
+            }
+            let rows = receive.recv_timeout(std::time::Duration::from_secs(30));
+            assert_eq!(rows.unwrap(), if cancel { 0 } else { 3 });
+            worker.join().unwrap();
+        }
     }
 
     /// A loose disc's candidate rechecks EVERY track: a changed second track

@@ -201,7 +201,7 @@ const SIDEBAR: [(&str, &[&str]); 4] = [
             "DAT Catalogues",
             "Sources & Providers",
             "Storage",
-            "Library Cleanup",
+            "Clean Up Library",
             "Import & Export",
             "Repair & Recovery",
             "History & Undo",
@@ -1626,9 +1626,14 @@ fn every_label_fits_its_row_at_every_window_and_step() {
                 }
                 let layout = settled(&context, &mut app, size);
                 let metrics = crate::gui_v2::simple_shell::shell_metrics(size[0], size[1]);
+                // The clean-up window has its entry's name as its title, and
+                // covers the sidebar of a narrow window.
+                let over = library_cleanup_ui::is_open()
+                    .then(|| window_rect(&context, "clean-up-library"));
                 let labels: Vec<_> = text_bounds(&layout, destination.label())
                     .into_iter()
                     .filter(|rect| rect.min.x < metrics.sidebar)
+                    .filter(|rect| !over.is_some_and(|window| window.contains_rect(*rect)))
                     .collect();
                 if metrics.rail {
                     // Icons only; the label is the hover text and accessible name.
@@ -2509,18 +2514,9 @@ fn library_cleanup_opens_the_one_window_from_the_sidebar_and_from_the_library() 
         click_at(&context, &mut app, size, clean.center());
         assert!(library_cleanup_ui::is_open(), "{size:?}");
         let from_library = shown(&context, &mut app, size);
-        for wanted in [
-            "Clean Up Empty / Moved Folders\u{2026}",
-            "Clean Up Everything\u{2026}",
-        ] {
-            assert!(
-                has(&from_sidebar, wanted),
-                "sidebar: {wanted}: {from_sidebar:?}"
-            );
-            assert!(
-                has(&from_library, wanted),
-                "library: {wanted}: {from_library:?}"
-            );
+        // The same window from both, with its one title, looking by itself.
+        for strings in [&from_sidebar, &from_library] {
+            assert!(has(strings, "Opening your library\u{2026}"), "{strings:?}");
         }
     }
 }
@@ -2561,10 +2557,26 @@ fn button_in(output: &egui::FullOutput, window: egui::Rect, label: &str) -> egui
         .center()
 }
 
+fn wheel_down(context: &egui::Context, app: &mut App, screen: egui::Rect, at: egui::Pos2) {
+    let input = egui::RawInput {
+        screen_rect: Some(screen),
+        events: vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -60.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        ..Default::default()
+    };
+    let _ = context.run(input, |context| app.show(context));
+}
+
 #[test]
 fn the_clean_up_window_fits_every_screen_and_lets_nothing_through() {
-    use archivefs_core::catalogue_health::FolderState;
-    use archivefs_core::library_cleanup::{CleanupSummary, UnavailableGroup};
+    use super::super::cleanup_folders_ui;
     for size in [
         [1280.0, 720.0],
         [1280.0, 820.0],
@@ -2576,71 +2588,47 @@ fn the_clean_up_window_fits_every_screen_and_lets_nothing_through() {
         let mut app = simple(&context);
         app.router.current = Route::BrowsePlay;
         super::super::cleanup_duplicates_ui::show_for_test(many_duplicates());
-        library_cleanup_ui::show_summary_for_test(CleanupSummary {
-            missing_directories: 13,
-            missing_files: 680,
-            obsolete_records: 13_405,
-            resolvable_total: 14_085,
-            temporarily_unavailable: vec![UnavailableGroup {
-                folder: "/games/slow".into(),
-                state: FolderState::NotResponding,
-                games: 677,
-            }],
-            ..Default::default()
-        });
+        cleanup_folders_ui::show_list_for_test(Default::default());
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]));
         for _ in 0..4 {
             frame(&context, &mut app, size);
         }
-        // The list by system opened: the window had grown past the screen.
-        let layout = frame(&context, &mut app, size);
+        // Advanced opened: the window had grown past the screen once. On a
+        // small screen the wheel brings it into view.
+        let title = "Advanced: details, folders and duplicate files";
+        let mut layout = frame(&context, &mut app, size);
         let window = window_rect(&context, "clean-up-library");
-        if let Some(toggle) = text_bounds(&layout, "By system (18)")
-            .into_iter()
-            .find(|rect| window.shrink(100.0).contains(rect.center()))
-        {
-            click_at(&context, &mut app, size, toggle.center());
+        for _ in 0..40 {
+            // Clear of the buttons below, which the text scrolls behind.
+            let buttons = button_in(&layout, window, "Close").y - 24.0;
+            let seen = text_bounds(&layout, title)
+                .iter()
+                .any(|rect| window.contains_rect(*rect) && rect.max.y < buttons);
+            if seen {
+                break;
+            }
+            wheel_down(&context, &mut app, screen, window.center());
+            layout = frame(&context, &mut app, size);
         }
+        let advanced = button_in(&layout, window, title);
+        click_at(&context, &mut app, size, advanced);
         for _ in 0..30 {
             frame(&context, &mut app, size);
         }
         let layout = frame(&context, &mut app, size);
         let window = window_rect(&context, "clean-up-library");
         assert!(screen.contains_rect(window), "{size:?}: {window:?}");
-        for always in [
-            "Clean Up Library",
-            "Clean Up Everything\u{2026}",
-            "Clean Up Empty / Moved Folders\u{2026}",
-            "Close",
-        ] {
+        for always in ["Clean Up Library", "Return to my games", "Close"] {
             button_in(&layout, window, always);
         }
         // The wheel reaches the end of it.
         let mut end_seen = false;
         for _ in 0..80 {
-            let _ = context.run(
-                egui::RawInput {
-                    screen_rect: Some(screen),
-                    events: vec![
-                        egui::Event::PointerMoved(window.center()),
-                        egui::Event::MouseWheel {
-                            unit: egui::MouseWheelUnit::Point,
-                            delta: egui::vec2(0.0, -60.0),
-                            phase: egui::TouchPhase::Move,
-                            modifiers: egui::Modifiers::NONE,
-                        },
-                    ],
-                    ..Default::default()
-                },
-                |context| app.show(context),
-            );
+            wheel_down(&context, &mut app, screen, window.center());
             let layout = frame(&context, &mut app, size);
-            end_seen |= text_bounds(
-                &layout,
-                "\u{2022} 13405 records of game folders you removed from EmuWiz",
-            )
-            .iter()
-            .any(|rect| window.contains_rect(*rect));
+            end_seen |= text_bounds(&layout, "Look through every folder too")
+                .iter()
+                .any(|rect| window.contains_rect(*rect));
         }
         assert!(end_seen, "{size:?}: the end is not reached with the wheel");
         // A click outside reaches nothing and closes nothing.
@@ -2658,54 +2646,38 @@ fn the_clean_up_window_fits_every_screen_and_lets_nothing_through() {
         let close = button_in(&layout, window_rect(&context, "clean-up-library"), "Close");
         click_at(&context, &mut app, size, close);
         assert!(!library_cleanup_ui::is_open(), "{size:?}: Close");
-        library_cleanup_ui::show_summary_for_test(CleanupSummary::default());
+        cleanup_folders_ui::show_list_for_test(Default::default());
         frame(&context, &mut app, size);
         key_press(&context, &mut app, size, egui::Key::Escape);
         assert!(!library_cleanup_ui::is_open(), "{size:?}: Escape");
-
-        // The folders window it leads to keeps to the screen the same way.
-        super::super::cleanup_folders_ui::show_list_for_test(Default::default());
-        for _ in 0..4 {
-            frame(&context, &mut app, size);
-        }
-        let layout = frame(&context, &mut app, size);
-        let window = window_rect(&context, "clean-up-folders");
-        assert!(screen.contains_rect(window), "folders {size:?}: {window:?}");
-        button_in(&layout, window, "Clean Up Everything (0)\u{2026}");
-        let close = button_in(&layout, window, "Close");
-        click_at(&context, &mut app, size, close);
-        assert!(!super::super::cleanup_folders_ui::is_open(), "{size:?}");
     }
 }
 
+/// Owner, r12: the end page has its results and the way back to the games.
 #[test]
-fn a_count_without_a_silent_drive_is_never_shown_as_complete() {
-    use archivefs_core::catalogue_health::FolderState;
-    use archivefs_core::library_cleanup::{CleanupSummary, UnavailableGroup};
+fn return_to_my_games_opens_the_library_from_the_end_of_a_clean_up() {
     let context = egui::Context::default();
     let mut app = simple(&context);
-    let mut summary = CleanupSummary {
-        missing_files: 3,
-        resolvable_total: 3,
-        temporarily_unavailable: vec![UnavailableGroup {
-            folder: "/games/slow".into(),
-            state: FolderState::NotResponding,
-            games: 677,
-        }],
-        ..Default::default()
-    };
-    library_cleanup_ui::show_summary_for_test(summary.clone());
+    app.router.current = Route::Home;
+    super::super::cleanup_folders_ui::show_done_for_test(2258);
+    for _ in 0..3 {
+        frame(&context, &mut app, DESKTOP);
+    }
     let strings = shown(&context, &mut app, DESKTOP);
-    assert!(
-        strings
-            .iter()
-            .any(|s| s.contains("This count is not complete") && s.contains("677 games")),
-        "{strings:?}"
-    );
-    assert!(has(&strings, "Check again"), "{strings:?}");
-    // Every drive answered: the figures stand by themselves.
-    summary.temporarily_unavailable.clear();
-    library_cleanup_ui::show_summary_for_test(summary);
-    let strings = shown(&context, &mut app, DESKTOP);
-    assert!(!strings.iter().any(|s| s.contains("not complete")));
+    for wanted in [
+        "Your library is cleaned up",
+        "2,258 moved games",
+        "Undo is in History",
+    ] {
+        assert!(
+            strings.iter().any(|text| text.contains(wanted)),
+            "{wanted}: {strings:?}"
+        );
+    }
+    let layout = frame(&context, &mut app, DESKTOP);
+    let window = window_rect(&context, "clean-up-library");
+    let back = button_in(&layout, window, "Return to my games");
+    click_at(&context, &mut app, DESKTOP, back);
+    assert!(!library_cleanup_ui::is_open());
+    assert_eq!(app.router.current, Route::BrowsePlay);
 }

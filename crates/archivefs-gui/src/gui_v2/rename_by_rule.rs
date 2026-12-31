@@ -1210,6 +1210,12 @@ impl RuleState {
             Some("an Undo of a rename")
         } else if self.rechecking.is_some() || self.check_games.busy() {
             Some(super::rename_scope::CHECKING)
+        } else if self.resume.busy() {
+            Some("a rename that was interrupted")
+        } else if self.titles.busy() {
+            Some("library titles")
+        } else if self.permissions.busy() {
+            Some("finishing earlier renames")
         } else if self.busy() {
             Some(super::rename_scope::PREPARING)
         } else {
@@ -1765,6 +1771,19 @@ impl RuleState {
     }
 
     /// Asks a running preview to stop between games.
+    /// Lets a preview, and rows being made again, wait while a clean-up reads
+    /// the same drives and list; they go on by themselves after it.
+    pub(super) fn hold_previews(&self, hold: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Only the preview's own control: an Apply has another and is never held.
+        if self.previewing.is_some()
+            && let Some(control) = &self.control
+        {
+            control.paused.store(hold, Relaxed);
+        }
+        self.refresh.hold(hold);
+    }
+
     pub fn cancel_preview(&self) {
         if let Some(control) = &self.control {
             control
