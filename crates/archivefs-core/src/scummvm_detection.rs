@@ -1564,7 +1564,7 @@ pub fn discovery_roots_reporting(
             == Some("ScummVM")
     };
     if is_scummvm_folder(source) {
-        return (vec![source.to_path_buf()], None);
+        return (split_large_root(source, 0), None);
     }
     let child_directories = |dir: &Path| -> Vec<PathBuf> {
         let entries = match fs::read_dir(dir) {
@@ -1684,7 +1684,48 @@ pub fn discovery_roots_reporting(
     extra.sort();
     extra.dedup();
     roots.extend(extra);
+    // A very large ScummVM folder (a pack of hundreds of games) is searched
+    // game by game, each with its own wait and cache entry, so one slow
+    // folder or one change no longer costs the whole search.
+    let roots = roots
+        .into_iter()
+        .flat_map(|root| split_large_root(&root, 0))
+        .collect();
     (roots, truncated)
+}
+
+/// A folder with more game folders than this is searched one game folder at a
+/// time (the owner's pack held 282 in one folder: one recursive search of it
+/// took 91 s of the 120 s the whole source was allowed).
+const SPLIT_ABOVE: usize = 24;
+/// How many levels a split may go down (a pack folder holding pack folders).
+const MAX_SPLIT_DEPTH: usize = 3;
+
+/// `root` itself, or - when it holds more than [`SPLIT_ABOVE`] folders and is
+/// not itself a game (no ScummVM data-file signature) - its folders, each
+/// split the same way. Links are never roots: a linked folder is the same
+/// games as the folder it points to, which is searched where it really is
+/// (so a game reached through a link is read once). Unreadable: `root` as is.
+fn split_large_root(root: &Path, depth: usize) -> Vec<PathBuf> {
+    if depth >= MAX_SPLIT_DEPTH || has_scummvm_signature(root) {
+        return vec![root.to_path_buf()];
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return vec![root.to_path_buf()];
+    };
+    let mut folders: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+        .map(|entry| entry.path())
+        .collect();
+    if folders.len() <= SPLIT_ABOVE {
+        return vec![root.to_path_buf()];
+    }
+    folders.sort();
+    folders
+        .into_iter()
+        .flat_map(|folder| split_large_root(&folder, depth + 1))
+        .collect()
 }
 
 /// As [`discover_scummvm_game_directories`], but reuses the recursive detector
@@ -1970,6 +2011,39 @@ mod tests {
             discovery_roots(&library, &[]),
             vec![library.join("dos/Monkey Island"), library.join("pc/KQ5")]
         );
+    }
+
+    #[test]
+    fn a_huge_scummvm_folder_is_searched_one_game_folder_at_a_time_and_a_link_is_never_a_root() {
+        let root = tempfile::tempdir().unwrap();
+        let scummvm = root.path().join("games/scummvm");
+        let mut expected = Vec::new();
+        for index in 0..25 {
+            let game = scummvm.join(format!("plain{index:02}"));
+            fs::create_dir_all(&game).unwrap();
+            expected.push(game);
+        }
+        // A pack of 30 games in one folder, each also linked from the top.
+        for index in 0..30 {
+            let game = scummvm.join(format!("ratarmount/game{index:02}.zip"));
+            fs::create_dir_all(&game).unwrap();
+            std::os::unix::fs::symlink(&game, scummvm.join(format!("Game {index:02}"))).unwrap();
+            expected.push(game);
+        }
+        expected.sort();
+        let roots = discovery_roots(&scummvm, &[]);
+        assert_eq!(roots, expected, "one root per game folder, no link");
+        // A small ScummVM folder is still searched whole.
+        let small = root.path().join("small/scummvm");
+        fs::create_dir_all(small.join("queen")).unwrap();
+        assert_eq!(discovery_roots(&small, &[]), vec![small.clone()]);
+        // A folder that is itself a game is never split, however many folders it holds.
+        let game = root.path().join("big/scummvm");
+        for index in 0..30 {
+            fs::create_dir_all(game.join(format!("disc{index}"))).unwrap();
+        }
+        fs::write(game.join("queen.1c"), b"x").unwrap();
+        assert_eq!(discovery_roots(&game, &[]), vec![game.clone()]);
     }
 
     #[test]
