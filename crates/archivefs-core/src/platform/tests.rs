@@ -3607,3 +3607,86 @@ fn dragon_collection_folders_resolve_to_the_dragon_platform() {
         );
     }
 }
+
+/// Every folder name the owner's RomM / ES-DE collections use for a system the
+/// registry did not know. Recognised, not playable: no emulator is implied.
+#[test]
+fn recovered_collection_folder_names_resolve_to_their_own_system() {
+    for (folder, expected) in [
+        ("sufami-turbo", "Sufami Turbo"),
+        ("sufami", "Sufami Turbo"),
+        ("fairchild-channel-f", "Channel F"),
+        ("channelf", "Channel F"),
+        ("fds", "Famicom Disk System"),
+        ("mega-duck-slash-cougar-boy", "Mega Duck"),
+        ("megaduck", "Mega Duck"),
+        ("myvision", "My Vision"),
+        ("nintendo-dsi", "Nintendo DSi"),
+        ("nintendo-dsiware", "Nintendo DSiWare"),
+        ("videopac-g7400", "Videopac G7400"),
+        ("sc3000", "SC-3000"),
+        ("sg1000", "SG-1000"),
+        ("SG-1000", "SG-1000"),
+        ("yamaha-copera", "Yamaha Copera"),
+        ("epoch-game-pocket-computer", "Game Pocket Computer"),
+        ("rca-studio-ii", "RCA Studio II"),
+        ("aleck64", "Aleck 64"),
+        ("sharp-mz-80k7008001500", "Sharp MZ"),
+        ("sharp-mz-2200", "Sharp MZ-2200"),
+        ("x1", "Sharp X1"),
+        ("ti-994a", "TI-99/4A"),
+        ("ti99", "TI-99/4A"),
+        ("game-dot-com", "Game.com"),
+        ("gamecom", "Game.com"),
+        ("visicom", "Visicom"),
+        ("creativision", "CreatiVision"),
+        ("crvision", "CreatiVision"),
+        ("vsmile", "V.Smile"),
+        ("sanyo-mbc-550", "Sanyo MBC-550"),
+        ("telenova-compis", "Telenova Compis"),
+        ("nuon", "NUON"),
+        ("leapster", "Leapster"),
+        ("project-egg", "Project EGG"),
+        ("gizmondo", "Gizmondo"),
+        ("pasopia", "Pasopia"),
+        ("zeebo", "Zeebo"),
+    ] {
+        assert_eq!(platform_for_folder(folder), Some(expected), "{folder}");
+        let platform = platform_by_id(expected).expect("registered");
+        assert!(
+            platform.preferred_emulator.is_none(),
+            "{expected} must not imply an emulator route"
+        );
+    }
+    // The DSi is not folded into the Nintendo DS.
+    assert_ne!(
+        platform_for_folder("nintendo-dsi"),
+        platform_for_folder("nds")
+    );
+}
+
+#[test]
+fn a_bin_in_a_project_egg_folder_is_never_given_a_system_from_its_bytes() {
+    let tree = TempTree::new("project-egg-bin");
+    // The bytes look like a Mega Drive header; the folder says otherwise.
+    let mut package = vec![0_u8; 0x200];
+    package[0x100..0x10f].copy_from_slice(b"SEGA MEGA DRIVE");
+    let target = tree.file("project-egg/Some Package.bin", &package);
+
+    let report =
+        detect_platform_report(&DetectionRequest::new(&target, tree.path()).inspecting_content());
+    assert_eq!(report.platform, Some("Project EGG"));
+    assert_eq!(report.deciding_source, Some(DetectionSource::FolderAlias));
+    assert_eq!(
+        crate::archive_kind_in_root(&target, tree.path()),
+        None,
+        "a `.bin` under another system's folder is not a Mega Drive ROM"
+    );
+
+    // Control: the same bytes in a folder that names nothing still read as before.
+    let control = tree.file("unsorted/mystery.bin", &package);
+    assert_eq!(
+        crate::archive_kind_in_root(&control, tree.path()),
+        Some(crate::ArchiveKind::MegaDriveRom)
+    );
+}

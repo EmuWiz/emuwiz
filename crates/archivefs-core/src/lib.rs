@@ -5857,7 +5857,15 @@ pub(crate) fn archive_kind_in_root(path: &Path, source_root: &Path) -> Option<Ar
     if contradicted {
         return None;
     }
-    let header_match = !nested_match && !source_root_match && has_mega_drive_cartridge_header(path);
+    // A folder that states another system in words ("project egg", or a name
+    // such as "microsoft_xbox360_f_part1") is the same refusal: a `.bin` there
+    // is never given a system from a content guess.
+    let named_elsewhere =
+        platform::other_system::other_system_from_folders(path, "MegaDrive").is_some();
+    let header_match = !nested_match
+        && !source_root_match
+        && !named_elsewhere
+        && has_mega_drive_cartridge_header(path);
     (nested_match || source_root_match || header_match).then_some(ArchiveKind::MegaDriveRom)
 }
 
