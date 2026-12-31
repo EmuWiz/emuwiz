@@ -116,3 +116,76 @@ fn a_refusal_that_comes_before_the_next_frame_is_not_lost() {
     assert!(attempt.never_started());
     assert!(attempt.why().contains("the file changed"));
 }
+
+/// "Check again" answers the refusals that ask for it, and only those: the old
+/// failure stood under a finished check.
+#[test]
+fn check_again_ends_only_the_refusal_that_asked_for_it() {
+    use crate::gui_v2::launch_readiness_summary::{AttemptTracker, LaunchFailure};
+    use archivefs_core::launch::stop_cause::StopCause;
+    for (stop, ends) in [
+        (Some(StopCause::GameFileChanged), true),
+        (Some(StopCause::GameNotRead), true),
+        (Some(StopCause::EmulatorChanged), true),
+        (Some(StopCause::IdentityChanged), false),
+        (Some(StopCause::FirmwareMissing), false),
+        (None, false),
+    ] {
+        let mut tracker = AttemptTracker::default();
+        tracker.started();
+        tracker.finished(
+            Some(7),
+            Some(LaunchFailure::new(None, "It was refused.".into()).because(stop)),
+        );
+        tracker.checked_again(8);
+        assert!(tracker.for_game(7).is_some(), "another game's check");
+        tracker.checked_again(7);
+        assert_eq!(tracker.for_game(7).is_none(), ends, "{stop:?}");
+    }
+}
+
+/// Game Details said "Ready to play" right above the refusal.
+#[test]
+fn the_details_badge_does_not_call_a_refused_game_ready() {
+    use crate::gui_v2::launch_readiness_summary::{
+        AttemptTracker, GameReadinessSummary, LaunchFailure, ReadinessFreshness, project, show,
+        tests::{candidate, plan},
+    };
+    use archivefs_core::launch::{
+        CandidatePreference, FirmwareReadiness, LaunchReadiness, stop_cause::StopCause,
+    };
+    let ready = candidate(
+        LaunchReadiness::Ready,
+        FirmwareReadiness::Verified,
+        Vec::new(),
+        Vec::new(),
+        CandidatePreference::SoleEligible,
+        Some("/made/up/game.cue"),
+    );
+    let mut summary = project(&plan(vec![ready]), ReadinessFreshness::Current);
+    let draw = |summary: &GameReadinessSummary| {
+        let context = egui::Context::default();
+        text(&context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                show(ui, summary, None);
+            });
+        }))
+    };
+    assert!(draw(&summary).iter().any(|line| line == "Ready to play"));
+    let mut tracker = AttemptTracker::default();
+    tracker.started();
+    tracker.finished(
+        Some(7),
+        Some(LaunchFailure::new(None, "Changed.".into()).because(Some(StopCause::GameFileChanged))),
+    );
+    summary.attempt = tracker.for_game(7).cloned();
+    let lines = draw(&summary);
+    assert!(
+        !lines.iter().any(|line| line == "Ready to play"),
+        "{lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line == "Needs attention"),
+        "{lines:?}"
+    );
+}

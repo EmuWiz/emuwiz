@@ -1787,6 +1787,9 @@ impl NativeWorkflows {
             self.apply_remembered_launch_choice(ui.ctx(), path, pick);
         }
         if retry_readiness {
+            if let Some(game) = self.selected_game {
+                self.launch_attempts.checked_again(game);
+            }
             self.recheck_readiness_in_place(ui.ctx());
         }
         if recheck_source {
@@ -2238,6 +2241,7 @@ impl NativeWorkflows {
             return None;
         }
         if action == ReadinessAction::RecheckReadiness {
+            self.launch_attempts.checked_again(game_id);
             self.recheck_readiness_in_place(context);
         }
         if action == ReadinessAction::CancelCheck {

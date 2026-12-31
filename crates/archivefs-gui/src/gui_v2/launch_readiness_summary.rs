@@ -2291,6 +2291,20 @@ pub(crate) fn blue_status_tone(
 /// called ready.
 const NOT_CHECKED_HEADLINE: &str = "Not checked";
 
+/// The state to show: a game whose last Play was refused is not called ready,
+/// though the check made before it still says so. Play stays, to try again.
+fn shown_status(summary: &GameReadinessSummary) -> ReadinessPresentationState {
+    let refused = summary
+        .attempt
+        .as_ref()
+        .is_some_and(|attempt| attempt.never_started());
+    if refused && summary.primary_action == Some(ReadinessAction::Play) {
+        ReadinessPresentationState::Blocked
+    } else {
+        summary.status
+    }
+}
+
 fn summary_label(summary: &GameReadinessSummary) -> &'static str {
     if summary.status == ReadinessPresentationState::ReadyWithWarnings
         && summary.headline == NOT_CHECKED_HEADLINE
@@ -2462,14 +2476,21 @@ pub(crate) fn show(
     let mut action = None;
     crate::ui::components::card(ui, |ui| {
         ui.horizontal_wrapped(|ui| {
+            let shown = shown_status(summary);
             let tone = if crate::ui::theme::blue_profile(ui) {
-                blue_status_tone(summary.status)
+                blue_status_tone(shown)
             } else {
-                status_tone(summary.status)
+                status_tone(shown)
             };
-            crate::ui::components::status_badge(ui, summary_label(summary), tone);
-            // "Ready to play" is said once, by the badge.
-            if !(brief && summary.headline == summary_label(summary)) {
+            let label = if shown == summary.status {
+                summary_label(summary)
+            } else {
+                status_label(shown)
+            };
+            crate::ui::components::status_badge(ui, label, tone);
+            // "Ready to play" is said once, by the badge; never beside a
+            // refusal.
+            if shown == summary.status && !(brief && summary.headline == label) {
                 ui.strong(&summary.headline);
             }
         });
@@ -2974,11 +2995,7 @@ pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) ->
             } else {
                 reason
             };
-            let status = if refused && ready {
-                State::Blocked
-            } else {
-                status
-            };
+            let status = shown_status(summary);
             CompactReadiness {
                 badge: if status == summary.status {
                     summary_label(summary)

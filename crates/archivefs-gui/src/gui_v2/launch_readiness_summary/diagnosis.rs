@@ -1556,6 +1556,19 @@ impl AttemptTracker {
         };
     }
 
+    /// The person asked for a new check: a refusal that asked for exactly
+    /// that has had its answer. Any other stays until the next start.
+    pub(crate) fn checked_again(&mut self, game: i64) {
+        let asked_for_it = matches!(
+            self.for_game(game),
+            Some(Attempt::CouldNotStart { cause: StartFailure::Stopped(stop), .. })
+                if stop_action(*stop) == ReadinessAction::RecheckReadiness
+        );
+        if asked_for_it {
+            self.last = None;
+        }
+    }
+
     /// Only an attempt for this very game is ever shown.
     pub(crate) fn for_game(&self, game: i64) -> Option<&Attempt> {
         self.last
