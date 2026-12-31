@@ -2,21 +2,40 @@
 //! which games traded names lie, and where they belong. Read only: it opens
 //! no database, takes no lock and writes, renames and fetches nothing.
 use archivefs_core::dat::rom_organisation::picture_listing::{
-    Action, Approved, DEFAULT_PICTURE_RULE, Evidence, Line, bytes_read, list_pictures_approving,
+    Action, Approved, DEFAULT_PICTURE_RULE, Evidence, Line, PictureListing, bytes_read,
+    list_pictures_by_size,
 };
 use archivefs_core::dat::rom_organisation::picture_repair;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+fn approval(every: bool, ticked: BTreeSet<PathBuf>, shared: BTreeSet<PathBuf>) -> Approved {
+    let probable = if every {
+        Approved::All
+    } else {
+        Approved::Folders(ticked)
+    };
+    if shared.is_empty() {
+        probable
+    } else {
+        Approved::Taking {
+            probable: Box::new(probable),
+            shared,
+        }
+    }
+}
+
 pub fn run(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
     let (mut journal, mut operation) = (None, None);
     let (mut ticked, mut every) = (BTreeSet::new(), false);
+    let mut shared = BTreeSet::new();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--journal" => journal = args.next().map(PathBuf::from),
             "--operation" => operation = args.next(),
+            "--take-shared-name" => shared.extend(args.next().map(PathBuf::from)),
             "--approve-probable" => ticked.extend(args.next().map(PathBuf::from)),
             "--approve-all-probable" => every = true,
             other => {
@@ -31,12 +50,9 @@ pub fn run(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
     let (Some(journal), Some(operation)) = (journal, operation) else {
         return Err("rename-picture-preview needs --journal <folder> and --operation <id>".into());
     };
-    let approved = if every {
-        Approved::All
-    } else {
-        Approved::Folders(ticked)
-    };
-    let listing = list_pictures_approving(&journal, &operation, &approved);
+    let approved = approval(every, ticked, shared);
+    let started = std::time::Instant::now();
+    let listing = list_pictures_by_size(&journal, &operation, &approved);
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -62,7 +78,7 @@ pub fn run(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
     );
     let _ = writeln!(
         out,
-        "Names claimed by more than one picture: {} identical (one is used), {} different (one is used, the others kept beside it). Names already holding a different picture: {}. Alternatives kept: {}.",
+        "Names claimed by more than one picture: {} of the same size (one is used), {} different (one is used, the others kept beside it). Names already holding a different picture: {}. Alternatives kept: {}.",
         listing.contested_identical,
         listing.contested_different,
         listing.occupied,
@@ -74,31 +90,39 @@ pub fn run(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
         "Preview fingerprint: {}",
         picture_repair::fingerprint_of(&journal, &operation, &listing)?
     );
+    out.push_str(&accounting(&listing.lines));
+    out.push_str(&groups(&listing));
     let _ = writeln!(
         out,
-        "Read {} MB of pictures and manuals.",
+        "Preview took {} seconds; {} MB of content read. Files of the same size are checked by checksum before anything moves.",
+        started.elapsed().as_secs(),
         bytes_read() / 1_000_000
     );
-    out.push_str(&accounting(&listing.lines));
-    out.push_str(&sections(&listing.lines, &listing.probable));
     for line in &listing.lines {
         let action = match line.action {
             Action::Move => "MOVE",
             Action::Copy => "COPY",
-            Action::Reuse => "REUSE (identical file already there)",
+            Action::Reuse => "REUSE (same size there: checked by checksum before anything moves)",
             Action::Conflict => "CONFLICT (different file there: keep both)",
             Action::Retain => "KEEP (another game file still carries this name)",
             Action::Remove => "LEFT (no game file carries this name; the repair keeps it)",
             Action::Duplicate => {
-                "DUPLICATE (identical picture placed; original to recovery storage)"
+                "DUPLICATE (same size placed: checked by checksum, then original to recovery storage)"
             }
             Action::AlternativeCopy => "COPY AS ALTERNATIVE (a different picture has the name)",
             Action::AlternativeMove => "MOVE AS ALTERNATIVE (a different picture has the name)",
-            Action::GiveWay => "GIVE WAY (identical copies made; original to recovery storage)",
+            Action::GiveWay => {
+                "GIVE WAY (copies checked by checksum, then original to recovery storage)"
+            }
         };
         let evidence = match line.evidence {
             Evidence::Proven => "PROVEN",
             Evidence::Inferred => "INFERRED",
+        };
+        let action = if listing.name_shared.contains(&line.from) {
+            format!("NAME SHARED WITH A GAME NOT RENAMED: {action}")
+        } else {
+            action.to_string()
         };
         let _ = match &line.to {
             Some(to) => writeln!(
@@ -124,7 +148,7 @@ fn accounting(lines: &[Line]) -> String {
             Action::Copy => "copy",
             Action::AlternativeMove => "move as alternative",
             Action::AlternativeCopy => "copy as alternative",
-            Action::Reuse => "reuse identical",
+            Action::Reuse => "same size already there",
             Action::Retain => "keep",
             Action::Remove => "left",
             Action::Duplicate => "duplicate",
@@ -155,7 +179,7 @@ fn accounting(lines: &[Line]) -> String {
         let end = [
             ("move", "take a game's name"),
             ("move as alternative", "are kept as alternatives"),
-            ("duplicate", "are identical copies, to recovery storage"),
+            ("duplicate", "are same-size copies, to recovery storage"),
             (
                 "give way",
                 "are copied to each game, then to recovery storage",
@@ -180,11 +204,13 @@ pub fn repair(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
                          (--preview <fingerprint> | --undo)";
     let (mut journal, mut operation, mut preview, mut undo) = (None, None, None, false);
     let (mut ticked, mut every) = (BTreeSet::new(), false);
+    let mut shared = BTreeSet::new();
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--journal" => journal = args.next().map(PathBuf::from),
             "--operation" => operation = args.next(),
+            "--take-shared-name" => shared.extend(args.next().map(PathBuf::from)),
             "--preview" => preview = args.next(),
             "--undo" => undo = true,
             "--approve-probable" => ticked.extend(args.next().map(PathBuf::from)),
@@ -199,11 +225,7 @@ pub fn repair(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
     };
     let report = match (preview, undo) {
         (Some(preview), false) => {
-            let approved = if every {
-                Approved::All
-            } else {
-                Approved::Folders(ticked)
-            };
+            let approved = approval(every, ticked, shared);
             picture_repair::apply(&journal, &operation, &preview, &approved)?
         }
         (None, true) => picture_repair::take_back(&journal, &operation)?,
@@ -219,6 +241,13 @@ pub fn repair(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
         out,
         "Undo takes back the latest repair only; {left} repair(s) are recorded."
     );
+    if report.differed > 0 {
+        let _ = writeln!(
+            out,
+            "{} files had the same size as the one at their name but different content, unlike the preview; both were kept.",
+            report.differed
+        );
+    }
     let _ = writeln!(
         out,
         "{} changes made, {} already done, {} failed, {} conflicts kept both.",
@@ -233,60 +262,98 @@ pub fn repair(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
     Ok(out)
 }
 
-/// Proven, probable, ambiguous and unresolved: files and game associations.
-fn sections(lines: &[Line], probable: &[Line]) -> String {
-    let files = |some: &[&Line]| {
-        some.iter()
-            .map(|line| &line.from)
-            .collect::<BTreeSet<_>>()
-            .len()
-    };
-    let changes = |line: &&Line| {
+const GROUPS: [&str; 6] = [
+    "name shared with another game file that was not renamed",
+    "proven, selected",
+    "probable (file name only), ticked",
+    "probable (file name only), not ticked",
+    "ambiguous, left untouched",
+    "unresolved, left as they are",
+];
+
+/// What happens to a file, the most telling first: a file with several rows is
+/// counted under the first of these it has.
+const ENDS: [(Action, &str); 10] = [
+    (Action::AlternativeMove, "move as alternative"),
+    (Action::Move, "move"),
+    (Action::Duplicate, "duplicate to recovery"),
+    (Action::GiveWay, "copy, then recovery"),
+    (Action::AlternativeCopy, "copy as alternative"),
+    (Action::Copy, "copy"),
+    (Action::Conflict, "conflict"),
+    (Action::Reuse, "already there"),
+    (Action::Retain, "keep"),
+    (Action::Remove, "keep"),
+];
+
+/// Every file once: its group, and what happens to it.
+fn groups(listing: &PictureListing) -> String {
+    let mut rows: BTreeMap<&Path, Vec<&Line>> = BTreeMap::new();
+    for line in &listing.lines {
+        rows.entry(&line.from).or_default().push(line);
+    }
+    let unticked: BTreeSet<&Path> = listing
+        .probable
+        .iter()
+        .map(|line| line.from.as_path())
+        .collect();
+    for line in &listing.probable {
+        rows.entry(&line.from).or_default();
+    }
+    let changes = |line: &&&Line| {
         !matches!(
             line.action,
             Action::Retain | Action::Remove | Action::Conflict
         )
     };
-    let proven: Vec<&Line> = lines
-        .iter()
-        .filter(|line| line.evidence == Evidence::Proven)
-        .filter(changes)
-        .collect();
-    let guessed: Vec<&Line> = lines
-        .iter()
-        .filter(|line| line.evidence == Evidence::Inferred)
-        .filter(changes)
-        .filter(|line| line.action != Action::Reuse)
-        .collect();
-    let ambiguous: Vec<&Line> = lines
-        .iter()
-        .filter(|line| line.action == Action::Conflict && line.evidence == Evidence::Inferred)
-        .collect();
-    let unresolved: Vec<&Line> = lines
-        .iter()
-        .filter(|line| {
-            matches!(line.action, Action::Retain | Action::Remove)
-                || line.action == Action::Conflict && line.evidence == Evidence::Proven
-        })
-        .collect();
-    let unticked: Vec<&Line> = probable.iter().collect();
-    let mut out = String::new();
-    for (name, some) in [
-        ("PROVEN, selected", &proven),
-        ("PROBABLE (file name only), ticked", &guessed),
-        ("PROBABLE (file name only), not ticked", &unticked),
-        ("AMBIGUOUS, left untouched", &ambiguous),
-        ("UNRESOLVED, left as they are", &unresolved),
-    ] {
-        let _ = writeln!(
-            out,
-            "{name}: {} files, {} game associations",
-            files(some),
-            some.len()
-        );
+    let mut table: BTreeMap<(usize, &str), (usize, usize)> = BTreeMap::new();
+    for (from, lines) in &rows {
+        let group = if listing.name_shared.contains(*from) {
+            0
+        } else if lines
+            .iter()
+            .filter(changes)
+            .any(|line| line.evidence == Evidence::Proven)
+        {
+            1
+        } else if lines
+            .iter()
+            .filter(changes)
+            .any(|line| line.action != Action::Reuse)
+        {
+            2
+        } else if unticked.contains(from) {
+            3
+        } else if lines
+            .iter()
+            .any(|line| line.action == Action::Conflict && line.evidence == Evidence::Inferred)
+        {
+            4
+        } else {
+            5
+        };
+        let end = ENDS
+            .iter()
+            .find(|(action, _)| lines.iter().any(|line| line.action == *action))
+            .map_or("not ticked", |(_, words)| words);
+        let found = table.entry((group, end)).or_default();
+        found.0 += 1;
+        found.1 += lines.len().max(1);
+    }
+    let mut out = format!("Each file once ({} files):\n", rows.len());
+    for (number, name) in GROUPS.iter().enumerate() {
+        let here: Vec<_> = table.iter().filter(|((g, _), _)| *g == number).collect();
+        let files: usize = here.iter().map(|(_, (files, _))| files).sum();
+        let _ = writeln!(out, "{name}: {files} files");
+        for ((_, end), (files, associations)) in here {
+            let _ = writeln!(
+                out,
+                "    {end}: {files} files, {associations} game associations"
+            );
+        }
     }
     let mut folders: BTreeMap<&Path, Vec<&Line>> = BTreeMap::new();
-    for line in &unticked {
+    for line in &listing.probable {
         if let Some(folder) = line.to.as_deref().and_then(Path::parent) {
             folders.entry(folder).or_default().push(line);
         }
@@ -294,15 +361,45 @@ fn sections(lines: &[Line], probable: &[Line]) -> String {
     for (folder, some) in folders {
         let _ = writeln!(
             out,
-            "Tick with --approve-probable {}: {} files, {} associations. For example:",
+            "Tick with --approve-probable {}: {} associations. For example:",
             folder.display(),
-            files(&some),
             some.len()
         );
         for line in some.iter().take(3) {
             let to = line.to.as_deref().unwrap_or(folder);
             let _ = writeln!(out, "    {} -> {}", line.from.display(), to.display());
         }
+    }
+    let shared: BTreeSet<&Path> = listing
+        .lines
+        .iter()
+        .filter(|line| listing.name_shared.contains(&line.from))
+        .filter_map(|line| line.to.as_deref().and_then(Path::parent))
+        .collect();
+    for folder in shared {
+        let _ = writeln!(
+            out,
+            "To give the renamed game's picture a shared name instead: --take-shared-name {}",
+            folder.display()
+        );
+    }
+    let proven_left = rows.iter().filter(|(from, lines)| {
+        !listing.name_shared.contains(**from)
+            && lines
+                .iter()
+                .any(|line| line.action == Action::Conflict && line.evidence == Evidence::Proven)
+    });
+    for (from, lines) in proven_left {
+        let held = lines
+            .iter()
+            .find(|line| line.action == Action::Conflict)
+            .and_then(|line| line.to.as_deref());
+        let _ = writeln!(
+            out,
+            "Unresolved: {} stays, because {} holds a picture the records cannot say the owner of.",
+            from.display(),
+            held.map_or_else(|| "its name".to_string(), |to| to.display().to_string())
+        );
     }
     out
 }

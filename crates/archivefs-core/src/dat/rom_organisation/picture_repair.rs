@@ -12,7 +12,7 @@
 //! only read.
 
 use super::picture_listing::{
-    Action, Approved, PictureListing, digest_of, list_pictures_approving,
+    Action, Approved, PictureListing, digest_of, list_pictures_approving, list_pictures_by_size,
 };
 use crate::dat::rename_apply::noclobber::rename_noreplace;
 use serde::{Deserialize, Serialize};
@@ -366,6 +366,9 @@ pub struct RepairReport {
     /// Steps that could not be made, with why. Nothing was overwritten.
     pub failed: Vec<(PathBuf, String)>,
     pub conflicts: Vec<(PathBuf, PathBuf)>,
+    /// Files the preview took as the same by their size that are not; both
+    /// were kept.
+    pub differed: usize,
 }
 
 fn carry_out(plan: &RepairPlan) -> RepairReport {
@@ -536,13 +539,53 @@ pub fn fingerprint(plan: &RepairPlan) -> String {
         .collect()
 }
 
+/// The fingerprint of what a preview showed, without opening a file: what
+/// goes where, and each file's size and change time.
+fn fingerprint_listing(operation: &str, listing: &PictureListing) -> String {
+    use std::os::unix::fs::MetadataExt;
+    let state = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .map(|meta| (meta.len(), meta.ctime(), meta.ctime_nsec()))
+            .ok()
+    };
+    let mut said: Vec<String> = listing
+        .lines
+        .iter()
+        .map(|line| {
+            format!(
+                "{line:?} {:?} {:?}",
+                state(&line.from),
+                line.to.as_deref().and_then(state)
+            )
+        })
+        .collect();
+    said.sort();
+    let mut hash = Sha256::new();
+    hash.update(operation.as_bytes());
+    for one in said {
+        hash.update(one.as_bytes());
+        hash.update([0]);
+    }
+    hash.finalize()
+        .iter()
+        .take(8)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// The fingerprint of what [`apply`] would do now.
 pub fn preview_fingerprint(
     journal_dir: &Path,
     operation: &str,
     approved: &Approved,
 ) -> Result<String, String> {
-    Ok(fingerprint(&next_plan(journal_dir, operation, approved)?))
+    match saved_plan(journal_dir, operation)? {
+        Some(plan) if !plan.finished => Ok(fingerprint(&plan)),
+        _ => {
+            let listing = list_pictures_by_size(journal_dir, operation, approved);
+            Ok(fingerprint_listing(operation, &listing))
+        }
+    }
 }
 
 /// [`preview_fingerprint`] from a listing already made: one look, not two.
@@ -551,10 +594,29 @@ pub fn fingerprint_of(
     operation: &str,
     listing: &PictureListing,
 ) -> Result<String, String> {
-    Ok(fingerprint(&match saved_plan(journal_dir, operation)? {
-        Some(plan) if !plan.finished => plan,
-        _ => steps_of(operation, listing),
-    }))
+    Ok(match saved_plan(journal_dir, operation)? {
+        Some(plan) if !plan.finished => fingerprint(&plan),
+        _ => fingerprint_listing(operation, listing),
+    })
+}
+
+/// How many files the preview took as the same by their size that the
+/// repair, reading them, does not.
+fn differing(journal_dir: &Path, operation: &str, approved: &Approved) -> Result<usize, String> {
+    if saved_plan(journal_dir, operation)?.is_some_and(|plan| !plan.finished) {
+        return Ok(0);
+    }
+    let same = |listing: PictureListing| {
+        listing
+            .lines
+            .into_iter()
+            .filter(|line| matches!(line.action, Action::Reuse | Action::Duplicate))
+            .map(|line| (line.from, line.to))
+            .collect::<BTreeSet<_>>()
+    };
+    let shown = same(list_pictures_by_size(journal_dir, operation, approved));
+    let read = same(list_pictures_approving(journal_dir, operation, approved));
+    Ok(shown.difference(&read).count())
 }
 
 /// Whether anything that reads or writes these files is open.
@@ -588,7 +650,10 @@ pub fn apply(
                 .to_string(),
         );
     }
-    repair(journal_dir, operation, approved)
+    let differed = differing(journal_dir, operation, approved)?;
+    let mut report = repair(journal_dir, operation, approved)?;
+    report.differed = differed;
+    Ok(report)
 }
 
 /// [`undo`] as a person runs it.

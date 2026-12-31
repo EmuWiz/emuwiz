@@ -66,6 +66,12 @@ pub enum Approved {
     All,
     /// Those going into these picture folders.
     Folders(BTreeSet<PathBuf>),
+    /// As `probable`, and in these picture folders a renamed game's picture
+    /// takes a name it shares with a game file that was not renamed.
+    Taking {
+        probable: Box<Approved>,
+        shared: BTreeSet<PathBuf>,
+    },
 }
 
 impl Approved {
@@ -120,6 +126,9 @@ pub struct PictureListing {
     pub(super) refused_moves: BTreeSet<(PathBuf, PathBuf)>,
     /// Probable matches, by file name only, that are not ticked.
     pub probable: Vec<Line>,
+    /// Pictures whose name a game file outside the rename also has, and
+    /// which a different picture holds.
+    pub name_shared: BTreeSet<PathBuf>,
     /// Games for which no picture could be found.
     pub without_picture: usize,
 }
@@ -133,6 +142,20 @@ fn stem(path: &Path) -> Option<OsString> {
 #[must_use]
 pub fn list_pictures(journal_dir: &Path, operation: &str) -> PictureListing {
     list_pictures_approving(journal_dir, operation, &Approved::All)
+}
+
+/// [`list_pictures_approving`] for looking: no file is opened, and files of
+/// the same size are taken as the same until a repair checks them.
+#[must_use]
+pub fn list_pictures_by_size(
+    journal_dir: &Path,
+    operation: &str,
+    approved: &Approved,
+) -> PictureListing {
+    BY_SIZE.with(|by_size| by_size.set(true));
+    let listing = list_pictures_approving(journal_dir, operation, approved);
+    BY_SIZE.with(|by_size| by_size.set(false));
+    listing
 }
 
 /// [`list_pictures`], holding back the file-name matches nobody ticked.
@@ -185,6 +208,8 @@ pub fn list_pictures_approving(
         .filter_map(|(from, _)| from.parent().map(Path::to_path_buf))
         .collect();
     let finals: BTreeSet<&PathBuf> = net.values().collect();
+    let mut unrenamed: BTreeSet<(PathBuf, OsString)> = BTreeSet::new();
+    let mut shared_wants: BTreeSet<PathBuf> = BTreeSet::new();
     for folder in &folders {
         for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
             let path = entry.path();
@@ -194,6 +219,9 @@ pub fn list_pictures_approving(
                 || !entry.file_type().is_ok_and(|kind| kind.is_file())
             {
                 continue;
+            }
+            if let Some(stem) = stem(&path) {
+                unrenamed.insert((folder.clone(), stem));
             }
             if let Some(stem) = stem(&path)
                 && let Some(files) = carried.get_mut(&(Some(folder.clone()), stem))
@@ -327,6 +355,9 @@ pub fn list_pictures_approving(
                             if want == at {
                                 continue;
                             }
+                            if unrenamed.contains(&(folder.to_path_buf(), new_stem.clone())) {
+                                shared_wants.insert(want.clone());
+                            }
                             let action = if std::fs::symlink_metadata(&want).is_err() {
                                 Action::Copy
                             } else if same_bytes(&at, &want) {
@@ -393,6 +424,9 @@ pub fn list_pictures_approving(
                         cursor = number + 1;
                     }
                     let want = named(&media, &new_stem, kind);
+                    if unrenamed.contains(&(folder.to_path_buf(), new_stem.clone())) {
+                        shared_wants.insert(want.clone());
+                    }
                     if now == want {
                         out.in_place += 1;
                     } else if std::fs::symlink_metadata(&now).is_ok() {
@@ -473,10 +507,87 @@ pub fn list_pictures_approving(
                 .map(|line| line.from.clone()),
         )
         .collect();
-    let settled: BTreeSet<PathBuf> = own.union(&leaving).cloned().collect();
+    share_names(&mut out, &shared_wants, &leaving, approved);
+    let settled: BTreeSet<PathBuf> = own.union(&leaving).chain(&shared_wants).cloned().collect();
     keep_both(&mut out, &settled, &displaced);
     retire_parked(&mut out);
     out
+}
+
+/// A name a renamed game shares with a game file that was not renamed can
+/// show one picture only. The one there stays and the renamed game's is kept
+/// beside it, unless the person chose for its folder that the renamed game's
+/// takes the name and the one there is kept beside it.
+fn share_names(
+    out: &mut PictureListing,
+    shared_wants: &BTreeSet<PathBuf>,
+    leaving: &BTreeSet<PathBuf>,
+    approved: &Approved,
+) {
+    let mut held: Vec<(usize, PathBuf, PathBuf)> = Vec::new();
+    for (number, line) in out.lines.iter().enumerate() {
+        let (Action::Conflict, Some(to), Evidence::Proven) = (line.action, &line.to, line.evidence)
+        else {
+            continue;
+        };
+        if shared_wants.contains(to)
+            && !leaving.contains(to)
+            && std::fs::symlink_metadata(to).is_ok()
+        {
+            held.push((number, line.from.clone(), to.clone()));
+        }
+    }
+    let Approved::Taking { shared, .. } = approved else {
+        out.name_shared = held.into_iter().map(|(_, from, _)| from).collect();
+        return;
+    };
+    let mut taken = BTreeSet::new();
+    for (number, from, to) in held {
+        out.name_shared.insert(from.clone());
+        // Only a move can follow the other picture out of the way.
+        if !to.parent().is_some_and(|folder| shared.contains(folder))
+            || !out.refused_moves.contains(&(from.clone(), to.clone()))
+            || taken.contains(&to)
+        {
+            continue;
+        }
+        let Some(beside) = (1..100).find_map(|number| {
+            alternative(&to, number).filter(|at| std::fs::symlink_metadata(at).is_err())
+        }) else {
+            continue;
+        };
+        taken.insert(to.clone());
+        out.lines[number].action = Action::Move;
+        let aside = Line {
+            action: Action::AlternativeMove,
+            from: to.clone(),
+            to: Some(beside.clone()),
+            evidence: Evidence::Proven,
+        };
+        match out
+            .lines
+            .iter()
+            .position(|line| line.action == Action::Retain && line.from == to)
+        {
+            Some(kept) => out.lines[kept] = aside,
+            None => out.lines.push(aside),
+        }
+        out.moves.push((to.clone(), beside.clone()));
+        out.moves.push((from, to.clone()));
+        out.alternatives.push((to, beside));
+    }
+}
+
+/// The `number`th alternative name beside `to`.
+fn alternative(to: &Path, number: u32) -> Option<PathBuf> {
+    let mut name = stem(to)?;
+    name.push(match number {
+        1 => " (alternative)".to_string(),
+        n => format!(" (alternative {n})"),
+    });
+    name.push(".");
+    name.push(to.extension()?);
+    Some(to.with_file_name(name))
 }
 
 /// A shared picture under a temporary name belongs to no game by that name:
@@ -544,6 +655,10 @@ fn displace(
 /// Takes the unticked file-name matches out of what will be done. One whose
 /// name holds a different picture is not probable but ambiguous.
 fn hold_probable(out: &mut PictureListing, given_up: &mut BTreeSet<PathBuf>, approved: &Approved) {
+    let approved = match approved {
+        Approved::Taking { probable, .. } => probable.as_ref(),
+        other => other,
+    };
     let Approved::Folders(ticked) = approved else {
         return;
     };
@@ -607,19 +722,10 @@ fn keep_both(out: &mut PictureListing, own: &BTreeSet<PathBuf>, displaced: &BTre
                 continue;
             }
         }
-        let (Some(stem), Some(kind)) = (stem(&to), to.extension()) else {
-            continue;
-        };
         for number in 1..100 {
-            let marker = match number {
-                1 => " (alternative)".to_string(),
-                n => format!(" (alternative {n})"),
+            let Some(beside) = alternative(&to, number) else {
+                break;
             };
-            let mut name = stem.clone();
-            name.push(&marker);
-            name.push(".");
-            name.push(kind);
-            let beside = to.with_file_name(name);
             let there = std::fs::symlink_metadata(&beside).is_ok();
             let holder = planned.get(&beside).or(there.then_some(&beside));
             let held = match holder {
@@ -741,6 +847,10 @@ fn written_before(path: &Path, unix_seconds: u64) -> bool {
         .is_some_and(|since| since.as_secs() < unix_seconds)
 }
 
+thread_local! {
+    static BY_SIZE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 type Seen = (PathBuf, u64, Option<std::time::SystemTime>);
 
 thread_local! {
@@ -775,11 +885,12 @@ pub(super) fn digest_of(path: &Path) -> Option<String> {
 }
 
 /// Whether two files hold the same bytes (read only). Different sizes settle
-/// it without reading either.
+/// it without reading either; when only looking, equal sizes do too.
 fn same_bytes(a: &Path, b: &Path) -> bool {
     match (std::fs::metadata(a), std::fs::metadata(b)) {
         (Ok(x), Ok(y)) if x.len() == y.len() => {
-            digest_of(a).is_some_and(|one| digest_of(b) == Some(one))
+            BY_SIZE.with(std::cell::Cell::get)
+                || digest_of(a).is_some_and(|one| digest_of(b) == Some(one))
         }
         _ => false,
     }
@@ -940,5 +1051,55 @@ mod displace_tests {
                 .iter()
                 .all(|at| at != Path::new("one"))
         );
+    }
+}
+
+#[cfg(test)]
+mod shared_name_tests {
+    use super::*;
+
+    #[test]
+    fn a_shared_name_keeps_its_picture_unless_its_folder_is_ticked() {
+        let temp = tempfile::tempdir().expect("temp");
+        let (stranded, held) = (temp.path().join("s.png"), temp.path().join("a.png"));
+        std::fs::write(&stranded, "one!").expect("write");
+        std::fs::write(&held, "two!").expect("write");
+        let mut out = PictureListing::default();
+        out.lines.push(Line {
+            action: Action::Conflict,
+            from: stranded.clone(),
+            to: Some(held.clone()),
+            evidence: Evidence::Proven,
+        });
+        out.refused_moves.insert((stranded.clone(), held.clone()));
+        let wants = [held.clone()].into();
+
+        let mut left = out.clone();
+        share_names(&mut left, &wants, &BTreeSet::new(), &Approved::none());
+        assert_eq!(left.name_shared, [stranded.clone()].into());
+        keep_both(&mut left, &wants, &BTreeSet::new());
+        assert_eq!(left.lines[0].action, Action::AlternativeMove);
+
+        let taking = Approved::Taking {
+            probable: Box::new(Approved::none()),
+            shared: [temp.path().to_path_buf()].into(),
+        };
+        share_names(&mut out, &wants, &BTreeSet::new(), &taking);
+        let beside = temp.path().join("a (alternative).png");
+        assert_eq!(out.moves, [(held.clone(), beside), (stranded, held)]);
+    }
+
+    #[test]
+    fn looking_opens_no_file_and_a_repair_tells_equal_sizes_apart() {
+        let temp = tempfile::tempdir().expect("temp");
+        let (one, two) = (temp.path().join("1"), temp.path().join("2"));
+        std::fs::write(&one, "one!").expect("write");
+        std::fs::write(&two, "two!").expect("write");
+        let before = bytes_read();
+        BY_SIZE.with(|by_size| by_size.set(true));
+        assert!(same_bytes(&one, &two));
+        BY_SIZE.with(|by_size| by_size.set(false));
+        assert_eq!(bytes_read(), before);
+        assert!(!same_bytes(&one, &two));
     }
 }
