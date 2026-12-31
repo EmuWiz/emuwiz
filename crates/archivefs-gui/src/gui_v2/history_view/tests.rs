@@ -1773,7 +1773,7 @@ fn the_newest_change_stands_on_top_whatever_its_kind() {
                 TransactionState::Applied,
                 renames(1, EntryState::Applied),
             );
-            one.created_at_unix += n;
+            one.entries[0].applied_at_unix = Some(1_700_000_000 + n);
             one
         })
         .collect();
@@ -1812,7 +1812,7 @@ fn an_entry_asked_for_is_in_the_list_whatever_was_filtered() {
                 TransactionState::Applied,
                 renames(1, EntryState::Applied),
             );
-            one.created_at_unix += n;
+            one.entries[0].applied_at_unix = Some(1_700_000_000 + n);
             one
         })
         .collect();
