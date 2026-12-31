@@ -34,6 +34,7 @@
 pub mod bulk_request;
 pub mod disc_set_rename;
 pub mod disc_sets;
+pub mod follow_overview;
 pub mod follow_settled;
 pub mod follow_waiting;
 mod game_groups;
