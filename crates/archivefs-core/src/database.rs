@@ -13763,6 +13763,15 @@ fn scan_and_persist_folders_transaction(
                 }
             }
         }
+        // A mounted pack under a ScummVM folder (Ratarmount of zips): games
+        // inside it were found by ScummVM above; any other file in it is part
+        // of the pack and is never catalogued as a game of its own.
+        if scummvm_report.detector_available {
+            archives.retain(|archive| {
+                archive.identity.platform.as_deref() == Some("ScummVM")
+                    || !crate::scummvm_detection::is_inside_mounted_pack_on_disk(&archive.path)
+            });
+        }
         let before_support_filter = archives.len();
         archives.retain(|archive| {
             let Some(kind) =

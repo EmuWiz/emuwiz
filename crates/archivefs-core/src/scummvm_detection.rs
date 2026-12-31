@@ -1549,6 +1549,39 @@ pub fn discovery_roots(source: &Path, catalogued: &[PathBuf]) -> Vec<PathBuf> {
     discovery_roots_reporting(source, catalogued, None).0
 }
 
+/// True when `path` lies inside a mounted pack under a ScummVM folder: some
+/// folder between it and the nearest ScummVM-named folder is on another
+/// filesystem (a Ratarmount mount of zips, say). Games inside such a mount are
+/// found by ScummVM itself; any other file in it is part of a pack, never a
+/// game of its own. `device_of` gives a folder's filesystem id.
+pub fn is_inside_mounted_pack(path: &Path, device_of: &dyn Fn(&Path) -> Option<u64>) -> bool {
+    let named = |dir: &Path| {
+        dir.file_name()
+            .and_then(|name| name.to_str())
+            .and_then(crate::folder_platform_alias)
+            == Some("ScummVM")
+    };
+    let mut between: Vec<&Path> = Vec::new();
+    for dir in path.ancestors().skip(1) {
+        if named(dir) {
+            let Some(home) = device_of(dir) else {
+                return false;
+            };
+            return between
+                .iter()
+                .any(|inner| device_of(inner).is_some_and(|device| device != home));
+        }
+        between.push(dir);
+    }
+    false
+}
+
+/// [`is_inside_mounted_pack`] on the real filesystem.
+pub fn is_inside_mounted_pack_on_disk(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    is_inside_mounted_pack(path, &|dir| fs::metadata(dir).ok().map(|m| m.dev()))
+}
+
 /// As [`discovery_roots`], plus a note when the PC/DOS nomination stopped at
 /// one of its bounds (games past it are not searched this scan).
 pub fn discovery_roots_reporting(
@@ -2011,6 +2044,27 @@ mod tests {
             discovery_roots(&library, &[]),
             vec![library.join("dos/Monkey Island"), library.join("pc/KQ5")]
         );
+    }
+
+    #[test]
+    fn files_inside_a_mounted_pack_are_not_games_of_their_own() {
+        let device = |dir: &Path| -> Option<u64> {
+            Some(if dir.starts_with("/lib/scummvm/ratarmount") {
+                7
+            } else {
+                1
+            })
+        };
+        let inside = Path::new("/lib/scummvm/ratarmount/pack.zip/MORT.IMG");
+        assert!(is_inside_mounted_pack(inside, &device));
+        let deeper = Path::new("/lib/scummvm/ratarmount/pack.zip/data/a.dsk");
+        assert!(is_inside_mounted_pack(deeper, &device));
+        let ordinary = Path::new("/lib/scummvm/kyra1/extras/a.zip");
+        assert!(!is_inside_mounted_pack(ordinary, &device));
+        let elsewhere = Path::new("/lib/dos/x/a.zip");
+        assert!(!is_inside_mounted_pack(elsewhere, &device));
+        let unknown = |_: &Path| -> Option<u64> { None };
+        assert!(!is_inside_mounted_pack(inside, &unknown));
     }
 
     #[test]
