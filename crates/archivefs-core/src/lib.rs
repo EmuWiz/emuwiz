@@ -416,6 +416,7 @@ pub use library_views::{
 /// DAT catalogues and Hasheous later.
 pub mod identity_source;
 pub mod loose_cartridge;
+mod package_listing;
 /// Explicit, user-approved descriptive metadata enrichment. This is kept
 /// separate from identity/platform evidence by construction.
 pub mod screenscraper_enrichment;
@@ -5824,6 +5825,12 @@ pub(crate) fn archive_kind_in_root(path: &Path, source_root: &Path) -> Option<Ar
     }
     if let Some(kind) = archive_kind(path) {
         return Some(kind);
+    }
+    // A raw dump under a folder that names a system EmuWiz can only name from
+    // the folder: listed as that system, not verified, from the folder name
+    // alone (see `package_listing`). Never a content guess.
+    if package_listing::lists(path, source_root) {
+        return Some(ArchiveKind::DirectGameImage);
     }
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     // A `.bin` directly in a folder naming a cartridge system with raw `.bin`

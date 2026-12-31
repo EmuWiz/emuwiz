@@ -1,0 +1,110 @@
+//! Loose files under a folder named for a system EmuWiz can only name.
+//!
+//! Some systems are recognised from their folder name alone (the platform
+//! registry holds no signature, extension or emulator route for them). A file
+//! a person keeps in such a folder is still theirs, so it is LISTED: as
+//! "<System>, not verified", taken from the folder's name and nothing else. It
+//! is never identified from its bytes, never offered Play, and never given a
+//! system by a content guess.
+//!
+//! Name-only and bounded: one table lookup per file, no file is read, nothing
+//! is written. Only the extensions below are listed, so a folder of data files
+//! (textures, text, pictures, audio) is not turned into game rows.
+
+use std::path::Path;
+
+/// System id (as in the platform registry) and the file endings listed under a
+/// folder that names it. Kept short on purpose: raw cartridge, disk and
+/// package dumps the owner's collection really holds there.
+const LISTED: &[(&str, &[&str])] = &[
+    ("Channel F", &["bin"]),
+    ("CreatiVision", &["bin", "rom"]),
+    ("Famicom Disk System", &["qd"]),
+    ("Game Pocket Computer", &["bin"]),
+    ("Game.com", &["tgc"]),
+    ("Leapster", &["bin"]),
+    ("Mega Duck", &["bin"]),
+    ("NUON", &["cd"]),
+    ("Pasopia", &["bin"]),
+    ("Project EGG", &["bin"]),
+    ("RCA Studio II", &["bin"]),
+    ("SC-3000", &["sc", "sf"]),
+    ("SG-1000", &["sg"]),
+    ("Sanyo MBC-550", &["raw"]),
+    ("TI-99/4A", &["a2r"]),
+    ("Telenova Compis", &["raw"]),
+    ("V.Smile", &["bin"]),
+    ("Videopac G7400", &["bin"]),
+    ("Visicom", &["rom"]),
+    ("Yamaha Copera", &["bin", "md"]),
+];
+
+/// The file endings listed under a folder that names `platform`.
+pub(crate) fn endings_for(platform: &str) -> &'static [&'static str] {
+    LISTED
+        .iter()
+        .find(|(id, _)| *id == platform)
+        .map_or(&[], |(_, endings)| *endings)
+}
+
+/// Whether the nearest folder above `path` (inside `source_root`) names a
+/// system listed here and `path` ends in one of that system's endings.
+pub(crate) fn lists(path: &Path, source_root: &Path) -> bool {
+    let Some(ending) = path.extension().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    let ending = ending.to_ascii_lowercase();
+    crate::detect_platform_from_folder_alias_with_match(path, source_root)
+        .is_some_and(|(platform, _)| endings_for(platform).contains(&ending.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::{PLATFORMS, platform_by_id};
+
+    #[test]
+    fn every_listed_system_is_a_registry_system_with_no_emulator_route() {
+        for (id, endings) in LISTED {
+            let platform = platform_by_id(id).unwrap_or_else(|| panic!("{id} is not registered"));
+            assert!(platform.preferred_emulator.is_none(), "{id}");
+            assert!(!endings.is_empty(), "{id}");
+            assert!(
+                endings
+                    .iter()
+                    .all(|ending| ending.chars().all(|c| c.is_ascii_lowercase())),
+                "{id} endings are lower case, no dot"
+            );
+            assert!(PLATFORMS.iter().any(|p| p.id == *id));
+        }
+        let mut ids: Vec<&str> = LISTED.iter().map(|(id, _)| *id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), LISTED.len(), "a system is listed twice");
+    }
+
+    #[test]
+    fn a_file_is_listed_only_for_its_systems_own_endings() {
+        let root = Path::new("/lib");
+        assert!(lists(Path::new("/lib/project-egg/Pkg.bin"), root));
+        assert!(lists(Path::new("/lib/project-egg/deep/er/Pkg.BIN"), root));
+        assert!(lists(Path::new("/lib/sg1000/Game.sg"), root));
+        assert!(lists(Path::new("/lib/yamaha-copera/Game.md"), root));
+        assert!(lists(Path::new("/lib/Sega SG-1000/Game.sg"), root));
+        // A data file in a data folder is not a game.
+        assert!(!lists(Path::new("/lib/zeebo/art/Texture.dds"), root));
+        assert!(!lists(Path::new("/lib/gizmondo/readme.txt"), root));
+        // Audio in a tape-computer folder is not a game either.
+        assert!(!lists(Path::new("/lib/x1/Tape.wav"), root));
+        // Another system's ending is not listed under this system.
+        assert!(!lists(Path::new("/lib/sg1000/Game.bin"), root));
+        // No folder, or a folder that names nothing: not listed here.
+        assert!(!lists(Path::new("/lib/Pkg.bin"), root));
+        assert!(!lists(Path::new("/lib/unsorted/Pkg.bin"), root));
+        // Nothing above the source root takes part.
+        assert!(!lists(
+            Path::new("/project-egg/lib/Pkg.bin"),
+            Path::new("/project-egg/lib")
+        ));
+    }
+}
