@@ -142,6 +142,10 @@ pub fn plan_access(mode: DiscPlayMode, ratarmount_installed: bool) -> AccessPlan
 /// Makes the disc openable by the chosen method, falling back from Mount to
 /// unpacking (with the reason) when the mount cannot be made. `note` is told
 /// any reason a method other than the chosen one was used.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one call per play, each argument a distinct callback or setting"
+)]
 pub fn stage_disc_archive_with(
     archive: &Path,
     folder: &Path,
