@@ -347,21 +347,9 @@ pub fn from_folder_names(
         else {
             continue;
         };
-        let open = match &game.current {
-            None => true,
-            Some((current, source)) => {
-                source == crate::unsystemed_folders::GUESS_SOURCE
-                    || (source == "folder_alias" && *current != platform)
-                    // An earlier extension or header guess (a Mega Drive label
-                    // from a `SEGA` header, N64 for an Aleck 64 `.z64`) under a
-                    // folder that names a system the registry holds by name
-                    // alone. Verified, confirmed and chosen systems never
-                    // match: only this detector source.
-                    || (source == "registry_detector"
-                        && *current != platform
-                        && crate::package_listing::is_name_only(&platform))
-            }
-        };
+        // One rule for what a folder name may change, shared with the write.
+        let open =
+            crate::database::confirmed_folders::folder_name_may_set(&game.current, &platform);
         if open {
             found.push((game.archive_id, platform.to_string()));
         }

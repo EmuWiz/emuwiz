@@ -562,12 +562,20 @@ pub(crate) fn format_fits(direct: bool, path: &Path, platform: &str) -> bool {
 /// No system, a path guess, or an earlier folder-name system the name now
 /// corrects (the alias list moved a system, as Apple IIGS left Apple II).
 /// Anything stronger stays.
-fn folder_name_may_set(previous: &Option<(String, String)>, platform: &str) -> bool {
+///
+/// One more case: an earlier extension or header GUESS (`registry_detector`: a
+/// Mega Drive label from a `SEGA` header, N64 for an Aleck 64 `.z64`) under a
+/// folder that names a system the registry holds by name alone. Verified,
+/// confirmed and chosen systems never match: only that detector source.
+pub(crate) fn folder_name_may_set(previous: &Option<(String, String)>, platform: &str) -> bool {
     match previous {
         None => true,
         Some((current, source)) => {
             source == crate::unsystemed_folders::GUESS_SOURCE
                 || (source == "folder_alias" && current != platform)
+                || (source == "registry_detector"
+                    && current != platform
+                    && crate::package_listing::is_name_only(platform))
         }
     }
 }
