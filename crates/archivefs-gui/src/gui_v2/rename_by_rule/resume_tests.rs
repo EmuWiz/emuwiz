@@ -638,7 +638,9 @@ fn the_card_offers_each_button_when_it_applies() {
         "the card offers no Resume: {shown:?}"
     );
     assert!(
-        shown.iter().any(|t| t.contains("can then be applied again")),
+        shown
+            .iter()
+            .any(|t| t.contains("can then be applied again")),
         "{shown:?}"
     );
     assert!(
