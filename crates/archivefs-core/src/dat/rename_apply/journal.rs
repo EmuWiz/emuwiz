@@ -774,8 +774,19 @@ pub mod display_read {
     /// [`KEEP`]. Only real answers are kept: a folder that did not answer is
     /// asked again next time. Display only, like every answer here: every
     /// path that writes looks afresh outside a display read.
-    static KEPT: std::sync::Mutex<Option<(u64, HashMap<PathBuf, (Kept, std::time::Instant)>)>> =
+    static KEPT: std::sync::Mutex<Option<(u64, HashMap<Key, (Kept, std::time::Instant)>)>> =
         std::sync::Mutex::new(None);
+    /// A kept answer's key: the folder; under test also the thread, so tests
+    /// running side by side (each writing journals, which forgets) never
+    /// see or clear each other's answers.
+    type Key = (Option<std::thread::ThreadId>, PathBuf);
+    fn key(path: &Path) -> Key {
+        #[cfg(test)]
+        let thread = Some(std::thread::current().id());
+        #[cfg(not(test))]
+        let thread = None;
+        (thread, path.to_path_buf())
+    }
     type Kept = Result<PathBuf, std::io::ErrorKind>;
 
     /// How long a kept folder answer is used.
@@ -799,7 +810,7 @@ pub mod display_read {
             return None;
         }
         answers
-            .get(path)
+            .get(&key(path))
             .filter(|(_, at)| at.elapsed() < KEEP)
             .map(|(answer, _)| answer.clone())
     }
@@ -812,19 +823,24 @@ pub mod display_read {
             *kept = Some((mounts, HashMap::new()));
         }
         if let Some((_, answers)) = kept.as_mut() {
-            answers.insert(
-                path.to_path_buf(),
-                (answer.clone(), std::time::Instant::now()),
-            );
+            answers.insert(key(path), (answer.clone(), std::time::Instant::now()));
         }
     }
 
     /// Forgets every kept folder answer (after EmuWiz itself moved or
     /// renamed folders, say): the next display read looks again.
     pub fn forget_kept() {
-        *KEPT
+        let mut kept = KEPT
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cfg!(test) {
+            let mine = key(Path::new("")).0;
+            if let Some((_, answers)) = kept.as_mut() {
+                answers.retain(|(thread, _), _| *thread != mine);
+            }
+        } else {
+            *kept = None;
+        }
     }
 
     thread_local! {
