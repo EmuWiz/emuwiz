@@ -469,7 +469,7 @@ pub enum Stage {
 
 /// Where a run of rings is, told before each stage of each step.
 #[derive(Debug, Clone, Copy)]
-pub struct Progress {
+pub struct Progress<'a> {
     pub stage: Stage,
     /// The step under way (1-based) and the steps in all.
     pub step: usize,
@@ -480,6 +480,8 @@ pub struct Progress {
     /// Games that already have their final names.
     pub games_done: usize,
     pub games_total: usize,
+    /// The games this step works on, by the names they had before the run.
+    pub games: &'a [PathBuf],
 }
 
 /// What a run tells its caller as it goes.
@@ -490,7 +492,7 @@ pub struct Hooks<'a> {
     /// Told each journal's id as soon as its batch is made.
     pub after_batch: &'a mut dyn FnMut(&str),
     /// Told the stage of each step (see [`Progress`]).
-    pub progress: &'a mut dyn FnMut(&Progress),
+    pub progress: &'a mut dyn FnMut(&Progress<'_>),
 }
 
 /// One rename of a run: which ring it is a step of.
@@ -708,6 +710,11 @@ fn apply_rings_in_operation(
             .take_while(|(later, _)| later == block)
             .count()
             + number;
+        let in_step: BTreeSet<usize> = batch.iter().map(|hop| hop.ring).collect();
+        let games: Vec<PathBuf> = in_step
+            .iter()
+            .flat_map(|ring| rings[*ring].iter().map(|(from, _)| from.clone()))
+            .collect();
         let mut say = |stage, games_done| {
             progress(&Progress {
                 stage,
@@ -716,6 +723,7 @@ fn apply_rings_in_operation(
                 block_end,
                 games_done,
                 games_total,
+                games: &games,
             });
         };
         let before = games_done;

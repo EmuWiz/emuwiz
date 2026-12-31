@@ -372,6 +372,7 @@ fn apply_swaps(
                 control.step.store(now.step, Relaxed);
                 control.block_end.store(now.block_end, Relaxed);
                 control.renamed_now.store(now.games_done, Relaxed);
+                control.set_at_work(now.games);
                 control.phase.store(
                     match now.stage {
                         Stage::Preparing => 1,
@@ -385,6 +386,7 @@ fn apply_swaps(
         },
     );
     control.phase.store(0, std::sync::atomic::Ordering::Relaxed);
+    control.set_at_work(&[]);
     if !applied.net_moves.is_empty() {
         let ids: Vec<&str> = applied.ids.iter().map(String::as_str).collect();
         let home = (!cfg!(test)).then(follow::home_folder).flatten();
@@ -499,6 +501,7 @@ fn apply_parts(
             }
             continue;
         }
+        control.set_at_work(&[batch[0].source.clone()]);
         // 7z and RAR archives keep their file names: named, never
         // counted as renamed, and the rest of the batch goes on.
         let (kept, batch): (Vec<_>, Vec<_>) = batch.iter().partition(|preview| {
@@ -564,6 +567,7 @@ fn apply_parts(
         let sources: std::collections::HashSet<std::path::PathBuf> =
             batch.iter().map(|preview| preview.source.clone()).collect();
         let live = control.renamed_now.clone();
+        let at_work = control.at_work.clone();
         let before = renamed_before;
         let watch: archivefs_core::dat::rename_apply::gate_pause::RecordTold =
             std::sync::Arc::new(move |record| {
@@ -576,6 +580,15 @@ fn apply_parts(
                     })
                     .count();
                 live.store(before + now, std::sync::atomic::Ordering::Relaxed);
+                // The next game that has not got its new name yet; with none
+                // left, the last one stays named while its part is finished.
+                let next = record.entries.iter().find(|entry| {
+                    entry.state != archivefs_core::dat::rename_apply::EntryState::Applied
+                        && sources.contains(&entry.source_path)
+                });
+                if let (Some(next), Ok(mut at_work)) = (next, at_work.lock()) {
+                    *at_work = vec![next.source_path.clone()];
+                }
             });
         let detailed =
             archivefs_core::dat::rename_apply::gate_pause::watching_records(watch, || {
@@ -2338,7 +2351,11 @@ impl App {
         if let (Some((done, total)), Some(id)) =
             (self.rename_rule.apply_progress(), self.rename_rule.activity)
         {
-            let progress = super::activity::JobProgress::new("Renaming games", "games")
+            let doing = self.rename_rule.systems_at_work().map_or_else(
+                || "Renaming games".into(),
+                |now| format!("Renaming games: {now}"),
+            );
+            let progress = super::activity::JobProgress::new(doing, "games")
                 .with_total(total as u64)
                 .at(done as u64);
             self.activity.update_progress(id, progress);
@@ -2929,6 +2946,7 @@ impl super::App {
     }
 }
 
+mod by_system;
 mod catalogue_route;
 mod check_games;
 mod frame_memo;

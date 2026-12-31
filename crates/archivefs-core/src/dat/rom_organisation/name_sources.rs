@@ -382,6 +382,9 @@ pub struct PreviewControl {
     /// While an Apply runs: games that already have their new names, the
     /// part under way included (told at each record checkpoint).
     pub renamed_now: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// While an Apply runs: the games being renamed at this moment, by the
+    /// names they had, so the page can say which system it is on.
+    pub at_work: std::sync::Arc<std::sync::Mutex<Vec<std::path::PathBuf>>>,
     /// While games that trade names are renamed: what is being done, 0 when
     /// nothing of that kind (1 preparing, 2 moving to temporary names, 3 giving
     /// the final names, 4 updating the library and lists).
@@ -420,6 +423,14 @@ pub struct RenameProgress {
 }
 
 impl PreviewControl {
+    /// Says which games are being renamed now; none when that part is over.
+    pub fn set_at_work(&self, games: &[std::path::PathBuf]) {
+        if let Ok(mut now) = self.at_work.lock() {
+            now.clear();
+            now.extend_from_slice(games);
+        }
+    }
+
     /// The progress of the games that trade names, read now. `games_total`
     /// is the games of the Apply.
     #[must_use]

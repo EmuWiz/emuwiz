@@ -335,6 +335,13 @@ fn progress_and_result(
             })
             .size(page_kit::BODY),
         );
+        if let Some(now) = state.systems_at_work() {
+            ui.label(
+                egui::RichText::new(format!("Now renaming: {now}"))
+                    .size(page_kit::BODY)
+                    .strong(),
+            );
+        }
         if let Some(words) = state.swap_phase_words() {
             ui.label(egui::RichText::new(words).size(page_kit::BODY));
         }
@@ -795,6 +802,7 @@ fn confirm_rename(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions:
         ui.label(
             "Their saves, artwork, manuals and lists follow the new names. You can Undo afterwards.",
         );
+        super::by_system::show(ui, state);
         let (label, may_rename) = permissions::show_check(ui, state, &files);
         let may_rename = may_rename && !state.library_loading;
         let refresh = permissions::show_romm_age(
