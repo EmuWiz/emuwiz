@@ -997,6 +997,11 @@ pub(super) fn verify_applied_containment(
     // Applied is historical evidence, never proof of current containment.
     // Reject demonstrably redirected paths on reload; absence is handled by
     // existing identity/recovery checks rather than inventing a new location.
+    // Each folder is asked once for this journal (the scan root and most
+    // parents are shared by every entry): as fresh as asking per entry, but
+    // a large journal no longer resolves the same folders thousands of
+    // times (DA VINCI's strace: about 200,000 readlinks a minute).
+    let mut asked = std::collections::HashMap::new();
     for entry in &transaction.entries {
         if entry.state == super::model::EntryState::Applied
             && entry.operation == super::model::TransactionOperation::RenameMove
@@ -1012,7 +1017,11 @@ pub(super) fn verify_applied_containment(
                 if !path.is_absolute() {
                     continue;
                 }
-                match display_read::canonical(path) {
+                let answer = asked
+                    .entry(path)
+                    .or_insert_with(|| display_read::canonical(path))
+                    .clone();
+                match answer {
                     Some(Ok(real)) if real != path => {
                         return Err(ArchiveFsError::Config(format!(
                             "journal records historical Applied but {} is redirected; current containment is unverified; preserve journal and review recovery",
