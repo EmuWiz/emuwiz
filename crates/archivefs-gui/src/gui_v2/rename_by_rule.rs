@@ -2745,7 +2745,13 @@ fn unchanged(row: &RuleRow) -> bool {
 }
 
 fn needs_review(row: &RuleRow) -> bool {
-    row.preview.is_err() && !unchanged(row) && !keeps_name(row)
+    row.preview.is_err() && !unchanged(row) && !keeps_name(row) && !is_extra_copy(row)
+}
+
+/// A file whose wanted name is held by a file with exactly the same bytes:
+/// left as it is, nothing to decide (the previewer proved the bytes).
+pub(super) fn is_extra_copy(row: &RuleRow) -> bool {
+    row.refusal == Some(archivefs_core::dat::rom_organisation::game_rename::RefusalKind::ExtraCopy)
 }
 
 /// The games of a rename list, and apart the paths of those whose file is
