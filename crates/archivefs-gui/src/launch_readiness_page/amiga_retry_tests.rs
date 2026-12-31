@@ -44,6 +44,7 @@ fn state(stage: AmigaWHDLoadStage) -> AmigaWHDLoadLaunchState {
         claim: None,
         offer: None,
         tracked: Some(("/disposable/game.lha".into(), "fsuae".into(), stage)),
+        stop: Default::default(),
     }
 }
 
