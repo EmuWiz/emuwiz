@@ -118,7 +118,16 @@ fn core_name(path: &Path) -> Option<String> {
 
 /// Adds the core, the version and the exact build to `launch`, as far as they
 /// can be told. Reads the program and core files: for a worker only.
-pub fn describe(launch: &mut SessionLaunch, process: &StartedProcess, flatpak_id: Option<&str>) {
+///
+/// The files are read after the start at `started_unix`. One that changed at
+/// or after it may not be the one that runs, and then nothing is said about
+/// the build: a wrong one on record is worse than none.
+pub fn describe(
+    launch: &mut SessionLaunch,
+    process: &StartedProcess,
+    flatpak_id: Option<&str>,
+    started_unix: Option<i64>,
+) {
     let is_retroarch = launch.emulator == "RetroArch";
     let core = is_retroarch.then(|| core_of(process)).flatten();
     launch.core = core.as_deref().and_then(core_name);
@@ -133,10 +142,15 @@ pub fn describe(launch: &mut SessionLaunch, process: &StartedProcess, flatpak_id
     let Some((build, version)) = look_at(&program) else {
         return;
     };
+    // Asked after the read, so that a change during it is seen too.
+    if !unchanged_since(started_unix, &places_of(&program)) {
+        return;
+    }
     launch.emulator_version = version.clone();
     let core = core
         .filter(|path| path.is_absolute())
         .and_then(|path| Some((hash_of(&path)?, path)))
+        .filter(|(_, path)| unchanged_since(started_unix, std::slice::from_ref(path)))
         .map(|(sha256, path)| CoreBuild { path, sha256 });
     // RetroArch without a known core is only half of what was played with.
     if is_retroarch && core.is_none() {
@@ -148,6 +162,28 @@ pub fn describe(launch: &mut SessionLaunch, process: &StartedProcess, flatpak_id
         version,
         core,
     });
+}
+
+/// What an update of the program puts something new in the place of.
+fn places_of(program: &Program) -> Vec<PathBuf> {
+    match program {
+        Program::File { path } => vec![path.clone()],
+        Program::Flatpak { app } => vec![app.join("current"), app.join("current/active")],
+    }
+}
+
+/// Every one of `places`, and the file a link leads to, was last changed
+/// before the start. By the time the system itself keeps (ctime): a file put
+/// in place with an old date still counts as changed.
+fn unchanged_since(started_unix: Option<i64>, places: &[PathBuf]) -> bool {
+    let Some(started) = started_unix else {
+        return false;
+    };
+    places.iter().all(|place| {
+        [std::fs::symlink_metadata(place), std::fs::metadata(place)]
+            .into_iter()
+            .all(|metadata| metadata.is_ok_and(|metadata| metadata.ctime() < started))
+    })
 }
 
 fn program_file(process: &StartedProcess) -> Option<Program> {
@@ -327,7 +363,7 @@ mod tests {
             profile: "native".into(),
             ..Default::default()
         };
-        describe(&mut launch, process, None);
+        describe(&mut launch, process, None, Some(i64::MAX));
         launch
     }
 
@@ -370,8 +406,47 @@ mod tests {
             profile: "native".into(),
             ..Default::default()
         };
-        describe(&mut launch, &process(&env, &["emulator"]), None);
+        describe(
+            &mut launch,
+            &process(&env, &["emulator"]),
+            None,
+            Some(i64::MAX),
+        );
         assert_eq!(launch.ran_with, None);
+    }
+
+    /// The files are read a moment after the start: an update landing in
+    /// between must not go on record as what was played with.
+    #[test]
+    fn a_program_or_core_changed_since_the_start_gives_no_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let (process, program, core) = retroarch(dir.path());
+        let seen = |started: Option<i64>| {
+            let mut launch = SessionLaunch {
+                emulator: "RetroArch".into(),
+                profile: "native".into(),
+                ..Default::default()
+            };
+            describe(&mut launch, &process, None, started);
+            launch
+        };
+        let changed = std::fs::metadata(&core).unwrap().ctime();
+        assert!(seen(Some(changed + 1)).ran_with.is_some());
+        let unsure = seen(Some(changed));
+        assert_eq!(unsure.ran_with, None);
+        assert_eq!(unsure.core.as_deref(), Some("snes9x"), "it was named");
+        assert_eq!(seen(None).ran_with, None, "the start is not known");
+        // An old date does not hide that the file was put there now.
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+        let file = std::fs::File::options().write(true).open(&program).unwrap();
+        file.set_modified(old).unwrap();
+        assert_eq!(seen(Some(changed)).ran_with, None);
+        // A link set to another version is a change as well.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&program, &link).unwrap();
+        let made = std::fs::symlink_metadata(&link).unwrap().ctime();
+        assert!(unchanged_since(Some(made + 1), std::slice::from_ref(&link)));
+        assert!(!unchanged_since(Some(made), &[link]));
     }
 
     #[test]

@@ -678,7 +678,9 @@ impl LaunchTracker {
             .iter()
             .find(|(_, emulator)| *emulator == launch.emulator)
             .map(|(id, _)| *id);
-        super::ran_with::describe(&mut seen, process, flatpak_id);
+        let offset = clock_offset_ms();
+        let started = launch_start_unix(process.start_ticks, offset, offset, now_unix());
+        super::ran_with::describe(&mut seen, process, flatpak_id, started);
         if seen != *launch {
             drop(self.journal.note_ran_with(session_id, &seen));
         }

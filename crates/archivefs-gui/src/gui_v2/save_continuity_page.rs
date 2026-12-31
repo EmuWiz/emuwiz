@@ -1030,7 +1030,12 @@ mod tests {
                 exit: None,
                 gate_token: None,
             };
-            archivefs_core::save_continuity::ran_with::describe(&mut launch, &process, None);
+            archivefs_core::save_continuity::ran_with::describe(
+                &mut launch,
+                &process,
+                None,
+                Some(i64::MAX),
+            );
             let id = journal
                 .request(asked, launch, Vec::new())
                 .unwrap()
