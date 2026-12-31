@@ -40,10 +40,10 @@ const LISTED: &[(&str, &[&str])] = &[
 ];
 
 /// The systems the registry holds by folder name alone: no signature, no
-/// emulator route. A folder that names one of them corrects an earlier
-/// extension or header GUESS made for a file in it (a Mega Drive label from a
-/// `SEGA` header under `project-egg`, N64 for an Aleck 64 `.z64`), and nothing
-/// stronger: see `folder_redetect::from_folder_names`.
+/// emulator route. A folder that names one of them names only games with no
+/// system yet, or a path guess; it never takes a game, or a file, from a
+/// system that can be played (`confirmed_folders::folder_name_may_set`,
+/// `platform::detect`).
 const NAME_ONLY: &[&str] = &[
     "Aleck 64",
     "Channel F",
@@ -88,14 +88,6 @@ pub(crate) fn endings_for(platform: &str) -> &'static [&'static str] {
         .iter()
         .find(|(id, _)| *id == platform)
         .map_or(&[], |(_, endings)| *endings)
-}
-
-/// Whether `path` ends in one of `platform`'s own endings in the table. A
-/// system with no entry has none, so no file has them.
-pub(crate) fn has_listed_ending(platform: &str, path: &Path) -> bool {
-    path.extension()
-        .and_then(|value| value.to_str())
-        .is_some_and(|ending| endings_for(platform).contains(&ending.to_ascii_lowercase().as_str()))
 }
 
 /// Whether the nearest folder above `path` (inside `source_root`) names a

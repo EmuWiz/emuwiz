@@ -3627,8 +3627,6 @@ fn recovered_collection_folder_names_resolve_to_their_own_system() {
         ("mega-duck-slash-cougar-boy", "Mega Duck"),
         ("megaduck", "Mega Duck"),
         ("myvision", "My Vision"),
-        ("nintendo-dsi", "Nintendo DSi"),
-        ("nintendo-dsiware", "Nintendo DSiWare"),
         ("videopac-g7400", "Videopac G7400"),
         ("sc3000", "SC-3000"),
         ("sg1000", "SG-1000"),
@@ -3664,27 +3662,60 @@ fn recovered_collection_folder_names_resolve_to_their_own_system() {
             "{expected} must not imply an emulator route"
         );
     }
-    // The DSi is not folded into the Nintendo DS.
-    assert_ne!(
-        platform_for_folder("nintendo-dsi"),
-        platform_for_folder("nds")
-    );
+    // The DSi is not folded into the Nintendo DS, and until the header's unit
+    // code is read its folder names no system at all (owner, 31 Dec 2026).
+    for folder in ["nintendo-dsi", "dsi", "nintendo-dsiware", "dsiware"] {
+        assert_eq!(platform_for_folder(folder), None, "{folder}");
+    }
+}
+
+/// Owner, 31 Dec 2026: a folder that names a system with no emulator route
+/// never outranks what the file shows for a playable system, and names only
+/// files that show nothing better.
+#[test]
+fn a_folder_only_system_never_takes_a_file_that_shows_a_playable_system() {
+    let tree = TempTree::new("folder-only-never-takes");
+    // A DS cartridge (unit code 00) and a DSi-enhanced one (02) in a DSi
+    // folder stay Nintendo DS.
+    for (name, unit) in [("Plain.nds", 0_u8), ("Enhanced.nds", 2_u8)] {
+        let mut rom = vec![0_u8; 0x200];
+        rom[0x12] = unit;
+        let target = tree.file(&format!("nintendo-dsi/{name}"), &rom);
+        let report = detect_platform_report(
+            &DetectionRequest::new(&target, tree.path()).inspecting_content(),
+        );
+        assert_eq!(report.platform, Some("Nintendo DS"), "{name}");
+    }
+    // A `.fds` disk under `fds/` stays with the system it can be played as.
+    let disk = tree.file("fds/Disk.fds", b"FDS\x1a");
+    let report =
+        detect_platform_report(&DetectionRequest::new(&disk, tree.path()).inspecting_content());
+    assert_ne!(report.platform, Some("Famicom Disk System"));
+    assert_ne!(report.deciding_source, Some(DetectionSource::FolderAlias));
+    // A file that shows nothing better is still named by the folder.
+    let unknown = tree.file("zeebo/Some.dat", b"nothing to see");
+    let report =
+        detect_platform_report(&DetectionRequest::new(&unknown, tree.path()).inspecting_content());
+    assert_eq!(report.platform, Some("Zeebo"));
+    assert_eq!(report.deciding_source, Some(DetectionSource::FolderAlias));
 }
 
 #[test]
-fn a_bin_in_a_project_egg_folder_is_never_given_a_system_from_its_bytes() {
+fn a_bin_in_a_project_egg_folder_is_listed_and_keeps_what_its_bytes_show() {
     let tree = TempTree::new("project-egg-bin");
-    // The bytes look like a Mega Drive header; the folder says otherwise.
+    // The bytes look like a Mega Drive header. The folder names a system with
+    // no emulator route, so it does not outrank them (owner, 31 Dec 2026): a
+    // file is never given a system it cannot be played as over one its own
+    // bytes show.
     let mut package = vec![0_u8; 0x200];
     package[0x100..0x10f].copy_from_slice(b"SEGA MEGA DRIVE");
     let target = tree.file("project-egg/Some Package.bin", &package);
 
     let report =
         detect_platform_report(&DetectionRequest::new(&target, tree.path()).inspecting_content());
-    assert_eq!(report.platform, Some("Project EGG"));
-    assert_eq!(report.deciding_source, Some(DetectionSource::FolderAlias));
-    // Listed under the folder's own system (never as Mega Drive): the row is
-    // the folder's, not verified, from its name alone.
+    assert_ne!(report.platform, Some("Project EGG"));
+    assert_ne!(report.deciding_source, Some(DetectionSource::FolderAlias));
+    // Still listed as a package of that folder, so it is not lost.
     assert_eq!(
         crate::archive_kind_in_root(&target, tree.path()),
         Some(crate::ArchiveKind::DirectGameImage),

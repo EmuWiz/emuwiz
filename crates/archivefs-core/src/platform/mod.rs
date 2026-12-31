@@ -1550,7 +1550,7 @@ pub const PLATFORMS: &[Platform] = &[
     Platform {
         id: "Nintendo DSi",
         display_name: "Nintendo DSi",
-        folder_aliases: &["nintendodsi", "dsi"],
+        folder_aliases: &[],
         filename_aliases: &[],
         strong_extensions: &[],
         weak_extensions: &[],
@@ -1558,12 +1558,12 @@ pub const PLATFORMS: &[Platform] = &[
         layout: &[],
         conflicts_with: &[],
         preferred_emulator: None,
-        explanation: "Recognised from its folder name only. EmuWiz does not yet have an emulator route for this system, so a game here is listed, never verified by its bytes and never offered Play.",
+        explanation: "Known as a system, not yet recognised from a folder name: until EmuWiz reads the unit code in the cartridge header, a game in a DSi folder keeps the Nintendo DS label it was found with, so it keeps Play. EmuWiz has no emulator route for this system yet.",
     },
     Platform {
         id: "Nintendo DSiWare",
         display_name: "Nintendo DSiWare",
-        folder_aliases: &["nintendodsiware", "dsiware"],
+        folder_aliases: &[],
         filename_aliases: &[],
         strong_extensions: &[],
         weak_extensions: &[],
@@ -1571,7 +1571,7 @@ pub const PLATFORMS: &[Platform] = &[
         layout: &[],
         conflicts_with: &[],
         preferred_emulator: None,
-        explanation: "Recognised from its folder name only. EmuWiz does not yet have an emulator route for this system, so a game here is listed, never verified by its bytes and never offered Play.",
+        explanation: "Known as a system, not yet recognised from a folder name: until EmuWiz reads the unit code in the cartridge header, a game in a DSi folder keeps the Nintendo DS label it was found with, so it keeps Play. EmuWiz has no emulator route for this system yet.",
     },
     Platform {
         id: "NES",

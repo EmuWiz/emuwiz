@@ -413,6 +413,28 @@ pub fn detect_platform_report(request: &DetectionRequest<'_>) -> PlatformDetecti
         }
     }
 
+    // A folder that names a system EmuWiz knows by its folder name alone (no
+    // emulator route) never outranks what the file itself shows for a
+    // playable system (owner, 31 Dec 2026): a `.fds` under `fds/` stays NES,
+    // a `.nds` under a DSi folder stays Nintendo DS. Such a folder names only
+    // files that show nothing better.
+    if let Some(folder) = folder_platform.filter(|id| crate::package_listing::is_name_only(id)) {
+        let file_shows_playable = evidence.iter().any(|item| {
+            matches!(
+                item.source,
+                DetectionSource::Signature
+                    | DetectionSource::Layout
+                    | DetectionSource::StrongExtension
+                    | DetectionSource::EmulatorContext
+            ) && !crate::package_listing::is_name_only(item.platform)
+        });
+        if file_shows_playable {
+            evidence.retain(|item| {
+                !(item.source == DetectionSource::FolderAlias && item.platform == folder)
+            });
+        }
+    }
+
     // Deterministic order: strongest source first, then by platform id, then
     // by detail - so the same inputs always produce the same report whatever
     // order the filesystem listed anything in.
