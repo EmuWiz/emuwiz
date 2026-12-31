@@ -774,8 +774,9 @@ pub mod display_read {
     /// [`KEEP`]. Only real answers are kept: a folder that did not answer is
     /// asked again next time. Display only, like every answer here: every
     /// path that writes looks afresh outside a display read.
-    static KEPT: std::sync::Mutex<Option<(u64, HashMap<Key, (Kept, std::time::Instant)>)>> =
-        std::sync::Mutex::new(None);
+    /// Kept answers, by mount table: when each was found.
+    type KeptAnswers = (u64, HashMap<Key, (Kept, std::time::Instant)>);
+    static KEPT: std::sync::Mutex<Option<KeptAnswers>> = std::sync::Mutex::new(None);
     /// A kept answer's key: the folder; under test also the thread, so tests
     /// running side by side (each writing journals, which forgets) never
     /// see or clear each other's answers.
