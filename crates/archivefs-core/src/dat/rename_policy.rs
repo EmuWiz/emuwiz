@@ -2,7 +2,9 @@
 //!
 //! Owner decision (26 November 2026, restated 23 December 2026): a ZIP may take
 //! a verified catalogue name; a 7z or RAR archive keeps the file name it has,
-//! and only the title the library shows may change. The decision is made here,
+//! and only the title the library shows may change. Since 28 December 2026 the
+//! one-game rename and Rename by rule may rename one checked archive, on the
+//! evidence of [`super::single_archive_rename`]. The decision is made here,
 //! once, and every route that renames a game file asks it: the single-game
 //! rename (typed names too), Bulk Rename, Rename by rule, the DAT plans and
 //! the Organise planner. It is asked while previewing AND again when a
@@ -28,8 +30,7 @@ const RAR_MAGIC: [u8; 6] = [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07];
 pub const KEEPS_ITS_NAME: &str = "Title only, the file keeps its name";
 
 /// Why a 7z or RAR file does not get another name, for a message beside it.
-pub const KEEPS_ITS_NAME_WHY: &str =
-    "EmuWiz does not rename 7z and RAR files yet; only the title EmuWiz shows can change";
+pub const KEEPS_ITS_NAME_WHY: &str = "a 7z or RAR file gets another name only in Rename Games, and only when EmuWiz has matched it to one game; otherwise only the title EmuWiz shows can change";
 
 /// Why the program file of a game kept as a folder does not get another name.
 pub const FIXED_NAME_WHY: &str = "this is the program file inside a game's own folder, and the game only starts under that name; only the title EmuWiz shows can change";
@@ -287,11 +288,11 @@ mod tests {
     fn the_words_say_7z_and_rar_are_not_renamed_yet_and_promise_no_date() {
         assert_eq!(
             KEEPS_ITS_NAME_WHY,
-            "EmuWiz does not rename 7z and RAR files yet; only the title EmuWiz shows can change"
+            "a 7z or RAR file gets another name only in Rename Games, and only when EmuWiz has matched it to one game; otherwise only the title EmuWiz shows can change"
         );
         assert_eq!(
             crate::dat::rom_organisation::name_sources::KEEPS_ITS_NAME_ROW,
-            "Title only for now: EmuWiz does not rename 7z and RAR files yet."
+            "Title only: a 7z or RAR archive in several files is only found by the names of its parts."
         );
     }
     use super::*;

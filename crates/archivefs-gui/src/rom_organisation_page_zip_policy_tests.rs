@@ -446,6 +446,44 @@ fn other_containers_and_romm_never_name_an_archive() {
     assert_eq!(zip.name.as_deref(), Some("Lemmings (1991).zip"));
 }
 
+/// Owner 2026-12-28: a rename in place offers one whole 7z its game's name; a
+/// move gives it none, so it still moves under the name it has.
+#[test]
+fn a_7z_is_offered_its_games_name_by_a_rename_and_never_by_a_move() {
+    use super::choose_name_for;
+    use archivefs_core::VerifiedDatName as V;
+    let match_through = |rom: &str| V::Usable {
+        rom_name: rom.into(),
+        game_name: "Dr. Game (USA)".into(),
+        dat_source_id: "made-up".into(),
+        through_archive_member: true,
+    };
+    let named = |mode, rom: &str, file: &str| {
+        let choice = choose_name_for(mode, match_through(rom), None, Path::new(file));
+        (choice.name, choice.skipped_archive)
+    };
+    let rename = Some(OrganisationMode::RenameInPlace);
+    let game = "Dr. Game (USA).sfc";
+    for (file, new) in [
+        ("/r/a.7z", "Dr. Game (USA).7z"),
+        ("/r/a.RAR", "Dr. Game (USA).RAR"),
+        ("/r/a.zip", "Dr. Game (USA).zip"),
+    ] {
+        assert_eq!(named(rename, game, file), (Some(new.into()), false));
+    }
+    let none = (None, true);
+    // A part of a split archive, and an archive inside the archive.
+    assert_eq!(named(rename, game, "/r/a.part1.rar"), none);
+    assert_eq!(named(rename, "Inner.zip", "/r/a.7z"), none);
+    for mode in [
+        None,
+        Some(OrganisationMode::MoveRealFile),
+        Some(OrganisationMode::BuildLinkedLibrary),
+    ] {
+        assert_eq!(named(mode, game, "/r/a.7z"), none, "{mode:?}");
+    }
+}
+
 /// Owner 2026-11-26: "Unverified RomM metadata must not become a proposed
 /// actionable filename or create misleading destination conflicts in
 /// verified Rename mode." A RomM hint naming an unknown file after a verified

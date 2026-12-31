@@ -33,6 +33,7 @@ use super::transaction::{
 };
 use crate::dat::classification::ContentSelectionPolicy;
 use crate::dat::rename_apply::{ApplyOutcome, RenameTransaction, TransactionState};
+use crate::dat::single_archive_rename::{self, SingleArchive, TitleOnly};
 use crate::safe_read::TrustedRoots;
 
 /// Longest file name accepted (bytes), well under common filesystem limits.
@@ -110,15 +111,65 @@ impl GameRenamePreview {
             .and_then(|entry| entry.platform.as_deref())
     }
 
+    /// Whether this renames one checked 7z or RAR (see
+    /// [`crate::dat::single_archive_rename`]).
+    #[must_use]
+    pub fn is_single_archive(&self) -> bool {
+        self.plan
+            .entries
+            .iter()
+            .any(|entry| entry.source_path == self.source && entry.is_single_archive(false))
+    }
+
+    /// Looks at a 7z or RAR again, inside and out, before it is renamed: why
+    /// it keeps its file name, `None` for any other file and for one that may
+    /// be renamed. Reads the archive's table of contents, so on a worker only.
+    pub fn archive_refusal(
+        &self,
+        database: &crate::Database,
+        mounts: &crate::dat::archive_mounts::ArchiveMounts,
+        cancel: &AtomicBool,
+    ) -> Result<Option<TitleOnly>, String> {
+        if !self.is_single_archive() {
+            return Ok(None);
+        }
+        let read = |error| format!("could not read the library: {error}");
+        let id = database
+            .find_archive_id_by_absolute_path(&self.source)
+            .map_err(read)?;
+        let (Some(id), Some(platform)) = (id, self.platform_id()) else {
+            return Ok(Some(TitleOnly::NotIdentified));
+        };
+        let said = crate::dat::single_archive_rename::may_rename(
+            database,
+            id,
+            &self.source,
+            platform,
+            mounts,
+            cancel,
+        )
+        .map_err(read)?;
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(super::transaction::BUILD_CANCELLED.into());
+        }
+        Ok(said.err())
+    }
+
     /// [`crate::dat::rename_policy::name_policy`] with the game's system.
     #[must_use]
     pub fn name_policy(&self) -> crate::dat::rename_policy::NamePolicy {
+        if self.is_single_archive() {
+            return crate::dat::rename_policy::NamePolicy::MayRename;
+        }
         crate::dat::rename_policy::name_policy_for(&self.source, self.platform_id())
     }
 
     /// Why this game keeps its file name, `None` when it may be renamed.
     #[must_use]
     pub fn keeps_its_name(&self) -> Option<&'static str> {
+        if self.is_single_archive() {
+            return None;
+        }
         crate::dat::rename_policy::keeps_its_name_for(&self.source, self.platform_id())
     }
 }
@@ -227,6 +278,17 @@ pub enum RefusalKind {
     Conflict(super::model::ConflictKind),
     /// A new save name is one another game would use for its saves.
     SaveNameTaken,
+    /// A 7z or RAR that keeps its file name; its title may change.
+    TitleOnly(TitleOnly),
+}
+
+impl From<TitleOnly> for Refusal {
+    fn from(why: TitleOnly) -> Self {
+        Self {
+            kind: Some(RefusalKind::TitleOnly(why)),
+            reason: why.refusal(),
+        }
+    }
 }
 
 impl From<String> for Refusal {
@@ -1665,7 +1727,7 @@ pub(crate) fn is_game_entry(entry: &crate::dat::rename_apply::model::Transaction
 }
 
 /// What a held game can do now. A 7z or RAR (by its name or its first
-/// bytes) is never renamed by hand, so it is told that Undo stays available;
+/// bytes) may keep its name, so it is told that Undo stays available;
 /// any other game can be given its old name by renaming it again.
 pub(crate) fn hand_rename_advice(
     group: &[&crate::dat::rename_apply::model::TransactionEntry],
@@ -1690,8 +1752,8 @@ pub(crate) fn hand_rename_advice(
 const MOVED_SINCE: &str =
     "If you have renamed or moved it since, there is nothing left to do here.";
 
-/// The advice for a held 7z or RAR (never renamed by hand).
-pub(crate) const UNDO_STAYS_AVAILABLE: &str = "Undo stays available for it in History: press Undo again once this is resolved. (A 7z or RAR file keeps its name, so it cannot be renamed back by hand.)";
+/// The advice for a held 7z or RAR (not always renamed by hand).
+pub(crate) const UNDO_STAYS_AVAILABLE: &str = "Undo stays available for it in History: press Undo again once this is resolved. (Renaming a 7z or RAR file back by hand may be refused.)";
 
 /// The game a save entry was renamed with (or carried back with).
 pub(super) fn save_game_of(
@@ -2372,9 +2434,10 @@ fn preview_refusing(
     if current == new_file_name {
         return Err("That is already the game's file name.".into());
     }
-    // A 7z or RAR keeps the file name it has, typed names included (owner
-    // decision 26 Nov 2026). One game: its name, and its first bytes too.
-    if let Some(why) = crate::dat::rename_policy::keeps_its_name(source) {
+    // A 7z or RAR gets another name only on evidence, typed names included
+    // (owner decision 28 Dec 2026). One game: its name, and its first bytes too.
+    let single_archive = single_archive_rename::may_ask(source);
+    if !single_archive && let Some(why) = crate::dat::rename_policy::keeps_its_name(source) {
         return Err(format!(
             "{}: {why}. Nothing was changed.",
             crate::dat::rename_policy::KEEPS_ITS_NAME
@@ -2383,8 +2446,13 @@ fn preview_refusing(
     }
     let registered = database
         .find_archive_id_by_absolute_path(source)
-        .map_err(|error| format!("could not read the library: {error}"))?
-        .is_some();
+        .map_err(|error| format!("could not read the library: {error}"))?;
+    if single_archive && let Some(id) = registered {
+        let mounts = single_archive_rename::mounts_for_preview();
+        single_archive_rename::known(database, id, source, &mounts)
+            .map_err(|error| format!("could not read the library: {error}"))??;
+    }
+    let registered = registered.is_some();
     // A playlist is not a library game itself (a scan registers its discs):
     // it leads its set when one of the discs it names is in the library.
     if !registered && !(extra == Extra::DiscSet && playlist_has_library_disc(database, source)) {
@@ -2457,6 +2525,11 @@ fn preview_refusing(
     let mut destination = entry.destination_path.clone();
     if destination.parent() != source.parent() {
         return Err("A rename must stay in the same folder. Nothing was changed.".into());
+    }
+    if single_archive {
+        // Without a recorded state a change since the preview would not show.
+        let deferred = plan.entries[0].deferred_capture.as_mut();
+        deferred.ok_or(TitleOnly::Remote)?.single_archive = Some(SingleArchive::Shown);
     }
     let folder = if with_folder {
         let folder = plan_folder_rename(source, &source_root, &new_file_name)?;
@@ -3249,6 +3322,44 @@ fn entry_renamed_now(transaction: &RenameTransaction, source: &Path) -> bool {
         })
 }
 
+/// Looks at every 7z and RAR of a batch again and marks it as confirmed: the
+/// transaction takes no other. One that may not be renamed after all stops the
+/// batch; a page that renames many asks [`GameRenamePreview::archive_refusal`]
+/// first and leaves it out.
+fn confirm_single_archives(
+    previews: &[&GameRenamePreview],
+    plan: &mut super::model::OrganisationPlan,
+    database: &crate::Database,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let archives = || {
+        previews
+            .iter()
+            .filter(|preview| preview.is_single_archive())
+    };
+    if archives().next().is_none() {
+        return Ok(());
+    }
+    let mounts = crate::dat::archive_mounts::ArchiveMounts::load();
+    for preview in archives() {
+        if let Some(why) = preview.archive_refusal(database, &mounts, cancel)? {
+            return Err(format!(
+                "{}: {}",
+                file_name_of(&preview.source),
+                why.refusal()
+            ));
+        }
+        for entry in &mut plan.entries {
+            if entry.source_path == preview.source
+                && let Some(deferred) = &mut entry.deferred_capture
+            {
+                deferred.single_archive = Some(SingleArchive::Confirmed);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_batch_inner(
     previews: &[&GameRenamePreview],
@@ -3273,8 +3384,8 @@ fn apply_batch_inner(
     if previews.iter().any(|preview| preview.swap.is_some()) {
         return Err("A game that swaps names with others can only be renamed together with them. Nothing was changed.".into());
     }
-    // A 7z or RAR keeps its file name (owner decision 26 Nov 2026), whatever
-    // an old preview says: checked again here, by name and by content, on the
+    // A 7z or RAR without evidence keeps its file name, whatever an old
+    // preview says: checked again here, by name and by content, on the
     // apply side only (undo and recovery never come through here). The other
     // games of the batch go through; a kept game's saves stay with it.
     let kept = previews
@@ -3334,6 +3445,7 @@ fn apply_batch_inner(
         Ok(done) => done?,
         Err(_) => super::run_cache::scoped(|| rechecks(previews))?,
     }
+    confirm_single_archives(previews, &mut plan, database, cancel)?;
     let name_for = move |path: &Path| wanted.get(path).cloned();
     // The live re-check plans a rename in place; a game that also moves into
     // its renamed folder is checked as that same-folder rename.

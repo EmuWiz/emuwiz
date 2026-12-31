@@ -214,7 +214,7 @@ pub(super) fn what_to_know() -> &'static [&'static str] {
         "The notice of a catalogue EmuWiz filed by itself names Change… and Clear on the catalogue's row; the change is kept once you press Save under “Unsaved changes” above the list.",
         "A catalogue whose system you took off with Clear is listed only after Show all catalogues.",
         "EmuWiz renames or moves files only when you confirm it, or when you have ticked Organise newly confirmed games automatically. Undo puts them back.",
-        "7z and RAR files are never renamed by any tool.",
+        "A 7z or RAR file takes a new name only when it is one file on your own drive that EmuWiz matched to one game. Organise, Repair and renaming straight from a catalogue leave its name alone.",
         "An emulator you registered yourself is started as you described it; EmuWiz cannot back up, restore or update it.",
         "The Play sessions & save history page only looks: a snapshot it shows as kept cannot be put back from that page yet.",
         "With Play with cheats in RetroArch, settings you change are not kept when you have no settings file yet.",

@@ -138,6 +138,17 @@ impl ArchiveMounts {
             .any(|mount| path.starts_with(&mount.point))
     }
 
+    /// Whether the archive at `path` is, or may be, shown by a mount, or lies
+    /// inside one: its name must stay then. A mount that does not say which
+    /// archives it serves may serve any.
+    pub fn may_serve(&self, path: &Path) -> bool {
+        self.mounts.iter().any(|mount| {
+            path.starts_with(&mount.point)
+                || mount.sources.is_empty()
+                || mount.sources.iter().any(|source| path.starts_with(source))
+        })
+    }
+
     /// Whether `path` is inside an archive mount whose archives are on this
     /// computer's own disks, answering or not: when it is slow, the drive
     /// under it is busy; it is not remote storage. No probe needed.
