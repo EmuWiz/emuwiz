@@ -293,10 +293,12 @@ mod unverified_launch_tests {
         let binding = ScummVmNativeLaunchBinding {
             executable: PathBuf::from("/usr/games/scummvm"),
         };
-        let a = build_scummvm_unverified_launch_command(Path::new("/games/monkey1"), None, &binding)
-            .unwrap();
-        let b = build_scummvm_unverified_launch_command(Path::new("/games/monkey2"), None, &binding)
-            .unwrap();
+        let a =
+            build_scummvm_unverified_launch_command(Path::new("/games/monkey1"), None, &binding)
+                .unwrap();
+        let b =
+            build_scummvm_unverified_launch_command(Path::new("/games/monkey2"), None, &binding)
+                .unwrap();
         assert_eq!(
             a.arguments,
             vec![
