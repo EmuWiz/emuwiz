@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use super::super::tests::{Fixture, fixture_with, state_for, wait};
+use super::super::tests::{Fixture, card_frame, click, fixture_with, state_for, text_rect, wait};
 use super::super::*;
 use super::*;
 
@@ -66,7 +66,7 @@ fn the_breakdown_counts_what_is_renamed_whatever_the_list_shows() {
     assert_eq!(total, state.ready_count());
 
     let said = words(&state);
-    assert!(said.contains("Files to rename on 3 systems"), "{said}");
+    assert!(said.contains("Games to rename on 3 systems"), "{said}");
     assert!(said.contains("Amstrad GX4000"), "{said}");
     assert!(!said.contains("showing only"), "{said}");
 
@@ -86,6 +86,110 @@ fn one_system_is_one_line() {
     let said = words(&state);
     assert!(said.contains("System: "), "{said}");
     assert!(!said.contains("systems"), "{said}");
+}
+
+fn exists(f: &Fixture, name: &str) -> bool {
+    f.root.join("nes").join(name).exists()
+}
+
+/// With the list showing one system the first button renames that one only,
+/// here with a preview that has to be made again first. The other systems stay
+/// prepared, ticks included, and can be renamed next.
+#[test]
+fn with_one_system_shown_only_that_system_is_renamed_and_the_rest_stays() {
+    let (f, mut state, paths) = previewed(&[
+        ("a_X.nes", "GameBoy"),
+        ("b_X.nes", "AmstradGX4000"),
+        ("c_X.nes", "AmstradGX4000"),
+        ("d_X.nes", "GameBoy"),
+    ]);
+    state.excluded.insert(paths[2].clone());
+    state.excluded.insert(paths[3].clone());
+    let ctx = egui::Context::default();
+    let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+    assert!(text_rect(&output, "Rename 2 games").is_some(), "no filter");
+    assert!(text_rect(&output, "Rename selected system").is_none());
+
+    state.system = "GameBoy".into();
+    let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+    assert!(text_rect(&output, "Rename all selected systems (2 games)").is_some());
+    click(&ctx, &mut state, "Rename selected system (1 game)");
+    assert!(state.confirming, "it asks first");
+    assert_eq!(state.asked_count(), 1);
+    let said = words(&state);
+    assert!(said.contains(display_name_for("GameBoy")), "{said}");
+    assert!(!said.contains("Amstrad"), "{said}");
+    assert!(said.contains("Ready games on other systems: 1."), "{said}");
+    assert!(click(&ctx, &mut state, "Yes, rename 1 game").apply);
+
+    // Older than an approval may be: made again, then the same one system.
+    state.previewed_at = None;
+    state.start_apply();
+    wait(&mut state);
+    assert!(exists(&f, "a.nes"), "{:?}", state.message);
+    assert!(exists(&f, "b_X.nes") && exists(&f, "c_X.nes") && exists(&f, "d_X.nes"));
+    let left: Vec<_> = state.rows.iter().map(|row| row.source.clone()).collect();
+    assert_eq!(left, [paths[1].clone(), paths[2].clone()]);
+    assert_eq!(state.excluded, [paths[2].clone()].into());
+    assert!(state.system.is_empty(), "the list shows what is left");
+    assert!(state.last_rename_shown(), "its Undo stays in view");
+    let message = state.message.clone().unwrap_or_default();
+    assert!(message.starts_with("Renamed 1 game"), "{message}");
+
+    // The rest goes on from there, also after its preview expired.
+    click(&ctx, &mut state, "Rename 1 game");
+    assert!(click(&ctx, &mut state, "Yes, rename 1 game").apply);
+    state.previewed_at = None;
+    state.start_apply();
+    wait(&mut state);
+    assert!(exists(&f, "b.nes"), "{:?}", state.message);
+    assert!(exists(&f, "c_X.nes"), "left out all along");
+    state.start_undo();
+    wait(&mut state);
+    assert!(exists(&f, "b_X.nes") && exists(&f, "a.nes"));
+}
+
+#[test]
+fn everything_ticked_is_still_one_press_away_with_one_system_shown() {
+    let (f, mut state, _) = previewed(&[("a_X.nes", "GameBoy"), ("b_X.nes", "AmstradGX4000")]);
+    state.system = "GameBoy".into();
+    let ctx = egui::Context::default();
+    // Asked for one system and called off: that choice is not kept.
+    click(&ctx, &mut state, "Rename selected system (1 game)");
+    click(&ctx, &mut state, "Cancel");
+    click(&ctx, &mut state, "Rename all selected systems (2 games)");
+    let said = words(&state);
+    assert!(said.contains("Games to rename on 2 systems"), "{said}");
+    assert!(click(&ctx, &mut state, "Yes, rename 2 games").apply);
+    state.start_apply();
+    wait(&mut state);
+    assert!(exists(&f, "a.nes") && exists(&f, "b.nes"));
+    assert!(state.rows.is_empty());
+}
+
+/// Showing a system with nothing ready never turns into renaming the others.
+#[test]
+fn a_shown_system_with_nothing_ready_renames_nothing() {
+    let (_f, mut state, _) = previewed(&[("a.nes", "GameBoy"), ("b_X.nes", "AmstradGX4000")]);
+    state.system = "GameBoy".into();
+    let ctx = egui::Context::default();
+    click(&ctx, &mut state, "Rename selected system (0 games)");
+    assert!(!state.confirming);
+}
+
+#[test]
+fn a_playlist_is_of_the_system_of_its_discs() {
+    let game = RuleGame {
+        path: "/library/psx/Set/disc 1.chd".into(),
+        title: "Set".into(),
+        platform: "PSX".into(),
+    };
+    let (_f, state, _) = previewed(&[("a_X.nes", "GameBoy")]);
+    let mut row = state.rows[0].clone();
+    row.source = "/library/psx/Set/Set.m3u".into();
+    let mut platforms = Default::default();
+    know_systems_of(&mut platforms, &[game], std::slice::from_ref(&row));
+    assert_eq!(platforms.get(&row.source).map(String::as_str), Some("PSX"));
 }
 
 /// The games at work just before each file moves, during a real rename.

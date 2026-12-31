@@ -47,7 +47,7 @@ fn moves_of(state: &RuleState) -> BTreeMap<PathBuf, PathBuf> {
     let mut moves = BTreeMap::new();
     for row in &state.rows {
         let Ok(preview) = &row.preview else { continue };
-        if state.excluded.contains(&row.source) {
+        if !state.in_this_rename(row) {
             continue;
         }
         moves.insert(preview.source.clone(), preview.destination.clone());
