@@ -3939,11 +3939,13 @@ pub fn undo_rename_groups_report(
     let mut groups_back = 0;
     for (_, id) in &picks {
         match undo_rename_group(journal_dir, id, cancel) {
+            // The outcome is the Result, never the wording: an Undo answers
+            // Ok only when everything the run changed is back (all parts, or
+            // the parts that ran when it had stopped, or nothing had changed);
+            // every partial or held state is an Err.
             Ok(words) => {
-                if words.starts_with("Undone:") {
-                    parts_back += parts_of.get(id).copied().unwrap_or(1);
-                    groups_back += 1;
-                }
+                parts_back += parts_of.get(id).copied().unwrap_or(1);
+                groups_back += 1;
                 said.push(words);
             }
             Err(words) => failed.push(words),
