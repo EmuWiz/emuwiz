@@ -2557,6 +2557,23 @@ fn button_in(output: &egui::FullOutput, window: egui::Rect, label: &str) -> egui
         .center()
 }
 
+fn wheel_down(context: &egui::Context, app: &mut App, screen: egui::Rect, at: egui::Pos2) {
+    let input = egui::RawInput {
+        screen_rect: Some(screen),
+        events: vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -60.0),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+        ..Default::default()
+    };
+    let _ = context.run(input, |context| app.show(context));
+}
+
 #[test]
 fn the_clean_up_window_fits_every_screen_and_lets_nothing_through() {
     use super::super::cleanup_folders_ui;
@@ -2576,14 +2593,24 @@ fn the_clean_up_window_fits_every_screen_and_lets_nothing_through() {
         for _ in 0..4 {
             frame(&context, &mut app, size);
         }
-        // Advanced opened: the window had grown past the screen once.
-        let layout = frame(&context, &mut app, size);
+        // Advanced opened: the window had grown past the screen once. On a
+        // small screen the wheel brings it into view.
+        let title = "Advanced: details, folders and duplicate files";
+        let mut layout = frame(&context, &mut app, size);
         let window = window_rect(&context, "clean-up-library");
-        let advanced = button_in(
-            &layout,
-            window,
-            "Advanced: details, folders and duplicate files",
-        );
+        for _ in 0..40 {
+            // Clear of the buttons below, which the text scrolls behind.
+            let buttons = button_in(&layout, window, "Close").y - 24.0;
+            let seen = text_bounds(&layout, title)
+                .iter()
+                .any(|rect| window.contains_rect(*rect) && rect.max.y < buttons);
+            if seen {
+                break;
+            }
+            wheel_down(&context, &mut app, screen, window.center());
+            layout = frame(&context, &mut app, size);
+        }
+        let advanced = button_in(&layout, window, title);
         click_at(&context, &mut app, size, advanced);
         for _ in 0..30 {
             frame(&context, &mut app, size);
@@ -2597,22 +2624,7 @@ fn the_clean_up_window_fits_every_screen_and_lets_nothing_through() {
         // The wheel reaches the end of it.
         let mut end_seen = false;
         for _ in 0..80 {
-            let _ = context.run(
-                egui::RawInput {
-                    screen_rect: Some(screen),
-                    events: vec![
-                        egui::Event::PointerMoved(window.center()),
-                        egui::Event::MouseWheel {
-                            unit: egui::MouseWheelUnit::Point,
-                            delta: egui::vec2(0.0, -60.0),
-                            phase: egui::TouchPhase::Move,
-                            modifiers: egui::Modifiers::NONE,
-                        },
-                    ],
-                    ..Default::default()
-                },
-                |context| app.show(context),
-            );
+            wheel_down(&context, &mut app, screen, window.center());
             let layout = frame(&context, &mut app, size);
             end_seen |= text_bounds(&layout, "Look through every folder too")
                 .iter()
