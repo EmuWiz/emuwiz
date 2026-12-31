@@ -186,6 +186,13 @@ impl RuleState {
         self.refresh = Refresh::default();
     }
 
+    /// Some rows are handed to a rename and the others stay: what the others
+    /// were made with is kept, and they are looked over again afterwards.
+    pub(super) fn pause_refresh(&mut self) {
+        self.refresh.stop();
+        self.refresh.look = true;
+    }
+
     /// Every frame, whatever page is open.
     pub(super) fn poll_refresh(&mut self) {
         self.poll_answers();

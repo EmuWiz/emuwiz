@@ -261,7 +261,10 @@ fn progress_and_result(
     busy: bool,
     actions: &mut CardActions,
 ) {
-    if state.message.is_some() || state.last_rename_shown() || state.permissions.pending > 0 {
+    // While games are being renamed, what an earlier rename did (and its Undo,
+    // which cannot be pressed) is not in the way of how far this one is.
+    let last_shown = state.last_rename_shown() && state.applying.is_none();
+    if state.message.is_some() || last_shown || state.permissions.pending > 0 {
         egui::Frame::new()
             .fill(blue::INSET)
             .stroke(egui::Stroke::new(1.0_f32, blue::CYAN.gamma_multiply(0.7)))
@@ -276,7 +279,7 @@ fn progress_and_result(
                 if permissions::show_pending(ui, state, busy) {
                     actions.finish_pending = true;
                 }
-                if state.last_rename_shown() {
+                if last_shown {
                     if !state.last_rename_words.is_empty() {
                         ui.label(format!(
                             "The last rename: {}. Undo covers every system in it, not only the one open now.",
@@ -335,6 +338,13 @@ fn progress_and_result(
             })
             .size(page_kit::BODY),
         );
+        if let Some(now) = state.systems_at_work() {
+            ui.label(
+                egui::RichText::new(format!("Now renaming: {now}"))
+                    .size(page_kit::BODY)
+                    .strong(),
+            );
+        }
         if let Some(words) = state.swap_phase_words() {
             ui.label(egui::RichText::new(words).size(page_kit::BODY));
         }
@@ -651,13 +661,46 @@ fn include_rows(state: &mut RuleState, rows: &[usize], include: bool) {
 /// Below this width the Rename button takes its own line.
 const ONE_LINE_FROM: f32 = 720.0;
 
-fn rename_button(ui: &mut egui::Ui, ready: usize, busy: bool, actions: &mut CardActions) {
-    ui.add_enabled_ui(!busy && ready > 0, |ui| {
-        let label = format!("Rename {ready} file{}", if ready == 1 { "" } else { "s" });
-        if neon::primary_button(ui, None, &label).clicked() {
-            actions.confirm = true;
-        }
-    });
+fn rename_button(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut CardActions) {
+    let ready = state.ready_count();
+    let mut asked = None;
+    if let Some((system, here)) = state.system_apart() {
+        // The list shows one system: that one is what the first button
+        // renames, and everything ticked is a choice of its own.
+        ui.add_enabled_ui(!busy && here > 0, |ui| {
+            let label = format!("Rename selected system ({})", games_word(here));
+            if neon::primary_button(ui, None, &label)
+                .on_hover_text(format!(
+                    "Only {}. The other systems stay in the list.",
+                    display_name_for(&system)
+                ))
+                .on_disabled_hover_text("No game of the system shown is ready.")
+                .clicked()
+            {
+                asked = Some(Some(system));
+            }
+        });
+        ui.add_enabled_ui(!busy && ready > 0, |ui| {
+            let label = format!("Rename all selected systems ({})", games_word(ready));
+            if page_kit::secondary_button(ui, &label)
+                .on_hover_text("Every ticked game, also those the list is not showing.")
+                .clicked()
+            {
+                asked = Some(None);
+            }
+        });
+    } else {
+        ui.add_enabled_ui(!busy && ready > 0, |ui| {
+            let label = format!("Rename {}", games_word(ready));
+            if neon::primary_button(ui, None, &label).clicked() {
+                asked = Some(None);
+            }
+        });
+    }
+    if let Some(only) = asked {
+        state.rename_only = only;
+        actions.confirm = true;
+    }
 }
 
 /// Why Rename cannot be pressed, on its own line so it never overlaps the
@@ -779,12 +822,12 @@ fn method_example(kind: RuleKind) -> &'static str {
 
 /// Nothing is renamed until this is answered.
 fn confirm_rename(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut CardActions) {
-    let ready = state.ready_count();
+    let ready = state.asked_count();
     if !state.confirming || busy || ready == 0 {
         state.confirming = false;
         return;
     }
-    let files = format!("{ready} file{}", if ready == 1 { "" } else { "s" });
+    let files = games_word(ready);
     let modal = egui::Modal::new(egui::Id::new("confirm-bulk-rename")).show(ui.ctx(), |ui| {
         ui.label(
             egui::RichText::new(format!("Rename {files}?"))
@@ -795,6 +838,7 @@ fn confirm_rename(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions:
         ui.label(
             "Their saves, artwork, manuals and lists follow the new names. You can Undo afterwards.",
         );
+        super::by_system::show(ui, state);
         let (label, may_rename) = permissions::show_check(ui, state, &files);
         let may_rename = may_rename && !state.library_loading;
         let refresh = permissions::show_romm_age(
@@ -907,7 +951,8 @@ fn bulk_names(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mu
 /// How many are ready, bulk selection, and the one Rename button.
 fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut CardActions) {
     let ready = state.ready_count();
-    let wide = ui.available_width() >= ONE_LINE_FROM;
+    // Two rename buttons need a line of their own.
+    let wide = ui.available_width() >= ONE_LINE_FROM && state.system_apart().is_none();
     ui.horizontal_wrapped(|ui| {
         page_kit::status_chip(ui, &format!("Ready to rename: {ready}"), Chip::Good);
         ui.menu_button("Bulk actions", |ui| {
@@ -956,14 +1001,13 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
             super::titles::controls(ui, state, busy)
         });
         if wide {
-            let ready = state.ready_count();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                rename_button(ui, ready, busy, actions);
+                rename_button(ui, state, busy, actions);
             });
         }
     });
     if !wide {
-        rename_button(ui, state.ready_count(), busy, actions);
+        ui.horizontal_wrapped(|ui| rename_button(ui, state, busy, actions));
     }
     if state.ready_count() == 0
         && !state.rows.is_empty()
@@ -1067,11 +1111,13 @@ fn table(
             })
             .count()
     });
-    if shown_ready < ready {
+    // With one system shown, the first button renames only that system.
+    let covered = state.system_apart().map_or(ready, |(_, here)| here);
+    if shown_ready < covered {
         ui.label(
             egui::RichText::new(format!(
                 "The rename includes ready games the filter is hiding: {}.",
-                ready - shown_ready
+                covered - shown_ready
             ))
             .size(page_kit::SMALL)
             .color(blue::WARN),

@@ -36,7 +36,6 @@ pub(super) struct RenameGamesUi {
     /// Set when the page is opened for a chosen scope: the next frame asks for
     /// one preview (a worker job), then clears this.
     pub auto_preview: bool,
-    platform_choice: String,
 }
 
 pub(super) struct PageInput<'a> {
@@ -54,7 +53,6 @@ pub(super) struct PageInput<'a> {
 pub(super) fn show_rename_games(
     ui: &mut egui::Ui,
     state: &RomOrganisationPageState,
-    page: &mut RenameGamesUi,
     input: &PageInput<'_>,
 ) -> Option<RenameAction> {
     let mut action = None;
@@ -69,7 +67,7 @@ pub(super) fn show_rename_games(
         );
     }
     if !input.folded {
-        scope_card(ui, state, page, input, &mut action);
+        scope_card(ui, state, input, &mut action);
     }
     action
 }
@@ -121,10 +119,35 @@ fn listed_name(stored: &str, listed: &[(String, String)]) -> String {
     }
 }
 
+/// The one platform chosen, when exactly one is.
+fn one_platform(scope: Option<&OrganisationScope>) -> Option<String> {
+    match scope {
+        Some(OrganisationScope::Platforms { names, .. }) if names.len() == 1 => {
+            names.first().cloned()
+        }
+        _ => None,
+    }
+}
+
+/// What the closed platform list says: always what is chosen now.
+fn chosen_words(scope: Option<&OrganisationScope>, platforms: &[(String, String)]) -> String {
+    match scope {
+        None => "Choose a platform".into(),
+        Some(OrganisationScope::Platforms { names, .. }) => match names.first() {
+            Some(name) if names.len() == 1 => listed_name(name, platforms),
+            Some(_) if platforms.iter().all(|(name, _)| names.contains(name)) => {
+                "The whole library".into()
+            }
+            _ => format!("{} platforms", names.len()),
+        },
+        Some(OrganisationScope::Games { .. }) => "Games you picked".into(),
+        Some(OrganisationScope::Folders(_)) => "Folders you picked".into(),
+    }
+}
+
 fn scope_card(
     ui: &mut egui::Ui,
     state: &RomOrganisationPageState,
-    page: &mut RenameGamesUi,
     input: &PageInput<'_>,
     action: &mut Option<RenameAction>,
 ) {
@@ -143,24 +166,23 @@ fn scope_card(
         // so this row must stay short enough at 150%.
         match state.scope() {
             Some(scope) => {
-                page_kit::status_chip(ui, &format!("Renaming {}", scope.label()), Chip::Neutral)
+                page_kit::status_chip(ui, &format!("Chosen: {}", scope.label()), Chip::Neutral)
             }
             None => page_kit::status_chip(ui, "Choose games or a platform", Chip::Attention),
         };
         ui.horizontal_wrapped(|ui| {
-            let before = page.platform_choice.clone();
+            // Read from what is really chosen, never remembered apart from it:
+            // games also arrive from the Library or as the whole library.
+            let chosen = one_platform(state.scope());
+            let mut picked = chosen.clone();
             ui.add_enabled_ui(!input.busy, |ui| {
                 egui::ComboBox::from_id_salt("rename-games-platform")
-                    .selected_text(if page.platform_choice.is_empty() {
-                        "Choose a platform".to_string()
-                    } else {
-                        listed_name(&page.platform_choice, input.platforms)
-                    })
+                    .selected_text(chosen_words(state.scope(), input.platforms))
                     .show_ui(ui, |ui| {
                         for (name, count) in input.platforms {
                             ui.selectable_value(
-                                &mut page.platform_choice,
-                                name.clone(),
+                                &mut picked,
+                                Some(name.clone()),
                                 format!("{} ({count})", listed_name(name, input.platforms)),
                             );
                         }
@@ -168,8 +190,11 @@ fn scope_card(
             });
             // Picking a platform in the list takes effect at once; there is
             // no second button to press, and the check starts by itself.
-            if !input.busy && !page.platform_choice.is_empty() && page.platform_choice != before {
-                *action = Some(RenameAction::ChoosePlatform(page.platform_choice.clone()));
+            if !input.busy
+                && picked != chosen
+                && let Some(name) = picked
+            {
+                *action = Some(RenameAction::ChoosePlatform(name));
             }
             ui.add_enabled_ui(!input.busy && !input.platforms.is_empty(), |ui| {
                 if page_kit::secondary_button(ui, "Use the whole library").clicked() {
@@ -193,7 +218,8 @@ impl App {
                 archivefs_core::dat::rom_organisation::OrganisationMode::RenameInPlace,
             );
         }
-        let busy = self.canonical_organisation_job.is_some();
+        // Also while a rename or its Undo runs: its games stay the chosen ones.
+        let busy = self.canonical_organisation_job.is_some() || self.rename_rule.writing();
         let platforms: Vec<(String, String)> = self
             .library
             .platforms
@@ -211,12 +237,7 @@ impl App {
                 busy,
                 platforms: &platforms,
             };
-            show_rename_games(
-                ui,
-                &self.canonical_organisation,
-                &mut self.rename_games,
-                &input,
-            )
+            show_rename_games(ui, &self.canonical_organisation, &input)
         };
         // What the "missing" of the chosen systems is made of, collapsed.
         if let Some(scope) = self.canonical_organisation.scope()
@@ -260,7 +281,7 @@ impl App {
 
     /// Opens Rename Games for this scope and asks for one preview there.
     pub(super) fn open_rename_games(&mut self, scope: OrganisationScope) {
-        if !self.organisation_may_change() {
+        if self.rename_rule.writing() || !self.organisation_may_change() {
             self.library_selection.notice = Some(
                 "Rename Games is busy. Rename the selection when the current job has finished."
                     .into(),

@@ -7,7 +7,6 @@ use crate::gui_v2::routes::breadcrumb_labels;
 fn frame(
     ctx: &egui::Context,
     state: &RomOrganisationPageState,
-    page: &mut RenameGamesUi,
     events: Vec<egui::Event>,
 ) -> (egui::FullOutput, Option<RenameAction>) {
     let mut action = None;
@@ -25,7 +24,6 @@ fn frame(
             action = show_rename_games(
                 ui,
                 state,
-                page,
                 &PageInput {
                     mascot: None,
                     folded: false,
@@ -55,8 +53,7 @@ fn shows(output: &egui::FullOutput, needle: &str) -> bool {
 fn rename_games_page_has_one_scope_card_and_no_second_apply() {
     let ctx = egui::Context::default();
     let state = RomOrganisationPageState::default();
-    let mut page = RenameGamesUi::default();
-    let (output, action) = frame(&ctx, &state, &mut page, Vec::new());
+    let (output, action) = frame(&ctx, &state, Vec::new());
     assert!(shows(&output, "Rename Games"));
     assert!(shows(&output, "Choose games or a platform"));
     assert!(
@@ -67,16 +64,60 @@ fn rename_games_page_has_one_scope_card_and_no_second_apply() {
     assert!(action.is_none());
 }
 
+fn platforms(names: &[&str]) -> OrganisationScope {
+    OrganisationScope::Platforms {
+        names: names.iter().map(|name| name.to_string()).collect(),
+        games: Vec::new(),
+    }
+}
+
+/// The closed list says what is chosen now, however it was chosen, and never
+/// a platform picked earlier.
+#[test]
+fn the_platform_list_says_what_is_chosen_now() {
+    let listed: Vec<(String, String)> = ["GameBoy", "NES", "SNES"]
+        .iter()
+        .map(|name| (name.to_string(), "1".to_string()))
+        .collect();
+    let games = OrganisationScope::Games {
+        games: Vec::new(),
+        hidden_by_filter: 0,
+    };
+    let folders = OrganisationScope::Folders(Vec::new());
+    let whole = platforms(&["GameBoy", "NES", "SNES"]);
+    let one = platforms(&["SNES"]);
+    for (scope, words, picked) in [
+        (None, "Choose a platform", None),
+        (Some(&one), display_name_for("SNES"), Some("SNES")),
+        (Some(&platforms(&["GameBoy", "NES"])), "2 platforms", None),
+        (Some(&whole), "The whole library", None),
+        (Some(&games), "Games you picked", None),
+        (Some(&folders), "Folders you picked", None),
+    ] {
+        assert_eq!(chosen_words(scope, &listed), words);
+        assert_eq!(one_platform(scope).as_deref(), picked, "{words}");
+    }
+    // On the page: one platform, then the whole library after it.
+    let ctx = egui::Context::default();
+    let mut state = RomOrganisationPageState::default();
+    state.set_scope(Some(one));
+    let (output, action) = frame(&ctx, &state, Vec::new());
+    assert!(shows(&output, display_name_for("SNES")));
+    assert!(action.is_none(), "showing it chooses nothing");
+    state.set_scope(Some(games));
+    let (output, action) = frame(&ctx, &state, Vec::new());
+    assert!(shows(&output, "Games you picked"));
+    assert!(!shows(&output, display_name_for("SNES")));
+    assert!(action.is_none());
+}
+
 /// The chosen platform is named as people know it, not by its stored id.
 #[test]
 fn the_chosen_platform_is_named_as_on_every_other_page() {
     let ctx = egui::Context::default();
-    let state = RomOrganisationPageState::default();
-    let mut page = RenameGamesUi {
-        platform_choice: "AmstradGX4000".into(),
-        ..Default::default()
-    };
-    let (output, _) = frame(&ctx, &state, &mut page, Vec::new());
+    let mut state = RomOrganisationPageState::default();
+    state.set_scope(Some(platforms(&["AmstradGX4000"])));
+    let (output, _) = frame(&ctx, &state, Vec::new());
     assert!(shows(&output, "Amstrad GX4000"));
     assert!(!shows(&output, "AmstradGX4000"));
 }

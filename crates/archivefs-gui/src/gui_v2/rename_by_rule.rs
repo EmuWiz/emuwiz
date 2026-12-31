@@ -372,6 +372,7 @@ fn apply_swaps(
                 control.step.store(now.step, Relaxed);
                 control.block_end.store(now.block_end, Relaxed);
                 control.renamed_now.store(now.games_done, Relaxed);
+                control.set_at_work(now.games);
                 control.phase.store(
                     match now.stage {
                         Stage::Preparing => 1,
@@ -385,6 +386,7 @@ fn apply_swaps(
         },
     );
     control.phase.store(0, std::sync::atomic::Ordering::Relaxed);
+    control.set_at_work(&[]);
     if !applied.net_moves.is_empty() {
         let ids: Vec<&str> = applied.ids.iter().map(String::as_str).collect();
         let home = (!cfg!(test)).then(follow::home_folder).flatten();
@@ -499,6 +501,7 @@ fn apply_parts(
             }
             continue;
         }
+        control.set_at_work(&[batch[0].source.clone()]);
         // 7z and RAR archives keep their file names: named, never
         // counted as renamed, and the rest of the batch goes on.
         let (kept, batch): (Vec<_>, Vec<_>) = batch.iter().partition(|preview| {
@@ -564,6 +567,7 @@ fn apply_parts(
         let sources: std::collections::HashSet<std::path::PathBuf> =
             batch.iter().map(|preview| preview.source.clone()).collect();
         let live = control.renamed_now.clone();
+        let at_work = control.at_work.clone();
         let before = renamed_before;
         let watch: archivefs_core::dat::rename_apply::gate_pause::RecordTold =
             std::sync::Arc::new(move |record| {
@@ -576,6 +580,24 @@ fn apply_parts(
                     })
                     .count();
                 live.store(before + now, std::sync::atomic::Ordering::Relaxed);
+                // One checkpoint covers several games, perhaps of more than
+                // one system: all of them are being renamed until the next.
+                // With none left the last ones stay named while their part
+                // is finished.
+                let under_way: Vec<_> = record
+                    .entries
+                    .iter()
+                    .filter(|entry| {
+                        entry.state == archivefs_core::dat::rename_apply::EntryState::Applying
+                            && sources.contains(&entry.source_path)
+                    })
+                    .map(|entry| entry.source_path.clone())
+                    .collect();
+                if !under_way.is_empty()
+                    && let Ok(mut at_work) = at_work.lock()
+                {
+                    *at_work = under_way;
+                }
             });
         let detailed =
             archivefs_core::dat::rename_apply::gate_pause::watching_records(watch, || {
@@ -704,19 +726,16 @@ pub(super) enum PreviewMsg {
     Done,
 }
 
-fn fingerprint(
-    rows: &[RuleRow],
-    excluded: &std::collections::HashSet<std::path::PathBuf>,
-    keep_title: bool,
-) -> u64 {
+fn fingerprint(state: &RuleState) -> u64 {
     use std::hash::{Hash, Hasher};
-    let kept: Vec<RuleRow> = rows
+    let kept: Vec<RuleRow> = state
+        .rows
         .iter()
-        .filter(|row| !excluded.contains(&row.source))
+        .filter(|row| state.in_this_rename(row))
         .cloned()
         .collect();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    format!("{:?}", rule_previews(&kept, keep_title)).hash(&mut hasher);
+    format!("{:?}", rule_previews(&kept, state.keep_title)).hash(&mut hasher);
     hasher.finish()
 }
 
@@ -1040,11 +1059,17 @@ pub(super) struct RuleState {
     /// Games taken out of this rename with their checkbox; Apply and its
     /// approval cover only the others.
     pub excluded: std::collections::HashSet<std::path::PathBuf>,
+    /// The one system the question is about ("Rename selected system"); `None`
+    /// is every ticked game. Set each time Rename is pressed.
+    rename_only: Option<String>,
+    /// While one system is renamed: the other systems' rows and the games left
+    /// out of them, put back in the list when it is done.
+    set_aside: Option<by_system::SetAside>,
     /// Title-only changes for games in read-only collection archives.
     pub(super) titles: titles::Titles,
     /// The page of the preview on show (rows are drawn a page at a time).
     pub page: usize,
-    /// The "Rename N files?" question is open.
+    /// The "Rename N games?" question is open.
     pub confirming: bool,
     /// The library is being read: renaming waits until it is done.
     pub library_loading: bool,
@@ -1400,7 +1425,7 @@ impl RuleState {
                     Some("Preview the names again, then rename. Nothing was changed.".into());
                 return;
             }
-            let before = fingerprint(&self.rows, &self.excluded, self.keep_title);
+            let before = fingerprint(self);
             let games = self.last_games.clone();
             self.start_preview(games);
             if self.previewing.is_some() {
@@ -1408,10 +1433,8 @@ impl RuleState {
             }
             return;
         }
-        self.forget_refresh();
-        let excluded = std::mem::take(&mut self.excluded);
-        let mut rows = std::mem::take(&mut self.rows);
-        rows.retain(|row| !excluded.contains(&row.source));
+        let rows = self.take_rows_to_rename();
+        self.message = None;
         let keep_title = self.keep_title;
         let chunk = if self.apply_chunk == 0 {
             APPLY_CHUNK
@@ -1475,6 +1498,7 @@ impl RuleState {
                 match receiver.try_recv() {
                     Ok(PreviewMsg::Rows(mut chunk)) => {
                         chunk.iter_mut().for_each(titles::hold_back_file_rename);
+                        by_system::know_systems_of(&mut self.platforms, &self.last_games, &chunk);
                         self.rows.extend(chunk);
                     }
                     Ok(PreviewMsg::Needs(needs)) => {
@@ -1555,7 +1579,7 @@ impl RuleState {
                 self.previewed_at = Some(std::time::Instant::now());
                 self.previewing = None;
                 if let Some(before) = self.revalidating.take() {
-                    if fingerprint(&self.rows, &self.excluded, self.keep_title) == before {
+                    if fingerprint(self) == before {
                         self.start_apply();
                     } else {
                         self.message = Some(
@@ -1663,6 +1687,7 @@ impl RuleState {
         self.last_rename_hidden = false;
         self.undo_unfinished = false;
         self.last_paths = renamed.clone();
+        self.put_other_systems_back();
         let mut done_counts =
             archivefs_core::dat::rom_organisation::game_rename::RenameCounts::default();
         let mut kept_paths: Vec<(std::path::PathBuf, String)> = Vec::new();
@@ -2338,7 +2363,11 @@ impl App {
         if let (Some((done, total)), Some(id)) =
             (self.rename_rule.apply_progress(), self.rename_rule.activity)
         {
-            let progress = super::activity::JobProgress::new("Renaming games", "games")
+            let doing = self.rename_rule.systems_at_work().map_or_else(
+                || "Renaming games".into(),
+                |now| format!("Renaming games: {now}"),
+            );
+            let progress = super::activity::JobProgress::new(doing, "games")
                 .with_total(total as u64)
                 .at(done as u64);
             self.activity.update_progress(id, progress);
@@ -2929,6 +2958,7 @@ impl super::App {
     }
 }
 
+mod by_system;
 mod catalogue_route;
 mod check_games;
 mod frame_memo;
@@ -3320,7 +3350,7 @@ mod tests {
         assert!(why.contains("No verified catalogue name"), "{why}");
     }
 
-    fn card_frame(
+    pub(super) fn card_frame(
         ctx: &egui::Context,
         state: &mut RuleState,
         events: Vec<egui::Event>,
@@ -3409,7 +3439,7 @@ mod tests {
             let output = page_frame(&ctx, &mut state, size, zoom);
             let rows = all_text_rects(&output, "game ");
             let button =
-                text_rect(&output, "Rename ").or_else(|| text_rect(&output, "Rename 0 files"));
+                text_rect(&output, "Rename ").or_else(|| text_rect(&output, "Rename 0 games"));
             assert!(rows.len() >= 3, "only {} rows drawn at {zoom}", rows.len());
             if let Some(button) = button {
                 for row in &rows {
@@ -3443,7 +3473,7 @@ mod tests {
         assert_eq!(list_height(600.0, 900.0), LIST_MIN_HEIGHT);
     }
 
-    fn text_rect(output: &egui::FullOutput, needle: &str) -> Option<egui::Rect> {
+    pub(super) fn text_rect(output: &egui::FullOutput, needle: &str) -> Option<egui::Rect> {
         fn find(shape: &egui::Shape, needle: &str) -> Option<egui::Rect> {
             match shape {
                 egui::Shape::Text(text) if text.galley.text().contains(needle) => {
@@ -3457,7 +3487,7 @@ mod tests {
     }
 
     /// Clicks the button whose text contains `label`; returns what it asked for.
-    fn click(ctx: &egui::Context, state: &mut RuleState, label: &str) -> CardActions {
+    pub(super) fn click(ctx: &egui::Context, state: &mut RuleState, label: &str) -> CardActions {
         let (output, _) = card_frame(ctx, state, Vec::new());
         let at = text_rect(&output, label)
             .unwrap_or_else(|| panic!("no '{label}' on the page"))
@@ -3524,12 +3554,12 @@ mod tests {
         assert!(text_rect(&output, "Alpha The Verified.nes").is_some());
         assert!(text_rect(&output, "beta.nes").is_some());
         assert!(text_rect(&output, "Ready to rename: 2").is_some());
-        let asked = click(&ctx, &mut state, "Rename 2 files");
+        let asked = click(&ctx, &mut state, "Rename 2 games");
         assert!(!asked.apply && state.confirming, "it asks first");
         click(&ctx, &mut state, "Cancel");
         assert!(!state.confirming && f.root.join("nes").join("beta_X.nes").exists());
-        click(&ctx, &mut state, "Rename 2 files");
-        let asked = click(&ctx, &mut state, "Yes, rename 2 files");
+        click(&ctx, &mut state, "Rename 2 games");
+        let asked = click(&ctx, &mut state, "Yes, rename 2 games");
         assert!(asked.apply, "one Apply button, then the answer");
         state.start_apply();
         wait(&mut state);
@@ -3906,7 +3936,7 @@ mod tests {
             // The setup is folded into one line over a preview.
             assert_drawn(
                 &output,
-                &["Change rule", "Ready to rename: 2", "Rename 2 files"],
+                &["Change rule", "Ready to rename: 2", "Rename 2 games"],
                 zoom,
             );
             assert!(text_rect(&output, "Check names").is_none());
@@ -3923,7 +3953,7 @@ mod tests {
                     "Catalogue name",
                     "Check names",
                     "Ready to rename: 2",
-                    "Rename 2 files",
+                    "Rename 2 games",
                 ],
                 zoom,
             );
