@@ -1232,7 +1232,7 @@ fn settle(
         if wait_for_choice
             && !parts.is_empty()
             && !(applied_all(&parts, note.steps))
-            && super::bulk_request::open_requests(journal_dir, &journals)
+            && super::bulk_request::open_requests(journal_dir, journals)
                 .iter()
                 .any(|request| request.id == note.group)
         {
