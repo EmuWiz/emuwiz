@@ -1091,6 +1091,12 @@ pub(super) struct RuleState {
     permissions: permissions::PermissionCheck,
     /// "Check these games": the games the catalogue cannot name yet.
     check_games: check_games::CheckGames,
+    /// The selection whose unchecked games were already checked by themselves:
+    /// once per selection, so a check that found nothing is never repeated.
+    auto_checked: Option<check_games::ScopeKey>,
+    /// Tests start no check by themselves unless they ask for it.
+    #[cfg(test)]
+    pub(super) auto_check: bool,
     /// Rows that follow the saved checks by themselves.
     refresh: refresh::Refresh,
     rechecking: Option<Receiver<(std::path::PathBuf, Result<CandidateName, String>)>>,
@@ -1222,6 +1228,42 @@ impl RuleState {
             }
             Err(reason) => self.message = Some(reason),
         }
+    }
+
+    /// Games with no current proof are checked once, by themselves, on the
+    /// bounded worker the button uses, as soon as their preview is whole: no
+    /// one has to press anything or decide game by game. Once per selection:
+    /// a check that found nothing is not asked again until the games change.
+    fn check_unchecked_by_itself(&mut self) {
+        #[cfg(test)]
+        if !self.auto_check {
+            return;
+        }
+        if self.previewing.is_some()
+            || self.rows.is_empty()
+            || self.check_games.busy()
+            || self.applying.is_some()
+            || !matches!(self.effective_kind(), RuleKind::Catalogue)
+        {
+            return;
+        }
+        let scope = self.memoised("scope".to_owned(), || check_games::scope_key(&self.rows));
+        if self.auto_checked == Some(scope) {
+            return;
+        }
+        // Not before the start has carried the earlier checks over: this
+        // asks again once it has.
+        if check_games::unchecked_paths(&self.rows, &self.excluded, &self.check_games).is_empty() {
+            if !check_games::unchecked_paths_whenever(&self.rows, &self.excluded, &self.check_games)
+                .is_empty()
+            {
+                return;
+            }
+            self.auto_checked = Some(scope);
+            return;
+        }
+        self.auto_checked = Some(scope);
+        self.start_check_games();
     }
 
     /// The last check's account, only while the games on the page are the ones
@@ -1492,6 +1534,7 @@ impl RuleState {
                 }
             }
         }
+        self.check_unchecked_by_itself();
         self.poll_refresh();
         if let Some(line) = self.poll_permissions() {
             self.message = Some(line);
