@@ -989,6 +989,82 @@ fn the_pictures_of_longer_rings_follow_their_games_batch_by_batch() {
     }
 }
 
+/// The catch-up that runs when a mark's reason ends (RetroArch closed) must not
+/// work the pictures of a finished ring out from names a second time: each
+/// name then holds another game's picture, and the picture would move again.
+#[test]
+fn the_catch_up_of_a_finished_ring_does_not_move_its_followed_pictures_again() {
+    use crate::dat::rom_organisation::playlist_follow as follow;
+    let ring = ["K [a].nes", "K [a2].nes", "K [a3].nes"];
+    let lib = Ring::new(&ring);
+    std::fs::create_dir_all(lib.folder.join("covers")).unwrap();
+    for name in &ring {
+        let stem = name.trim_end_matches(".nes");
+        std::fs::write(
+            lib.folder.join("covers").join(format!("{stem}.png")),
+            format!("cover of {stem}"),
+        )
+        .unwrap();
+    }
+    let previews = lib.previews_of(&ring, "ring-catch-up");
+    let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+    let journal = lib.journal();
+    let mut ids: Vec<String> = Vec::new();
+    let applied = apply_rings(
+        &refs,
+        &lib.db,
+        &journal,
+        &RetroArchSaveLocations::default(),
+        1,
+        &AtomicBool::new(false),
+        Hooks {
+            parent: "catch-up-test",
+            after_batch: &mut |id| {
+                ids.push(id.to_string());
+                let journals = crate::dat::rename_apply::journal::list_journals(&journal).0;
+                let moves: BTreeMap<PathBuf, PathBuf> = journals
+                    .iter()
+                    .filter(|journal| journal.transaction_id == id)
+                    .flat_map(follow::applied_moves)
+                    .collect();
+                follow::follow_in_home_stage(
+                    follow::FollowStage::Artwork,
+                    None,
+                    &journal,
+                    &[id],
+                    follow::FollowKind::Follow,
+                    &moves,
+                );
+            },
+            progress: &mut |_| {},
+        },
+    );
+    assert!(applied.results.iter().all(|(_, result)| result.is_ok()));
+    let covers = || -> BTreeMap<String, String> {
+        std::fs::read_dir(lib.folder.join("covers"))
+            .unwrap()
+            .flatten()
+            .map(|entry| {
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    std::fs::read_to_string(entry.path()).unwrap(),
+                )
+            })
+            .collect()
+    };
+    let followed = covers();
+    assert!(
+        followed.keys().all(|name| !name.contains("(swapping")),
+        "{followed:?}"
+    );
+    for id in &ids {
+        follow::mark_follow_pending(&journal, id);
+    }
+    // The reason that held the mark is over: the catch-up runs.
+    follow::finish_follows(None, &journal, Some(&ids));
+    assert_eq!(covers(), followed, "no picture moved a second time");
+}
+
 /// One title in two formats (the same name as .nes and as .sfc) with one
 /// picture between them, each file in a ring of its own: the picture must not
 /// be left under a temporary name, whatever is done with it.

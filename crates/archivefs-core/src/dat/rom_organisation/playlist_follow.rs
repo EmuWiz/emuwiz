@@ -1260,6 +1260,10 @@ pub fn finish_follows(
     // name, or a different file at each): the others follow, the mark stays
     // and is never removed meanwhile.
     let mut unsettled: Vec<(&str, Waiting)> = Vec::new();
+    // Steps of a finished (or wholly put back) ring whose moves come from the
+    // journals: their artwork is not worked out again from names when History
+    // already records it followed (see [`artwork_already_followed`]).
+    let mut ring_steps: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for id in &ids {
         let Some(transaction) = journals.iter().find(|j| &j.transaction_id == id) else {
             // Gone for good only when every journal could be read: one that
@@ -1297,7 +1301,10 @@ pub fn finish_follows(
         // settled. The journal says what each step did, so for a whole ring
         // that is finished (or wholly put back) the steps' own moves stand.
         let (forward, back, unsettled_here) = match ring_moves(transaction, &journals) {
-            Some((forward, back)) => (forward, back, None),
+            Some((forward, back)) => {
+                ring_steps.insert(id.as_str());
+                (forward, back, None)
+            }
             None => (forward, back, unsettled_here),
         };
         if let Some(why) = unsettled_here {
@@ -1313,8 +1320,19 @@ pub fn finish_follows(
                 // Artwork follows below, in step order.
                 later[slot].push((id.as_str(), group_step(transaction), moves));
             } else {
+                // A ring step whose artwork History already records as
+                // followed goes on with the lists only: the pictures are not
+                // moved a second time (a name is free again, or held by
+                // another game's picture, once the ring is over).
+                let stage = if ring_steps.contains(id.as_str())
+                    && artwork_already_followed(journal_dir, id, kind, &moves)
+                {
+                    FollowStage::Lists
+                } else {
+                    FollowStage::All
+                };
                 lines.extend(follow_in_home_locked(
-                    FollowStage::All,
+                    stage,
                     home,
                     journal_dir,
                     &[id.as_str()],
@@ -1341,6 +1359,9 @@ pub fn finish_follows(
             batches.sort_by(|a, b| a.1.0.cmp(&b.1.0).then(b.1.1.cmp(&a.1.1)));
         }
         for (id, _, moves) in &batches {
+            if ring_steps.contains(*id) && artwork_already_followed(journal_dir, id, kind, moves) {
+                continue;
+            }
             lines.extend(follow_in_home_locked(
                 FollowStage::Artwork,
                 home,
@@ -1386,6 +1407,30 @@ pub fn finish_follows(
         };
     }
     (!lines.is_empty()).then(|| lines.join(" "))
+}
+
+/// Whether History already records the artwork and manuals beside the games
+/// as followed for these moves of this step: an event of the same kind for
+/// them that was really done (not a plan) and left nothing behind. Only used
+/// for a step of a finished ring: there the files at a name are other
+/// games' once the ring is over, so working the pictures out from names a
+/// second time would move correct ones again (window 2026-12-31: three
+/// pictures moved twice after their step had followed).
+fn artwork_already_followed(
+    journal_dir: &Path,
+    id: &str,
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) -> bool {
+    events_of(journal_dir, id).iter().any(|event| {
+        event.target == Target::RomMedia
+            && event.kind == kind
+            && !event.planned
+            && event.skipped.is_empty()
+            && moves
+                .iter()
+                .all(|(from, to)| event.moves.iter().any(|(f, t)| f == from && t == to))
+    })
 }
 
 /// The moves of one step of a ring of games that trade names, when the whole
