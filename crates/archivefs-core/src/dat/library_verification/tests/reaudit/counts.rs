@@ -488,6 +488,8 @@ fn the_count_and_the_list_of_folders_agree_with_a_removed_game_folder() {
     let old = f.dir.path().join("old");
     std::fs::create_dir_all(&old).unwrap();
     std::fs::write(old.join("still.bin"), b"still there").unwrap();
+    // So the later removal always moves the folder's time (coarse ticks).
+    crate::record_standing::tests::set_folder_time_in_the_past(&old);
     let set_folders = |folders: &[PathBuf]| {
         crate::Database::open_or_create(&f.db)
             .unwrap()
