@@ -191,6 +191,18 @@ fn stage_disc_archive_mounted(
     Ok(StagedCartridge::mounted(mount, path))
 }
 
+/// Said before anything is written when the cache drive is too full.
+fn enough_room(needed: u64, free: u64) -> Result<(), String> {
+    if free < needed {
+        return Err(format!(
+            "There is not enough free space to unpack this disc: {:.1} GB are needed (the disc and a safety margin) and {:.1} GB are free. Free some space, or choose another folder for the cache. Nothing was unpacked and your archive was not changed.",
+            needed as f64 / 1e9,
+            free as f64 / 1e9
+        ));
+    }
+    Ok(())
+}
+
 /// What the unpacking would need on disk: the image and a margin.
 pub fn bytes_needed(disc: &DiscInArchive) -> u64 {
     disc.size
@@ -219,15 +231,10 @@ pub fn stage_disc_archive_for_play(
             settings.temporary_limit_gb
         ));
     }
-    let needed = bytes_needed(&disc);
-    let free = crate::recovery::prepared_media::available_bytes(folder)?;
-    if free < needed {
-        return Err(format!(
-            "not enough free space to unpack this disc: {} GB needed, {} GB free",
-            needed.div_ceil(1_000_000_000),
-            free / 1_000_000_000
-        ));
-    }
+    enough_room(
+        bytes_needed(&disc),
+        crate::recovery::prepared_media::available_bytes(folder)?,
+    )?;
     sweep_abandoned(folder);
     let dir = tempfile::Builder::new()
         .prefix(&format!("{PREFIX}{}-", std::process::id()))
@@ -540,5 +547,17 @@ mod tests {
         assert_eq!(keep.method, ArchiveAccess::Extract);
         assert!(keep.note.unwrap().contains("ZIP"));
         assert_eq!(plan_access(DiscPlayMode::Temporary, true).note, None);
+    }
+
+    #[test]
+    fn too_little_room_is_said_plainly_before_anything_is_unpacked() {
+        let message = enough_room(2_500_000_000, 1_000_000_000).unwrap_err();
+        assert!(message.contains("not enough free space"), "{message}");
+        assert!(
+            message.contains("2.5 GB") && message.contains("1.0 GB"),
+            "{message}"
+        );
+        assert!(message.contains("Nothing was unpacked"), "{message}");
+        assert!(enough_room(1, 1).is_ok());
     }
 }
