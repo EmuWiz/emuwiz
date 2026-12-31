@@ -358,7 +358,10 @@ reads no game content and changes nothing. Output: one JSON object per line.
   --rename <system>   also run the Rename page's own preview (catalogue names)
                       for every game of that system, and count what it would
                       do and why not (repeatable). Games in FUSE mounts are
-                      skipped and counted.";
+                      skipped and counted.
+  --carry-over        first do what the app's start does: move saved results
+                      to renamed lists of the same content (reads no game).
+                      WRITES the database given: use it on a copy only.";
 
 /// `collection breakdown`: the app's own count, game by game, and the
 /// saved-evidence judgement behind it.
@@ -366,6 +369,7 @@ fn breakdown(args: Vec<String>) -> Outcome {
     use std::collections::BTreeMap;
     let mut database = None;
     let mut rename_systems: Vec<String> = Vec::new();
+    let mut carry_over = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -373,6 +377,7 @@ fn breakdown(args: Vec<String>) -> Outcome {
                 println!("{BREAKDOWN_USAGE}");
                 return Ok(());
             }
+            "--carry-over" => carry_over = true,
             "--rename" => rename_systems.push(args.next().ok_or("--rename needs a system")?),
             "--database" => {
                 database = Some(absolute(&args.next().ok_or("--database needs a file")?))
@@ -390,6 +395,16 @@ fn breakdown(args: Vec<String>) -> Outcome {
         "{}",
         serde_json::json!({"kind": "catalogues", "configured": configured.len()})
     );
+    if carry_over {
+        // What the app's start does first: results whose list has the same
+        // content under a new id move to it, unread. Writes the database
+        // given, so only ever a copy.
+        let report = archivefs_core::dat::reaudit::relink_saved_results(&database, &configured)?;
+        println!(
+            "{}",
+            serde_json::json!({"kind": "carry_over", "relinked": report.relinked, "left": report.left(), "line": report.line()})
+        );
+    }
 
     // 1. Every saved verified result as the app judges it now.
     let db = archivefs_core::Database::open_read_only(&database)?;
