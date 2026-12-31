@@ -1284,9 +1284,9 @@ impl<'a> BulkRenames<'a> {
             let Some((_, representative)) = representative else {
                 continue;
             };
-            let Some(group) = rename_group_of(representative) else {
+            if rename_group_of(representative).is_none() {
                 continue;
-            };
+            }
             // Every step's files, so counts, games, the Undo preview and its
             // confirmation are those of the whole bulk rename.
             let mut whole = (*representative).clone();
