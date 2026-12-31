@@ -392,3 +392,74 @@ fn a_disc_no_installed_list_names_with_certainty_is_offered_its_list() {
         .is_empty()
     );
 }
+
+/// A long list of three systems, every game checked and in no installed list.
+fn long_page() -> RuleState {
+    let mut state = RuleState::default();
+    for n in 0..super::super::frame_memo::LONG_LIST + 100 {
+        let path = PathBuf::from(format!("/g/{n}.bin"));
+        state.rows.push(row(&path.to_string_lossy()));
+        let system = [CDTV, NES, "Amiga"][n % 3];
+        state.platforms.insert(path.clone(), system.into());
+        state
+            .check_games
+            .set_outcome(path, GameOutcome::NotInCatalogue);
+    }
+    state
+}
+
+/// The page asks for every system, several times a frame: a look through all
+/// games for each made every redraw of a large library take over a second.
+#[test]
+fn a_long_list_is_looked_through_once_for_all_its_systems() {
+    let state = long_page();
+    let before = state.worked_out();
+    for _ in 0..20 {
+        for system in [CDTV, NES, "Amiga", "No such system"] {
+            let counted = waiting(&state, system);
+            assert_eq!(counted.for_list, waiting_for_list(&state, system).len());
+            assert_eq!(counted.unnamed > 0, system != "No such system");
+        }
+    }
+    assert_eq!(state.worked_out(), before + 1, "one look for every system");
+}
+
+/// The same number of outcomes as before a check, but another one: the counts
+/// follow at once.
+#[test]
+fn a_check_done_again_is_seen_although_the_number_of_outcomes_is_the_same() {
+    let mut state = long_page();
+    let before = waiting(&state, CDTV);
+    let game = PathBuf::from("/g/0.bin");
+    state.check_games.forget(std::slice::from_ref(&game));
+    state
+        .check_games
+        .set_outcome(game, GameOutcome::KindNotListed);
+    let after = waiting(&state, CDTV);
+    assert_eq!(after.without_known_list, before.without_known_list + 1);
+}
+
+/// While a preview adds rows every frame has a longer list: the counts of a
+/// moment ago stand meanwhile, and are exact as soon as it is over.
+#[test]
+fn counts_stand_for_a_moment_while_a_preview_adds_rows() {
+    let mut state = long_page();
+    state.pretend_previewing_for_test();
+    let before = waiting(&state, CDTV);
+    let looks = state.worked_out();
+    let more = PathBuf::from("/g/more.bin");
+    state.rows.push(row("/g/more.bin"));
+    state.platforms.insert(more, CDTV.into());
+    assert_eq!(waiting(&state, CDTV), before);
+    assert_eq!(state.worked_out(), looks, "not looked through again yet");
+    state.excluded.insert(PathBuf::from("/g/0.bin"));
+    assert_ne!(
+        waiting(&state, CDTV),
+        before,
+        "a choice of the person is seen at once"
+    );
+    state.excluded.clear();
+    state.stop_pretending_for_test();
+    let over = waiting(&state, CDTV);
+    assert_eq!(over.unnamed, before.unnamed + 1, "exact once it is over");
+}

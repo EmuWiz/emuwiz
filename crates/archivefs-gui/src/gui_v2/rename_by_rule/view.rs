@@ -453,14 +453,19 @@ fn pill(ui: &mut egui::Ui, text: String, chosen: bool) -> bool {
 }
 
 fn systems(state: &RuleState) -> Vec<(String, usize)> {
-    let mut counts = std::collections::BTreeMap::new();
-    for row in &state.rows {
-        let name = state.platform_of(&row.source);
-        if !name.is_empty() {
-            *counts.entry(name.to_owned()).or_insert(0) += 1;
+    state.memoised("systems".to_owned(), || {
+        let mut counts: std::collections::BTreeMap<&str, usize> = Default::default();
+        for row in &state.rows {
+            let name = state.platform_of(&row.source);
+            if !name.is_empty() {
+                *counts.entry(name).or_default() += 1;
+            }
         }
-    }
-    counts.into_iter().collect()
+        counts
+            .into_iter()
+            .map(|(name, games)| (name.to_owned(), games))
+            .collect()
+    })
 }
 
 fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: bool) {
@@ -508,16 +513,24 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
         }
         // Check Again for what is shown, also after a check that settled
         // nothing (owner 2026-12-28).
-        let again = super::check_again_paths(state);
-        if !again.is_empty()
-            && page_kit::secondary_button(ui, &format!("Check again ({})", again.len()))
+        let name = format!(
+            "check-again:{:?}:{}:{}",
+            state.filter,
+            state.system,
+            state.no_catalogue_for.len()
+        );
+        let again = state.memoised(name, || super::check_again_paths(state).len());
+        if again > 0
+            && page_kit::secondary_button(ui, &format!("Check again ({again})"))
                 .on_hover_text(
                     "Checks the games shown here that are not ready against your catalogues \
                      again, also those an earlier check could not settle. Nothing is renamed.",
                 )
                 .clicked()
         {
-            state.why_asked = Some(super::why_not_ready::WhyAction::Check(again));
+            state.why_asked = Some(super::why_not_ready::WhyAction::Check(
+                super::check_again_paths(state),
+            ));
         }
         let systems = systems(state);
         if !wide && systems.len() > 1 {
@@ -1011,7 +1024,9 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
     }
     if state.ready_count() == 0
         && !state.rows.is_empty()
-        && state.rows.iter().all(super::titles::row_title_only)
+        && state.memoised("all title only".to_owned(), || {
+            state.rows.iter().all(super::titles::row_title_only)
+        })
     {
         ui.label(
             egui::RichText::new(

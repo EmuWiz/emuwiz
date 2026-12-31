@@ -20,15 +20,45 @@ pub(super) const LONG_LIST: usize = 5_000;
 /// changed ([`Key`]), however long a pass takes (a time limit shorter than one
 /// pass never keeps anything: window run on 61,554 games).
 pub(super) const KEPT_FOR: Duration = Duration::from_secs(30);
+/// While a preview is still adding rows, an answer about the rows so far is
+/// kept at least this long: every frame has new rows, and looking through all
+/// of them for every answer made each frame take seconds.
+const KEPT_WHILE_FILLING: Duration = Duration::from_secs(1);
+/// And at least this many times what working it out cost, so that the page
+/// spends most of its time on something else.
+const COST_SHARE: u32 = 10;
 
 /// What the whole-list answers are made from, cheaply read: the games and the
 /// ones left out as counted, the checks' own counters, and a number bumped
 /// where rows are changed in place.
-pub(super) type Key = (usize, usize, u64, (usize, bool, bool, bool));
+pub(super) type Key = (usize, usize, u64, super::check_games::MemoKey);
+
+struct Kept {
+    at: Instant,
+    cost: Duration,
+    key: Key,
+    answer: Box<dyn Any>,
+}
+
+impl Kept {
+    /// Still true now, or (`filling`) true of the rows a moment ago: rows are
+    /// only added while a preview fills the list, so nothing kept points at a
+    /// row that is not there.
+    fn holds(&self, now: &Key, filling: bool) -> bool {
+        let age = self.at.elapsed();
+        if self.key == *now {
+            return age < KEPT_FOR;
+        }
+        let only_more_rows = self.key.0 >= LONG_LIST
+            && self.key.0 <= now.0
+            && (self.key.1, self.key.2, &self.key.3) == (now.1, now.2, &now.3);
+        filling && only_more_rows && age < KEPT_WHILE_FILLING.max(self.cost * COST_SHARE)
+    }
+}
 
 #[derive(Default)]
 pub(super) struct FrameMemo {
-    slots: HashMap<String, (Instant, Key, Box<dyn Any>)>,
+    slots: HashMap<String, Kept>,
     /// Bumped where a row is replaced in place (its length does not change).
     pub(super) epoch: u64,
     /// How many times an answer was worked out (for tests).
@@ -36,8 +66,8 @@ pub(super) struct FrameMemo {
 }
 
 impl RuleState {
-    /// `compute()`, or the answer kept from the last second when the list is
-    /// long and has the same number of rows.
+    /// `compute()`, or on a long list the answer kept while nothing it is made
+    /// from changed (while a preview adds rows: for a moment, see [`Kept`]).
     pub(super) fn memoised<T: Clone + 'static>(
         &self,
         name: String,
@@ -48,18 +78,25 @@ impl RuleState {
         }
         let key = self.memo_key();
         if let Ok(memo) = self.memo.try_borrow()
-            && let Some((at, was, kept)) = memo.slots.get(&name)
-            && *was == key
-            && at.elapsed() < KEPT_FOR
-            && let Some(kept) = kept.downcast_ref::<T>()
+            && let Some(kept) = memo.slots.get(&name)
+            && kept.holds(&key, self.previewing.is_some())
+            && let Some(answer) = kept.answer.downcast_ref::<T>()
         {
-            return kept.clone();
+            return answer.clone();
         }
+        let started = Instant::now();
         let answer = compute();
         if let Ok(mut memo) = self.memo.try_borrow_mut() {
             memo.worked_out += 1;
-            memo.slots
-                .insert(name, (Instant::now(), key, Box::new(answer.clone())));
+            memo.slots.insert(
+                name,
+                Kept {
+                    at: Instant::now(),
+                    cost: started.elapsed(),
+                    key,
+                    answer: Box::new(answer.clone()),
+                },
+            );
         }
         answer
     }

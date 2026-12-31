@@ -1310,6 +1310,7 @@ impl RuleState {
     pub fn start_preview(&mut self, games: Vec<RuleGame>) {
         self.message = None;
         self.rows.clear();
+        self.rows_changed_in_place();
         self.begin_whole_preview();
         let (database, _, saves) = match self.locations() {
             Ok(paths) => paths,
@@ -1833,6 +1834,11 @@ impl RuleState {
         std::mem::forget(send);
         self.previewing = Some(receive);
         self.control = Some(std::sync::Arc::new(PreviewControl::default()));
+    }
+
+    #[cfg(test)]
+    pub(super) fn stop_pretending_for_test(&mut self) {
+        self.previewing = None;
     }
 
     /// Asks a running preview to stop between games.
