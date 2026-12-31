@@ -151,45 +151,6 @@ pub fn preflight_scummvm_launch(
         inspect_scummvm_directory_with_executable(folder, &binding.executable)
     });
     let (identity, facts) = canonical_identity_from_game_report(&report);
-    let verified_id = report.verified_scummvm_game_id().ok_or_else(|| {
-        let slow = report
-            .evidence
-            .iter()
-            .any(|evidence| evidence.diagnostic.contains("timed out"));
-        error(
-            ScummVmLaunchPreflightErrorKind::ScummVmGameIdUnavailable,
-            if slow {
-                "ScummVM did not finish looking at the game's folder in time (the drive may still be waking up). Nothing was started; press Play again."
-            } else {
-                "fresh ScummVM detection did not provide a verified engine:game ID"
-            },
-        )
-    })?;
-    let CanonicalIdentityStatus::Resolved(resolved) = &identity else {
-        let kind = match identity {
-            CanonicalIdentityStatus::Conflicting => {
-                ScummVmLaunchPreflightErrorKind::IdentityMismatch
-            }
-            CanonicalIdentityStatus::Unknown => ScummVmLaunchPreflightErrorKind::IdentityUnresolved,
-            CanonicalIdentityStatus::Resolved(_) => unreachable!(),
-        };
-        return Err(error(
-            kind,
-            "fresh ScummVM identity did not resolve uniquely",
-        ));
-    };
-    if resolved.platform_id != "ScummVM"
-        || resolved.game_key != request.expected_game_key
-        || verified_id != request.expected_game_key
-        || !facts.iter().any(|fact| {
-            matches!(fact, crate::launch::input_projection::VerifiedIdentityFact::ScummVmGameId(id) if id == verified_id)
-        })
-    {
-        return Err(error(
-            ScummVmLaunchPreflightErrorKind::IdentityMismatch,
-            "fresh detector identity does not match the user-authorized ScummVM game ID",
-        ));
-    }
 
     // A damaged game starts from EmuWiz's repaired copy. Its saves stay where
     // they always are, under the game ID.
@@ -202,28 +163,81 @@ pub fn preflight_scummvm_launch(
             "this game starts from a repaired copy, which a trainer profile cannot use; play it without the profile",
         ));
     }
-    let command_plan = build_scummvm_command_plan_with_trainer(
-        &identity,
-        Some(verified_id),
-        &start.folder,
-        &Ok(binding),
-        request.trainer.as_ref(),
-    );
-    if !command_plan.blockers.is_empty() {
-        return Err(error(
-            ScummVmLaunchPreflightErrorKind::CommandBlocked,
-            format!(
-                "ScummVM command plan reported {} blocker(s)",
-                command_plan.blockers.len()
-            ),
-        ));
-    }
-    let command = command_plan.command.ok_or_else(|| {
-        error(
-            ScummVmLaunchPreflightErrorKind::CommandMissing,
-            "ScummVM command plan produced no command",
-        )
-    })?;
+
+    let command = match (report.verified_scummvm_game_id(), &identity) {
+        (Some(verified_id), CanonicalIdentityStatus::Resolved(resolved)) => {
+            if resolved.platform_id != "ScummVM"
+                || resolved.game_key != request.expected_game_key
+                || verified_id != request.expected_game_key
+                || !facts.iter().any(|fact| {
+                    matches!(fact, crate::launch::input_projection::VerifiedIdentityFact::ScummVmGameId(id) if id == verified_id)
+                })
+            {
+                return Err(error(
+                    ScummVmLaunchPreflightErrorKind::IdentityMismatch,
+                    "fresh detector identity does not match the user-authorized ScummVM game ID",
+                ));
+            }
+            let command_plan = build_scummvm_command_plan_with_trainer(
+                &identity,
+                Some(verified_id),
+                &start.folder,
+                &Ok(binding),
+                request.trainer.as_ref(),
+            );
+            if !command_plan.blockers.is_empty() {
+                return Err(error(
+                    ScummVmLaunchPreflightErrorKind::CommandBlocked,
+                    format!(
+                        "ScummVM command plan reported {} blocker(s)",
+                        command_plan.blockers.len()
+                    ),
+                ));
+            }
+            command_plan.command.ok_or_else(|| {
+                error(
+                    ScummVmLaunchPreflightErrorKind::CommandMissing,
+                    "ScummVM command plan produced no command",
+                )
+            })?
+        }
+        (_, CanonicalIdentityStatus::Conflicting) => {
+            return Err(error(
+                ScummVmLaunchPreflightErrorKind::IdentityMismatch,
+                "fresh ScummVM identity conflicted",
+            ));
+        }
+        // Fresh `--detect` was inconclusive (e.g. unknown variant or multi-target
+        // folder that standalone ScummVM launches directly). Preserve the
+        // distinction: never manufacture a ResolvedIdentity, never pass a stale
+        // game ID that could cross-associate saves/cheats, and never allow
+        // trainers without verified identity; permit ordinary playback via
+        // ScummVM's own `--auto-detect`.
+        (None, _) if request.trainer.is_none() => {
+            let slow = report
+                .evidence
+                .iter()
+                .any(|evidence| evidence.diagnostic.contains("timed out"));
+            if slow {
+                return Err(error(
+                    ScummVmLaunchPreflightErrorKind::ScummVmGameIdUnavailable,
+                    "ScummVM did not finish looking at the game's folder in time (the drive may still be waking up). Nothing was started; press Play again.",
+                ));
+            }
+            crate::launch::scummvm_command::build_scummvm_unverified_launch_command(
+                &start.folder,
+                None,
+                &binding,
+            )
+            .map_err(|detail| error(ScummVmLaunchPreflightErrorKind::CommandBlocked, detail))?
+        }
+        _ => {
+            return Err(error(
+                ScummVmLaunchPreflightErrorKind::ScummVmGameIdUnavailable,
+                "fresh ScummVM detection did not provide a verified engine:game ID",
+            ));
+        }
+    };
     // The row must still lead to the folder that was just checked.
     if resolve_linked_content(&request.selected_game_folder)? != launch_content {
         return Err(error(

@@ -733,6 +733,13 @@ pub fn build_retroarch_command_plan_with_grants(
             None
         }
         [executable] => exact_path(executable, "RetroArch executable", &mut blockers),
+        many if profile.profile_kind == ProfileKind::Native => {
+            // Multiple PATH entries (e.g. ~/.local/bin/retroarch + /usr/games/retroarch
+            // or /usr/bin vs /bin symlink) should follow normal PATH precedence rather
+            // than hard-blocking every RetroArch launch. Explicit user installation
+            // overrides are already applied upstream via `emulator_install_choice`.
+            exact_path(many[0], "RetroArch executable", &mut blockers)
+        }
         _ => {
             blockers.push(blocker(
                 LaunchBlockerKind::AmbiguousRetroArchExecutable,
@@ -1108,7 +1115,7 @@ mod tests {
 
     #[test]
     fn ambiguous_executable_or_core_blocks() {
-        let ambiguous_executable = build_retroarch_command_plan(
+        let multiple_native = build_retroarch_command_plan(
             &resolved(),
             &candidate(Some(PathBuf::from("/games/game.chd"))),
             &report(
@@ -1116,21 +1123,13 @@ mod tests {
                 vec![core("mednafen_psx", Some("PlayStation"))],
             ),
         );
-        // Both distinct programs are named, so the refusal is actionable.
-        let detail = &ambiguous_executable
-            .blockers
-            .iter()
-            .find(|b| b.kind == LaunchBlockerKind::AmbiguousRetroArchExecutable)
-            .unwrap()
-            .detail;
-        assert!(
-            detail.contains("/usr/bin/retroarch") && detail.contains("/opt/retroarch/retroarch"),
-            "{detail}"
+        // Multiple native PATH executables resolve deterministically to the
+        // first PATH entry instead of hard-blocking every RetroArch launch.
+        assert!(multiple_native.blockers.is_empty());
+        assert_eq!(
+            multiple_native.command.unwrap().executable,
+            PathBuf::from("/usr/bin/retroarch")
         );
-        assert!(has_blocker(
-            &ambiguous_executable,
-            LaunchBlockerKind::AmbiguousRetroArchExecutable
-        ));
 
         let ambiguous_core = build_retroarch_command_plan(
             &resolved(),

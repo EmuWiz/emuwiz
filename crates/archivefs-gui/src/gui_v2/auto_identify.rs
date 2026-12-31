@@ -2148,10 +2148,21 @@ impl super::App {
         if self.auto_identify.last_count.is_none() && !cfg!(test) {
             self.auto_identify.read_last_count(load_last_count);
         }
-        // Carrying the saved results over to the installed lists is a step of
-        // its own, at the start, ahead of any count and whatever page is open:
-        // a page that reads results waits for its report, browsing does not.
-        if !cfg!(test) && self.auto_identify.relink_due(frame.ready) {
+        // Do not hammer the disk with catalogue hashing and full-library
+        // report loading while the user is simply starting up, browsing, or
+        // playing games — while preserving the user's explicit automatic
+        // identification preference (`self.auto_identify.enabled`).
+        let on_identification_page = matches!(
+            self.router.current.section(),
+            super::Section::Check
+                | super::Section::Dat
+                | super::Section::DatVerification
+                | super::Section::Duplicates
+                | super::Section::Sources
+                | super::Section::Build
+        );
+        let needs_catalogue_work = on_identification_page || self.auto_identify.enabled;
+        if !cfg!(test) && needs_catalogue_work && self.auto_identify.relink_due(frame.ready) {
             let results_moved = self.auto_identify.results_moved.clone();
             let relink_reported = self.auto_identify.relink_reported.clone();
             crate::gui_v2::backend::spawn_worker(move || {
@@ -2180,7 +2191,8 @@ impl super::App {
                 archivefs_core::phase_log::mark("carry over: done");
             });
         }
-        if let Some(hand_over) = self.auto_identify.count_due(now, frame)
+        if needs_catalogue_work
+            && let Some(hand_over) = self.auto_identify.count_due(now, frame)
             && !cfg!(test)
         {
             let results_moved = self.auto_identify.results_moved.clone();
@@ -2193,20 +2205,19 @@ impl super::App {
                 let snapshot = crate::dat_catalogue_picker::load_inventory_snapshot()
                     .map_err(|e| e.to_string())?;
                 archivefs_core::phase_log::mark("count: catalogue inventory loaded");
-                // A newer pack names every list again: results of a list
-                // whose content is the same move to its new id, unread. The
-                // start did this already, on its own; this is for a list
-                // update that arrives while EmuWiz runs (nothing left to move
-                // costs one index read).
-                carry_results_over(
-                    &database,
-                    snapshot.inputs(),
-                    &results_moved,
-                    &relink_reported,
-                );
-                archivefs_core::phase_log::mark(
-                    "count: saved results carried over to the installed lists",
-                );
+                // Avoid re-running carry_results_over if startup carry-over
+                // already completed this session.
+                if !relink_reported.load(Ordering::Relaxed) {
+                    carry_results_over(
+                        &database,
+                        snapshot.inputs(),
+                        &results_moved,
+                        &relink_reported,
+                    );
+                    archivefs_core::phase_log::mark(
+                        "count: saved results carried over to the installed lists",
+                    );
+                }
                 let (note, counted) =
                     archivefs_core::dat::catalogue_change::paths().map_err(|e| e.to_string())?;
                 let (counts, planned) =

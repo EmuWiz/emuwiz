@@ -1052,6 +1052,12 @@ impl NativeWorkflows {
             .sync_blue(emulator_running);
 
         self.app.launch_standalone.show_disc_progress(context);
+        // A launch pressed on a card since the last frame is noted before its
+        // answer is taken: a refusal is often there already, and one never
+        // seen running would be lost, as if Play had done nothing.
+        if self.launch_active() && !self.launch_was_active {
+            self.observe_launch_activity(activity);
+        }
         let changed = self.app.launch_retroarch.poll()
             | self.app.launch_dolphin.poll()
             | self.app.launch_pcsx2.poll()
@@ -2255,6 +2261,9 @@ impl NativeWorkflows {
                 | ReadinessAction::AddArcadeFolder
         ) {
             self.setup_for_game = Some(game_id);
+            // The refusal that sent the player here is answered by whatever
+            // they choose; it must not outlive the choice.
+            self.disc_play_refused = None;
         }
         if action == ReadinessAction::PrepareCopy {
             self.recover_game = Some(game_id);
@@ -6537,6 +6546,14 @@ impl NativeWorkflows {
                 technical.into(),
             )),
         );
+    }
+
+    /// A launch pressed on a card whose refusal is there before the next frame.
+    #[cfg(test)]
+    pub(super) fn refused_at_once_for_test(&mut self, path: &Path, why: &str) {
+        self.app
+            .launch_standalone
+            .refused_at_once_for_test(path, why);
     }
 
     /// How the last launch of this game went, if it went wrong.
