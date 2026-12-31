@@ -447,7 +447,7 @@ fn folder_list_with(
         preserved,
         romm,
         plan: _,
-    } = record_rows(db, gate, places, &follow)?;
+    } = record_rows(db, gate, places, true, &follow)?;
     let records_took = started.elapsed();
     log::info!("folder clean-up records: {}", follow.times());
     let progress = &|done| {
@@ -594,11 +594,15 @@ fn proven_pairs(db: &Database, looked: &super::Classified) -> Result<Vec<Pair>> 
 }
 
 /// The record rows: Forget's classification of every record, with the
-/// chosen-retirement rule, grouped by folder.
+/// chosen-retirement rule, grouped by folder. Without `offer_empty` the old
+/// records with nothing on them are not sorted, and none is offered.
+/// `preserved` then counts only the marked records: never show it from such a
+/// look.
 fn record_rows(
     db: &Database,
     gate: &PathGate,
     places: &Places,
+    offer_empty: bool,
     follow: &super::Follow,
 ) -> Result<Records> {
     let looked = super::classified(db, gate, None, true, None, follow)?;
@@ -870,6 +874,7 @@ fn record_rows(
     let candidates = plan
         .entries
         .iter()
+        .filter(|_| offer_empty)
         .filter(|entry| !looked.copies.contains(&entry.archive_id))
         .filter(|entry| {
             gone.contains(&entry.archive_id)
@@ -892,7 +897,9 @@ fn record_rows(
             }
         })
         .collect();
-    follow.at("Looking for old records with nothing on them", 0, 0)?;
+    if offer_empty {
+        follow.at("Looking for old records with nothing on them", 0, 0)?;
+    }
     let marked = db.records_with_marks()?;
     let (mut empty_records, mut held) =
         super::empty_records::sort(db, gate, &looked.rows, &looked.active, &marked, candidates)?;
@@ -1119,7 +1126,8 @@ pub fn clean_up_everything(
     }
     let (mut plan, mut left) = (None, 0);
     if !(combine.is_empty() && retire.is_empty()) {
-        let again = look_again(db, gate, places, progress, cancel)?;
+        // Nothing of the old records was chosen: they are not sorted again.
+        let again = look_again(db, gate, places, !retire.is_empty(), progress, cancel)?;
         let ids = |groups: &[super::empty_records::EmptyGroup]| -> BTreeSet<i64> {
             groups.iter().flat_map(|g| g.ids.iter().copied()).collect()
         };
@@ -1170,13 +1178,14 @@ fn look_again(
     db: &Database,
     gate: &PathGate,
     places: &Places,
+    offer_empty: bool,
     progress: &mut dyn FnMut(super::CleanupProgress),
     cancel: &AtomicBool,
 ) -> Result<Records> {
     let progress = std::cell::RefCell::new(progress);
     let say = |now: super::CleanupProgress| (progress.borrow_mut())(now);
     let follow = super::Follow::new(cancel, &say);
-    let records = record_rows(db, gate, places, &follow)?;
+    let records = record_rows(db, gate, places, offer_empty, &follow)?;
     log::info!("folder clean-up records again: {}", follow.times());
     Ok(records)
 }
@@ -1198,7 +1207,7 @@ fn clean_up_rows(
     let _once = crate::catalogue_supersession::read_journals_once();
     let wants_records = picked.iter().any(|row| row.empty.is_none());
     let (fresh, plan): (HashMap<String, FolderRow>, _) = if wants_records {
-        let again = look_again(db, gate, places, progress, cancel)?;
+        let again = look_again(db, gate, places, false, progress, cancel)?;
         let rows = again.rows.into_iter().map(|row| (row.key.clone(), row));
         (rows.collect(), Some(again.plan))
     } else {

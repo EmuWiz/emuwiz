@@ -397,6 +397,12 @@ pub struct SessionRecord {
     /// forced, a save the output proved failed. `None`: not recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub emuwiz_marks: Option<EmuWizMarks>,
+    /// When the person said, after this session, that the game worked. Their
+    /// word only: it is no evidence for how the session ended, so it is kept
+    /// apart from [`Self::game_seen_running`], which exit statuses are read
+    /// by. Never set by EmuWiz itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_working_unix: Option<i64>,
     pub end: Option<SessionEnd>,
     pub play_evidence: PlayEvidence,
     pub saves_before: Vec<SaveMark>,
@@ -1441,6 +1447,7 @@ impl SessionJournal {
             observed_status: None,
             crash_evidence: None,
             emuwiz_marks: None,
+            confirmed_working_unix: None,
             end: None,
             play_evidence: PlayEvidence::None,
             saves_before,
@@ -1603,6 +1610,27 @@ impl SessionJournal {
                 .map(str::to_string);
         }
         record.emuwiz_marks = (!kept.is_empty()).then_some(kept);
+        self.write(&record)?;
+        Ok(record)
+    }
+
+    /// The person says the game worked in this session, or takes that back.
+    /// Only for a session that is over: while it runs, the launch's own
+    /// worker writes the record.
+    pub fn confirm_working(
+        &self,
+        session_id: &str,
+        worked: bool,
+    ) -> Result<SessionRecord, ContinuityError> {
+        let mut record = self.get(session_id)?;
+        if !matches!(record.state, SessionState::Ended | SessionState::EndNotSeen)
+            || record.format_version != SESSION_FORMAT_VERSION
+        {
+            return Err(ContinuityError::Refused(format!(
+                "session {session_id} is not a finished session of this EmuWiz"
+            )));
+        }
+        record.confirmed_working_unix = worked.then(now_unix);
         self.write(&record)?;
         Ok(record)
     }

@@ -1210,6 +1210,12 @@ impl RuleState {
             Some("an Undo of a rename")
         } else if self.rechecking.is_some() || self.check_games.busy() {
             Some(super::rename_scope::CHECKING)
+        } else if self.resume.busy() {
+            Some("a rename that was interrupted")
+        } else if self.titles.busy() {
+            Some("library titles")
+        } else if self.permissions.busy() {
+            Some("finishing earlier renames")
         } else if self.busy() {
             Some(super::rename_scope::PREPARING)
         } else {
@@ -1769,6 +1775,39 @@ impl RuleState {
             self.permissions.refresh_pending(&journal);
         }
         Some(renamed)
+    }
+
+    /// Lets a preview, and rows being made again, wait while a clean-up reads
+    /// the same drives and list; they go on by themselves after it.
+    pub(super) fn hold_previews(&self, hold: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        // Only the preview's own control: an Apply has another and is never held.
+        if self.previewing.is_some()
+            && let Some(control) = &self.control
+        {
+            control.paused.store(hold, Relaxed);
+        }
+        self.refresh.hold(hold);
+    }
+
+    /// A preview, or rows being made again, wait for a clean-up.
+    pub(super) fn preview_held(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        (self.previewing.is_some()
+            && self
+                .control
+                .as_ref()
+                .is_some_and(|control| control.paused.load(Relaxed)))
+            || self.refresh.held()
+    }
+
+    /// A preview that never ends, for tests of what is said meanwhile.
+    #[cfg(test)]
+    pub(super) fn pretend_previewing_for_test(&mut self) {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::mem::forget(send);
+        self.previewing = Some(receive);
+        self.control = Some(std::sync::Arc::new(PreviewControl::default()));
     }
 
     /// Asks a running preview to stop between games.

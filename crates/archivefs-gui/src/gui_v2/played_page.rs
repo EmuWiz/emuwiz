@@ -15,10 +15,11 @@
 
 use eframe::egui::{self, RichText};
 
+use super::game_detail_blue::{CONFIRMED, IT_WORKED, WHY_CONFIRM};
 use super::media_sources::Kind;
 use super::nav_groups::{NavIcon, paint_icon};
 use super::routes::{Route, Section, ToolPage};
-use super::save_continuity_page::{ShownSession, ran_for};
+use super::save_continuity_page::{ShownSession, may_be_confirmed, ran_for};
 use crate::ui::components::{self as widgets};
 use crate::ui::page_kit::{self, Chip};
 use archivefs_core::save_continuity::session::{ObservedStatus, SessionRecord, SessionState};
@@ -142,6 +143,7 @@ impl super::App {
         let mut filter = self.tools.played_filter;
         let mut open = None;
         let mut refresh = false;
+        let mut said = None;
         let loaded = self.tools.save_continuity.loaded.take();
         if let Some(loaded) = &loaded {
             let played = loaded.sessions.iter().filter(|s| !did_not_start(s)).count();
@@ -244,6 +246,27 @@ impl super::App {
                                         Chip::Attention,
                                     );
                                 }
+                                // Only for a game whose name may be shown.
+                                if session.game_shown && may_be_confirmed(session) {
+                                    ui.horizontal_wrapped(|ui| {
+                                        let id = &session.record.session_id;
+                                        if session.record.confirmed_working_unix.is_some() {
+                                            page_kit::status_chip(ui, CONFIRMED, Chip::Good);
+                                            if ui.small_button("Take back").clicked() {
+                                                said = Some((id.clone(), false));
+                                            }
+                                        } else if ui
+                                            .small_button(IT_WORKED)
+                                            .on_hover_text(WHY_CONFIRM)
+                                            .clicked()
+                                        {
+                                            said = Some((id.clone(), true));
+                                        }
+                                        if loaded.not_kept.as_ref() == Some(id) {
+                                            ui.label("EmuWiz could not save that. Try again.");
+                                        }
+                                    });
+                                }
                                 ui.add_space(6.0);
                                 let id = shown_game.map(|g| g.archive.id);
                                 let replay = ui
@@ -287,7 +310,11 @@ impl super::App {
         }
         self.tools.save_continuity.loaded = loaded;
         self.tools.played_filter = filter;
-        if refresh {
+        if let Some((session, worked)) = said {
+            self.tools
+                .save_continuity
+                .confirm(ui.ctx(), &session, worked);
+        } else if refresh {
             self.tools.save_continuity.reload(ui.ctx());
         }
         if let Some(route) = open {

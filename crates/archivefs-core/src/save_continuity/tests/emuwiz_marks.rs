@@ -388,3 +388,55 @@ fn older_snapshots_of_a_clean_or_error_exit_read_back_unchanged() {
     .unwrap();
     assert_eq!(written, clean);
 }
+
+/// The person's word that a game worked is kept on the session and can be
+/// taken back; it changes nothing about how the session ended.
+#[test]
+fn confirming_that_a_game_worked_changes_nothing_else_in_the_record() {
+    let world = World::new();
+    let session = world.session(ExitObservation::Code(1), None);
+    assert_eq!(session.confirmed_working_unix, None, "never by itself");
+    let before = world.preceding();
+    let told = world
+        .journal
+        .confirm_working(&session.session_id, true)
+        .unwrap();
+    assert!(told.confirmed_working_unix.is_some());
+    assert_eq!(world.journal.get(&session.session_id).unwrap(), told);
+    assert_eq!(world.preceding(), before, "save safety reads it as before");
+    let back = world
+        .journal
+        .confirm_working(&session.session_id, false)
+        .unwrap();
+    assert_eq!(back, session, "nothing else was touched");
+}
+
+#[test]
+fn a_session_that_is_not_over_cannot_be_confirmed() {
+    let world = World::new();
+    let launch = SessionLaunch {
+        emulator: "RetroArch".to_string(),
+        profile: "native".to_string(),
+        ..Default::default()
+    };
+    let asked = world
+        .journal
+        .request(SessionGame::default(), launch, Vec::new())
+        .unwrap();
+    assert!(
+        world
+            .journal
+            .confirm_working(&asked.session_id, true)
+            .is_err()
+    );
+    world
+        .journal
+        .mark_never_started(&asked.session_id, "test")
+        .unwrap();
+    assert!(
+        world
+            .journal
+            .confirm_working(&asked.session_id, true)
+            .is_err()
+    );
+}

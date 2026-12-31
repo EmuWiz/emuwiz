@@ -9,7 +9,9 @@
 //! observed: it does not claim the game loaded or was played.
 //!
 //! The page reads and never writes: it does not settle open sessions, take
-//! snapshots, restore anything or create the folder it reads.
+//! snapshots, restore anything or create the folder it reads. The one thing
+//! written from here is the person's own word that a game worked
+//! ([`State::confirm`]), and only when they press the button for it.
 //!
 //! Sessions follow play history's rule for games
 //! ([`archivefs_core::save_continuity::play_history::TitleVisibility`]):
@@ -24,7 +26,8 @@ use archivefs_core::save_continuity::play_history::{
     PlayHistory, held_snapshots, recovery_available, safety_outcome,
 };
 use archivefs_core::save_continuity::session::{
-    SaveChange, SaveTracking, SessionEnd, SessionRecord, SessionState, read_recorded_sessions,
+    SaveChange, SaveTracking, SessionEnd, SessionJournal, SessionRecord, SessionState,
+    read_recorded_sessions,
 };
 use archivefs_core::save_continuity::status::Advisory;
 use archivefs_core::save_continuity::store::{CaptureReason, SnapshotStore};
@@ -49,10 +52,27 @@ const SESSIONS_COUNTED: usize = 1000;
 const READ_AGAIN: Duration = Duration::from_secs(15);
 
 /// One game's plays.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Plays {
     pub last: i64,
     pub count: usize,
+    /// The newest play that is over: the one the person may say worked.
+    pub finished: Option<String>,
+    /// The newest play the person said worked.
+    pub confirmed: Option<Confirmed>,
+}
+
+/// The person's own word that a game worked, and what it was played with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Confirmed {
+    pub session: String,
+    pub unix: i64,
+    pub emulator: String,
+}
+
+/// Whether the person can say of this launch that the game worked.
+pub(super) fn may_be_confirmed(record: &SessionRecord) -> bool {
+    matches!(record.state, SessionState::Ended | SessionState::EndNotSeen) && !did_not_start(record)
 }
 
 pub(super) struct Loaded {
@@ -60,6 +80,8 @@ pub(super) struct Loaded {
     pub saves: Vec<Timeline>,
     /// By Library game, where the game may be shown.
     pub plays: HashMap<i64, Plays>,
+    /// The session whose confirmation could not be written just now.
+    pub not_kept: Option<String>,
 }
 
 /// One recorded session and how much of it may be shown.
@@ -131,6 +153,33 @@ impl State {
         }
     }
 
+    /// Keeps the person's word that the game worked in this session, or
+    /// takes it back, on a worker; the sessions are then read again.
+    pub(super) fn confirm(&mut self, context: &egui::Context, session: &str, worked: bool) {
+        let Some(root) = self.root.clone() else {
+            return;
+        };
+        let (sender, receiver) = mpsc::channel();
+        self.loading = Some(receiver);
+        self.asked = Some(Instant::now());
+        self.error = None;
+        let (context, session) = (context.clone(), session.to_owned());
+        let spawned = std::thread::Builder::new()
+            .name("emuwiz-confirm-working".to_string())
+            .spawn(move || {
+                // The device id is only written into new sessions.
+                let kept = SessionJournal::open(&root, "")
+                    .and_then(|journal| journal.confirm_working(&session, worked));
+                let mut loaded = load(&root);
+                loaded.not_kept = kept.is_err().then_some(session);
+                let _ = sender.send(loaded);
+                context.request_repaint();
+            });
+        if spawned.is_err() {
+            self.loading = None;
+        }
+    }
+
     pub(super) fn poll(&mut self, context: &egui::Context) {
         if let Some(receiver) = &self.loading {
             match receiver.try_recv() {
@@ -171,12 +220,26 @@ pub(super) fn load(root: &Path) -> Loaded {
             && !did_not_start(record)
         {
             let game = plays.entry(game).or_default();
+            // Newest first.
             game.last = game.last.max(played_at(record));
             game.count += 1;
+            if may_be_confirmed(record) {
+                if game.finished.is_none() {
+                    game.finished = Some(record.session_id.clone());
+                }
+                if let (None, Some(unix)) = (&game.confirmed, record.confirmed_working_unix) {
+                    game.confirmed = Some(Confirmed {
+                        session: record.session_id.clone(),
+                        unix,
+                        emulator: record.launch.emulator.clone(),
+                    });
+                }
+            }
         }
     }
     Loaded {
         plays,
+        not_kept: None,
         sessions: sessions
             .into_iter()
             .zip(shown)
@@ -717,6 +780,65 @@ mod tests {
         assert_eq!(plays(&state, 8), 0);
         let loaded = state.loaded.as_ref().unwrap();
         assert_eq!(loaded.sessions.len(), SESSIONS_SHOWN);
+    }
+
+    /// Owner, r12: launched before is not "not tested", and not "works"
+    /// either; only the person says the second, and can take it back.
+    #[test]
+    fn a_launched_game_is_confirmed_only_by_the_person_and_can_be_taken_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("save-continuity");
+        let journal = SessionJournal::open(&root, "dev").unwrap();
+        let game = SessionGame {
+            title: "Game 7".into(),
+            library_id: Some(7),
+            ..Default::default()
+        };
+        let launch = SessionLaunch {
+            emulator: "SameBoy".into(),
+            profile: "native".into(),
+            ..Default::default()
+        };
+        let id = journal
+            .request(game, launch, Vec::new())
+            .unwrap()
+            .session_id;
+        journal.mark_started(&id, 72, &Nothing).unwrap();
+        assert_eq!(load(&root).plays[&7].finished, None, "it still runs");
+        journal
+            .mark_ended(&id, ExitObservation::Code(0), None, &Nothing)
+            .unwrap();
+        let context = egui::Context::default();
+        let mut state = State::with_root(&root);
+        let settle = |state: &mut State| {
+            state.poll(&context);
+            while state.loading.is_some() {
+                std::thread::yield_now();
+                state.poll(&context);
+            }
+            let loaded = state.loaded.as_ref().unwrap();
+            assert_eq!(loaded.not_kept, None);
+            loaded.plays[&7].clone()
+        };
+        let launched = settle(&mut state);
+        assert_eq!(launched.count, 1);
+        assert_eq!(launched.finished.as_deref(), Some(id.as_str()));
+        assert_eq!(launched.confirmed, None, "a launch confirms nothing");
+        state.confirm(&context, &id, true);
+        let confirmed = settle(&mut state).confirmed.unwrap();
+        assert_eq!(confirmed.session, id);
+        assert_eq!(confirmed.emulator, "SameBoy");
+        state.confirm(&context, &id, false);
+        assert_eq!(settle(&mut state), launched, "the play itself stays");
+        // One that cannot be written is said, not shown as kept.
+        state.confirm(&context, "no-such-session", true);
+        state.poll(&context);
+        while state.loading.is_some() {
+            std::thread::yield_now();
+            state.poll(&context);
+        }
+        let loaded = state.loaded.as_ref().unwrap();
+        assert_eq!(loaded.not_kept.as_deref(), Some("no-such-session"));
     }
 
     #[test]

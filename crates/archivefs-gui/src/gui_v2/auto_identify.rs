@@ -1996,6 +1996,7 @@ impl super::App {
     /// is not a person's action and is not part of it.
     fn person_is_working(&self) -> bool {
         self.person_is_working_with(self.rename_rule.busy_with_other_work())
+            || super::library_cleanup_ui::working()
     }
 
     /// Work of a person that SAVES to the library, which a count under way
@@ -2004,6 +2005,7 @@ impl super::App {
     /// at every preview).
     fn person_is_saving(&self) -> bool {
         self.person_is_working_with(self.rename_rule.busy_saving())
+            || super::library_cleanup_ui::changing()
     }
 
     fn person_is_working_with(&self, rename_rule_busy: bool) -> bool {
@@ -2016,7 +2018,6 @@ impl super::App {
             || self.repair_job.is_some()
             || self.undo_job.is_some()
             || self.canonical_organisation_job.is_some()
-            || super::library_cleanup_ui::working()
     }
 
     /// Called every frame from the application's poll, whatever page shows.
@@ -2127,7 +2128,7 @@ impl super::App {
                     || self.load_job.is_some()
                     || self.person_is_working()),
         );
-        let what = self.other_change_reason();
+        let what = self.change_to_wait_for();
         self.auto_identify.note_other_work(what);
         let frame = Frame {
             ready: self.loaded && self.preferences_restored,
@@ -2147,10 +2148,21 @@ impl super::App {
         if self.auto_identify.last_count.is_none() && !cfg!(test) {
             self.auto_identify.read_last_count(load_last_count);
         }
-        // Carrying the saved results over to the installed lists is a step of
-        // its own, at the start, ahead of any count and whatever page is open:
-        // a page that reads results waits for its report, browsing does not.
-        if !cfg!(test) && self.auto_identify.relink_due(frame.ready) {
+        // Do not hammer the disk with catalogue hashing and full-library
+        // report loading while the user is simply starting up, browsing, or
+        // playing games — while preserving the user's explicit automatic
+        // identification preference (`self.auto_identify.enabled`).
+        let on_identification_page = matches!(
+            self.router.current.section(),
+            super::Section::Check
+                | super::Section::Dat
+                | super::Section::DatVerification
+                | super::Section::Duplicates
+                | super::Section::Sources
+                | super::Section::Build
+        );
+        let needs_catalogue_work = on_identification_page || self.auto_identify.enabled;
+        if !cfg!(test) && needs_catalogue_work && self.auto_identify.relink_due(frame.ready) {
             let results_moved = self.auto_identify.results_moved.clone();
             let relink_reported = self.auto_identify.relink_reported.clone();
             crate::gui_v2::backend::spawn_worker(move || {
@@ -2179,7 +2191,8 @@ impl super::App {
                 archivefs_core::phase_log::mark("carry over: done");
             });
         }
-        if let Some(hand_over) = self.auto_identify.count_due(now, frame)
+        if needs_catalogue_work
+            && let Some(hand_over) = self.auto_identify.count_due(now, frame)
             && !cfg!(test)
         {
             let results_moved = self.auto_identify.results_moved.clone();
@@ -2196,7 +2209,9 @@ impl super::App {
                 // whose content is the same move to its new id, unread. The
                 // start did this already, on its own; this is for a list
                 // update that arrives while EmuWiz runs (nothing left to move
-                // costs one index read).
+                // costs one index read). Never skipped because the start
+                // reported: that flag is also set by every finished count, so
+                // a later update's results would stay under the old list ids.
                 carry_results_over(
                     &database,
                     snapshot.inputs(),

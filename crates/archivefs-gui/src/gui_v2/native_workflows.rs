@@ -1052,6 +1052,12 @@ impl NativeWorkflows {
             .sync_blue(emulator_running);
 
         self.app.launch_standalone.show_disc_progress(context);
+        // A launch pressed on a card since the last frame is noted before its
+        // answer is taken: a refusal is often there already, and one never
+        // seen running would be lost, as if Play had done nothing.
+        if self.launch_active() && !self.launch_was_active {
+            self.observe_launch_activity(activity);
+        }
         let changed = self.app.launch_retroarch.poll()
             | self.app.launch_dolphin.poll()
             | self.app.launch_pcsx2.poll()
@@ -1247,6 +1253,7 @@ impl NativeWorkflows {
         activity: &mut Activity,
     ) -> Option<Route> {
         self.selected_game = Some(game_id);
+        let mut refusal_route = None;
         self.catalogue_identity_report = catalogue_identity_report.cloned();
         if self.selected.as_deref() != Some(path)
             && let Some(job) = self.readiness_job.take()
@@ -1442,15 +1449,8 @@ impl NativeWorkflows {
                     crate::ui::components::StatusTone::Info,
                 );
             }
-            if let Some((file, why)) = &self.disc_play_refused
-                && self.selected.as_ref() == Some(file)
-            {
-                crate::ui::components::banner(
-                    ui,
-                    "The disc was not started",
-                    why,
-                    crate::ui::components::StatusTone::Warning,
-                );
+            if let Some(selected) = self.selected.clone() {
+                refusal_route = self.show_disc_play_refusal(ui, game_id, &selected);
             }
             if self.play_check_failed == Some(game_id) {
                 crate::ui::components::banner(
@@ -1787,7 +1787,7 @@ impl NativeWorkflows {
             self.source_check.borrow_mut().forget();
         }
         self.observe_launch_activity(activity);
-        recovery_route
+        refusal_route.or(recovery_route)
     }
 
     fn apply_remembered_launch_choice(
@@ -1862,6 +1862,9 @@ impl NativeWorkflows {
         if saved.file_missing {
             launch_readiness_summary::note_file_missing(&mut summary);
         }
+        // A disc Play refused before anything was unpacked says why on the
+        // card it was pressed on, not only on the Launch page.
+        let refusal_route = self.show_disc_play_refusal(ui, game_id, path);
         let action = launch_readiness_summary::show(ui, &summary, saved.identity_label);
         // A ready game's Play never opens the Launch page, so the remembered
         // choice can be taken back here too. Not while a game is starting.
@@ -1895,6 +1898,9 @@ impl NativeWorkflows {
         }
         launch_readiness_page::show_dolphin_profile_guidance(ui, &input);
         self.show_game_firmware_guidance(ui, game_id, path, &input);
+        if refusal_route.is_some() {
+            return refusal_route;
+        }
         self.readiness_action_route(ui.ctx(), action?, game_id)
     }
 
@@ -2201,6 +2207,46 @@ impl NativeWorkflows {
         self.app.launch_retroarch.live_cheats_for_content(path)
     }
 
+    /// Why a disc Play from a ZIP or a 7z or RAR was refused before anything
+    /// was unpacked, on the card or page it was pressed on. When the reason is
+    /// that several installed copies of the emulator could start it and none
+    /// is chosen, the existing emulator choice for this game opens from here
+    /// (it remembers the choice when asked to); no copy is picked silently.
+    fn show_disc_play_refusal(
+        &mut self,
+        ui: &mut egui::Ui,
+        game_id: i64,
+        path: &Path,
+    ) -> Option<Route> {
+        let (file, why) = self.disc_play_refused.clone()?;
+        if file.as_path() != path {
+            return None;
+        }
+        crate::ui::components::banner(
+            ui,
+            "The disc was not started",
+            &why,
+            crate::ui::components::StatusTone::Warning,
+        );
+        if why.contains("cannot tell which") && ui.button("Choose the emulator").clicked() {
+            return self.readiness_action_route(ui.ctx(), ReadinessAction::SetUpEmulator, game_id);
+        }
+        None
+    }
+
+    /// [`Self::show_disc_play_refusal`] for the compact card of `game_id`.
+    pub(super) fn show_card_disc_refusal(
+        &mut self,
+        ui: &mut egui::Ui,
+        game_id: i64,
+    ) -> Option<Route> {
+        let selected = self.selected.clone()?;
+        if self.selected_game != Some(game_id) {
+            return None;
+        }
+        self.show_disc_play_refusal(ui, game_id, &selected)
+    }
+
     /// Recheck runs in place; every other action routes to its workflow.
     pub(super) fn readiness_action_route(
         &mut self,
@@ -2215,6 +2261,9 @@ impl NativeWorkflows {
                 | ReadinessAction::AddArcadeFolder
         ) {
             self.setup_for_game = Some(game_id);
+            // The refusal that sent the player here is answered by whatever
+            // they choose; it must not outlive the choice.
+            self.disc_play_refused = None;
         }
         if action == ReadinessAction::PrepareCopy {
             self.recover_game = Some(game_id);
@@ -6497,6 +6546,14 @@ impl NativeWorkflows {
                 technical.into(),
             )),
         );
+    }
+
+    /// A launch pressed on a card whose refusal is there before the next frame.
+    #[cfg(test)]
+    pub(super) fn refused_at_once_for_test(&mut self, path: &Path, why: &str) {
+        self.app
+            .launch_standalone
+            .refused_at_once_for_test(path, why);
     }
 
     /// How the last launch of this game went, if it went wrong.

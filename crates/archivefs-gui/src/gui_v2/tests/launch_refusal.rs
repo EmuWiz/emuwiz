@@ -86,3 +86,33 @@ fn a_refused_launch_says_why_beside_its_button_wherever_the_page_was() {
         );
     }
 }
+
+/// Owner, r12: "too many games fail to launch". A check that refused within
+/// one frame left nothing on screen: Play seemed to do nothing.
+#[test]
+fn a_refusal_that_comes_before_the_next_frame_is_not_lost() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("game.gb");
+    fs::write(&path, b"synthetic").unwrap();
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let mut game = archive(7, "Synthetic game", Some("Game Boy"));
+    game.absolute_path = path.clone();
+    app.library = Arc::new(Library::new(vec![game]));
+    app.artwork.index = Some(Arc::new(MediaIndex::default()));
+    app.router.current = Route::Task {
+        section: Section::Launch,
+        game: 7,
+    };
+    for _ in 0..5 {
+        frame(&context, &mut app, SIZE);
+    }
+    let workflows = app.native_workflows.as_mut().unwrap();
+    assert!(workflows.launch_attempt(7).is_none());
+    workflows.refused_at_once_for_test(&path, "SameBoy was not started: the file changed");
+    frame(&context, &mut app, SIZE);
+    let workflows = app.native_workflows.as_ref().unwrap();
+    let attempt = workflows.launch_attempt(7).expect("the refusal is kept");
+    assert!(attempt.never_started());
+    assert!(attempt.why().contains("the file changed"));
+}

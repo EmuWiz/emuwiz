@@ -118,14 +118,28 @@ fn request_for(fixture: &ReadyFixture) -> DosBoxLaunchRequest {
     }
 }
 
+/// How long a stand-in DOSBox script may take to end. The script itself takes
+/// milliseconds, but the real sandbox chain around it (bubblewrap, a user
+/// namespace and an overlay) can take far longer on a shared CI runner under
+/// load; 10 s ran out there now and then, on code unchanged since r11.
+const SCRIPT_EXIT_LIMIT: Duration = Duration::from_secs(60);
+
 fn wait_for_exit(process: &mut LaunchedDosBoxProcess) -> &DosBoxLaunchExitReport {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let started = Instant::now();
     loop {
         if process.poll().is_some() {
             break;
         }
-        assert!(Instant::now() < deadline, "fake DOSBox script did not exit");
+        assert!(
+            started.elapsed() < SCRIPT_EXIT_LIMIT,
+            "fake DOSBox script did not exit within {SCRIPT_EXIT_LIMIT:?} (pid {})",
+            process.pid
+        );
         std::thread::sleep(Duration::from_millis(10));
+    }
+    let waited = started.elapsed();
+    if waited > Duration::from_secs(5) {
+        eprintln!("slow sandboxed stand-in: ended after {waited:?}");
     }
     process.poll().unwrap()
 }

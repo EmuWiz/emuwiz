@@ -238,5 +238,80 @@ fn blocked_or_binding(
     }
 }
 
+/// Builds an unverified, trainer-free ScummVM launch command when fresh
+/// `--detect` was inconclusive (e.g. an unknown game variant or multi-target
+/// folder that standalone ScummVM can still start). Never manufactures a
+/// `CanonicalIdentityStatus::Resolved`, never permits trainer profiles, and
+/// derives a per-folder unverified marker so distinct games never share an ID.
+pub fn build_scummvm_unverified_launch_command(
+    game_folder: &Path,
+    previously_known_id: Option<&str>,
+    binding: &ScummVmNativeLaunchBinding,
+) -> Result<ScummVmCommand, String> {
+    if !game_folder.is_absolute() {
+        return Err("ScummVM game folder must be an absolute path".into());
+    }
+    let (target_arg, selection_id) = match previously_known_id {
+        Some(id) if is_valid_scummvm_game_id(id) => (OsString::from(id), id.to_string()),
+        _ => {
+            use sha2::{Digest, Sha256};
+            use std::os::unix::ffi::OsStrExt;
+            let digest = Sha256::digest(game_folder.as_os_str().as_bytes());
+            let mut hex = String::with_capacity(16);
+            for byte in &digest[..8] {
+                use std::fmt::Write;
+                let _ = write!(&mut hex, "{byte:02x}");
+            }
+            (
+                OsString::from("--auto-detect"),
+                format!("unverified:scummvm:{hex}"),
+            )
+        }
+    };
+    Ok(ScummVmCommand {
+        executable: binding.executable.clone(),
+        arguments: vec![
+            OsString::from("-p"),
+            game_folder.as_os_str().to_os_string(),
+            target_arg,
+        ],
+        working_directory: None,
+        selection: ScummVmCommandSelection {
+            platform_id: SCUMMVM_SUPPORTED_PLATFORM_ID.to_string(),
+            game_id: selection_id,
+            game_folder: game_folder.to_path_buf(),
+        },
+    })
+}
+
+#[cfg(test)]
+mod unverified_launch_tests {
+    use super::*;
+
+    #[test]
+    fn unverified_autodetect_markers_are_distinct_per_folder() {
+        let binding = ScummVmNativeLaunchBinding {
+            executable: PathBuf::from("/usr/games/scummvm"),
+        };
+        let a =
+            build_scummvm_unverified_launch_command(Path::new("/games/monkey1"), None, &binding)
+                .unwrap();
+        let b =
+            build_scummvm_unverified_launch_command(Path::new("/games/monkey2"), None, &binding)
+                .unwrap();
+        assert_eq!(
+            a.arguments,
+            vec![
+                OsString::from("-p"),
+                OsString::from("/games/monkey1"),
+                OsString::from("--auto-detect"),
+            ]
+        );
+        assert!(a.selection.game_id.starts_with("unverified:scummvm:"));
+        assert!(b.selection.game_id.starts_with("unverified:scummvm:"));
+        assert_ne!(a.selection.game_id, b.selection.game_id);
+    }
+}
+
 #[cfg(test)]
 mod tests;

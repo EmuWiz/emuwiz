@@ -198,6 +198,11 @@ fn wanted() -> egui::Id {
     egui::Id::new("v2_copies_of_kind")
 }
 
+/// Opens Duplicates on the files known to be the same.
+pub(super) fn want_identical(context: &egui::Context) {
+    context.data_mut(|data| data.insert_temp(wanted(), CopyKind::Identical));
+}
+
 /// The kind whose files the person asked to see on Duplicates.
 pub(super) fn take_wanted(context: &egui::Context) -> Option<CopyKind> {
     context.data_mut(|data| data.remove_temp::<CopyKind>(wanted()))

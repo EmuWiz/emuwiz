@@ -84,6 +84,18 @@ impl Refresh {
         self.asked() || self.look || self.running.is_some() || self.answers.is_some()
     }
 
+    pub(super) fn hold(&self, hold: bool) {
+        if let Some(running) = &self.running {
+            running.control.paused.store(hold, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn held(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|running| running.control.paused.load(Ordering::Relaxed))
+    }
+
     fn stop(&mut self) {
         if let Some(running) = self.running.take() {
             running.control.cancel.store(true, Ordering::Relaxed);

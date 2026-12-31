@@ -5816,6 +5816,25 @@ fn activity_and_the_status_bar_name_the_same_unlisted_work() {
     let _counting = app.auto_identify.pretend_counting_for_test();
     assert_eq!(app.unlisted_work(), ["Counting your collection…"]);
     assert_eq!(app.running_work_count(), 1);
+    // A clean-up is named, and first: it is what the person waits for (owner,
+    // r11: the bar named only a rename preview meanwhile).
+    super::cleanup_folders_ui::pretend_cleaning_for_test();
+    assert_eq!(
+        app.unlisted_work(),
+        ["Cleaning up your library", "Counting your collection…"]
+    );
+    assert_eq!(app.change_to_wait_for(), Some("a library clean-up"));
+    // Also before a background job that Activity lists.
+    let artwork = app.activity.queue("Preparing artwork", Route::Home, false);
+    app.activity.start(artwork);
+    let bar = text(&pump_imagery(&context, &mut app, [1280.0, 720.0]));
+    assert!(
+        bar.iter().any(|value| value == "Cleaning up your library")
+            && !bar.iter().any(|value| value == "1 job running"),
+        "{bar:?}"
+    );
+    app.activity.jobs.clear();
+    super::cleanup_folders_ui::reset();
     let strings = text(&pump_imagery(&context, &mut app, [1280.0, 720.0]));
     assert!(
         strings
@@ -5829,6 +5848,30 @@ fn activity_and_the_status_bar_name_the_same_unlisted_work() {
             .any(|value| value == "Nothing is running yet"),
         "{strings:?}"
     );
+}
+
+/// Owner, r12: why does the bar name a rename preview during a clean-up?
+#[test]
+fn a_rename_preview_waits_for_as_long_as_the_clean_up_window_is_open() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    super::cleanup_folders_ui::reset();
+    app.rename_rule.pretend_previewing_for_test();
+    app.sync_organise_lockout();
+    assert!(!app.rename_rule.preview_held());
+    assert!(app.unlisted_work()[0].contains("preparing a rename preview"));
+    // The look is over and the window waits for an answer.
+    super::cleanup_folders_ui::show_list_for_test(Default::default());
+    app.sync_organise_lockout();
+    assert!(app.rename_rule.preview_held());
+    assert_eq!(
+        app.unlisted_work(),
+        ["The rename preview waits until Clean Up Library is closed"]
+    );
+    super::cleanup_folders_ui::reset();
+    app.sync_organise_lockout();
+    assert!(!app.rename_rule.preview_held());
+    assert!(app.unlisted_work()[0].contains("preparing a rename preview"));
 }
 
 #[test]

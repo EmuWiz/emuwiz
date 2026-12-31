@@ -27,6 +27,24 @@ use crate::ui::{
 /// How many exhibits the Museum tile names.
 const MUSEUM_NAMES: usize = 3;
 
+/// The person said so; EmuWiz never does.
+pub(in crate::gui_v2) const CONFIRMED: &str = "You confirmed it works";
+pub(in crate::gui_v2) const NOT_CONFIRMED: &str = "Started before, not confirmed";
+pub(in crate::gui_v2) const IT_WORKED: &str = "It worked";
+pub(in crate::gui_v2) const WHY_CONFIRM: &str = "Optional. EmuWiz sees that the emulator opened, not whether the game played properly. This keeps your answer.";
+
+/// What was played with, and when the person confirmed it.
+pub(in crate::gui_v2) fn confirmed_words(
+    confirmed: &crate::gui_v2::save_continuity_page::Confirmed,
+) -> String {
+    let when = crate::gui_v2::played_page::when_local(confirmed.unix);
+    if confirmed.emulator.is_empty() {
+        format!("Confirmed {when}")
+    } else {
+        format!("Played with {}, confirmed {when}", confirmed.emulator)
+    }
+}
+
 /// When a game was last played, and how often, in words.
 pub(super) fn played_words(last: Option<i64>, sessions: usize, now: i64) -> String {
     let Some(ago) = last.and_then(|at| front::played_ago(at, now)) else {
@@ -261,6 +279,58 @@ impl App {
                 paint_icon(ui.painter(), NavIcon::Clock, rect, blue::CYAN);
                 ui.label(RichText::new(words).color(blue::BODY_TEXT));
             });
+            // A line of its own, in plain words: beside the line above a chip
+            // came to lie on the artwork and could not be read.
+            // No line at all where there is nothing to say.
+            let known = self
+                .tools
+                .save_continuity
+                .loaded
+                .as_ref()
+                .and_then(|loaded| loaded.plays.get(&game.archive.id))
+                .is_some_and(|plays| plays.finished.is_some());
+            if known {
+                ui.horizontal(|ui| self.played_confirmation(ui, game.archive.id));
+            }
+        }
+    }
+
+    /// Launched before is one thing, seen working is another: only the person
+    /// can say the second. Nothing asks for it; the button just stands here.
+    fn played_confirmation(&mut self, ui: &mut egui::Ui, game: i64) {
+        let history = &mut self.tools.save_continuity;
+        let Some(loaded) = &history.loaded else {
+            return;
+        };
+        let Some(plays) = loaded.plays.get(&game) else {
+            return;
+        };
+        let mut said = None;
+        if let Some(confirmed) = &plays.confirmed {
+            ui.label(RichText::new(CONFIRMED).color(blue::OK))
+                .on_hover_text(confirmed_words(confirmed));
+            if ui
+                .small_button("Take back")
+                .on_hover_text("Removes your confirmation. Your play history stays.")
+                .clicked()
+            {
+                said = Some((confirmed.session.clone(), false));
+            }
+        } else if let Some(session) = &plays.finished {
+            ui.label(RichText::new(NOT_CONFIRMED).color(blue::BODY_TEXT));
+            if ui
+                .small_button(IT_WORKED)
+                .on_hover_text(WHY_CONFIRM)
+                .clicked()
+            {
+                said = Some((session.clone(), true));
+            }
+            if loaded.not_kept.as_ref() == Some(session) {
+                ui.label("EmuWiz could not save that. Try again.");
+            }
+        }
+        if let Some((session, worked)) = said {
+            history.confirm(ui.ctx(), &session, worked);
         }
     }
 

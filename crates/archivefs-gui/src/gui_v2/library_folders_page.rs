@@ -442,13 +442,12 @@ impl App {
             ui.colored_label(ui.visuals().warn_fg_color, error);
         }
         page_kit::card_frame(ui, |ui| {
-            ui.strong("Clean up empty and moved folders");
+            ui.strong("Clean Up Library");
             ui.label(
-                "Reorganised your storage? See folders you removed or moved and empty folders, \
-                 with how many library records each still has, and clean them up with one Undo. \
-                 No game files are deleted.",
+                "Moved or reorganised your games? EmuWiz can tidy the old entries they left in its \
+                 list, with one Undo. No game file is deleted or moved.",
             );
-            if ui.button("Clean up folders…").clicked() {
+            if ui.button("Clean Up Library…").clicked() {
                 super::cleanup_folders_ui::open(ui.ctx());
             }
         });
@@ -637,8 +636,10 @@ impl App {
                 choice = Some(Some(folder.path.clone()));
             }
             if ui
-                .small_button("Clean up old records…")
-                .on_hover_text("Records of games no longer in this folder, and its empty folders")
+                .small_button("Clean up old entries…")
+                .on_hover_text(
+                    "EmuWiz's entries for games no longer in this folder, and its empty folders",
+                )
                 .clicked()
             {
                 super::cleanup_folders_ui::open_for(ui.ctx(), Some(folder.path.clone()));
