@@ -1783,3 +1783,68 @@ fn the_counts_of_a_run_come_from_its_journals_and_never_go_negative() {
     let shrunk = run_counts(&journals, &group, Some(1));
     assert_eq!(shrunk.not_started, 0);
 }
+
+/// The proven-only repair: a picture wanting a name that a game outside the
+/// rename shares is left exactly where it is, and the picture that wanted its
+/// place is kept beside it. Undo puts everything back.
+#[test]
+fn a_repair_leaves_a_shared_name_picture_alone_and_keeps_the_one_wanting_its_place_beside_it() {
+    use crate::dat::rom_organisation::picture_listing::{Approved, list_pictures};
+    use crate::dat::rom_organisation::picture_repair::{repair, undo};
+    let lib = Ring::new(&["A [a].nes", "A [a2].nes", "A [a3].nes", "A [a2].sfc"]);
+    let covers = lib.folder.join("covers");
+    std::fs::create_dir_all(&covers).unwrap();
+    let at = |name: &str| covers.join(name);
+    let read = |name: &str| std::fs::read_to_string(at(name)).ok();
+    std::fs::write(at("A [a].png"), "first game's").unwrap();
+    std::fs::write(at("A [a2].png"), "the unrenamed game's").unwrap();
+    std::fs::write(at("A [a3] (swapping).png"), "third game's").unwrap();
+    // There since before the rename.
+    std::fs::File::options()
+        .write(true)
+        .open(at("A [a].png"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+        .unwrap();
+    let previews = lib.previews(&["A [a].nes", "A [a2].nes", "A [a3].nes"]);
+    let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+    let journal = lib.journal();
+    let applied = apply_rings(
+        &refs,
+        &lib.db,
+        &journal,
+        &RetroArchSaveLocations::default(),
+        1000,
+        &AtomicBool::new(false),
+        Hooks {
+            parent: "shared-left",
+            after_batch: &mut |_| {},
+            progress: &mut |_| {},
+        },
+    );
+    assert!(applied.results.iter().all(|(_, result)| result.is_ok()));
+    let listing = list_pictures(&journal, "shared-left");
+    assert!(
+        listing.name_shared.contains(&at("A [a].png")),
+        "{listing:?}"
+    );
+    let report = repair(&journal, "shared-left", &Approved::none()).unwrap();
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert_eq!(read("A [a].png").as_deref(), Some("first game's"));
+    assert_eq!(read("A [a2].png").as_deref(), Some("the unrenamed game's"));
+    assert_eq!(read("A [a2] (alternative).png"), None);
+    assert_eq!(
+        read("A [a] (alternative).png").as_deref(),
+        Some("third game's")
+    );
+    assert_eq!(read("A [a3] (swapping).png"), None);
+
+    let report = undo(&journal, "shared-left").unwrap();
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert_eq!(
+        read("A [a3] (swapping).png").as_deref(),
+        Some("third game's")
+    );
+    assert_eq!(read("A [a].png").as_deref(), Some("first game's"));
+    assert_eq!(read("A [a] (alternative).png"), None);
+}
