@@ -3733,10 +3733,14 @@ fn a_mega_drive_bin_or_md_in_a_folder_only_folder_stays_mega_drive() {
             .map(|(platform, _)| platform),
         Some("Project EGG")
     );
-    // A folder that names a system the scan has no listing for still drops
-    // the guess: nothing is invented for it.
+    // A folder that names a system the scan has no listing for is only a
+    // hint: a real Mega Drive cartridge header there is still listed, as Mega
+    // Drive (owner, 31 Dec 2026), never left out.
     let elsewhere = tree.file("zeebo/Some.bin", &package);
-    assert_eq!(crate::archive_kind_in_root(&elsewhere, tree.path()), None);
+    assert_eq!(
+        crate::archive_kind_in_root(&elsewhere, tree.path()),
+        Some(crate::ArchiveKind::MegaDriveRom)
+    );
 
     // Control: the same bytes in a folder that names nothing still read as before.
     let control = tree.file("unsorted/mystery.bin", &package);
@@ -3744,4 +3748,39 @@ fn a_mega_drive_bin_or_md_in_a_folder_only_folder_stays_mega_drive() {
         crate::archive_kind_in_root(&control, tree.path()),
         Some(crate::ArchiveKind::MegaDriveRom)
     );
+}
+
+/// Owner, 31 Dec 2026: a valid Mega Drive cartridge is listed whatever folder
+/// it is in; a folder name is a hint, never a filter. A text file with the
+/// same ending is still never a game.
+#[test]
+fn a_mega_drive_cartridge_is_listed_whatever_folder_it_is_in() {
+    let tree = TempTree::new("md-in-other-folders");
+    let mut rom = vec![0_u8; 0x200];
+    rom[0x100..0x10f].copy_from_slice(b"SEGA MEGA DRIVE");
+    for folder in [
+        "fairchild-channel-f",
+        "mega-duck-slash-cougar-boy",
+        "project-egg",
+        "zeebo",
+        "unsorted",
+    ] {
+        let file = tree.file(&format!("{folder}/Game.md"), &rom);
+        assert_eq!(
+            crate::archive_kind_in_root(&file, tree.path()),
+            Some(crate::ArchiveKind::MegaDriveRom),
+            "{folder}/Game.md is not listed"
+        );
+    }
+    for folder in ["fairchild-channel-f", "project-egg", "unsorted"] {
+        let readme = tree.file(
+            &format!("{folder}/README.md"),
+            b"# Notes\nnot a cartridge\n",
+        );
+        assert_eq!(
+            crate::archive_kind_in_root(&readme, tree.path()),
+            None,
+            "{folder}/README.md"
+        );
+    }
 }
