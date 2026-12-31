@@ -1444,8 +1444,8 @@ pub(super) fn ring_moves(
         })
     };
     // A run that was stopped part-way and then put back: what moved is
-    // RolledBack, what the stop never reached is still Planned (nothing to
-    // follow back). That is "wholly put back" for the pictures too.
+    // RolledBack, what the stop never reached is still Planned and what was left out is
+    // Skipped (nothing to follow back for either). That is "wholly put back" for the pictures too.
     let put_back_all = {
         let mut any_rolled_back = false;
         let only_these = steps.iter().all(|journal| {
@@ -1463,7 +1463,9 @@ pub(super) fn ring_moves(
                         any_rolled_back = true;
                         true
                     }
-                    EntryState::Planned => true,
+                    // Never moved (not reached, or left out as a conflict):
+                    // nothing to follow back.
+                    EntryState::Planned | EntryState::Skipped => true,
                     _ => false,
                 })
         });
