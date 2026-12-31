@@ -29,6 +29,9 @@ const KEPT_NAME: &str = "Kept its file name.";
 /// The result of a kept game carries its reason after this marker, read once
 /// in the worker: the window never opens a file to say why.
 const KEPT_MARK: &str = "\u{1f}kept:";
+/// Why a 7z or RAR was left out when the library could not be read for it.
+const ARCHIVE_NOT_CHECKED: &str =
+    "EmuWiz could not check it just now, so nothing about it was changed; try again";
 /// A game its step renamed before the step stopped part-way (the step's
 /// account follows the marker, said once).
 const PART_RENAMED: &str = "\u{1f}part-renamed:";
@@ -492,8 +495,14 @@ fn apply_parts(
                         keep(preview, why.why());
                         false
                     }
-                    // The rename itself says what is wrong with the library.
-                    Err(_) => true,
+                    // Stopped: the rename itself says so.
+                    Err(_) if control.cancel.load(std::sync::atomic::Ordering::Relaxed) => true,
+                    // Only this game is left out; the others go on.
+                    Err(error) => {
+                        log::warn!("a 7z or RAR could not be checked before its rename: {error}");
+                        keep(preview, ARCHIVE_NOT_CHECKED);
+                        false
+                    }
                 },
             )
             .collect();

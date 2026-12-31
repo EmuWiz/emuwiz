@@ -173,8 +173,9 @@ pub struct DeferredCapture {
     /// metadata alone, on storage where every change to a file shows in it,
     /// says Apply reads the file the person was shown.
     pub expected_raw_sha1: Option<String>,
-    /// Rename Games only: a 7z or RAR whose evidence was asked for.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// A 7z or RAR whose evidence was asked for. Never written down or read
+    /// back: a plan from anywhere else has to be proved again.
+    #[serde(skip)]
     pub single_archive: Option<crate::dat::single_archive_rename::SingleArchive>,
 }
 

@@ -341,6 +341,41 @@ mod renamed {
         assert!(lib.game.exists() && !moved.exists());
     }
 
+    /// CALIBURN C3: the second look refuses, so neither the game nor its
+    /// save gets another name.
+    #[test]
+    fn when_the_second_look_refuses_the_save_stays_with_its_game() {
+        let lib = library(&["Game.sfc", "Second.sfc"], "SNES");
+        let save = lib.game.with_extension("srm");
+        fs::write(&save, b"progress").unwrap();
+        let preview = lib.preview("New Name").unwrap();
+        let error = lib.apply(&preview).unwrap_err();
+        assert!(error.contains(TitleOnly::SeveralGames.why()), "{error}");
+        assert!(lib.game.exists() && lib.is_at(&lib.game));
+        assert_eq!(fs::read(&save).unwrap(), b"progress");
+        for name in ["New Name.7z", "New Name.srm"] {
+            assert!(!lib.game.with_file_name(name).exists(), "{name}");
+        }
+    }
+
+    /// CALIBURN C1: a plan that was written down and read back is unproved.
+    #[test]
+    fn a_plan_read_back_no_longer_says_an_archive_was_confirmed() {
+        use crate::dat::rom_organisation::{
+            OrganisationMode, OrganisationPlan, confirm_bulk_archives, kept_file_names,
+            show_bulk_archives,
+        };
+        let lib = library(&["Game.sfc"], "SNES");
+        let approved = std::collections::BTreeSet::from([lib.game.to_string_lossy().into_owned()]);
+        let mut plan = bulk_plan(&lib, "New Name.7z", OrganisationMode::RenameInPlace);
+        show_bulk_archives(&mut plan, &lib.db).unwrap();
+        confirm_bulk_archives(&mut plan, &approved, &lib.db, &AtomicBool::new(false)).unwrap();
+        assert!(kept_file_names(&plan, &approved).is_empty());
+        let text = serde_json::to_string(&plan).unwrap();
+        let read: OrganisationPlan = serde_json::from_str(&text).unwrap();
+        assert_eq!(kept_file_names(&read, &approved), [lib.game.clone()]);
+    }
+
     /// The plan of the bulk page for this one file, in `mode`.
     fn bulk_plan(
         lib: &Lib,

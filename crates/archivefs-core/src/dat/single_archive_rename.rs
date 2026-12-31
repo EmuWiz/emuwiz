@@ -14,8 +14,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-use serde::{Deserialize, Serialize};
-
 use super::archive_mounts::ArchiveMounts;
 use super::library_identity_summary::{DatVerificationState, DiscFileState};
 use crate::Database;
@@ -88,7 +86,7 @@ impl TitleOnly {
 
 /// How far a planned rename of a 7z or RAR has been proved. A plan without
 /// this mark (any other route, an older build) renames none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SingleArchive {
     /// The library's own records allow it: enough for a preview.
     Shown,
