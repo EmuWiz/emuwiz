@@ -222,3 +222,58 @@ fn no_proposal_when_no_folder_holds_a_known_file_and_relative_paths_are_ignored(
     assert!(folders_from_mame_ini("rompath roms;/abs/path").len() == 1);
     assert!(folders_from_mame_ini("rompath_x roms").is_empty());
 }
+
+/// The destination names must be the ones the core declares in its own `.info` file,
+/// because EmuWiz's readiness check (and RetroArch's first try) is exact-case. Skipped
+/// where no libretro info files are installed.
+#[test]
+fn destination_names_match_what_the_core_declares_exactly() {
+    let info_dir = std::path::Path::new("/usr/share/libretro/info");
+    for entry in CORE_BIOS {
+        let Ok(text) = fs::read_to_string(info_dir.join(format!("{}_libretro.info", entry.core)))
+        else {
+            continue;
+        };
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            if !(key.starts_with("firmware") && key.ends_with("_path")) {
+                continue;
+            }
+            let declared = value.trim().trim_matches('"');
+            let declared = declared
+                .strip_prefix(&format!("{}/", entry.subdir))
+                .unwrap_or(declared);
+            let ours: Vec<&str> = entry.files.iter().map(|f| f.name).collect();
+            let same_but_case = ours
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(declared) && *n != declared);
+            assert!(
+                !same_but_case,
+                "{}: the core declares {declared} but the table spells it differently ({ours:?})",
+                entry.core
+            );
+        }
+    }
+}
+
+#[test]
+fn undo_keeps_firmware_that_was_already_there_before_the_copy() {
+    let lab = lab();
+    put(&lab.bios, "iplrom.dat", b"rom-a");
+    put(&lab.bios, "cgrom.dat", b"rom-b");
+    // The person already had one of the two in the core's folder.
+    let existing = put(&lab.system, "keropi/iplrom.dat", b"rom-a");
+    let plan = preview(&lab.bios, &lab.system, "Sharp X68000").unwrap();
+    let done = apply(&plan, &lab.system, &lab.journal).unwrap();
+    assert_eq!(done.copied.len(), 1, "only the missing file is copied");
+    let (removed, _) = undo(&lab.journal).unwrap();
+    assert_eq!(removed, 1);
+    assert!(
+        existing.exists(),
+        "firmware that was there first is never removed"
+    );
+    assert!(!lab.system.join("keropi/cgrom.dat").exists());
+}

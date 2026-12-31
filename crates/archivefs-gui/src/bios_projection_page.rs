@@ -251,6 +251,11 @@ impl BiosProjectionPageState {
         self.core_setup.set_system_dirs(dirs);
     }
 
+    /// True once after BIOS files were copied for, or taken back from, a RetroArch core.
+    pub(crate) fn take_core_files_changed(&mut self) -> bool {
+        self.core_setup.take_files_changed()
+    }
+
     pub(crate) fn information(&mut self) -> &mut information_viewer::FirmwareInformationViewer {
         &mut self.information
     }
