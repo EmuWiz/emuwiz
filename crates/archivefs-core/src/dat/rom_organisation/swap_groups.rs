@@ -1073,12 +1073,26 @@ pub enum Settled {
 /// group's Undo. A step caught in the middle is the ordinary recovery's to
 /// settle first, so the ring waits for it.
 pub fn settle_unfinished(journal_dir: &Path) -> Vec<Settled> {
-    settle(journal_dir, true)
+    settle(journal_dir, true, true, None)
+}
+
+/// Settles one ring after the person chose what happens to its rename (Leave
+/// it as it is: a ring cannot stay half-made, so its names are put back or
+/// its last steps are recognised as made). Not held back by the card.
+pub fn settle_after_choice(journal_dir: &Path, group: &str) -> Vec<Settled> {
+    settle(journal_dir, true, false, Some(group))
 }
 
 /// [`settle_unfinished`]; `respect_owner` leaves alone a swap whose program
-/// is still running (it holds the lock of its group).
-fn settle(journal_dir: &Path, respect_owner: bool) -> Vec<Settled> {
+/// is still running (it holds the lock of its group). `wait_for_choice`
+/// leaves a ring alone while its rename is offered on the Rename Games card.
+/// `only` limits it to one group.
+fn settle(
+    journal_dir: &Path,
+    respect_owner: bool,
+    wait_for_choice: bool,
+    only: Option<&str>,
+) -> Vec<Settled> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(note_folder(journal_dir)) else {
         return out;
@@ -1095,6 +1109,9 @@ fn settle(journal_dir: &Path, respect_owner: bool) -> Vec<Settled> {
         else {
             continue;
         };
+        if only.is_some_and(|group| group != note.group) {
+            continue;
+        }
         // Its program is still running: the swap is under way, not left.
         let _mine = if respect_owner {
             match take(journal_dir, &note.group) {
@@ -1130,6 +1147,24 @@ fn settle(journal_dir: &Path, respect_owner: bool) -> Vec<Settled> {
             ));
             continue;
         }
+        // A rename the person has been offered a choice about (the card on
+        // Rename Games: Undo it, Leave it, History) is not settled behind
+        // their back: its games stay as they are until they choose. Undo it
+        // from the card puts the names back; once the request is closed or
+        // undone it is no longer open here and the ring is settled as before.
+        if wait_for_choice
+            && !parts.is_empty()
+            && !(applied_all(&parts, note.steps))
+            && super::bulk_request::open_requests(journal_dir, &journals)
+                .iter()
+                .any(|request| request.id == note.group)
+        {
+            out.push(Settled::Waiting(
+                note.group,
+                "the rename waits for your choice on the Rename Games page".into(),
+            ));
+            continue;
+        }
         let applied = parts
             .iter()
             .filter(|part| part.state == TransactionState::Applied)
@@ -1152,6 +1187,14 @@ fn settle(journal_dir: &Path, respect_owner: bool) -> Vec<Settled> {
         }
     }
     out
+}
+
+/// Whether every one of the group's `steps` was made and recorded as applied.
+fn applied_all(parts: &[&crate::dat::rename_apply::RenameTransaction], steps: usize) -> bool {
+    parts.len() == steps
+        && parts
+            .iter()
+            .all(|part| part.state == TransactionState::Applied)
 }
 
 /// What History and the Undo preview should show for a rename group: each
