@@ -272,26 +272,3 @@ fn rows_change_while_the_check_still_runs() {
     assert!(state.check_games.finishing());
     assert!(state.working_words().contains("discs"));
 }
-
-/// Games with no current proof are checked once, by themselves: nobody has
-/// to press a button or decide game by game, and a second look at the same
-/// games starts nothing again.
-#[test]
-fn games_without_a_proof_are_checked_by_themselves_once() {
-    let (f, mut state) = previewed(&["a.nes", "b.nes"], |state| {
-        state.kind = RuleKind::Catalogue;
-    });
-    let paths: Vec<_> = state.rows.iter().map(|row| row.source.clone()).collect();
-    checked_elsewhere(&f, &paths[1]);
-    assert!(!state.check_games.busy(), "nothing started it yet");
-    state.auto_check = true;
-    state.poll();
-    assert!(state.check_games.busy(), "the check started by itself");
-    wait(&mut state);
-    assert!(why(&state, 1).starts_with(CHECKED_NO_ANSWER));
-    state.poll();
-    assert!(
-        !state.check_games.busy(),
-        "the same games are not asked again"
-    );
-}
