@@ -3891,6 +3891,11 @@ struct LibraryScanReport {
     /// catalogued twice, never counted as unsupported.
     skipped_identical_copies: Option<u64>,
     folder_errors: Vec<FolderErrorView>,
+    /// What the ScummVM search could not finish (a time-out, folders not looked
+    /// at yet): never an error of the scan, but never "none" either. Written
+    /// only when there is something to say, so the usual JSON keeps its fields.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    scummvm_search_notes: Vec<FolderErrorView>,
     /// Games gone when their folder was saved (renamed or moved meanwhile) or still being written:
     /// left as they were; scan again to include them. Written only when
     /// there are some, so the usual JSON keeps its fields.
@@ -3926,6 +3931,15 @@ impl From<&ScanPersistSummary> for LibraryScanReport {
             skipped_identical_copies: skip.map(|c| c.identical_copy),
             folder_errors: summary
                 .folder_errors
+                .iter()
+                .map(|(path, error)| FolderErrorView {
+                    path: path.clone(),
+                    error: error.clone(),
+                })
+                .collect(),
+            scummvm_search_notes: summary
+                .scummvm
+                .errors
                 .iter()
                 .map(|(path, error)| FolderErrorView {
                     path: path.clone(),
@@ -4006,6 +4020,14 @@ fn format_library_scan(report: &LibraryScanReport) -> String {
     } else {
         for error in &report.folder_errors {
             output.push_str(&format!("  {}: {}\n", error.path.display(), error.error));
+        }
+    }
+    if !report.scummvm_search_notes.is_empty() {
+        output.push_str(
+            "\nScummVM search did not finish (no game was called missing; scan again to carry on):\n",
+        );
+        for note in &report.scummvm_search_notes {
+            output.push_str(&format!("  {}: {}\n", note.path.display(), note.error));
         }
     }
     if !report.changed_during_scan.is_empty() {
@@ -8990,6 +9012,20 @@ mod tests {
         let json: serde_json::Value =
             serde_json::from_str(&format_library_scan_json(&report).unwrap()).unwrap();
         assert!(json["skipped_identical_copies"].is_null());
+        // A ScummVM search that ran out of time is said, never "Errors: none" alone.
+        assert!(!text.contains("ScummVM search did not finish"));
+        let mut slow = legacy.clone();
+        slow.scummvm.errors.push((
+            PathBuf::from("/games/scummvm"),
+            "the ScummVM search time budget (300 s) was used up; 40 of 467 folders were not searched".into(),
+        ));
+        let slow_text = format_library_scan(&LibraryScanReport::from(&slow));
+        assert!(
+            slow_text.contains("ScummVM search did not finish")
+                && slow_text.contains("40 of 467 folders were not searched")
+                && slow_text.contains("no game was called missing"),
+            "{slow_text}"
+        );
     }
 
     #[test]
