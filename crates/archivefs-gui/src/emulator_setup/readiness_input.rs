@@ -234,7 +234,7 @@ pub(crate) fn disc_zip_roots(
 fn dolphin_archive_setup(
     readiness: &crate::emulator_readiness_state::EmulatorReadinessState,
 ) -> Option<launch_readiness_page::disc_zip::DolphinZipSetup> {
-    let crate::emulator_readiness_state::DolphinLocalProfilesState::Ready(ready) =
+    let crate::emulator_setup::state::DolphinLocalProfilesState::Ready(ready) =
         &readiness.dolphin_local_profiles
     else {
         return None;
