@@ -4150,3 +4150,23 @@ fn a_running_game_keeps_its_turn_until_it_has_ended() {
     assert!(process.poll().is_some());
     assert!(Turn::action(&root).is_ok());
 }
+
+// --- Nintendo DS identity is re-read from the cartridge header ----------------------
+
+#[test]
+fn a_nintendo_ds_cartridge_keeps_its_verified_key_at_the_fresh_check() {
+    let dir = std::env::temp_dir().join(format!("emuwiz-nds-key-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let rom = dir.join("game.nds");
+    let mut header = vec![0_u8; 0x200];
+    header[0x0c..0x10].copy_from_slice(b"ABCE");
+    fs::write(&rom, &header).unwrap();
+    assert_eq!(super::nds_cartridge_key(&rom).as_deref(), Some("NTR-ABCE"));
+    header[0x0c..0x10].copy_from_slice(b"ab\0\0");
+    fs::write(&rom, &header).unwrap();
+    assert_eq!(super::nds_cartridge_key(&rom), None);
+    fs::write(&rom, b"short").unwrap();
+    assert_eq!(super::nds_cartridge_key(&rom), None);
+    fs::remove_file(&rom).unwrap();
+    fs::remove_dir(&dir).unwrap();
+}

@@ -50,7 +50,8 @@ use crate::emulator_environment::retroarch::{
 use crate::game_identity::inspect_catalogued_game_identity;
 use crate::launch::evidence_bridge::canonical_identity_from_game_report;
 use crate::launch::planning::{
-    CanonicalIdentityStatus, LaunchContainerKind, LaunchContentRef, LaunchTarget, build_launch_plan,
+    CanonicalIdentityStatus, LaunchContainerKind, LaunchContentRef, LaunchTarget, ResolvedIdentity,
+    build_launch_plan,
 };
 use crate::launch::process_spawn::{self, WatchedProcess};
 
@@ -1255,11 +1256,24 @@ fn fresh_identity_status(
     // catalogue boundary" its own doc comment requires, not a filename
     // guess - the platform hint here is the caller's already-approved
     // identity, never derived from this path's name or extension.
-    let report = crate::game_identity::inspect_library_game_identity(
-        content_path,
-        Some(&request.expected_platform_id),
-    );
-    let (identity_status, _facts) = canonical_identity_from_game_report(&report);
+    // The general identity inspector does not parse Nintendo DS, so a DS
+    // game would always come back Unknown here although it was verified.
+    // Its verified key is the cartridge game code, re-read from the file.
+    let identity_status = if request.expected_platform_id == "Nintendo DS" {
+        match nds_cartridge_key(content_path) {
+            Some(game_key) => CanonicalIdentityStatus::Resolved(ResolvedIdentity {
+                platform_id: "Nintendo DS".into(),
+                game_key,
+            }),
+            None => CanonicalIdentityStatus::Unknown,
+        }
+    } else {
+        let report = crate::game_identity::inspect_library_game_identity(
+            content_path,
+            Some(&request.expected_platform_id),
+        );
+        canonical_identity_from_game_report(&report).0
+    };
     match &identity_status {
         CanonicalIdentityStatus::Resolved(resolved) => {
             if resolved.platform_id != request.expected_platform_id
@@ -1285,6 +1299,18 @@ fn fresh_identity_status(
         }
     }
     Ok(identity_status)
+}
+
+/// The `NTR-XXXX` key of a Nintendo DS cartridge read from the header of
+/// `path`; `None` when the file has no valid game code.
+fn nds_cartridge_key(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut header = [0_u8; 0x200];
+    fs::File::open(path).ok()?.read_exact(&mut header).ok()?;
+    let code = &header[0x0c..0x10];
+    code.iter()
+        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
+        .then(|| format!("NTR-{}", String::from_utf8_lossy(code)))
 }
 
 fn recheck_executable(path: &Path) -> Result<(), LaunchPreflightError> {
