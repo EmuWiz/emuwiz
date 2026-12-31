@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-use archivefs_core::dat::rom_organisation::follow_overview::{self, Overview};
+use archivefs_core::dat::rom_organisation::follow_overview::{self, LeftInSystem, Overview};
 use archivefs_core::dat::rom_organisation::follow_waiting;
 use archivefs_core::dat::rom_organisation::permission_preflight::{self, PreflightReport};
 use archivefs_core::dat::rom_organisation::playlist_follow as follow;
@@ -28,6 +28,9 @@ pub(super) struct PermissionCheck {
     looking: Option<Receiver<Overview>>,
     /// The artwork and game list updates still waiting, by system.
     pub waiting: Overview,
+    looking_left: Option<Receiver<Vec<LeftInSystem>>>,
+    /// What repairs put right, and left as it is, by system.
+    pub left: Vec<LeftInSystem>,
     /// The systems a running "Finish pending" works on.
     finishing_places: std::sync::Arc<std::sync::Mutex<Overview>>,
     looked: Option<std::time::Instant>,
@@ -75,6 +78,11 @@ impl PermissionCheck {
         self.finishing.is_some()
     }
 
+    /// Whether anything waits, or was left as it is.
+    pub fn any_to_show(&self) -> bool {
+        !self.waiting.waiting.is_empty() || !self.left.is_empty()
+    }
+
     /// A "Finish pending" that never ends, working on `places`. The returned sender keeps it running.
     #[cfg(test)]
     pub(super) fn pretend_finishing(
@@ -104,9 +112,25 @@ impl PermissionCheck {
         places.meets(files.iter().map(PathBuf::as_path))
     }
 
+    /// Asks workers what still waits and what repairs left. The second lists
+    /// game folders, so it is not asked again and again while something waits,
+    /// and a drive that does not answer never holds back the first.
+    pub fn refresh_pending(&mut self, journal: &std::path::Path) {
+        self.refresh_waiting(journal);
+        if self.looking_left.is_some() {
+            return;
+        }
+        let journal = journal.to_path_buf();
+        let (sender, receiver) = channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(follow_overview::read_left(&journal));
+        });
+        self.looking_left = Some(receiver);
+    }
+
     /// Asks a worker what still waits; the answer is taken by
     /// [`RuleState::poll_permissions`] when it is ready.
-    pub fn refresh_pending(&mut self, journal: &std::path::Path) {
+    fn refresh_waiting(&mut self, journal: &std::path::Path) {
         self.looked = Some(std::time::Instant::now());
         if self.looking.is_some() {
             return;
@@ -174,6 +198,16 @@ impl RuleState {
                 Err(TryRecvError::Disconnected) => self.permissions.looking = None,
             }
         }
+        if let Some(receiver) = &self.permissions.looking_left {
+            match receiver.try_recv() {
+                Ok(left) => {
+                    self.permissions.left = left;
+                    self.permissions.looking_left = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.permissions.looking_left = None,
+            }
+        }
         // EmuWiz finishes them by itself too: say so when it has.
         if !self.permissions.waiting.waiting.is_empty()
             && self
@@ -182,7 +216,7 @@ impl RuleState {
                 .is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(5))
             && let Ok((_, journal, _)) = self.locations()
         {
-            self.permissions.refresh_pending(&journal);
+            self.permissions.refresh_waiting(&journal);
         }
         let receiver = self.permissions.finishing.as_ref()?;
         let (result, waiting) = match receiver.try_recv() {
@@ -340,14 +374,17 @@ pub(super) fn show_pending(ui: &mut egui::Ui, state: &mut RuleState, busy: bool)
         ui.label("Finishing the waiting updates…");
         return false;
     }
-    if state.permissions.waiting.waiting.is_empty() {
+    if !state.permissions.any_to_show() {
         return false;
     }
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_secs(6));
+    if !state.permissions.waiting.waiting.is_empty() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(6));
+    }
     waiting_status::show(
         ui,
         &state.permissions.waiting,
+        &state.permissions.left,
         &state.last_transaction,
         busy,
     )

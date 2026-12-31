@@ -1,34 +1,38 @@
-//! What earlier renames still wait for: one line, and the rest on request.
+//! What earlier renames still wait for, and what repairs left: one line for
+//! each system, and the rest on request.
 //!
-//! The line says for which systems. Everything behind it is kept and can be
-//! read under "Details": the rename just made apart from earlier ones, then
-//! by system, each reason once. What cannot be told is said, never left out.
+//! Something that is not finished says so in its line. Everything behind it
+//! can be read under "Details": the rename just made apart from earlier ones,
+//! then by system, each reason once. What cannot be told is said, never left
+//! out.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
-use archivefs_core::dat::rom_organisation::follow_overview::{Overview, WaitingInSystem};
+use archivefs_core::dat::rom_organisation::follow_left::Left;
+use archivefs_core::dat::rom_organisation::follow_overview::{
+    LeftInSystem, Overview, WaitingInSystem,
+};
 use eframe::egui;
 
 use crate::ui::page_kit;
 
-/// Systems named in the line itself; the others are counted.
-const NAMED: usize = 3;
 const SYSTEM_UNKNOWN: &str = "System not known";
 
+fn number(n: usize) -> String {
+    crate::gui_v2::browse_play::thousands(n)
+}
+
 fn count(n: usize, one: &str, many: &str) -> String {
-    format!(
-        "{} {}",
-        crate::gui_v2::browse_play::thousands(n),
-        if n == 1 { one } else { many }
-    )
+    format!("{} {}", number(n), if n == 1 { one } else { many })
 }
 
-fn system(one: &WaitingInSystem) -> &str {
-    one.system.as_deref().unwrap_or(SYSTEM_UNKNOWN)
+fn shown(system: &Option<String>) -> &str {
+    system.as_deref().unwrap_or(SYSTEM_UNKNOWN)
 }
 
-/// How much, for one system: its games, or the renames where the record that
-/// names the games cannot be read.
+/// How much waits: games, or renames where the record that names the games
+/// cannot be read.
 fn how_much(games: usize, renames: usize) -> String {
     if games > 0 {
         count(games, "game", "games")
@@ -37,33 +41,70 @@ fn how_much(games: usize, renames: usize) -> String {
     }
 }
 
-/// "Artwork or game lists are not finished for ZX Spectrum (4,173 games),
-/// PC-8800 (766 games) and 2 more systems."
-fn line(all: &Overview) -> String {
-    let mut by_system: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+fn short(why: Left) -> &'static str {
+    match why {
+        Left::SharedName => "shared name",
+        Left::Conflict => "conflicting",
+        Left::NotMatched => "not matched",
+        Left::Unresolved => "game not known",
+    }
+}
+
+fn left_words(one: &LeftInSystem) -> String {
+    let mut words = format!(
+        "{} put right",
+        count(one.put_right, "picture or manual", "pictures and manuals")
+    );
+    if !one.left.is_empty() {
+        let reasons: Vec<String> = Left::ALL
+            .into_iter()
+            .map(|why| (why, one.left.values().filter(|left| **left == why).count()))
+            .filter(|(_, files)| *files > 0)
+            .map(|(why, files)| format!("{} {}", short(why), number(files)))
+            .collect();
+        words = format!(
+            "{words}, {} left as {} ({})",
+            number(one.left.len()),
+            if one.left.len() == 1 {
+                "it is"
+            } else {
+                "they are"
+            },
+            reasons.join(", ")
+        );
+    }
+    words
+}
+
+/// One line for each system, those with something unfinished first, then by
+/// how much.
+fn lines(all: &Overview, left: &[LeftInSystem]) -> Vec<String> {
+    let mut systems: BTreeMap<&str, (usize, usize, Option<&LeftInSystem>)> = BTreeMap::new();
     for one in &all.waiting {
-        let at = by_system.entry(system(one)).or_default();
+        let at = systems.entry(shown(&one.system)).or_default();
         at.0 += one.games;
         at.1 += one.renames.len();
     }
-    let mut systems: Vec<_> = by_system.into_iter().collect();
-    systems.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
-    let more = systems.len().saturating_sub(NAMED);
-    let mut named: Vec<String> = systems
-        .iter()
-        .take(NAMED)
-        .map(|(system, (games, renames))| format!("{system} ({})", how_much(*games, *renames)))
-        .collect();
-    if more > 0 {
-        named.push(count(more, "more system", "more systems"));
+    for one in left {
+        systems.entry(shown(&one.system)).or_default().2 = Some(one);
     }
-    let last = named.pop().unwrap_or_default();
-    let named = if named.is_empty() {
-        last
-    } else {
-        format!("{} and {last}", named.join(", "))
-    };
-    format!("Artwork or game lists are not finished for {named}.")
+    let mut systems: Vec<_> = systems.into_iter().collect();
+    systems.sort_by_key(|(system, (games, renames, _))| {
+        (std::cmp::Reverse((*games, *renames)), *system)
+    });
+    systems
+        .into_iter()
+        .map(|(system, (games, renames, left))| {
+            let waits = (renames > 0).then(|| {
+                format!(
+                    "artwork or game lists not finished for {}",
+                    how_much(games, renames)
+                )
+            });
+            let parts: Vec<String> = waits.into_iter().chain(left.map(left_words)).collect();
+            format!("{system}: {}.", parts.join("; "))
+        })
+        .collect()
 }
 
 fn why(one: &WaitingInSystem) -> String {
@@ -84,27 +125,39 @@ fn is_current(one: &WaitingInSystem, just_made: &[String]) -> bool {
     just_made.iter().any(|id| one.renames.contains(id))
 }
 
-/// The line, and everything behind it. Whether "Finish pending" was pressed.
-pub(super) fn show(ui: &mut egui::Ui, all: &Overview, just_made: &[String], busy: bool) -> bool {
-    ui.add(egui::Label::new(line(all)).wrap());
-    ui.label("The games themselves are renamed, and you can go on renaming.");
+/// The lines, and everything behind them. Whether "Finish pending" was
+/// pressed.
+pub(super) fn show(
+    ui: &mut egui::Ui,
+    all: &Overview,
+    left: &[LeftInSystem],
+    just_made: &[String],
+    busy: bool,
+) -> bool {
+    for line in lines(all, left) {
+        ui.add(egui::Label::new(line).wrap());
+    }
     let mut pressed = false;
-    ui.add_enabled_ui(!busy, |ui| {
-        pressed = page_kit::secondary_button(ui, "Finish pending artwork and game list updates")
-            .clicked();
-    });
+    if !all.waiting.is_empty() {
+        ui.label("The games themselves are renamed, and you can go on renaming.");
+        ui.add_enabled_ui(!busy, |ui| {
+            pressed =
+                page_kit::secondary_button(ui, "Finish pending artwork and game list updates")
+                    .clicked();
+        });
+    }
     egui::CollapsingHeader::new("Details")
         .id_salt("rename-waiting-details")
-        .show(ui, |ui| details(ui, all, just_made));
+        .show(ui, |ui| details(ui, all, left, just_made));
     pressed
 }
 
-fn details(ui: &mut egui::Ui, all: &Overview, just_made: &[String]) {
+fn details(ui: &mut egui::Ui, all: &Overview, left: &[LeftInSystem], just_made: &[String]) {
     for (title, current) in [("The last rename", true), ("Earlier renames", false)] {
         let mut part: BTreeMap<&str, Vec<&WaitingInSystem>> = BTreeMap::new();
         for one in &all.waiting {
             if is_current(one, just_made) == current {
-                part.entry(system(one)).or_default().push(one);
+                part.entry(shown(&one.system)).or_default().push(one);
             }
         }
         if part.is_empty() {
@@ -115,6 +168,19 @@ fn details(ui: &mut egui::Ui, all: &Overview, just_made: &[String]) {
             ui.label(system);
             for one in waiting {
                 ui.add(egui::Label::new(format!("\u{2022} {}", why(one))).wrap());
+            }
+        }
+    }
+    let files: Vec<(&Path, Left)> = left
+        .iter()
+        .flat_map(|one| one.left.iter().map(|(file, why)| (file.as_path(), *why)))
+        .collect();
+    if !files.is_empty() {
+        ui.strong("Left as they are");
+        for why in Left::ALL {
+            if files.iter().any(|(_, one)| *one == why) {
+                let words = format!("\u{2022} {}: {}", short(why), why.recorded());
+                ui.add(egui::Label::new(words).wrap());
             }
         }
     }
@@ -131,9 +197,21 @@ fn details(ui: &mut egui::Ui, all: &Overview, just_made: &[String]) {
             }
             for one in all.waiting.iter().filter(|one| one.folder.is_none()) {
                 for id in &one.renames {
-                    ui.label(format!("The record of rename {id} cannot be read."));
+                    ui.label(format!("Rename {id}: its system is not known."));
                 }
             }
+            // Thousands of files are possible: only the rows in view are drawn.
+            let row = ui.text_style_height(&egui::TextStyle::Body);
+            egui::ScrollArea::both()
+                .id_salt("rename-left-files")
+                .max_height(220.0)
+                .auto_shrink([false, true])
+                .show_rows(ui, row, files.len(), |ui, range| {
+                    for (file, why) in &files[range] {
+                        let words = format!("{}: {}", short(*why), file.display());
+                        ui.add(egui::Label::new(words).extend());
+                    }
+                });
         });
 }
 
@@ -154,25 +232,45 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn many_renames_are_one_line_that_names_the_systems() {
+    fn each_system_has_one_line_with_what_waits_and_what_was_left() {
         let mut unknown = waiting("", 0);
         (unknown.folder, unknown.system) = (None, None);
         let all = Overview {
             waiting: vec![
-                waiting("ZX Spectrum", 4000),
-                waiting("PC-8800", 5),
+                unknown,
                 waiting("Game Boy", 1),
-                unknown.clone(),
+                waiting("ZX Spectrum", 4000),
+                waiting("ZX Spectrum", 2),
             ],
         };
-        assert_eq!(
-            line(&all),
-            "Artwork or game lists are not finished for ZX Spectrum (4,000 games), PC-8800 (5 games), Game Boy (1 game) and 1 more system."
-        );
-        let only = Overview {
-            waiting: vec![unknown],
+        let left = |system: &str, files: &[(&str, Left)]| LeftInSystem {
+            system: Some(system.into()),
+            put_right: 1200,
+            left: files
+                .iter()
+                .map(|(file, why)| (file.into(), *why))
+                .collect(),
         };
-        assert!(line(&only).ends_with("System not known (1 rename)."));
+        let left = [
+            left("PC-8800", &[]),
+            left(
+                "ZX Spectrum",
+                &[
+                    ("a", Left::SharedName),
+                    ("b", Left::NotMatched),
+                    ("c", Left::SharedName),
+                ],
+            ),
+        ];
+        assert_eq!(
+            lines(&all, &left),
+            [
+                "ZX Spectrum: artwork or game lists not finished for 4,002 games; 1,200 pictures and manuals put right, 3 left as they are (shared name 2, not matched 1).",
+                "Game Boy: artwork or game lists not finished for 1 game.",
+                "System not known: artwork or game lists not finished for 1 rename.",
+                "PC-8800: 1,200 pictures and manuals put right.",
+            ]
+        );
     }
 
     #[test]

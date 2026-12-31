@@ -6,6 +6,7 @@
 //! that was caught up together with it. Reads marks and journals only, never
 //! a game's drive; for a worker all the same.
 
+use super::follow_left::{Left, left_of_step};
 use super::follow_waiting::{Waiting, note_of};
 use crate::dat::rename_apply::journal::{display_read::DisplayRead, journal_path, read_journal};
 use crate::dat::rename_apply::model::{RenameTransaction, TransactionOperation};
@@ -17,7 +18,8 @@ use std::time::SystemTime;
 /// What waits in one system for one reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaitingInSystem {
-    /// The system's folder; `None`: the rename's journal could not be read.
+    /// The system's folder; `None`: the rename's journal could not be read, or
+    /// the games lie in no system's folder.
     pub folder: Option<PathBuf>,
     /// The system as shown: its name, or its folder's where that is unknown.
     pub system: Option<String>,
@@ -40,8 +42,8 @@ pub struct Overview {
 
 impl Overview {
     /// Whether any of `files` (old and new names of a rename) is in a system
-    /// that waits. A rename whose journal cannot be read is not caught up
-    /// either, so it is in the way of nothing.
+    /// that waits. What waits in no known system is in the way of nothing
+    /// else: a rename whose journal cannot be read is not caught up either.
     #[must_use]
     pub fn meets<'a>(&self, files: impl IntoIterator<Item = &'a Path>) -> bool {
         let folders: BTreeSet<&Path> = self
@@ -59,32 +61,40 @@ impl Overview {
 /// What a journal says about its rename.
 struct Facts {
     made_unix: u64,
-    /// Games by system folder, by the names they had.
-    games: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
+    /// Games by system folder (see [`system_folder`]), by the names they had.
+    games: BTreeMap<Option<PathBuf>, BTreeSet<PathBuf>>,
+    root: PathBuf,
 }
 
-/// The folder of the system `file` is in, below (or at) `root`.
-fn system_folder(file: &Path, root: &Path) -> PathBuf {
-    let Ok(below) = file.strip_prefix(root) else {
-        return file.parent().unwrap_or(file).to_path_buf();
-    };
-    let mut folders = vec![root.to_path_buf()];
-    for part in below.parent().into_iter().flat_map(Path::components) {
-        let next = folders[folders.len() - 1].join(part);
-        folders.push(next);
+/// The folder of the system `file` is in, below (or at) `root`. `None`: it
+/// lies loose in a library whose own folder names no system.
+fn system_folder(file: &Path, root: &Path) -> Option<PathBuf> {
+    let inside = file.starts_with(root);
+    let base = if inside { root } else { Path::new("/") };
+    // From the library's folder down to the file's own.
+    let mut folders: Vec<&Path> = file
+        .ancestors()
+        .skip(1)
+        .take_while(|folder| folder.starts_with(base))
+        .collect();
+    let names: Vec<String> = folders
+        .iter()
+        .map(|folder| {
+            folder
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        })
+        .collect();
+    if let Some((_, named)) = crate::platform::detect::nearest_platform_folder(&names) {
+        let at = names.iter().position(|name| *name == named)?;
+        return Some(folders[at].to_path_buf());
     }
-    let name = |folder: &PathBuf| {
-        folder
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default()
-    };
-    let nearest_first: Vec<String> = folders.iter().rev().map(name).collect();
-    crate::platform::detect::nearest_platform_folder(&nearest_first)
-        .and_then(|(_, named)| folders.iter().find(|folder| name(folder) == named))
-        .or(folders.get(1))
-        .unwrap_or(&folders[0])
-        .clone()
+    if !inside {
+        return folders.first().map(|folder| folder.to_path_buf());
+    }
+    folders.reverse();
+    folders.get(1).map(|folder| folder.to_path_buf())
 }
 
 /// The system as shown, from its folder's name.
@@ -100,7 +110,7 @@ fn shown(folder: &Path) -> String {
 
 fn facts_in(transaction: &RenameTransaction) -> Facts {
     let root = Path::new(&transaction.source_scan_root);
-    let mut games: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
+    let mut games: BTreeMap<Option<PathBuf>, BTreeSet<PathBuf>> = BTreeMap::new();
     for entry in &transaction.entries {
         if entry.operation != TransactionOperation::RenameMove {
             continue;
@@ -119,6 +129,7 @@ fn facts_in(transaction: &RenameTransaction) -> Facts {
     Facts {
         made_unix: transaction.created_at_unix,
         games,
+        root: root.to_path_buf(),
     }
 }
 
@@ -159,9 +170,7 @@ pub fn read(journal_dir: &Path) -> Overview {
             continue;
         };
         for (folder, games) in &facts.games {
-            let at = found
-                .entry((Some(folder.clone()), why.clone()))
-                .or_default();
+            let at = found.entry((folder.clone(), why.clone())).or_default();
             at.0.extend(games.iter().cloned());
             at.1.insert(id.clone());
             at.2 = at.2.max(facts.made_unix);
@@ -182,6 +191,110 @@ pub fn read(journal_dir: &Path) -> Overview {
         .collect();
     waiting.sort_by(|a, b| b.games.cmp(&a.games).then(a.system.cmp(&b.system)));
     Overview { waiting }
+}
+
+/// What picture repairs did in one system, and what they left on purpose.
+/// Nothing waits for these files and they are in the way of nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftInSystem {
+    /// As [`WaitingInSystem::system`].
+    pub system: Option<String>,
+    /// Pictures and manuals the repairs gave their right names.
+    pub put_right: usize,
+    /// Files left as they are, each once, for as long as they are there.
+    pub left: BTreeMap<PathBuf, Left>,
+}
+
+/// The part of a repair's record that says what it did. One repair writes the
+/// same record beside each of its renames.
+#[derive(serde::Deserialize)]
+struct Repaired {
+    #[serde(default)]
+    created: Vec<PathBuf>,
+    #[serde(default)]
+    moved: Vec<(PathBuf, PathBuf)>,
+}
+
+/// `files` without those that are certainly gone. A folder that does not
+/// answer, or whose drive is away, says nothing: its files stay listed.
+fn still_there(files: BTreeMap<PathBuf, Left>) -> BTreeMap<PathBuf, Left> {
+    let mut folders: BTreeMap<PathBuf, BTreeMap<PathBuf, Left>> = BTreeMap::new();
+    for (file, why) in files {
+        let folder = file.parent().unwrap_or(&file).to_path_buf();
+        folders.entry(folder).or_default().insert(file, why);
+    }
+    let gate = Arc::new(crate::bounded_paths::PathGate::new());
+    crate::bounded_paths::with_gate(&gate, || {
+        for (folder, files) in &mut folders {
+            if let Some(Ok(there)) = crate::bounded_paths::list_folder(folder).answered() {
+                let there: BTreeSet<PathBuf> = there.into_iter().map(|(file, _)| file).collect();
+                files.retain(|file, _| there.contains(file));
+            }
+        }
+    });
+    folders.into_values().flatten().collect()
+}
+
+/// What repairs put right and left, by system. Only renames a repair has dealt
+/// with are read. Lists the folders of the files left: for a worker.
+#[must_use]
+pub fn read_left(journal_dir: &Path) -> Vec<LeftInSystem> {
+    let mut repaired = BTreeSet::new();
+    let mut left: BTreeMap<PathBuf, (Left, PathBuf)> = BTreeMap::new();
+    let mut right: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    let entries = std::fs::read_dir(super::playlist_follow::record_folder(journal_dir));
+    for entry in entries.into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if let Some((id, "repaired" | "settled")) = name.rsplit_once('.') {
+            repaired.insert(id.to_owned());
+        }
+    }
+    let _records = DisplayRead::records_only();
+    for id in &repaired {
+        let root = journal_path(journal_dir, id)
+            .and_then(|path| facts_of(&path))
+            .map(|facts| facts.root.clone())
+            .unwrap_or_default();
+        for (file, why) in left_of_step(journal_dir, id)
+            .into_iter()
+            .flat_map(|step| step.left)
+        {
+            left.insert(file, (why, root.clone()));
+        }
+        let done = std::fs::read(super::follow_settled::file(journal_dir, id, "settled"))
+            .ok()
+            .and_then(|text| serde_json::from_slice::<Repaired>(&text).ok());
+        if let Some(done) = done {
+            let moved = done.moved.into_iter().map(|(_, to)| to);
+            right.extend(moved.chain(done.created).map(|file| (file, root.clone())));
+        }
+    }
+    let there = still_there(
+        left.iter()
+            .map(|(file, (why, _))| (file.clone(), *why))
+            .collect(),
+    );
+    let system = |file: &Path, root: &Path| system_folder(file, root).as_deref().map(shown);
+    let mut found: BTreeMap<Option<String>, (usize, BTreeMap<PathBuf, Left>)> = BTreeMap::new();
+    for (file, root) in &right {
+        found.entry(system(file, root)).or_default().0 += 1;
+    }
+    for (file, why) in there {
+        let root = &left[&file].1;
+        found
+            .entry(system(&file, root))
+            .or_default()
+            .1
+            .insert(file, why);
+    }
+    found
+        .into_iter()
+        .map(|(system, (put_right, left))| LeftInSystem {
+            system,
+            put_right,
+            left,
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -298,11 +411,71 @@ mod tests {
     fn the_system_folder_is_found_wherever_the_library_starts() {
         let at = |file: &str, root: &str| {
             let folder = system_folder(Path::new(file), Path::new(root));
-            folder.display().to_string()
+            folder.map(|folder| folder.display().to_string())
         };
-        assert_eq!(at("/g/roms/snes/a/b.sfc", "/g"), "/g/roms/snes");
-        assert_eq!(at("/g/snes/a/b.sfc", "/g/snes"), "/g/snes");
-        assert_eq!(at("/g/own things/a/b.bin", "/g"), "/g/own things");
-        assert_eq!(at("/g/b.bin", "/g"), "/g");
+        assert_eq!(at("/g/roms/snes/a/b.sfc", "/g").unwrap(), "/g/roms/snes");
+        assert_eq!(at("/g/snes/a/b.sfc", "/g/snes").unwrap(), "/g/snes");
+        assert_eq!(at("/g/own things/a/b.bin", "/g").unwrap(), "/g/own things");
+        assert_eq!(at("/h/own things/b.bin", "/g").unwrap(), "/h/own things");
+        assert_eq!(at("/g/b.bin", "/g"), None);
+    }
+
+    /// A game loose in the library's own folder once made the whole library
+    /// "its system".
+    #[test]
+    fn a_game_in_no_systems_folder_is_in_the_way_of_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        rename(dir.path(), "1-1", &[("A.bin", "B.bin")]);
+        let found = read(dir.path());
+        assert_eq!(
+            (found.waiting[0].system.clone(), found.waiting[0].games),
+            (None, 1)
+        );
+        assert!(!found.meets([Path::new("/games/gb/Z.gb"), Path::new("/games/A.bin")]));
+    }
+
+    #[test]
+    fn a_file_left_is_listed_until_it_is_certainly_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let covers = dir.path().join("covers");
+        std::fs::create_dir(&covers).unwrap();
+        std::fs::write(covers.join("here.png"), "").unwrap();
+        let file = |name: &str| (dir.path().join(name), Left::SharedName);
+        let left = still_there(BTreeMap::from([
+            file("covers/here.png"),
+            file("covers/gone.png"),
+            file("folder away/unknown.png"),
+        ]));
+        let names: Vec<_> = left
+            .keys()
+            .map(|file| file.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(names, ["here.png", "unknown.png"]);
+    }
+
+    /// One repair writes the same record beside each of its renames: what it
+    /// did is counted once, in the system of each file.
+    #[test]
+    fn what_a_repair_did_is_counted_once_and_by_system() {
+        let dir = tempfile::tempdir().unwrap();
+        let journals = dir.path().join("journals");
+        std::fs::create_dir(&journals).unwrap();
+        let done = serde_json::json!({
+            "created": ["/games/gb/covers/C.png"],
+            "moved": [["/games/zxs/manuals/M (swapping).pdf", "/games/zxs/manuals/M.pdf"]],
+        });
+        for id in ["1-1", "1-2"] {
+            rename(&journals, id, &[("zxs/A.tap", "zxs/B.tap")]);
+            let settled = super::super::follow_settled::file(&journals, id, "settled");
+            std::fs::write(settled, done.to_string()).unwrap();
+        }
+        let found = read_left(&journals);
+        assert_eq!(found.len(), 2);
+        assert!(
+            found
+                .iter()
+                .all(|one| one.put_right == 1 && one.left.is_empty())
+        );
+        assert_eq!(read(&journals), Overview::default(), "nothing waits");
     }
 }
