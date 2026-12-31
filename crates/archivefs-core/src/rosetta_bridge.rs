@@ -272,6 +272,20 @@ pub enum BridgeError {
     Reported(String),
 }
 
+/// "printed no JSON answer", with the helper's last complaint when it made one (one short line).
+fn no_json_answer(stderr: &str) -> String {
+    let last = stderr
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(|line| line.chars().take(200).collect::<String>());
+    match last {
+        Some(line) => format!("the research bridge printed no JSON answer (it said: {line})"),
+        None => "the research bridge printed no JSON answer".to_string(),
+    }
+}
+
 impl std::fmt::Display for BridgeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -385,7 +399,7 @@ impl RosettaBridge {
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| {
                 BridgeError::Failed(format!("could not start the research bridge: {e}"))
@@ -401,6 +415,22 @@ impl RosettaBridge {
             let mut text = String::new();
             let _ = stdout.read_to_string(&mut text);
             text
+        });
+        // Kept (bounded) so "printed no JSON answer" can say what the helper complained about.
+        let mut stderr = child.stderr.take().expect("piped");
+        let error_reader = std::thread::spawn(move || {
+            // Drained to the end so the helper never blocks on a full pipe; only the tail is kept.
+            let (mut tail, mut chunk) = (Vec::<u8>::new(), [0u8; 4096]);
+            while let Ok(n) = stderr.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                tail.extend_from_slice(&chunk[..n]);
+                if tail.len() > 8192 {
+                    tail.drain(..tail.len() - 8192);
+                }
+            }
+            String::from_utf8_lossy(&tail).into_owned()
         });
         let started = Instant::now();
         loop {
@@ -425,7 +455,7 @@ impl RosettaBridge {
             .find(|l| !l.trim().is_empty())
             .unwrap_or("");
         let value: Value = serde_json::from_str(last).map_err(|_| {
-            BridgeError::Failed("the research bridge printed no JSON answer".to_string())
+            BridgeError::Failed(no_json_answer(&error_reader.join().unwrap_or_default()))
         })?;
         if let Some(message) = value.get("error").and_then(Value::as_str) {
             return Err(BridgeError::Reported(message.to_string()));
@@ -600,6 +630,29 @@ mod tests {
         RosettaBridge::locate(dir)
             .unwrap()
             .with_interpreter("/bin/sh")
+    }
+
+    #[test]
+    fn a_helper_that_prints_no_json_says_what_it_complained_about() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("tools")).unwrap();
+        let script = dir.path().join("tools/rosetta_bridge.py");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\ncat > /dev/null\necho 'oops' >&2\necho 'ModuleNotFoundError: no module named x' >&2\necho 'not json'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bridge = RosettaBridge::locate(dir.path())
+            .unwrap()
+            .with_interpreter("/bin/sh");
+        let error = bridge.job_pause().unwrap_err().to_string();
+        assert!(error.contains("printed no JSON answer"), "{error}");
+        assert!(error.contains("ModuleNotFoundError"), "{error}");
+        assert_eq!(
+            no_json_answer(""),
+            "the research bridge printed no JSON answer"
+        );
     }
 
     #[test]

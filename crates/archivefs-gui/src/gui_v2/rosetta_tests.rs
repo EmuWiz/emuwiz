@@ -588,3 +588,93 @@ fn start_prepares_a_zipped_game_as_a_plain_file_and_sends_that_file() {
     // the archive itself is untouched
     assert!(zip_path.is_file());
 }
+
+/// The "Run" part of the Research Centre drawn on its own, so its text is not cut off by the page's scroll area.
+fn controls_text(app: &mut super::App, context: &egui::Context) -> String {
+    let output = context.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| app.research_controls(ui, ctx));
+    });
+    shown_text(&output)
+}
+
+#[test]
+fn pressing_start_with_nothing_ticked_shows_the_reason_on_the_research_centre() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.rosetta.bridge = Ok(fake_bridge(dir.path()));
+    // Before the click the page already says what is missing.
+    let before = controls_text(&mut app, &context);
+    assert!(
+        before.contains("Before you start: tick at least one game"),
+        "{before}"
+    );
+    app.start_research(&context);
+    let after = controls_text(&mut app, &context);
+    assert!(
+        after.contains("Tick at least one game first."),
+        "the note is drawn: {after}"
+    );
+}
+
+#[test]
+fn with_a_game_but_no_model_the_page_names_the_documented_way_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.rosetta.bridge = Ok(fake_bridge(dir.path()));
+    app.rosetta
+        .research
+        .manual
+        .push(std::path::PathBuf::from("/x/game.md"));
+    let text = controls_text(&mut app, &context);
+    assert!(text.contains("choose an AI model above"), "{text}");
+    assert!(text.contains("Previously documented discoveries"), "{text}");
+    app.rosetta.research.mode = "documented".into();
+    let text = controls_text(&mut app, &context);
+    assert!(!text.contains("Before you start"), "{text}");
+}
+
+#[test]
+fn the_only_ready_model_is_ticked_once_and_an_untick_is_respected() {
+    let dir = tempfile::tempdir().unwrap();
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.rosetta.bridge = Ok(fake_bridge(dir.path()));
+    let ready = archivefs_core::rosetta_bridge::Profile {
+        name: "home".into(),
+        base_url: "http://127.0.0.1:8080/v1".into(),
+        model: "m".into(),
+        tools_ok: Some(true),
+        ..Default::default()
+    };
+    research_page(&mut app, &context, vec![ready.clone()]);
+    assert!(app.rosetta.research.chosen_profiles.contains("home"));
+    app.rosetta.research.chosen_profiles.clear();
+    research_page(&mut app, &context, vec![ready]);
+    assert!(
+        app.rosetta.research.chosen_profiles.is_empty(),
+        "a model the person unticked is not ticked again"
+    );
+}
+
+#[test]
+fn an_unusable_helper_answers_the_click_instead_of_returning_silently() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.rosetta.bridge = Err("the helper is missing".into());
+    app.rosetta.spawn(&context, |_| unreachable!());
+    assert!(
+        app.rosetta
+            .notes
+            .back()
+            .is_some_and(|n| n.contains("Research is not available") && n.contains("missing"))
+    );
+}
+
+#[test]
+fn the_lock_refusal_is_said_in_plain_words() {
+    let said = super::rosetta_hub::plain_refusal("research is already running");
+    assert!(said.contains("Wait for it to finish"), "{said}");
+    assert_eq!(super::rosetta_hub::plain_refusal("other"), "other");
+}

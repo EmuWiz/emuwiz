@@ -129,6 +129,15 @@ fn default_folder() -> String {
         .unwrap_or_default()
 }
 
+/// The helper's short refusals in words a person can act on.
+pub(super) fn plain_refusal(text: &str) -> String {
+    if text.contains("research is already running") {
+        "Research is already running (another research job or the Rosetta discovery loop is using it). Wait for it to finish, or press Stop on the Research Centre if it is a job you started here.".into()
+    } else {
+        text.to_string()
+    }
+}
+
 impl Rosetta {
     pub fn note(&mut self, text: impl Into<String>) {
         self.notes.push_back(text.into());
@@ -173,8 +182,13 @@ impl Rosetta {
         ctx: &egui::Context,
         work: impl FnOnce(RosettaBridge) -> Result<Reply, BridgeError> + Send + 'static,
     ) {
-        let Ok(bridge) = self.bridge.clone() else {
-            return;
+        let bridge = match self.bridge.clone() {
+            Ok(bridge) => bridge,
+            Err(why) => {
+                // Never a silent return: the click that got here must be answered.
+                self.note(format!("Research is not available: {why}"));
+                return;
+            }
         };
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         self.busy += 1;
@@ -191,7 +205,7 @@ impl Rosetta {
             match answer {
                 Err(e) => {
                     self.status_in_flight = false;
-                    self.note(e.to_string());
+                    self.note(plain_refusal(&e.to_string()));
                 }
                 Ok(Reply::Profiles(p)) => {
                     self.profiles = p;
