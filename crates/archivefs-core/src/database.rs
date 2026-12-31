@@ -8123,6 +8123,63 @@ impl Database {
             .collect())
     }
 
+    /// Every present library file as `(file name bytes, row id)`, read in ONE
+    /// pass, for a run that asks [`Self::present_archive_paths_named_after`]
+    /// for many stems (`file_name_cached` has no index, so each such question
+    /// scans the whole table). Same rows as that query: present files only,
+    /// the name taken as bytes. Read-only.
+    pub fn present_archive_names(&self) -> Result<Vec<(Vec<u8>, i64)>> {
+        let mut stmt = self
+            .connection
+            .prepare(
+                "SELECT CAST(file_name_cached AS BLOB), id FROM archives \
+                 WHERE last_verified_missing_at IS NULL AND file_name_cached IS NOT NULL",
+            )
+            .map_err(|error| db_error("failed to prepare the present file names", error))?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|error| db_error("failed to list the present file names", error))?
+            .collect::<rusqlite::Result<_>>()
+            .map_err(|error| db_error("failed to read the present file names", error))?;
+        Ok(rows)
+    }
+
+    /// The file name now held for archive `id` when it is present, else `None`
+    /// (same test as [`Self::present_archive_names`]).
+    pub fn present_archive_name_of(&self, id: i64) -> Result<Option<Vec<u8>>> {
+        self.connection
+            .query_row(
+                "SELECT CAST(file_name_cached AS BLOB) FROM archives WHERE id = ?1 \
+                 AND last_verified_missing_at IS NULL AND file_name_cached IS NOT NULL",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| db_error("failed to read a present file name", error))
+    }
+
+    /// The paths of the archives `ids` (in that order), those that are present.
+    pub fn present_archive_paths_of(&self, ids: &[i64]) -> Result<Vec<PathBuf>> {
+        let mut stmt = self
+            .connection
+            .prepare(
+                "SELECT absolute_path_cached FROM archives WHERE id = ?1 \
+                 AND last_verified_missing_at IS NULL",
+            )
+            .map_err(|error| db_error("failed to prepare the path lookup by id", error))?;
+        let mut paths = Vec::with_capacity(ids.len());
+        for id in ids {
+            let found: Option<Vec<u8>> =
+                stmt.query_row(params![id], |row| row.get(0))
+                    .optional()
+                    .map_err(|error| db_error("failed to read a path by id", error))?;
+            if let Some(bytes) = found {
+                paths.push(PathBuf::from(std::ffi::OsString::from_vec(bytes)));
+            }
+        }
+        Ok(paths)
+    }
+
     /// Looks up the current `archives.id` for the archive whose
     /// `absolute_path_cached` exactly matches `path` (exact bytes - never
     /// a lossy display string; see `Path::as_os_str`/`OsStrExt::as_bytes`).

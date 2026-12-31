@@ -51,6 +51,7 @@ pub mod journal;
 mod lookup;
 pub mod model;
 pub mod noclobber;
+pub mod numbered_names;
 pub mod preflight;
 pub mod reconcile;
 mod replacement;

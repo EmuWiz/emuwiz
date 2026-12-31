@@ -1071,6 +1071,47 @@ fn after_a_display_read_found_a_folder_good_a_read_for_writing_looks_again() {
     assert!(!super::journal::drive_did_not_answer(&refused.to_string()));
 }
 
+/// Opening History or the Library again does not look at every folder
+/// again: a display read reuses the folder answers an earlier one found
+/// (owner, r11), and looks again once they are forgotten. A read for writing
+/// never uses them.
+#[test]
+fn a_later_display_read_reuses_folder_answers_until_they_are_forgotten() {
+    use super::journal::display_read::{DisplayRead, forget_kept};
+    let dir = tempfile::tempdir().unwrap();
+    let (roms, _journal, path) = applied_rename(dir.path());
+    {
+        let _read = DisplayRead::begin();
+        read_journal(&path).expect("the folder is where the journal says");
+    }
+    // Redirected after that read: a later display read still shows the kept
+    // answer (nothing looked at again)...
+    let real = dir.path().join("roms-elsewhere");
+    std::fs::rename(&roms, &real).unwrap();
+    std::os::unix::fs::symlink(&real, &roms).unwrap();
+    {
+        let _read = DisplayRead::begin();
+        read_journal(&path).expect("the kept answer is reused for display");
+    }
+    // ...a read for writing looks afresh...
+    assert!(
+        read_journal(&path).is_err(),
+        "a read for writing looks afresh"
+    );
+    // ...a fresh display read (one that decides writes) never uses it...
+    {
+        let _read = DisplayRead::begin_fresh();
+        assert!(read_journal(&path).is_err(), "a fresh read looks again");
+    }
+    // ...and once forgotten, a display read looks again.
+    forget_kept();
+    let _read = DisplayRead::begin();
+    assert!(
+        read_journal(&path).is_err(),
+        "a forgotten answer is looked at again"
+    );
+}
+
 #[test]
 fn within_a_display_read_a_folder_whose_drive_does_not_answer_is_unavailable_not_damaged() {
     use super::journal::display_read::DisplayRead;

@@ -148,6 +148,10 @@ pub fn list_pictures(journal_dir: &Path, operation: &str) -> PictureListing {
         recorded_artwork(Target::RomMedia, journal_dir, &ids);
     recorded.reverse();
     let mut used = vec![false; recorded.len()];
+    let mut by_was: BTreeMap<PathBuf, Vec<usize>> = BTreeMap::new();
+    for (number, (was, _, _)) in recorded.iter().enumerate() {
+        by_was.entry(was.clone()).or_default().push(number);
+    }
     // The stems games carry when the rename is over (renamed or not).
     let carried_after: BTreeSet<(Option<PathBuf>, OsString)> = games
         .iter()
@@ -170,15 +174,53 @@ pub fn list_pictures(journal_dir: &Path, operation: &str) -> PictureListing {
     };
     let mut out = PictureListing::default();
     let mut done: BTreeSet<PathBuf> = BTreeSet::new();
+    // Each folder is listed once and its pictures indexed by name; the games
+    // by folder and name. A game then finds its pictures and its namesakes
+    // by a lookup, not by a walk over the folder or over every game.
+    let mut media_of: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    let mut listed: BTreeMap<PathBuf, BTreeMap<String, Vec<PathBuf>>> = BTreeMap::new();
+    let mut owners_of: BTreeMap<(PathBuf, OsString), Vec<&(&PathBuf, &PathBuf)>> = BTreeMap::new();
+    for game in &games {
+        if let (Some(folder), Some(old)) = (game.0.parent(), stem(game.0)) {
+            owners_of
+                .entry((folder.to_path_buf(), old))
+                .or_default()
+                .push(game);
+        }
+    }
     for (from, _) in &games {
         let (Some(old_stem), Some(folder)) = (stem(from), from.parent()) else {
             continue;
         };
         let parked = format!("{} (swapping", old_stem.to_string_lossy());
         for base in [Some(folder), folder.parent()].into_iter().flatten() {
-            for media in crate::rom_folder_media::media_folders(base) {
-                for entry in std::fs::read_dir(&media).into_iter().flatten().flatten() {
-                    let at = entry.path();
+            let medias = media_of
+                .entry(base.to_path_buf())
+                .or_insert_with(|| crate::rom_folder_media::media_folders(base))
+                .clone();
+            for media in medias {
+                let index = listed.entry(media.clone()).or_insert_with(|| {
+                    let mut index: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+                    for entry in std::fs::read_dir(&media).into_iter().flatten().flatten() {
+                        let at = entry.path();
+                        if let Some(at_stem) = stem(&at) {
+                            index
+                                .entry(at_stem.to_string_lossy().into_owned())
+                                .or_default()
+                                .push(at);
+                        }
+                    }
+                    index
+                });
+                let old_key = old_stem.to_string_lossy().into_owned();
+                let mut found: Vec<PathBuf> = index.get(&old_key).cloned().unwrap_or_default();
+                found.extend(
+                    index
+                        .range(parked.clone()..)
+                        .take_while(|(name, _)| name.starts_with(&parked))
+                        .flat_map(|(_, files)| files.iter().cloned()),
+                );
+                for at in found {
                     let Some(at_stem) = stem(&at) else {
                         continue;
                     };
@@ -189,13 +231,10 @@ pub fn list_pictures(journal_dir: &Path, operation: &str) -> PictureListing {
                     if !done.insert(at.clone()) {
                         continue;
                     }
-                    let owners: Vec<&(&PathBuf, &PathBuf)> = games
-                        .iter()
-                        .filter(|(other, _)| {
-                            other.parent() == Some(folder)
-                                && stem(other).as_ref() == Some(&old_stem)
-                        })
-                        .collect();
+                    let owners: Vec<&(&PathBuf, &PathBuf)> = owners_of
+                        .get(&(folder.to_path_buf(), old_stem.clone()))
+                        .cloned()
+                        .unwrap_or_default();
                     let outsiders = carried
                         .get(&(Some(folder.to_path_buf()), old_stem.clone()))
                         .map_or(0, |files| {
@@ -254,12 +293,17 @@ pub fn list_pictures(journal_dir: &Path, operation: &str) -> PictureListing {
                     };
                     let mut now = at.clone();
                     let mut proven = at_temporary;
-                    for (number, (was, then, _)) in recorded.iter().enumerate() {
-                        if !used[number] && *was == now {
-                            used[number] = true;
-                            now = then.clone();
-                            proven = true;
-                        }
+                    // Follow the records in order: each moves it on from where it
+                    // was to where it went, and a record serves one picture.
+                    let mut cursor = 0;
+                    while let Some(number) = by_was
+                        .get(&now)
+                        .and_then(|at| at.iter().copied().find(|n| *n >= cursor && !used[*n]))
+                    {
+                        used[number] = true;
+                        now = recorded[number].1.clone();
+                        proven = true;
+                        cursor = number + 1;
                     }
                     let want = named(&media, &new_stem, kind);
                     if now == want {

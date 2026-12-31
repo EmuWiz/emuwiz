@@ -1235,7 +1235,9 @@ pub fn finish_follows(
     // (window 2026-12-24: Finish pending waited as long as the drive did).
     let (journals, unreadable) = {
         use crate::dat::rename_apply::journal::{display_read::DisplayRead, list_journals};
-        let _bounded = DisplayRead::begin();
+        // Afresh: what is read here decides writes, so no answer kept from
+        // an earlier display read is used.
+        let _bounded = DisplayRead::begin_fresh();
         list_journals(journal_dir)
     };
     let before: Vec<usize> = ids

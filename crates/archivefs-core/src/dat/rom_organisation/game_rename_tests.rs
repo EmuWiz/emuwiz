@@ -9040,3 +9040,154 @@ fn a_disc_changed_after_the_rename_is_not_called_checked() {
         serde_json::from_value(saved_facts(&lib, row)["disc_members"].clone()).unwrap();
     assert_ne!(DiscFileState::of(&recorded[0]), DiscFileState::Unchanged);
 }
+
+/// Adds a library game named `file` next to the others and returns its path.
+fn add_named_game(lib: &mut Lib, file: &str) -> PathBuf {
+    let folder = lib.db.list_source_folders().unwrap()[0].id;
+    let path = lib.root.join("nes").join(file);
+    std::fs::write(&path, format!("NES\x1a game {file}")).unwrap();
+    let archive = crate::Archive::from_path_in_root(&path, &lib.root).unwrap();
+    lib.db.upsert_archive(folder, &lib.root, &archive).unwrap();
+    path
+}
+
+/// The names answered inside a scope (read once, binary search) are exactly
+/// those the library's own query answers: a longer stem that starts with the
+/// shorter one is found, a name that only shares letters or differs in case is
+/// not, and the order is the library's.
+#[test]
+fn scoped_same_name_lookups_match_the_library_query() {
+    let (mut lib, _, _) = three_games();
+    for file in [
+        "Bros.nes",
+        "Bros. 3.nes",
+        "Bros. 3 (USA).nes",
+        "Brosx.nes",
+        "bros.nes",
+        "Bro.nes",
+    ] {
+        add_named_game(&mut lib, file);
+    }
+    for stem in [
+        "Bros", "Bros. 3", "bros", "Bro", "B", "Brosx", "Nothing", "",
+    ] {
+        let direct = lib.db.present_archive_paths_named_after(stem).unwrap();
+        let scoped = super::run_cache::scoped(|| {
+            super::run_cache::present_paths_named_after(&lib.db, stem).unwrap()
+        });
+        assert_eq!(direct, scoped, "stem {stem:?}");
+    }
+    let names = |stem: &str| -> Vec<String> {
+        super::run_cache::scoped(|| {
+            super::run_cache::present_paths_named_after(&lib.db, stem).unwrap()
+        })
+        .iter()
+        .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+        .collect()
+    };
+    assert_eq!(
+        names("Bros"),
+        ["Bros.nes", "Bros. 3.nes", "Bros. 3 (USA).nes"]
+    );
+    // "Bros. 3 (USA)" does not start with "Bros. 3." (a space, not a dot).
+    assert_eq!(names("Bros. 3"), ["Bros. 3.nes"]);
+    assert_eq!(names("bros"), ["bros.nes"]);
+}
+
+/// A scope answers from the library as it was when the scope began; the next
+/// scope, and a question outside any scope, see a file added since.
+#[test]
+fn scoped_same_name_lookups_are_not_carried_to_the_next_scope() {
+    let (mut lib, _, _) = three_games();
+    add_named_game(&mut lib, "Bros.nes");
+    let ask = |lib: &Lib| super::run_cache::present_paths_named_after(&lib.db, "Bros").unwrap();
+    let mut added = None;
+    let inside = super::run_cache::scoped(|| {
+        let first = ask(&lib);
+        added = Some(add_named_game(&mut lib, "Bros. 3.nes"));
+        (first, ask(&lib))
+    });
+    assert_eq!(inside.0.len(), 1);
+    assert_eq!(inside.1, inside.0, "one scope reads the names once");
+    let next = super::run_cache::scoped(|| ask(&lib));
+    assert_eq!(next.len(), 2);
+    assert!(next.contains(added.as_ref().unwrap()));
+    assert_eq!(
+        ask(&lib),
+        next,
+        "outside a scope it asks the library directly"
+    );
+}
+
+/// One Apply keeps one file-name index across its batches: a second batch
+/// sees the first batch's new names without the library being read again, and
+/// a batch that changed nothing (failed and put back) leaves the index
+/// matching the library.
+#[test]
+fn an_operations_name_index_follows_each_batchs_renames() {
+    let (mut lib, games, _) = three_games();
+    add_named_game(&mut lib, "Bros.nes");
+    add_named_game(&mut lib, "Bros. 3.nes");
+    let (b_path, _, b_id) = games[1].clone();
+    let ask = |lib: &Lib, stem: &str| {
+        let mut files: Vec<String> = super::run_cache::present_paths_named_after(&lib.db, stem)
+            .unwrap()
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        files.sort();
+        files
+    };
+    super::run_cache::with_operation_names(|| {
+        assert_eq!(ask(&lib, "Bros"), ["Bros. 3.nes", "Bros.nes"]);
+        assert_eq!(ask(&lib, "B"), ["B.nes"]);
+        // A game added after the list was read is not in it: it is not read again.
+        let late = add_named_game(&mut lib, "Bros. 9.nes");
+        let late_id = lib
+            .db
+            .find_archive_id_by_absolute_path(&late)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ask(&lib, "Bros"),
+            ["Bros. 3.nes", "Bros.nes"],
+            "the list is not read again"
+        );
+        // Batch one renames B to "Bros. 2" and tells the index.
+        let preview = preview_game_rename(&lib.db, &b_path, "Bros. 2", 1, &none()).unwrap();
+        apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &none()).unwrap();
+        super::run_cache::names_changed(
+            &lib.db,
+            &[
+                (b_id, vec![b"B.nes".to_vec(), b"Bros. 2.nes".to_vec()]),
+                (late_id, vec![b"Bros. 9.nes".to_vec()]),
+            ],
+        );
+        // Batch two's previews see batch one's names (and the late game), no rebuild.
+        assert_eq!(ask(&lib, "B"), Vec::<String>::new());
+        assert_eq!(
+            ask(&lib, "Bros"),
+            ["Bros. 2.nes", "Bros. 3.nes", "Bros. 9.nes", "Bros.nes"]
+        );
+        // A batch that changed nothing: the index still equals the library.
+        super::run_cache::names_changed(
+            &lib.db,
+            &[(b_id, vec![b"Bros. 2.nes".to_vec(), b"Zzz.nes".to_vec()])],
+        );
+        for stem in ["Bros", "B", "Bros. 2", "Bros. 3", "Bros. 9", "Zzz"] {
+            let mut direct: Vec<String> = lib
+                .db
+                .present_archive_paths_named_after(stem)
+                .unwrap()
+                .iter()
+                .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+                .collect();
+            direct.sort();
+            assert_eq!(ask(&lib, stem), direct, "stem {stem:?}");
+        }
+    });
+    // The next operation reads the library afresh.
+    super::run_cache::with_operation_names(|| {
+        assert_eq!(ask(&lib, "Bros. 2"), ["Bros. 2.nes"]);
+    });
+}

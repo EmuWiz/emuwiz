@@ -644,13 +644,16 @@ pub(crate) fn selected_hasheous_sha1(
     path: &std::path::Path,
     cached: Option<&str>,
     allowed: impl Fn(&std::path::Path) -> Result<(), String>,
-) -> Option<String> {
-    let sha1 = cached?;
+) -> Option<archivefs_core::content_checksum::ContentSha1> {
+    // The cached SHA-1 is of the file as stored: for a ZIP, another archive
+    // or a compressed image that is the container, never sent as the game's.
+    let sha1 =
+        archivefs_core::content_checksum::ContentSha1::of_file_as_stored(path, cached?).ok()?;
     if crate::gui_v2::hasheous_check::unsupported_format(path).is_some() {
         return None;
     }
     allowed(path).ok()?;
-    Some(sha1.to_string())
+    Some(sha1)
 }
 
 #[cfg(test)]
@@ -659,7 +662,7 @@ mod selected_hasheous_tests {
 
     #[test]
     fn a_compressed_images_own_fingerprint_is_never_sent() {
-        for name in ["Disc.chd", "Disc.rvz", "Set.7z"] {
+        for name in ["Disc.chd", "Disc.rvz", "Set.7z", "Game.zip"] {
             let sent = selected_hasheous_sha1(
                 std::path::Path::new(name),
                 Some("0123456789abcdef0123456789abcdef01234567"),
@@ -699,13 +702,14 @@ mod selected_hasheous_tests {
         const CACHED: &str = "6b47bb75d16514b6a476aa0c73a683a2a4c18765";
         let send = |path: &std::path::Path| selected_hasheous_sha1(path, Some(CACHED), allowed);
 
-        assert_eq!(send(&library.join("Plain.gb")).as_deref(), Some(CACHED));
+        let sent = |path: &std::path::Path| send(path).map(|sha1| sha1.to_string());
+        assert_eq!(sent(&library.join("Plain.gb")).as_deref(), Some(CACHED));
         assert_eq!(send(&link), None, "an unauthorised link was looked up");
         // Nothing cached: nothing to send, authorised or not.
         assert_eq!(selected_hasheous_sha1(&link, None, allowed), None);
 
         grants.borrow_mut().authorise(&link).unwrap();
-        assert_eq!(send(&link).as_deref(), Some(CACHED));
+        assert_eq!(sent(&link).as_deref(), Some(CACHED));
 
         // Withdrawn after the fingerprint was cached: no longer sent.
         assert!(grants.borrow_mut().withdraw(&link));

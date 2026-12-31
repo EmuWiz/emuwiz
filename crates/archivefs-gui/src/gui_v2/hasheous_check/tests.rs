@@ -5,6 +5,7 @@ use super::super::library::{IdentityContext, Library};
 use super::super::tests::archive;
 use super::*;
 use crate::selected_evidence_page::run_hasheous_check;
+use archivefs_core::content_checksum::ContentSha1;
 use archivefs_core::dat::library_identity_summary::LibraryItemHashes;
 use archivefs_core::identity_source::hasheous::client::{
     HasheousConfig, HasheousHttpResponse, HasheousRequestError, HasheousTransport,
@@ -879,7 +880,16 @@ fn an_archives_own_checksum_is_never_sent_for_the_game_inside_it() {
     assert_eq!(
         availability(&game),
         Availability::Saved {
-            sha1: content_sha1()
+            sha1: ContentSha1::of_archive_member(&content_sha1()).unwrap()
         }
+    );
+    // A ZIP's own saved checksum, with no recorded member checksum, is not
+    // sent either: the ROM inside is worked out on click instead.
+    let mut zipped = saved(2, Some(SHA1));
+    zipped.archive.absolute_path = "/home/user/games/Fixture Quest.zip".into();
+    zipped.archive.size_bytes = Some(4);
+    assert!(
+        !matches!(availability(&zipped), Availability::Saved { .. }),
+        "a ZIP's own checksum was offered as the game's"
     );
 }

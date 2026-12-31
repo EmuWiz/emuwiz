@@ -538,8 +538,27 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// The journal's `state`, read without building the rest of the document.
+/// `None` when the bytes are not an object with a state this build knows.
+fn state_only(bytes: &[u8]) -> Option<TransactionState> {
+    #[derive(serde::Deserialize)]
+    struct OnlyState {
+        state: TransactionState,
+    }
+    serde_json::from_slice::<OnlyState>(bytes)
+        .ok()
+        .map(|only| only.state)
+}
+
 fn check_finalise_transition(path: &Path, next: &RenameTransaction) -> Result<(), ArchiveFsError> {
-    let old = match read_regular_journal(path) {
+    let read = read_regular_journal(path);
+    // Fast path: only the "state" member is built; the rest of the (many MB)
+    // journal is scanned past, not turned into a value tree. Anything this
+    // does not parse as an object with a readable state takes the full path
+    // below, exactly as before.
+    let fast = read.as_ref().ok().and_then(|bytes| state_only(bytes));
+    let old = match read {
+        Ok(_) if fast.is_some() => fast,
         Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
             Ok(value) => match serde_json::from_value::<TransactionState>(value["state"].clone()) {
                 Ok(state) => Some(state),
@@ -603,7 +622,21 @@ pub fn journal_dir_or_refusal<E: std::fmt::Display>(
 /// disk must be the sealed one before it may be replaced, the intent is recorded
 /// before the write and committed after it. A changed, missing or legacy
 /// unsealed journal is refused and left exactly as found.
+/// The shared library snapshot ([`crate::record_standing`]) forgets the
+/// folders this transaction moves files out of or into.
+fn forget_moved_folders(transaction: &RenameTransaction) {
+    crate::record_standing::forget_folders(transaction.entries.iter().flat_map(|entry| {
+        [entry.source_path.parent(), entry.destination_path.parent()]
+            .into_iter()
+            .flatten()
+    }));
+}
+
 pub fn write_journal(dir: &Path, transaction: &RenameTransaction) -> Result<(), ArchiveFsError> {
+    // Files or folders a journal names are moving: kept display answers
+    // about them may no longer hold.
+    display_read::forget_kept();
+    forget_moved_folders(transaction);
     if !dir.is_absolute() {
         return Err(ArchiveFsError::Config(JOURNAL_DIR_UNAVAILABLE.into()));
     }
@@ -621,23 +654,33 @@ pub fn write_journal(dir: &Path, transaction: &RenameTransaction) -> Result<(), 
         ))
     })?;
     let path = dir.join(name);
-    check_finalise_transition(&path, transaction)?;
-    let body = serde_json::to_string_pretty(transaction).map_err(|error| {
+    timed(Phase::Check, || {
+        check_finalise_transition(&path, transaction)
+    })?;
+    let body = timed(Phase::Serialise, || {
+        serde_json::to_string_pretty(transaction)
+    })
+    .map_err(|error| {
         ArchiveFsError::Config(format!(
             "failed to serialize rename transaction journal: {error}"
         ))
     })?;
-    let intent = super::seal::begin(dir, &path, transaction).map_err(ArchiveFsError::Config)?;
+    let intent = timed(Phase::SealBegin, || {
+        super::seal::begin(dir, &path, transaction)
+    })
+    .map_err(ArchiveFsError::Config)?;
     #[cfg(test)]
     if let Some(hook) = super::seal::hooks::AFTER_INTENT.with(|hook| hook.borrow_mut().take()) {
         hook();
     }
-    crate::atomic_write_text(&path, &format!("{body}\n"))?;
+    timed(Phase::AtomicWrite, || {
+        crate::atomic_write_text(&path, &format!("{body}\n"))
+    })?;
     #[cfg(test)]
     if let Some(hook) = super::seal::hooks::BEFORE_COMMIT.with(|hook| hook.borrow_mut().take()) {
         hook().map_err(ArchiveFsError::Config)?;
     }
-    super::seal::commit(intent).map_err(ArchiveFsError::Config)
+    timed(Phase::SealCommit, || super::seal::commit(intent)).map_err(ArchiveFsError::Config)
 }
 
 /// Why a journal could not be used, for a caller that has to tell a storage
@@ -729,6 +772,87 @@ pub mod display_read {
         records_only: bool,
         /// A folder whose drive did not answer is where the journal says.
         silent_as_recorded: bool,
+        /// The mount table this read started with, when the read uses the
+        /// answers kept between reads ([`KEPT`]); `None` for a read with its
+        /// own gate (tests), which keeps nothing.
+        mounts: Option<u64>,
+    }
+
+    /// Folder answers kept between display reads, so opening the Library or
+    /// History again does not look at every folder again (owner, r11:
+    /// calculate once, reuse, refresh when circumstances change). Dropped
+    /// when the mount table changes; each answer is used for at most
+    /// [`KEEP`]. Only real answers are kept: a folder that did not answer is
+    /// asked again next time. Display only, like every answer here: every
+    /// path that writes looks afresh outside a display read.
+    /// Kept answers, by mount table: when each was found.
+    type KeptAnswers = (u64, HashMap<Key, (Kept, std::time::Instant)>);
+    static KEPT: std::sync::Mutex<Option<KeptAnswers>> = std::sync::Mutex::new(None);
+    /// A kept answer's key: the folder; under test also the thread, so tests
+    /// running side by side (each writing journals, which forgets) never
+    /// see or clear each other's answers.
+    type Key = (Option<std::thread::ThreadId>, PathBuf);
+    fn key(path: &Path) -> Key {
+        #[cfg(test)]
+        let thread = Some(std::thread::current().id());
+        #[cfg(not(test))]
+        let thread = None;
+        (thread, path.to_path_buf())
+    }
+    type Kept = Result<PathBuf, std::io::ErrorKind>;
+
+    /// How long a kept folder answer is used.
+    pub const KEEP: std::time::Duration = std::time::Duration::from_secs(300);
+
+    fn mount_table() -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::fs::read_to_string("/proc/self/mountinfo")
+            .unwrap_or_default()
+            .hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn kept(mounts: u64, path: &Path) -> Option<Kept> {
+        let kept = KEPT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (table, answers) = kept.as_ref()?;
+        if *table != mounts {
+            return None;
+        }
+        answers
+            .get(&key(path))
+            .filter(|(_, at)| at.elapsed() < KEEP)
+            .map(|(answer, _)| answer.clone())
+    }
+
+    fn keep(mounts: u64, path: &Path, answer: &Kept) {
+        let mut kept = KEPT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kept.as_ref().is_none_or(|(table, _)| *table != mounts) {
+            *kept = Some((mounts, HashMap::new()));
+        }
+        if let Some((_, answers)) = kept.as_mut() {
+            answers.insert(key(path), (answer.clone(), std::time::Instant::now()));
+        }
+    }
+
+    /// Forgets every kept folder answer (after EmuWiz itself moved or
+    /// renamed folders, say): the next display read looks again.
+    pub fn forget_kept() {
+        let mut kept = KEPT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cfg!(test) {
+            let mine = key(Path::new("")).0;
+            if let Some((_, answers)) = kept.as_mut() {
+                answers.retain(|(thread, _), _| *thread != mine);
+            }
+        } else {
+            *kept = None;
+        }
     }
 
     thread_local! {
@@ -780,7 +904,23 @@ pub mod display_read {
         }
 
         fn open(records_only: bool) -> Self {
-            Self::open_with(crate::bounded_paths::PathGate::new(), records_only)
+            let read = Self::open_with(crate::bounded_paths::PathGate::new(), records_only);
+            if read.outer {
+                let mounts = mount_table();
+                SCOPE.with(|scope| {
+                    if let Some(scope) = scope.borrow_mut().as_mut() {
+                        scope.mounts = Some(mounts);
+                    }
+                });
+            }
+            read
+        }
+
+        /// Folders are looked at as in [`DisplayRead::begin`], bounded, but
+        /// afresh: no answer kept from an earlier read is used or kept. For
+        /// a read whose result decides writes (playlist follow-up).
+        pub fn begin_fresh() -> Self {
+            Self::open_with(crate::bounded_paths::PathGate::new(), false)
         }
 
         /// [`DisplayRead::begin`] with this gate (its own mount table), for
@@ -801,6 +941,7 @@ pub mod display_read {
                     answers: HashMap::new(),
                     records_only,
                     silent_as_recorded: false,
+                    mounts: None,
                 });
                 true
             });
@@ -835,10 +976,19 @@ pub mod display_read {
             if let Some(answer) = scope.answers.get(path) {
                 return answer.clone();
             }
+            if let Some(answer) = scope.mounts.and_then(|mounts| kept(mounts, path)) {
+                scope
+                    .answers
+                    .insert(path.to_path_buf(), Some(answer.clone()));
+                return Some(answer);
+            }
             let owned = path.to_path_buf();
             let answer = scope.gate.ask(path, move || {
                 std::fs::canonicalize(owned).map_err(|e| e.kind())
             });
+            if let (Some(mounts), Some(found)) = (scope.mounts, &answer) {
+                keep(mounts, path, found);
+            }
             let answer = match answer {
                 None if scope.silent_as_recorded => Some(Ok(path.to_path_buf())),
                 answer => answer,
@@ -1112,6 +1262,57 @@ thread_local! {
     static CHECKPOINTS: std::cell::Cell<(u32, u128, u64)> = const { std::cell::Cell::new((0, 0, 0)) };
 }
 
+/// The parts of an apply whose time is told per step (see [`timed`]).
+#[derive(Clone, Copy)]
+pub enum Phase {
+    Check,
+    Serialise,
+    SealBegin,
+    AtomicWrite,
+    SealCommit,
+    Bind,
+    ValidateBound,
+}
+
+const PHASE_NAMES: [&str; 7] = [
+    "previous state check",
+    "serialise",
+    "seal begin",
+    "atomic write",
+    "seal commit",
+    "catalogue bind",
+    "catalogue validate",
+];
+
+thread_local! {
+    static PHASE_NANOS: std::cell::Cell<[u128; 7]> = const { std::cell::Cell::new([0; 7]) };
+}
+
+/// Runs `work` and adds its time to `phase` for this thread. Permanent and
+/// cheap (two clock reads); the numbers are read by [`take_phase_report`].
+pub fn timed<T>(phase: Phase, work: impl FnOnce() -> T) -> T {
+    let began = std::time::Instant::now();
+    let out = work();
+    let spent = began.elapsed().as_nanos();
+    PHASE_NANOS.with(|cell| {
+        let mut all = cell.get();
+        all[phase as usize] += spent;
+        cell.set(all);
+    });
+    out
+}
+
+/// "name seconds, name seconds, ..." of this thread since the last call; then reset.
+pub fn take_phase_report() -> String {
+    let all = PHASE_NANOS.with(std::cell::Cell::take);
+    PHASE_NAMES
+        .iter()
+        .zip(all)
+        .map(|(name, nanos)| format!("{name} {:.2} s", nanos as f64 / 1e9))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// What this thread's journal checkpoints cost since the last call: how many,
 /// the seconds spent in them and the entries written (the journal is rewritten
 /// whole each time); then reset.
@@ -1126,6 +1327,10 @@ pub(super) fn checkpoint_journal(
     dir: &Path,
     tx: &mut RenameTransaction,
 ) -> Result<(), ArchiveFsError> {
+    // Every apply, Undo and organise step records here (compact or not):
+    // kept display answers about the folders it moves may no longer hold.
+    display_read::forget_kept();
+    forget_moved_folders(tx);
     super::gate_pause::told_record(tx);
     #[cfg(target_os = "linux")]
     if let Some(result) = super::compact_recovery::enrolled_checkpoint(dir, tx) {

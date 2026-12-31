@@ -1183,12 +1183,25 @@ pub(crate) enum HasheousCheckOutcome {
 /// transport with no socket, exactly like the core adapter's own client;
 /// the GUI's real call site (in `main.rs`, inside a `thread::spawn`
 /// worker) constructs a real [`UreqTransport`] and passes it here.
+/// Why this screen's saved checksum is not the game's, if it is not: a
+/// compressed image's or disc list's, or any archive's own (the shared
+/// [`archivefs_core::content_checksum`] rule). Shown on the button, so a
+/// click is never silently ignored.
+pub(crate) fn hasheous_not_the_games(path: &std::path::Path) -> Option<&'static str> {
+    use archivefs_core::content_checksum::{ChecksumOf, stored_file_kind};
+    crate::gui_v2::hasheous_check::unsupported_format(path)
+        .or((stored_file_kind(path) == ChecksumOf::ArchiveFile).then_some(ZIP_OWN_CHECKSUM))
+}
+
+/// Shown for a ZIP on this screen.
+pub(crate) const ZIP_OWN_CHECKSUM: &str = "This screen has only the ZIP's own checksum, which is not the game's, so nothing is sent. Check Hasheous in Game Details reads the ROM inside the ZIP instead.";
+
 pub(crate) fn run_hasheous_check<
     T: archivefs_core::identity_source::hasheous::client::HasheousTransport,
 >(
     config: &HasheousConfig,
     transport: &T,
-    sha1_hash: &str,
+    sha1_hash: &archivefs_core::content_checksum::ContentSha1,
 ) -> HasheousCheckOutcome {
     run_hasheous_check_keyed(config, transport, sha1_hash, None)
 }
@@ -1201,11 +1214,12 @@ pub(crate) fn run_hasheous_check_keyed<
 >(
     config: &HasheousConfig,
     transport: &T,
-    sha1_hash: &str,
+    sha1_hash: &archivefs_core::content_checksum::ContentSha1,
     key: Option<&archivefs_core::metadata_engine::keys::ProviderKey>,
 ) -> HasheousCheckOutcome {
     let hash_set = HasheousHashSet {
-        sha1: Some(sha1_hash.to_string()),
+        // Only a game's own SHA-1 is ever sent ([`ContentSha1`]).
+        sha1: Some(sha1_hash.as_str().to_string()),
         ..Default::default()
     };
     let cancel: Option<&AtomicBool> = None;
@@ -1222,7 +1236,7 @@ pub(crate) fn run_hasheous_check_keyed<
             let observations = observations_from_hash_lookup(
                 &response,
                 Representation::PhysicalFile,
-                sha1_hash,
+                sha1_hash.as_str(),
                 Some(now_unix()),
             );
             if observations.is_empty() {
@@ -1251,7 +1265,7 @@ pub(crate) fn run_hasheous_check_keyed<
 /// one place.
 pub(crate) fn run_hasheous_check_live(
     config: &HasheousConfig,
-    sha1_hash: &str,
+    sha1_hash: &archivefs_core::content_checksum::ContentSha1,
 ) -> HasheousCheckOutcome {
     let transport = UreqTransport::new(config.timeout);
     // The person's own key, if the key file exists and is safe. Anonymous
@@ -1928,7 +1942,7 @@ fn show_ready_report(
     // Hasheous - explicit button only.
     widgets::section_header(ui, "Hasheous", Some("Never called automatically."));
     // A compressed image's or disc list's own checksum is not the game's.
-    let not_the_games = crate::gui_v2::hasheous_check::unsupported_format(&report.path);
+    let not_the_games = hasheous_not_the_games(&report.path);
     let has_sha1 = report.hashes.is_some() && not_the_games.is_none();
     // Whether it may go online is found off this thread; asked ahead so a
     // click finds the answer ready.
@@ -3071,6 +3085,33 @@ mod tests {
         }
     }
 
+    /// A ZIP, another archive or a compressed image gets a plain reason on
+    /// the button; an ordinary ROM gets none.
+    #[test]
+    fn a_container_says_why_hasheous_is_not_offered() {
+        for name in ["/g/Game.zip", "/g/Set.7z", "/g/Disc.chd"] {
+            assert!(
+                hasheous_not_the_games(std::path::Path::new(name)).is_some(),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            hasheous_not_the_games(std::path::Path::new("/g/Game.zip")),
+            Some(ZIP_OWN_CHECKSUM)
+        );
+        assert_eq!(
+            hasheous_not_the_games(std::path::Path::new("/g/Game.gb")),
+            None
+        );
+    }
+
+    fn test_sha1() -> archivefs_core::content_checksum::ContentSha1 {
+        archivefs_core::content_checksum::ContentSha1::of_archive_member(
+            "0123456789abcdef0123456789abcdef01234567",
+        )
+        .unwrap()
+    }
+
     fn enabled_config() -> HasheousConfig {
         HasheousConfig {
             enabled: true,
@@ -3094,7 +3135,7 @@ mod tests {
     #[test]
     fn hasheous_check_when_disabled_reports_disabled_not_an_error_state() {
         let transport = ok_transport("{}");
-        let outcome = run_hasheous_check(&disabled_config(), &transport, "abc123");
+        let outcome = run_hasheous_check(&disabled_config(), &transport, &test_sha1());
         assert!(matches!(outcome, HasheousCheckOutcome::Disabled));
     }
 
@@ -3102,7 +3143,7 @@ mod tests {
     fn hasheous_check_found_returns_real_observations() {
         let body = r#"{"signatures":{"NoIntros":[{"game":{"name":"Test Game"}}]}}"#;
         let transport = ok_transport(body);
-        let outcome = run_hasheous_check(&enabled_config(), &transport, "abc123");
+        let outcome = run_hasheous_check(&enabled_config(), &transport, &test_sha1());
         match outcome {
             HasheousCheckOutcome::Found(observations) => {
                 assert!(!observations.is_empty());
@@ -3126,7 +3167,7 @@ mod tests {
                 },
             ),
         };
-        let outcome = run_hasheous_check(&enabled_config(), &transport, "abc123");
+        let outcome = run_hasheous_check(&enabled_config(), &transport, &test_sha1());
         assert!(matches!(outcome, HasheousCheckOutcome::NoMatch));
     }
 
@@ -3135,7 +3176,7 @@ mod tests {
         let transport = FakeTransport {
             response: Err(HasheousRequestError::Timeout),
         };
-        let outcome = run_hasheous_check(&enabled_config(), &transport, "abc123");
+        let outcome = run_hasheous_check(&enabled_config(), &transport, &test_sha1());
         assert!(matches!(outcome, HasheousCheckOutcome::Timeout));
     }
 
@@ -3147,7 +3188,7 @@ mod tests {
                 retry_after_secs: Some(30),
             }),
         };
-        let outcome = run_hasheous_check(&enabled_config(), &transport, "abc123");
+        let outcome = run_hasheous_check(&enabled_config(), &transport, &test_sha1());
         assert!(matches!(
             outcome,
             HasheousCheckOutcome::RateLimited(Some(30))
@@ -3161,7 +3202,7 @@ mod tests {
                 detail: "connection refused".to_string(),
             }),
         };
-        let outcome = run_hasheous_check(&enabled_config(), &transport, "abc123");
+        let outcome = run_hasheous_check(&enabled_config(), &transport, &test_sha1());
         match outcome {
             HasheousCheckOutcome::NetworkError(detail) => {
                 assert!(detail.contains("connection refused"))

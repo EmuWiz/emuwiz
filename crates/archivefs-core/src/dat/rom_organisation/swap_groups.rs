@@ -33,7 +33,8 @@ use super::game_rename::{
 use crate::Database;
 use crate::dat::rename_apply::model::TransactionState;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -400,6 +401,52 @@ pub struct Applied {
     /// Where each game ended up from where it began: what a list that names
     /// the games is to be changed by (never the steps through the free name).
     pub net_moves: BTreeMap<PathBuf, PathBuf>,
+    /// Rings left out alone because a game outside them holds a name that
+    /// differs from a new one only by case, on a drive that ignores case.
+    pub conflicts: Vec<crate::dat::rename_apply::preflight::NameConflict>,
+}
+
+/// A game outside the ring whose name differs from one of the ring's new names
+/// only by case, where the drive ignores case (nowhere else is it a clash).
+/// The folder is listed once for the whole run.
+fn ring_case_conflict(
+    wishes: &[(PathBuf, PathBuf)],
+    listings: &mut HashMap<PathBuf, Vec<String>>,
+) -> Option<crate::dat::rename_apply::preflight::NameConflict> {
+    use crate::dat::rename_apply::preflight::{
+        ConflictKind, ContentKnowledge, NameConflict, folder_ignores_case,
+    };
+    let in_ring: BTreeSet<&PathBuf> = wishes.iter().map(|(from, _)| from).collect();
+    for (_, to) in wishes {
+        let (Some(folder), Some(name)) = (to.parent(), to.file_name()) else {
+            continue;
+        };
+        if !folder_ignores_case(folder) {
+            continue;
+        }
+        let names = listings.entry(folder.to_path_buf()).or_insert_with(|| {
+            std::fs::read_dir(folder)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        });
+        let wanted = name.to_string_lossy().to_lowercase();
+        if let Some(other) = names.iter().find(|other| {
+            other.to_lowercase() == wanted
+                && other.as_str() != name.to_string_lossy()
+                && !in_ring.contains(&folder.join(other))
+        }) {
+            return Some(NameConflict {
+                wanted: to.clone(),
+                existing: folder.join(other),
+                kind: ConflictKind::DifferentFileCaseInsensitiveDrive,
+                known: ContentKnowledge::NotCompared,
+            });
+        }
+    }
+    None
 }
 
 /// What a run of rings is doing, for the page.
@@ -422,6 +469,9 @@ pub struct Progress {
     /// The step under way (1-based) and the steps in all.
     pub step: usize,
     pub of: usize,
+    /// The step (1-based) that ends the block this step belongs to: a Stop
+    /// asked now takes effect after it, never before, so no ring is half done.
+    pub block_end: usize,
     /// Games that already have their final names.
     pub games_done: usize,
     pub games_total: usize,
@@ -463,6 +513,29 @@ pub fn apply_rings(
     cancel: &AtomicBool,
     hooks: Hooks<'_>,
 ) -> Applied {
+    // One file-name index for the whole Apply, kept in step batch by batch.
+    super::run_cache::with_operation_names(|| {
+        apply_rings_in_operation(
+            members,
+            database,
+            journal_dir,
+            save_locations,
+            chunk,
+            cancel,
+            hooks,
+        )
+    })
+}
+
+fn apply_rings_in_operation(
+    members: &[&GameRenamePreview],
+    database: &Database,
+    journal_dir: &Path,
+    save_locations: &RetroArchSaveLocations,
+    chunk: usize,
+    cancel: &AtomicBool,
+    hooks: Hooks<'_>,
+) -> Applied {
     let Hooks {
         parent,
         after_batch,
@@ -480,6 +553,7 @@ pub fn apply_rings(
         }
     }
     let mut rings: Vec<Vec<(PathBuf, PathBuf)>> = Vec::new();
+    let mut listings: HashMap<PathBuf, Vec<String>> = HashMap::new();
     for ring_members in by_ring.values() {
         let refused = |out: &mut Applied, why: &str| {
             for preview in ring_members {
@@ -507,11 +581,26 @@ pub fn apply_rings(
             );
             continue;
         }
-        rings.push(
-            ring.iter()
-                .map(|(preview, _)| (preview.source.clone(), preview.destination.clone()))
-                .collect(),
-        );
+        let wishes: Vec<(PathBuf, PathBuf)> = ring
+            .iter()
+            .map(|(preview, _)| (preview.source.clone(), preview.destination.clone()))
+            .collect();
+        // On a drive that ignores capitals a game outside the ring whose name
+        // differs from a new name only by case would stop the whole group
+        // half way: the ring is left out alone, naming both files.
+        if let Some(conflict) = ring_case_conflict(&wishes, &mut listings) {
+            refused(
+                &mut out,
+                &format!(
+                    "{} and {} differ only by capital letters, and this drive treats them as one name, so none of the games that swap names with it was renamed. Nothing was changed.",
+                    conflict.wanted.display(),
+                    conflict.existing.display()
+                ),
+            );
+            out.conflicts.push(conflict);
+            continue;
+        }
+        rings.push(wishes);
     }
     // The hops of the rings, through a free name each. The rings go in blocks
     // of `chunk`: a block's rounds are all made before the next block starts,
@@ -609,11 +698,17 @@ pub fn apply_rings(
         let parking = batch
             .first()
             .is_some_and(|hop| hop.to.to_string_lossy().contains("(swapping"));
+        let block_end = batches[number..]
+            .iter()
+            .take_while(|(later, _)| later == block)
+            .count()
+            + number;
         let mut say = |stage, games_done| {
             progress(&Progress {
                 stage,
                 step: number + 1,
                 of: total,
+                block_end,
                 games_done,
                 games_total,
             });
@@ -756,6 +851,22 @@ fn one_batch(
         super::run_cache::take_reads(),
         super::game_rename::take_preview_times(),
     );
+    // Each move's library row and the file names it is listed under now and
+    // will be after the move, so the operation's file-name index follows it.
+    let listed: Vec<(i64, Vec<Vec<u8>>)> = hops
+        .iter()
+        .filter_map(|hop| {
+            let id = database
+                .find_archive_id_by_absolute_path(&hop.from)
+                .ok()??;
+            let names = [&hop.from, &hop.to]
+                .iter()
+                .filter_map(|path| path.file_name())
+                .map(|name| name.as_bytes().to_vec())
+                .collect();
+            Some((id, names))
+        })
+        .collect();
     // One scope for the whole batch's previews: the library folders, each
     // folder's listing and sidecar texts, the History journals and the save
     // folders are read once for the batch, not once per move. Nothing is
@@ -799,6 +910,8 @@ fn one_batch(
         Some(group),
     )
     .map(|outcome| outcome.transaction.transaction_id);
+    // Made, failed or half made: the index follows what the library holds now.
+    super::run_cache::names_changed(database, &listed);
     let (writes, write_seconds, write_bytes) =
         crate::dat::rename_apply::journal::take_checkpoint_stats();
     log::info!(
@@ -809,6 +922,12 @@ fn one_batch(
         write_seconds,
         write_bytes,
         process_bytes_read().saturating_sub(read_before) / 1_000_000
+    );
+    log::info!(
+        "swap rename step {} of {}: seconds by part of the apply ({})",
+        group.step,
+        group.of,
+        crate::dat::rename_apply::journal::take_phase_report()
     );
     log::info!(
         "swap rename step {} of {}: {} moves, {:.1} s making each move's preview, {:.1} s applying",

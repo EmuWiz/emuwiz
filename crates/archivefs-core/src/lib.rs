@@ -88,6 +88,7 @@ pub mod catalogue_supersession;
 pub mod cheat_finder;
 pub mod cheat_placement;
 pub mod collection_intelligence;
+pub mod core_bios_setup;
 pub mod custom_emulator;
 /// Daedalus: evidence-driven diagnosis of emulator launch problems.
 pub mod daedalus;
@@ -492,6 +493,7 @@ pub mod x68000_human68k;
 
 /// Pure content/container/media evidence, deliberately separate from
 /// canonical platform identity. See the module documentation for why.
+pub mod content_checksum;
 pub mod content_evidence;
 /// Batch 11: the smallest reusable, read-only disc-evidence collector -
 /// see that module's own doc comment.
