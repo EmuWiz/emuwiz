@@ -391,20 +391,30 @@ impl RuleState {
         if self.confirming || self.rows_held() {
             return;
         }
-        let result = loop {
-            let Some(running) = &self.refresh.running else {
-                return;
-            };
+        let Some(running) = &self.refresh.running else {
+            return;
+        };
+        // Everything that has arrived is put in the list together: a look
+        // through a large library for each of a hundred small parts held the
+        // window for 17 seconds.
+        let mut made: HashMap<PathBuf, RuleRow> = HashMap::new();
+        let ended = loop {
             match running.receiver.try_recv() {
-                Ok(Msg::Rows(made)) => self.show_new_rows(made),
-                Ok(Msg::Done(result)) => break result,
-                Err(TryRecvError::Empty) => return,
+                Ok(Msg::Rows(rows)) => {
+                    made.extend(rows.into_iter().map(|row| (row.source.clone(), row)));
+                }
+                Ok(Msg::Done(result)) => break Some(result),
+                Err(TryRecvError::Empty) => break None,
                 Err(TryRecvError::Disconnected) => {
-                    break Err(
+                    break Some(Err(
                         "The names could not be brought up to date. Choose Preview again.".into(),
-                    );
+                    ));
                 }
             }
+        };
+        self.show_new_rows(made);
+        let Some(result) = ended else {
+            return;
         };
         let Some(running) = self.refresh.running.take() else {
             return;
@@ -432,20 +442,21 @@ impl RuleState {
     }
 
     /// Rows made again take the place of the old ones, each where it was.
-    fn show_new_rows(&mut self, made: Vec<RuleRow>) {
-        let at: HashMap<PathBuf, usize> = self
-            .rows
-            .iter()
-            .enumerate()
-            .map(|(index, row)| (row.source.clone(), index))
-            .collect();
-        for mut row in made {
-            if let Some(index) = at.get(&row.source) {
-                super::titles::hold_back_file_rename(&mut row);
-                self.rows[*index] = row;
-                self.rows_changed_in_place();
-                self.refresh.answers_due = true;
+    fn show_new_rows(&mut self, mut made: HashMap<PathBuf, RuleRow>) {
+        let mut any = false;
+        for old in &mut self.rows {
+            if made.is_empty() {
+                break;
             }
+            if let Some(mut row) = made.remove(&old.source) {
+                super::titles::hold_back_file_rename(&mut row);
+                *old = row;
+                any = true;
+            }
+        }
+        if any {
+            self.rows_made_again();
+            self.refresh.answers_due = true;
         }
     }
 
@@ -578,4 +589,66 @@ pub(super) fn settled_outcome(verdict: &GameVerdict) -> Option<GameOutcome> {
         GameOutcome::Waiting(_) => GameOutcome::NotProvenByLists,
         other => other,
     })
+}
+
+#[cfg(test)]
+mod joined_tests {
+    use super::*;
+
+    fn row(path: &str, why: &str) -> RuleRow {
+        RuleRow {
+            source: PathBuf::from(path),
+            title: "Game".into(),
+            current: "Game.bin".into(),
+            proposed: None,
+            agreed: None,
+            candidates: Vec::new(),
+            preview: Err(why.into()),
+            refusal: None,
+        }
+    }
+
+    /// Rows made again come in many small parts. A look through the list for
+    /// each held the window for 17 seconds on 142,664 games: what has arrived
+    /// is put in together, each row in its own place, the newest answer last.
+    #[test]
+    fn rows_made_again_in_many_parts_are_put_in_the_list_together() {
+        let mut state = RuleState {
+            rows: (0..300).map(|n| row(&format!("/g/{n}"), "old")).collect(),
+            ..Default::default()
+        };
+        let (sender, receiver) = channel();
+        for n in 0..200 {
+            let part = vec![row(&format!("/g/{n}"), "new"), row("/g/250", "first")];
+            sender.send(Msg::Rows(part)).unwrap();
+        }
+        sender
+            .send(Msg::Rows(vec![
+                row("/g/250", "last"),
+                row("/g/not here", "new"),
+            ]))
+            .unwrap();
+        state.refresh.running = Some(Running {
+            asked: HashMap::new(),
+            receiver,
+            control: Arc::default(),
+        });
+        state.take_new_rows();
+        assert_eq!(state.times_made_again(), 1, "one look for all the parts");
+        assert_eq!(state.rows.len(), 300);
+        for (n, row) in state.rows.iter().enumerate() {
+            assert_eq!(row.source, PathBuf::from(format!("/g/{n}")));
+            let why = row.preview.as_ref().err().unwrap();
+            let expected = match n {
+                0..200 => "new",
+                250 => "last",
+                _ => "old",
+            };
+            assert_eq!(why, expected, "row {n}");
+        }
+        assert!(state.refresh.running.is_some(), "it goes on");
+        drop(sender);
+        state.take_new_rows();
+        assert!(state.refresh.running.is_none());
+    }
 }

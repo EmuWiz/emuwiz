@@ -3,9 +3,16 @@
 //! A system of tens of thousands of games is looked through for each pill, the
 //! list and the advice, every frame, and each look hashes a path per game: a
 //! frame of seconds (owner's r7 live report). On a long list an answer is kept
-//! for a short time instead, so the page looks through the list about once a
-//! second, not about thirty times a frame. A short list is always answered
-//! fresh. What is acted on (Rename, Apply) is never read from here.
+//! while nothing it is made from changed.
+//!
+//! When something did change, working out every answer in the same frame froze
+//! the window for seconds on a library of 142,664 games. So one answer at a
+//! time is worked out again, with a pause after each; until its turn comes an
+//! answer is a few seconds old. Two kinds are never old: what is asked with
+//! [`RuleState::memoised_exact`] (how many games a rename covers), and any
+//! answer once the list itself is another one ([`Key::list`]) or shorter. What
+//! is acted on (Rename, Apply) is never read from here. A short list is always
+//! answered fresh.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -15,23 +22,44 @@ use super::RuleState;
 
 /// Lists shorter than this are answered fresh every frame.
 pub(super) const LONG_LIST: usize = 5_000;
-/// The longest a whole-list answer is kept on a long list whatever happens to
-/// the key: a backstop only. An answer is kept while nothing it is made from
-/// changed ([`Key`]), however long a pass takes (a time limit shorter than one
-/// pass never keeps anything: window run on 61,554 games).
-pub(super) const KEPT_FOR: Duration = Duration::from_secs(30);
-/// While a preview is still adding rows, an answer about the rows so far is
-/// kept at least this long: every frame has new rows, and looking through all
-/// of them for every answer made each frame take seconds.
-const KEPT_WHILE_FILLING: Duration = Duration::from_secs(1);
-/// And at least this many times what working it out cost, so that the page
-/// spends most of its time on something else.
-const COST_SHARE: u32 = 10;
+/// How long an answer is kept when nothing in [`Key`] changed: a backstop for
+/// what the key does not know of (a mount that came or went).
+const KEPT_FOR: Duration = Duration::from_secs(30);
+/// After an answer was worked out again, the page does other things for this
+/// many times what it cost.
+const PAUSE_SHARE: u32 = 2;
+/// An answer no longer asked for is dropped after this.
+const FORGOTTEN_AFTER: Duration = Duration::from_secs(300);
 
-/// What the whole-list answers are made from, cheaply read: the games and the
-/// ones left out as counted, the checks' own counters, and a number bumped
-/// where rows are changed in place.
-pub(super) type Key = (usize, usize, u64, super::check_games::MemoKey);
+/// What the whole-list answers are made from, cheaply read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Key {
+    /// Which list this is: bumped where it is replaced by another.
+    list: u64,
+    /// Rows are only added while a preview fills the list.
+    rows: usize,
+    /// Bumped where rows were made again, each in the place of the old one.
+    made_again: u64,
+    left_out: usize,
+    checks: super::check_games::MemoKey,
+}
+
+impl Key {
+    /// An answer made then still points at the right rows now: the same list,
+    /// not shorter.
+    fn same_places(&self, now: &Key) -> bool {
+        self.list == now.list && self.rows >= LONG_LIST && self.rows <= now.rows
+    }
+
+    /// Only new rows at the end of the list.
+    fn only_more_rows(&self, now: &Key) -> bool {
+        self.same_places(now)
+            && Key {
+                rows: now.rows,
+                ..*self
+            } == *now
+    }
+}
 
 struct Kept {
     at: Instant,
@@ -40,59 +68,96 @@ struct Kept {
     answer: Box<dyn Any>,
 }
 
-impl Kept {
-    /// Still true now, or (`filling`) true of the rows a moment ago: rows are
-    /// only added while a preview fills the list, so nothing kept points at a
-    /// row that is not there.
-    fn holds(&self, now: &Key, filling: bool) -> bool {
-        let age = self.at.elapsed();
-        if self.key == *now {
-            return age < KEPT_FOR;
-        }
-        let only_more_rows = self.key.0 >= LONG_LIST
-            && self.key.0 <= now.0
-            && (self.key.1, self.key.2, &self.key.3) == (now.1, now.2, &now.3);
-        filling && only_more_rows && age < KEPT_WHILE_FILLING.max(self.cost * COST_SHARE)
-    }
-}
-
 #[derive(Default)]
 pub(super) struct FrameMemo {
     slots: HashMap<String, Kept>,
-    /// Bumped where a row is replaced in place (its length does not change).
-    pub(super) epoch: u64,
+    list: u64,
+    made_again: u64,
+    /// No answer that may wait is worked out again before this.
+    pause_until: Option<Instant>,
+    /// Nothing gets its turn (for tests).
+    #[cfg(test)]
+    pub(super) held: bool,
     /// How many times an answer was worked out (for tests).
     pub(super) worked_out: usize,
 }
 
+impl FrameMemo {
+    /// Whether it is this old answer's turn. Each has been round once before
+    /// one comes a second time, or the first asked for would take every turn.
+    fn its_turn(&self, kept: &Kept, now: Instant) -> bool {
+        #[cfg(test)]
+        if self.held {
+            return false;
+        }
+        let round: Duration = self.slots.values().map(|kept| kept.cost).sum();
+        self.pause_until.is_none_or(|until| now >= until) && now - kept.at >= round
+    }
+}
+
 impl RuleState {
-    /// `compute()`, or on a long list the answer kept while nothing it is made
-    /// from changed (while a preview adds rows: for a moment, see [`Kept`]).
+    /// `compute()`, or on a long list the answer kept; a changed list's answer
+    /// may be a few seconds old (see the module).
     pub(super) fn memoised<T: Clone + 'static>(
         &self,
         name: String,
         compute: impl FnOnce() -> T,
     ) -> T {
+        self.kept_or(name, compute, true)
+    }
+
+    /// As [`Self::memoised`], but never old: for a number the person agrees
+    /// to. (While a preview still adds rows nothing can be agreed to.)
+    pub(super) fn memoised_exact<T: Clone + 'static>(
+        &self,
+        name: String,
+        compute: impl FnOnce() -> T,
+    ) -> T {
+        self.kept_or(name, compute, false)
+    }
+
+    fn kept_or<T: Clone + 'static>(
+        &self,
+        name: String,
+        compute: impl FnOnce() -> T,
+        may_wait: bool,
+    ) -> T {
         if self.rows.len() < LONG_LIST {
             return compute();
         }
         let key = self.memo_key();
+        let started = Instant::now();
         if let Ok(memo) = self.memo.try_borrow()
             && let Some(kept) = memo.slots.get(&name)
-            && kept.holds(&key, self.previewing.is_some())
             && let Some(answer) = kept.answer.downcast_ref::<T>()
         {
-            return answer.clone();
+            if kept.key == key && started - kept.at < KEPT_FOR {
+                return answer.clone();
+            }
+            let waits = if may_wait {
+                kept.key.same_places(&key)
+            } else {
+                self.previewing.is_some() && kept.key.only_more_rows(&key)
+            };
+            if waits && !memo.its_turn(kept, started) {
+                self.old_answers.set(true);
+                return answer.clone();
+            }
         }
-        let started = Instant::now();
         let answer = compute();
         if let Ok(mut memo) = self.memo.try_borrow_mut() {
+            let now = Instant::now();
+            let cost = now - started;
             memo.worked_out += 1;
+            let pause = now + cost * PAUSE_SHARE;
+            memo.pause_until = memo.pause_until.max(Some(pause));
+            memo.slots
+                .retain(|_, kept| now - kept.at < FORGOTTEN_AFTER.max(KEPT_FOR));
             memo.slots.insert(
                 name,
                 Kept {
-                    at: Instant::now(),
-                    cost: started.elapsed(),
+                    at: now,
+                    cost,
                     key,
                     answer: Box::new(answer.clone()),
                 },
@@ -102,24 +167,74 @@ impl RuleState {
     }
 
     fn memo_key(&self) -> Key {
-        let epoch = self.memo.try_borrow().map_or(0, |memo| memo.epoch);
-        (
-            self.rows.len(),
-            self.excluded.len(),
-            epoch,
-            self.check_games.memo_key(),
-        )
+        let (list, made_again) = self
+            .memo
+            .try_borrow()
+            .map_or((0, 0), |memo| (memo.list, memo.made_again));
+        Key {
+            list,
+            rows: self.rows.len(),
+            made_again,
+            left_out: self.excluded.len(),
+            checks: self.check_games.memo_key(),
+        }
     }
 
-    /// A row was replaced in place: every kept answer is out of date.
-    pub(super) fn rows_changed_in_place(&self) {
+    /// The list is another one: every kept answer is out of date.
+    pub(super) fn another_list(&self) {
         if let Ok(mut memo) = self.memo.try_borrow_mut() {
-            memo.epoch += 1;
+            memo.list += 1;
+        }
+    }
+
+    /// Rows were made again, each in the place of the old one.
+    pub(super) fn rows_made_again(&self) {
+        if let Ok(mut memo) = self.memo.try_borrow_mut() {
+            memo.made_again += 1;
+        }
+    }
+
+    /// Draws the page again soon when it showed an old answer, so that every
+    /// answer gets its turn also when nobody touches the window.
+    pub(super) fn draw_again_for_old_answers(&self, context: &eframe::egui::Context) {
+        if self.old_answers.take() {
+            context.request_repaint_after(Duration::from_millis(100));
         }
     }
 
     #[cfg(test)]
     pub(super) fn worked_out(&self) -> usize {
         self.memo.borrow().worked_out
+    }
+
+    #[cfg(test)]
+    pub(super) fn times_made_again(&self) -> u64 {
+        self.memo.borrow().made_again
+    }
+
+    #[cfg(test)]
+    pub(super) fn hold_old_answers(&self, held: bool) {
+        self.memo.borrow_mut().held = held;
+    }
+
+    /// Asks until the answer is `expected`, as a page being drawn does.
+    #[cfg(test)]
+    pub(super) fn settles<T: PartialEq + std::fmt::Debug>(
+        &self,
+        expected: T,
+        mut ask: impl FnMut(&Self) -> T,
+    ) {
+        let started = Instant::now();
+        loop {
+            let answer = ask(self);
+            if answer == expected {
+                return;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "still {answer:?}, not {expected:?}"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }

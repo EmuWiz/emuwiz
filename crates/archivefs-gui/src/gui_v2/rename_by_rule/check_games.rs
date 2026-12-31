@@ -391,10 +391,13 @@ impl CheckGames {
     /// Forgets what the last check found for these games: their list has
     /// changed, so it no longer holds and they may be checked again.
     pub fn forget(&mut self, paths: &[PathBuf]) {
+        let before = self.outcomes.len();
         for path in paths {
             self.outcomes.remove(path);
         }
-        self.revision += 1;
+        if self.outcomes.len() != before {
+            self.revision += 1;
+        }
     }
 
     pub fn cancel(&self) {

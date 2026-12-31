@@ -8,6 +8,7 @@ use archivefs_core::dat::rom_organisation::name_sources::{
 use archivefs_core::plain_reason::{Reason, ReasonAction};
 use archivefs_core::platform::display_name_for;
 use eframe::egui;
+use std::rc::Rc;
 
 use super::permissions;
 use super::{
@@ -169,6 +170,7 @@ pub(in crate::gui_v2) fn show_rule_card(
     }
     ui.add_space(8.0);
     crate::gui_v2::frame_watch::timed("rename advice", || advice(ui, state, busy, &mut actions));
+    state.draw_again_for_old_answers(ui.ctx());
     actions
 }
 
@@ -920,11 +922,31 @@ pub(super) fn exact_names_to_accept(state: &RuleState) -> Vec<(std::path::PathBu
         .collect()
 }
 
+/// [`exact_names_to_accept`] to show and count; a button reads it fresh.
+fn exact_names(state: &RuleState) -> Rc<Vec<(std::path::PathBuf, CandidateName)>> {
+    let name = format!(
+        "advice:exact:{:?}:{}",
+        state.effective_kind(),
+        state.overrides.len()
+    );
+    state.memoised(name, || Rc::new(exact_names_to_accept(state)))
+}
+
+/// The games on the page only a check can name, to show and count.
+fn unchecked(state: &RuleState) -> Rc<Vec<std::path::PathBuf>> {
+    state.memoised("advice:unchecked".to_owned(), || {
+        Rc::new(super::check_games::unchecked_paths(
+            &state.rows,
+            &state.excluded,
+            &state.check_games,
+        ))
+    })
+}
+
 /// "Check all N unchecked games" and "Accept all N exact catalogue names",
 /// each with the number of games it will touch, whatever page they are on.
 fn bulk_names(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut CardActions) {
-    let unchecked =
-        super::check_games::unchecked_paths(&state.rows, &state.excluded, &state.check_games).len();
+    let unchecked = unchecked(state).len();
     if unchecked > 0
         && !super::check_games::needs_a_catalogue(state)
         && ui
@@ -938,7 +960,7 @@ fn bulk_names(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mu
         actions.check_games = true;
         ui.close();
     }
-    let exact = exact_names_to_accept(state);
+    let exact = exact_names(state);
     if !exact.is_empty()
         && ui
             .add_enabled(
@@ -950,13 +972,13 @@ fn bulk_names(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mu
             )
             .clicked()
     {
-        for (path, name) in exact {
+        for (path, name) in exact_names_to_accept(state) {
             state.overrides.insert(path, NameSource::Candidate(name));
         }
         actions.rechoose = true;
         ui.close();
     }
-    if unchecked > 0 || !exact_names_to_accept(state).is_empty() {
+    if unchecked > 0 || !exact.is_empty() {
         ui.separator();
     }
 }
@@ -995,13 +1017,7 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
             }
         });
         if matches!(state.effective_kind(), super::RuleKind::Catalogue) {
-            let unchecked = state.memoised("advice:unchecked".to_owned(), || {
-                super::check_games::unchecked_paths(
-                    &state.rows,
-                    &state.excluded,
-                    &state.check_games,
-                )
-            });
+            let unchecked = unchecked(state);
             // Not offered once it cannot help: no installed catalogue covers
             // these games' system, and a check would only say so.
             if !super::check_games::needs_a_catalogue(state)
@@ -1968,18 +1984,12 @@ fn offer(ui: &mut egui::Ui, row: &RuleRow, candidate: &CandidateName, asks: &mut
 
 /// Mr Wizzy's line, from the counts on this page.
 fn advice(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut CardActions) {
-    let unchecked = crate::gui_v2::frame_watch::timed("advice: unchecked", || {
-        state.memoised("advice:unchecked".to_owned(), || {
-            super::check_games::unchecked_paths(&state.rows, &state.excluded, &state.check_games)
-        })
-    });
+    let unchecked = crate::gui_v2::frame_watch::timed("advice: unchecked", || unchecked(state));
     let ready = state.ready_count();
     let review = crate::gui_v2::frame_watch::timed("advice: review count", || {
         count(state, RowFilter::Review)
     });
-    let exact = crate::gui_v2::frame_watch::timed("advice: exact names", || {
-        state.memoised("advice:exact".to_owned(), || exact_names_to_accept(state))
-    });
+    let exact = crate::gui_v2::frame_watch::timed("advice: exact names", || exact_names(state));
     let carrying = state.check_games.carrying_over()
         && matches!(state.effective_kind(), super::RuleKind::Catalogue)
         && !state.memoised("advice:carrying".to_owned(), || {
@@ -2026,15 +2036,18 @@ fn advice(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut Ca
         if unchecked.is_empty() || !matches!(state.effective_kind(), super::RuleKind::Catalogue) {
             words
         } else {
-            let systems: std::collections::BTreeSet<&str> = unchecked
-                .iter()
-                .map(|path| state.platform_of(path))
-                .filter(|platform| !platform.is_empty())
-                .collect();
-            let platform = (systems.len() == 1)
-                .then(|| systems.into_iter().next())
-                .flatten();
-            let platform = platform.map(display_name_for);
+            let platform = state.memoised("advice:one system".to_owned(), || {
+                let systems: std::collections::BTreeSet<&str> = unchecked
+                    .iter()
+                    .map(|path| state.platform_of(path))
+                    .filter(|platform| !platform.is_empty())
+                    .collect();
+                (systems.len() == 1)
+                    .then(|| systems.into_iter().next())
+                    .flatten()
+                    .map(str::to_owned)
+            });
+            let platform = platform.as_deref().map(display_name_for);
             let line = if super::check_games::needs_a_catalogue(state) {
                 super::check_games::no_catalogue_wizzy_line(unchecked.len())
             } else {
@@ -2076,7 +2089,7 @@ fn advice(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut Ca
                     )
                     .clicked()
             {
-                for (path, name) in exact {
+                for (path, name) in exact_names_to_accept(state) {
                     state.overrides.insert(path, NameSource::Candidate(name));
                 }
                 actions.rechoose = true;

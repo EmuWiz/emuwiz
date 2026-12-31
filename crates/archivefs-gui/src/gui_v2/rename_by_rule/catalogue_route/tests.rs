@@ -425,7 +425,7 @@ fn a_long_list_is_looked_through_once_for_all_its_systems() {
 }
 
 /// The same number of outcomes as before a check, but another one: the counts
-/// follow at once.
+/// follow.
 #[test]
 fn a_check_done_again_is_seen_although_the_number_of_outcomes_is_the_same() {
     let mut state = long_page();
@@ -435,31 +435,33 @@ fn a_check_done_again_is_seen_although_the_number_of_outcomes_is_the_same() {
     state
         .check_games
         .set_outcome(game, GameOutcome::KindNotListed);
-    let after = waiting(&state, CDTV);
-    assert_eq!(after.without_known_list, before.without_known_list + 1);
+    state.settles(before.without_known_list + 1, |state| {
+        waiting(state, CDTV).without_known_list
+    });
 }
 
-/// While a preview adds rows every frame has a longer list: the counts of a
-/// moment ago stand meanwhile, and are exact as soon as it is over.
+/// While a preview adds rows, and when rows are made again, the counts of a
+/// moment ago stand for a moment and then follow; how many games a rename
+/// covers is never old.
 #[test]
-fn counts_stand_for_a_moment_while_a_preview_adds_rows() {
+fn counts_wait_their_turn_and_what_a_rename_covers_does_not() {
     let mut state = long_page();
-    state.pretend_previewing_for_test();
     let before = waiting(&state, CDTV);
+    assert_eq!(state.ready_count(), 0);
+    state.hold_old_answers(true);
+    let (path, more) = (PathBuf::from("/g/more.bin"), row("/g/more.bin"));
+    state.rows.push(more);
+    state.platforms.insert(path, CDTV.into());
     let looks = state.worked_out();
-    let more = PathBuf::from("/g/more.bin");
-    state.rows.push(row("/g/more.bin"));
-    state.platforms.insert(more, CDTV.into());
+    assert_eq!(waiting(&state, CDTV), before, "not its turn yet");
+    assert_eq!(state.worked_out(), looks);
+    state.ready_count();
+    assert_eq!(state.worked_out(), looks + 1, "counted at once");
+    state.hold_old_answers(false);
+    state.settles(before.unnamed + 1, |state| waiting(state, CDTV).unnamed);
+    // Another list: nothing of the old one is shown for a moment.
+    state.rows.pop();
+    state.hold_old_answers(true);
+    state.another_list();
     assert_eq!(waiting(&state, CDTV), before);
-    assert_eq!(state.worked_out(), looks, "not looked through again yet");
-    state.excluded.insert(PathBuf::from("/g/0.bin"));
-    assert_ne!(
-        waiting(&state, CDTV),
-        before,
-        "a choice of the person is seen at once"
-    );
-    state.excluded.clear();
-    state.stop_pretending_for_test();
-    let over = waiting(&state, CDTV);
-    assert_eq!(over.unnamed, before.unnamed + 1, "exact once it is over");
 }
