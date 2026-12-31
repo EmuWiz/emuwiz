@@ -108,10 +108,11 @@ impl Request {
         };
         let identity = fresh_identity(path, &request.expected_game_key, &request.content_identity)?;
         let command = preflight_desmume_launch(&request, &roots, &identity).map_err(|error| {
-            format!(
+            let text = format!(
                 "DeSmuME was not started: {}. Recheck this game and emulator profile.",
                 error.detail
-            )
+            );
+            archivefs_core::launch::stop_cause::said(&error, text)
         })?;
         spawn_desmume(&command).map_err(|error| format!("DeSmuME could not start: {error}"))
     }
@@ -194,7 +195,12 @@ fn fresh_identity(
 ) -> Result<CanonicalIdentityStatus, String> {
     let report =
         crate::selected_evidence_page::gather_selected_evidence_fast(path, Some("Nintendo DS"))
-            .map_err(|error| format!("Nintendo DS identity could not be rechecked: {error}"))?;
+            .map_err(|error| {
+                archivefs_core::launch::stop_cause::note(
+                    archivefs_core::launch::stop_cause::StopCause::GameNotRead,
+                );
+                format!("Nintendo DS identity could not be rechecked: {error}")
+            })?;
     let content = &report.identity_result.content;
     if matches!(
         content.outcome,
@@ -203,6 +209,9 @@ fn fresh_identity(
         .resolved_platform
         .is_some_and(|platform| platform != "Nintendo DS")
     {
+        archivefs_core::launch::stop_cause::note(
+            archivefs_core::launch::stop_cause::StopCause::IdentityChanged,
+        );
         return Err(
             "Content platform evidence conflicts with Nintendo DS. Rescan before launching.".into(),
         );
@@ -211,6 +220,9 @@ fn fresh_identity(
     // Its verified launch key is the NTR-prefixed cartridge game code, which
     // we re-read from the exact authorized file before Core's preflight.
     if cartridge_code(path, authorized_file)? != expected_key {
+        archivefs_core::launch::stop_cause::note(
+            archivefs_core::launch::stop_cause::StopCause::IdentityChanged,
+        );
         return Err("Nintendo DS game code no longer matches the selected game.".into());
     }
     Ok(CanonicalIdentityStatus::Resolved(

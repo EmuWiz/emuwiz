@@ -637,6 +637,9 @@ fn before_launch_on(watch: &StorageWatch, path: &Path) -> Result<(), String> {
     if result.availability.playable() {
         return Ok(());
     }
+    archivefs_core::launch::stop_cause::note(
+        archivefs_core::launch::stop_cause::StopCause::GameFileMissing,
+    );
     let (headline, explanation) = refusal_text(&result);
     Err(format!("{headline}. {explanation}"))
 }

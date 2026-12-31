@@ -150,10 +150,11 @@ impl Request {
             return Err(OUTSIDE_SAVE_CHOICE.into());
         }
         let command = preflight_snes9x_launch(&request, &roots, &identity).map_err(|error| {
-            format!(
+            let text = format!(
                 "Snes9x was not started: {}. Recheck this game and emulator profile.",
                 error.detail
-            )
+            );
+            archivefs_core::launch::stop_cause::said(&error, text)
         })?;
         spawn_snes9x(&command, &request.expected_game_key)
             .map_err(|error| format!("Snes9x could not start: {error}"))

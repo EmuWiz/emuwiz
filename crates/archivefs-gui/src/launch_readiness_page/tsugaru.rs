@@ -172,7 +172,10 @@ impl Request {
         preflight_and_launch_tsugaru(&self.core, &self.roots, current).map_err(|e| match e {
             archivefs_core::launch::tsugaru_execution::TsugaruLaunchExecutionError::Preflight(
                 e,
-            ) => format!("Tsugaru was not started: {}. Check again.", e.detail),
+            ) => {
+                let text = format!("Tsugaru was not started: {}. Check again.", e.detail);
+                archivefs_core::launch::stop_cause::said(&e, text)
+            }
             archivefs_core::launch::tsugaru_execution::TsugaruLaunchExecutionError::Spawn(e) => {
                 format!("Tsugaru could not start: {e}")
             }

@@ -125,10 +125,11 @@ impl Request {
             expected_content_identity: Some(self.content_identity),
         };
         let command = preflight_sameboy_launch(&request, &roots).map_err(|error| {
-            format!(
+            let text = format!(
                 "SameBoy was not started: {}. Recheck this game and emulator profile.",
                 error.detail
-            )
+            );
+            archivefs_core::launch::stop_cause::said(&error, text)
         })?;
         spawn_sameboy(command).map_err(|error| {
             format!(

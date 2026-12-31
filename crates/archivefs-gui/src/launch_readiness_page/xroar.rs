@@ -230,7 +230,8 @@ impl Request {
         preflight_and_launch_xroar(&request, roots, &fresh.identity_status()).map_err(|error| {
             match error {
                 XRoarLaunchExecutionError::Preflight(error) => {
-                    format!("XRoar was not started: {}", error.detail)
+                    let text = format!("XRoar was not started: {}", error.detail);
+                    archivefs_core::launch::stop_cause::said(&error, text)
                 }
                 XRoarLaunchExecutionError::Spawn(error) => {
                     format!("XRoar could not be started: {error}")

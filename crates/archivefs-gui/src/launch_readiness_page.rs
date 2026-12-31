@@ -124,6 +124,7 @@ mod stella;
 pub(crate) mod vice;
 pub(crate) mod vita3k;
 pub(crate) mod xroar;
+use archivefs_core::launch::stop_cause::StopCause;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread;
@@ -2384,6 +2385,14 @@ fn within<T: Send + 'static>(
 }
 
 /// On a launch's own worker: the file readiness knew is still that file.
+/// Leaves the cause this launch thread noted where the page finds it.
+fn note_stop(slot: &std::sync::Mutex<Option<StopCause>>, refused: bool) {
+    let cause = archivefs_core::launch::stop_cause::take().filter(|_| refused);
+    if let Ok(mut slot) = slot.lock() {
+        *slot = cause;
+    }
+}
+
 fn still_as_checked(promise: Option<&media_checks::Promise>) -> Result<(), String> {
     match promise {
         Some(promise) if !promise.kept() => Err(media_checks::CHANGED_SINCE_CHECKED.into()),
@@ -2407,6 +2416,8 @@ pub(crate) struct StandaloneLaunchState {
     ended_early: Option<String>,
     /// The one-time choice the start in flight was made with, if any.
     claim: Option<launch_choice::UseClaim>,
+    /// Why the last start was refused, noted by its worker with the refusal.
+    stop: std::sync::Arc<std::sync::Mutex<Option<StopCause>>>,
     /// What a button offers its start (see [`launch_choice::ClaimedStart`]).
     offer: Option<launch_choice::UseClaim>,
     /// The game the one-time choice in force belongs to, and whether it is an
@@ -2812,6 +2823,16 @@ impl StandaloneLaunchState {
             .or_else(|| self.early_error().map(str::to_owned))
     }
 
+    /// Why the start was refused, when its emulator's check said so.
+    pub(crate) fn failure_stop(&self) -> Option<StopCause> {
+        matches!(
+            &self.tracked,
+            Some((_, _, StandaloneLaunchStage::Failed(_)))
+        )
+        .then(|| self.stop.lock().ok().and_then(|stop| *stop))
+        .flatten()
+    }
+
     /// The start that just ended did so with an error, soon after it began.
     fn early_error(&self) -> Option<&str> {
         matches!(
@@ -2962,6 +2983,8 @@ impl StandaloneLaunchState {
         claim: Option<launch_choice::UseClaim>,
     ) {
         self.succeeded = None;
+        // A slot of its own for each start: an earlier worker never fills it.
+        self.stop = Default::default();
         let xemu_game = match &request {
             StandaloneLaunchRequest::Xemu(xemu, ..) => Some(xemu.expected_game_key.as_str()),
             _ => None,
@@ -3008,18 +3031,21 @@ impl StandaloneLaunchState {
             let (melonds, roots) = (melonds.clone(), roots.clone());
             let runtime_roots = self.cheat_roots.clone().unwrap_or_default();
             let storage = path.clone();
+            let stop = self.stop.clone();
             thread::spawn(move || {
                 let result = still_as_checked(promise.as_ref())
                     .and_then(|()| crate::storage_gate::before_launch(&storage))
                     .and_then(|()| {
                         melonds_cheats::launch(&melonds, &roots, &choice, &runtime_roots)
                     });
+                note_stop(&stop, result.is_err());
                 let _ = sender.send(result.map_err(|reason| said_once_is_over(reason, once_over)));
             });
             self.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
             return;
         }
         let storage = path.clone();
+        let stop = self.stop.clone();
         thread::spawn(move || {
             // Each already says what went wrong: Debug-formatting that would
             // wrap it in quotes and escape them.
@@ -3044,6 +3070,7 @@ impl StandaloneLaunchState {
                     _ => Ok(()),
                 })
                 .and_then(|()| request.execute());
+            note_stop(&stop, result.is_err());
             let _ = sender.send(result.map_err(|reason| said_once_is_over(reason, once_over)));
         });
         self.tracked = Some((path, adapter, StandaloneLaunchStage::Starting(receiver)));
@@ -3133,7 +3160,10 @@ fn launch_melonds(
         &identity,
         Some(&request.expected_game_key),
     )
-    .map_err(|e| format!("melonDS was not started: {:?}: {}", e.kind, e.detail))?;
+    .map_err(|e| {
+        let text = format!("melonDS was not started: {:?}: {}", e.kind, e.detail);
+        archivefs_core::launch::stop_cause::said(&e, text)
+    })?;
     archivefs_core::launch::spawn_melonds(&command)
         .map_err(|e| format!("melonDS was not started: {e}"))
 }
@@ -3415,15 +3445,21 @@ impl StandaloneLaunchRequest {
                         .map(|(sets, list)| (sets.as_slice(), list)),
                 )
                 .map(StandaloneProcess::DuckStation)
-                .map_err(|e: DuckStationLaunchExecutionError| duckstation_refusal_text(&e))
+                .map_err(|e: DuckStationLaunchExecutionError| {
+                    archivefs_core::launch::stop_cause::said(&e, duckstation_refusal_text(&e))
+                })
             }
             Self::MelonDs(r, roots) => launch_melonds(&r, &roots).map(StandaloneProcess::MelonDs),
             Self::Ppsspp(r, roots) => preflight_and_launch_ppsspp(&r, &roots)
                 .map(StandaloneProcess::Ppsspp)
-                .map_err(|e: PpssppLaunchExecutionError| format!("{e:?}")),
+                .map_err(|e: PpssppLaunchExecutionError| {
+                    archivefs_core::launch::stop_cause::said(&e, format!("{e:?}"))
+                }),
             Self::Rpcs3(r, roots) => preflight_and_launch_rpcs3(&r, &roots)
                 .map(StandaloneProcess::Rpcs3)
-                .map_err(|e: Rpcs3LaunchExecutionError| format!("{e:?}")),
+                .map_err(|e: Rpcs3LaunchExecutionError| {
+                    archivefs_core::launch::stop_cause::said(&e, format!("{e:?}"))
+                }),
             Self::Xemu(r, roots, by_player) => {
                 // Directly before the start, once more: the choice stored now
                 // must still decide the xemu this card was drawn for. A
@@ -3431,14 +3467,26 @@ impl StandaloneLaunchRequest {
                 crate::emulator_setup::readiness_input::xemu_still_decided(&r, by_player)?;
                 preflight_and_launch_xemu(&r, &roots)
                     .map(StandaloneProcess::Xemu)
-                    .map_err(|e: XemuLaunchExecutionError| format!("{e:?}"))
+                    .map_err(|e: XemuLaunchExecutionError| {
+                        archivefs_core::launch::stop_cause::said(&e, format!("{e:?}"))
+                    })
             }
             Self::ScummVm(r) => archivefs_core::launch::preflight_and_launch_scummvm(&r)
                 .map(StandaloneProcess::ScummVm)
-                .map_err(|error| scummvm_launch_error_message(&error)),
+                .map_err(|error| {
+                    archivefs_core::launch::stop_cause::said(
+                        &error,
+                        scummvm_launch_error_message(&error),
+                    )
+                }),
             Self::DosBox(r) => archivefs_core::launch::preflight_and_launch_dosbox(&r)
                 .map(StandaloneProcess::DosBox)
-                .map_err(|error| dosbox::dosbox_refusal_text(&error)),
+                .map_err(|error| {
+                    archivefs_core::launch::stop_cause::said(
+                        &error,
+                        dosbox::dosbox_refusal_text(&error),
+                    )
+                }),
             Self::FsUaeAdf(r) => archivefs_core::launch::preflight_and_launch_fsuae_adf(&r)
                 .map(StandaloneProcess::FsUae)
                 .map_err(|error| error.reason()),
@@ -3475,7 +3523,13 @@ impl StandaloneLaunchRequest {
                     .map(StandaloneProcess::OpenMsx)
                     .map_err(|error| match error {
                         archivefs_core::launch::OpenMsxLaunchExecutionError::Preflight(e) => {
-                            format!("{} ({:?}: {})", openmsx_refusal_text(&e), e.kind, e.detail)
+                            let text = format!(
+                                "{} ({:?}: {})",
+                                openmsx_refusal_text(&e),
+                                e.kind,
+                                e.detail
+                            );
+                            archivefs_core::launch::stop_cause::said(&e, text)
                         }
                         archivefs_core::launch::OpenMsxLaunchExecutionError::Spawn(e) => {
                             format!("openMSX could not be started: {e}")
@@ -3485,7 +3539,9 @@ impl StandaloneLaunchRequest {
             Self::DiscZip(request) => request.execute(),
             Self::Xenia(r, roots) => preflight_and_launch_xenia(&r, &roots)
                 .map(StandaloneProcess::Xenia)
-                .map_err(|e: XeniaLaunchExecutionError| format!("{e:?}")),
+                .map_err(|e: XeniaLaunchExecutionError| {
+                    archivefs_core::launch::stop_cause::said(&e, format!("{e:?}"))
+                }),
         }
     }
 }
@@ -4284,6 +4340,14 @@ impl RetroArchLaunchState {
                     .is_none_or(|(key, _)| *key != RetroArchLaunchKey::from_request(request))
     }
 
+    pub(crate) fn failure_stop(&self) -> Option<StopCause> {
+        use archivefs_core::launch::stop_cause::Stops;
+        match &self.tracked {
+            Some((_, RetroArchLaunchStage::Failed { error })) => error.stop_cause(),
+            _ => None,
+        }
+    }
+
     /// What went wrong in words, without the particulars.
     pub(crate) fn failure_message(&self) -> Option<&'static str> {
         match &self.tracked {
@@ -5025,6 +5089,14 @@ impl DolphinLaunchState {
         )
     }
 
+    pub(crate) fn failure_stop(&self) -> Option<StopCause> {
+        use archivefs_core::launch::stop_cause::Stops;
+        match &self.tracked {
+            Some((_, DolphinLaunchStage::Failed { error })) => error.stop_cause(),
+            _ => None,
+        }
+    }
+
     /// What went wrong in words, without the particulars.
     pub(crate) fn failure_message(&self) -> Option<&'static str> {
         match &self.tracked {
@@ -5208,6 +5280,14 @@ impl Pcsx2LaunchState {
                 Pcsx2LaunchStage::Starting { .. } | Pcsx2LaunchStage::Running { .. }
             ))
         )
+    }
+
+    pub(crate) fn failure_stop(&self) -> Option<StopCause> {
+        use archivefs_core::launch::stop_cause::Stops;
+        match &self.tracked {
+            Some((_, Pcsx2LaunchStage::Failed { error })) => error.stop_cause(),
+            _ => None,
+        }
     }
 
     /// What went wrong in words, without the particulars.

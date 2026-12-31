@@ -527,6 +527,65 @@ fn a_failed_launch_says_in_words_what_the_launch_said() {
     assert_eq!(says(Some("It failed."), "Spawn(Other)"), "It failed.");
 }
 
+/// Owner, r12: "Stop directing users to Emulator Setup when the actual failure
+/// is game identification."
+#[test]
+fn a_game_that_could_not_be_identified_again_never_leads_to_emulator_setup() {
+    use archivefs_core::launch::stop_cause::StopCause;
+    let said = "DuckStation was not started: fresh identity re-inspection produced Unknown.";
+    let after = |stop| {
+        let mut tracker = AttemptTracker::default();
+        tracker.started();
+        tracker.finished(
+            Some(7),
+            Some(LaunchFailure::new(None, said.into()).because(stop)),
+        );
+        tracker.for_game(7).cloned().unwrap()
+    };
+    for stop in [StopCause::IdentityUnknown, StopCause::IdentityChanged] {
+        let attempt = after(Some(stop));
+        assert_eq!(attempt.fix(), ReadinessAction::ReviewIdentity);
+        assert!(attempt.never_started());
+        assert!(attempt.why().contains("Your emulator is not the problem"));
+        for words in [attempt.title(), attempt.why(), &attempt.card_words()] {
+            assert!(!words.contains("re-inspection"), "{words}");
+            assert!(!words.contains("could not be started"), "{words}");
+        }
+        assert!(attempt.technical().contains("re-inspection"));
+        let mut summary = summary_for(&[]);
+        summary.attempt = Some(attempt.clone());
+        assert!(
+            compact(&summary, false).reason.starts_with(attempt.title()),
+            "the card says the same"
+        );
+    }
+    // Only an emulator that is missing or badly set up leads to its setup.
+    for (stop, action) in [
+        (
+            StopCause::GameFileMissing,
+            ReadinessAction::CheckGamesFolder,
+        ),
+        (StopCause::GameNotRead, ReadinessAction::RecheckReadiness),
+        (
+            StopCause::GameFileChanged,
+            ReadinessAction::RecheckReadiness,
+        ),
+        (
+            StopCause::EmulatorChanged,
+            ReadinessAction::RecheckReadiness,
+        ),
+        (StopCause::FirmwareMissing, ReadinessAction::CheckFirmware),
+        (StopCause::FormNotStartable, ReadinessAction::ReviewProblem),
+        (StopCause::Other, ReadinessAction::OpenActivity),
+        (StopCause::EmulatorMissing, ReadinessAction::SetUpEmulator),
+        (StopCause::EmulatorSettings, ReadinessAction::SetUpEmulator),
+    ] {
+        assert_eq!(after(Some(stop)).fix(), action, "{stop:?}");
+    }
+    // A refusal that named no cause does not blame the emulator either.
+    assert_eq!(after(None).fix(), ReadinessAction::OpenActivity);
+}
+
 #[test]
 fn an_unrecognised_start_error_gets_no_guessed_cause() {
     let attempt = Attempt::CouldNotStart {

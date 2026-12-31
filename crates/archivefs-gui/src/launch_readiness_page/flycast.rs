@@ -157,8 +157,11 @@ impl DirectRequest {
             profile_id: self.profile_id.clone(),
             expected_executable: binding.executable,
         };
-        let command = archivefs_core::launch::preflight_flycast_launch(&request, &roots)
-            .map_err(|e| format!("Flycast was not started: {}", e.detail))?;
+        let command =
+            archivefs_core::launch::preflight_flycast_launch(&request, &roots).map_err(|e| {
+                let text = format!("Flycast was not started: {}", e.detail);
+                archivefs_core::launch::stop_cause::said(&e, text)
+            })?;
         if content_capture(&self.path)? != self.file {
             return Err(
                 "The disc file changed during the launch check. Nothing was started.".into(),

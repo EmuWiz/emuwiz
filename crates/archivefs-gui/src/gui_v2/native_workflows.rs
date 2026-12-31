@@ -6608,7 +6608,14 @@ impl NativeWorkflows {
             Some(LaunchKind::Standalone) => self.app.launch_standalone.failure_message(),
             _ => None,
         };
-        launch_readiness_summary::LaunchFailure::new(message, technical)
+        let stop = match self.launch_kind {
+            Some(LaunchKind::RetroArch) => self.app.launch_retroarch.failure_stop(),
+            Some(LaunchKind::Dolphin) => self.app.launch_dolphin.failure_stop(),
+            Some(LaunchKind::Pcsx2) => self.app.launch_pcsx2.failure_stop(),
+            Some(LaunchKind::Standalone) => self.app.launch_standalone.failure_stop(),
+            _ => None,
+        };
+        launch_readiness_summary::LaunchFailure::new(message, technical).because(stop)
     }
 
     fn active_launch_kind(&self) -> Option<LaunchKind> {

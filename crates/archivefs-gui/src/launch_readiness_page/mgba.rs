@@ -462,10 +462,11 @@ impl Request {
         )?;
         let command =
             preflight_mgba_launch(&reviewed.core, &reviewed.roots, &identity).map_err(|e| {
-                format!(
+                let text = format!(
                     "mGBA was not started: {}. Recheck this game and emulator profile.",
                     e.detail
-                )
+                );
+                archivefs_core::launch::stop_cause::said(&e, text)
             })?;
         #[cfg(target_os = "linux")]
         recheck_bubblewrap(
@@ -587,6 +588,9 @@ fn fresh_identity(path: &Path, platform: &str) -> Result<CanonicalIdentityStatus
         FusionOutcome::Conflict | FusionOutcome::Ambiguous
     ) || content.resolved_platform.is_some_and(|p| p != platform)
     {
+        archivefs_core::launch::stop_cause::note(
+            archivefs_core::launch::stop_cause::StopCause::IdentityChanged,
+        );
         return Err("Content platform evidence conflicts with the selected game. Rescan it before launching.".into());
     }
     Ok(archivefs_core::launch::canonical_identity_from_game_report(&report.game_identity_report).0)

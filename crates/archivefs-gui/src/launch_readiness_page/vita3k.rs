@@ -337,9 +337,12 @@ pub(crate) fn refusal_text(error: Vita3kInstalledLaunchError) -> String {
         E::Changed(detail) => {
             format!("Vita3K was not started: {detail}. Refresh the list and try again.")
         }
-        E::Preflight(error) => format!(
-            "Vita3K was not started: {}.",
-            error.detail.trim_end_matches('.')
+        E::Preflight(error) => archivefs_core::launch::stop_cause::said(
+            &error,
+            format!(
+                "Vita3K was not started: {}.",
+                error.detail.trim_end_matches('.')
+            ),
         ),
         E::Spawn(error) => format!("Vita3K could not be started: {error}"),
     }

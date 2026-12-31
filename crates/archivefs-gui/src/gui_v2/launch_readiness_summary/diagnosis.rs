@@ -10,6 +10,7 @@
 
 use super::ReadinessAction;
 use archivefs_core::emulator_install_choice as choice;
+use archivefs_core::launch::stop_cause::StopCause;
 use archivefs_core::launch::{
     FirmwareReadiness, LaunchBlocker, LaunchBlockerKind, LaunchCandidate, LaunchReadiness,
     LaunchTarget,
@@ -1029,6 +1030,9 @@ pub(crate) enum StartFailure {
     /// with an error (non-zero exit, a stop code, a graphics error). This is
     /// the emulator's failure, not a launch failure.
     EmulatorStopped,
+    /// The emulator's last check refused the launch and named the cause.
+    /// Nothing ran.
+    Stopped(StopCause),
     Other,
 }
 
@@ -1081,6 +1085,8 @@ fn emulator_stopped_text(technical: &str) -> bool {
 pub(crate) struct LaunchFailure {
     pub reason: String,
     pub technical: String,
+    /// The cause the launch's own check named, where it did.
+    pub stop: Option<StopCause>,
 }
 
 impl LaunchFailure {
@@ -1099,7 +1105,16 @@ impl LaunchFailure {
             (Some(message), _) => message.to_string(),
             (None, said) => said.unwrap_or_default(),
         };
-        Self { reason, technical }
+        Self {
+            reason,
+            technical,
+            stop: None,
+        }
+    }
+
+    pub(crate) fn because(mut self, stop: Option<StopCause>) -> Self {
+        self.stop = stop;
+        self
     }
 }
 
@@ -1217,6 +1232,84 @@ fn unquoted(quoted: &str) -> Option<String> {
     (!said.is_empty()).then_some(said)
 }
 
+/// What is said of a launch refused for `stop`: its title, a plain sentence,
+/// and whether that sentence replaces the check's own words, which are then
+/// only under Technical details.
+fn stop_words(stop: StopCause) -> (&'static str, &'static str, bool) {
+    match stop {
+        StopCause::GameFileMissing => (
+            "The game file can't be reached.",
+            "Its drive may be disconnected, or the file may have moved.",
+            false,
+        ),
+        StopCause::GameNotRead => (
+            "EmuWiz could not read this game in time.",
+            "Its drive may be busy or still waking up. Nothing is known to be wrong with the game. Try again.",
+            false,
+        ),
+        StopCause::GameFileChanged => (
+            "The game file changed after it was checked.",
+            "EmuWiz stopped so that it does not start the wrong file. Check again.",
+            true,
+        ),
+        StopCause::IdentityUnknown => (
+            "EmuWiz could not confirm which game this is.",
+            "It looked at the file again just before starting and could not tell which game it is. Your emulator is not the problem.",
+            true,
+        ),
+        StopCause::IdentityChanged => (
+            "This file is not the game EmuWiz expected.",
+            "Just before starting, the file looked like a different game. Your emulator is not the problem.",
+            true,
+        ),
+        StopCause::FormNotStartable => (
+            "The emulator can't start this game as it is stored.",
+            "The file was found, but not in a form this emulator opens.",
+            false,
+        ),
+        StopCause::FirmwareMissing => (
+            "The console's startup software (BIOS) is missing or changed.",
+            "This emulator needs it before it can start the game.",
+            false,
+        ),
+        StopCause::EmulatorMissing => (
+            "The emulator can't be found.",
+            "Its program or settings are not where EmuWiz last found them.",
+            false,
+        ),
+        StopCause::EmulatorSettings => (
+            "The emulator can't be used as it is set up.",
+            "EmuWiz found it, but not in a state it can start.",
+            false,
+        ),
+        StopCause::EmulatorChanged => (
+            "The emulator changed after it was checked.",
+            "It may just have been updated. Check again.",
+            true,
+        ),
+        StopCause::Other => (
+            "EmuWiz did not start this game.",
+            "Its last check before starting said no.",
+            false,
+        ),
+    }
+}
+
+/// The one way on for each cause.
+pub(crate) fn stop_action(stop: StopCause) -> ReadinessAction {
+    match stop {
+        StopCause::GameFileMissing => ReadinessAction::CheckGamesFolder,
+        StopCause::GameNotRead | StopCause::GameFileChanged | StopCause::EmulatorChanged => {
+            ReadinessAction::RecheckReadiness
+        }
+        StopCause::IdentityUnknown | StopCause::IdentityChanged => ReadinessAction::ReviewIdentity,
+        StopCause::FormNotStartable => ReadinessAction::ReviewProblem,
+        StopCause::Other => ReadinessAction::OpenActivity,
+        StopCause::FirmwareMissing => ReadinessAction::CheckFirmware,
+        StopCause::EmulatorMissing | StopCause::EmulatorSettings => ReadinessAction::SetUpEmulator,
+    }
+}
+
 impl Attempt {
     /// The last Play was declined, with a reason in words, before any
     /// emulator ran. A refused cheat launch is not one: the game itself
@@ -1242,6 +1335,7 @@ impl Attempt {
                     if matches!(
                         cause,
                         StartFailure::Refused
+                            | StartFailure::Stopped(_)
                             | StartFailure::ProgramMissing
                             | StartFailure::PermissionDenied
                     ) || reason.contains(NOT_STARTED)
@@ -1259,6 +1353,10 @@ impl Attempt {
                 cause: StartFailure::EmulatorStopped,
                 ..
             } => "The emulator started, then stopped with an error.",
+            Self::CouldNotStart {
+                cause: StartFailure::Stopped(stop),
+                ..
+            } => stop_words(*stop).0,
             Self::CouldNotStart { .. } => "The emulator could not be started.",
             Self::EndedQuickly { .. } => QUICK_CLOSE_EMULATOR,
         }
@@ -1280,11 +1378,27 @@ impl Attempt {
             } => {
                 "EmuWiz stopped before starting the game, so nothing ran and nothing was changed. The reason is in Technical details. You can play without cheats."
             }
+            Self::CouldNotStart {
+                cause: StartFailure::Stopped(stop),
+                reason,
+                ..
+            } if reason.is_empty() || stop_words(*stop).2 => stop_words(*stop).1,
             Self::CouldNotStart { reason, .. } if !reason.is_empty() => reason,
             Self::CouldNotStart { .. } => {
                 "EmuWiz tried to start the emulator and it did not start."
             }
             Self::EndedQuickly { .. } => QUICK_CLOSE_NOTHING_TO_DO,
+        }
+    }
+
+    /// [`Self::why`] for a card, which has no title line for it.
+    pub(crate) fn card_words(&self) -> String {
+        match self {
+            Self::CouldNotStart {
+                cause: StartFailure::Stopped(stop),
+                ..
+            } if stop_words(*stop).2 => format!("{} {}", self.title(), self.why()),
+            _ => self.why().to_owned(),
         }
     }
 
@@ -1317,7 +1431,7 @@ impl Attempt {
             StartFailure::Refused => Some(
                 "The error text suggests EmuWiz's final pre-launch check declined to start it. This is a hint, not a confirmed diagnosis.",
             ),
-            StartFailure::CheatsRefused | StartFailure::Other => None,
+            StartFailure::CheatsRefused | StartFailure::Stopped(_) | StartFailure::Other => None,
         }
     }
 
@@ -1347,7 +1461,20 @@ impl Attempt {
                 cause: StartFailure::EmulatorStopped,
                 ..
             } => ReadinessAction::OpenActivity,
-            Self::CouldNotStart { .. } => ReadinessAction::SetUpEmulator,
+            Self::CouldNotStart {
+                cause: StartFailure::Stopped(stop),
+                ..
+            } => stop_action(*stop),
+            // The program was run and the system said no.
+            Self::CouldNotStart {
+                cause: StartFailure::ProgramMissing | StartFailure::PermissionDenied,
+                ..
+            } => ReadinessAction::SetUpEmulator,
+            Self::CouldNotStart { technical, .. } if technical.contains("Spawn(") => {
+                ReadinessAction::SetUpEmulator
+            }
+            // Nobody knows that the emulator is at fault.
+            Self::CouldNotStart { .. } => ReadinessAction::OpenActivity,
             Self::EndedQuickly { .. } => ReadinessAction::OpenActivity,
         }
     }
@@ -1403,7 +1530,11 @@ impl AttemptTracker {
             (Some(failure), _) => Some((
                 game,
                 Attempt::CouldNotStart {
-                    cause: classify_start_failure(&failure.technical),
+                    cause: match (classify_start_failure(&failure.technical), failure.stop) {
+                        (StartFailure::CheatsRefused, _) => StartFailure::CheatsRefused,
+                        (_, Some(stop)) => StartFailure::Stopped(stop),
+                        (read, None) => read,
+                    },
                     reason: failure.reason,
                     technical: failure.technical,
                 },

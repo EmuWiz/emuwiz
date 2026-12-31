@@ -164,10 +164,11 @@ pub(crate) fn refusal_text(error: AzaharHomebrewLaunchError) -> String {
             format!("Azahar was not started: {detail}. Check the Azahar installation and retry.")
         }
         AzaharHomebrewLaunchError::Preflight(error) => {
-            format!(
+            let text = format!(
                 "Azahar was not started: {}.",
                 error.detail.trim_end_matches('.')
-            )
+            );
+            archivefs_core::launch::stop_cause::said(&error, text)
         }
         AzaharHomebrewLaunchError::Spawn(error) => format!("Azahar could not be started: {error}"),
     }

@@ -2860,7 +2860,7 @@ pub(crate) fn compact(summary: &GameReadinessSummary, checksum_pending: bool) ->
         // the badge already says it needs attention (GAME ID wording).
         (Some(attempt), _) if attempt.refused_before_start() => {
             attempt
-                .why()
+                .card_words()
                 .replacen(" was not started", " could not be started", 1)
         }
         // MAME's list of missing files is the whole message: a title and a

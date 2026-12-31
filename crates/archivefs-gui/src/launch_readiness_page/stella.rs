@@ -117,10 +117,11 @@ impl Request {
         };
         let identity = fresh_identity(path, &request.expected_game_key, &request.content_identity)?;
         let command = preflight_stella_launch(&request, &roots, &identity).map_err(|error| {
-            format!(
+            let text = format!(
                 "Stella was not started: {}. Recheck this game and emulator profile.",
                 error.detail
-            )
+            );
+            archivefs_core::launch::stop_cause::said(&error, text)
         })?;
         spawn_stella(&command).map_err(|error| format!("Stella could not start: {error}"))
     }

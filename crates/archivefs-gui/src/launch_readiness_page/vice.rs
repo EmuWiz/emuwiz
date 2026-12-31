@@ -325,8 +325,11 @@ impl Request {
         {
             return Err("VICE was not started: executable changed; refresh readiness.".into());
         }
-        let command = preflight_vice_launch(&self.launch, &self.roots, &identity(fresh))
-            .map_err(|e| format!("VICE was not started: {} ({:?})", e.detail, e.kind))?;
+        let command =
+            preflight_vice_launch(&self.launch, &self.roots, &identity(fresh)).map_err(|e| {
+                let text = format!("VICE was not started: {} ({:?})", e.detail, e.kind);
+                archivefs_core::launch::stop_cause::said(&e, text)
+            })?;
         Ok(command)
     }
 }

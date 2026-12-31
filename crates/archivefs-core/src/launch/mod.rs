@@ -239,6 +239,7 @@ pub mod snes9x_saves;
 pub mod standalone_save_export;
 pub mod stella_command;
 pub mod stella_execution;
+pub mod stop_cause;
 pub mod topology;
 pub mod tsugaru_command;
 pub mod tsugaru_execution;

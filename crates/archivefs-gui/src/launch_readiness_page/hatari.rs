@@ -214,10 +214,13 @@ impl Request {
             }
         };
         preflight_and_launch_hatari(&request, &roots, &identity).map_err(|error| match error {
-            archivefs_core::launch::HatariLaunchExecutionError::Preflight(error) => format!(
-                "Hatari was not started: {}. Recheck this game and the Hatari setup.",
-                error.detail
-            ),
+            archivefs_core::launch::HatariLaunchExecutionError::Preflight(error) => {
+                let text = format!(
+                    "Hatari was not started: {}. Recheck this game and the Hatari setup.",
+                    error.detail
+                );
+                archivefs_core::launch::stop_cause::said(&error, text)
+            }
             archivefs_core::launch::HatariLaunchExecutionError::Spawn(error) => {
                 format!("Hatari could not start: {error}")
             }

@@ -181,6 +181,9 @@ impl Request {
             None => preflight_and_launch_mesen(&request, &roots, &identity, catalogue),
         };
         launched.map_err(|error| {
+            if let Some(cause) = archivefs_core::launch::stop_cause::Stops::stop_cause(&error) {
+                archivefs_core::launch::stop_cause::note(cause);
+            }
             if error.detail == MESEN_NES_NO_VERIFIED_DATA {
                 error.detail
             } else {

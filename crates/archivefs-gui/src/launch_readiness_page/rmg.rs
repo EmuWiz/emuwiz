@@ -104,10 +104,11 @@ impl Request {
         };
         let identity = fresh_identity(path, &request.expected_game_key, &request.content_identity)?;
         let command = preflight_rmg_launch(&request, &roots, &identity).map_err(|error| {
-            format!(
+            let text = format!(
                 "RMG was not started: {}. Recheck this game and emulator profile.",
                 error.detail
-            )
+            );
+            archivefs_core::launch::stop_cause::said(&error, text)
         })?;
         spawn_rmg(&command).map_err(|error| format!("RMG could not start: {error}"))
     }
@@ -161,6 +162,9 @@ fn fresh_identity(
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     if actual_key != expected_key {
+        archivefs_core::launch::stop_cause::note(
+            archivefs_core::launch::stop_cause::StopCause::IdentityChanged,
+        );
         return Err("Fresh N64 cartridge identity no longer matches the selected game.".into());
     }
     Ok(CanonicalIdentityStatus::Resolved(
