@@ -1861,6 +1861,8 @@ fn a_repair_leaves_a_shared_name_picture_alone_and_keeps_the_one_wanting_its_pla
     std::fs::write(at("A [a].png"), "first game's").unwrap();
     std::fs::write(at("A [a2].png"), "the unrenamed game's").unwrap();
     std::fs::write(at("A [a3] (swapping).png"), "third game's").unwrap();
+    std::fs::write(at("Clash.png"), "since put right").unwrap();
+    std::fs::write(at("Failed.png"), "never moved").unwrap();
     // There since before the rename.
     std::fs::File::options()
         .write(true)
@@ -1901,8 +1903,13 @@ fn a_repair_leaves_a_shared_name_picture_alone_and_keeps_the_one_wanting_its_pla
         items: 0,
         rewritten: Vec::new(),
         skipped: vec![
-            (at("A [a].png"), "shared".into()),
-            (at("A [a3] (swapping).png"), "shared".into()),
+            (at("A [a].png"), "two renamed games share this name".into()),
+            (
+                at("A [a3] (swapping).png"),
+                "two renamed games share this name".into(),
+            ),
+            (at("Clash.png"), "B [a].nes shares the name".into()),
+            (at("Failed.png"), "it could not be renamed".into()),
         ],
         planned: false,
         identities: Vec::new(),
@@ -1930,10 +1937,13 @@ fn a_repair_leaves_a_shared_name_picture_alone_and_keeps_the_one_wanting_its_pla
     let latest = events_of(&journal, &id).pop().unwrap();
     assert_eq!(
         latest.skipped,
-        vec![(
-            at("A [a].png"),
-            "its name is also the name of a game that was not renamed".to_string()
-        )]
+        vec![
+            (
+                at("A [a].png"),
+                "its name is also the name of a game that was not renamed".to_string()
+            ),
+            (at("Failed.png"), "it could not be renamed".to_string()),
+        ]
     );
 
     let report = undo(&journal, "shared-left").unwrap();

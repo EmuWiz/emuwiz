@@ -104,6 +104,13 @@ fn followed(journal_dir: &Path, id: &str) -> Option<PlaylistEvent> {
     })
 }
 
+/// The follow's own words for a name another file or game held.
+fn a_name_clash(said: &str) -> bool {
+    said == "two renamed games share this name"
+        || said.ends_with(" shares the name")
+        || said.contains(" already exists and was kept")
+}
+
 /// The follow left pictures of this step behind and the repair has dealt with
 /// some of them: History gets a later entry, which is what the follow goes by,
 /// naming only those still there that the repair did not take, with why. The
@@ -120,9 +127,12 @@ fn leftovers_repaired(journal_dir: &Path, id: &str, plan: &RepairPlan) -> Result
         .skipped
         .iter()
         .filter(|(file, _)| there(file) && !taken.contains(file))
-        .filter_map(|(file, _)| match why.get(file) {
+        .filter_map(|(file, said)| match why.get(file) {
             Some(why) => Some((file.clone(), (*why).clone())),
-            None => under_temporary_name(file).then(|| (file.clone(), LEFT_UNKNOWN.into())),
+            None if under_temporary_name(file) => Some((file.clone(), LEFT_UNKNOWN.into())),
+            // A name the repair has no quarrel with: the follow's clash over
+            // it is over. Anything else it said still stands.
+            None => (!a_name_clash(said)).then(|| (file.clone(), said.clone())),
         })
         .collect();
     if remaining == left.skipped {
