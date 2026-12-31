@@ -16,7 +16,6 @@ use archivefs_core::dat::rom_organisation::playlist_follow as follow;
 use eframe::egui;
 
 use super::{RuleState, waiting_status};
-use crate::ui::page_kit;
 
 #[derive(Default)]
 pub(super) struct PermissionCheck {

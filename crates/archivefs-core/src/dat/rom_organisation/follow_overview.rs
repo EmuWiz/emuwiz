@@ -254,7 +254,6 @@ pub fn read_left(journal_dir: &Path) -> Vec<LeftInSystem> {
             repaired.insert(id.to_owned());
         }
     }
-    let waiting = super::playlist_follow::pending_follow_ids(journal_dir);
     let _records = DisplayRead::records_only();
     for id in &repaired {
         let root = journal_path(journal_dir, id)
@@ -262,12 +261,10 @@ pub fn read_left(journal_dir: &Path) -> Vec<LeftInSystem> {
             .map(|facts| facts.root.clone())
             .unwrap_or_default();
         if let Some(step) = left_of_step(journal_dir, id) {
-            // A repair ends its rename's mark even when a file failed. Where
-            // the mark is still there, the rename is told as not finished.
-            if !waiting.contains(id) {
-                for (file, why) in step.other {
-                    left.insert(file, (Err(why), root.clone()));
-                }
+            // Told whether or not the rename still has a mark: a mark names
+            // one file, and a failure is never told by nothing at all.
+            for (file, why) in step.other {
+                left.insert(file, (Err(why), root.clone()));
             }
             for (file, why) in step.left {
                 left.entry(file).or_insert((Ok(why), root.clone()));
@@ -459,10 +456,10 @@ mod tests {
         assert_eq!(names, ["here.png", "unknown.png"]);
     }
 
-    /// A repair ends the mark of its rename. A file it could not deal with is
-    /// still told, apart from those left on purpose.
+    /// A file a repair could not deal with is told apart from those left on
+    /// purpose, with the rename's mark and without it.
     #[test]
-    fn a_failure_is_told_when_nothing_waits_any_more() {
+    fn a_failure_is_told_with_and_without_a_mark() {
         use super::super::playlist_follow as follow;
         let dir = tempfile::tempdir().unwrap();
         let (journals, covers) = (dir.path().join("journals"), dir.path().join("covers"));
@@ -492,6 +489,10 @@ mod tests {
         std::fs::write(settled, "{}").unwrap();
         assert_eq!(read(&journals), Overview::default());
         let found = read_left(&journals);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        mark_follow_pending(&journals, "1-1");
+        assert_eq!(read(&journals).waiting.len(), 1);
+        assert_eq!(read_left(&journals), found);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].left, BTreeMap::from([(shared, Left::SharedName)]));
         assert_eq!(
