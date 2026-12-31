@@ -1188,6 +1188,12 @@ impl RuleState {
             Some("an Undo of a rename")
         } else if self.rechecking.is_some() || self.check_games.busy() {
             Some(super::rename_scope::CHECKING)
+        } else if self.resume.busy() {
+            Some("a rename that was interrupted")
+        } else if self.titles.busy() {
+            Some("library titles")
+        } else if self.permissions.busy() {
+            Some("finishing earlier renames")
         } else if self.busy() {
             Some(super::rename_scope::PREPARING)
         } else {

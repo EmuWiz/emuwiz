@@ -1,6 +1,6 @@
 //! "Old records with nothing on them" in Clean Up Library: what can be
-//! retired in one batch, by folder, and what stays and why. It is part of
-//! Clean Up Everything, which asks before anything happens.
+//! retired in one batch, by folder, and what stays and why. Nothing
+//! is ticked beforehand, and the window asks once more before it happens.
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -8,16 +8,6 @@ use std::path::PathBuf;
 use archivefs_core::library_cleanup::empty_records::{EmptyGroup, EmptyRecords, NotJudged};
 use archivefs_core::storage_state::StorageState;
 use eframe::egui;
-
-/// The folders ticked beforehand: those whose drive is known to be there.
-pub(super) fn ticked_first(offer: &EmptyRecords) -> BTreeSet<PathBuf> {
-    offer
-        .groups
-        .iter()
-        .filter(|group| group.drive_known)
-        .map(|group| group.folder.clone())
-        .collect()
-}
 
 /// What one folder's tick says.
 fn group_line(group: &EmptyGroup) -> String {
@@ -72,7 +62,7 @@ fn staying(offer: &EmptyRecords) -> Vec<String> {
     [
         (
             offer.only_trace,
-            "no game here has that name, so the old record is the only trace of it",
+            "no game here has that name, so the old entry is the only trace of it",
         ),
         (
             offer.other_size,
@@ -103,10 +93,10 @@ pub(super) fn card(ui: &mut egui::Ui, offer: &EmptyRecords, chosen: &mut BTreeSe
         return;
     }
     egui::Frame::group(ui.style()).show(ui, |ui| {
-        ui.strong("Old records with nothing on them");
+        ui.strong("Old entries with nothing on them");
         ui.label(
             "Their files were already gone, and nothing proves where the games went. They hold no identity, \
-             details, saves, collection or choice of yours. Clean Up Everything removes the ticked records, never a game file.",
+             details, saves, collection or choice of yours. Tick a folder to remove its old entries from EmuWiz's list. No game file is removed.",
         );
         for group in &offer.groups {
             let mut ticked = chosen.contains(&group.folder);
@@ -147,14 +137,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_folder_on_an_unrecorded_drive_is_not_ticked_and_every_count_is_said() {
+    fn every_count_that_stays_is_said() {
         let offer = EmptyRecords {
             only_trace: 3,
             other_size: 2,
             not_shown: 1,
             ..EmptyRecords::default()
         };
-        assert!(ticked_first(&offer).is_empty());
         let stay = staying(&offer);
         let counts: Vec<_> = stay.iter().map(|line| &line[..6]).collect();
         assert_eq!(counts, ["3 stay", "2 stay", "1 stay"]);
@@ -179,7 +168,6 @@ mod tests {
             not_judged: vec![away.clone(), slow],
             ..EmptyRecords::default()
         };
-        assert!(ticked_first(&offer).is_empty());
         assert_eq!(offer.count_in(&BTreeSet::from([away.folder])), 0);
     }
 }

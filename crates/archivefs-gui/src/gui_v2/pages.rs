@@ -944,7 +944,6 @@ impl App {
         self.share_copy_evidence();
         if let Some(kind) = super::cleanup_duplicates_ui::take_wanted(context) {
             super::library_cleanup_ui::close();
-            super::cleanup_folders_ui::close();
             self.duplicate_review.kind = Some(kind);
             self.go(Route::Section(Section::Duplicates));
         }
@@ -953,6 +952,9 @@ impl App {
         }
         if super::cleanup_folders_ui::show(context) {
             self.load(false);
+        }
+        if super::cleanup_folders_ui::take_to_games() {
+            self.go(Route::BrowsePlay);
         }
         self.text_was_focused = context.text_edit_focused();
     }

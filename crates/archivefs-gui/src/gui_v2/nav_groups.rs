@@ -325,7 +325,7 @@ pub(super) const ENTRIES: &[NavEntry] = &[
     },
     NavEntry {
         id: "library-cleanup",
-        label: "Library Cleanup",
+        label: "Clean Up Library",
         purpose: "Clean up moved, missing and old library entries and empty folders, with Undo.",
         group: NavGroup::ManageMaintain,
         icon: NavIcon::Refresh,

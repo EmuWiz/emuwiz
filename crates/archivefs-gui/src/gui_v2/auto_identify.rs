@@ -1996,6 +1996,7 @@ impl super::App {
     /// is not a person's action and is not part of it.
     fn person_is_working(&self) -> bool {
         self.person_is_working_with(self.rename_rule.busy_with_other_work())
+            || super::library_cleanup_ui::working()
     }
 
     /// Work of a person that SAVES to the library, which a count under way
@@ -2004,6 +2005,7 @@ impl super::App {
     /// at every preview).
     fn person_is_saving(&self) -> bool {
         self.person_is_working_with(self.rename_rule.busy_saving())
+            || super::library_cleanup_ui::changing()
     }
 
     fn person_is_working_with(&self, rename_rule_busy: bool) -> bool {
@@ -2016,7 +2018,6 @@ impl super::App {
             || self.repair_job.is_some()
             || self.undo_job.is_some()
             || self.canonical_organisation_job.is_some()
-            || super::library_cleanup_ui::working()
     }
 
     /// Called every frame from the application's poll, whatever page shows.
@@ -2127,7 +2128,7 @@ impl super::App {
                     || self.load_job.is_some()
                     || self.person_is_working()),
         );
-        let what = self.other_change_reason();
+        let what = self.change_to_wait_for();
         self.auto_identify.note_other_work(what);
         let frame = Frame {
             ready: self.loaded && self.preferences_restored,

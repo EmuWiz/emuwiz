@@ -5816,6 +5816,15 @@ fn activity_and_the_status_bar_name_the_same_unlisted_work() {
     let _counting = app.auto_identify.pretend_counting_for_test();
     assert_eq!(app.unlisted_work(), ["Counting your collection…"]);
     assert_eq!(app.running_work_count(), 1);
+    // A clean-up is named, and first: it is what the person waits for (owner,
+    // r11: the bar named only a rename preview meanwhile).
+    super::cleanup_folders_ui::pretend_cleaning_for_test();
+    assert_eq!(
+        app.unlisted_work(),
+        ["Cleaning up your library", "Counting your collection…"]
+    );
+    assert_eq!(app.change_to_wait_for(), Some("a library clean-up"));
+    super::cleanup_folders_ui::reset();
     let strings = text(&pump_imagery(&context, &mut app, [1280.0, 720.0]));
     assert!(
         strings
