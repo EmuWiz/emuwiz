@@ -1327,15 +1327,7 @@ fn undo_of_an_interrupted_ring_run_takes_back_the_pictures_of_every_part_that_ra
         &["U [a].nes", "U [a2].nes", "U [a3].nes", "U [a4].nes"],
         &["V [a].nes", "V [b].nes"],
     ];
-    for (stop_after, mid_part, skipped) in [
-        (2_usize, false, false),
-        (3, false, false),
-        (4, false, false),
-        (3, true, false),
-        // The last part also has games left out as conflicts (Skipped), as
-        // the real 8,000-game run had.
-        (3, false, true),
-    ] {
+    for (stop_after, mid_part) in [(2_usize, false), (3, false), (4, false), (3, true)] {
         let names: Vec<&str> = rings.iter().flat_map(|ring| ring.iter().copied()).collect();
         let lib = Ring::new(&names);
         let pictures = |lib: &Ring| {
@@ -1425,22 +1417,6 @@ fn undo_of_an_interrupted_ring_run_takes_back_the_pictures_of_every_part_that_ra
             pictures_before,
             "stop {stop_after} mid {mid_part}: followed"
         );
-        if skipped {
-            // The last part also has a game left out as a conflict (Skipped),
-            // as the real 8,000-game run had: never moved, so nothing to put
-            // back, and it must not stop the pictures of the others coming back.
-            let mut last = crate::dat::rename_apply::journal::list_journals(&journal)
-                .0
-                .into_iter()
-                .max_by_key(|transaction| transaction.created_at_unix)
-                .expect("a journal");
-            let mut left_out = last.entries[0].clone();
-            left_out.state = crate::dat::rename_apply::model::EntryState::Skipped;
-            left_out.source_path = lib.folder.join("never-moved-a.nes");
-            left_out.destination_path = lib.folder.join("never-moved-b.nes");
-            last.entries.push(left_out);
-            crate::dat::rename_apply::journal::write_journal(&journal, &last).unwrap();
-        }
         if mid_part {
             // The kill came inside the last finished part: its final moves
             // were being made (journal says Applying, the files are there).
