@@ -1922,6 +1922,8 @@ fn a_repair_leaves_a_shared_name_picture_alone_and_keeps_the_one_wanting_its_pla
     std::fs::write(at("A [a3] (swapping).png"), "third game's").unwrap();
     std::fs::write(at("Clash.png"), "since put right").unwrap();
     std::fs::write(at("Failed.png"), "never moved").unwrap();
+    // The third game's ordinary name holds the same picture already.
+    std::fs::write(at("A [a3].png"), "the unrenamed game's").unwrap();
     // There since before the rename.
     std::fs::File::options()
         .write(true)
@@ -1964,6 +1966,7 @@ fn a_repair_leaves_a_shared_name_picture_alone_and_keeps_the_one_wanting_its_pla
             ),
             (at("Clash.png"), "B [a].nes shares the name".into()),
             (at("Failed.png"), "it could not be renamed".into()),
+            (at("A [a2].png"), "two renamed games share this name".into()),
         ],
         planned: false,
         identities: Vec::new(),
@@ -1979,6 +1982,13 @@ fn a_repair_leaves_a_shared_name_picture_alone_and_keeps_the_one_wanting_its_pla
     );
     let report = repair(&journal, "shared-left", &Approved::none()).unwrap();
     assert!(report.failed.is_empty(), "{report:?}");
+    assert_eq!(report.same_size_there, 1, "{report:?}");
+    let note = record_folder(&journal).join(format!("{id}.untouched"));
+    assert!(
+        std::fs::read_to_string(&note)
+            .unwrap()
+            .contains("same-size")
+    );
     assert_eq!(read("A [a].png").as_deref(), Some("first game's"));
     assert_eq!(read("A [a2].png").as_deref(), Some("the unrenamed game's"));
     assert_eq!(read("A [a2] (alternative).png"), None);
@@ -2010,6 +2020,11 @@ fn a_repair_leaves_a_shared_name_picture_alone_and_keeps_the_one_wanting_its_pla
     assert_eq!(read("A [a] (alternative).png"), None);
     // It had no waiting mark before the repair and has none after Undo.
     assert!(pending_follow_ids(&journal).is_empty());
+    assert!(!note.exists());
+    assert_eq!(
+        events_of(&journal, &id).pop().unwrap().skipped,
+        left_by_follow.skipped
+    );
 }
 
 /// A repair never settles away a file that failed for a reason of its own: its

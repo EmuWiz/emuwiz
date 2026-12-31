@@ -8,6 +8,7 @@ use super::super::playlist_follow::{
 };
 use super::{LEFT_UNKNOWN, RepairPlan, StepKind, there, under_temporary_name};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
@@ -43,7 +44,9 @@ fn of_the_rename(journal_dir: &Path, operation: &str) -> Vec<String> {
 /// made durable first, and only then is the mark removed. Marks waiting for a
 /// list, or for anything else, stay. A rename with a file that failed for a
 /// reason of its own keeps (or gets) a mark that names it.
-pub(super) fn settle(journal_dir: &Path, plan: &RepairPlan) -> Result<usize, String> {
+/// Returns the files History no longer shows as waiting though the repair left
+/// them where they are.
+pub(super) fn settle(journal_dir: &Path, plan: &RepairPlan) -> Result<BTreeSet<PathBuf>, String> {
     let mut record = Settled {
         repair_operation: plan.operation.clone(),
         conflicts: plan.conflicts.clone(),
@@ -62,9 +65,9 @@ pub(super) fn settle(journal_dir: &Path, plan: &RepairPlan) -> Result<usize, Str
         }
     }
     let fail = |error: std::io::Error| format!("The repair could not be recorded: {error}");
-    let mut settled = 0;
+    let mut dropped = BTreeSet::new();
     for id in of_the_rename(journal_dir, &plan.operation) {
-        leftovers_repaired(journal_dir, &id, plan)?;
+        dropped.extend(leftovers_repaired(journal_dir, &id, plan)?);
         let waits_for_a_picture = note_of(journal_dir, &id)
             .is_some_and(|note| matches!(note.why, Waiting::Artwork(_) | Waiting::Failed { .. }));
         let failed = followed(journal_dir, &id).and_then(|event| {
@@ -105,9 +108,8 @@ pub(super) fn settle(journal_dir: &Path, plan: &RepairPlan) -> Result<usize, Str
             Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(fail(error)),
             _ => {}
         }
-        settled += 1;
     }
-    Ok(settled)
+    Ok(dropped)
 }
 
 /// After the repair was undone: its renames wait again.
@@ -115,6 +117,12 @@ pub(super) fn unsettle(journal_dir: &Path, operation: &str) -> Result<(), String
     for id in of_the_rename(journal_dir, operation) {
         // The mark as it was is put back last, over the plain one.
         leftovers_wait_again(journal_dir, &id)?;
+        match std::fs::remove_file(file(journal_dir, &id, "untouched")) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("The repair's note could not be cleared: {error}"));
+            }
+            _ => {}
+        }
         wait_again(journal_dir, &id)?;
     }
     Ok(())
@@ -131,12 +139,15 @@ fn followed(journal_dir: &Path, id: &str) -> Option<PlaylistEvent> {
 /// some of them: History gets a later entry, which is what the follow goes by,
 /// naming only those still there that the repair did not take, with why. The
 /// first entry replaced is kept for the repair's Undo.
-fn leftovers_repaired(journal_dir: &Path, id: &str, plan: &RepairPlan) -> Result<(), String> {
+fn leftovers_repaired(
+    journal_dir: &Path,
+    id: &str,
+    plan: &RepairPlan,
+) -> Result<Vec<PathBuf>, String> {
     let Some(left) = followed(journal_dir, id).filter(|event| !event.skipped.is_empty()) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
-    let taken: std::collections::BTreeSet<&PathBuf> =
-        plan.steps.iter().map(|step| &step.from).collect();
+    let taken: BTreeSet<&PathBuf> = plan.steps.iter().map(|step| &step.from).collect();
     let why: std::collections::BTreeMap<&PathBuf, &String> =
         plan.left.iter().map(|(file, why)| (file, why)).collect();
     let remaining: Vec<(PathBuf, String)> = left
@@ -152,7 +163,29 @@ fn leftovers_repaired(journal_dir: &Path, id: &str, plan: &RepairPlan) -> Result
         })
         .collect();
     if remaining == left.skipped {
-        return Ok(());
+        return Ok(Vec::new());
+    }
+    let still: BTreeSet<&PathBuf> = remaining.iter().map(|(file, _)| file).collect();
+    let dropped: Vec<PathBuf> = left
+        .skipped
+        .iter()
+        .map(|(file, _)| file)
+        .filter(|file| there(file) && !taken.contains(file) && !still.contains(file))
+        .cloned()
+        .collect();
+    let same_size: BTreeSet<&PathBuf> = plan.same_size_there.iter().collect();
+    let untouched = dropped
+        .iter()
+        .filter(|file| same_size.contains(file))
+        .count();
+    if untouched > 0 {
+        // Beside the record, as a number with its reason.
+        let note = serde_json::json!({
+            "files": untouched,
+            "why": "not touched: a same-size picture is already at the wanted name",
+        });
+        std::fs::write(file(journal_dir, id, "untouched"), note.to_string())
+            .map_err(|error| format!("The repair could not be recorded: {error}"))?;
     }
     let kept = file(journal_dir, id, "repaired");
     if !kept.exists() {
@@ -174,7 +207,8 @@ fn leftovers_repaired(journal_dir: &Path, id: &str, plan: &RepairPlan) -> Result
         skipped: remaining,
         ..left
     };
-    append_event(&record_folder(journal_dir), id, &cleared)
+    append_event(&record_folder(journal_dir), id, &cleared)?;
+    Ok(dropped)
 }
 
 /// The repair was undone: what had been left is left again, and waits.

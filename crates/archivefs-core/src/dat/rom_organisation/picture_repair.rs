@@ -60,6 +60,10 @@ pub struct RepairPlan {
     /// History, never recorded as dealt with.
     #[serde(default)]
     pub left: Vec<(PathBuf, String)>,
+    /// Pictures at ordinary names the plan does not touch because a picture of
+    /// the same size is already at the name they would have.
+    #[serde(default)]
+    pub same_size_there: Vec<PathBuf>,
     /// Every step was made: a later repair plans afresh.
     #[serde(default)]
     pub finished: bool,
@@ -244,6 +248,7 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
         }
     }
     plan.left = left_by(listing, &plan);
+    plan.same_size_there = same_size_there(listing, &plan);
     plan.alternatives.clone_from(&listing.alternatives);
     plan.conflicts.sort();
     plan.conflicts.dedup();
@@ -289,6 +294,23 @@ fn left_by(listing: &PictureListing, plan: &RepairPlan) -> Vec<(PathBuf, String)
             .or_insert_with(|| reason.to_string());
     }
     left.into_iter().collect()
+}
+
+fn same_size_there(listing: &PictureListing, plan: &RepairPlan) -> Vec<PathBuf> {
+    let not: BTreeSet<&PathBuf> = plan
+        .steps
+        .iter()
+        .map(|step| &step.from)
+        .chain(plan.left.iter().map(|(from, _)| from))
+        .collect();
+    let there: BTreeSet<&PathBuf> = listing
+        .lines
+        .iter()
+        .filter(|line| line.action == Action::Reuse)
+        .map(|line| &line.from)
+        .filter(|from| !not.contains(from) && !under_temporary_name(from))
+        .collect();
+    there.into_iter().cloned().collect()
 }
 
 fn saved_at(journal_dir: &Path, operation: &str) -> Result<PathBuf, String> {
@@ -415,6 +437,11 @@ pub struct RepairReport {
     /// Files the preview took as the same by their size that are not; both
     /// were kept.
     pub differed: usize,
+    /// Of the pictures History had as skipped and no longer shows as waiting:
+    /// those not touched because a same-size picture is at the wanted name,
+    /// and the others, which needed nothing.
+    pub same_size_there: usize,
+    pub needed_nothing: usize,
 }
 
 fn carry_out(plan: &RepairPlan) -> RepairReport {
@@ -549,11 +576,14 @@ pub fn repair(
         });
     }
     save(journal_dir, &plan)?;
-    let report = carry_out(&plan);
+    let mut report = carry_out(&plan);
     if report.failed.is_empty() {
         // Settled first: cut short here, the next run resumes this repair and
         // settles again.
-        settle::settle(journal_dir, &plan)?;
+        let dropped = settle::settle(journal_dir, &plan)?;
+        let there: BTreeSet<&PathBuf> = plan.same_size_there.iter().collect();
+        report.same_size_there = dropped.iter().filter(|file| there.contains(file)).count();
+        report.needed_nothing = dropped.len() - report.same_size_there;
         plan.finished = true;
         save(journal_dir, &plan)?;
     }
