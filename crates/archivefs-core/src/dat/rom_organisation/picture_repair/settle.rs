@@ -2,7 +2,9 @@
 
 use super::super::follow_settled::file;
 use super::super::follow_waiting::{Waiting, note_of};
-use super::super::playlist_follow::{mark_follow_pending, record_folder};
+use super::super::playlist_follow::{
+    FollowKind, PlaylistEvent, Target, append_event, events_of, mark_follow_pending, record_folder,
+};
 use super::{RepairPlan, StepKind};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -60,6 +62,7 @@ pub(super) fn settle(journal_dir: &Path, plan: &RepairPlan) -> Result<usize, Str
     let fail = |error: std::io::Error| format!("The repair could not be recorded: {error}");
     let mut settled = 0;
     for id in of_the_rename(journal_dir, &plan.operation) {
+        leftovers_repaired(journal_dir, &id)?;
         let waits_for_a_picture =
             note_of(journal_dir, &id).is_some_and(|note| matches!(note.why, Waiting::Artwork(_)));
         if !waits_for_a_picture {
@@ -89,8 +92,61 @@ pub(super) fn settle(journal_dir: &Path, plan: &RepairPlan) -> Result<usize, Str
 pub(super) fn unsettle(journal_dir: &Path, operation: &str) -> Result<(), String> {
     for id in of_the_rename(journal_dir, operation) {
         wait_again(journal_dir, &id)?;
+        leftovers_wait_again(journal_dir, &id)?;
     }
     Ok(())
+}
+
+/// History's latest word on `id`'s pictures beside the games.
+fn followed(journal_dir: &Path, id: &str) -> Option<PlaylistEvent> {
+    events_of(journal_dir, id).into_iter().rev().find(|event| {
+        event.target == Target::RomMedia && event.kind == FollowKind::Follow && !event.planned
+    })
+}
+
+/// The follow left pictures of this step behind and the repair has now dealt
+/// with them: History gets a later entry with nothing left, which is what the
+/// follow goes by. The one it replaces is kept for the repair's Undo.
+fn leftovers_repaired(journal_dir: &Path, id: &str) -> Result<(), String> {
+    let Some(left) = followed(journal_dir, id).filter(|event| !event.skipped.is_empty()) else {
+        return Ok(());
+    };
+    let text = serde_json::to_vec(&left).map_err(|error| error.to_string())?;
+    std::fs::write(file(journal_dir, id, "repaired"), text)
+        .map_err(|error| format!("The repair could not be recorded: {error}"))?;
+    let cleared = PlaylistEvent {
+        at_unix: crate::dat::sources::now_unix(),
+        items: 0,
+        rewritten: Vec::new(),
+        identities: Vec::new(),
+        moved_entries: Vec::new(),
+        skipped: Vec::new(),
+        ..left
+    };
+    append_event(&record_folder(journal_dir), id, &cleared)
+}
+
+/// The repair was undone: what had been left is left again, and waits.
+fn leftovers_wait_again(journal_dir: &Path, id: &str) -> Result<(), String> {
+    let kept = file(journal_dir, id, "repaired");
+    let fail = |error: std::io::Error| format!("The warning could not be put back: {error}");
+    let left: PlaylistEvent = match std::fs::read(&kept) {
+        Ok(text) => serde_json::from_slice(&text).map_err(|error| error.to_string())?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(fail(error)),
+    };
+    // Only what it skipped is said again: its moves were recorded already.
+    let again = PlaylistEvent {
+        at_unix: crate::dat::sources::now_unix(),
+        items: 0,
+        rewritten: Vec::new(),
+        identities: Vec::new(),
+        moved_entries: Vec::new(),
+        ..left
+    };
+    append_event(&record_folder(journal_dir), id, &again)?;
+    mark_follow_pending(journal_dir, id);
+    std::fs::remove_file(kept).map_err(fail)
 }
 
 /// Puts `id`'s mark back as it was, reason and all, then drops the record.
@@ -132,5 +188,48 @@ mod tests {
         let mark = std::fs::read_to_string(file(dir.path(), "1-1", "pending")).unwrap();
         assert_eq!(mark, "the reason it waited");
         assert!(!file(dir.path(), "1-1", "settled").exists());
+    }
+}
+
+#[cfg(test)]
+mod leftover_tests {
+    use super::*;
+
+    #[test]
+    fn a_repair_answers_for_what_the_follow_left_and_its_undo_says_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = dir.path().join("journal");
+        let event = PlaylistEvent {
+            target: Target::RomMedia,
+            kind: FollowKind::Follow,
+            at_unix: 1,
+            moves: vec![("/g/a.tap".into(), "/g/b.tap".into())],
+            retroarch_running: false,
+            items: 1,
+            rewritten: vec![("/g/covers/a.png".into(), "/g/covers/b.png".into())],
+            skipped: vec![("/g/manuals/a.pdf".into(), "shared".into())],
+            planned: false,
+            identities: vec![(1, 2, 3)],
+            moved_entries: Vec::new(),
+            romm: Vec::new(),
+            tag_steps: Vec::new(),
+        };
+        append_event(&record_folder(&journal), "one", &event).unwrap();
+
+        leftovers_repaired(&journal, "one").unwrap();
+        let latest = followed(&journal, "one").unwrap();
+        assert!(latest.skipped.is_empty() && latest.rewritten.is_empty());
+        assert_eq!(latest.moves, event.moves);
+        // Again changes nothing: there is nothing left to answer for.
+        let entries = events_of(&journal, "one").len();
+        leftovers_repaired(&journal, "one").unwrap();
+        assert_eq!(events_of(&journal, "one").len(), entries);
+
+        leftovers_wait_again(&journal, "one").unwrap();
+        let latest = followed(&journal, "one").unwrap();
+        assert_eq!(latest.skipped, event.skipped);
+        assert!(latest.rewritten.is_empty(), "its moves are recorded once");
+        assert!(file(&journal, "one", "pending").is_file());
+        assert!(!file(&journal, "one", "repaired").exists());
     }
 }
