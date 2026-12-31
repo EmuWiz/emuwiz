@@ -1073,8 +1073,77 @@ pub enum Settled {
 /// group's Undo. A step caught in the middle is the ordinary recovery's to
 /// settle first, so the ring waits for it.
 pub fn settle_unfinished(journal_dir: &Path) -> Vec<Settled> {
-    settle(journal_dir, true)
+    // Called every 20 seconds: rings that could not be settled last time are
+    // not worked out again (every journal read, each folder resolved) while
+    // nothing they depend on changed: the journals, the notes and the
+    // mounted drives. A slow backstop tries again anyway.
+    let stamp = WaitStamp::now(journal_dir);
+    {
+        let waited = WAITED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((kept, at, outcome)) = waited.as_ref()
+            && *kept == stamp
+            && at.elapsed() < WAIT_BACKSTOP
+        {
+            return outcome.clone();
+        }
+    }
+    let outcome = settle(journal_dir, true);
+    let only_waiting = !outcome.is_empty()
+        && outcome
+            .iter()
+            .all(|settled| matches!(settled, Settled::Waiting(..)));
+    *WAITED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = only_waiting.then(|| {
+        (
+            WaitStamp::now(journal_dir),
+            std::time::Instant::now(),
+            outcome.clone(),
+        )
+    });
+    outcome
 }
+
+/// How long rings left waiting go without a new try while nothing changed.
+const WAIT_BACKSTOP: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// What rings left waiting depend on: the journal and note folders (any
+/// journal or note written, renamed or removed moves their time or count)
+/// and the mount table (a drive that comes back).
+#[derive(Clone, PartialEq, Eq)]
+struct WaitStamp {
+    journal_dir: PathBuf,
+    journals: (Option<std::time::SystemTime>, usize),
+    notes: (Option<std::time::SystemTime>, usize),
+    mounts: Option<u64>,
+}
+
+impl WaitStamp {
+    fn now(journal_dir: &Path) -> Self {
+        let folder = |dir: &Path| {
+            (
+                std::fs::metadata(dir).and_then(|m| m.modified()).ok(),
+                std::fs::read_dir(dir).map_or(0, Iterator::count),
+            )
+        };
+        Self {
+            journal_dir: journal_dir.to_path_buf(),
+            journals: folder(journal_dir),
+            notes: folder(&note_folder(journal_dir)),
+            mounts: std::fs::read("/proc/self/mountinfo").ok().map(|table| {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                table.hash(&mut hasher);
+                hasher.finish()
+            }),
+        }
+    }
+}
+
+type Waited = Option<(WaitStamp, std::time::Instant, Vec<Settled>)>;
+static WAITED: std::sync::Mutex<Waited> = std::sync::Mutex::new(None);
 
 /// [`settle_unfinished`]; `respect_owner` leaves alone a swap whose program
 /// is still running (it holds the lock of its group).
@@ -1085,6 +1154,8 @@ fn settle(journal_dir: &Path, respect_owner: bool) -> Vec<Settled> {
     };
     let mut notes: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
     notes.sort();
+    // Read once for every note, again only after an Undo below wrote.
+    let mut listed: Option<(Vec<_>, Vec<_>)> = None;
     for path in notes {
         if path.extension().is_none_or(|extension| extension != "json") {
             continue;
@@ -1104,7 +1175,8 @@ fn settle(journal_dir: &Path, respect_owner: bool) -> Vec<Settled> {
         } else {
             None
         };
-        let (journals, unreadable) = crate::dat::rename_apply::journal::list_journals(journal_dir);
+        let (journals, unreadable) = listed
+            .get_or_insert_with(|| crate::dat::rename_apply::journal::list_journals(journal_dir));
         if !unreadable.is_empty() {
             // What the group did cannot be told: nothing is concluded.
             out.push(Settled::Waiting(
@@ -1142,7 +1214,9 @@ fn settle(journal_dir: &Path, respect_owner: bool) -> Vec<Settled> {
             out.push(Settled::Finished(note.group));
         } else {
             let id = parts[0].transaction_id.clone();
-            match undo_rename_group(journal_dir, &id, &AtomicBool::new(false)) {
+            let undone = undo_rename_group(journal_dir, &id, &AtomicBool::new(false));
+            listed = None;
+            match undone {
                 Ok(_) => {
                     remove_note(journal_dir, &note.group);
                     out.push(Settled::PutBack(note.group));
