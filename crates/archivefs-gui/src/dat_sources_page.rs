@@ -18250,6 +18250,10 @@ impl ArchiveFsApp {
             let ui_state = &mut self.sources_ui.dat_sources_ui;
             match part {
                 front::DatPagePart::All => show_dat_sources_page(ui, &view, ui_state),
+                front::DatPagePart::Systems => {
+                    your_systems::show(ui, &view, ui_state);
+                    None
+                }
                 front::DatPagePart::Front => front::show(ui, &view, ui_state),
                 front::DatPagePart::List => front::show_list(ui, &view, ui_state),
                 front::DatPagePart::System => front::show_system(ui, &view, ui_state),

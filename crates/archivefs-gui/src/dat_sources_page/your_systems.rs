@@ -239,9 +239,6 @@ impl Filter {
 
 pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut DatSourcesPageUi) {
     let rows = rows(&view.catalogue_coverage, view.system_parts.as_deref());
-    if rows.is_empty() && !view.coverage_loading && !view.coverage_unreadable {
-        return;
-    }
     widgets::full_width_card(ui, |ui| {
         ui.label(egui::RichText::new("Your systems").size(18.0).strong());
         if view.coverage_unreadable {
@@ -255,6 +252,12 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut 
         } else if view.system_parts.is_none() {
             ui.weak("Your games are still being checked over; the figures follow.");
         }
+        if rows.is_empty() {
+            if !view.coverage_loading && !view.coverage_unreadable {
+                ui.weak("No systems yet. Add your games and they are listed here.");
+            }
+            return;
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label("Find a system");
             ui.text_edit_singleline(&mut ui_state.system_search);
@@ -266,7 +269,7 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut 
             .iter()
             .filter(|row| matches(row, &ui_state.system_search, ui_state.system_filter))
             .collect();
-        if shown.is_empty() && !rows.is_empty() {
+        if shown.is_empty() {
             ui.weak("No system matches.");
         }
         egui::ScrollArea::both()
