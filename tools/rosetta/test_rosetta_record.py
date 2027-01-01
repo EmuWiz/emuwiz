@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Checks of the research job record (rosetta_record.py). No model, no emulator, no network:  python3 -I tools/rosetta/test_rosetta_record.py"""
+import json, os, sys, tempfile, unittest
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rosetta_record as JR
+
+SHA = '1da4b3fc92a6572e70d748ebad346aeb291f89f3'
+
+class RecordTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.dir = self.tmp.name
+    def tearDown(self): self.tmp.cleanup()
+    def rec(self, objective=None): return JR.Record(self.dir, SHA, {'objective': objective, 'game': 'G.md'})
+    def on_disk(self, r): return json.load(open(r.path))
+
+    def test_the_key_is_the_agreed_formula(self):
+        import hashlib
+        self.assertEqual(JR.job_key(SHA.upper(), None), hashlib.sha256(f'{SHA}|hidden_content|{JR.ENGINE_VERSION}'.encode()).hexdigest())
+        self.assertEqual(JR.canonical({'kind': 'goal', 'goal_id': 'lives'}), 'goal:lives')
+        self.assertEqual(JR.canonical({'kind': 'question', 'text': 'Is There A Level Select?'}), 'question:is there a level select?')
+        self.assertEqual(JR.canonical({'kind': 'something new'}), 'hidden_content')
+        self.assertNotEqual(JR.job_key(SHA, None), JR.job_key(SHA, {'kind': 'goal', 'goal_id': 'lives'}))
+        self.assertNotEqual(JR.job_key(SHA, None), JR.job_key(SHA, None, engine='2'))
+
+    def test_a_record_is_written_where_the_page_looks_and_follows_the_states(self):
+        r = self.rec(); r.begin()
+        self.assertEqual(r.path, f'{self.dir}/jobs/{r.key}/job.json')
+        self.assertEqual(self.on_disk(r)['state'], 'queued')
+        r.set('waiting_for_resources'); r.set('running', lease='research-centre-1')
+        d = self.on_disk(r)
+        self.assertEqual((d['state'], d['lease'], d['job_key'], d['engine_version'], d['ended_at']), ('running', 'research-centre-1', r.key, JR.ENGINE_VERSION, None))
+        self.assertTrue(d['started_at'].endswith('Z'))
+        with self.assertRaises(AssertionError): r.set('finished somehow')
+
+    def test_findings_are_experimental_and_nothing_but_a_passed_check_verifies_one(self):
+        r = self.rec(); r.begin()
+        r.add_findings('research/run-1', [{'title': 'Level select', 'status': 'screen change reproduced (meaning needs a human look at the picture)'},
+                                          {'title': 'A lead', 'status': 'unverified lead'}])
+        r.add_findings('research/run-1', [{'title': 'Level select again', 'status': 'x'}])   # the same run again adds nothing twice
+        self.assertEqual([(f['id'], f['proof'], f['reproduced']) for f in r.doc['findings']],
+                         [('research/run-1#1', 'experimental', True), ('research/run-1#2', 'experimental', False)])
+        self.assertEqual(r.verify(lambda f: None), 0)
+        self.assertEqual(r.verify(lambda f: 'yes'), 0)
+        self.assertEqual(r.verify(lambda f: 1 / 0), 0)
+        self.assertTrue(all(f['proof'] == 'experimental' for f in r.doc['findings']))
+        self.assertEqual(r.verify(lambda f: f['id'].endswith('#1')), 1)
+        self.assertEqual([f['proof'] for f in r.doc['findings']], ['verified', 'experimental'])
+
+    def test_a_used_up_budget_with_nothing_verified_stops_and_is_not_tried_again(self):
+        r = self.rec(); r.begin(); r.add_findings('run', [{'title': 'A lead', 'status': 'unverified lead'}])
+        r.finish(seconds=12 * 60, minutes=12, verified=0)
+        d = self.on_disk(r)
+        self.assertEqual((d['state'], d['reason']), ('stopped', 'stopped: budget used, nothing verified'))
+        self.assertTrue(d['ended_at'])
+        again = self.rec()
+        self.assertIn('already investigated', again.blocked_by(again.earlier()))
+
+    def test_a_finished_look_is_kept_and_not_repeated_but_another_objective_is_a_new_job(self):
+        r = self.rec(); r.begin(); r.finish(seconds=100, minutes=12, verified=0)
+        self.assertEqual(self.on_disk(r)['state'], 'done')
+        self.assertIn('nothing found', self.rec().blocked_by(self.rec().earlier()))
+        other = self.rec({'kind': 'goal', 'goal_id': 'lives'})
+        self.assertIsNone(other.earlier()); self.assertIsNone(other.blocked_by(None))
+
+    def test_a_failed_stopped_or_cut_off_look_may_be_started_again_and_keeps_its_findings(self):
+        for state, reason in (('failed', 'A game is running.'), ('stopped', 'stopped by you'), ('running', '')):
+            r = self.rec(); r.begin(); r.add_findings('run', [{'title': 'Kept', 'status': 'unverified lead'}]); r.set(state, reason)
+            again = self.rec(); before = again.earlier()
+            self.assertIsNone(again.blocked_by(before), state)
+            again.begin(before)
+            self.assertEqual([f['title'] for f in self.on_disk(again)['findings']], ['Kept'])
+
+    def test_a_record_that_cannot_be_read_is_never_taken_for_no_record(self):
+        r = self.rec(); r.begin()
+        open(r.path, 'w').write('{not json')
+        self.assertEqual(self.rec().blocked_by(self.rec().earlier()), 'the earlier record cannot be read')
+        json.dump({'job_key': 'f' * 64, 'state': 'done'}, open(r.path, 'w'))
+        self.assertEqual(self.rec().earlier()['state'], 'unreadable')
+        os.remove(r.path); os.symlink('/etc/hostname', r.path)
+        self.assertEqual(self.rec().earlier()['state'], 'unreadable')
+
+    def test_verified_results_end_as_done_with_their_count(self):
+        r = self.rec(); r.begin(); r.add_findings('run', [{'title': 'a'}, {'title': 'b'}])
+        r.finish(seconds=12 * 60, minutes=12, verified=r.verify(lambda f: f['id'] == 'run#2'))
+        self.assertEqual((r.doc['state'], r.doc['reason']), ('done', '1 verified, 1 experimental'))
+
+    def test_only_this_computer_and_the_private_network_count_as_local(self):
+        for url in ('http://127.0.0.1:8080/v1', 'http://172.19.0.1:18140/v1', 'http://192.168.1.51:1234', 'http://localhost:11434/v1', 'http://nobara:8080', 'http://box.local/v1'):
+            self.assertTrue(JR.is_local(url), url)
+        for url in ('https://api.example.com/v1', 'http://8.8.8.8/v1', '', None, 'not a url', 'https://models.example.org'):
+            self.assertFalse(JR.is_local(url), url)
+
+class RunnerTest(unittest.TestCase):
+    """The job runner end to end, with stand-ins for the private research engine (not in this repository) and for the model."""
+    def setUp(self):
+        import types, hashlib, glob
+        self.tmp = tempfile.TemporaryDirectory(); root = self.root = self.tmp.name
+        os.makedirs(root + '/games'); os.makedirs(root + '/research')
+        with open(root + '/games/G.md', 'wb') as f: f.write(b'game')
+        self.sha = hashlib.sha1(b'game').hexdigest(); self.seconds = 60; self.found = []; self.ran = 0; test = self
+        rr = types.ModuleType('rosetta_research'); rr.DIR = root + '/research'; rr.os = os; rr.glob = glob
+        rr.STOP, rr.LOCK, rr.PIDF = (rr.DIR + '/' + n for n in ('STOP', 'lock', 'pid'))
+        class Stop(Exception): pass
+        rr.Stop = Stop; rr.now = lambda t: None; rr.mark = lambda job, **k: None; rr.published_md = lambda: {}; rr.slug = lambda s: s
+        lr = types.ModuleType('local_researcher'); lr.ROOT = root; lr.hashlib = hashlib; lr.stem = lambda f: os.path.splitext(os.path.basename(f))[0]
+        lr.set_provider = lambda p: None; lr.start_model = lambda: None
+        def investigate(fname, minutes, max_turns, known, system):
+            test.ran += 1; out = f'research/run-{test.ran}'; os.makedirs(f'{root}/{out}')
+            with open(f'{root}/{out}/recipes.json', 'w') as f: json.dump([dict(x, revision_sha1=test.sha, description='') for x in test.found], f)
+            return {'file': fname, 'out': out, 'seconds': test.seconds, 'findings': len(test.found), 'reproduced': 0, 'model': 'm'}
+        lr.investigate = investigate
+        pv = types.ModuleType('rosetta_providers'); self.prov = {'base_url': 'http://127.0.0.1:1/v1', 'minutes_per_game': 12, 'max_turns': 5, 'tools_ok': True}
+        pv.get = lambda name: self.prov; pv.redact = lambda e, p: str(e)
+        rs = types.ModuleType('rosetta_systems'); rs.PROFILES = {'megadrive': {'name': 'Mega Drive'}}
+        rs.profile = lambda s: {'games_dir': root + '/games', 'exts': ('.md',)}; rs.game_path = lambda d, g: g if os.path.isabs(g) else os.path.join(d, g)
+        self.stubs = {'rosetta_research': rr, 'local_researcher': lr, 'rosetta_providers': pv, 'rosetta_systems': rs}
+        self.kept = {n: sys.modules.get(n) for n in list(self.stubs) + ['rosetta_job']}
+        sys.modules.update(self.stubs); sys.modules.pop('rosetta_job', None)
+        os.environ['BB_CONTROLLER'] = root + '/no-controller'
+        import rosetta_job; self.job = rosetta_job
+
+    def tearDown(self):
+        for n, m in self.kept.items():
+            sys.modules.pop(n, None)
+            if m is not None: sys.modules[n] = m
+        os.environ.pop('BB_CONTROLLER', None); self.tmp.cleanup()
+
+    def run_job(self, **more):
+        import io, contextlib
+        path = self.root + '/job.json'
+        with open(path, 'w') as f: json.dump(dict({'system': 'megadrive', 'mode': 'independent', 'profiles': ['p'], 'games': ['G.md']}, **more), f)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out): self.job.main(path)
+        return [json.loads(l[6:]) for l in out.getvalue().splitlines() if l.startswith('EVENT ')]
+
+    def record(self, objective=None):
+        return json.load(open(f"{self.root}/research/jobs/{JR.job_key(self.sha, objective)}/job.json"))
+
+    def test_a_look_that_finds_leads_is_recorded_as_experimental_and_not_run_twice(self):
+        self.found = [{'title': 'Level select', 'status': 'screen change reproduced (meaning needs a human look at the picture)'}]
+        events = self.run_job()
+        d = self.record()
+        self.assertEqual((d['state'], d['findings'][0]['id'], d['findings'][0]['proof']), ('done', 'research/run-1#1', 'experimental'))
+        self.assertIn('nothing verified', d['reason'])
+        self.assertEqual([e['state'] for e in events if e['ev'] == 'record'], ['done'])
+        events = self.run_job()
+        self.assertEqual(self.ran, 1)
+        self.assertIn('already investigated', [e for e in events if e['ev'] == 'skipped'][0]['text'])
+        self.run_job(objective={'kind': 'goal', 'goal_id': 'lives', 'instruction': 'Find lives.'})   # another objective is another job
+        self.assertEqual(self.ran, 2)
+        self.assertEqual(self.record({'kind': 'goal', 'goal_id': 'lives'})['request']['objective']['goal_id'], 'lives')
+
+    def test_a_used_up_budget_stops_the_look_for_good(self):
+        self.seconds = 5 * 60
+        self.run_job(budget={'minutes_per_game': 5})
+        self.assertEqual((self.record()['state'], self.record()['reason']), ('stopped', JR.BUDGET_USED))
+        self.run_job(budget={'minutes_per_game': 5})
+        self.assertEqual(self.ran, 1)
+
+    def test_a_job_for_local_models_only_never_uses_an_outside_service(self):
+        self.prov['base_url'] = 'https://api.example.com/v1'
+        events = self.run_job()
+        self.assertEqual((self.ran, self.record()['state']), (0, 'failed'))
+        self.assertIn('local models only', [e for e in events if e['ev'] == 'error'][0]['text'])
+        self.run_job(budget={'local_only': False})   # switched off on purpose, and a failed look may be started again
+        self.assertEqual((self.ran, self.record()['state']), (1, 'done'))
+
+    def test_a_crash_in_the_engine_is_recorded_as_failed_with_its_reason(self):
+        def boom(*a, **k): raise RuntimeError('emulator did not start')
+        self.stubs['local_researcher'].investigate = boom
+        self.run_job()
+        self.assertEqual(self.record()['state'], 'failed'); self.assertIn('emulator did not start', self.record()['reason'])
+
+    def test_stop_is_recorded_as_stopped_by_you(self):
+        rr = self.stubs['rosetta_research']
+        def stop(*a, **k): raise rr.Stop()
+        self.stubs['local_researcher'].investigate = stop
+        events = self.run_job()
+        self.assertEqual((self.record()['state'], self.record()['reason']), ('stopped', 'stopped by you'))
+        self.assertIn('stopped', [e['ev'] for e in events])
+
+if __name__ == '__main__': unittest.main()
