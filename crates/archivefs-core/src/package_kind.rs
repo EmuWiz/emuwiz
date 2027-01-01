@@ -172,6 +172,22 @@ fn is_psp_first_block(block: &[u8]) -> bool {
         && matches!(content, Some(0x07 | 0x0E | 0x0F | 0x10))
 }
 
+/// Whether a row keeps the system it is listed under although other evidence
+/// names `other`: a package moves from one PlayStation to another by a
+/// person's choice only. The game in it may come from an older one.
+pub(crate) fn keeps_its_playstation(row: &Path, listed: &str, other: &str) -> bool {
+    let playstation = |name: &str| {
+        let id = crate::canonical_platform_for_alias(name).unwrap_or(name);
+        matches!(id, "PSX" | "PS2" | "PS3" | "PS4" | "PS5" | "PSP") || id == VITA
+    };
+    listed != other
+        && playstation(listed)
+        && playstation(other)
+        && row
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("pkg"))
+}
+
 /// The library's name for the PSP or the Vita, when the `.pkg` of a library
 /// row is for one of them by its own header: one small read. Reads the disk.
 pub(crate) fn psp_or_vita_package(row: &Path) -> Option<&'static str> {
@@ -513,7 +529,7 @@ mod tests {
     }
 
     #[test]
-    fn a_vita_package_in_a_ps3_folder_is_listed_as_vita_and_a_ps3_one_is_not() {
+    fn a_package_in_a_ps3_folder_stays_there_whatever_its_header_names() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         std::fs::create_dir(root.join("ps3")).unwrap();
@@ -522,7 +538,7 @@ mod tests {
                 "Vita.pkg",
                 0x15,
                 "UP0000-PCSE00001_00-MADEUPMADEUP0000",
-                VITA,
+                "PS3",
             ),
             (
                 "Three.pkg",
@@ -538,6 +554,24 @@ mod tests {
             let row = crate::Archive::from_path_in_root(&path, &root).unwrap();
             assert_eq!(row.identity.platform.as_deref(), Some(system), "{name}");
         }
+        // No folder names a system: then the package's own header does.
+        let path = root.join("Vita.pkg");
+        let mut bytes = pkg_of(0x15, "UP0000-PCSE00001_00-MADEUPMADEUP0000");
+        bytes.resize(9000, 0xAB);
+        std::fs::write(&path, bytes).unwrap();
+        let row = crate::Archive::from_path_in_root(&path, &root).unwrap();
+        assert_eq!(row.identity.platform.as_deref(), Some(VITA));
+    }
+
+    #[test]
+    fn only_a_package_between_two_playstations_keeps_its_system() {
+        let keeps =
+            |file: &str, listed, other| keeps_its_playstation(Path::new(file), listed, other);
+        assert!(keeps("/games/a.pkg", "PS3", "PSP"));
+        assert!(keeps("/games/a.PKG", "PS4", "PS2"));
+        assert!(!keeps("/games/a.pkg", "PS3", "PS3"));
+        assert!(!keeps("/games/a.iso", "PS3", "PSP"));
+        assert!(!keeps("/games/a.pkg", "Xbox", "PS3"));
     }
 
     #[test]

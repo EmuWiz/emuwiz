@@ -9133,7 +9133,7 @@ mod tests {
     /// A row listed as PS3 before this check existed is looked at again,
     /// though its file did not change.
     #[test]
-    fn a_psp_package_in_a_ps3_folder_is_listed_as_psp() {
+    fn a_psp_package_in_a_ps3_folder_stays_listed_as_ps3() {
         let library = FixtureDir::new("psp-package-below-ps3");
         let packages = library.0.join("ps3/packages");
         fs::create_dir_all(&packages).unwrap();
@@ -9155,7 +9155,7 @@ mod tests {
         assert_eq!(
             systems,
             [
-                ("ps3/packages/Made Up.pkg".to_string(), "PSP".to_string()),
+                ("ps3/packages/Made Up.pkg".to_string(), "PS3".to_string()),
                 ("ps3/packages/Of the PS3.pkg".into(), "PS3".into()),
             ]
         );

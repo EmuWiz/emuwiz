@@ -9,7 +9,7 @@
 //! again), or choosing the earlier system again when it replaced another
 //! choice of the person's. No game file is touched either way.
 
-use archivefs_core::{MANUAL_PLATFORM_SOURCE, ManualPlatformChoice};
+use archivefs_core::{MANUAL_PLATFORM_SOURCE, ManualPlatformChoice, PackagesPutBack};
 use eframe::egui::{self, RichText};
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -82,11 +82,38 @@ fn file_name(choice: &ManualPlatformChoice) -> String {
         .unwrap_or_else(|| choice.path.display().to_string())
 }
 
+/// Said once, when packages were put back.
+pub(super) fn put_back_note(packages: usize) -> String {
+    format!(
+        "{} put back under the system of {}: an earlier EmuWiz had filed {} by what is inside. No file was moved. History lists {}, with Undo.",
+        if packages == 1 {
+            "1 PlayStation package was".to_string()
+        } else {
+            format!("{packages} PlayStation packages were")
+        },
+        if packages == 1 {
+            "its folder"
+        } else {
+            "their folders"
+        },
+        if packages == 1 { "it" } else { "them" },
+        if packages == 1 { "it" } else { "them" },
+    )
+}
+
+/// What the library says of both lists.
+type Read = (Vec<ManualPlatformChoice>, Option<PackagesPutBack>);
+
 #[derive(Default)]
 pub(super) struct State {
     rows: Vec<ManualPlatformChoice>,
+    put_back: Option<PackagesPutBack>,
+    /// The Undo of the packages is being asked about, or runs.
+    put_back_asked: bool,
+    taking_back: Option<Receiver<Result<usize, String>>>,
+    taken_back: Option<String>,
     loaded: bool,
-    loading: Option<Receiver<Result<Vec<ManualPlatformChoice>, String>>>,
+    loading: Option<Receiver<Result<Read, String>>>,
     error: Option<String>,
     was_busy: bool,
     /// (game, time of the choice) whose Undo preview is open.
@@ -102,6 +129,11 @@ impl State {
         self.loaded = true;
     }
 
+    /// The library changed: read it again when History is shown.
+    pub(super) fn read_again(&mut self) {
+        self.loaded = false;
+    }
+
     fn start_load(&mut self, context: &egui::Context) {
         // Tests never open the person's own library.
         if cfg!(test) || self.loading.is_some() {
@@ -112,7 +144,12 @@ impl State {
         std::thread::spawn(move || {
             let result = archivefs_core::default_database_path()
                 .and_then(archivefs_core::Database::open_or_create)
-                .and_then(|database| database.manual_platform_choice_history(SHOWN))
+                .and_then(|database| {
+                    Ok((
+                        database.manual_platform_choice_history(SHOWN)?,
+                        database.packages_put_back()?,
+                    ))
+                })
                 .map_err(|error| error.to_string());
             let _ = tx.send(result);
             context.request_repaint();
@@ -125,8 +162,9 @@ impl State {
             return;
         };
         match rx.try_recv() {
-            Ok(Ok(rows)) => {
+            Ok(Ok((rows, put_back))) => {
                 self.rows = rows;
+                self.put_back = put_back;
                 self.error = None;
                 self.loading = None;
             }
@@ -137,6 +175,139 @@ impl State {
             Err(TryRecvError::Empty) => {}
             Err(TryRecvError::Disconnected) => self.loading = None,
         }
+    }
+
+    /// Whether the packages have just been taken back.
+    fn poll_taking_back(&mut self) -> bool {
+        let Some(rx) = &self.taking_back else {
+            return false;
+        };
+        let done = match rx.try_recv() {
+            Err(TryRecvError::Empty) => return false,
+            Ok(done) => done,
+            Err(TryRecvError::Disconnected) => Err("it was interrupted".into()),
+        };
+        self.taking_back = None;
+        self.put_back_asked = false;
+        self.taken_back = Some(match done {
+            Ok(packages) => format!(
+                "Undone: {packages} package{} under the earlier system again.",
+                if packages == 1 { " is" } else { "s are" }
+            ),
+            Err(why) => format!("Undo did not work, nothing was changed: {why}"),
+        });
+        true
+    }
+
+    fn take_back(&mut self, context: &egui::Context) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let context = context.clone();
+        std::thread::spawn(move || {
+            let result = archivefs_core::default_database_path()
+                .and_then(archivefs_core::Database::open_or_create)
+                .and_then(|mut database| database.undo_packages_put_back())
+                .map_err(|error| error.to_string());
+            let _ = tx.send(result);
+            context.request_repaint();
+        });
+        self.taking_back = Some(rx);
+    }
+
+    /// The one entry of the packages put back.
+    fn show_put_back(&mut self, ui: &mut egui::Ui, busy: bool) {
+        if let Some(said) = &self.taken_back {
+            ui.label(said);
+        }
+        let Some(found) = self.put_back.clone() else {
+            return;
+        };
+        let mut take_back = false;
+        egui::Frame::group(ui.style()).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.strong(format!(
+                "PlayStation packages put back under the system of their folders ({})",
+                found.back.len()
+            ));
+            if !found.at.is_empty() {
+                ui.label(format!("Completed · {}", found.at));
+            }
+            ui.label("An earlier EmuWiz had filed them by what is inside. Only the system in the library changed: no file was moved, and the games keep their records.");
+            package_list(ui, "Packages put back", &found.back, |one| {
+                format!("{} (was {})", name_of(&one.folder_system), name_of(&one.header_system))
+            });
+            if !found.left.is_empty() {
+                ui.label(format!(
+                    "{} left as {}: the system may have been chosen by you.",
+                    found.left.len(),
+                    if found.left.len() == 1 { "it is" } else { "they are" }
+                ));
+                package_list(ui, "Packages left as they are", &found.left, |one| {
+                    name_of(&one.header_system).to_string()
+                });
+            }
+            if found.back.is_empty() {
+                return;
+            }
+            if self.taking_back.is_some() {
+                ui.label("Taking it back…");
+            } else if !self.put_back_asked {
+                if ui.button(RichText::new("Preview undo").strong()).clicked() {
+                    self.put_back_asked = true;
+                }
+            } else {
+                ui.strong("Undo preview - nothing has been changed");
+                ui.label("Undo would: file these packages under the system their contents name again. EmuWiz then leaves them there. No file is changed or moved.");
+                ui.horizontal(|ui| {
+                    take_back = ui
+                        .add_enabled(!busy, egui::Button::new(UNDO_NOW))
+                        .on_disabled_hover_text("The library is being read or changed just now.")
+                        .clicked();
+                    if ui.button("Keep it").clicked() {
+                        self.put_back_asked = false;
+                    }
+                });
+            }
+        });
+        if take_back {
+            self.take_back(ui.ctx());
+        }
+    }
+}
+
+fn package_list(
+    ui: &mut egui::Ui,
+    title: &str,
+    packages: &[archivefs_core::PutBackPackage],
+    words: impl Fn(&archivefs_core::PutBackPackage) -> String,
+) {
+    egui::CollapsingHeader::new(title)
+        .id_salt(title)
+        .show(ui, |ui| {
+            for one in packages {
+                let name = one.path.file_name().unwrap_or(one.path.as_os_str());
+                ui.label(format!("{}: {}", name.to_string_lossy(), words(one)))
+                    .on_hover_text(one.path.display().to_string());
+            }
+        });
+}
+
+/// The packages put back, above the list of operations: that one can be many
+/// screens long, and the notice points here.
+pub(super) fn show_put_back(ui: &mut egui::Ui, app: &mut super::App) {
+    let busy =
+        app.review.assign_job.is_some() || app.load_job.is_some() || app.catalogue_being_changed();
+    let mut state = std::mem::take(&mut app.review.history_choices);
+    let taken_back = state.poll_taking_back();
+    state.poll();
+    if !state.loaded || taken_back {
+        state.loaded = true;
+        state.start_load(ui.ctx());
+    }
+    state.show_put_back(ui, busy);
+    app.review.history_choices = state;
+    if taken_back {
+        app.packages_notice = None;
+        app.library_reload_wanted = true;
     }
 }
 
@@ -332,6 +503,41 @@ mod tests {
         };
         assert_eq!(reversal_of(&unrecorded), Err(PREVIOUS_NOT_RECORDED));
         assert_eq!(was(&unrecorded), "Before: not recorded");
+    }
+
+    #[test]
+    fn history_lists_the_packages_put_back_and_asks_before_undo() {
+        let context = egui::Context::default();
+        let mut app = tests::fixture(&context);
+        let package = |name: &str| archivefs_core::PutBackPackage {
+            archive_id: 1,
+            path: format!("/games/ps3/{name}.pkg").into(),
+            folder_system: "PS3".into(),
+            header_system: "PSP".into(),
+        };
+        app.review.history_choices.rows_for_tests(Vec::new());
+        app.review.history_choices.put_back = Some(PackagesPutBack {
+            at: "2027-01-01T21:00:00Z".into(),
+            back: vec![package("One"), package("Two")],
+            left: vec![package("Three")],
+        });
+        app.go(Route::Section(Section::History));
+        let output = tests::frame(&context, &mut app, [1290.0, 3000.0]);
+        for wanted in [
+            "put back under the system of their folders (2)",
+            "1 left as it is",
+            "Preview undo",
+        ] {
+            assert!(
+                tests::page_reachability::visible_text(&output, wanted),
+                "{wanted}"
+            );
+        }
+        assert!(!tests::page_reachability::visible_text(&output, UNDO_NOW));
+        app.review.history_choices.put_back_asked = true;
+        let output = tests::frame(&context, &mut app, [1290.0, 3000.0]);
+        assert!(tests::page_reachability::visible_text(&output, UNDO_NOW));
+        assert!(put_back_note(1).starts_with("1 PlayStation package was put back"));
     }
 
     #[test]
