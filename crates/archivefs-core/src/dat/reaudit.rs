@@ -3227,7 +3227,14 @@ fn reuse_saved_hashes(db: &Database, rows: &BTreeMap<i64, PathBuf>, hash_cache: 
         let Ok(saved) = db.library_dat_identities_for_item(*id) else {
             continue;
         };
-        for identity in saved {
+        // A game listed in none of an earlier set of lists has no result
+        // row, only that record: its hashes are of the same file.
+        let of_the_set = db
+            .catalogue_set_no_match_for(*id)
+            .ok()
+            .flatten()
+            .map(|record| record.facts);
+        for identity in saved.into_iter().chain(of_the_set) {
             let hashes = identity.audited_hashes;
             let (Some(file), Some(crc32), Some(md5), Some(sha1)) =
                 (identity.audit_file, hashes.crc32, hashes.md5, hashes.sha1)
