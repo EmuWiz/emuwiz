@@ -924,6 +924,99 @@ pub fn undo(journal_dir: &Path, operation: &str) -> Result<RepairReport, String>
     Ok(report)
 }
 
+/// Everything the repairs of one rename did, for one History entry and one
+/// notice.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepairSummary {
+    pub operation: String,
+    /// Whether the latest repair got to its end.
+    pub finished: bool,
+    pub when: Option<u64>,
+    /// The system's name, from the folders its files are in.
+    pub system: Option<String>,
+    pub moved: usize,
+    pub copied: usize,
+    /// Originals kept in recovery storage.
+    pub recovered: usize,
+    /// (why, files) of what the latest repair left where it is.
+    pub left: Vec<(String, usize)>,
+    pub conflicts: usize,
+    /// Whether its notice has been put away.
+    pub seen: bool,
+    rounds: usize,
+}
+
+/// One summary for each rename that has a saved repair, the newest first.
+/// Reads only the records, never a game's drive.
+#[must_use]
+pub fn summaries(journal_dir: &Path) -> Vec<RepairSummary> {
+    let folder = super::playlist_follow::record_folder(journal_dir);
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(operation) = name.strip_suffix(".picture-repair") else {
+            continue;
+        };
+        let Ok(all) = rounds(journal_dir, operation) else {
+            continue;
+        };
+        let Some(latest) = all.last() else {
+            continue;
+        };
+        let count = |kind| {
+            all.iter()
+                .flat_map(|plan| &plan.steps)
+                .filter(|step| step.kind == kind)
+                .count()
+        };
+        let mut left: BTreeMap<String, usize> = BTreeMap::new();
+        for (_, why) in &latest.left {
+            *left.entry(why.clone()).or_default() += 1;
+        }
+        let system = latest.steps.first().and_then(|step| {
+            let names: Vec<String> = step
+                .from
+                .ancestors()
+                .skip(1)
+                .filter_map(|above| above.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .collect();
+            crate::platform::detect::nearest_platform_folder(&names)
+                .map(|(platform, _)| crate::platform::display_name_for(platform.id).to_owned())
+        });
+        let seen = std::fs::read_to_string(entry.path().with_extension("picture-repair-seen"))
+            .is_ok_and(|text| text == all.len().to_string());
+        found.push(RepairSummary {
+            operation: operation.to_string(),
+            finished: latest.finished,
+            when: entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|age| age.as_secs()),
+            system,
+            moved: count(StepKind::Move),
+            copied: count(StepKind::Copy),
+            recovered: count(StepKind::GiveWay),
+            left: left.into_iter().collect(),
+            conflicts: latest.conflicts.len(),
+            seen,
+            rounds: all.len(),
+        });
+    }
+    found.sort_by(|a, b| (b.when, &b.operation).cmp(&(a.when, &a.operation)));
+    found
+}
+
+/// Puts the notice of this repair away for good; a further repair of the same
+/// rename has a notice of its own.
+pub fn mark_seen(journal_dir: &Path, summary: &RepairSummary) -> Result<(), String> {
+    let path = saved_at(journal_dir, &summary.operation)?.with_extension("picture-repair-seen");
+    std::fs::write(path, summary.rounds.to_string())
+        .map_err(|error| format!("The notice could not be put away: {error}"))
+}
+
 mod settle;
 #[cfg(test)]
 mod tests;

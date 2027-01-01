@@ -1,5 +1,6 @@
-//! What earlier renames still wait for, and what repairs left: one line for
-//! each system, and the rest on request.
+//! What earlier renames still wait for, and a repair that did not finish: one
+//! line for each system, and the rest on request. A finished repair is told in
+//! History, never here.
 //!
 //! Something that is not finished says so in its line. Everything behind it
 //! can be read under "Details": the rename just made apart from earlier ones,
@@ -7,12 +8,10 @@
 //! out.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
-use archivefs_core::dat::rom_organisation::follow_left::Left;
-use archivefs_core::dat::rom_organisation::follow_overview::{
-    LeftInSystem, Overview, WaitingInSystem,
-};
+use archivefs_core::dat::rom_organisation::follow_overview::{Overview, WaitingInSystem};
+use archivefs_core::dat::rom_organisation::picture_repair::RepairSummary;
+use archivefs_core::platform::display_name_for;
 use eframe::egui;
 
 use crate::ui::page_kit;
@@ -41,75 +40,52 @@ fn how_much(games: usize, renames: usize) -> String {
     }
 }
 
-fn short(why: Left) -> &'static str {
-    match why {
-        Left::SharedName => "shared name",
-        Left::Conflict => "conflicting",
-        Left::NotMatched => "not matched",
-        Left::Unresolved => "game not known",
+/// What of `all` is the system's being shown; all of it when none is chosen.
+pub(super) fn of_system(all: &Overview, system: &str) -> Overview {
+    if system.is_empty() {
+        return all.clone();
+    }
+    let name = Some(display_name_for(system));
+    Overview {
+        waiting: all
+            .waiting
+            .iter()
+            .filter(|one| one.system.as_deref() == name)
+            .cloned()
+            .collect(),
+        totals: all
+            .totals
+            .iter()
+            .filter(|one| one.system.as_deref() == name)
+            .cloned()
+            .collect(),
     }
 }
 
-fn left_words(one: &LeftInSystem) -> String {
-    let mut words = format!(
-        "{} put right",
-        count(one.put_right, "picture or manual", "pictures and manuals")
-    );
-    if !one.left.is_empty() {
-        let reasons: Vec<String> = Left::ALL
-            .into_iter()
-            .map(|why| (why, one.left.values().filter(|left| **left == why).count()))
-            .filter(|(_, files)| *files > 0)
-            .map(|(why, files)| format!("{} {}", short(why), number(files)))
-            .collect();
-        words = format!(
-            "{words}, {} left as {} ({})",
-            number(one.left.len()),
-            if one.left.len() == 1 {
-                "it is"
-            } else {
-                "they are"
-            },
-            reasons.join(", ")
-        );
-    }
-    if !one.failed.is_empty() {
-        words = format!(
-            "{words}, {} could not be put right",
-            number(one.failed.len())
-        );
-    }
-    words
-}
-
-/// One line for each system, those with something unfinished first, then by
-/// how much.
-fn lines(all: &Overview, left: &[LeftInSystem]) -> Vec<String> {
-    let mut systems: BTreeMap<&str, (usize, usize, Option<&LeftInSystem>)> = BTreeMap::new();
-    for one in &all.totals {
-        let at = systems.entry(shown(&one.system)).or_default();
-        (at.0, at.1) = (one.games, one.renames);
-    }
-    for one in left {
-        systems.entry(shown(&one.system)).or_default().2 = Some(one);
-    }
-    let mut systems: Vec<_> = systems.into_iter().collect();
-    systems.sort_by_key(|(system, (games, renames, _))| {
-        (std::cmp::Reverse((*games, *renames)), *system)
+/// One line for each system, those with the most waiting first, then one for
+/// each repair that did not finish.
+fn lines(all: &Overview, unfinished: &[&RepairSummary]) -> Vec<String> {
+    let mut totals: Vec<_> = all.totals.iter().collect();
+    totals.sort_by_key(|one| {
+        (
+            std::cmp::Reverse((one.games, one.renames)),
+            shown(&one.system),
+        )
     });
-    systems
-        .into_iter()
-        .map(|(system, (games, renames, left))| {
-            let waits = (renames > 0).then(|| {
-                format!(
-                    "artwork or game lists not finished for {}",
-                    how_much(games, renames)
-                )
-            });
-            let parts: Vec<String> = waits.into_iter().chain(left.map(left_words)).collect();
-            format!("{system}: {}.", parts.join("; "))
-        })
-        .collect()
+    let waiting = totals.into_iter().map(|one| {
+        format!(
+            "{}: artwork or game lists not finished for {}.",
+            shown(&one.system),
+            how_much(one.games, one.renames)
+        )
+    });
+    let stopped = unfinished.iter().map(|one| {
+        format!(
+            "{}: the picture repair did not finish. Run it again before using its Undo.",
+            shown(&one.system)
+        )
+    });
+    waiting.chain(stopped).collect()
 }
 
 fn why(one: &WaitingInSystem) -> String {
@@ -127,8 +103,13 @@ fn why(one: &WaitingInSystem) -> String {
 
 /// The lines, and everything behind them. Whether "Finish pending" was
 /// pressed.
-pub(super) fn show(ui: &mut egui::Ui, all: &Overview, left: &[LeftInSystem], busy: bool) -> bool {
-    for line in lines(all, left) {
+pub(super) fn show(
+    ui: &mut egui::Ui,
+    all: &Overview,
+    unfinished: &[&RepairSummary],
+    busy: bool,
+) -> bool {
+    for line in lines(all, unfinished) {
         ui.add(egui::Label::new(line).wrap());
     }
     let mut pressed = false;
@@ -140,13 +121,16 @@ pub(super) fn show(ui: &mut egui::Ui, all: &Overview, left: &[LeftInSystem], bus
                     .clicked();
         });
     }
+    if all.waiting.is_empty() {
+        return pressed;
+    }
     egui::CollapsingHeader::new("Details")
         .id_salt("rename-waiting-details")
-        .show(ui, |ui| details(ui, all, left));
+        .show(ui, |ui| details(ui, all));
     pressed
 }
 
-fn details(ui: &mut egui::Ui, all: &Overview, left: &[LeftInSystem]) {
+fn details(ui: &mut egui::Ui, all: &Overview) {
     for (title, current) in [("The last rename", true), ("Earlier renames", false)] {
         let mut part: BTreeMap<&str, Vec<&WaitingInSystem>> = BTreeMap::new();
         for one in &all.waiting {
@@ -165,30 +149,6 @@ fn details(ui: &mut egui::Ui, all: &Overview, left: &[LeftInSystem]) {
             }
         }
     }
-    let mut failed: BTreeMap<&str, usize> = BTreeMap::new();
-    for why in left.iter().flat_map(|one| one.failed.values()) {
-        *failed.entry(why).or_default() += 1;
-    }
-    if !failed.is_empty() {
-        ui.strong("Could not be put right");
-        for (why, files) in failed {
-            let words = format!("\u{2022} {why} ({})", count(files, "file", "files"));
-            ui.add(egui::Label::new(words).wrap());
-        }
-    }
-    let kept: BTreeSet<Left> = left
-        .iter()
-        .flat_map(|one| one.left.values().copied())
-        .collect();
-    if !kept.is_empty() {
-        ui.strong("Left as they are");
-        for why in Left::ALL {
-            if kept.contains(&why) {
-                let words = format!("\u{2022} {}: {}", short(why), why.recorded());
-                ui.add(egui::Label::new(words).wrap());
-            }
-        }
-    }
     egui::CollapsingHeader::new("Technical details")
         .id_salt("rename-waiting-technical")
         .show(ui, |ui| {
@@ -201,24 +161,6 @@ fn details(ui: &mut egui::Ui, all: &Overview, left: &[LeftInSystem]) {
                     ui.label(format!("Rename {id}: its system is not known."));
                 }
             }
-            let failed = left.iter().flat_map(|one| &one.failed);
-            let kept = left.iter().flat_map(|one| &one.left);
-            let files: Vec<(&str, &Path)> = failed
-                .map(|(file, _)| ("could not be put right", file.as_path()))
-                .chain(kept.map(|(file, why)| (short(*why), file.as_path())))
-                .collect();
-            // Thousands of files are possible: only the rows in view are drawn.
-            let row = ui.text_style_height(&egui::TextStyle::Body);
-            egui::ScrollArea::both()
-                .id_salt("rename-left-files")
-                .max_height(220.0)
-                .auto_shrink([false, true])
-                .show_rows(ui, row, files.len(), |ui, range| {
-                    for (why, file) in &files[range] {
-                        let words = format!("{why}: {}", file.display());
-                        ui.add(egui::Label::new(words).extend());
-                    }
-                });
         });
 }
 
@@ -252,7 +194,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn each_system_has_one_line_with_what_waits_and_what_was_left() {
+    fn a_system_shows_only_its_own_current_work_and_no_finished_repair() {
         let mut unknown = waiting("", 0);
         (unknown.folder, unknown.system) = (None, None);
         let all = overview(vec![
@@ -260,37 +202,26 @@ pub(super) mod tests {
             waiting("Game Boy", 1),
             waiting("ZX Spectrum", 4002),
         ]);
-        let left = |system: &str, files: &[(&str, Left)]| LeftInSystem {
-            system: Some(system.into()),
-            put_right: 1200,
-            left: files
-                .iter()
-                .map(|(file, why)| (file.into(), *why))
-                .collect(),
-            failed: BTreeMap::new(),
-        };
-        let mut left = [
-            left("PC-8800", &[]),
-            left(
-                "ZX Spectrum",
-                &[
-                    ("a", Left::SharedName),
-                    ("b", Left::NotMatched),
-                    ("c", Left::SharedName),
-                ],
-            ),
-        ];
-        left[0]
-            .failed
-            .insert("d".into(), "it could not be read".into());
         assert_eq!(
-            lines(&all, &left),
+            lines(&all, &[]),
             [
-                "ZX Spectrum: artwork or game lists not finished for 4,002 games; 1,200 pictures and manuals put right, 3 left as they are (shared name 2, not matched 1).",
+                "ZX Spectrum: artwork or game lists not finished for 4,002 games.",
                 "Game Boy: artwork or game lists not finished for 1 game.",
                 "System not known: artwork or game lists not finished for 1 rename.",
-                "PC-8800: 1,200 pictures and manuals put right, 1 could not be put right.",
             ]
+        );
+        assert_eq!(
+            lines(&of_system(&all, "gb"), &[]),
+            ["Game Boy: artwork or game lists not finished for 1 game."]
+        );
+        assert!(lines(&of_system(&all, "nes"), &[]).is_empty());
+        let stopped = RepairSummary {
+            system: Some("ZX Spectrum".into()),
+            ..RepairSummary::default()
+        };
+        assert_eq!(
+            lines(&Overview::default(), &[&stopped]),
+            ["ZX Spectrum: the picture repair did not finish. Run it again before using its Undo."]
         );
     }
 }

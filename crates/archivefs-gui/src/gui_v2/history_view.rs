@@ -2171,6 +2171,9 @@ impl super::App {
         self.link_repair_history.ensure_fresh(ui.ctx(), false);
 
         // Above the operations list, which can be many screens long.
+        if scoped_game.is_none() {
+            self.repair_notes.show_history(ui);
+        }
         if scoped_game.is_none() && self.title_history.show(ui, None) {
             self.game_rename.reload_pending = true;
         }
@@ -2239,6 +2242,7 @@ impl super::App {
                 if has_cheat_history
                     || has_undo_activity
                     || has_database_recovery
+                    || self.repair_notes.has_entries()
                     || has_bezel_history
                     || has_trainer_history
                     || self.duckstation_history.is_loading()
