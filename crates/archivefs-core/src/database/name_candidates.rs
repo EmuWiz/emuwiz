@@ -32,6 +32,16 @@ impl SavedNameCandidates {
             .as_ref()
             .filter(|decision| decision.still_applies(&self.file, &self.candidates))
     }
+
+    /// The name the person chose to use, while that decision stands: what a
+    /// rename preview proposes for the game, also after a restart. `None`
+    /// for "keep the current name", "later" and no decision.
+    pub fn chosen(&self) -> Option<&NameCandidate> {
+        match &self.standing_decision()?.choice {
+            OwnerChoice::Use(key) => self.candidates.iter().find(|one| one.key() == *key),
+            OwnerChoice::KeepCurrent | OwnerChoice::Deferred => None,
+        }
+    }
 }
 
 fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<SavedNameCandidates>> {

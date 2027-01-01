@@ -2515,6 +2515,20 @@ fn disagreement_before_dim_naming(note: &crate::database::DatRecheckAttempt) -> 
         && !note.reason.ends_with(DIM_IMAGES_COMPARED)
 }
 
+/// In every "catalogues disagree" note written since the names themselves
+/// are saved for the person to choose from (schema 34).
+const NAMES_NOTED: &str = " (names noted)";
+
+/// A "catalogues disagree" note written before that: the names it found
+/// were not kept, so a page could only say that the choice is the person's
+/// without offering one. Asked again like [`disagreement_before_dim_naming`]
+/// (the screen takes the checksums saved by the earlier read where the
+/// storage allows, so an unchanged file is not read), then settled by the
+/// marked note that leaves.
+fn disagreement_before_names_were_noted(note: &crate::database::DatRecheckAttempt) -> bool {
+    note.reason.starts_with(CATALOGUES_DISAGREE) && !note.reason.contains(NAMES_NOTED)
+}
+
 /// Disagreements saved in the wording used before exact hashes settled names
 /// (2026-12-18). They are asked again, and meanwhile they are "checked
 /// before", never "not checked yet".
@@ -2539,7 +2553,8 @@ fn checked_before_other_catalogues(
     let earlier_disagreement = EARLIER_DISAGREEMENT_WORDINGS
         .iter()
         .any(|wording| note.reason.starts_with(wording))
-        || disagreement_before_dim_naming(note);
+        || disagreement_before_dim_naming(note)
+        || disagreement_before_names_were_noted(note);
     (outdated_answer || earlier_disagreement)
         && !note_predates_chd_file_rules(path, &note.attempted_at)
         && !changed_since(path, &note.attempted_at)
@@ -2565,6 +2580,7 @@ pub fn prior_attempt(
     if catalogue_sha256 == Some(then)
         && reason_is_definitive(&note.reason)
         && !disagreement_before_dim_naming(note)
+        && !disagreement_before_names_were_noted(note)
     {
         return Some(PriorAttempt::Settled);
     }
@@ -3564,11 +3580,6 @@ fn run_pool_set(
                 // Marks an X68000 disagreement made by the rule that names a
                 // DIM image matched exactly by two lists: such a note stays
                 // settled; an unmarked older one is asked again.
-                if super::dim_contents::is_x68000(Some(&group.platform))
-                    && why.starts_with(CATALOGUES_DISAGREE)
-                {
-                    why.push_str(DIM_IMAGES_COMPARED);
-                }
                 if why.starts_with(CATALOGUES_DISAGREE) {
                     let candidates: Vec<_> = seen
                         .iter()
@@ -3593,6 +3604,12 @@ fn run_pool_set(
                             .name_candidates
                             .push((*id, path.clone(), file, candidates));
                     }
+                    why.push_str(NAMES_NOTED);
+                }
+                if super::dim_contents::is_x68000(Some(&group.platform))
+                    && why.starts_with(CATALOGUES_DISAGREE)
+                {
+                    why.push_str(DIM_IMAGES_COMPARED);
                 }
                 outcome.settled_notes.push((*id, path, why));
             }

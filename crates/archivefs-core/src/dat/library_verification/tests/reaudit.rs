@@ -2852,6 +2852,15 @@ mod first_matching {
                     decided.standing_decision().map(|d| &d.choice),
                     Some(&OwnerChoice::KeepCurrent)
                 );
+                assert!(decided.chosen().is_none(), "keeping the name proposes none");
+                let first = saved.candidates[0].clone();
+                assert!(
+                    db.set_name_decision(3, OwnerChoice::Use(first.key()))
+                        .unwrap()
+                );
+                let using = db.name_candidates(3).unwrap().unwrap();
+                assert_eq!(using.chosen(), Some(&first));
+                assert!(db.set_name_decision(3, OwnerChoice::KeepCurrent).unwrap());
                 // ...also when the same names are found again...
                 let again = (
                     3,
