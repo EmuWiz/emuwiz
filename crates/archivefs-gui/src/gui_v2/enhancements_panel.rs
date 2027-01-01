@@ -231,8 +231,9 @@ pub(super) fn show_in_place(
         None => {
             ui.label("Looking for the patches PCSX2 has for this exact version of the game…");
         }
-        Some(Err(_)) => {
+        Some(Err(why)) => {
             ui.label(NOT_READ);
+            ui.label(egui::RichText::new(why).weak());
         }
         Some(Ok(view)) if view.list.items.is_empty() => {
             ui.label(NONE_FOUND);
@@ -243,7 +244,7 @@ pub(super) fn show_in_place(
 
 const NONE_FOUND: &str = "PCSX2 has no widescreen or frame-rate patch for this exact version of the game on your computer.";
 const NOT_READ: &str =
-    "The patches for this game could not be read. Open the game's page in Game Library to see why.";
+    "EmuWiz could not work out which PCSX2 patches fit this game's file, so none is offered here.";
 
 fn body(ui: &mut egui::Ui, state: &mut EnhancementsState, view: &View, game_id: i64) {
     let list = &view.list;
