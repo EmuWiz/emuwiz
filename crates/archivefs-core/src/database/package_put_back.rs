@@ -167,6 +167,9 @@ impl Database {
         }))
     }
 
+    /// The packages that are still under the system they were put back to. A
+    /// folder confirmed later names the same system in a newer row; a choice
+    /// of the person or a verified match is no longer this one's to undo.
     fn put_back_rows(&self) -> Result<Vec<(PutBackPackage, String)>> {
         let failed = |error| db_error("failed to read the packages put back", error);
         let mut statement = self
@@ -175,22 +178,31 @@ impl Database {
                 "SELECT a.id, CAST(a.absolute_path_cached AS BLOB), p.platform, p.confidence, \
                  p.assigned_at \
                  FROM platform_assignments p JOIN archives a ON a.id = p.archive_id \
-                 WHERE p.is_current = 1 AND substr(p.confidence, 1, ?1) = ?2 ORDER BY a.id",
+                 JOIN platform_assignments now ON now.archive_id = a.id AND now.is_current = 1 \
+                 WHERE substr(p.confidence, 1, ?1) = ?2 AND now.platform = p.platform \
+                   AND now.source IN ('folder_alias', 'folder_name_auto', 'confirmed_folder', \
+                       'custom_folder_alias', 'source_assignment') \
+                   AND NOT EXISTS (SELECT 1 FROM platform_assignments u \
+                       WHERE u.archive_id = a.id AND u.confidence = ?3) \
+                 ORDER BY a.id",
             )
             .map_err(failed)?;
         statement
-            .query_map(params![PUT_BACK.len() as i64, PUT_BACK], |row| {
-                let note: String = row.get(3)?;
-                Ok((
-                    PutBackPackage {
-                        archive_id: row.get(0)?,
-                        path: PathBuf::from(std::ffi::OsString::from_vec(row.get(1)?)),
-                        folder_system: row.get(2)?,
-                        header_system: note[PUT_BACK.len()..].to_owned(),
-                    },
-                    row.get(4)?,
-                ))
-            })
+            .query_map(
+                params![PUT_BACK.len() as i64, PUT_BACK, TAKEN_BACK],
+                |row| {
+                    let note: String = row.get(3)?;
+                    Ok((
+                        PutBackPackage {
+                            archive_id: row.get(0)?,
+                            path: PathBuf::from(std::ffi::OsString::from_vec(row.get(1)?)),
+                            folder_system: row.get(2)?,
+                            header_system: note[PUT_BACK.len()..].to_owned(),
+                        },
+                        row.get(4)?,
+                    ))
+                },
+            )
             .and_then(Iterator::collect)
             .map_err(failed)
     }

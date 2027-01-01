@@ -125,6 +125,34 @@ fn undo_takes_it_back_and_the_next_start_leaves_it_alone() {
 }
 
 #[test]
+fn a_folder_confirmed_afterwards_hides_neither_the_entry_nor_its_undo() {
+    let mut library = Library::new(&["ps3/A.pkg", "ps3/B.pkg"]);
+    library.switch("ps3/A.pkg");
+    library.switch("ps3/B.pkg");
+    library.db.put_back_switched_packages().unwrap();
+    // The same start confirms the folder by its name.
+    for file in ["ps3/A.pkg", "ps3/B.pkg"] {
+        let id = library.id(file);
+        library
+            .db
+            .assign_platform(id, Some("PS3"), super::super::FOLDER_NAME_AUTO_SOURCE)
+            .unwrap();
+        assert_eq!(
+            library.system(file).1,
+            super::super::FOLDER_NAME_AUTO_SOURCE
+        );
+    }
+    let shown = library.db.packages_put_back().unwrap().unwrap();
+    assert_eq!(shown.back.len(), 2);
+    // One the person chooses a system for now is theirs, not the entry's.
+    let id = library.id("ps3/B.pkg");
+    library.db.set_manual_platform(id, "PS3").unwrap();
+    assert_eq!(library.db.undo_packages_put_back().unwrap(), 1);
+    assert_eq!(library.system("ps3/A.pkg").0, "PSP");
+    assert_eq!(library.system("ps3/B.pkg").1, MANUAL_PLATFORM_SOURCE);
+}
+
+#[test]
 fn a_package_the_person_chose_a_system_for_is_left_and_listed() {
     let mut library = Library::new(&["ps3/Chosen.pkg", "ps3/Once.pkg"]);
     let (chosen, once) = (library.id("ps3/Chosen.pkg"), library.id("ps3/Once.pkg"));
