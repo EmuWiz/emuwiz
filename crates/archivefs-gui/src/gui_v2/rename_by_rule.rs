@@ -2836,7 +2836,10 @@ pub(super) fn not_ready(state: &RuleState, row: &RuleRow) -> Option<NotReady> {
     use archivefs_core::dat::game_check::CheckState;
     use archivefs_core::dat::rom_organisation::name_sources::RenameGroup;
     let group = row_group(row);
+    // A row the rename itself refused (a real conflict) stays what the
+    // refusal says; the check state speaks only for rows without one.
     if row.preview.is_err()
+        && row.refusal.is_none()
         && matches!(
             group,
             RenameGroup::NotCheckedYet | RenameGroup::CheckedNoMatch | RenameGroup::NeedsDecision
