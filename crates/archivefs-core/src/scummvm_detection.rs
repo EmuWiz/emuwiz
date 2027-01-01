@@ -1530,11 +1530,46 @@ fn tree_signature(root: &Path) -> Option<String> {
     Some(crate::launch::scummvm_execution::trainer_profile::sha256_hex(&hasher.finalize()))
 }
 
+/// [`scummvm_version`], asked once for a program and remembered for a few
+/// minutes while that program file stays the same. A scan makes a key for
+/// every game folder; starting ScummVM for each (some 500 times for one
+/// collection) was repeated work for an answer that does not change.
+fn scummvm_version_remembered(executable: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    type Program = (PathBuf, u64, u64, i64, i64, i64, i64);
+    static REMEMBERED: Mutex<Option<(Program, Instant, String)>> = Mutex::new(None);
+    const FOR: Duration = Duration::from_secs(600);
+    let file = fs::metadata(executable).ok()?;
+    let program: Program = (
+        executable.to_path_buf(),
+        file.ino(),
+        file.size(),
+        file.mtime(),
+        file.mtime_nsec(),
+        file.ctime(),
+        file.ctime_nsec(),
+    );
+    if let Ok(remembered) = REMEMBERED.lock()
+        && let Some((known, at, version)) = remembered.as_ref()
+        && *known == program
+        && at.elapsed() < FOR
+    {
+        return Some(version.clone());
+    }
+    let version = scummvm_version(executable)?;
+    if let Ok(mut remembered) = REMEMBERED.lock() {
+        *remembered = Some((program, Instant::now(), version.clone()));
+    }
+    Some(version)
+}
+
 fn discovery_cache_key(root: &Path, executable: &Path) -> Option<String> {
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::MetadataExt;
     let signature = tree_signature(root)?;
-    let version = scummvm_version(executable)?;
+    let version = scummvm_version_remembered(executable)?;
     let exe = fs::metadata(executable).ok()?;
     let mut hasher = Sha256::new();
     for part in [

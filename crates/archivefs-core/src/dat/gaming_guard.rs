@@ -136,6 +136,12 @@ pub fn gaming_activity_in(proc_root: &Path) -> Option<String> {
             .split(|byte| *byte == 0)
             .map(|argument| String::from_utf8_lossy(argument).into_owned())
             .collect();
+        // A process with no command line has ended and is only waiting to be
+        // collected (or is not a program at all): nobody is playing it. A
+        // scan leaves hundreds of these for an instant each.
+        if arguments.iter().all(String::is_empty) {
+            continue;
+        }
         // EmuWiz asking ScummVM which game a folder holds is no game being
         // played: a library scan starts hundreds of these, one after another.
         // The same for its version and its list of known games: questions,
@@ -210,6 +216,8 @@ mod tests {
             )]),
             None
         );
+        // One that has just ended (no command line left) is nobody playing.
+        assert_eq!(playing(&[("scummvm", &[])]), None);
         // A game started in ScummVM still is.
         assert!(
             playing(&[(
