@@ -67,7 +67,7 @@ use crate::dat::rename_apply::model::{
 use crate::dat::rename_apply::preflight::{
     DirectoryPolicy, PreflightOptions, batch_destinations, is_safe_basename, run_preflight,
 };
-use crate::dat::rename_apply::rollback::{RollbackOutcome, rollback_transaction};
+use crate::dat::rename_apply::rollback::{RollbackOutcome, rollback_transaction_keeping};
 use crate::dat::rename_plan::{ProposalState, RenameProposal};
 use crate::dat::sources::now_unix;
 use crate::identity_source::hashing::Crc32;
@@ -78,6 +78,7 @@ use super::duplicate::{
 };
 use super::plan::detect_plan_conflicts;
 use super::proposal::{RepairAction, RepairProposal, RepairProposalId, SafetyState};
+use super::quarantine_removal::{removed_for_good, settle_cut_off};
 
 /// The quarantine directory's name directly beneath a trusted scan root.
 pub const QUARANTINE_DIRECTORY_NAME: &str = ".emuwiz-quarantine";
@@ -445,12 +446,105 @@ pub fn build_quarantine_transaction(
     trusted: &TrustedRoots,
     cancel: Option<&AtomicBool>,
 ) -> Result<RenameTransaction, String> {
+    build_moves(
+        proposals,
+        &vec![survivor_path; proposals.len()],
+        trusted_root,
+        dat_generation,
+        cache,
+        trusted,
+        cancel,
+    )
+}
+
+/// Journal marker on a quarantine entry: the identical copy that stays. What
+/// an entry is proven against just before it moves, and what a person is told
+/// was kept. Records written before it existed have none.
+pub const KEPT_COPY_KEY: &str = "emuwiz_kept_copy_v1";
+
+/// Journal marker on every entry of one approved selection, which may take
+/// several receipts: it is one change with one Undo for the person.
+pub const QUARANTINE_RUN_KEY: &str = "emuwiz_quarantine_run_v1";
+
+/// Marks `transaction`, not applied yet, as part of the selection `run`.
+pub fn mark_quarantine_run(transaction: &mut RenameTransaction, run: &str) {
+    for entry in &mut transaction.entries {
+        entry
+            .unknown
+            .insert(QUARANTINE_RUN_KEY.to_owned(), run.into());
+    }
+}
+
+/// The selection every entry of this receipt is marked with.
+#[must_use]
+pub fn quarantine_run_of(transaction: &RenameTransaction) -> Option<&str> {
+    fn run(entry: &TransactionEntry) -> Option<&str> {
+        entry.unknown.get(QUARANTINE_RUN_KEY)?.as_str()
+    }
+    let first = run(transaction.entries.first()?)?;
+    transaction
+        .entries
+        .iter()
+        .all(|entry| run(entry) == Some(first))
+        .then_some(first)
+}
+
+/// The identical copy that stayed when this entry moved to quarantine.
+#[must_use]
+pub fn kept_copy_of(entry: &TransactionEntry) -> Option<PathBuf> {
+    entry
+        .unknown
+        .get(KEPT_COPY_KEY)?
+        .as_str()
+        .map(PathBuf::from)
+}
+
+/// [`build_quarantine_transaction`] for the moves of several groups, each
+/// proven against the copy its own proposal keeps, as one record.
+pub fn build_quarantine_batch(
+    proposals: &[RepairProposal],
+    trusted_root: &Path,
+    dat_generation: u64,
+    cache: &mut DuplicateHashCache,
+    trusted: &TrustedRoots,
+    cancel: Option<&AtomicBool>,
+) -> Result<RenameTransaction, String> {
+    let kept = proposals
+        .iter()
+        .map(|one| {
+            one.survivor_path
+                .as_deref()
+                .ok_or_else(|| format!("proposal '{}' names no copy that stays", one.id))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    build_moves(
+        proposals,
+        &kept,
+        trusted_root,
+        dat_generation,
+        cache,
+        trusted,
+        cancel,
+    )
+}
+
+fn build_moves(
+    proposals: &[RepairProposal],
+    kept: &[&Path],
+    trusted_root: &Path,
+    dat_generation: u64,
+    cache: &mut DuplicateHashCache,
+    trusted: &TrustedRoots,
+    cancel: Option<&AtomicBool>,
+) -> Result<RenameTransaction, String> {
     if proposals.is_empty() {
         return Err("the quarantine plan has no Safe proposals to build".to_string());
     }
+    // A copy that stays for one group is never moved for another.
+    let staying: BTreeSet<&Path> = kept.iter().copied().collect();
     if proposals
         .iter()
-        .any(|proposal| proposal.source_path == survivor_path)
+        .any(|proposal| staying.contains(proposal.source_path.as_path()))
     {
         return Err("the survivor must never be a quarantine move source".to_string());
     }
@@ -469,7 +563,7 @@ pub fn build_quarantine_transaction(
 
     let quarantine_root = trusted_root.join(QUARANTINE_DIRECTORY_NAME);
     let mut entries = Vec::with_capacity(proposals.len());
-    for proposal in proposals {
+    for (proposal, survivor_path) in proposals.iter().zip(kept) {
         let RepairAction::MovePath { destination } = &proposal.action else {
             return Err(format!("proposal '{}' is not a MovePath", proposal.id));
         };
@@ -518,7 +612,15 @@ pub fn build_quarantine_transaction(
             failure_reason: None,
             applied_at_unix: None,
             rolled_back_at_unix: None,
-            unknown: Default::default(),
+            unknown: [(
+                KEPT_COPY_KEY.to_owned(),
+                serde_json::Value::from(
+                    survivor_path
+                        .to_str()
+                        .ok_or("the name of the copy that stays cannot be recorded")?,
+                ),
+            )]
+            .into(),
         });
     }
 
@@ -642,7 +744,7 @@ pub fn apply_quarantine_transaction(
     .map_err(crate::dat::rename_apply::ApplyError::Journal)?;
     apply_quarantine_transaction_checkpointed(
         transaction,
-        survivor_path,
+        Some(survivor_path),
         trusted_root,
         dat_generation,
         trusted,
@@ -650,6 +752,38 @@ pub fn apply_quarantine_transaction(
         cancel,
         cache,
         &mut |_| {},
+    )
+}
+
+/// [`apply_quarantine_transaction`] for a [`build_quarantine_batch`]: each
+/// entry is proven again against the copy recorded on it.
+/// `moving` is told how many files were done before each one.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_quarantine_batch(
+    transaction: &mut RenameTransaction,
+    trusted_root: &Path,
+    dat_generation: u64,
+    trusted: TrustedRoots,
+    journal_dir: &Path,
+    cancel: &AtomicBool,
+    cache: &mut DuplicateHashCache,
+    moving: &mut dyn FnMut(usize),
+) -> Result<ApplyOutcome, ApplyError> {
+    let _live = crate::dat::rename_apply::journal::mark_transaction_live(
+        journal_dir,
+        &transaction.transaction_id,
+    )
+    .map_err(crate::dat::rename_apply::ApplyError::Journal)?;
+    apply_quarantine_transaction_checkpointed(
+        transaction,
+        None,
+        trusted_root,
+        dat_generation,
+        trusted,
+        journal_dir,
+        cancel,
+        cache,
+        &mut |ApplyCheckpoint::BeforeEntry { index }| moving(index),
     )
 }
 
@@ -675,7 +809,7 @@ enum ApplyCheckpoint {
 #[allow(clippy::too_many_arguments)]
 fn apply_quarantine_transaction_checkpointed(
     transaction: &mut RenameTransaction,
-    survivor_path: &Path,
+    survivor_path: Option<&Path>,
     trusted_root: &Path,
     dat_generation: u64,
     trusted: TrustedRoots,
@@ -916,11 +1050,15 @@ fn apply_quarantine_transaction_checkpointed(
 /// shared by both re-proof layers in [`apply_quarantine_transaction`].
 fn reprove_entry_against_survivor(
     entry: &TransactionEntry,
-    survivor_path: &Path,
+    survivor_path: Option<&Path>,
     cache: &mut DuplicateHashCache,
     trusted: &TrustedRoots,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
+    let recorded = kept_copy_of(entry);
+    let survivor_path = survivor_path
+        .or(recorded.as_deref())
+        .ok_or("names no copy that stays")?;
     super::duplicate_storage::check_keeper_before_move(
         &super::duplicate_storage::StorageMap::load(),
         survivor_path,
@@ -1012,11 +1150,48 @@ pub fn rollback_quarantine_transaction(
     cancel: &AtomicBool,
     trusted_root: &Path,
 ) -> Result<QuarantineRollbackOutcome, String> {
+    rollback_quarantine_entries(transaction, journal_dir, cancel, trusted_root, None)
+}
+
+/// [`rollback_quarantine_transaction`] for the files lying at `only`: every
+/// other one stays in quarantine, and the receipt stays applied for them.
+pub fn rollback_quarantine_entries(
+    transaction: &mut RenameTransaction,
+    journal_dir: &Path,
+    cancel: &AtomicBool,
+    trusted_root: &Path,
+    only: Option<&std::collections::BTreeSet<PathBuf>>,
+) -> Result<QuarantineRollbackOutcome, String> {
     let _live = crate::dat::rename_apply::journal::mark_transaction_live(
         journal_dir,
         &transaction.transaction_id,
     )?;
-    let rollback = rollback_transaction(transaction, journal_dir, cancel)?;
+    settle_cut_off(transaction, journal_dir)?;
+    let keep = transaction
+        .entries
+        .iter()
+        .filter(|entry| {
+            only.is_some_and(|only| !only.contains(&entry.destination_path))
+                || removed_for_good(entry).is_some()
+        })
+        .map(|entry| entry.destination_path.clone())
+        .collect();
+    let rollback = rollback_transaction_keeping(transaction, journal_dir, cancel, &keep)?;
+    let (directories_removed, directories_remaining) =
+        remove_empty_directories(transaction, trusted_root);
+    Ok(QuarantineRollbackOutcome {
+        rollback,
+        directories_removed,
+        directories_remaining,
+    })
+}
+
+/// Removes the quarantine folders this receipt created that are empty now:
+/// (removed, remaining).
+pub(super) fn remove_empty_directories(
+    transaction: &RenameTransaction,
+    trusted_root: &Path,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let quarantine_root = trusted_root.join(QUARANTINE_DIRECTORY_NAME);
 
     let mut directories_removed = Vec::new();
@@ -1045,11 +1220,7 @@ pub fn rollback_quarantine_transaction(
             _ => {}
         }
     }
-    Ok(QuarantineRollbackOutcome {
-        rollback,
-        directories_removed,
-        directories_remaining,
-    })
+    (directories_removed, directories_remaining)
 }
 
 /// A directory EmuWiz may remove on rollback: the quarantine root itself, or

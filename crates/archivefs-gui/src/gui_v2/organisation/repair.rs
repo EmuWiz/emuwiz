@@ -24,14 +24,9 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui) {
         {
             app.organisation.view = OrganisationView::RepairHistory;
         }
-        if ui
-            .selectable_label(
-                app.organisation.view == OrganisationView::ExactDuplicates,
-                "Exact duplicates",
-            )
-            .clicked()
-        {
-            app.organisation.view = OrganisationView::ExactDuplicates;
+        // One place finds, moves and puts back copies.
+        if ui.selectable_label(false, "Duplicates").clicked() {
+            app.go(Route::Section(Section::Duplicates));
         }
         if ui
             .selectable_label(
@@ -52,7 +47,6 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui) {
     match app.organisation.view {
         OrganisationView::DatNameReview => workflows.show_dat_name_review(ui),
         OrganisationView::RepairHistory => workflows.show_native_repair_history(ui),
-        OrganisationView::ExactDuplicates => workflows.show_native_exact_duplicates(ui),
         _ => workflows.show_native_repair_review(ui),
     }
 }

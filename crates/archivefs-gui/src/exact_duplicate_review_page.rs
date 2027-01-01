@@ -1264,10 +1264,6 @@ fn show_group(ui: &mut egui::Ui, state: &mut ExactDuplicateReviewPageState, inde
         widgets::technical_details(ui, ("exact_duplicate_group", index), |ui| {
             ui.label(format!("SHA-256: {}", group.sha256));
             ui.label(format!("Size: {} bytes", group.size_bytes));
-            ui.label(format!(
-                "Legacy CRC32/MD5/SHA-1 (narrowing only): {} / {} / {}",
-                group.legacy_crc32, group.legacy_md5, group.legacy_sha1
-            ));
             ui.label(format!("Recommendation: {:?}", group.recommendation));
             ui.label(format!("Multi-file protection: {:?}", group.multi_file));
             ui.label(format!("Readiness: {:?}", group.readiness));

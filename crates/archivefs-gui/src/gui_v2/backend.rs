@@ -235,6 +235,7 @@ pub(super) enum Command {
     },
     ScanDuplicates {
         games: Vec<Game>,
+        scope: super::duplicates_known::Scope,
         cancel: Arc<AtomicBool>,
     },
     /// Read-only: what the saved DAT audits say about one game.
@@ -299,6 +300,13 @@ pub(super) enum Command {
     UndoDuplicateRepair {
         generation: u64,
         record: Box<DuplicateRepairRecord>,
+        /// Only the files lying here; all of them when `None`.
+        only: Option<std::collections::BTreeSet<PathBuf>>,
+        cancel: Arc<AtomicBool>,
+    },
+    /// Deletes files in quarantine, after the person's own confirmation.
+    RemoveQuarantined {
+        wanted: Vec<(DuplicateRepairRecord, std::collections::BTreeSet<PathBuf>)>,
         cancel: Arc<AtomicBool>,
     },
     LoadRepairHistory,
@@ -513,6 +521,7 @@ impl Command {
             Command::ApplyDuplicateRepair { .. } => "ApplyDuplicateRepair",
             Command::ApplyDuplicateGroups { .. } => "ApplyDuplicateGroups",
             Command::UndoDuplicateRepair { .. } => "UndoDuplicateRepair",
+            Command::RemoveQuarantined { .. } => "RemoveQuarantined",
             Command::LoadRepairHistory => "LoadRepairHistory",
             Command::LooseChecksums { .. } => "LooseChecksums",
             Command::ZipLooseScan { .. } => "ZipLooseScan",
@@ -785,10 +794,13 @@ pub(super) enum Payload {
     },
     Verification(VerificationResult),
     Duplicates(DuplicateReport),
+    /// The ticked groups of a list made from saved checksums, compared now.
+    DuplicatesCompared(DuplicateReport),
     DuplicatePreview(Box<DuplicateRepairPreview>),
     DuplicateApplied(Box<DuplicateRepairRecord>),
     DuplicateGroupsApplied(Box<super::duplicates_bulk::Outcome>),
     DuplicateUndone(Box<super::duplicate_undo::DuplicateUndoResult>),
+    QuarantinedRemoved(Box<super::quarantine_page::Removed>),
     RepairHistory {
         duplicates: Vec<DuplicateRepairRecord>,
         playing_libraries: Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
@@ -797,6 +809,8 @@ pub(super) enum Payload {
         evidence: Vec<archivefs_core::dat::rename_apply::seal::JournalEvidence>,
         /// Renames EmuWiz ended in the middle of, read with History.
         interrupted_renames: Vec<super::organise::InterruptedRename>,
+        /// What a deletion cut off in the middle came to, in words.
+        cut_off: Option<String>,
     },
     /// The rename history could not be read at all (its folder unknown).
     RepairHistoryFailed(String),
@@ -1921,7 +1935,14 @@ pub(super) fn execute(
             super::identity_review_page::clear_system_at(&path, &archive_path)?;
             Ok(Payload::SystemCleared { archive_id })
         }
-        Command::ScanDuplicates { games, cancel } => {
+        Command::ScanDuplicates {
+            games,
+            scope,
+            cancel,
+        } if !matches!(scope, super::duplicates_known::Scope::WholeLibrary) => {
+            super::duplicates_known::look(id, games, scope, &cancel, answers)
+        }
+        Command::ScanDuplicates { games, cancel, .. } => {
             let candidates: Vec<_> = games
                 .iter()
                 .map(|game| game.archive.absolute_path.clone())
@@ -1930,17 +1951,28 @@ pub(super) fn execute(
                 archivefs_core::Config::load_default().map_err(|error| error.to_string())?;
             let trusted =
                 archivefs_core::safe_read::TrustedRoots::from_paths(config.source_folders.clone());
+            let mut gate = super::duplicates_known::PlayGate::now();
             let mut send = |progress| {
-                let _ = answers.send(Event::Progress { id, progress });
+                gate.pass(progress, &cancel, |progress| {
+                    let _ = answers.send(Event::Progress { id, progress });
+                });
             };
             let mut reporter = archivefs_core::job_progress::ProgressReporter::new(&mut send);
             // Configured game folders say what may be read, never which copy is
             // better: no folder here is a preferred "trusted root".
-            let report = archivefs_core::repair::scan_exact_duplicates_reporting(
+            let mut kept = default_database_path()
+                .and_then(|path| archivefs_core::ComparedFiles::load(&path))
+                .map_err(|error| log::debug!("the comparison is not kept: {error}"))
+                .ok();
+            let mut nothing = ();
+            let memory: &mut dyn archivefs_core::repair::ChecksumMemory = match &mut kept {
+                Some(kept) => kept,
+                None => &mut nothing,
+            };
+            let report = archivefs_core::repair::scan_exact_duplicates_remembering(
                 &candidates,
                 &trusted,
-                &[],
-                &std::collections::BTreeSet::new(),
+                memory,
                 Some(&cancel),
                 &mut reporter,
             )
@@ -2030,6 +2062,7 @@ pub(super) fn execute(
                     library: &library,
                     matched: &matched,
                     sources: &sources,
+                    run: &super::duplicates_bulk::new_run(),
                     journal_dir: &journal_dir,
                     published: &super::duplicates_page::published_game_files,
                 },
@@ -2051,11 +2084,24 @@ pub(super) fn execute(
         }
         Command::UndoDuplicateRepair {
             record,
+            only,
             cancel,
             generation,
-        } => Ok(Payload::DuplicateUndone(Box::new(
-            super::duplicate_undo::undo(*record, &cancel, generation),
-        ))),
+        } => {
+            use super::duplicate_undo::{keep_saved_checks, still_aside, undo_only};
+            let before = still_aside(&record.transaction);
+            let result = undo_only(*record, only, &cancel, generation);
+            keep_saved_checks(&before, &result.record.transaction, &cancel);
+            Ok(Payload::DuplicateUndone(Box::new(result)))
+        }
+        Command::RemoveQuarantined { wanted, cancel } => {
+            let sources = archivefs_core::Config::load_default()
+                .map_err(|error| error.to_string())?
+                .source_folders;
+            Ok(Payload::QuarantinedRemoved(Box::new(
+                super::quarantine_page::remove(id, wanted, &sources, &cancel, answers),
+            )))
+        }
         Command::LoadRepairHistory => {
             // Always answers: History must learn the read ended, also when
             // it could not be done, never keep saying it is checking.
@@ -2063,7 +2109,20 @@ pub(super) fn execute(
                 Ok(journal_dir) => {
                     let legacy_dirs =
                         archivefs_core::dat::rename_apply::seal::recognised_legacy_dirs();
-                    Ok(load_repair_history(&journal_dir, &legacy_dirs))
+                    let mut read = load_repair_history(&journal_dir, &legacy_dirs);
+                    // At the first look only: nothing is being deleted yet.
+                    static SETTLED: std::sync::Once = std::sync::Once::new();
+                    if let Payload::RepairHistory {
+                        duplicates,
+                        cut_off,
+                        ..
+                    } = &mut read
+                    {
+                        SETTLED.call_once(|| {
+                            *cut_off = super::quarantine_page::settle_cut_off_deletions(duplicates);
+                        });
+                    }
+                    Ok(read)
                 }
                 Err(error) => Ok(Payload::RepairHistoryFailed(error.to_string())),
             }
@@ -2821,6 +2880,11 @@ pub(super) fn prove_duplicate_group_now(
     if let Some(why) = super::duplicates_page::saves_refusal(group) {
         return Err(why);
     }
+    let members = group.members.iter().map(|one| one.path.clone()).collect();
+    let lists = super::duplicates_page::front_end_lists(&members);
+    if let Some(why) = super::duplicates_page::list_refusal(group, &lists) {
+        return Err(why);
+    }
     // Last: a library published while the files were read counts too.
     let published = published().map_err(|why| {
         format!("EmuWiz cannot tell which files your published libraries use: {why}")
@@ -2947,6 +3011,57 @@ pub(super) fn move_proven_group(
             .with_total(outcome.transaction.entries.len() as u64)
             .at(outcome.transaction.applied_count() as u64),
     });
+    Ok(DuplicateRepairRecord {
+        transaction: outcome.transaction,
+        trusted_root: trusted_root.to_path_buf(),
+        journal_dir: journal_dir.to_path_buf(),
+    })
+}
+
+/// Moves the proven copies of several groups under one receipt; each is proven
+/// again against the copy its own group keeps.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn move_proven_batch(
+    id: u64,
+    run: &str,
+    proposals: &[archivefs_core::repair::RepairProposal],
+    trusted_root: &Path,
+    journal_dir: &Path,
+    trusted: archivefs_core::safe_read::TrustedRoots,
+    cancel_reading: &AtomicBool,
+    answers: &Sender<Event>,
+) -> Result<DuplicateRepairRecord, NotMoved> {
+    let mut cache = archivefs_core::repair::DuplicateHashCache::new();
+    let mut transaction = archivefs_core::repair::build_quarantine_batch(
+        proposals,
+        trusted_root,
+        0,
+        &mut cache,
+        &trusted,
+        Some(cancel_reading),
+    )
+    .map_err(NotMoved::Refused)?;
+    archivefs_core::repair::mark_quarantine_run(&mut transaction, run);
+    let files = transaction.entries.len() as u64;
+    let mut moving = |done: usize| {
+        let _ = answers.send(Event::Progress {
+            id,
+            progress: super::activity::JobProgress::new("Moving copies to quarantine", "files")
+                .with_total(files)
+                .at(done as u64),
+        });
+    };
+    let outcome = archivefs_core::repair::apply_quarantine_batch(
+        &mut transaction,
+        trusted_root,
+        0,
+        trusted,
+        journal_dir,
+        &AtomicBool::new(false),
+        &mut cache,
+        &mut moving,
+    )
+    .map_err(|error| NotMoved::Uncertain(error.to_string()))?;
     Ok(DuplicateRepairRecord {
         transaction: outcome.transaction,
         trusted_root: trusted_root.to_path_buf(),
@@ -3613,5 +3728,6 @@ pub(super) fn load_repair_history(journal_dir: &Path, legacy_dirs: &[PathBuf]) -
         mame_reconstructions,
         evidence,
         interrupted_renames,
+        cut_off: None,
     }
 }

@@ -13,6 +13,7 @@ the last group of cases adds the safety edges of the repairs.
   D5-04  staging files left by an interrupted run are swept
   D5-05  a re-run adopts exactly the binaries its interrupted predecessor published
 """
+import fcntl
 import hashlib
 import os
 from pathlib import Path
@@ -25,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CLI = b"#!/bin/sh\necho cli\n"
 GUI = b"#!/bin/sh\necho gui\n"
 DESKTOP = "io.github.kiehntre.emuwiz"
-RECORDS_MARKER = 'manifest_records_tmp=$(mktemp -- "/proc/self/fd/8/.manifest-records.XXXXXX") ||'
+RECORDS_MARKER = 'manifest_records_tmp="/proc/self/fd/8/$staging_records_name"'
 ICON_COPY_MARKER = '    cp -- "$icon_source" "$icon_tmp"'
 
 
@@ -308,7 +309,7 @@ class D5RepairSafetyEdges(D5Fixture):
         # C: inside the intent rewrite, between the complete staging write and the atomic rename.
         "C": ('    chmod 0600 "$intent_tmp"', '    [ "${{rrs_slot:-}}" != {slot} ] || {stop}'),
         # D: the intent names the slot and its backup; nothing published yet.
-        "D": ('    binary_tmp=$(mktemp -- "/proc/self/fd/7/.emuwiz-binary.XXXXXX") || fail "could not stage binary"',
+        "D": ('    binary_tmp="/proc/self/fd/7/$staging_binary_name"',
               '    [ "$slot" != {slot} ] || {stop}'),
         # E: both binaries published (and recorded), the manifest not yet written.
         "E": ('install_alias_slot alias-archivefs-cli emuwiz-cli "$bin_dir/archivefs-cli"', '{stop}'),
@@ -647,6 +648,112 @@ class D5RepairSafetyEdges(D5Fixture):
             self.assertTrue(path.exists(), f"{path} was removed by the sweep")
         self.assertEqual((self.root / "target-file").read_text(), "target")
         self.assertTrue((self.bin / ".emuwiz-binary.abc123").is_symlink())
+
+    def staging_paths(self):
+        installer = self.data / "emuwiz-installer"
+        return [installer / ".manifest-records.new", installer / ".manifest.new", installer / ".install-intent.new",
+                self.bin / ".emuwiz-binary.new", self.data / f"applications/.{DESKTOP}.launcher.new"] + [
+                self.data / f"icons/hicolor/{n}x{n}/apps/.{DESKTOP}.new.png" for n in (32, 64, 128, 256, 512)]
+
+    def test_every_leftover_is_removed_by_its_own_fixed_name(self):
+        self.assertEqual(self.run_sh("--prefix", self.bin).returncode, 0)
+        for action in ((), ("--uninstall",)):
+            with self.subTest(action=action):
+                for path in self.staging_paths():
+                    path.write_bytes(b"half written")
+                result = self.run_sh("--prefix", self.bin, *action)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                for path in self.staging_paths():
+                    self.assertFalse(path.exists(), f"{path} was left behind")
+                    self.assertIn(f"earlier run: {path}\n", result.stdout)
+        # Nothing is ever deleted by searching or by a pattern.
+        self.assertNotIn("-delete", (ROOT / "install.sh").read_text())
+
+    def test_the_menu_never_sees_a_second_launcher_while_installing(self):
+        # A desktop menu lists every *.desktop file in this folder, hidden ones too.
+        seen = self.root / "seen"
+        apps = self.data / "applications"
+        for marker in ('    publish_asset file desktop "$desktop_tmp" "$desktop_gate"', '    rm -f -- "$desktop_tmp"\n    if [ "$desktop_unchanged"'):
+            self.hook(marker, f"ls -A {apps} >> {seen}")
+            for _ in range(2):  # first installation, then again over it
+                self.assertEqual(self.run_sh("--prefix", self.bin).returncode, 0)
+            shutil.copyfile(ROOT / "install.sh", self.script)
+            self.write_sums()
+        names = seen.read_text().splitlines()
+        self.assertIn(f".{DESKTOP}.launcher.new", names, "fixture: looked while the launcher was staged")
+        self.assertEqual({n for n in names if n.endswith(".desktop")}, {f"{DESKTOP}.desktop"})
+
+    def test_staging_files_stay_private_in_folders_with_a_default_acl(self):
+        # A default ACL replaces the umask. A user it names must get nothing from a staging file:
+        # whoever can write one while it is staged decides what is installed.
+        if not shutil.which("setfacl") or not shutil.which("getfacl"):
+            self.skipTest("setfacl/getfacl unavailable: default-ACL coverage not established")
+        self.assertEqual(self.run_sh("--prefix", self.bin).returncode, 0)
+        folders = {path.parent for path in self.staging_paths()}
+        # Our own id is a valid named entry everywhere, also where other ids are not mapped.
+        named = os.getuid()
+        for folder in folders:
+            subprocess.run(["setfacl", "-m", f"d:u::rwx,d:u:{named}:rwx,d:g::rwx,d:g:{os.getgid()}:rwx,d:m::rwx,d:o::---",
+                            str(folder)], check=True)
+        seen = self.root / "seen"
+        text = self.script.read_text()
+        self.assertEqual(text.count("\nnew_staging_file() {\n"), 1)
+        self.script.write_text(text.replace("\nnew_staging_file() {\n", f"""
+new_staging_file() {{
+    create_staging_file "$1" || return 1
+    {{ echo "FILE ${{1##*/}} $(stat -c %a -- "$1")"; getfacl -cpn -- "$1"; }} >>'{seen}'
+}}
+create_staging_file() {{
+"""))
+        (self.bundle / "bin/emuwiz").write_bytes(GUI + b"# new\n")
+        self.write_sums()
+        result = self.run_sh("--prefix", self.bin)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        records = [record.splitlines() for record in seen.read_text().split("FILE ")[1:]]
+        self.assertEqual({record[0].split()[0] for record in records}, {path.name for path in self.staging_paths()})
+        for record in records:
+            with self.subTest(staged=record[0]):
+                self.assertTrue(record[0].endswith(" 600"), record)
+                self.assertIn("mask::---", record)
+                self.assertIn("other::---", record)
+                inherited = [line for line in record if line.startswith((f"user:{named}:", f"group:{os.getgid()}:"))]
+                self.assertEqual(len(inherited), 2, "fixture: the folder's default ACL was not inherited")
+                for line in inherited:
+                    self.assertIn("#effective:---", line)
+
+    def test_a_staging_name_that_is_not_ours_stops_before_anything_is_published(self):
+        target = self.root / "target-file"
+        target.write_text("target")
+        for kind in ("symlink", "directory"):
+            for position in range(len(self.staging_paths())):
+                with self.subTest(kind=kind, position=position):
+                    shutil.rmtree(self.data, ignore_errors=True)
+                    shutil.rmtree(self.root / "real", ignore_errors=True)
+                    self.assertEqual(self.run_sh("--prefix", self.bin).returncode, 0)
+                    (self.bundle / "bin/emuwiz").write_bytes(GUI + b"# new\n")
+                    self.write_sums()
+                    path = self.staging_paths()[position]
+                    path.symlink_to(target) if kind == "symlink" else path.mkdir()
+                    result = self.run_sh("--prefix", self.bin)
+                    (self.bundle / "bin/emuwiz").write_bytes(GUI)
+                    self.write_sums()
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(f"needs the name {path}", result.stderr)
+                    self.assertEqual((self.bin / "emuwiz").read_bytes(), GUI)
+                    self.assertEqual(target.read_text(), "target")
+                    self.assertTrue(path.is_symlink() if kind == "symlink" else path.is_dir())
+
+    def test_two_runs_never_stage_in_one_prefix_together(self):
+        self.assertEqual(self.run_sh("--prefix", self.bin).returncode, 0)
+        before = {p.name: p.read_bytes() for p in self.bin.iterdir()}
+        held = os.open(self.bin, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, held)
+        fcntl.flock(held, fcntl.LOCK_EX)
+        for action in ((), ("--uninstall",)):
+            result = self.run_sh("--prefix", self.bin, *action)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("another installer operation is using", result.stderr)
+            self.assertEqual({p.name: p.read_bytes() for p in self.bin.iterdir()}, before)
 
 
 if __name__ == "__main__":

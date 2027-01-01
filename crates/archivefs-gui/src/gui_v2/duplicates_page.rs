@@ -8,15 +8,16 @@ use super::{
     equivalent_duplicates::bytes,
     imagery::{EmptyArt, empty_state},
     job_card::count,
-    library::{DuplicateGroup, DuplicateMember, DuplicateReport, Game},
+    library::{DuplicateGroup, DuplicateMember, DuplicateReport, Game, ReportOrigin},
     pages::{duplicate_readiness_label, primary},
 };
 use crate::ui::theme;
 use archivefs_core::dat::rename_apply::model::{EntryState, TransactionOperation};
+use archivefs_core::repair::front_end_lists::FrontEndLists;
 use archivefs_core::repair::{
     CanonicalRecommendation, ExactDuplicateGroup, ExactDuplicateScanReport,
     GroupQuarantineReadiness, QUARANTINE_DIRECTORY_NAME, apply_user_choice, members_share_one_name,
-    protect_group, recommend_keeper,
+    protect_group, recommend_named_keeper,
 };
 use eframe::egui::{self, RichText};
 use serde::{Deserialize, Serialize};
@@ -113,6 +114,17 @@ fn different_switch_titles(known: &[&Game]) -> bool {
         > 1
 }
 
+/// Whether the file goes by the name the catalogue verified for it.
+fn has_its_catalogue_name(game: &Game) -> bool {
+    let stem = game.archive.absolute_path.file_stem();
+    game.verified_content.as_ref().is_some_and(|content| {
+        content
+            .names
+            .iter()
+            .any(|name| stem == Some(std::ffi::OsStr::new(name)))
+    })
+}
+
 /// What the library knows that bytes do not: groups that are never changed,
 /// and which copy the evidence points to.
 fn judge(mut group: ExactDuplicateGroup, known: &[&Game]) -> ExactDuplicateGroup {
@@ -123,6 +135,11 @@ fn judge(mut group: ExactDuplicateGroup, known: &[&Game]) -> ExactDuplicateGroup
         protect_group(
             &mut group,
             archivefs_core::library_cleanup::duplicates::ARCADE_KEPT,
+        );
+    } else if group.members.iter().any(|member| is_bios(&member.path)) {
+        protect_group(
+            &mut group,
+            "emulators look for a BIOS or firmware file by its own name and place, so every copy is kept",
         );
     } else if known.iter().any(|game| game.is_preservation_only()) {
         protect_group(&mut group, "preservation recordings are always kept");
@@ -140,7 +157,12 @@ fn judge(mut group: ExactDuplicateGroup, known: &[&Game]) -> ExactDuplicateGroup
         .filter(|game| game.dat_exact.is_some())
         .map(|game| game.archive.absolute_path.clone())
         .collect();
-    recommend_keeper(&group, &verified, same_system)
+    let named: BTreeSet<PathBuf> = known
+        .iter()
+        .filter(|game| has_its_catalogue_name(game))
+        .map(|game| game.archive.absolute_path.clone())
+        .collect();
+    recommend_named_keeper(&group, &verified, &named, same_system)
 }
 
 /// What the save check before a move covers, for the page and the question.
@@ -239,6 +261,88 @@ pub(super) fn saves_refusal(group: &ExactDuplicateGroup) -> Option<String> {
         })
 }
 
+/// The front ends' lists that name some of `games`.
+pub(super) fn front_end_lists(games: &BTreeSet<PathBuf>) -> FrontEndLists {
+    // A test never reads the front ends of the machine it runs on.
+    let home = (!cfg!(test))
+        .then(archivefs_core::dat::rom_organisation::playlist_follow::home_folder)
+        .flatten();
+    FrontEndLists::read(home.as_deref(), games)
+}
+
+/// A system's own start-up file, as the catalogues mark it in its name, or
+/// anything kept in a folder for them.
+fn is_bios(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    name.to_ascii_lowercase().contains("[bios]")
+        || path.parent().is_some_and(|folder| {
+            folder.components().any(|part| {
+                part.as_os_str().eq_ignore_ascii_case("bios")
+                    || part.as_os_str().eq_ignore_ascii_case("firmware")
+            })
+        })
+}
+
+/// For the question before a move: the lists that still name files that go.
+pub(super) fn lists_left_behind(groups: &[ExactDuplicateGroup]) -> Vec<String> {
+    const SHOWN: usize = 3;
+    let mut lists: BTreeMap<&Path, usize> = BTreeMap::new();
+    for group in groups {
+        for member in &group.members {
+            if group.redundant_paths.contains(&member.path) {
+                for list in &member.named_in {
+                    *lists.entry(list).or_default() += 1;
+                }
+            }
+        }
+    }
+    if lists.is_empty() {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = lists
+        .iter()
+        .take(SHOWN)
+        .map(|(list, files)| {
+            format!(
+                "{} of these files are still named in the game list {}.",
+                count(*files as u64),
+                list.display()
+            )
+        })
+        .collect();
+    if lists.len() > SHOWN {
+        lines.push(format!(
+            "{} other game lists name some of them too.",
+            count((lists.len() - SHOWN) as u64)
+        ));
+    }
+    lines.push(LISTS_LEFT_ALONE.into());
+    lines
+}
+
+const LISTS_LEFT_ALONE: &str = "Another program wrote that list, and EmuWiz does not change it. The moved copies will show as missing there until that program refreshes its list, or until you put the files back.";
+
+/// Why this group may not move now because of a front end's list.
+pub(super) fn list_refusal(group: &ExactDuplicateGroup, lists: &FrontEndLists) -> Option<String> {
+    let needed = match lists.needed(&paths_of(group)) {
+        Ok(needed) => needed,
+        Err(why) => return Some(why),
+    };
+    group.redundant_paths.iter().find_map(|path| {
+        let why = needed.get(path)?;
+        Some(format!(
+            "'{}' is in the game list {}, which {}, so it is not moved",
+            path.display(),
+            why.list.display(),
+            if why.own_data {
+                "holds something of yours for it"
+            } else {
+                "does not name the other copy"
+            }
+        ))
+    })
+}
+
 /// Joins the core scan with what the library knows, protects groups whose
 /// bytes cannot tell the whole story, and asks core for a keeper suggestion.
 pub(super) fn build_report(
@@ -260,7 +364,19 @@ pub(super) fn build_report(
         ),
         Err(why) => vec![Err(why.clone()); report.groups.len()],
     };
+    let lists = front_end_lists(&report.groups.iter().flat_map(paths_of).collect());
     for (mut group, saves) in report.groups.into_iter().zip(saves) {
+        for member in &mut group.members {
+            member.named_in = lists.naming(&member.path);
+        }
+        match lists.needed(&paths_of(&group)) {
+            Ok(mut needed) => {
+                for member in &mut group.members {
+                    member.listed_in = needed.remove(&member.path);
+                }
+            }
+            Err(why) => protect_group(&mut group, &why),
+        }
         let known: Vec<&Game> = group
             .members
             .iter()
@@ -326,6 +442,7 @@ pub(super) fn build_report(
         storage: report.storage,
         from_previous_check: false,
         matched: Arc::new(report.matched),
+        origin: ReportOrigin::WholeLibrary,
     }
 }
 
@@ -335,15 +452,23 @@ pub(super) fn library_refusal(
     group: &ExactDuplicateGroup,
     library: &super::library::Library,
 ) -> Option<String> {
+    library_refusal_by(group, |path| {
+        library
+            .games
+            .iter()
+            .find(|game| game.archive.absolute_path == path)
+    })
+}
+
+/// [`library_refusal`] with the library's games found by `find`.
+pub(super) fn library_refusal_by<'a>(
+    group: &ExactDuplicateGroup,
+    find: impl Fn(&Path) -> Option<&'a Game>,
+) -> Option<String> {
     let known: Vec<&Game> = group
         .members
         .iter()
-        .filter_map(|member| {
-            library
-                .games
-                .iter()
-                .find(|game| game.archive.absolute_path == member.path)
-        })
+        .filter_map(|member| find(&member.path))
         .collect();
     if known.len() != group.members.len() {
         return Some("the library no longer lists every copy".into());
@@ -531,7 +656,7 @@ pub(super) struct Space {
     /// Moved to quarantine and not put back: still on the disk.
     pub quarantined: u64,
     pub quarantined_files: usize,
-    /// EmuWiz has no permanent removal, so nothing has been freed.
+    /// Given back by files the player had removed for good.
     pub recovered: u64,
 }
 
@@ -565,6 +690,11 @@ pub(super) struct State {
     pub(super) kind: Option<archivefs_core::library_cleanup::duplicates::CopyKind>,
     /// Several groups at once.
     pub(super) bulk: super::duplicates_bulk::State,
+    pub(super) quarantine: super::quarantine_page::State,
+    /// What saved checksums tell was asked for since the page was opened.
+    pub(super) asked_known: bool,
+    /// The ticked groups being compared now: each copy, and the one to keep.
+    pub(super) comparing: HashMap<PathBuf, PathBuf>,
     /// Tests: where ignored groups are saved instead of the settings folder.
     pub(super) ignore_path: Option<PathBuf>,
 }
@@ -820,18 +950,29 @@ impl App {
 
     pub(super) fn duplicates_page(&mut self, ui: &mut egui::Ui) {
         // The page header already names the page; the notes sit under Advanced.
+        if self.quarantine_view(ui) {
+            return;
+        }
         // Before anything was compared, comparing comes first.
         let first = self.duplicate_report.is_some() || self.duplicate_review.kind.is_some();
         if first {
             self.copies_section(ui);
         }
-        self.equivalent_duplicates_section(ui);
+        // Another search comes after what was found already.
+        let found = self
+            .duplicate_report
+            .as_ref()
+            .is_some_and(|report| !report.groups.is_empty());
+        if !found {
+            self.equivalent_duplicates_section(ui);
+        }
         crate::ui::page_kit::advanced_section(ui, "duplicates-explained", |ui| {
             ui.label("Only byte-identical files are called exact duplicates. Different regions, revisions and titles remain separate unless their contents are proven identical.");
             ui.label(SAVES_CHECKED);
         });
         self.duplicate_repair_status(ui);
         self.duplicates_bulk_parts(ui);
+        self.look_up_known_copies();
         let Some(report) = self.duplicate_report.take() else {
             self.duplicates_not_checked(ui);
             if !first {
@@ -841,6 +982,9 @@ impl App {
         };
         // Taken out for the frame rather than copied: it can be large.
         let action = self.duplicate_results(ui, &report);
+        if found {
+            self.equivalent_duplicates_section(ui);
+        }
         let mut again = false;
         let grouped = action.and_then(|action| match action {
             Action::Keep(sha, path) => {
@@ -865,6 +1009,13 @@ impl App {
                 });
                 None
             }
+            Action::Preview(index) if report.origin == ReportOrigin::SavedChecksums => {
+                if let Some(group) = report.exact_groups.get(index) {
+                    let group = self.duplicate_review.effective(group);
+                    self.compare_chosen_copies(&[group]);
+                }
+                None
+            }
             Action::Preview(index) => Some(index),
             Action::Tick(sha, on) => {
                 self.duplicate_review.bulk.tick(sha, on);
@@ -881,9 +1032,13 @@ impl App {
             }
             Action::PreviewTicked => {
                 let groups = self.duplicate_review.ticked_groups(&report);
-                self.duplicate_review
-                    .bulk
-                    .open(groups, report.matched.clone());
+                if report.origin == ReportOrigin::SavedChecksums {
+                    self.compare_chosen_copies(&groups);
+                } else {
+                    self.duplicate_review
+                        .bulk
+                        .open(groups, report.matched.clone());
+                }
                 None
             }
             Action::CheckAgain => {
@@ -904,15 +1059,23 @@ impl App {
     }
 
     /// The preview, its result and its Undo, on the page that started it.
-    fn duplicate_repair_status(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn duplicate_repair_status(&mut self, ui: &mut egui::Ui) {
         if let Some(message) = self.repair_result.clone() {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.strong("Last quarantine or Undo");
                 ui.label(message);
-                ui.label("Quarantined files stay on the same disk. They can be put back from History while their receipt proves it is safe.");
-                if ui.button("Open History & Undo").clicked() {
-                    self.go(Route::Section(Section::History));
-                }
+                let (_, aside) = quarantined(&self.repair_history);
+                ui.horizontal_wrapped(|ui| {
+                    if aside > 0
+                        && !self.duplicate_review.quarantine.open
+                        && ui.button("See what is in quarantine").clicked()
+                    {
+                        self.duplicate_review.quarantine.open = true;
+                    }
+                    if ui.button("Open History & Undo").clicked() {
+                        self.go(Route::Section(Section::History));
+                    }
+                });
             });
         }
         if let Some(preview) = self.repair_preview.clone() {
@@ -983,25 +1146,45 @@ impl App {
         self.duplicate_review.load_ignores();
         self.duplicate_review.refresh(report);
         let storage = &report.storage;
-        ui.label(format!(
-            "{} files examined · {} exact groups · {} files shared a size, {} were read completely",
-            count(report.files_examined as u64),
-            count(report.groups.len() as u64),
-            count(storage.same_size_files as u64),
-            count(storage.hashed_files as u64),
-        ));
+        ui.label(match report.origin {
+            ReportOrigin::WholeLibrary => format!(
+                "{} files examined · {} exact groups · {} files shared a size, {} were read completely",
+                count(report.files_examined as u64),
+                count(report.groups.len() as u64),
+                count(storage.same_size_files as u64),
+                count(storage.hashed_files as u64),
+            ),
+            ReportOrigin::SavedChecksums => format!(
+                "{} groups of identical files, by the checksums earlier checks saved. The ones you choose are compared again before anything moves.",
+                count(report.groups.len() as u64),
+            ),
+            ReportOrigin::ExtraCopies => format!(
+                "{} games with extra copies, from Rename Games. They were compared just now.",
+                count(report.groups.len() as u64),
+            ),
+        });
+        if let Some(job) = self
+            .duplicate_job
+            .and_then(|id| self.activity.jobs.get(&id))
+            && super::job_card::show(ui, job, false).cancel
+        {
+            job.request_cancel();
+        }
         if report.from_previous_check {
             ui.colored_label(
                 theme::warning(ui),
                 "These are the results of the previous check, from before your last quarantine. EmuWiz reads a group again before it moves anything in it.",
             );
         }
-        let busy = self.repair_job.is_some() || self.repair_preview.is_some();
+        let busy = self.repair_job.is_some()
+            || self.repair_preview.is_some()
+            || self.duplicate_job.is_some();
         let mut action = None;
-        if ui
-            .add_enabled(!busy, egui::Button::new("Check again"))
-            .clicked()
-        {
+        let again = match report.origin {
+            ReportOrigin::WholeLibrary => "Check again",
+            _ => "Look through the whole library",
+        };
+        if ui.add_enabled(!busy, egui::Button::new(again)).clicked() {
             action = Some(Action::CheckAgain);
         }
         if storage.skipped_remote + storage.symlinks + storage.hard_links > 0 {
@@ -1103,6 +1286,8 @@ impl App {
         };
         let mut space = view.space;
         (space.quarantined, space.quarantined_files) = quarantined(&self.repair_history);
+        let (freed, removed) = super::quarantine_page::removed_so_far(&self.repair_history);
+        space.recovered = freed;
         ui.add_space(theme::SPACE_SM);
         for (title, amount, meaning) in [
             (
@@ -1122,14 +1307,20 @@ impl App {
                 "In quarantine",
                 bytes(space.quarantined),
                 format!(
-                    "{} file(s) moved aside and still on the same disk; they can be put back from History.",
+                    "{} file(s) moved aside and still on the same disk; they can be put back under In quarantine above.",
                     count(space.quarantined_files as u64)
                 ),
             ),
             (
                 "Storage actually reclaimed",
                 bytes(space.recovered),
-                "EmuWiz has not permanently removed anything.".to_string(),
+                match removed {
+                    0 => "EmuWiz has not permanently removed anything.".to_string(),
+                    _ => format!(
+                        "{} file(s) removed for good, as you confirmed.",
+                        count(removed as u64)
+                    ),
+                },
             ),
         ] {
             ui.horizontal_wrapped(|ui| {
@@ -1373,9 +1564,14 @@ fn group_card(
     }
     match &effective.recommendation {
         CanonicalRecommendation::Evidence { reason, .. } => {
-            ui.label(format!(
-                "Suggested because {reason}. You can choose another copy."
-            ));
+            // Where one is needed, moving it instead is refused.
+            let free = exact.members.iter().all(|one| one.needed_here().is_none());
+            let other = if free {
+                " You can choose another copy."
+            } else {
+                ""
+            };
+            ui.label(format!("Suggested because {reason}.{other}"));
         }
         CanonicalRecommendation::UserChosen(_) if !ignored => {
             ui.label("Your choice.");

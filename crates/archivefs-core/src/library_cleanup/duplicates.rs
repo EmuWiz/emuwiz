@@ -133,6 +133,9 @@ pub struct CopyEvidence {
     /// An original and the playable copy that was made from it, as recorded
     /// when it was made: versions of one game, both kept.
     pub playable_copies: Vec<(PathBuf, PathBuf)>,
+    /// Where files were that are in quarantine now: the library still has
+    /// them there, and they are no copies of anything any more.
+    pub set_aside: std::collections::BTreeSet<PathBuf>,
 }
 
 /// One kind's figure.
@@ -311,7 +314,8 @@ pub struct SystemSavings {
 /// were replaced by a rename or belong to a folder no longer in the settings
 /// are not among them. For a worker thread, never the window's.
 pub fn find_duplicate_files(db: &Database, evidence: &CopyEvidence) -> Result<DuplicateFiles> {
-    let files = db.present_files_for_duplicates()?;
+    let mut files = db.present_files_for_duplicates()?;
+    files.retain(|file| !evidence.set_aside.contains(&file.path));
     let mut evidence = evidence.clone();
     let same = crate::database::group_same_game_contents(&files, &db.verified_game_contents()?);
     evidence.packed.extend(
@@ -815,6 +819,7 @@ mod tests {
                 "/h/sms/A.zip",
             ])],
             playable_copies: vec![("/g/amiga/G.ipf".into(), "/g/amiga/G.adf".into())],
+            ..CopyEvidence::default()
         };
         let found = group_duplicates(&files, &evidence);
         assert!(found.compared);

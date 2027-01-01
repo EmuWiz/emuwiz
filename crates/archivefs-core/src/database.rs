@@ -140,6 +140,8 @@ mod chd_redump_tests;
 #[path = "database/cue_bin_tests.rs"]
 mod cue_bin_tests;
 mod dat_current;
+mod name_candidates;
+pub use name_candidates::SavedNameCandidates;
 mod dat_relink;
 #[cfg(test)]
 pub(crate) use dat_relink::ListedEntry;
@@ -190,6 +192,8 @@ mod collection_records;
 mod disc_order_tests;
 pub use collection_records::{CollectionRecordRow, CollectionSourceFolder};
 pub(crate) mod combine_records;
+mod compared_files;
+pub use compared_files::ComparedFiles;
 mod duplicate_files_reads;
 mod folder_cleanup_reads;
 pub use duplicate_files_reads::{
@@ -5181,6 +5185,9 @@ fn reserve_new_archive_id(tx: &Connection) -> Result<i64> {
         "dat_recheck_attempts",
         "game_collection_items",
         "dat_catalogue_set_no_matches",
+        // Made on first use (no schema number): a removed game's id is not
+        // handed out again while a decision about its names is kept.
+        "dat_name_candidates",
     ] {
         let exists: bool = tx
             .query_row(

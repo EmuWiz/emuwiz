@@ -543,6 +543,7 @@ fn consecutive_moves_use_previous_results_marked_as_such_and_undo_drops_them_all
         id,
         generation: 1,
         before: moved.clone(),
+        only: None,
     });
     let result = super::super::duplicate_undo::undo(moved, &AtomicBool::new(false), 1);
     answers
@@ -1003,6 +1004,7 @@ fn late_answers_and_failed_undo_leave_no_stale_result() {
                     id,
                     generation: 1,
                     before: record.clone(),
+                    only: None,
                 });
                 finish(&mut app, id, Err(error));
             }
@@ -1132,8 +1134,8 @@ fn a_group_whose_link_moved_leaves_the_report() {
 
 // --- several groups at once ---
 
-/// One list, one confirmation: every approved group moves with its own
-/// receipt, a group that changed since the check is left alone and named, and
+/// One list, one confirmation: the approved groups move under one receipt and
+/// after one reading of what the library depends on, a group that changed since the check is left alone and named, and
 /// the whole selection goes back in one press.
 #[test]
 fn several_ready_groups_move_together_and_go_back_together() {
@@ -1185,12 +1187,18 @@ fn several_ready_groups_move_together_and_go_back_together() {
     let library = bench.library();
     let sources = [bench.temp.path().to_path_buf()];
     let journal_dir = bench.temp.path().join("journals");
+    let readings = std::cell::Cell::new(0);
+    let counted = || {
+        readings.set(readings.get() + 1);
+        none()
+    };
     let ground = duplicates_bulk::Ground {
         library: &library,
         matched: &report.matched,
         sources: &sources,
+        run: "one-selection",
         journal_dir: &journal_dir,
-        published: &none,
+        published: &counted,
     };
     let (answers, _rx) = std::sync::mpsc::channel();
     let outcome = duplicates_bulk::apply(
@@ -1201,7 +1209,17 @@ fn several_ready_groups_move_together_and_go_back_together() {
         &answers,
     )
     .unwrap();
-    assert_eq!(outcome.records.len(), 2, "{outcome:?}");
+    assert_eq!(readings.get(), 1, "one reading for the whole run");
+    assert_eq!(outcome.records.len(), 1, "{outcome:?}");
+    assert_eq!(outcome.groups_moved, 2);
+    let receipt = &outcome.records[0].transaction;
+    assert_eq!(receipt.entries.len(), 2);
+    for (entry, group) in receipt.entries.iter().zip([&groups[0], &groups[2]]) {
+        assert_eq!(
+            archivefs_core::repair::kept_copy_of(entry).as_deref(),
+            group.recommendation.retained_path()
+        );
+    }
     assert_eq!(outcome.refused.len(), 1);
     assert_eq!(outcome.failed, None);
     assert!(changed.exists());
@@ -1232,7 +1250,7 @@ fn several_ready_groups_move_together_and_go_back_together() {
     assert!(said.contains("2 file(s) of 2 group(s)"), "{said}");
     assert!(said.contains("1 group(s) no longer passed"), "{said}");
     assert!(app.repair_job.is_none() && app.duplicate_report.is_none());
-    assert_eq!(app.repair_history.len(), 2);
+    assert_eq!(app.repair_history.len(), 1);
     let shown = crate::gui_v2::tests::text(&crate::gui_v2::tests::frame(
         &context,
         &mut app,
@@ -1241,7 +1259,7 @@ fn several_ready_groups_move_together_and_go_back_together() {
     assert!(
         shown
             .iter()
-            .any(|line| line.contains("Put the last selection back (2 groups)")),
+            .any(|line| line.contains("Put the last selection back (2 files)")),
         "{shown:?}"
     );
 }
@@ -1287,6 +1305,7 @@ fn a_group_checked_before_a_new_emulator_appeared_does_not_move() {
         library: &library,
         matched: &report.matched,
         sources: &sources,
+        run: "one-selection",
         journal_dir: &journal_dir,
         published: &none,
     };
@@ -1298,4 +1317,346 @@ fn a_group_checked_before_a_new_emulator_appeared_does_not_move() {
     assert_eq!(outcome.refused.len(), 2);
     assert!(stale.members.iter().all(|member| member.path.exists()));
     set(&[]);
+}
+
+#[test]
+fn the_file_with_its_whole_catalogue_name_is_suggested_over_one_with_another_name() {
+    let mut bench = Bench::new();
+    let right = bench.add("Game (World).gb", "gb", b"cartridge");
+    let other = bench.add("Game.gb", "gb", b"cartridge");
+    let none = bench.report();
+    assert_eq!(none.exact_groups[0].recommendation.retained_path(), None);
+    for game in &mut bench.games {
+        game.verified_content = Some(Box::new(super::super::library::VerifiedContent {
+            names: vec!["Game (World)".into()],
+            sha1: None,
+            sha256: None,
+        }));
+    }
+    let report = bench.report();
+    let group = &report.exact_groups[0];
+    assert_eq!(group.recommendation.retained_path(), Some(right.as_path()));
+    assert_eq!(group.redundant_paths, [other]);
+}
+
+#[test]
+fn the_only_listed_copy_is_suggested_and_never_moved() {
+    let mut bench = Bench::new();
+    let listed = bench.add("gb/a/Game.gb", "gb", b"cartridge");
+    let other = bench.add("gb/b/Game.gb", "gb", b"cartridge");
+    let list = bench.temp.path().join("gb/gamelist.xml");
+    let entry = |name: &str| format!("<game><path>./{name}</path></game>");
+    std::fs::write(
+        &list,
+        format!("<gameList>{}</gameList>", entry("a/Game.gb")),
+    )
+    .unwrap();
+    let group = bench.report().exact_groups.remove(0);
+    assert_eq!(group.recommendation.retained_path(), Some(listed.as_path()));
+    assert!(group.recommendation.reason().contains("game list"));
+    let wrong = apply_user_choice(&group, &other).unwrap();
+    assert!(wrong.readiness != GroupQuarantineReadiness::Safe);
+    // The list changed after the check: the last look says so.
+    let all: BTreeSet<PathBuf> = [listed, other].into();
+    assert_eq!(list_refusal(&group, &front_end_lists(&all)), None);
+    std::fs::write(
+        &list,
+        format!("<gameList>{}</gameList>", entry("b/Game.gb")),
+    )
+    .unwrap();
+    let refused = list_refusal(&group, &front_end_lists(&all)).unwrap();
+    assert!(refused.contains("gamelist.xml"), "{refused}");
+}
+
+#[test]
+fn the_receipts_of_one_selection_are_one_history_row_and_one_undo() {
+    use super::super::{duplicates_bulk, history_view};
+    let mut bench = Bench::new();
+    for (name, body) in [
+        ("Alpha", b"first body".as_slice()),
+        ("Beta", b"second body..".as_slice()),
+        ("Gamma", b"third body.....".as_slice()),
+    ] {
+        bench.pair(name, body);
+    }
+    let report = bench.report();
+    let library = bench.library();
+    let sources = [bench.temp.path().to_path_buf()];
+    let journal_dir = bench.temp.path().join("journals");
+    let none = || Ok(Default::default());
+    let (answers, _rx) = std::sync::mpsc::channel();
+    let move_one = |index: usize, run: &str| {
+        let group = &report.exact_groups[index];
+        let ground = duplicates_bulk::Ground {
+            library: &library,
+            matched: &report.matched,
+            sources: &sources,
+            run,
+            journal_dir: &journal_dir,
+            published: &none,
+        };
+        let chosen = apply_user_choice(group, &group.members[0].path).unwrap();
+        duplicates_bulk::apply(1, vec![chosen], &ground, &Default::default(), &answers)
+            .unwrap()
+            .records
+            .remove(0)
+    };
+    let mut history = vec![move_one(0, "b"), move_one(1, "b"), move_one(2, "a")];
+    let rows = |history: &[DuplicateRepairRecord]| {
+        history_view::build_entries(
+            &history_view::HistorySources {
+                quarantine: history,
+                playing_library: &[],
+                organisation: &[],
+                mame: &[],
+                evidence: &[],
+            },
+            None,
+        )
+    };
+    let shown = rows(&history);
+    assert_eq!(shown.len(), 2);
+    let whole = shown
+        .iter()
+        .find(|row| row.transaction.entries.len() == 2)
+        .unwrap();
+    assert_eq!(whole.undo, history_view::UndoStatus::Available);
+    assert_eq!(duplicates_bulk::still_aside(&history, "b").len(), 2);
+
+    // One receipt is back: the row says so, and its Undo goes on with the rest.
+    let first = duplicates_bulk::still_aside(&history, "b")[0]
+        .transaction_id
+        .clone();
+    let at = history
+        .iter()
+        .position(|one| one.transaction.transaction_id == first)
+        .unwrap();
+    let undone = super::super::duplicate_undo::undo(history[at].clone(), &Default::default(), 1);
+    assert!(undone.outcome.is_ok());
+    history[at] = undone.record;
+    let left = duplicates_bulk::still_aside(&history, "b");
+    assert_eq!(left.len(), 1);
+    let shown = rows(&history);
+    let whole = shown
+        .iter()
+        .find(|row| row.transaction.entries.len() == 2)
+        .unwrap();
+    assert_eq!(whole.transaction_id, left[0].transaction_id);
+    assert_eq!(
+        whole.outcome,
+        history_view::Outcome::Quarantine {
+            still: 1,
+            back: 1,
+            gone: 0
+        }
+    );
+    // Read from the receipts, so also after a restart.
+    assert!(duplicates_bulk::last_selection(&history).is_some());
+
+    // With the last one done, the page asks once for the library again.
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.library_reload_wanted = false;
+    app.put_back_next();
+    assert!(app.library_reload_wanted);
+}
+
+#[test]
+fn one_file_of_a_receipt_is_put_back_and_the_rest_stays_in_quarantine() {
+    use super::super::{duplicate_undo, duplicates_bulk, quarantine_page};
+    let mut bench = Bench::new();
+    bench.pair("Alpha", b"first body");
+    bench.pair("Beta", b"second body..");
+    let report = bench.report();
+    let library = bench.library();
+    let sources = [bench.temp.path().to_path_buf()];
+    let none = || Ok(Default::default());
+    let ground = duplicates_bulk::Ground {
+        library: &library,
+        matched: &report.matched,
+        sources: &sources,
+        run: "one",
+        journal_dir: &bench.temp.path().join("journals"),
+        published: &none,
+    };
+    let groups = report
+        .exact_groups
+        .iter()
+        .map(|group| apply_user_choice(group, &group.members[0].path).unwrap())
+        .collect();
+    let (answers, _rx) = std::sync::mpsc::channel();
+    let mut history = duplicates_bulk::apply(1, groups, &ground, &Default::default(), &answers)
+        .unwrap()
+        .records;
+    assert_eq!(history.len(), 1);
+    let all = quarantine_page::aside(&history);
+    assert_eq!(all.len(), 2);
+    assert!(all.iter().all(|one| one.kept.is_some() && one.now.exists()));
+
+    let wanted = quarantine_page::by_receipt(&all, &[all[0].now.clone()].into());
+    assert_eq!(wanted.len(), 1);
+    let (_, only) = wanted[0].clone();
+    assert_eq!(only.as_ref().map(BTreeSet::len), Some(1));
+    let undone = duplicate_undo::undo_only(history.remove(0), only, &Default::default(), 1);
+    assert!(undone.outcome.is_ok(), "{:?}", undone.outcome);
+    assert!(all[0].from.exists() && !all[0].now.exists());
+    assert!(!all[1].from.exists() && all[1].now.exists());
+
+    // The other one is still offered, and goes back the same way.
+    let history = vec![undone.record];
+    let left = quarantine_page::aside(&history);
+    assert_eq!(left, [all[1].clone()]);
+    let wanted = quarantine_page::by_receipt(&left, &[left[0].now.clone()].into());
+    assert_eq!(wanted[0].1, None);
+    let undone = duplicate_undo::undo_only(history[0].clone(), None, &Default::default(), 2);
+    assert!(undone.record.transaction.is_fully_rolled_back());
+    assert!(all[1].from.exists());
+}
+
+#[test]
+fn the_listed_copy_stays_over_a_better_name_and_lists_left_behind_are_said() {
+    let mut bench = Bench::new();
+    let (good, marked) = bench.pair("Alpha", b"cartridge");
+    let entry = |path: &Path| {
+        let name = path.file_name().unwrap().to_string_lossy();
+        format!("<game><path>./{name}</path></game>")
+    };
+    let folder = good.parent().unwrap().to_path_buf();
+    std::fs::write(
+        folder.join("gamelist.xml"),
+        format!("<gameList>{}{}</gameList>", entry(&good), entry(&marked)),
+    )
+    .unwrap();
+    // Both are listed: the name decides, and the question says what is left.
+    let group = bench.report().exact_groups.remove(0);
+    assert_eq!(group.recommendation.retained_path(), Some(good.as_path()));
+    let said = lists_left_behind(std::slice::from_ref(&group)).join(" ");
+    assert!(said.starts_with("1 of these files"), "{said}");
+    assert!(said.contains("gamelist.xml") && said.contains("show as missing"));
+    // Another list knows only the copy with the worse name.
+    std::fs::write(
+        folder.join("metadata.pegasus.txt"),
+        format!(
+            "game: Alpha\nfile: {}\n",
+            marked.file_name().unwrap().to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let group = bench.report().exact_groups.remove(0);
+    assert_eq!(group.recommendation.retained_path(), Some(marked.as_path()));
+    assert!(group.recommendation.reason().contains("better name"));
+}
+
+#[test]
+fn bios_files_are_kept_whatever_their_copies() {
+    let mut bench = Bench::new();
+    bench.add("gb/[BIOS] Boot ROM (World).gb", "gb", b"start");
+    bench.add("gb/[BIOS] Boot ROM (World) (copy 1).gb", "gb", b"start");
+    bench.add("ps1/bios/scph1001.bin", "ps1", b"another start");
+    bench.add("ps1/scph1001.bin", "ps1", b"another start");
+    bench.pair("Biosphere", b"a game");
+    let report = bench.report();
+    assert_eq!(report.exact_groups.len(), 3);
+    for group in &report.exact_groups {
+        let bios = group.members.iter().any(|member| is_bios(&member.path));
+        let blocked = matches!(group.readiness, GroupQuarantineReadiness::Blocked(_));
+        assert_eq!(bios, blocked, "{:?}", group.members[0].path);
+    }
+}
+
+#[test]
+fn a_file_removed_for_good_frees_space_and_the_rest_can_still_come_back() {
+    use super::super::{duplicate_undo, duplicates_bulk, history_view, quarantine_page};
+    let mut bench = Bench::new();
+    bench.pair("Alpha", b"first body");
+    bench.pair("Beta", b"second body..");
+    let report = bench.report();
+    let library = bench.library();
+    let sources = [bench.temp.path().to_path_buf()];
+    let none = || Ok(Default::default());
+    let ground = duplicates_bulk::Ground {
+        library: &library,
+        matched: &report.matched,
+        sources: &sources,
+        run: "one",
+        journal_dir: &bench.temp.path().join("journals"),
+        published: &none,
+    };
+    let groups = report
+        .exact_groups
+        .iter()
+        .map(|group| apply_user_choice(group, &group.members[0].path).unwrap())
+        .collect();
+    let (answers, _rx) = std::sync::mpsc::channel();
+    let history = duplicates_bulk::apply(1, groups, &ground, &Default::default(), &answers)
+        .unwrap()
+        .records;
+    let all = quarantine_page::aside(&history);
+    let wanted = vec![(history[0].clone(), [all[0].now.clone()].into())];
+    let gone = quarantine_page::remove(2, wanted, &sources, &Default::default(), &answers);
+    assert!(!all[0].now.exists() && all[1].now.exists());
+    assert!(all[0].kept.as_ref().unwrap().exists());
+
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.repair_history = history;
+    let id = app
+        .activity
+        .queue("Removing", Route::Section(Section::Duplicates), true);
+    app.quarantined_removed(id, gone);
+    assert_eq!(quarantined(&app.repair_history).1, 1);
+    let (freed, files) = quarantine_page::removed_so_far(&app.repair_history);
+    assert!(files == 1 && freed > 0);
+    assert!(
+        app.repair_result
+            .as_ref()
+            .unwrap()
+            .contains("1 file(s) removed for good")
+    );
+    assert_eq!(
+        quarantine_page::aside(&app.repair_history),
+        [all[1].clone()]
+    );
+    let rows = history_view::build_entries(
+        &history_view::HistorySources {
+            quarantine: &app.repair_history,
+            playing_library: &[],
+            organisation: &[],
+            mame: &[],
+            evidence: &[],
+        },
+        None,
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].outcome.label(),
+        "1 still in quarantine, 1 removed for good"
+    );
+    assert_eq!(rows[0].undo, history_view::UndoStatus::Available);
+
+    let record = app.repair_history.remove(0);
+    let undone = duplicate_undo::undo(record, &Default::default(), 1);
+    assert!(undone.outcome.is_ok(), "{:?}", undone.outcome);
+    assert!(all[1].from.exists() && !all[0].from.exists());
+    let record = undone.record;
+    assert!(quarantine_page::aside(std::slice::from_ref(&record)).is_empty());
+    assert_eq!(quarantine_page::removed_so_far(&[record]).1, 1);
+}
+
+#[test]
+fn dropped_results_are_looked_up_again_and_found_ones_come_before_another_search() {
+    let mut bench = Bench::new();
+    bench.add("a/Game.z64", "N64", b"nintendo");
+    bench.add("b/Game.z64", "N64", b"nintendo");
+    let saved = bench.temp.path().join(IGNORE_FILE);
+    let (context, mut app) = app_with(bench.report(), saved);
+    let strings = text(&frame(&context, &mut app, SIZE));
+    let at = |wanted: &str| strings.iter().position(|s| s.starts_with(wanted));
+    let groups = at("All groups (1)").expect("the groups are listed");
+    assert!(at("Same game, different format").is_none_or(|other| groups < other));
+
+    app.duplicate_review.asked_known = true;
+    app.forget_duplicate_results();
+    assert!(app.duplicate_report.is_none());
+    assert!(!app.duplicate_review.asked_known);
 }

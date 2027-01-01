@@ -1465,6 +1465,12 @@ pub fn relink_saved_results(
         }
         Err(error) => log::warn!("results were not carried over by their entries: {error}"),
     }
+    match keep_results_of_updated_lists(&mut database, configured, &installed) {
+        Ok(kept) => report.relinked += kept.relinked,
+        Err(error) => {
+            log::warn!("results of updated lists were not kept by their entries: {error}")
+        }
+    }
     Ok(report)
 }
 
@@ -1505,8 +1511,6 @@ fn relink_by_matched_entry(
     for ((ecosystem, name), results) in by_list {
         let lower = name.to_ascii_lowercase();
         // Only lists whose name or file says they are this list are read.
-        // Per (size, algorithm, value): every (game, file) the list gives it.
-        type Dumps = HashMap<(u64, String, String), BTreeSet<(String, String)>>;
         let mut same: Vec<(&crate::database::InstalledList, Dumps)> = Vec::new();
         for list in installed {
             let Some(row) = configured.get(&list.source_id) else {
@@ -1534,25 +1538,7 @@ fn relink_by_matched_entry(
             {
                 continue;
             }
-            let mut entries: Dumps = HashMap::new();
-            for game in &parsed.games {
-                for rom in &game.roms {
-                    let Some(size) = rom.size_bytes else { continue };
-                    for (algorithm, value) in [
-                        ("sha1", &rom.sha1),
-                        ("md5", &rom.md5),
-                        ("crc32", &rom.crc32),
-                        ("sha256", &rom.sha256),
-                    ] {
-                        if let Some(value) = value {
-                            entries
-                                .entry((size, algorithm.into(), value.to_ascii_lowercase()))
-                                .or_default()
-                                .insert((game.name.clone(), rom.name.clone()));
-                        }
-                    }
-                }
-            }
+            let entries = dumps_of(&parsed);
             same.push((list, entries));
         }
         // Exactly one newer form of the list, or none is chosen.
@@ -1560,18 +1546,7 @@ fn relink_by_matched_entry(
             continue;
         };
         for result in results {
-            let entry = &result.entry;
-            let key = (
-                entry.size,
-                algorithm_key(&entry.algorithm),
-                entry.value.clone(),
-            );
-            // The newer list must still give this dump exactly the entry the
-            // result matched, and no other: a second game with the same dump
-            // would make a new check say "several matches", never one.
-            let only = entries.get(&key).is_some_and(|named| {
-                named.len() == 1 && named.contains(&(entry.game.clone(), entry.rom.clone()))
-            });
+            let only = still_the_only_entry(entries, result);
             if only {
                 moves.push((result.id, result.archive_id, list));
             }
@@ -1585,6 +1560,109 @@ fn relink_by_matched_entry(
         report.relinked,
         gone.len(),
         report.already_there
+    );
+    Ok(report)
+}
+
+/// Per (size, algorithm, value): every (game, file) a list gives it.
+type Dumps = HashMap<(u64, String, String), BTreeSet<(String, String)>>;
+
+fn dumps_of(parsed: &super::model::ParsedDat) -> Dumps {
+    let mut entries: Dumps = HashMap::new();
+    for game in &parsed.games {
+        for rom in &game.roms {
+            let Some(size) = rom.size_bytes else { continue };
+            for (algorithm, value) in [
+                ("sha1", &rom.sha1),
+                ("md5", &rom.md5),
+                ("crc32", &rom.crc32),
+                ("sha256", &rom.sha256),
+            ] {
+                if let Some(value) = value {
+                    entries
+                        .entry((size, algorithm.into(), value.to_ascii_lowercase()))
+                        .or_default()
+                        .insert((game.name.clone(), rom.name.clone()));
+                }
+            }
+        }
+    }
+    entries
+}
+
+/// Whether `entries` still gives the dump of `entry` exactly the entry the
+/// result matched, and no other: a second game with the same dump would make
+/// a new check say "several matches", never one.
+fn still_the_only_entry(entries: &Dumps, result: &crate::database::GoneResult) -> bool {
+    let entry = &result.entry;
+    let key = (
+        entry.size,
+        algorithm_key(&entry.algorithm),
+        entry.value.clone(),
+    );
+    entries.get(&key).is_some_and(|named| {
+        named.len() == 1 && named.contains(&(entry.game.clone(), entry.rom.clone()))
+    })
+}
+
+/// A list that kept its id and got new content (a managed list updated in
+/// place): a verified result is kept, with no game read, when the very entry
+/// it matched is in the new content unchanged. It then names the new digest.
+/// Every other result of the list stays as it was and is checked again;
+/// nothing is promoted.
+fn keep_results_of_updated_lists(
+    database: &mut Database,
+    configured: &HashMap<String, ConfiguredCatalogue>,
+    installed: &[crate::database::InstalledList],
+) -> Result<crate::database::RelinkReport, String> {
+    let outdated = database
+        .verified_results_of_updated_lists(installed, &|id| {
+            configured.get(id).and_then(|list| list.revision.clone())
+        })
+        .map_err(|e| e.to_string())?;
+    if outdated.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut by_list: BTreeMap<&str, Vec<&crate::database::GoneResult>> = BTreeMap::new();
+    for result in &outdated {
+        by_list
+            .entry(result.old_id.as_str())
+            .or_default()
+            .push(result);
+    }
+    let mut keeps: Vec<(i64, &crate::database::InstalledList, Option<String>)> = Vec::new();
+    for (id, results) in by_list {
+        let Some(list) = installed.iter().find(|list| list.source_id == id) else {
+            continue;
+        };
+        let Ok(parsed) =
+            super::parsers::parse_dat_file(&list.path, super::limits::DatLimits::default())
+        else {
+            continue;
+        };
+        let parsed = parsed.dat;
+        let its_ecosystem = serde_json::to_value(parsed.source.ecosystem)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string));
+        let entries = dumps_of(&parsed);
+        let revision = configured.get(id).and_then(|list| list.revision.clone());
+        for result in results {
+            // Still the same list: its own name and kind, as the result saw it.
+            if parsed.source.name.as_deref() == Some(result.list.as_str())
+                && its_ecosystem.as_deref() == Some(result.ecosystem.as_str())
+                && still_the_only_entry(&entries, result)
+            {
+                keeps.push((result.id, list, revision.clone()));
+            }
+        }
+    }
+    let report = database
+        .keep_results_in_updated_lists(&keeps)
+        .map_err(|e| e.to_string())?;
+    log::info!(
+        "saved results kept by their unchanged entries in a list updated in place: {} of {}",
+        report.relinked,
+        outdated.len()
     );
     Ok(report)
 }
@@ -2015,6 +2093,15 @@ struct SetOutcome {
     /// disagree, say). Recorded like the other reasons, so a limited run
     /// takes it last next time, but already counted in the totals.
     settled_notes: Vec<(i64, PathBuf, String)>,
+    /// The names the catalogues gave each game they disagree on (id, path,
+    /// which file, names): saved so the pages can offer them without
+    /// another read.
+    name_candidates: Vec<(
+        i64,
+        PathBuf,
+        String,
+        Vec<super::name_preference::NameCandidate>,
+    )>,
 }
 
 /// Runs one set to a single transaction. A file that changes while it is
@@ -2043,6 +2130,7 @@ fn run_set(
         failure: None,
         group_only: false,
         settled_notes: Vec::new(),
+        name_candidates: Vec::new(),
     };
     let remote: BTreeSet<i64> = set
         .iter()
@@ -2427,6 +2515,20 @@ fn disagreement_before_dim_naming(note: &crate::database::DatRecheckAttempt) -> 
         && !note.reason.ends_with(DIM_IMAGES_COMPARED)
 }
 
+/// In every "catalogues disagree" note written since the names themselves
+/// are saved for the person to choose from (schema 34).
+const NAMES_NOTED: &str = " (names noted)";
+
+/// A "catalogues disagree" note written before that: the names it found
+/// were not kept, so a page could only say that the choice is the person's
+/// without offering one. Asked again like [`disagreement_before_dim_naming`]
+/// (the screen takes the checksums saved by the earlier read where the
+/// storage allows, so an unchanged file is not read), then settled by the
+/// marked note that leaves.
+fn disagreement_before_names_were_noted(note: &crate::database::DatRecheckAttempt) -> bool {
+    note.reason.starts_with(CATALOGUES_DISAGREE) && !note.reason.contains(NAMES_NOTED)
+}
+
 /// Disagreements saved in the wording used before exact hashes settled names
 /// (2026-12-18). They are asked again, and meanwhile they are "checked
 /// before", never "not checked yet".
@@ -2451,7 +2553,8 @@ fn checked_before_other_catalogues(
     let earlier_disagreement = EARLIER_DISAGREEMENT_WORDINGS
         .iter()
         .any(|wording| note.reason.starts_with(wording))
-        || disagreement_before_dim_naming(note);
+        || disagreement_before_dim_naming(note)
+        || disagreement_before_names_were_noted(note);
     (outdated_answer || earlier_disagreement)
         && !note_predates_chd_file_rules(path, &note.attempted_at)
         && !changed_since(path, &note.attempted_at)
@@ -2477,6 +2580,7 @@ pub fn prior_attempt(
     if catalogue_sha256 == Some(then)
         && reason_is_definitive(&note.reason)
         && !disagreement_before_dim_naming(note)
+        && !disagreement_before_names_were_noted(note)
     {
         return Some(PriorAttempt::Settled);
     }
@@ -3341,6 +3445,7 @@ fn run_pool_set(
         failure: None,
         group_only: false,
         settled_notes: Vec::new(),
+        name_candidates: Vec::new(),
     };
     let names: Vec<String> = group.pool.iter().map(|c| c.display_name.clone()).collect();
     let ranks: Vec<u8> = group.pool.iter().map(|c| c.rank).collect();
@@ -3475,6 +3580,32 @@ fn run_pool_set(
                 // Marks an X68000 disagreement made by the rule that names a
                 // DIM image matched exactly by two lists: such a note stays
                 // settled; an unmarked older one is asked again.
+                if why.starts_with(CATALOGUES_DISAGREE) {
+                    let candidates: Vec<_> = seen
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, answer)| match answer {
+                            Seen::Verified(read) => super::name_candidates::candidate_of(read),
+                            Seen::Probable(Some(name)) => {
+                                Some(super::name_candidates::probable_candidate(
+                                    &group.pool[index].source_id,
+                                    &names[index],
+                                    name,
+                                ))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if let (false, Some(file)) = (
+                        candidates.is_empty(),
+                        super::name_candidates::file_key(&path),
+                    ) {
+                        outcome
+                            .name_candidates
+                            .push((*id, path.clone(), file, candidates));
+                    }
+                    why.push_str(NAMES_NOTED);
+                }
                 if super::dim_contents::is_x68000(Some(&group.platform))
                     && why.starts_with(CATALOGUES_DISAGREE)
                 {
@@ -3643,6 +3774,7 @@ fn run_pool_set(
     if stopped {
         // Settled-but-unsaved reasons are only kept for a finished set.
         outcome.settled_notes.clear();
+        outcome.name_candidates.clear();
         totals.ambiguous = 0;
         totals.unchecked.clear();
     }
@@ -3890,6 +4022,16 @@ fn run_locked(
             // The notes explain, after a restart, why a row is still not
             // current. Failing to write one never undoes a saved set, but
             // it is reported.
+            if !outcome.name_candidates.is_empty() {
+                let saved = Database::open_existing(database_path)
+                    .and_then(|mut db| db.save_name_candidates(&outcome.name_candidates));
+                if let Err(error) = saved {
+                    report.warnings.push(format!(
+                        "The names the catalogues give {} games could not be saved: {error}",
+                        outcome.name_candidates.len()
+                    ));
+                }
+            }
             if !notes.is_empty() || !outcome.settled_notes.is_empty() {
                 let all: Vec<_> = notes
                     .iter()

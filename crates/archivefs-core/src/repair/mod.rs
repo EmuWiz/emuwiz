@@ -45,6 +45,7 @@ pub mod duplicate_storage;
 pub mod empty_folders;
 pub mod exact_duplicate;
 pub mod execute;
+pub mod front_end_lists;
 mod identity;
 pub mod library;
 pub mod link_check;
@@ -59,6 +60,7 @@ pub mod preflight;
 pub mod proposal;
 pub mod ps1_pbp_export;
 pub mod quarantine;
+pub mod quarantine_removal;
 
 #[cfg(test)]
 mod tests;
@@ -75,12 +77,14 @@ pub use duplicate_scan::{
 };
 pub use duplicate_storage::{FileStorage, StorageClass, StorageMap, check_keeper_before_move};
 pub use exact_duplicate::{
-    CanonicalRecommendation, EXACT_DUPLICATE_SCAN_VERSION, ExactDuplicateGroup,
+    CanonicalRecommendation, ChecksumMemory, EXACT_DUPLICATE_SCAN_VERSION, ExactDuplicateGroup,
     ExactDuplicateMember, ExactDuplicateScanReport, ExcludedCandidate, FullFileIdentity,
-    FullHashRefusal, GroupQuarantineReadiness, MultiFileProtection, ScanCancelled,
-    ScanStorageSummary, apply_user_choice, build_exact_duplicate_group_proposals,
-    build_exact_duplicate_group_proposals_in, exact_bytes_match, hash_full_file_sha256,
-    members_share_one_name, protect_group, recommend_keeper, scan_exact_duplicates,
+    FullHashRefusal, GroupQuarantineReadiness, MultiFileProtection, SavedCopies, ScanCancelled,
+    ScanStorageSummary, Surroundings, apply_user_choice, build_exact_duplicate_group_proposals,
+    build_exact_duplicate_group_proposals_among, build_exact_duplicate_group_proposals_in,
+    exact_bytes_match, hash_full_file_sha256, list_saved_duplicates, members_share_one_name,
+    protect_group, recommend_keeper, recommend_named_keeper, scan_exact_duplicates,
+    scan_exact_duplicates_among, scan_exact_duplicates_remembering,
     scan_exact_duplicates_reporting, select_canonical_copy,
 };
 pub use execute::{
@@ -125,8 +129,10 @@ pub use proposal::{
     RepairProposal, RepairProposalId, SafetyState,
 };
 pub use quarantine::{
-    KeeperEvidence, QUARANTINE_DIRECTORY_NAME, QuarantineGroupPlan, QuarantinePlanRefusal,
-    QuarantineRollbackOutcome, SurvivorSelection, apply_quarantine_transaction,
-    build_quarantine_transaction, keeper_evidence_from_rename_proposal, plan_duplicate_quarantine,
-    quarantine_destination, rollback_quarantine_transaction, select_survivor,
+    KEPT_COPY_KEY, KeeperEvidence, QUARANTINE_DIRECTORY_NAME, QuarantineGroupPlan,
+    QuarantinePlanRefusal, QuarantineRollbackOutcome, SurvivorSelection, apply_quarantine_batch,
+    apply_quarantine_transaction, build_quarantine_batch, build_quarantine_transaction,
+    keeper_evidence_from_rename_proposal, kept_copy_of, mark_quarantine_run,
+    plan_duplicate_quarantine, quarantine_destination, quarantine_run_of,
+    rollback_quarantine_entries, rollback_quarantine_transaction, select_survivor,
 };

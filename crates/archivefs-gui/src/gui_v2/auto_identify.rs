@@ -205,6 +205,8 @@ pub(super) struct State {
     /// The person chose to identify beside this one, until it ends.
     beside: Option<String>,
     gaming_checked: Option<Instant>,
+    /// A look for a game has answered at least once this session.
+    gaming_known: bool,
     /// The look for a running game that is under way.
     gaming_look: Option<Receiver<Option<String>>>,
     /// The collection counted once (see [`CollectionCounts`]); kept while a
@@ -327,6 +329,7 @@ impl Default for State {
             gaming: None,
             beside: None,
             gaming_checked: None,
+            gaming_known: false,
             gaming_look: None,
             counts: None,
             by_system: None,
@@ -745,10 +748,18 @@ impl State {
 
     /// Notes which game is running. The choice to go on beside one ends with it.
     pub(super) fn note_gaming(&mut self, gaming: Option<String>) {
+        self.gaming_known = true;
         if self.beside != gaming {
             self.beside = None;
         }
         self.gaming = gaming;
+    }
+
+    /// Whether other background work that is not urgent (the session's
+    /// catalogue update) may start: a look for a game has answered, and
+    /// nobody is playing, or the person let work run beside this game.
+    pub(super) fn free_of_games(&self) -> bool {
+        self.gaming_known && (self.gaming.is_none() || self.allowed_beside())
     }
 
     fn allowed_beside(&self) -> bool {

@@ -288,6 +288,19 @@ pub(super) struct DuplicateReport {
     /// Every file the check matched. What lies beside them is read again before
     /// any move, also after some of their groups have left.
     pub matched: std::sync::Arc<Vec<std::path::PathBuf>>,
+    pub origin: ReportOrigin,
+}
+
+/// What a [`DuplicateReport`] is about.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ReportOrigin {
+    /// Every game file was compared.
+    #[default]
+    WholeLibrary,
+    /// What checksums saved by earlier checks tell. No file was read.
+    SavedChecksums,
+    /// Only the extra copies Rename Games found, compared now.
+    ExtraCopies,
 }
 
 impl DuplicateReport {
@@ -306,6 +319,7 @@ impl DuplicateReport {
             storage,
             from_previous_check: _,
             matched,
+            origin,
         } = self;
         let mut kept_index = HashMap::new();
         let mut kept_exact = Vec::new();
@@ -332,6 +346,7 @@ impl DuplicateReport {
             storage,
             from_previous_check: true,
             matched,
+            origin,
         })
     }
 }

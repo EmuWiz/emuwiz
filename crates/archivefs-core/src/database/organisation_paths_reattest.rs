@@ -435,3 +435,76 @@ pub fn reattest(
         }
     }
 }
+
+/// Files an Undo put back where they were, as their receipt records them: a
+/// saved check that describes exactly this object is re-pointed at its
+/// present change time, by the rules a rename and [`reattest`] use: the whole
+/// file, read again now, is the one of the receipt and still has every hash
+/// the check verified. Any other check stays as it is, and the game is
+/// checked again. Returns how many checks were re-pointed.
+pub fn reattest_put_back(
+    database: &Path,
+    entries: &[&crate::dat::rename_apply::model::TransactionEntry],
+    cancel: &std::sync::atomic::AtomicBool,
+) -> std::result::Result<usize, String> {
+    let c = open_durable_connection(database)?;
+    let mut changed = 0;
+    for entry in entries {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let path = &entry.source_path;
+        let mut statement = c
+            .prepare(
+                "SELECT i.id, i.facts_json FROM library_dat_identities i \
+                 JOIN archives a ON a.id = i.archive_id WHERE a.absolute_path_cached = ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = statement
+            .query_map([path.as_os_str().as_bytes()], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+            .map_err(|e| e.to_string())?;
+        let stale: Vec<_> = rows
+            .into_iter()
+            .filter_map(|(row, stored)| {
+                let facts = serde_json::from_slice(&stored).ok()?;
+                let proof = proof_of(row, &entry.identity)?;
+                let recorded = proof.recorded(&facts, path)?;
+                (!recorded.still_current()).then_some((proof, stored, facts))
+            })
+            .collect();
+        let Some((proof, ..)) = stale.first() else {
+            continue;
+        };
+        let Some(observed) = proof.verified_at(path) else {
+            continue;
+        };
+        let none = crate::safe_read::TrustedRoots::none();
+        let Ok(fresh) = crate::identity_source::hashing::hash_file(path, &none, None) else {
+            continue;
+        };
+        if fresh.fingerprint != observed {
+            continue;
+        }
+        for (proof, stored, mut facts) in stale {
+            if !hashes_agree(&facts, &fresh, &proof.sha256) || !observed.still_current() {
+                continue;
+            }
+            facts["audit_file"] = serde_json::to_value(&observed).map_err(|e| e.to_string())?;
+            let updated = serde_json::to_vec(&facts).map_err(|e| e.to_string())?;
+            changed += c
+                .execute(
+                    "UPDATE library_dat_identities SET facts_json=?1 WHERE id=?2 AND facts_json=?3",
+                    params![updated, proof.row, stored],
+                )
+                .map_err(|e| format!("the game library is busy ({e})"))?;
+        }
+    }
+    Ok(changed)
+}
+
+#[cfg(test)]
+#[path = "put_back_tests.rs"]
+mod put_back_tests;

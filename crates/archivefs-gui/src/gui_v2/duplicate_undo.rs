@@ -1,11 +1,14 @@
 //! Duplicate-quarantine Undo presentation. The core remains the sole rollback engine.
+use archivefs_core::repair::quarantine_removal::removed_for_good;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use archivefs_core::dat::rename_apply::{
-    journal,
-    model::{EntryState, RollbackResult, TransactionEntry, TransactionState},
+    RollbackOutcome, journal,
+    model::{EntryState, RenameTransaction, RollbackResult, TransactionEntry, TransactionState},
 };
-use archivefs_core::repair::{QuarantineRollbackOutcome, rollback_quarantine_transaction};
+use archivefs_core::repair::{QuarantineRollbackOutcome, rollback_quarantine_entries};
 
 use super::{App, activity, backend::DuplicateRepairRecord};
 
@@ -15,15 +18,28 @@ pub(super) struct DuplicateUndoResult {
     pub outcome: Result<QuarantineRollbackOutcome, String>,
 }
 
+/// Whether the file is in quarantine, as far as its receipt says.
 pub(super) fn needs_restore(entry: &TransactionEntry) -> bool {
-    matches!(
-        entry.state,
-        EntryState::Applied | EntryState::RollbackFailed | EntryState::RollingBack
-    )
+    removed_for_good(entry).is_none()
+        && matches!(
+            entry.state,
+            EntryState::Applied | EntryState::RollbackFailed | EntryState::RollingBack
+        )
 }
 
+#[cfg(test)]
 pub(super) fn undo(
+    record: DuplicateRepairRecord,
+    cancel: &AtomicBool,
+    generation: u64,
+) -> DuplicateUndoResult {
+    undo_only(record, None, cancel, generation)
+}
+
+/// Puts back the files of `record` lying at `only`, or all of them.
+pub(super) fn undo_only(
     mut record: DuplicateRepairRecord,
+    only: Option<BTreeSet<PathBuf>>,
     cancel: &AtomicBool,
     generation: u64,
 ) -> DuplicateUndoResult {
@@ -47,11 +63,12 @@ pub(super) fn undo(
         &record.journal_dir,
     )
     .and_then(|()| {
-        rollback_quarantine_transaction(
+        rollback_quarantine_entries(
             &mut record.transaction,
             &record.journal_dir,
             cancel,
             &record.trusted_root,
+            only.as_ref(),
         )
     });
     // A changed journal is never adopted as this record, nor overwritten.
@@ -88,6 +105,8 @@ pub(super) struct DuplicateUndoJob {
     pub id: u64,
     pub generation: u64,
     pub before: DuplicateRepairRecord,
+    /// The files asked for, when it was not the whole receipt.
+    pub only: Option<BTreeSet<PathBuf>>,
 }
 
 fn same_receipt(a: &DuplicateRepairRecord, b: &DuplicateRepairRecord) -> bool {
@@ -96,8 +115,65 @@ fn same_receipt(a: &DuplicateRepairRecord, b: &DuplicateRepairRecord) -> bool {
         && a.journal_dir == b.journal_dir
 }
 
+/// The files this Undo put back keep what the library verified about them,
+/// where their contents are still the same.
+pub(super) fn keep_saved_checks(
+    before: &TransactionSnapshot,
+    after: &RenameTransaction,
+    cancel: &AtomicBool,
+) {
+    let back: Vec<&TransactionEntry> = after
+        .entries
+        .iter()
+        .filter(|entry| entry.state == EntryState::RolledBack)
+        .filter(|entry| before.contains(&entry.destination_path))
+        .collect();
+    if back.is_empty() {
+        return;
+    }
+    // Without it the games are only checked again, so it never fails an Undo.
+    if let Ok(database) = archivefs_core::default_database_path() {
+        let _ = archivefs_core::reattest_put_back(&database, &back, cancel);
+    }
+}
+
+/// Where the files of a receipt that are still in quarantine lie.
+pub(super) type TransactionSnapshot = BTreeSet<PathBuf>;
+
+pub(super) fn still_aside(transaction: &RenameTransaction) -> TransactionSnapshot {
+    transaction
+        .entries
+        .iter()
+        .filter(|entry| needs_restore(entry))
+        .map(|entry| entry.destination_path.clone())
+        .collect()
+}
+
+/// Undo of a quarantine receipt chosen in Repair History or DATs; `None` for
+/// any other receipt.
+pub(crate) fn undo_quarantine_journal(
+    transaction: &mut RenameTransaction,
+    journal_dir: &Path,
+    cancel: &AtomicBool,
+) -> Option<Result<RollbackOutcome, String>> {
+    use super::history_view::{Source, source_of};
+    if source_of(transaction) != Source::DuplicateQuarantine {
+        return None;
+    }
+    let root = PathBuf::from(&transaction.source_scan_root);
+    let before = still_aside(transaction);
+    let outcome = rollback_quarantine_entries(transaction, journal_dir, cancel, &root, None);
+    keep_saved_checks(&before, transaction, cancel);
+    Some(outcome.map(|done| done.rollback))
+}
+
 impl App {
     pub(super) fn undo_history_entry(&mut self, transaction_id: &str) {
+        self.undo_receipt(transaction_id, None);
+    }
+
+    /// Undo of one receipt, or of its files lying at `only`.
+    pub(super) fn undo_receipt(&mut self, transaction_id: &str, only: Option<BTreeSet<PathBuf>>) {
         // Every refusal is said out loud: a confirmed Undo that silently did
         // nothing read as "done" (Night Watch II B-06).
         if self.undo_job.is_some() {
@@ -144,6 +220,7 @@ impl App {
             id,
             generation,
             before: record.clone(),
+            only: only.clone(),
         });
         self.undo_confirm = None;
         if !self.send(
@@ -151,6 +228,7 @@ impl App {
             super::backend::Command::UndoDuplicateRepair {
                 generation,
                 record: Box::new(record),
+                only,
                 cancel: std::sync::Arc::new(AtomicBool::new(false)),
             },
         ) {
@@ -200,7 +278,7 @@ impl App {
             );
             return;
         }
-        self.undo_job = None;
+        let only = self.undo_job.take().and_then(|job| job.only);
         // The refusal that pointed at this Undo no longer applies.
         self.history_view.notice = None;
         if result.outcome.is_err() && result.record.transaction.is_fully_rolled_back() {
@@ -213,6 +291,14 @@ impl App {
             Ok(outcome) => match &outcome.rollback.result {
                 RollbackResult::FullyRolledBack if result.record.transaction.is_fully_rolled_back() => (
                     "The quarantined file was restored safely.".to_string(), activity::Settled::Done,
+                ),
+                // Files left in quarantine on purpose, or removed for good.
+                RollbackResult::FullyRolledBack if result.record.transaction.entries.iter().all(|entry| {
+                    entry.state == EntryState::RolledBack
+                        || removed_for_good(entry).is_some()
+                        || only.as_ref().is_some_and(|only| !only.contains(&entry.destination_path))
+                }) => (
+                    "The chosen files are back where they were.".to_string(), activity::Settled::Done,
                 ),
                 RollbackResult::FullyRolledBack => (
                     "Undo could not confirm restoration; the recovery receipt is inconsistent. Review History.".into(),

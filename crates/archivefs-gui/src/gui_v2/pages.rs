@@ -2866,9 +2866,8 @@ impl App {
                     self.go(Route::LibraryFiles);
                 }
             });
-            if game_id.is_none() && ui.button("Exact duplicates").clicked() {
-                self.organisation.view = super::organisation::OrganisationView::ExactDuplicates;
-                self.go(Route::Section(Section::Build));
+            if game_id.is_none() && ui.button("Duplicates").clicked() {
+                self.go(Route::Section(Section::Duplicates));
             }
             let problem_query = self.problem_query.trim().to_lowercase();
             let problem_filter = self.problem_filter;
@@ -3168,7 +3167,7 @@ impl App {
                 }
             }
             ui.label("The transaction journal records the move; nothing is deleted and no disk space is freed while the files are in quarantine.");
-            ui.label(super::quarantine_confirm::UNDO_NOT_PROMISED);
+            ui.label(super::quarantine_confirm::UNDO_WHEN);
             ui.horizontal_wrapped(|ui| {
                 if primary(ui, "Confirm quarantine") { self.repair_confirm = true; }
                 if ui.button("Cancel preview").clicked() { self.repair_preview = None; }
@@ -3180,7 +3179,12 @@ impl App {
         if self.repair_confirm {
             // The final confirmation names what stays, what moves and where.
             let plan = super::quarantine_confirm::QuarantinePlan {
-                note: super::duplicates_page::saves_doubt(&preview.group),
+                note: super::duplicates_page::saves_doubt(&preview.group)
+                    .into_iter()
+                    .chain(super::duplicates_page::lists_left_behind(
+                        std::slice::from_ref(&preview.group),
+                    ))
+                    .reduce(|all, line| format!("{all}\n{line}")),
                 kept: preview
                     .group
                     .recommendation
