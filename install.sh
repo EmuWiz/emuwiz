@@ -31,22 +31,26 @@
 #
 # UPGRADE PRESERVATION
 #
-# Because that in-place write is not atomic, an owned binary whose bytes will
-# change is first copied, before the first publication of the run, to
-# $XDG_DATA_HOME/emuwiz-installer/previous/<slot>.<old sha256>: written under
-# a fresh name, fsynced, re-hashed, then linked into place without replacing
-# anything. A line naming the slot, old digest, new digest and destination is
-# appended to emuwiz-installer/upgrade-pending and fsynced. publish refuses to
-# write an owned binary unless that verified copy and journal line exist.
+# Because that in-place write is not atomic, the installed version is copied,
+# before the first publication of a run that changes an owned binary, to
+# $XDG_DATA_HOME/emuwiz-installer/previous: emuwiz-cli, emuwiz and version.txt
+# (version, commit and checksums). Each is staged, fsynced and re-hashed, and
+# only when all are complete are they renamed into place. One previous version
+# is kept: these replace the ones kept by the upgrade before. A line naming the
+# slot, old digest, new digest and destination is then appended to
+# emuwiz-installer/upgrade-pending and fsynced. publish refuses to write an
+# owned binary unless that verified copy and journal line exist.
 # The journal is removed only after the new manifest is written. A later run
 # that finds it checks each destination: one back at the old digest is
 # resolved; anything else (partly written, or new but unrecorded) stops the
 # run before anything is read or published and prints the exact cp command
-# that restores the kept copy. The installer never restores automatically and
-# never deletes kept copies. Not enough free space (copy plus a 16 MiB margin,
-# and room for a larger binary), no fsync, an unexpected file at the kept name
-# or a shared "previous" directory refuse with nothing installed. Desktop
-# entries and icons are regenerated from the bundle and are not kept.
+# that restores the kept copy. The installer never restores automatically.
+# Copies kept by older installers, previous/<slot>.<old sha256>, are still used
+# to recover an upgrade they started, and are never added to or removed.
+# Not enough free space (copies plus a 16 MiB margin, and room for larger
+# binaries), no fsync, something other than a file at a kept name, or a shared
+# "previous" directory refuse with nothing installed. Desktop entries and icons
+# are regenerated from the bundle and are not kept.
 #
 # OWNERSHIP TRACKING
 #
@@ -465,10 +469,10 @@ Without --uninstall, this script:
      occupied by something foreign (see --replace-foreign above).
   3. Installs one EmuWiz desktop launcher and its approved application icons
      below $data_home, subject to the same foreign-path protection.
-     Before an EmuWiz-owned binary is upgraded, its exact previous bytes
-     are kept, verified, under $manifest_dir/previous; an interrupted
-     upgrade stops the next run with exact restore steps. Kept copies are
-     never deleted automatically.
+     Before EmuWiz-owned binaries are upgraded, the installed version is
+     kept, verified, under $manifest_dir/previous, in place of
+     the one kept before; an interrupted upgrade stops the next run with
+     exact restore steps.
   4. Records what it just installed in a SHA-256-backed ownership manifest
      under $manifest_dir, so a later reinstall or uninstall can tell
      EmuWiz-owned paths apart from unrelated ones with the same name -
@@ -571,14 +575,16 @@ ensure_manifest_dir() {
     esac
 }
 
-# report_kept_versions DIR - prints how many kept previous versions DIR holds
-# and roughly how much disk they use. Informational only; nothing is removed.
-report_kept_versions() {
-    kept_count=$(find "$1" -mindepth 1 -maxdepth 1 -type f ! -name '.*' 2>/dev/null | wc -l | tr -d '[:space:]')
-    kept_kib=$(du -sk -- "$1" 2>/dev/null | cut -f1)
-    if [ -n "$kept_kib" ]; then
-        printf 'Kept versions in %s: %s file(s), about %s MiB in total.\n' "$1" "$kept_count" \
-            "$(( (kept_kib + 1023) / 1024 ))"
+# report_older_kept_versions DIR - names the copies that older installers kept
+# under checksum names, if there are any. Informational only; nothing is removed.
+report_older_kept_versions() {
+    older_count=$(find "$1" -mindepth 1 -maxdepth 1 -type f \( -name 'bin-emuwiz.*' -o -name 'bin-emuwiz-cli.*' \) \
+        2>/dev/null | wc -l | tr -d '[:space:]')
+    if [ "$older_count" -gt 0 ]; then
+        older_kib=$(find "$1" -mindepth 1 -maxdepth 1 -type f \( -name 'bin-emuwiz.*' -o -name 'bin-emuwiz-cli.*' \) \
+            -exec du -k {} + 2>/dev/null | awk '{ total += $1 } END { print total + 0 }')
+        printf 'Older copies kept by earlier installers in %s: %s file(s), about %s MiB. No more are added, and none are removed.\n' \
+            "$1" "$older_count" "$(( (older_kib + 1023) / 1024 ))"
     fi
 }
 
@@ -873,6 +879,12 @@ sweep_stale_staging() {
     remove_stale_staging_file "$manifest_dir/$staging_records_name"
     remove_stale_staging_file "$manifest_dir/$staging_manifest_name"
     remove_stale_staging_file "$manifest_dir/$staging_intent_name"
+    if [ -d "$manifest_dir/previous" ] && [ ! -L "$manifest_dir/previous" ]; then
+        # Names fixed in the preserve step below.
+        remove_stale_staging_file "$manifest_dir/previous/.emuwiz-cli.new"
+        remove_stale_staging_file "$manifest_dir/previous/.emuwiz.new"
+        remove_stale_staging_file "$manifest_dir/previous/.version.txt.new"
+    fi
     remove_stale_staging_file "$bin_dir/$staging_binary_name"
     remove_stale_staging_file "$data_home/applications/$staging_desktop_name"
     for sweep_size in 32 64 128 256 512; do
@@ -1421,8 +1433,10 @@ asset_io() {
 import errno
 import hashlib
 import os
+import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 
@@ -1617,6 +1631,9 @@ class Refused(Exception):
 SPACE_MARGIN = 16 * 1024 * 1024
 JOURNAL = "upgrade-pending"
 PREVIOUS = "previous"
+# The one previous version: a fixed name per binary, and what it is.
+KEPT = {"bin-emuwiz-cli": "emuwiz-cli", "bin-emuwiz": "emuwiz"}
+KEPT_RECORD = "version.txt"
 
 
 def fsync_dir(fd):
@@ -1664,86 +1681,148 @@ def free_bytes(fd):
     return info.f_bavail * info.f_frsize
 
 
-def preserve(source, name, expected, digest, parent, location, slot, bookkeeping):
-    """Keep the exact installed bytes before an owned binary is changed.
+def installed_version(path):
+    """Version and commit the installed CLI gives for itself, for version.txt.
 
-    Runs after preflight and before the first publication. The copy is written
-    to a fresh name, fsynced, re-hashed, then linked (never renamed over) to
-    previous/<slot>.<old sha256> in the locked bookkeeping directory, and a
-    journal line is appended and fsynced. Only then may publish() write the
-    installed inode. Any doubt refuses with nothing installed.
+    PATH has just been verified as EmuWiz-owned. It runs with an empty private
+    home, so it reads and writes nothing of the user's. Not knowing is fine.
+    """
+    try:
+        with tempfile.TemporaryDirectory(prefix="emuwiz-version.") as home:
+            answer = subprocess.run([path, "--version"], env={"HOME": home, "PATH": "/usr/bin:/bin"}, cwd=home,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    timeout=10, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        answer = b""
+    found = re.match(rb"emuwiz-cli ([!-~]{1,80}) \(commit ([0-9a-f]{7,40})\)\n", answer)
+    return [value.decode() for value in found.groups()] if found else ["not recorded", "not recorded"]
+
+
+def stage_kept(directory, staged, mode, write, digest=None):
+    """Write one file of the previous version under its fixed staging name."""
+    out = os.open(staged, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=directory)
+    try:
+        with os.fdopen(os.dup(out), "wb") as copy:
+            write(copy)
+            copy.flush()
+            os.fsync(copy.fileno())
+        if digest is not None and fingerprint(out) != digest:
+            raise Refused("the preserved copy does not match the installed version")
+    finally:
+        os.close(out)
+
+
+def preserve(parent, location, bookkeeping, *fields):
+    """Keep the exact installed version before an owned binary is changed.
+
+    FIELDS is (slot, source, name, expected, digest) for each owned binary. Runs
+    after preflight and before the first publication. If any of them changes,
+    all are kept, so what is kept is one version. Nothing replaces the version
+    kept before until every new file is staged, fsynced and re-hashed. Then the
+    journal is appended and fsynced. Only then may publish() write an installed
+    inode. Any doubt refuses with nothing installed.
     """
     check_parent(parent, location)
-    with open(source, "rb") as incoming:
-        new_digest = fingerprint(incoming.fileno())
-        new_size = os.fstat(incoming.fileno()).st_size
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=7)
-    held = os.fstat(fd)
-    if not stat.S_ISREG(held.st_mode) or identity(held) != expected or fingerprint(fd) != digest:
-        raise RuntimeError("destination changed during installation")
-    if digest == new_digest:
+    if b"\n" in os.fsencode(location):
+        raise Refused("the install path contains a line break")
+    binaries, journal_lines, growth = [], [], 0
+    for slot, source, name, expected, digest in zip(*[iter(fields)] * 5):
+        with open(source, "rb") as incoming:
+            new_digest = fingerprint(incoming.fileno())
+            new_size = os.fstat(incoming.fileno()).st_size
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=7)
+        held = os.fstat(fd)
+        if not stat.S_ISREG(held.st_mode) or identity(held) != expected or fingerprint(fd) != digest:
+            raise RuntimeError("destination changed during installation")
+        binaries.append((slot, name, expected, digest, fd, held))
+        if digest != new_digest:
+            journal_lines.append(f"{slot} {digest} {new_digest} {location}/{name}\n")
+            growth += max(0, new_size - held.st_size)
+    if not journal_lines:
         return
-    if free_bytes(8) < held.st_size + SPACE_MARGIN:
-        raise Refused(f"not enough free space in {bookkeeping} to keep the previous "
-                      f"{location}/{name} ({held.st_size} bytes plus a safety margin)")
-    if free_bytes(7) < max(0, new_size - held.st_size) + SPACE_MARGIN:
-        raise Refused(f"not enough free space in {location} for the larger new {name}")
     directory = previous_dir(create=True)
-    kept = f"{slot}.{digest}"
+    staged = {}
     try:
-        if not preserved_matches(directory, kept, digest):
+        for kept in [KEPT[entry[0]] for entry in binaries] + [KEPT_RECORD]:
             try:
-                os.stat(kept, dir_fd=directory, follow_symlinks=False)
+                occupant = os.stat(kept, dir_fd=directory, follow_symlinks=False)
             except FileNotFoundError:
-                pass
-            else:
-                raise Refused(f"{bookkeeping}/{PREVIOUS}/{kept} exists but is not the installed "
-                              "version; move it away and run the installer again")
-            partial = f".{kept}.partial-{os.getpid()}"
-            out = os.open(partial, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                          stat.S_IMODE(held.st_mode) & 0o700, dir_fd=directory)
-            try:
-                with os.fdopen(os.dup(fd), "rb") as old, os.fdopen(os.dup(out), "wb") as copy:
-                    old.seek(0)
-                    shutil.copyfileobj(old, copy)
-                    copy.flush()
-                    os.fsync(copy.fileno())
-                if fingerprint(out) != digest:
-                    raise Refused("the preserved copy does not match the installed version")
-                os.link(partial, kept, src_dir_fd=directory, dst_dir_fd=directory)
-            except OSError as error:
-                raise Refused(f"could not keep the previous version ({error})") from error
-            finally:
-                os.close(out)
-                try:
-                    os.unlink(partial, dir_fd=directory)
-                except FileNotFoundError:
-                    pass
-            fsync_dir(directory)
-        if identity(os.fstat(fd)) != expected or fingerprint(fd) != digest:
-            raise RuntimeError("destination changed while keeping the previous version")
-        line = os.fsencode(f"{slot} {digest} {new_digest} {location}/{name}\n")
-        if b"\n" in os.fsencode(f"{location}/{name}"):
-            raise Refused("the install path contains a line break")
+                continue
+            if not stat.S_ISREG(occupant.st_mode):
+                raise Refused(f"{bookkeeping}/{PREVIOUS}/{kept} is not a file; move it away and run the "
+                              "installer again")
+        wanted = [entry for entry in binaries if not preserved_matches(directory, KEPT[entry[0]], entry[3])]
+        size = sum(entry[5].st_size for entry in wanted)
+        if free_bytes(8) < size + SPACE_MARGIN:
+            raise Refused(f"not enough free space in {bookkeeping} to keep the previous "
+                          f"version ({size} bytes plus a safety margin)")
+        if free_bytes(7) < growth + SPACE_MARGIN:
+            raise Refused(f"not enough free space in {location} for the larger new version")
+        try:
+            for slot, name, expected, digest, fd, held in wanted:
+                def copy_installed(copy, fd=fd):
+                    with os.fdopen(os.dup(fd), "rb") as old:
+                        old.seek(0)
+                        shutil.copyfileobj(old, copy)
+                staged[KEPT[slot]] = f".{KEPT[slot]}.new"
+                stage_kept(directory, staged[KEPT[slot]], stat.S_IMODE(held.st_mode) & 0o700, copy_installed, digest)
+            version, commit = "not recorded", "not recorded"
+            if any(entry[0] == "bin-emuwiz-cli" for entry in binaries):
+                version, commit = installed_version(os.fsencode(f"{location}/emuwiz-cli"))
+            found_version = commit != "not recorded"
+            record = ["# The EmuWiz version that was installed before the last upgrade.",
+                      "# Written by install.sh; the next upgrade replaces these files.",
+                      f"version {version}", f"commit {commit}"]
+            record += [f"sha256 {entry[3]} {KEPT[entry[0]]}" for entry in binaries]
+            staged[KEPT_RECORD] = f".{KEPT_RECORD}.new"
+            stage_kept(directory, staged[KEPT_RECORD], 0o600,
+                       lambda copy: copy.write(("\n".join(record) + "\n").encode()))
+            for slot, name, expected, digest, fd, held in binaries:
+                if snapshot(name) != expected or identity(os.fstat(fd)) != expected or fingerprint(fd) != digest:
+                    raise RuntimeError("destination changed while keeping the previous version")
+            # PREVIOUS-COMPLETE: only now is the version kept before replaced.
+            for kept in list(staged):
+                os.replace(staged[kept], kept, src_dir_fd=directory, dst_dir_fd=directory)
+                del staged[kept]
+        except OSError as error:
+            raise Refused(f"could not keep the previous version ({error})") from error
+        fsync_dir(directory)
         journal = os.open(JOURNAL, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=8)
         try:
             if not stat.S_ISREG(os.fstat(journal).st_mode):
                 raise Refused(f"{bookkeeping}/{JOURNAL} is not a regular file")
-            os.write(journal, line)
+            os.write(journal, os.fsencode("".join(journal_lines)))
             os.fsync(journal)
         finally:
             os.close(journal)
         fsync_dir(8)
     finally:
+        for name in staged.values():
+            try:
+                os.unlink(name, dir_fd=directory)
+            except FileNotFoundError:
+                pass
         os.close(directory)
-    print(f"{bookkeeping}/{PREVIOUS}/{kept}")
+    sys.stdout.flush()
+    sys.stdout.buffer.write(os.fsencode(f"{version}, commit {commit}\n" if found_version else "version not recorded\n"))
+
+
+def kept_name(directory, slot, digest):
+    """Name of the verified kept copy of DIGEST, or None.
+
+    An upgrade interrupted under an older installer kept it by checksum.
+    """
+    for name in (KEPT[slot], f"{slot}.{digest}"):
+        if preserved_matches(directory, name, digest):
+            return name
+    return None
 
 
 def require_preserved(slot, digest):
     """publish() refuses an owned binary change without durable recovery evidence."""
     directory = previous_dir(create=False)
     try:
-        if not preserved_matches(directory, f"{slot}.{digest}", digest):
+        if not preserved_matches(directory, KEPT[slot], digest):
             raise Refused(f"the preserved previous version for {slot} is missing or changed")
     finally:
         os.close(directory)
@@ -1869,12 +1948,13 @@ def pending(bookkeeping):
             "not-a-file": "is no longer a regular file",
             "unreadable": "cannot be read",
         }.get(state, "holds neither the previous nor the new version (interrupted while writing)")
-        kept = f"{bookkeeping}/{PREVIOUS}/{slot}.{old}"
+        found = kept_name(directory, slot, old) if directory is not None else None
+        kept = f"{bookkeeping}/{PREVIOUS}/{found or KEPT[slot]}"
         lines.append(f"  {dest} {what}.")
         if state in ("symlink", "not-a-file", "unreadable"):
             lines.append(f"  No restore command is given: copying over it could write somewhere else. "
                          f"Inspect it by hand; the previous version is at {kept} if it is still intact.")
-        elif directory is not None and preserved_matches(directory, f"{slot}.{old}", old):
+        elif found is not None:
             lines.append(f"  The previous version is kept, verified, at {kept} (sha256 {old}).")
             commands.append((kept, dest, old))
         else:
@@ -2370,8 +2450,8 @@ if [ "$do_uninstall" -eq 1 ]; then
     # safe to touch, keep whatever is there so a future run (or a human)
     # still has it to work from.
     if [ "$manifest_dir_kind" = dir ] && [ -d "$manifest_dir/previous" ] && [ ! -L "$manifest_dir/previous" ]; then
-        printf 'Previous versions kept by earlier upgrades remain in %s; delete them yourself if you no longer need them.\n' "$manifest_dir/previous"
-        report_kept_versions "$manifest_dir/previous"
+        printf 'The previous version kept by the last upgrade remains in %s; delete it yourself if you no longer need it.\n' "$manifest_dir/previous"
+        report_older_kept_versions "$manifest_dir/previous"
     fi
     if [ "$left_foreign" -eq 0 ] && [ "$manifest_dir_kind" = dir ] \
         && [ -f "$manifest_file" ] && [ ! -L "$manifest_file" ]; then
@@ -3117,31 +3197,30 @@ preflight_binary_slot() {
 preflight_binary_slot bin-emuwiz-cli "$src_cli" "$bin_dir/emuwiz-cli"
 preflight_binary_slot bin-emuwiz "$src_gui" "$bin_dir/emuwiz"
 
-# preserve_binary_slot SLOT SRC DEST - keeps a durable, verified copy of an
-# owned binary whose bytes are about to change, and journals it, before the
-# first publication of this run. Absent, foreign and unchanged binaries need
-# no copy. Any doubt (space, filesystem support, a changed destination)
-# refuses here with nothing installed.
-preserved_copies=""
-preserve_binary_slot() {
-    slot=$1
-    src=$2
-    dest=$3
+# Keep the installed version, verified and durable, and journal the change, before
+# the first publication of this run (see UPGRADE PRESERVATION). Absent and
+# foreign binaries are not ours to keep. Any doubt (space, filesystem support, a
+# changed destination) refuses here with nothing installed.
+set --
+for preserve_slot in bin-emuwiz-cli bin-emuwiz; do
+    case "$preserve_slot" in
+        bin-emuwiz-cli) preserve_src=$src_cli ;;
+        bin-emuwiz) preserve_src=$src_gui ;;
+    esac
     assert_manifest_binding
-    prepare_asset "$dest"
-    if [ "$(gate_binary "$slot" "$asset_bound")" = owned ]; then
-        kept=$(asset_io preserve "$src" "$asset_name" "$asset_state" "$asset_digest" \
-            "$asset_parent" "$asset_location" "$slot" "$binding_location") || exit 1
-        if [ -n "$kept" ]; then
-            preserved_copies="$preserved_copies  $dest -> $kept
-"
-        fi
+    prepare_asset "$bin_dir/$(slot_binary_name "$preserve_slot")"
+    if [ "$(gate_binary "$preserve_slot" "$asset_bound")" = owned ]; then
+        set -- "$@" "$preserve_slot" "$preserve_src" "$asset_name" "$asset_state" "$asset_digest"
     fi
-    assert_manifest_binding
-    exec 7<&-
-}
-preserve_binary_slot bin-emuwiz-cli "$src_cli" "$bin_dir/emuwiz-cli"
-preserve_binary_slot bin-emuwiz "$src_gui" "$bin_dir/emuwiz"
+done
+kept_version=""
+if [ "$#" -gt 0 ]; then
+    # Both binaries are in the prefix, so the parent pinned last serves for both.
+    kept_version=$(asset_io preserve "$asset_parent" "$asset_location" "$binding_location" "$@") || exit 1
+fi
+set --
+assert_manifest_binding
+exec 7<&-
 
 manifest_records_tmp="/proc/self/fd/8/$staging_records_name"
 new_staging_file "$manifest_records_tmp" ||
@@ -3402,17 +3481,16 @@ rm -f -- "$manifest_tmp"
 # The manifest now records every published asset: the intent has done its job.
 rm -f -- /proc/self/fd/8/install-intent
 # The manifest now records the new digests, so the upgrade journal is done.
-# The preserved copies themselves are never deleted by this installer.
+# The kept previous version stays until the next upgrade replaces it.
 if [ -e /proc/self/fd/8/upgrade-pending ] || [ -L /proc/self/fd/8/upgrade-pending ]; then
     asset_io finish || exit 1
 fi
 exec 9<&-
 exec 8<&-
 exec 5<&-
-if [ -n "$preserved_copies" ]; then
-    printf 'Kept the previous version of each upgraded binary:\n%s' "$preserved_copies"
-    report_kept_versions "$manifest_dir/previous"
-    printf 'They are never removed automatically; delete them yourself once the new version works.\n'
+if [ -n "$kept_version" ]; then
+    printf 'Kept the previous version (%s) in %s. The next upgrade replaces it.\n' "$kept_version" "$manifest_dir/previous"
+    report_older_kept_versions "$manifest_dir/previous"
 fi
 
 if [ "$skipped_any" -eq 1 ]; then
