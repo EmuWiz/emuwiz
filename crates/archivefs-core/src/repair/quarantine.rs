@@ -757,6 +757,8 @@ pub fn apply_quarantine_transaction(
 
 /// [`apply_quarantine_transaction`] for a [`build_quarantine_batch`]: each
 /// entry is proven again against the copy recorded on it.
+/// `moving` is told how many files were done before each one.
+#[allow(clippy::too_many_arguments)]
 pub fn apply_quarantine_batch(
     transaction: &mut RenameTransaction,
     trusted_root: &Path,
@@ -765,6 +767,7 @@ pub fn apply_quarantine_batch(
     journal_dir: &Path,
     cancel: &AtomicBool,
     cache: &mut DuplicateHashCache,
+    moving: &mut dyn FnMut(usize),
 ) -> Result<ApplyOutcome, ApplyError> {
     let _live = crate::dat::rename_apply::journal::mark_transaction_live(
         journal_dir,
@@ -780,7 +783,7 @@ pub fn apply_quarantine_batch(
         journal_dir,
         cancel,
         cache,
-        &mut |_| {},
+        &mut |ApplyCheckpoint::BeforeEntry { index }| moving(index),
     )
 }
 

@@ -3012,11 +3012,15 @@ pub(super) fn move_proven_batch(
     )
     .map_err(NotMoved::Refused)?;
     archivefs_core::repair::mark_quarantine_run(&mut transaction, run);
-    let _ = answers.send(Event::Progress {
-        id,
-        progress: super::activity::JobProgress::new("Moving copies to quarantine", "files")
-            .with_total(transaction.entries.len() as u64),
-    });
+    let files = transaction.entries.len() as u64;
+    let mut moving = |done: usize| {
+        let _ = answers.send(Event::Progress {
+            id,
+            progress: super::activity::JobProgress::new("Moving copies to quarantine", "files")
+                .with_total(files)
+                .at(done as u64),
+        });
+    };
     let outcome = archivefs_core::repair::apply_quarantine_batch(
         &mut transaction,
         trusted_root,
@@ -3025,6 +3029,7 @@ pub(super) fn move_proven_batch(
         journal_dir,
         &AtomicBool::new(false),
         &mut cache,
+        &mut moving,
     )
     .map_err(|error| NotMoved::Uncertain(error.to_string()))?;
     Ok(DuplicateRepairRecord {

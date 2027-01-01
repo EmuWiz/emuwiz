@@ -704,10 +704,10 @@ impl App {
             }
         }
         if trying {
-            self.repair_result = Some(format!(
-                "{} files are back where they were.",
-                self.duplicate_review.bulk.putting_back_files
-            ));
+            self.repair_result = Some(match self.duplicate_review.bulk.putting_back_files {
+                1 => "The file is back where it was.".into(),
+                files => format!("{files} files are back where they were."),
+            });
         }
     }
 }

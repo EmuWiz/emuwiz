@@ -1403,6 +1403,7 @@ fn a_batch_moves_each_copy_against_the_one_its_own_group_keeps_and_goes_back_who
         &fx.journal_dir,
         &no_cancel(),
         &mut cache,
+        &mut |_| {},
     )
     .unwrap();
     assert_eq!(outcome.transaction.state, TransactionState::Applied);
@@ -1431,6 +1432,7 @@ fn a_batch_moves_nothing_when_one_kept_copy_changed() {
             &fx.journal_dir,
             &no_cancel(),
             &mut cache,
+            &mut |_| {},
         )
         .is_err()
     );

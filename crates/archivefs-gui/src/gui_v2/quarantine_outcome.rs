@@ -174,6 +174,8 @@ impl super::App {
         self.problem_summary_job = None;
         self.problem_selected = None;
         self.duplicate_review.view = None;
+        // What the library knows is looked up again when the page is shown.
+        self.duplicate_review.asked_known = false;
         self.forget_zip_loose_results();
     }
 

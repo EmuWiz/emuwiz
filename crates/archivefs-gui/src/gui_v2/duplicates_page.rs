@@ -958,7 +958,14 @@ impl App {
         if first {
             self.copies_section(ui);
         }
-        self.equivalent_duplicates_section(ui);
+        // Another search comes after what was found already.
+        let found = self
+            .duplicate_report
+            .as_ref()
+            .is_some_and(|report| !report.groups.is_empty());
+        if !found {
+            self.equivalent_duplicates_section(ui);
+        }
         crate::ui::page_kit::advanced_section(ui, "duplicates-explained", |ui| {
             ui.label("Only byte-identical files are called exact duplicates. Different regions, revisions and titles remain separate unless their contents are proven identical.");
             ui.label(SAVES_CHECKED);
@@ -975,6 +982,9 @@ impl App {
         };
         // Taken out for the frame rather than copied: it can be large.
         let action = self.duplicate_results(ui, &report);
+        if found {
+            self.equivalent_duplicates_section(ui);
+        }
         let mut again = false;
         let grouped = action.and_then(|action| match action {
             Action::Keep(sha, path) => {
@@ -1054,10 +1064,18 @@ impl App {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.strong("Last quarantine or Undo");
                 ui.label(message);
-                ui.label("Quarantined files stay on the same disk. They can be put back from History while their receipt proves it is safe.");
-                if ui.button("Open History & Undo").clicked() {
-                    self.go(Route::Section(Section::History));
-                }
+                let (_, aside) = quarantined(&self.repair_history);
+                ui.horizontal_wrapped(|ui| {
+                    if aside > 0
+                        && !self.duplicate_review.quarantine.open
+                        && ui.button("See what is in quarantine").clicked()
+                    {
+                        self.duplicate_review.quarantine.open = true;
+                    }
+                    if ui.button("Open History & Undo").clicked() {
+                        self.go(Route::Section(Section::History));
+                    }
+                });
             });
         }
         if let Some(preview) = self.repair_preview.clone() {
@@ -1289,7 +1307,7 @@ impl App {
                 "In quarantine",
                 bytes(space.quarantined),
                 format!(
-                    "{} file(s) moved aside and still on the same disk; they can be put back from History.",
+                    "{} file(s) moved aside and still on the same disk; they can be put back under In quarantine above.",
                     count(space.quarantined_files as u64)
                 ),
             ),
@@ -1546,9 +1564,14 @@ fn group_card(
     }
     match &effective.recommendation {
         CanonicalRecommendation::Evidence { reason, .. } => {
-            ui.label(format!(
-                "Suggested because {reason}. You can choose another copy."
-            ));
+            // Where one is needed, moving it instead is refused.
+            let free = exact.members.iter().all(|one| one.needed_here().is_none());
+            let other = if free {
+                " You can choose another copy."
+            } else {
+                ""
+            };
+            ui.label(format!("Suggested because {reason}.{other}"));
         }
         CanonicalRecommendation::UserChosen(_) if !ignored => {
             ui.label("Your choice.");
