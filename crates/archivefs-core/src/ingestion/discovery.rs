@@ -1937,7 +1937,10 @@ pub(crate) fn whdload_inside_explanation(slaves: &[amiga_disk::DiscoveredSlave])
         if let Some(version) = parsed.info.as_deref().and_then(install_version_line) {
             text.push_str(&format!(", install {version}"));
         }
-        text.push_str(&format!(" [{}]", slave.in_image_path));
+        text.push_str(&format!(
+            " [{}]",
+            slave.in_image_path.trim_start_matches('/')
+        ));
         text
     };
     if slaves.len() == 1 {

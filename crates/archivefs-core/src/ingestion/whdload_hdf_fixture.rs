@@ -24,7 +24,7 @@ pub(crate) fn named_whdload_slave(name: &str, copyright: &str, info: &str) -> Ve
         code.extend_from_slice(text.as_bytes());
         code.push(0);
     }
-    while code.len() % 4 != 0 {
+    while !code.len().is_multiple_of(4) {
         code.push(0);
     }
     let longs = (code.len() / 4) as u32;

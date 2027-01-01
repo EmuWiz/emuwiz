@@ -48,6 +48,9 @@ impl SavedInsideTitle {
     }
 }
 
+/// A file's size and modification time as the library holds them.
+type SizeAndTime = (Option<i64>, Option<i64>);
+
 const CREATE: &str = "CREATE TABLE IF NOT EXISTS archive_inside_titles (
     archive_id      INTEGER PRIMARY KEY,
     archive_path    BLOB NOT NULL,
@@ -212,7 +215,7 @@ impl Database {
     }
 
     /// Size and modification time the library holds for each game now.
-    fn files_now(&self) -> rusqlite::Result<HashMap<i64, (Option<i64>, Option<i64>)>> {
+    fn files_now(&self) -> rusqlite::Result<HashMap<i64, SizeAndTime>> {
         let mut statement = self
             .connection
             .prepare("SELECT id, size_bytes, modified_time_unix_seconds FROM archives")?;
