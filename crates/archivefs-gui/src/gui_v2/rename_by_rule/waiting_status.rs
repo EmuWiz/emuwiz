@@ -211,10 +211,10 @@ pub(super) mod tests {
             ]
         );
         assert_eq!(
-            lines(&of_system(&all, "gb"), &[]),
+            lines(&of_system(&all, "Game Boy"), &[]),
             ["Game Boy: artwork or game lists not finished for 1 game."]
         );
-        assert!(lines(&of_system(&all, "nes"), &[]).is_empty());
+        assert!(lines(&of_system(&all, "NES"), &[]).is_empty());
         let stopped = RepairSummary {
             system: Some("ZX Spectrum".into()),
             ..RepairSummary::default()
