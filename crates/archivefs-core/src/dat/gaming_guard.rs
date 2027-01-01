@@ -4,9 +4,10 @@
 //! priority, but a person playing should not have it running at all. This
 //! looks for a game or an emulator among the running processes, by their
 //! short names. Of the one it finds it also reads the command line, only to
-//! name the game. A streaming host (Sunshine, Parsec) says nothing: it runs
-//! all day as a service, and somebody playing through it has a game or an
-//! emulator running like anybody else.
+//! name the game. A streaming host (Sunshine, Parsec) that is only installed
+//! says nothing: it runs all day as a service. A Sunshine stream somebody is
+//! connected to is playing on this computer, whatever is on the screen: its
+//! own log says when a client connected and when it left.
 //! It is a courtesy check, not a security one: a name it does not know is
 //! simply not noticed, and then the low priority is what protects the game.
 use std::path::Path;
@@ -116,11 +117,65 @@ fn game_in(arguments: &[String]) -> Option<String> {
     })
 }
 
+/// What is said while a stream is open and no game is known.
+const OPEN_STREAM: &str = "a stream to another device (Sunshine)";
+
+/// The streaming host whose log tells whether somebody is connected.
+const STREAM_HOST: &str = "sunshine";
+
+/// How much of the end of the host's log is read.
+const LOG_TAIL: u64 = 64 * 1024;
+
+/// Whether the end of a Sunshine log says a client is connected now: its
+/// last "connected" comes after its last "disconnected". A log that cannot
+/// be read, or names neither, says nobody is.
+fn stream_is_open(log: &Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(log) else {
+        return false;
+    };
+    let length = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    if file
+        .seek(SeekFrom::Start(length.saturating_sub(LOG_TAIL)))
+        .is_err()
+    {
+        return false;
+    }
+    let mut tail = Vec::new();
+    if file.take(LOG_TAIL).read_to_end(&mut tail).is_err() {
+        return false;
+    }
+    let tail = String::from_utf8_lossy(&tail);
+    match (
+        tail.rfind("CLIENT CONNECTED"),
+        tail.rfind("CLIENT DISCONNECTED"),
+    ) {
+        (Some(connected), Some(left)) => connected > left,
+        (Some(_), None) => true,
+        _ => false,
+    }
+}
+
+/// Where Sunshine keeps its log for the person at `home`.
+fn stream_logs(home: &Path) -> [std::path::PathBuf; 2] {
+    [
+        home.join(".config/sunshine/sunshine.log"),
+        home.join(".var/app/dev.lizardbyte.app.Sunshine/config/sunshine/sunshine.log"),
+    ]
+}
+
 /// The game or emulator running among the processes under `proc_root`
 /// (`/proc`), in words: "Ico (PCSX2)", or "PCSX2" when its game is not known.
 pub fn gaming_activity_in(proc_root: &Path) -> Option<String> {
+    gaming_activity_with(proc_root, &[])
+}
+
+/// [`gaming_activity_in`], and a stream somebody is connected to: only when
+/// the streaming host is running and one of `logs` says a client is there.
+pub fn gaming_activity_with(proc_root: &Path, logs: &[std::path::PathBuf]) -> Option<String> {
     let entries = std::fs::read_dir(proc_root).ok()?;
     let mut windows = false;
+    let mut host = false;
     for entry in entries.flatten() {
         let file_name = entry.file_name();
         if !file_name
@@ -133,6 +188,7 @@ pub fn gaming_activity_in(proc_root: &Path) -> Option<String> {
             continue;
         };
         let Some(program) = known_program(&comm) else {
+            host |= comm.trim().eq_ignore_ascii_case(STREAM_HOST);
             continue;
         };
         // Says least: a Steam game or an emulator beside it names the game.
@@ -151,12 +207,19 @@ pub fn gaming_activity_in(proc_root: &Path) -> Option<String> {
             None => program.to_string(),
         });
     }
-    windows.then(|| WINDOWS_PROGRAM.to_string())
+    if windows {
+        return Some(WINDOWS_PROGRAM.to_string());
+    }
+    (host && logs.iter().any(|log| stream_is_open(log))).then(|| OPEN_STREAM.to_string())
 }
 
 /// Whether a game or an emulator is running now, and which.
 pub fn gaming_activity() -> Option<String> {
-    gaming_activity_in(Path::new("/proc"))
+    let logs = std::env::var_os("HOME").map(|home| stream_logs(Path::new(&home)));
+    gaming_activity_with(
+        Path::new("/proc"),
+        logs.as_ref().map_or(&[][..], |logs| &logs[..]),
+    )
 }
 
 #[cfg(test)]
@@ -201,6 +264,37 @@ mod tests {
             ("Game.exe", &["Z:\\games\\Game\\Game.exe"]),
         ]);
         assert_eq!(found.as_deref(), Some("a Windows game or program"));
+    }
+
+    /// A stream somebody is connected to is playing on this computer even
+    /// when no game is known; once they leave, work goes on.
+    #[test]
+    fn an_open_stream_is_somebody_playing_and_a_closed_one_is_not() {
+        let host = processes(&[("sunshine", &["/usr/bin/sunshine"])]);
+        let log = host.path().join("sunshine.log");
+        let with = |text: &str| {
+            std::fs::write(&log, text).unwrap();
+            gaming_activity_with(host.path(), std::slice::from_ref(&log))
+        };
+        assert_eq!(with("[1] Info: started\n"), None);
+        assert_eq!(
+            with("[1] Info: CLIENT CONNECTED\n").as_deref(),
+            Some(OPEN_STREAM)
+        );
+        assert_eq!(
+            with("[1] Info: CLIENT CONNECTED\n[2] Info: CLIENT DISCONNECTED\n"),
+            None
+        );
+        assert_eq!(
+            with("CLIENT CONNECTED\nCLIENT DISCONNECTED\nCLIENT CONNECTED\n").as_deref(),
+            Some(OPEN_STREAM)
+        );
+        // The log of a host that is not running says nothing.
+        let idle = processes(&[("bash", &["bash"])]);
+        assert_eq!(
+            gaming_activity_with(idle.path(), std::slice::from_ref(&log)),
+            None
+        );
     }
 
     #[test]
