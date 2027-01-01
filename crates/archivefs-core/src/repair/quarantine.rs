@@ -461,6 +461,36 @@ pub fn build_quarantine_transaction(
 /// was kept. Records written before it existed have none.
 pub const KEPT_COPY_KEY: &str = "emuwiz_kept_copy_v1";
 
+/// Journal marker on every entry of one approved selection, which may take
+/// several receipts: it is one change with one Undo for the person.
+pub const QUARANTINE_RUN_KEY: &str = "emuwiz_quarantine_run_v1";
+
+/// Marks `transaction`, not applied yet, as part of the selection `run`.
+pub fn mark_quarantine_run(transaction: &mut RenameTransaction, run: &str) {
+    for entry in &mut transaction.entries {
+        entry
+            .unknown
+            .insert(QUARANTINE_RUN_KEY.to_owned(), run.into());
+    }
+}
+
+/// The selection every entry of this receipt is marked with.
+#[must_use]
+pub fn quarantine_run_of(transaction: &RenameTransaction) -> Option<&str> {
+    let run = |entry: &TransactionEntry| entry.unknown.get(QUARANTINE_RUN_KEY)?.as_str();
+    let first = transaction
+        .entries
+        .first()?
+        .unknown
+        .get(QUARANTINE_RUN_KEY)?
+        .as_str()?;
+    transaction
+        .entries
+        .iter()
+        .all(|entry| run(entry) == Some(first))
+        .then_some(first)
+}
+
 /// The identical copy that stayed when this entry moved to quarantine.
 #[must_use]
 pub fn kept_copy_of(entry: &TransactionEntry) -> Option<PathBuf> {

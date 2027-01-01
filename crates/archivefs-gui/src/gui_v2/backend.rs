@@ -2040,6 +2040,7 @@ pub(super) fn execute(
                     library: &library,
                     matched: &matched,
                     sources: &sources,
+                    run: &super::duplicates_bulk::new_run(),
                     journal_dir: &journal_dir,
                     published: &super::duplicates_page::published_game_files,
                 },
@@ -2972,8 +2973,10 @@ pub(super) fn move_proven_group(
 
 /// Moves the proven copies of several groups under one receipt; each is proven
 /// again against the copy its own group keeps.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn move_proven_batch(
     id: u64,
+    run: &str,
     proposals: &[archivefs_core::repair::RepairProposal],
     trusted_root: &Path,
     journal_dir: &Path,
@@ -2991,6 +2994,7 @@ pub(super) fn move_proven_batch(
         Some(cancel_reading),
     )
     .map_err(NotMoved::Refused)?;
+    archivefs_core::repair::mark_quarantine_run(&mut transaction, run);
     let _ = answers.send(Event::Progress {
         id,
         progress: super::activity::JobProgress::new("Moving copies to quarantine", "files")

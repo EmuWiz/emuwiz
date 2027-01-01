@@ -1194,6 +1194,7 @@ fn several_ready_groups_move_together_and_go_back_together() {
         library: &library,
         matched: &report.matched,
         sources: &sources,
+        run: "one-selection",
         journal_dir: &journal_dir,
         published: &counted,
     };
@@ -1302,6 +1303,7 @@ fn a_group_checked_before_a_new_emulator_appeared_does_not_move() {
         library: &library,
         matched: &report.matched,
         sources: &sources,
+        run: "one-selection",
         journal_dir: &journal_dir,
         published: &none,
     };
@@ -1358,4 +1360,86 @@ fn a_copy_a_retroarch_playlist_lists_is_suggested_and_never_moved() {
     assert!(wrong.readiness != GroupQuarantineReadiness::Safe);
     let refused = playlist_refusal(&wrong, &list).unwrap();
     assert!(refused.contains("Nintendo - Game Boy"), "{refused}");
+}
+
+#[test]
+fn the_receipts_of_one_selection_are_one_history_row_and_one_undo() {
+    use super::super::{duplicates_bulk, history_view};
+    let mut bench = Bench::new();
+    for (name, body) in [
+        ("Alpha", b"first body".as_slice()),
+        ("Beta", b"second body..".as_slice()),
+        ("Gamma", b"third body.....".as_slice()),
+    ] {
+        bench.pair(name, body);
+    }
+    let report = bench.report();
+    let library = bench.library();
+    let sources = [bench.temp.path().to_path_buf()];
+    let journal_dir = bench.temp.path().join("journals");
+    let none = || Ok(Default::default());
+    let (answers, _rx) = std::sync::mpsc::channel();
+    let move_one = |index: usize, run: &str| {
+        let group = &report.exact_groups[index];
+        let ground = duplicates_bulk::Ground {
+            library: &library,
+            matched: &report.matched,
+            sources: &sources,
+            run,
+            journal_dir: &journal_dir,
+            published: &none,
+        };
+        let chosen = apply_user_choice(group, &group.members[0].path).unwrap();
+        duplicates_bulk::apply(1, vec![chosen], &ground, &Default::default(), &answers)
+            .unwrap()
+            .records
+            .remove(0)
+    };
+    let mut history = vec![move_one(0, "b"), move_one(1, "b"), move_one(2, "a")];
+    let rows = |history: &[DuplicateRepairRecord]| {
+        history_view::build_entries(
+            &history_view::HistorySources {
+                quarantine: history,
+                playing_library: &[],
+                organisation: &[],
+                mame: &[],
+                evidence: &[],
+            },
+            None,
+        )
+    };
+    let shown = rows(&history);
+    assert_eq!(shown.len(), 2);
+    let whole = shown
+        .iter()
+        .find(|row| row.transaction.entries.len() == 2)
+        .unwrap();
+    assert_eq!(whole.undo, history_view::UndoStatus::Available);
+    assert_eq!(duplicates_bulk::still_aside(&history, "b").len(), 2);
+
+    // One receipt is back: the row says so, and its Undo goes on with the rest.
+    let first = duplicates_bulk::still_aside(&history, "b")[0]
+        .transaction_id
+        .clone();
+    let at = history
+        .iter()
+        .position(|one| one.transaction.transaction_id == first)
+        .unwrap();
+    let undone = super::super::duplicate_undo::undo(history[at].clone(), &Default::default(), 1);
+    assert!(undone.outcome.is_ok());
+    history[at] = undone.record;
+    let left = duplicates_bulk::still_aside(&history, "b");
+    assert_eq!(left.len(), 1);
+    let shown = rows(&history);
+    let whole = shown
+        .iter()
+        .find(|row| row.transaction.entries.len() == 2)
+        .unwrap();
+    assert_eq!(whole.transaction_id, left[0].transaction_id);
+    assert_eq!(
+        whole.outcome,
+        history_view::Outcome::UndoUnfinished { back: 1, still: 1 }
+    );
+    // Read from the receipts, so also after a restart.
+    assert!(duplicates_bulk::last_selection(&history).is_some());
 }

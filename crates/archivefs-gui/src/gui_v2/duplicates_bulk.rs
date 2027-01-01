@@ -16,10 +16,10 @@ use super::quarantine_outcome::classify;
 use super::{App, Route, Section};
 use crate::ui::components::{ActionStyle, action_button};
 use crate::ui::theme;
-use archivefs_core::dat::rename_apply::model::EntryState;
+use archivefs_core::dat::rename_apply::model::{EntryState, RenameTransaction};
 use archivefs_core::repair::{
     DuplicateHashCache, ExactDuplicateGroup, RepairProposal, Surroundings,
-    build_exact_duplicate_group_proposals_among,
+    build_exact_duplicate_group_proposals_among, quarantine_run_of,
 };
 use archivefs_core::safe_read::TrustedRoots;
 use eframe::egui::{self, RichText};
@@ -37,6 +37,8 @@ pub(super) struct Ground<'a> {
     pub library: &'a Library,
     pub matched: &'a [PathBuf],
     pub sources: &'a [PathBuf],
+    /// Marks every receipt of this selection.
+    pub run: &'a str,
     pub journal_dir: &'a Path,
     pub published: &'a dyn Fn() -> Published,
 }
@@ -98,6 +100,39 @@ impl Around {
     fn is_old(&self) -> bool {
         self.read.elapsed() > Duration::from_secs(60).max(self.took * 5)
     }
+}
+
+/// A name for one approved selection that no other has.
+pub(super) fn new_run() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    format!("{}-{}", now.as_nanos(), std::process::id())
+}
+
+/// The receipts of `run` with files still in quarantine, oldest first.
+pub(super) fn still_aside<'a>(
+    history: &'a [DuplicateRepairRecord],
+    run: &str,
+) -> Vec<&'a RenameTransaction> {
+    let mut receipts: Vec<_> = history
+        .iter()
+        .map(|record| &record.transaction)
+        .filter(|one| quarantine_run_of(one) == Some(run) && one.entries.iter().any(needs_restore))
+        .collect();
+    receipts.sort_by_key(|one| (one.created_at_unix, &one.transaction_id));
+    receipts
+}
+
+/// The newest selection that has files in quarantine; also after a restart.
+pub(super) fn last_selection(history: &[DuplicateRepairRecord]) -> Option<&str> {
+    history
+        .iter()
+        .map(|record| &record.transaction)
+        .filter(|one| one.entries.iter().any(needs_restore))
+        .filter_map(|one| Some((one.created_at_unix, quarantine_run_of(one)?)))
+        .max()
+        .map(|(_, run)| run)
 }
 
 /// A group proven now, waiting for the receipt it moves with.
@@ -307,6 +342,7 @@ fn move_batch(
         .collect();
     let moved = move_proven_batch(
         id,
+        ground.run,
         &proposals,
         &root,
         ground.journal_dir,
@@ -377,9 +413,9 @@ struct Review {
 pub(super) struct State {
     ticked: BTreeSet<String>,
     review: Option<Review>,
-    /// Receipts of the last run, to put the whole selection back.
-    receipts: Vec<String>,
+    /// The receipts of a selection being put back, and its files in all.
     putting_back: VecDeque<String>,
+    putting_back_files: usize,
     trying: Option<String>,
     refused: Vec<(PathBuf, String)>,
 }
@@ -463,27 +499,62 @@ impl App {
                 },
             );
         }
-        let aside = self
-            .repair_history
-            .iter()
-            .filter(|record| bulk.receipts.contains(&record.transaction.transaction_id))
-            .flat_map(|record| &record.transaction.entries)
-            .filter(|entry| needs_restore(entry))
-            .count();
-        if aside > 0
+        let last = last_selection(&self.repair_history).map(str::to_owned);
+        let aside = last.as_ref().map_or(0, |run| {
+            still_aside(&self.repair_history, run)
+                .iter()
+                .flat_map(|receipt| &receipt.entries)
+                .filter(|entry| needs_restore(entry))
+                .count()
+        });
+        if let Some(run) = last
+            && aside > 0
             && ui
                 .add_enabled(
                     self.undo_job.is_none() && self.repair_job.is_none(),
                     egui::Button::new(format!("Put the last selection back ({aside} files)")),
                 )
-                .on_hover_text("Undoes each of those moves, one after another")
+                .on_hover_text("Puts every file of the last bulk move back where it was")
                 .clicked()
         {
-            let bulk = &mut self.duplicate_review.bulk;
-            bulk.trying = None;
-            bulk.putting_back = bulk.receipts.iter().cloned().collect();
-            self.put_back_next();
+            self.put_selection_back(&run);
         }
+    }
+
+    /// Undo of one quarantine receipt; of the whole selection when it was
+    /// part of one.
+    pub(super) fn undo_quarantine(&mut self, receipt: &str) {
+        let run = self
+            .repair_history
+            .iter()
+            .find(|record| record.transaction.transaction_id == receipt)
+            .and_then(|record| quarantine_run_of(&record.transaction))
+            .map(str::to_owned);
+        match run {
+            Some(run) => self.put_selection_back(&run),
+            None => self.undo_history_entry(receipt),
+        }
+    }
+
+    fn put_selection_back(&mut self, run: &str) {
+        if self.undo_job.is_some() {
+            return;
+        }
+        let receipts = still_aside(&self.repair_history, run);
+        let files = receipts
+            .iter()
+            .flat_map(|receipt| &receipt.entries)
+            .filter(|entry| needs_restore(entry))
+            .count();
+        let ids = receipts
+            .iter()
+            .map(|receipt| receipt.transaction_id.clone())
+            .collect();
+        let bulk = &mut self.duplicate_review.bulk;
+        bulk.trying = None;
+        bulk.putting_back = ids;
+        bulk.putting_back_files = files;
+        self.put_back_next();
     }
 
     fn start_duplicate_groups(&mut self, review: Review) {
@@ -566,13 +637,6 @@ impl App {
         let bulk = &mut self.duplicate_review.bulk;
         bulk.ticked.clear();
         bulk.refused = outcome.refused;
-        if !outcome.records.is_empty() {
-            bulk.receipts = outcome
-                .records
-                .iter()
-                .map(|record| record.transaction.transaction_id.clone())
-                .collect();
-        }
         self.repair_history.extend(outcome.records);
         self.repair_result = Some(message.clone());
         let settled = match outcome.failed {
@@ -596,6 +660,7 @@ impl App {
             })
         };
         let tried = self.duplicate_review.bulk.trying.take();
+        let trying = tried.is_some();
         if tried.is_some_and(|id| still_aside(self, &id)) {
             self.duplicate_review.bulk.putting_back.clear();
             return;
@@ -606,6 +671,12 @@ impl App {
                 self.duplicate_review.bulk.trying = Some(next);
                 return;
             }
+        }
+        if trying {
+            self.repair_result = Some(format!(
+                "All {} files of that selection are back where they were.",
+                self.duplicate_review.bulk.putting_back_files
+            ));
         }
     }
 }

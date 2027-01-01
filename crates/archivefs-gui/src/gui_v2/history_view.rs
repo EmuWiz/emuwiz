@@ -1097,13 +1097,15 @@ pub(super) fn build_entries(
     library: Option<&Library>,
 ) -> Vec<HistoryEntry> {
     let mut entries: Vec<HistoryEntry> = Vec::new();
-    for record in sources.quarantine {
+    let (selections, single) = quarantine_selections(sources.quarantine);
+    for record in single {
         entries.push(HistoryEntry::from_transaction(
             &record.transaction,
             Source::DuplicateQuarantine,
             Some(&record.journal_dir),
         ));
     }
+    entries.extend(selections.values().filter_map(|all| one_selection(all)));
     for transaction in sources.playing_library {
         entries.push(HistoryEntry::from_transaction(
             transaction,
@@ -1160,6 +1162,80 @@ pub(super) fn build_entries(
         attach_games(&mut entries, library);
     }
     entries
+}
+
+type Selections<'a> = BTreeMap<&'a str, Vec<&'a DuplicateRepairRecord>>;
+
+/// The receipts of one approved selection of duplicates together, oldest
+/// first, and every other one by itself. One that did not finish normally
+/// keeps its own row, so its recovery is not hidden.
+fn quarantine_selections(
+    records: &[DuplicateRepairRecord],
+) -> (Selections<'_>, Vec<&DuplicateRepairRecord>) {
+    let mut selections = Selections::new();
+    let mut single = Vec::new();
+    for record in records {
+        let one = &record.transaction;
+        let finished = match one.state {
+            TransactionState::Applied | TransactionState::RollbackFailed => true,
+            TransactionState::RolledBack => one.is_fully_rolled_back(),
+            _ => false,
+        };
+        match archivefs_core::repair::quarantine_run_of(one).filter(|_| finished) {
+            Some(run) => selections.entry(run).or_default().push(record),
+            None => single.push(record),
+        }
+    }
+    for all in selections.values_mut() {
+        all.sort_by_key(|record| {
+            (
+                record.transaction.created_at_unix,
+                &record.transaction.transaction_id,
+            )
+        });
+    }
+    (selections, single)
+}
+
+/// One row with one Undo for a whole selection, under the id of the receipt
+/// that is put back last.
+fn one_selection(all: &[&DuplicateRepairRecord]) -> Option<HistoryEntry> {
+    let aside = |record: &&&DuplicateRepairRecord| {
+        record
+            .transaction
+            .entries
+            .iter()
+            .any(super::duplicate_undo::needs_restore)
+    };
+    let shown = all.iter().rev().find(aside).or(all.last())?;
+    let mut whole = shown.transaction.clone();
+    whole.entries = all
+        .iter()
+        .flat_map(|record| record.transaction.entries.iter().cloned())
+        .collect();
+    let any = |state| all.iter().any(|record| record.transaction.state == state);
+    whole.state = if any(TransactionState::RollbackFailed) {
+        TransactionState::RollbackFailed
+    } else if any(TransactionState::Applied) {
+        TransactionState::Applied
+    } else {
+        TransactionState::RolledBack
+    };
+    let mut entry = HistoryEntry::from_transaction(
+        &whole,
+        Source::DuplicateQuarantine,
+        Some(&shown.journal_dir),
+    );
+    let still = whole
+        .entries
+        .iter()
+        .filter(|one| super::duplicate_undo::needs_restore(one))
+        .count();
+    let back = whole.entries.len() - still;
+    if back > 0 && still > 0 && whole.state == TransactionState::Applied {
+        entry.outcome = Outcome::UndoUnfinished { back, still };
+    }
+    Some(entry)
 }
 
 /// What followed each rename (artwork, manuals, game lists, playlists) from
@@ -2588,7 +2664,7 @@ impl super::App {
                     self.undo_confirm = None;
                     self.history_view = view;
                     if repair_index.is_some() {
-                        self.undo_history_entry(&id);
+                        self.undo_quarantine(&id);
                     } else if let Some(index) = library_index
                         && let Some(transaction) = self.playing_library_history.get(index).cloned()
                     {

@@ -129,6 +129,7 @@ pub use quarantine::{
     KEPT_COPY_KEY, KeeperEvidence, QUARANTINE_DIRECTORY_NAME, QuarantineGroupPlan,
     QuarantinePlanRefusal, QuarantineRollbackOutcome, SurvivorSelection, apply_quarantine_batch,
     apply_quarantine_transaction, build_quarantine_batch, build_quarantine_transaction,
-    keeper_evidence_from_rename_proposal, kept_copy_of, plan_duplicate_quarantine,
-    quarantine_destination, rollback_quarantine_transaction, select_survivor,
+    keeper_evidence_from_rename_proposal, kept_copy_of, mark_quarantine_run,
+    plan_duplicate_quarantine, quarantine_destination, quarantine_run_of,
+    rollback_quarantine_transaction, select_survivor,
 };
