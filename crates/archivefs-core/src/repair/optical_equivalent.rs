@@ -50,7 +50,10 @@ pub struct OpticalEquivalentRepresentation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpticalEquivalentGroup {
+    /// The copy proposed to set aside: a CUE/BIN set, or (its `kind` says
+    /// which) a second CHD that holds the same disc as [`Self::chd`].
     pub cue_bin: OpticalEquivalentRepresentation,
+    /// The copy that stays.
     pub chd: OpticalEquivalentRepresentation,
     pub structure: OpticalDiscStructure,
     pub canonical_sha256: String,
@@ -229,6 +232,16 @@ fn fingerprint_again(
     }
 }
 
+impl OpticalEquivalentGroup {
+    /// Two CHDs hold the same disc; nothing proves one better than the
+    /// other. This is the same group with the other CHD kept, for a person
+    /// who prefers that one. [None] for a CUE/BIN set and its CHD.
+    pub fn keeping_the_other_chd(&self) -> Option<Self> {
+        (self.cue_bin.kind == OpticalRepresentation::Chd)
+            .then(|| group_of(&self.chd, &self.cue_bin))
+    }
+}
+
 fn group_for(
     cue_bin: &OpticalEquivalentRepresentation,
     chd: &OpticalEquivalentRepresentation,
@@ -238,6 +251,15 @@ fn group_for(
     {
         return None;
     }
+    Some(group_of(cue_bin, chd))
+}
+
+/// The group of two representations already proven to match: `chd` stays,
+/// `cue_bin` (which may be a second CHD) is proposed to set aside.
+fn group_of(
+    cue_bin: &OpticalEquivalentRepresentation,
+    chd: &OpticalEquivalentRepresentation,
+) -> OpticalEquivalentGroup {
     let preferred = chd.fingerprint.source.clone();
     let quarantine_candidates = cue_bin
         .files
@@ -245,7 +267,7 @@ fn group_for(
         .map(|file| file.path.clone())
         .collect::<Vec<_>>();
     let projected_savings = cue_bin.files.iter().map(|file| file.size_bytes).sum();
-    Some(OpticalEquivalentGroup {
+    OpticalEquivalentGroup {
         cue_bin: cue_bin.clone(),
         chd: chd.clone(),
         structure: cue_bin.fingerprint.structure.clone(),
@@ -253,7 +275,7 @@ fn group_for(
         preferred,
         quarantine_candidates,
         projected_savings,
-    })
+    }
 }
 
 /// Scans only `.cue` and `.chd` files.  Unsupported or malformed candidates
@@ -327,6 +349,20 @@ pub fn scan_optical_equivalent_duplicates(
             }
         }
     }
+    // Two CHDs that hold the same disc (the same one under two names, or
+    // compressed twice). The first of a set stays; each later one forms a
+    // group with it, so that no CHD is both kept in one group and set aside
+    // in another.
+    let mut first_of: Vec<&OpticalEquivalentRepresentation> = Vec::new();
+    for chd in &chds {
+        match first_of.iter().find(|first| {
+            compare_optical_fingerprints(&first.fingerprint, &chd.fingerprint)
+                == OpticalFingerprintComparison::Equivalent
+        }) {
+            Some(first) => report.groups.push(group_of(chd, first)),
+            None => first_of.push(chd),
+        }
+    }
     report
 }
 
@@ -375,7 +411,12 @@ fn build_optical_plan(
             action: RepairAction::MovePath { destination },
             source_path: file.path.clone(),
             reason: format!(
-                "CUE/BIN representation is equivalent to preferred CHD '{}'",
+                "{} is equivalent to preferred CHD '{}'",
+                if group.cue_bin.kind == OpticalRepresentation::Chd {
+                    "This CHD"
+                } else {
+                    "CUE/BIN representation"
+                },
                 group.chd.fingerprint.source.display()
             ),
             evidence: vec![RepairEvidence::new(

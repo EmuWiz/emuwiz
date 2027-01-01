@@ -529,3 +529,51 @@ fn a_multi_track_sheet_and_all_its_files_are_set_aside_together_and_put_back() {
     assert!(cue.exists() && bin1.exists() && bin2.exists());
     assert_eq!(std::fs::read(&bin2).unwrap(), audio);
 }
+
+#[test]
+fn chds_that_hold_the_same_disc_are_grouped_and_no_chd_is_both_kept_and_set_aside() {
+    let dir = tempdir().unwrap();
+    let first = chdman_fixture("redump-two-track.chd", dir.path());
+    let (second, third) = (
+        dir.path().join("Orbit (EU).chd"),
+        dir.path().join("Orbit (Europe).chd"),
+    );
+    std::fs::copy(&first, &second).unwrap();
+    std::fs::copy(&first, &third).unwrap();
+    // Another disc altogether takes no part.
+    let other = chdman_fixture("gdrom-synthetic.chd", dir.path());
+    let journal = dir.path().join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    let trusted = TrustedRoots::from_paths([dir.path()]);
+    let report = scan_optical_equivalent_duplicates(
+        &[first.clone(), other.clone(), second.clone(), third.clone()],
+        &trusted,
+        None,
+    );
+    assert!(report.excluded.is_empty(), "{:?}", report.excluded);
+    assert_eq!(report.files_examined, 4);
+    assert_eq!(report.groups.len(), 2, "{:?}", report.groups);
+    for group in &report.groups {
+        assert_eq!(group.preferred, first);
+        assert_eq!(group.cue_bin.kind, OpticalRepresentation::Chd);
+    }
+    let set_aside: Vec<_> = report
+        .groups
+        .iter()
+        .flat_map(|group| group.quarantine_candidates.clone())
+        .collect();
+    assert_eq!(set_aside, vec![second.clone(), third.clone()]);
+    // The person may keep the other one instead.
+    let other_way = report.groups[0].keeping_the_other_chd().unwrap();
+    assert_eq!(other_way.preferred, second);
+    assert_eq!(other_way.quarantine_candidates, vec![first.clone()]);
+    // Setting one aside moves that CHD only, and Undo puts it back.
+    let cancel = AtomicBool::new(false);
+    let mut result =
+        apply_optical_equivalent_group(&report.groups[0], dir.path(), trusted, &journal, &cancel)
+            .unwrap();
+    assert!(!second.exists());
+    assert!(first.exists() && third.exists() && other.exists());
+    rollback_optical_equivalent_group(&mut result.transaction, &journal, &cancel).unwrap();
+    assert!(second.exists());
+}
