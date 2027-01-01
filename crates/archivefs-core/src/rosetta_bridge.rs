@@ -17,9 +17,9 @@ use serde_json::{Value, json};
 
 /// The oldest research helper (`tools/rosetta_bridge.py` in the ROSETTA folder) this build can drive. The helper lives outside
 /// this repository, so a stale copy would otherwise be used silently. Version 2 made `job-status --from N` follow the latest job;
-/// version 3 builds the supported-systems list from `rosetta_systems.py` (SNES added). Raise it with `BRIDGE_VERSION` whenever a
+/// version 3 builds the supported-systems list from `rosetta_systems.py` (SNES added); version 4 lets a job carry an objective (`objective.instruction` is added to what the model is asked). Raise it with `BRIDGE_VERSION` whenever a
 /// platform is added or a command changes, and sync `tools/rosetta/` with the working helper in the same change.
-pub const REQUIRED_HELPER_VERSION: u64 = 3;
+pub const REQUIRED_HELPER_VERSION: u64 = 4;
 
 /// The research helper scripts shipped inside this build (source: `tools/rosetta/`): the generic JSON bridge, the job runner, the
 /// provider layer and the per-system profile table. No game data, no findings, no keys, no personal paths (a test guards that). The
@@ -353,6 +353,9 @@ pub struct JobRequest {
     pub minutes: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_turns: Option<u32>,
+    /// What to look for; `None` is the tools' usual search for hidden menus and debug modes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub objective: Option<crate::research_job::JobObjective>,
 }
 
 #[derive(Debug, Clone)]
@@ -723,6 +726,7 @@ mod tests {
             games: vec![],
             minutes: None,
             max_turns: None,
+            objective: None,
         };
         assert_eq!(
             bridge.job_start(&request),
