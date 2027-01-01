@@ -142,6 +142,7 @@ mod chd_redump_tests;
 #[path = "database/cue_bin_tests.rs"]
 mod cue_bin_tests;
 mod dat_current;
+pub(crate) use dat_current::{FileStamp, file_stamp};
 mod dat_relink;
 #[cfg(test)]
 pub(crate) use dat_relink::ListedEntry;
