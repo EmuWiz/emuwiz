@@ -239,10 +239,12 @@ pub mod wizzy_emulator;
 pub mod wizzy_saves;
 /// Mr Wizzy's friendly lines around an answer.
 pub mod wizzy_voice;
+pub use database::ComparedFiles;
 #[cfg(any(test, feature = "test-support"))]
 pub use database::database_restore_fault_injection;
 pub use database::library_titles;
 pub use database::list_new_folder_at;
+pub use database::organisation_paths::reattest::reattest_put_back;
 pub use database::remove_unfinished_library_backups;
 pub use database::says_library_is_busy;
 pub use database::says_scan_was_not_saved;

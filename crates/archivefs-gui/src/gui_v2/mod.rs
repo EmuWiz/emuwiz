@@ -46,7 +46,9 @@ mod doctor_storage;
 mod documents;
 mod dreamcast_ipbin;
 mod duplicate_undo;
+pub(crate) use duplicate_undo::undo_quarantine_journal;
 mod duplicates_bulk;
+mod duplicates_known;
 mod duplicates_page;
 #[cfg(target_os = "linux")]
 mod electron_preview;
@@ -211,6 +213,7 @@ mod ps1_pbp_export;
 mod psp_iso_analyser;
 mod quarantine_confirm;
 mod quarantine_outcome;
+mod quarantine_page;
 mod r2_rename;
 mod rename_by_rule;
 mod rename_games;
@@ -2941,6 +2944,7 @@ impl App {
             Command::ScanDuplicates {
                 // Installed games are never compared, hashed or offered.
                 games: self.library.file_games(),
+                scope: duplicates_known::Scope::WholeLibrary,
                 cancel,
             },
         );
@@ -2969,7 +2973,12 @@ impl App {
             id,
             Command::BuildProblemSummary {
                 library: self.library.clone(),
-                duplicates: self.duplicate_report.clone(),
+                // Only files that were compared are a problem to report.
+                duplicates: self
+                    .duplicate_report
+                    .as_ref()
+                    .filter(|report| report.origin == library::ReportOrigin::WholeLibrary)
+                    .cloned(),
             },
         );
     }
@@ -4270,6 +4279,17 @@ impl App {
                                         self.show_check_results();
                                     }
                                 }
+                                // Another check was asked for since: this one is not shown.
+                                Payload::Duplicates(report)
+                                    if self.duplicate_job.is_some_and(|current| current != id) =>
+                                {
+                                    self.activity.settle(
+                                        id,
+                                        "Replaced by a newer check".into(),
+                                        activity::Settled::Stopped,
+                                    );
+                                    free_later::free(report);
+                                }
                                 Payload::Duplicates(report) => {
                                     self.duplicate_job = None;
                                     self.activity.settle(
@@ -4304,6 +4324,9 @@ impl App {
                                         free_later::free_shared(unused);
                                     }
                                 }
+                                Payload::DuplicatesCompared(report) => {
+                                    self.ticked_duplicates_compared(id, report);
+                                }
                                 Payload::DuplicatePreview(preview) => {
                                     self.repair_preview = Some(*preview);
                                     self.repair_result = None;
@@ -4313,6 +4336,10 @@ impl App {
                                 }
                                 Payload::DuplicateGroupsApplied(outcome) => {
                                     self.duplicate_groups_applied(id, *outcome);
+                                }
+                                Payload::QuarantinedRemoved(result) => {
+                                    self.quarantined_removed(id, *result);
+                                    continue;
                                 }
                                 Payload::DuplicateUndone(result) => {
                                     self.duplicate_undo_done(id, *result);
@@ -4330,7 +4357,16 @@ impl App {
                                     mame_reconstructions,
                                     evidence,
                                     interrupted_renames,
+                                    cut_off,
                                 } => {
+                                    if let Some(message) = cut_off {
+                                        self.repair_result = Some(message.clone());
+                                        self.notice = Some(Notice {
+                                            message,
+                                            done: true,
+                                            technical: String::new(),
+                                        });
+                                    }
                                     self.interrupted_renames_read(interrupted_renames);
                                     self.history_view.built_for = None;
                                     self.repair_history_read = true;
@@ -4554,6 +4590,7 @@ impl App {
                             }
                             if self.duplicate_job == Some(id) {
                                 self.duplicate_job = None;
+                                self.duplicate_review.comparing.clear();
                             }
                             if self.review.knowledge_job == Some(id) {
                                 self.review.knowledge_job = None;

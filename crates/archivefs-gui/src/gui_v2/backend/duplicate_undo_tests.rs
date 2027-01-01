@@ -16,6 +16,8 @@ struct Fixture {
 
 impl Fixture {
     fn new(copies: usize) -> Self {
+        // Undo opens the library, so the test needs its own first.
+        archivefs_core::test_environment::isolate_test_data();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("library");
         fs::create_dir(&root).unwrap();
@@ -96,6 +98,7 @@ fn deliver(record: DuplicateRepairRecord, cancel: bool) -> super::super::App {
         Command::UndoDuplicateRepair {
             generation: 1,
             record: Box::new(record.clone()),
+            only: None,
             cancel: Arc::new(AtomicBool::new(cancel)),
         },
         &answers,
@@ -123,6 +126,7 @@ fn deliver_payload(
         id,
         generation: 1,
         before: record,
+        only: None,
     });
     answers.send(Event::Finished { id, outcome }).unwrap();
     app.poll(&context);
@@ -353,6 +357,7 @@ fn cancelled_after_partial_progress_survives_restart_and_retry() {
             Command::UndoDuplicateRepair {
                 generation: 1,
                 record: Box::new(record),
+                only: None,
                 cancel: worker_cancel,
             },
             &answers,
@@ -595,6 +600,7 @@ fn pending(app: &mut super::super::App, record: &DuplicateRepairRecord, generati
         id,
         generation,
         before: record.clone(),
+        only: None,
     });
     id
 }
@@ -1255,4 +1261,23 @@ fn history_page_shows_pending_undo_only_on_the_matching_receipt() {
         rx.try_recv().is_err(),
         "a pending Undo must not queue another"
     );
+}
+
+#[test]
+fn repair_history_puts_a_quarantine_back_the_same_way() {
+    let fx = Fixture::new(2);
+    let mut transaction = fx.record.transaction.clone();
+    let folders = transaction.created_directories.clone();
+    assert!(!folders.is_empty() && folders.iter().all(|folder| folder.exists()));
+    crate::optical_conversion_page::rollback_journal_transaction(
+        &mut transaction,
+        &fx.record.journal_dir,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    for entry in &transaction.entries {
+        assert!(entry.source_path.exists() && !entry.destination_path.exists());
+    }
+    // Only the quarantine's own Undo also takes its empty folders away.
+    assert!(folders.iter().all(|folder| !folder.exists()));
 }

@@ -482,6 +482,7 @@ pub fn reverify_transaction(transaction: &RenameTransaction) -> Vec<RepairReveri
         .entries
         .iter()
         .filter(|entry| entry.state == EntryState::Applied)
+        .filter(|entry| super::quarantine_removal::removed_for_good(entry).is_none())
         .map(|entry| {
             let (outcome, detail) = match capture_identity(&entry.destination_path) {
                 Err(_) => (

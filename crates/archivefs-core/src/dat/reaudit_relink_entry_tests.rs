@@ -64,6 +64,11 @@ struct Run {
 /// Three games verified against an older list, then the newer list
 /// `list_text` installed under a new id and the carry-over run.
 fn run(list_text: String) -> Run {
+    run_installed_as(list_text, "tosec-pack-new")
+}
+
+/// The same, with the newer list installed under `installed_id`.
+fn run_installed_as(list_text: String, installed_id: &str) -> Run {
     let root = tempfile::tempdir().unwrap();
     let games = root.path().join("games").join("zx");
     fs::create_dir_all(&games).unwrap();
@@ -119,15 +124,15 @@ fn run(list_text: String) -> Run {
     drop(db);
     let digest = crate::save_continuity::sha256_hex(&fs::read(&list_path).unwrap());
     let configured: HashMap<String, ConfiguredCatalogue> = [(
-        "tosec-pack-new".to_string(),
+        installed_id.to_string(),
         ConfiguredCatalogue {
-            reference: CatalogueRef::local("tosec-pack-new"),
-            source_id: "tosec-pack-new".into(),
+            reference: CatalogueRef::local(installed_id),
+            source_id: installed_id.into(),
             display_name: NAME.into(),
             path: list_path.clone(),
             kind: DatSourceKind::File,
             sha256: Some(digest),
-            revision: None,
+            revision: Some("2026-12-29".into()),
             needs_system: false,
             naming: Default::default(),
         },
@@ -184,4 +189,55 @@ fn a_result_is_not_carried_when_the_newer_list_gives_its_dump_to_another_game_to
     } = run(dat_with(BETA_NOW, &twin));
     assert_eq!(report.relinked, 0, "{report:?}");
     assert_eq!(source_of(&db, ids[0]), "tosec-pack-old");
+}
+
+/// The digest a result names for its list, and whether it is marked stale.
+fn list_digest_of(path: &Path, archive: i64) -> (String, bool) {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT json_extract(CAST(facts_json AS TEXT), '$.source.catalogue_sha256'), \
+                    revision_marked_stale FROM library_dat_identities WHERE archive_id = ?1",
+            [archive],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap()
+}
+
+/// A managed list updated in place keeps its id and gets new content. The
+/// verified game whose entry is unchanged stays verified against the new
+/// content without being read; the one whose entry changed, and the game
+/// without a match, are left for a new check.
+#[test]
+fn a_list_updated_in_place_keeps_the_verified_results_whose_entries_did_not_change() {
+    let Run {
+        db,
+        ids,
+        report,
+        _root: _kept,
+    } = run_installed_as(dat(BETA_NOW), "tosec-pack-old");
+    let then = "9".repeat(64);
+    assert_eq!(report.relinked, 1, "{report:?}");
+    let (alpha, stale) = list_digest_of(&db, ids[0]);
+    assert_ne!(
+        alpha, then,
+        "Alpha's entry is unchanged: it names the new content"
+    );
+    assert!(!stale);
+    assert_eq!(list_digest_of(&db, ids[1]).0, then, "Beta's entry changed");
+    assert_eq!(
+        list_digest_of(&db, ids[2]).0,
+        then,
+        "no match is never carried"
+    );
+    let history: i64 = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM library_dat_identity_history \
+             WHERE replaced_by_state = 'relinked_by_entry'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(history, 1, "the earlier row is kept in the history");
 }

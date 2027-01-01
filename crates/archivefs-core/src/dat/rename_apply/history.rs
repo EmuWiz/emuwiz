@@ -87,10 +87,14 @@ pub fn classify_recovery_cleanup(transaction: &RenameTransaction) -> RecoveryCle
     }
     #[cfg(unix)]
     let transaction = &*super::drive_number::with_numbers_now(transaction);
-    let has_applied = transaction
+    // A file removed for good on request leaves nothing to finish or undo.
+    let applied_entries = transaction
         .entries
         .iter()
-        .any(|entry| entry.state == EntryState::Applied);
+        .filter(|entry| entry.state == EntryState::Applied)
+        .filter(|entry| crate::repair::quarantine_removal::removed_for_good(entry).is_none())
+        .collect::<Vec<_>>();
+    let has_applied = !applied_entries.is_empty();
     let has_in_flight = transaction
         .entries
         .iter()
@@ -170,11 +174,6 @@ pub fn classify_recovery_cleanup(transaction: &RenameTransaction) -> RecoveryCle
     // applied entries, remains rollbackable unless the current destination is
     // present and provably belongs to a different object. A missing path is
     // intentionally uncertain: it may reappear after a remount or repair.
-    let applied_entries = transaction
-        .entries
-        .iter()
-        .filter(|entry| entry.state == EntryState::Applied)
-        .collect::<Vec<_>>();
     if !applied_entries.is_empty() {
         let mut identity_changed = false;
         for entry in applied_entries {

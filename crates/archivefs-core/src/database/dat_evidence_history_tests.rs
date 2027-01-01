@@ -112,8 +112,11 @@ fn upgrading_26_to_27_changes_no_existing_row_and_verifies_nothing() {
     let before = contents(&path);
     let report = super::upgrade_library_database(&path).unwrap();
     // A schema-26 library takes 27, 28 (Favourites), 29, 30, 31 and 32 in one upgrade.
-    assert_eq!((report.from_version, report.to_version), (26, 33));
-    assert_eq!(report.applied_versions, vec![27, 28, 29, 30, 31, 32, 33]);
+    assert_eq!((report.from_version, report.to_version), (26, 34));
+    assert_eq!(
+        report.applied_versions,
+        vec![27, 28, 29, 30, 31, 32, 33, 34]
+    );
     assert_eq!(integrity(&path), "ok");
     let after = contents(&path);
     for (table, rows) in &before {
@@ -210,7 +213,7 @@ fn a_library_taken_to_27_by_another_build_line_is_refused_and_untouched() {
         // read-only open refuses it before looking at its history.
         let error = Database::open_read_only(&path).err().unwrap().to_string();
         assert!(
-            error.contains(expected) || error.contains("is not the required current version 33"),
+            error.contains(expected) || error.contains("is not the required current version 34"),
             "{error}"
         );
         // Nor can a later build migrate past the foreign step.
@@ -269,6 +272,10 @@ fn shipped_migration_descriptions_from_27_on_are_pinned() {
         (
             33,
             "index in the Library's title order [min reader schema 32]",
+        ),
+        (
+            34,
+            "the names catalogues disagree on, and the person's decision [min reader schema 32]",
         ),
     ];
     for (version, description) in shipped {
@@ -386,23 +393,23 @@ fn killing_the_upgrade_at_any_moment_leaves_schema_26_or_a_whole_schema_27() {
                 );
                 // The interrupted upgrade can simply be run again.
                 let report = super::upgrade_library_database(&path).unwrap();
-                assert_eq!((report.from_version, report.to_version), (26, 33));
+                assert_eq!((report.from_version, report.to_version), (26, 34));
             }
             // Each migration commits on its own: a kill between two of them
             // leaves a whole earlier schema, and running the upgrade again
             // ends it.
-            from @ (27..=32) => {
+            from @ (27..=33) => {
                 at_27 += 1;
                 assert!(
                     Database::open_or_create(&path).is_err(),
                     "{from} is not current"
                 );
                 let report = super::upgrade_library_database(&path).unwrap();
-                assert_eq!((report.from_version, report.to_version), (from, 33));
+                assert_eq!((report.from_version, report.to_version), (from, 34));
             }
-            33 => {
+            34 => {
                 at_27 += 1;
-                Database::open_or_create(&path).expect("a whole schema 33 opens");
+                Database::open_or_create(&path).expect("a whole schema 34 opens");
             }
             other => panic!("schema {other} after a killed upgrade"),
         }
@@ -415,7 +422,7 @@ fn killing_the_upgrade_at_any_moment_leaves_schema_26_or_a_whole_schema_27() {
         for table in NEW_TABLES {
             assert!(done[table].is_empty());
         }
-        assert_eq!(version(&path), 33);
+        assert_eq!(version(&path), 34);
     }
     eprintln!(
         "upgrade kill test: {at_26} left schema 26, {at_27} reached 27 or 28, {journals} rollback journals"

@@ -51,6 +51,10 @@ pub(crate) fn rollback_journal_transaction(
         *transaction = outcome.transaction.clone();
         return Ok(outcome);
     }
+    if let Some(outcome) = crate::gui_v2::undo_quarantine_journal(transaction, journal_dir, cancel)
+    {
+        return outcome;
+    }
     if !is_chd_conversion_output(transaction) {
         return rollback_transaction(transaction, journal_dir, cancel);
     }

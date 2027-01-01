@@ -739,14 +739,14 @@ fn migration_23_preserves_history_binds_nothing_and_is_idempotent() {
 
     archivefs_core::upgrade_library_database(&path).unwrap();
     let db = Database::open_or_create(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 33);
+    assert_eq!(db.schema_version().unwrap(), 34);
     let sql = Connection::open(&path).unwrap();
     // Historical tables are preserved row for row; the new ones start empty.
     let after = everything_but_bindings(&sql);
     for (table, rows) in history.iter().filter(|(t, _)| *t != "schema_migrations") {
         assert_eq!(after.get(table), Some(rows), "table {table} changed");
     }
-    // The migration ledger only gains exactly the missing versions 22 through 33.
+    // The migration ledger only gains exactly the missing versions 22 through 34.
     let versions = |connection: &Connection| -> Vec<i64> {
         connection
             .prepare("SELECT version FROM schema_migrations ORDER BY version")
@@ -756,7 +756,7 @@ fn migration_23_preserves_history_binds_nothing_and_is_idempotent() {
             .collect::<Result<_, _>>()
             .unwrap()
     };
-    assert_eq!(versions(&sql), (1..=33).collect::<Vec<_>>());
+    assert_eq!(versions(&sql), (1..=34).collect::<Vec<_>>());
     assert_eq!(binding_rows(&sql), 0, "migration must not bind any source");
     assert_eq!(
         sql.query_row("SELECT COUNT(*) FROM source_nested_boundaries", [], |r| r
@@ -810,7 +810,7 @@ fn migration_23_preserves_history_binds_nothing_and_is_idempotent() {
     drop(db);
     let reopened = everything_but_bindings(&Connection::open(&path).unwrap());
     let db = Database::open_or_create(&path).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 33);
+    assert_eq!(db.schema_version().unwrap(), 34);
     assert_eq!(
         everything_but_bindings(&Connection::open(&path).unwrap()),
         reopened

@@ -1116,7 +1116,7 @@ fn a_survivor_change_between_two_entries_stops_the_later_move_without_data_loss(
     // by this point - no thread, no sleep, no race.
     let outcome = apply_quarantine_transaction_checkpointed(
         &mut tx,
-        &survivor,
+        Some(&survivor),
         fx.root(),
         1,
         fx.trusted(),
@@ -1356,4 +1356,113 @@ fn job10_crc_colliding_paths_have_distinct_stable_quarantine_proposal_ids() {
     }
     assert!(a.exists() && b.exists() && survivor.exists());
     assert!(!fx.root().join(QUARANTINE_DIRECTORY_NAME).exists());
+}
+
+// ---------------------------------------------------------------------------
+// Several groups under one record
+// ---------------------------------------------------------------------------
+
+fn two_pairs(fx: &Fixture) -> ([PathBuf; 4], Vec<RepairProposal>) {
+    let files = [
+        write(fx.root(), "a.gb", b"first game"),
+        write(fx.root(), "a (copy).gb", b"first game"),
+        write(fx.root(), "b.gb", b"second game.."),
+        write(fx.root(), "b (copy).gb", b"second game.."),
+    ];
+    let proposals = files
+        .chunks(2)
+        .flat_map(|pair| {
+            plan_duplicate_quarantine(
+                &[keeper(&pair[0], true, true), keeper(&pair[1], false, false)],
+                fx.root(),
+                &fx.trusted(),
+                &mut DuplicateHashCache::new(),
+                None,
+            )
+            .unwrap()
+            .proposals
+        })
+        .collect();
+    (files, proposals)
+}
+
+#[test]
+fn a_batch_moves_each_copy_against_the_one_its_own_group_keeps_and_goes_back_whole() {
+    let fx = Fixture::new();
+    let (files, proposals) = two_pairs(&fx);
+    let mut cache = DuplicateHashCache::new();
+    let mut tx =
+        build_quarantine_batch(&proposals, fx.root(), 1, &mut cache, &fx.trusted(), None).unwrap();
+    assert_eq!(kept_copy_of(&tx.entries[0]).as_ref(), Some(&files[0]));
+    assert_eq!(kept_copy_of(&tx.entries[1]).as_ref(), Some(&files[2]));
+    let outcome = apply_quarantine_batch(
+        &mut tx,
+        fx.root(),
+        1,
+        fx.trusted(),
+        &fx.journal_dir,
+        &no_cancel(),
+        &mut cache,
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(outcome.transaction.state, TransactionState::Applied);
+    assert!(files[0].exists() && files[2].exists());
+    assert!(!files[1].exists() && !files[3].exists());
+
+    rollback_quarantine_transaction(&mut tx, &fx.journal_dir, &no_cancel(), fx.root()).unwrap();
+    assert_eq!(std::fs::read(&files[1]).unwrap(), b"first game");
+    assert_eq!(std::fs::read(&files[3]).unwrap(), b"second game..");
+}
+
+#[test]
+fn a_batch_moves_nothing_when_one_kept_copy_changed() {
+    let fx = Fixture::new();
+    let (files, proposals) = two_pairs(&fx);
+    let mut cache = DuplicateHashCache::new();
+    let mut tx =
+        build_quarantine_batch(&proposals, fx.root(), 1, &mut cache, &fx.trusted(), None).unwrap();
+    std::fs::write(&files[2], b"another game!").unwrap();
+    assert!(
+        apply_quarantine_batch(
+            &mut tx,
+            fx.root(),
+            1,
+            fx.trusted(),
+            &fx.journal_dir,
+            &no_cancel(),
+            &mut cache,
+            &mut |_| {},
+        )
+        .is_err()
+    );
+    assert!(files.iter().all(|file| file.exists()));
+}
+
+#[test]
+fn a_batch_never_moves_a_copy_that_another_move_keeps() {
+    let fx = Fixture::new();
+    let (files, mut proposals) = two_pairs(&fx);
+    proposals[1].survivor_path = Some(files[1].clone());
+    let refused = build_quarantine_batch(
+        &proposals,
+        fx.root(),
+        1,
+        &mut DuplicateHashCache::new(),
+        &fx.trusted(),
+        None,
+    );
+    assert!(refused.unwrap_err().contains("survivor"));
+    proposals[1].survivor_path = None;
+    assert!(
+        build_quarantine_batch(
+            &proposals,
+            fx.root(),
+            1,
+            &mut DuplicateHashCache::new(),
+            &fx.trusted(),
+            None,
+        )
+        .is_err()
+    );
 }

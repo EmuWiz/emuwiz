@@ -140,6 +140,8 @@ mod chd_redump_tests;
 #[path = "database/cue_bin_tests.rs"]
 mod cue_bin_tests;
 mod dat_current;
+mod name_candidates;
+pub use name_candidates::SavedNameCandidates;
 mod dat_relink;
 #[cfg(test)]
 pub(crate) use dat_relink::ListedEntry;
@@ -190,6 +192,8 @@ mod collection_records;
 mod disc_order_tests;
 pub use collection_records::{CollectionRecordRow, CollectionSourceFolder};
 pub(crate) mod combine_records;
+mod compared_files;
+pub use compared_files::ComparedFiles;
 mod duplicate_files_reads;
 mod folder_cleanup_reads;
 pub use duplicate_files_reads::{
@@ -633,6 +637,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 33,
         description: "index in the Library's title order [min reader schema 32]",
         sql: include_str!("migrations/0033_archive_title_order_index.sql"),
+    },
+    Migration {
+        version: 34,
+        description: "the names catalogues disagree on, and the person's decision [min reader schema 32]",
+        sql: include_str!("migrations/0034_dat_name_candidates.sql"),
     },
 ];
 
@@ -5181,6 +5190,7 @@ fn reserve_new_archive_id(tx: &Connection) -> Result<i64> {
         "dat_recheck_attempts",
         "game_collection_items",
         "dat_catalogue_set_no_matches",
+        "dat_name_candidates",
     ] {
         let exists: bool = tx
             .query_row(
@@ -15415,23 +15425,23 @@ mod tests {
 
         let report = upgrade_library_database(&database_path).unwrap();
         assert_eq!(report.from_version, 16);
-        assert_eq!(report.to_version, 33);
+        assert_eq!(report.to_version, 34);
         assert_eq!(
             report.applied_versions,
             vec![
-                17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33
+                17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34
             ]
         );
 
         let upgraded = Database::open_or_create(&database_path).unwrap();
-        assert_eq!(upgraded.schema_version().unwrap(), 33);
+        assert_eq!(upgraded.schema_version().unwrap(), 34);
         let source = upgraded.list_source_folders().unwrap();
         assert_eq!(source.len(), 1);
         assert_eq!(source[0].role, SourceRole::Games);
         assert_eq!(upgraded.load_archives().unwrap().len(), 1);
         assert_eq!(
             pending_schema_migration_versions(19).unwrap(),
-            vec![20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33]
+            vec![20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34]
         );
 
         let quick_check: String = upgraded
@@ -15451,14 +15461,14 @@ mod tests {
 
         let report = upgrade_library_database(&database_path).unwrap();
         assert_eq!(report.from_version, 20);
-        assert_eq!(report.to_version, 33);
+        assert_eq!(report.to_version, 34);
         assert_eq!(
             report.applied_versions,
-            vec![21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33]
+            vec![21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34]
         );
 
         let upgraded = Database::open_or_create(&database_path).unwrap();
-        assert_eq!(upgraded.schema_version().unwrap(), 33);
+        assert_eq!(upgraded.schema_version().unwrap(), 34);
         assert_eq!(upgraded.list_source_folders().unwrap().len(), 1);
         assert_eq!(upgraded.load_archives().unwrap().len(), 1);
         let table_count: i64 = upgraded
@@ -15473,7 +15483,7 @@ mod tests {
         upgraded.close().unwrap();
 
         let reopened = Database::open_read_only(&database_path).unwrap();
-        assert_eq!(reopened.schema_version().unwrap(), 33);
+        assert_eq!(reopened.schema_version().unwrap(), 34);
         reopened.close().unwrap();
         let _ = fs::remove_dir_all(root);
     }
@@ -16335,6 +16345,7 @@ mod tests {
                 "dat_catalogue_sets",
                 "dat_expected_entries",
                 "dat_expected_inventory_meta",
+                "dat_name_candidates",
                 "dat_recheck_attempts",
                 "dat_set_audit_dependencies",
                 "dat_set_audit_results",
@@ -30240,7 +30251,7 @@ echo "$out"
 
         #[test]
         fn migrations_0011_and_0012_are_registered() {
-            assert_eq!(latest_known_version(MIGRATIONS), 33);
+            assert_eq!(latest_known_version(MIGRATIONS), 34);
             assert!(MIGRATIONS.iter().any(|migration| {
                 migration.version == 11
                     && migration.sql.contains("CREATE TABLE dat_expected_entries")

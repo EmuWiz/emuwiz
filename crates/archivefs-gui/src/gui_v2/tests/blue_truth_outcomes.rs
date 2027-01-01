@@ -215,6 +215,7 @@ fn history_undo_refused_while_another_undo_runs_says_so() {
         id: 9,
         generation: 1,
         before: running,
+        only: None,
     });
 
     app.undo_history_entry("second");

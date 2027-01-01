@@ -26,8 +26,9 @@ thread_local! {
     static EVIDENCE: RefCell<Option<(Seen, CopyEvidence)>> = const { RefCell::new(None) };
 }
 
-/// Identity of the results: the library shown, and each list by place and length.
-type Seen = [(usize, usize); 4];
+/// Identity of the results: the library shown, each list by place and length,
+/// and how many files are in quarantine.
+type Seen = [(usize, usize); 5];
 
 fn start() -> Look {
     // A test never reads the library of the machine it runs on.
@@ -61,7 +62,11 @@ impl App {
         fn at<T>(list: Option<&Vec<T>>) -> (usize, usize) {
             list.map_or((0, 0), |list| (list.as_ptr() as usize, list.len()))
         }
-        let exact = self.duplicate_report.as_ref().map(|r| &r.exact_groups);
+        let exact = self
+            .duplicate_report
+            .as_ref()
+            .filter(|report| report.origin == super::library::ReportOrigin::WholeLibrary)
+            .map(|report| &report.exact_groups);
         let optical = self.equiv.optical.as_ref().map(|r| &r.groups);
         let n64 = self.equiv.n64.as_ref().map(|r| &r.groups);
         let seen = [
@@ -69,6 +74,10 @@ impl App {
             at(exact),
             at(optical),
             at(n64),
+            (
+                super::duplicates_page::quarantined(&self.repair_history).1,
+                0,
+            ),
         ];
         let first = EVIDENCE.with_borrow(Option::is_none);
         if EVIDENCE.with_borrow(|held| held.as_ref().is_some_and(|(last, _)| *last == seen)) {
@@ -76,6 +85,10 @@ impl App {
         }
         let mut evidence = CopyEvidence {
             compared: exact.is_some(),
+            set_aside: super::quarantine_page::aside(&self.repair_history)
+                .into_iter()
+                .map(|one| one.from)
+                .collect(),
             ..CopyEvidence::default()
         };
         for group in exact.into_iter().flatten() {

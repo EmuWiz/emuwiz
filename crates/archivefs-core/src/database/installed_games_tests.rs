@@ -783,7 +783,7 @@ fn upgrading_from_30_to_31_first_makes_a_verified_backup_that_the_older_build_ca
         .unwrap()
         .execute_batch(
             "DROP TABLE installed_games; DROP TABLE installed_game_hidden; \
-             DROP INDEX archives_title_order; DELETE FROM schema_migrations WHERE version=33; DELETE FROM schema_migrations WHERE version=32; DROP INDEX archives_absolute_path; DELETE FROM schema_migrations WHERE version=31; PRAGMA user_version=30;",
+             DROP TABLE dat_name_candidates; DELETE FROM schema_migrations WHERE version=34; DROP INDEX archives_title_order; DELETE FROM schema_migrations WHERE version=33; DELETE FROM schema_migrations WHERE version=32; DROP INDEX archives_absolute_path; DELETE FROM schema_migrations WHERE version=31; PRAGMA user_version=30;",
         )
         .unwrap();
     let before = {
@@ -799,14 +799,14 @@ fn upgrading_from_30_to_31_first_makes_a_verified_backup_that_the_older_build_ca
     assert!(Database::open_or_create(&path).is_err());
 
     let report = super::super::upgrade_library_database(&path).unwrap();
-    assert_eq!((report.from_version, report.to_version), (30, 33));
-    assert_eq!(report.applied_versions, vec![31, 32, 33]);
+    assert_eq!((report.from_version, report.to_version), (30, 34));
+    assert_eq!(report.applied_versions, vec![31, 32, 33, 34]);
     // Where the backup is and what it is called: beside the library, named
     // after it, with its ownership receipt next to it.
     assert_eq!(
         report.backup_path,
         dir.path()
-            .join("library.sqlite3.schema-30-before-33.backup")
+            .join("library.sqlite3.schema-30-before-34.backup")
     );
     assert!(super::super::backup_ownership::receipt_path_for(&report.backup_path).is_file());
     // The backup was made and verified before the migration ran.
@@ -814,7 +814,7 @@ fn upgrading_from_30_to_31_first_makes_a_verified_backup_that_the_older_build_ca
         super::super::inspect_upgrade_backups(&path).unwrap()[0].state,
         crate::UpgradeBackupState::Verified {
             from_version: 30,
-            to_version: 33,
+            to_version: 34,
             ..
         }
     ));
@@ -927,7 +927,7 @@ fn without_the_path_index(path: &Path) {
     drop(open(path));
     let raw = rusqlite::Connection::open(path).unwrap();
     raw.execute_batch(
-        "DROP INDEX archives_absolute_path; DROP INDEX archives_title_order; DELETE FROM schema_migrations WHERE version=33; DELETE FROM schema_migrations WHERE version=32; \
+        "DROP INDEX archives_absolute_path; DROP TABLE dat_name_candidates; DELETE FROM schema_migrations WHERE version=34; DROP INDEX archives_title_order; DELETE FROM schema_migrations WHERE version=33; DELETE FROM schema_migrations WHERE version=32; \
          PRAGMA user_version=31;",
     )
     .unwrap();
@@ -964,7 +964,7 @@ fn a_library_missing_only_an_index_is_read_as_it_is_until_upgraded() {
             .any(|entry| entry
                 .file_name()
                 .to_string_lossy()
-                .contains("schema-31-before-33")),
+                .contains("schema-31-before-34")),
         "the usual backup is kept"
     );
 }
@@ -1026,7 +1026,7 @@ fn a_repeated_failed_upgrade_keeps_one_backup() {
     // migration that creates it fails.
     rusqlite::Connection::open(&path)
         .unwrap()
-        .execute_batch("DROP INDEX archives_title_order; DELETE FROM schema_migrations WHERE version=33; DELETE FROM schema_migrations WHERE version=32; PRAGMA user_version=31;")
+        .execute_batch("DROP TABLE dat_name_candidates; DELETE FROM schema_migrations WHERE version=34; DROP INDEX archives_title_order; DELETE FROM schema_migrations WHERE version=33; DELETE FROM schema_migrations WHERE version=32; PRAGMA user_version=31;")
         .unwrap();
     for _ in 0..3 {
         let error = crate::upgrade_library_database(&path)
@@ -1054,7 +1054,7 @@ fn an_upgrade_that_cannot_write_makes_no_backup() {
                 entry
                     .file_name()
                     .to_string_lossy()
-                    .contains("schema-31-before-33")
+                    .contains("schema-31-before-34")
             })
             .count()
     };
@@ -1116,7 +1116,7 @@ fn a_library_from_the_version_before_the_title_index_is_read_as_it_is() {
     rusqlite::Connection::open(&path)
         .unwrap()
         .execute_batch(
-            "DROP INDEX archives_title_order; DELETE FROM schema_migrations WHERE version=33; \
+            "DROP TABLE dat_name_candidates; DELETE FROM schema_migrations WHERE version=34; DROP INDEX archives_title_order; DELETE FROM schema_migrations WHERE version=33; \
              PRAGMA user_version=32;",
         )
         .unwrap();

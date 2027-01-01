@@ -28,21 +28,13 @@ pub struct SavePlaces {
 /// Emulators that can name saves after the game's file and are not in the
 /// inventory, with where their settings are under the home folder.
 const NOT_IN_THE_INVENTORY: &[(&str, &[&str])] = &[
-    ("mGBA", &[".config/mgba", ".var/app/io.mgba.mGBA"]),
-    (
-        "melonDS",
-        &[".config/melonDS", ".var/app/net.kuribo64.melonDS"],
-    ),
     ("Mednafen", &[".mednafen"]),
     (
         "DeSmuME",
         &[".config/desmume", ".var/app/org.desmume.DeSmuME"],
     ),
     ("ares", &[".local/share/ares", ".var/app/dev.ares.ares"]),
-    (
-        "Mesen",
-        &[".config/Mesen2", ".config/mesen", ".config/Mesen"],
-    ),
+    ("Mesen", &[".config/mesen", ".config/Mesen"]),
     (
         "bsnes",
         &[
@@ -71,6 +63,129 @@ const NOT_IN_THE_INVENTORY: &[(&str, &[&str])] = &[
     ),
 ];
 
+/// Emulators whose settings say where they keep saves: the settings file, and
+/// the folder settings in it. An empty one means beside the game, and there
+/// every copy is looked at anyway ([`beside`]).
+const SETTINGS_SAY: &[(&str, &str, &[&str])] = &[
+    ("mGBA", ".config/mgba/config.ini", MGBA),
+    ("mGBA", ".var/app/io.mgba.mGBA/config/mgba/config.ini", MGBA),
+    ("melonDS", ".config/melonDS/melonDS.toml", MELON),
+    ("melonDS", ".config/melonDS/melonDS.ini", MELON),
+    (
+        "melonDS",
+        ".var/app/net.kuribo64.melonDS/config/melonDS/melonDS.toml",
+        MELON,
+    ),
+    (
+        "melonDS",
+        ".var/app/net.kuribo64.melonDS/config/melonDS/melonDS.ini",
+        MELON,
+    ),
+];
+const MGBA: &[&str] = &["savegamePath", "savestatePath"];
+const MELON: &[&str] = &["SaveFilePath", "SavestatePath"];
+const MESEN: &str = ".config/Mesen2";
+
+/// The save file names these emulators keep under `home`, and those whose
+/// settings or folders could not be read.
+fn kept_as_settings_say(home: &Path) -> (BTreeSet<String>, BTreeSet<String>) {
+    let (mut names, mut unchecked) = (BTreeSet::new(), BTreeSet::new());
+    for (emulator, settings, keys) in SETTINGS_SAY {
+        match folders_set(&home.join(settings), keys)
+            .and_then(|folders| folders.iter().map(|one| names_in(one)).collect())
+        {
+            Some::<Vec<_>>(found) => names.extend(found.into_iter().flatten()),
+            None => {
+                unchecked.insert((*emulator).to_owned());
+            }
+        }
+    }
+    let mesen = home.join(MESEN);
+    if std::fs::symlink_metadata(&mesen).is_ok() {
+        match mesen_folders(&mesen)
+            .and_then(|folders| folders.iter().map(|one| names_in(one)).collect())
+        {
+            Some::<Vec<_>>(found) => names.extend(found.into_iter().flatten()),
+            None => {
+                unchecked.insert("Mesen".to_owned());
+            }
+        }
+    }
+    (names, unchecked)
+}
+
+/// A settings file as text; `Some(None)` when there is none.
+fn settings_text(path: &Path) -> Option<Option<String>> {
+    match std::fs::metadata(path) {
+        Ok(facts) if facts.is_file() && facts.len() <= 4 * 1024 * 1024 => {
+            std::fs::read_to_string(path).ok().map(Some)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
+        _ => None,
+    }
+}
+
+/// The folders `keys` are set to. `None` when that cannot be told for sure.
+fn folders_set(settings: &Path, keys: &[&str]) -> Option<Vec<PathBuf>> {
+    let Some(text) = settings_text(settings)? else {
+        return Some(Vec::new());
+    };
+    let mut folders = Vec::new();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if !keys.contains(&key.trim()) {
+            continue;
+        }
+        let value = value.trim();
+        let value = ['"', '\'']
+            .iter()
+            .find_map(|quote| value.strip_prefix(*quote)?.strip_suffix(*quote))
+            .unwrap_or(value);
+        if !value.is_empty() {
+            folders.push(plain_folder(value)?);
+        }
+    }
+    Some(folders)
+}
+
+fn plain_folder(value: &str) -> Option<PathBuf> {
+    (value.starts_with('/') && !value.contains('\\')).then(|| PathBuf::from(value))
+}
+
+/// Mesen's own folders, and the ones it is set to use instead.
+fn mesen_folders(home: &Path) -> Option<Vec<PathBuf>> {
+    let mut folders: Vec<PathBuf> = ["Saves", "SaveStates"]
+        .iter()
+        .map(|name| home.join(name))
+        .filter(|folder| std::fs::symlink_metadata(folder).is_ok())
+        .collect();
+    let Some(text) = settings_text(&home.join("settings.json"))? else {
+        return Some(folders);
+    };
+    let text = text.trim_start_matches('\u{feff}');
+    let settings: serde_json::Value = serde_json::from_str(text).ok()?;
+    let set = settings.get("Preferences")?;
+    for (on, folder) in [
+        ("OverrideSaveDataFolder", "SaveDataFolder"),
+        ("OverrideSaveStateFolder", "SaveStateFolder"),
+    ] {
+        if set.get(on)?.as_bool()? {
+            folders.push(plain_folder(set.get(folder)?.as_str()?)?);
+        }
+    }
+    Some(folders)
+}
+
+/// The names in a folder that must be there.
+fn names_in(folder: &Path) -> Option<Vec<String>> {
+    std::fs::read_dir(folder)
+        .ok()?
+        .map(|entry| Some(entry.ok()?.file_name().to_string_lossy().into_owned()))
+        .collect()
+}
+
 impl SavePlaces {
     /// Reads settings and lists save folders; changes nothing. Takes seconds.
     pub fn discover() -> Self {
@@ -93,6 +208,11 @@ impl SavePlaces {
                 })
                 .map(|(name, _)| (*name).to_owned()),
         );
+        let (by_settings, unread) = home
+            .as_deref()
+            .map(kept_as_settings_say)
+            .unwrap_or_default();
+        unchecked.extend(unread);
         Self {
             unchecked,
             retroarch: RetroArchSaveLocations::discover(),
@@ -104,6 +224,7 @@ impl SavePlaces {
                     record.emulator != crate::persistent_state_inventory::StateEmulator::RetroArch
                 })
                 .filter_map(|record| Some(record.path.file_name()?.to_str()?.to_owned()))
+                .chain(by_settings)
                 .collect(),
         }
     }
@@ -295,6 +416,56 @@ fn sorted_by_folder_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emulators_are_looked_through_where_their_settings_say_saves_are() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path();
+        let put = |name: &str, text: &str| {
+            let path = home.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let nothing = (BTreeSet::new(), BTreeSet::new());
+        assert_eq!(kept_as_settings_say(home), nothing, "none is set up");
+        // Beside the game, which every copy is asked for anyway.
+        put(".config/mgba/config.ini", "[ports.qt]\nsavegamePath=\n");
+        put(
+            ".config/melonDS/melonDS.toml",
+            "[Instance0]\nSaveFilePath = \"\"\n",
+        );
+        let mesen = |on: bool, folder: &str| {
+            serde_json::json!({"Preferences": {
+                "OverrideSaveDataFolder": on, "SaveDataFolder": folder,
+                "OverrideSaveStateFolder": false, "SaveStateFolder": "",
+            }})
+            .to_string()
+        };
+        put(".config/Mesen2/settings.json", &mesen(false, ""));
+        assert_eq!(kept_as_settings_say(home), nothing);
+        // Folders of their own.
+        put("saves/a.sav", "x");
+        let saves = home.join("saves").display().to_string();
+        put(
+            ".config/mgba/config.ini",
+            &format!("[ports.qt]\nsavegamePath={saves}\n"),
+        );
+        put(".config/Mesen2/Saves/b.sav", "x");
+        put("far/c.sav", "x");
+        let far = home.join("far").display().to_string();
+        put(".config/Mesen2/settings.json", &mesen(true, &far));
+        let (names, unchecked) = kept_as_settings_say(home);
+        assert_eq!(names, ["a.sav", "b.sav", "c.sav"].map(str::to_owned).into());
+        assert!(unchecked.is_empty());
+        // A folder that is not there, or settings nobody understands.
+        put(
+            ".config/melonDS/melonDS.toml",
+            "SaveFilePath = \"/nowhere/at/all\"\n",
+        );
+        put(".config/Mesen2/settings.json", "{}");
+        let (_, unchecked) = kept_as_settings_say(home);
+        assert_eq!(unchecked, ["Mesen", "melonDS"].map(str::to_owned).into());
+    }
 
     #[test]
     fn a_save_counts_for_the_only_copy_that_finds_it() {

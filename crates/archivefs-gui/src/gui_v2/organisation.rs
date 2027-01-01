@@ -29,7 +29,6 @@ pub(super) enum OrganisationView {
     DatNameReview,
     RepairReview,
     RepairHistory,
-    ExactDuplicates,
     FrontendExport,
 }
 
@@ -398,8 +397,7 @@ impl App {
         ui.vertical(|ui| match self.organisation.view {
                 OrganisationView::DatNameReview
                 | OrganisationView::RepairReview
-                | OrganisationView::RepairHistory
-                | OrganisationView::ExactDuplicates => repair::show(self, ui),
+                | OrganisationView::RepairHistory => repair::show(self, ui),
                 OrganisationView::FrontendExport => frontend_export::show(self, ui),
                 OrganisationView::Landing => {
                     // The scroll viewport excludes the shell/header. Using the
