@@ -25,7 +25,7 @@ use super::destination_safety::{
 
 pub const XEMU_MAX_PROFILES: usize = 16;
 pub const XEMU_MAX_CONFIG_BYTES: u64 = 256 * 1024;
-const FLATPAK_APP_ID: &str = "app.xemu.xemu";
+pub const FLATPAK_APP_ID: &str = "app.xemu.xemu";
 const MAX_UNKNOWN_SETTINGS: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]

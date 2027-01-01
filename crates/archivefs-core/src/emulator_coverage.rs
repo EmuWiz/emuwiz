@@ -76,6 +76,11 @@ pub const SYSTEM_PREFERENCES: &[SystemPreference] = &[
     row("Neo Geo Pocket Color", &[], &["mednafen_ngp"]),
     row("Amiga", &["Amiberry", "FS-UAE"], &["puae", "puae2021"]),
     row("AmigaCD32", &["Amiberry", "FS-UAE"], &["puae", "puae2021"]),
+    // EmuWiz starts these four with their own emulator only.
+    row("Commodore CDTV", &["Amiberry"], &[]),
+    row("WiiU", &["Cemu"], &[]),
+    row("Switch", &["Ryujinx"], &[]),
+    row("PS4", &["shadPS4"], &[]),
     row("AtariST", &["Hatari"], &["hatari"]),
     row("Atari2600", &["Stella"], &["stella", "stella2014"]),
     row("Atari5200", &["Atari800"], &["a5200", "atari800"]),
@@ -918,6 +923,40 @@ mod tests {
         let manual = manual_suggestions(&c, &have);
         assert!(manual.iter().any(|(e, _)| e == "Mesen"));
         assert!(!manual.iter().any(|(e, _)| e == "Stella"));
+    }
+
+    /// Systems EmuWiz has a launcher for were "no emulator known" although
+    /// their emulator was installed.
+    #[test]
+    fn systems_with_their_own_launcher_are_ready_once_that_emulator_is_there() {
+        for (system, emulator) in [
+            ("Commodore CDTV", "Amiberry"),
+            ("WiiU", "Cemu"),
+            ("Switch", "Ryujinx"),
+            ("PS4", "shadPS4"),
+        ] {
+            let lib = library(&[(system, 3)]);
+            let ready = coverage(&lib, &installed(&[emulator], false, &[]));
+            assert_eq!(
+                ready[0].state,
+                CoverageState::Working {
+                    via: emulator.into()
+                },
+                "{system}"
+            );
+            let missing = coverage(&lib, &installed(&[], true, &[]));
+            assert!(
+                matches!(&missing[0].state, CoverageState::Available { emulator: e, .. } if e == emulator),
+                "{system}"
+            );
+            assert!(
+                crate::launch::launch_compatibility_for_platform(system)
+                    .unwrap()
+                    .standalone_adapters
+                    .contains(&emulator.to_ascii_lowercase().as_str()),
+                "{system}"
+            );
+        }
     }
 
     #[test]

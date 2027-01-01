@@ -200,12 +200,13 @@ fn missing_rom_zips() -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Games per system, from what the library already holds in memory.
+/// Games per system, from what the library already holds in memory. Games
+/// whose system is not known yet are no system of their own.
 pub(super) fn library_counts<'a>(
     platforms: impl Iterator<Item = &'a str>,
 ) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
-    for platform in platforms.filter(|p| !p.is_empty()) {
+    for platform in platforms.filter(|p| !p.is_empty() && *p != super::library::UNKNOWN_PLATFORM) {
         *counts.entry(platform.to_string()).or_default() += 1;
     }
     counts
@@ -430,7 +431,16 @@ mod tests {
 
     #[test]
     fn counts_group_games_by_system_and_skip_blanks() {
-        let counts = library_counts(["SNES", "SNES", "", "PSX"].into_iter());
+        let counts = library_counts(
+            [
+                "SNES",
+                "SNES",
+                "",
+                super::super::library::UNKNOWN_PLATFORM,
+                "PSX",
+            ]
+            .into_iter(),
+        );
         assert_eq!(counts.get("SNES"), Some(&2));
         assert_eq!(counts.get("PSX"), Some(&1));
         assert_eq!(counts.len(), 2);

@@ -1239,13 +1239,13 @@ pub use whdload_trainer_storage::{
 #[doc(hidden)]
 pub use xemu_local::set_flatpak_launcher_for_test as set_xemu_flatpak_launcher_for_test;
 pub use xemu_local::{
-    XEMU_MAX_CONFIG_BYTES, XEMU_MAX_PROFILES, XemuConfig, XemuDiscoveryError, XemuExecutable,
-    XemuGameIdMapping, XemuGameInspection, XemuGameRequest, XemuHealth, XemuInstallationType,
-    XemuLaunchBlocker, XemuLaunchBlockerKind, XemuNativeLaunchBinding, XemuOnce, XemuProfile,
-    XemuProfileBlocker, XemuProfileBlockerKind, XemuProfileDiscovery, XemuProfileDiscoveryRoots,
-    XemuProfileScope, XemuSystemFile, XemuSystemFileKind, XemuSystemFileState, XemuWarning,
-    XemuWarningKind, discover_xemu_profiles, inspect_xemu_game, parse_xemu_version,
-    resolve_xemu_native_launch_binding, xemu_programs_found,
+    FLATPAK_APP_ID as XEMU_FLATPAK_APP_ID, XEMU_MAX_CONFIG_BYTES, XEMU_MAX_PROFILES, XemuConfig,
+    XemuDiscoveryError, XemuExecutable, XemuGameIdMapping, XemuGameInspection, XemuGameRequest,
+    XemuHealth, XemuInstallationType, XemuLaunchBlocker, XemuLaunchBlockerKind,
+    XemuNativeLaunchBinding, XemuOnce, XemuProfile, XemuProfileBlocker, XemuProfileBlockerKind,
+    XemuProfileDiscovery, XemuProfileDiscoveryRoots, XemuProfileScope, XemuSystemFile,
+    XemuSystemFileKind, XemuSystemFileState, XemuWarning, XemuWarningKind, discover_xemu_profiles,
+    inspect_xemu_game, parse_xemu_version, resolve_xemu_native_launch_binding, xemu_programs_found,
 };
 pub use xenia_install_plan::{
     LoadedXeniaDestination, MAX_EXISTING_XENIA_PATCH_BYTES, MAX_STAGED_XENIA_PATCH_BYTES,

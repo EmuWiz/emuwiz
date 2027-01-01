@@ -803,7 +803,8 @@ pub(crate) fn xemu_play_copy(
     saved: &SavedChoice,
 ) -> PlayCopy<archivefs_core::patch_manager::XemuProfile> {
     use archivefs_core::patch_manager::{
-        XemuLaunchBlockerKind, discover_xemu_profiles, resolve_xemu_native_launch_binding,
+        XEMU_FLATPAK_APP_ID, XemuInstallationType, XemuLaunchBlockerKind, discover_xemu_profiles,
+        resolve_xemu_native_launch_binding,
     };
     let answers = discover_xemu_profiles(roots)
         .profiles
@@ -813,7 +814,15 @@ pub(crate) fn xemu_play_copy(
                 Ok(binding) => Bound::One(Candidate {
                     folder: profile.configuration_path.clone(),
                     program: binding.executable,
-                    launch: LaunchInstallation::Native,
+                    // The Flatpak is started through `flatpak run`: said so
+                    // here, or a saved Flatpak choice matches no copy.
+                    launch: if profile.installation_type == XemuInstallationType::FlatpakUser {
+                        LaunchInstallation::Flatpak {
+                            app_id: XEMU_FLATPAK_APP_ID.into(),
+                        }
+                    } else {
+                        LaunchInstallation::Native
+                    },
                     profile,
                 }),
                 Err(blocker) if blocker.kind == XemuLaunchBlockerKind::AmbiguousExecutable => {
