@@ -13483,13 +13483,21 @@ fn scan_and_persist_folders_transaction(
                     ));
                 }
             }
-            // The budget covers choosing the roots too.
+            // No fixed limit: the search runs to the end, and stops early
+            // only when the scan is asked to stop (or a test's limit). Each
+            // finished folder is saved as it is done, so a stopped search
+            // carries on next time without repeating it.
             let budget = crate::scummvm_detection::source_discovery_budget();
             let budget_started = std::time::Instant::now();
+            let search_deadline = budget.map(|limit| budget_started + limit);
+            let stop_asked = || {
+                control.cancel.load(std::sync::atomic::Ordering::Relaxed)
+                    || budget.is_some_and(|limit| budget_started.elapsed() >= limit)
+            };
             let (roots, truncated) = crate::scummvm_detection::discovery_roots_reporting(
                 &folder.path,
                 &catalogued_games,
-                Some(budget_started + budget),
+                search_deadline,
             );
             if let Some(note) = truncated {
                 // Games past the bound were not searched: never evidence
@@ -13498,15 +13506,14 @@ fn scan_and_persist_folders_transaction(
                 scummvm_incomplete = true;
             }
             for (searched, detection_root) in roots.iter().cloned().enumerate() {
-                // Bounded per source: past the budget the remaining roots are
-                // not searched, so only ScummVM rows are withheld from
-                // missing reconciliation; nothing else waits on ScummVM.
-                if budget_started.elapsed() >= budget {
+                // Stopped before the end: the remaining folders are not
+                // searched, so only ScummVM rows are withheld from missing
+                // reconciliation. What was searched is already saved.
+                if stop_asked() {
                     scummvm_report.errors.push((
                         detection_root.clone(),
                         format!(
-                            "the ScummVM search time budget ({} s) was used up; {} of {} folders were not searched",
-                            budget.as_secs(),
+                            "the ScummVM search was stopped; {} of {} folders were not searched yet (the finished ones are kept and not searched again)",
                             roots.len() - searched,
                             roots.len()
                         ),
@@ -13514,6 +13521,11 @@ fn scan_and_persist_folders_transaction(
                     scummvm_incomplete = true;
                     break;
                 }
+                (control.progress)(
+                    crate::job_progress::JobProgress::new("Looking for ScummVM games", "folders")
+                        .with_total(roots.len() as u64)
+                        .at(searched as u64),
+                );
                 let cache_key = detection_root.display().to_string();
                 let started = std::time::Instant::now();
                 match crate::scummvm_detection::discover_scummvm_game_directories_cached(
@@ -13579,14 +13591,14 @@ fn scan_and_persist_folders_transaction(
                         let verdicts = crate::scummvm_detection::identical_new_copies(
                             &found.games,
                             |path| with_rows.iter().any(|row| row == path),
-                            Some(budget_started + budget),
+                            search_deadline,
                         );
                         if !verdicts.undecided.is_empty() {
                             scummvm_incomplete = true;
                             scummvm_report.errors.push((
                                 detection_root.clone(),
                                 format!(
-                                    "the ScummVM search time budget ran out while comparing {} possible duplicate folder(s); they were not added and are checked again next scan",
+                                    "the ScummVM search was stopped while comparing {} possible duplicate folder(s); they were not added and are checked again next scan",
                                     verdicts.undecided.len()
                                 ),
                             ));
@@ -13646,7 +13658,7 @@ fn scan_and_persist_folders_transaction(
                                 .chain(found.unrecognised)
                                 .collect(),
                             &executable,
-                            &|| budget_started.elapsed() >= budget,
+                            &stop_asked,
                         );
                         // A folder no game was confirmed in keeps the media the
                         // file scanner found there as their own rows.
@@ -21711,9 +21723,9 @@ echo "$out"
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// The per-source ScummVM time budget: once used up, the remaining
-    /// folders are not searched, ScummVM rows are withheld, and every other
-    /// row is still reconciled.
+    /// A ScummVM search that is stopped before the end (a test's limit stands
+    /// in for the stop): the remaining folders are not searched, ScummVM rows
+    /// are withheld, and every other row is still reconciled.
     #[cfg(unix)]
     #[test]
     fn scummvm_time_budget_never_blocks_missing_reconciliation() {
@@ -21745,7 +21757,7 @@ echo "$out"
                 .scummvm
                 .errors
                 .iter()
-                .any(|(_, error)| error.contains("time budget")),
+                .any(|(_, error)| error.contains("not searched yet")),
             "{:?}",
             second.scummvm
         );

@@ -9017,7 +9017,7 @@ mod tests {
         let mut slow = legacy.clone();
         slow.scummvm.errors.push((
             PathBuf::from("/games/scummvm"),
-            "the ScummVM search time budget (300 s) was used up; 40 of 467 folders were not searched".into(),
+            "the ScummVM search was stopped; 40 of 467 folders were not searched yet".into(),
         ));
         let slow_text = format_library_scan(&LibraryScanReport::from(&slow));
         assert!(

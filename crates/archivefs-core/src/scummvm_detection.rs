@@ -21,7 +21,7 @@ thread_local! {
     /// Lets a test route resolution to a fixture executable on its own thread.
     pub(crate) static TEST_EXECUTABLE: std::cell::RefCell<Option<PathBuf>> =
         const { std::cell::RefCell::new(None) };
-    /// Lets a test shrink [`SOURCE_DISCOVERY_BUDGET`] on its own thread.
+    /// Lets a test set [`source_discovery_budget`] on its own thread.
     pub(crate) static TEST_SOURCE_BUDGET: std::cell::Cell<Option<Duration>> =
         const { std::cell::Cell::new(None) };
     /// Lets a test shrink the detector's wait (scan or launch) on its own thread.
@@ -29,19 +29,20 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// Total wall-clock time one source's ScummVM discovery may take across all
-/// its detection roots. Past it the remaining roots are not searched and only
-/// ScummVM rows are withheld from missing reconciliation; every other row is
-/// still reconciled (production run 210).
-pub const SOURCE_DISCOVERY_BUDGET: Duration = Duration::from_secs(300);
-
-/// The budget in force (a test may shrink it).
-pub fn source_discovery_budget() -> Duration {
+/// A time limit on one source's ScummVM discovery. There is none in normal
+/// use: every folder is searched in one scan, each finished folder is saved as
+/// it is done, and a scan that is stopped (cancelled, closed, yielding to a
+/// game) carries on from there next time without searching a finished,
+/// unchanged folder again. Only a test sets a limit, to stand in for a stop.
+/// Whenever a search does not reach the end, only ScummVM rows are withheld
+/// from missing reconciliation; every other row is still reconciled
+/// (production run 210).
+pub fn source_discovery_budget() -> Option<Duration> {
     #[cfg(test)]
     if let Some(budget) = TEST_SOURCE_BUDGET.with(std::cell::Cell::get) {
-        return budget;
+        return Some(budget);
     }
-    SOURCE_DISCOVERY_BUDGET
+    None
 }
 
 /// PC/DOS collection folders (registry ids) whose game folders are searched
