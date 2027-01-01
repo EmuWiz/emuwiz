@@ -24,7 +24,7 @@ fn all_rows(path: &Path) -> BTreeMap<String, Vec<String>> {
             "SELECT name FROM sqlite_schema WHERE type='table' \
              AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'game_collection%' \
              AND name NOT LIKE 'dat_catalogue_set%' AND name <> 'scan_run_skip_counts' \
-             AND name NOT LIKE 'installed_game%'",
+             AND name NOT LIKE 'installed_game%' AND name <> 'dat_name_candidates'",
         )
         .unwrap()
         .query_map([], |r| r.get(0))

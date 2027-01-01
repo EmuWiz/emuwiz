@@ -202,7 +202,7 @@ fn all_rows(path: &Path) -> std::collections::BTreeMap<String, Vec<String>> {
         .prepare(
             "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' \
              AND name <> 'scan_run_skip_counts' AND name <> 'schema_migrations' \
-             AND name NOT LIKE 'installed_game%'",
+             AND name NOT LIKE 'installed_game%' AND name <> 'dat_name_candidates'",
         )
         .unwrap()
         .query_map([], |r| r.get(0))

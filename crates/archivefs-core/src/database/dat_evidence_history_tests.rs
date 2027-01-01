@@ -136,6 +136,7 @@ fn upgrading_26_to_27_changes_no_existing_row_and_verifies_nothing() {
                 && !t.starts_with("dat_catalogue_set")
                 && t.as_str() != "scan_run_skip_counts"
                 && !t.starts_with("installed_game")
+                && t.as_str() != "dat_name_candidates"
                 && t.as_str() != "sqlite_sequence"
         })
         .collect();
