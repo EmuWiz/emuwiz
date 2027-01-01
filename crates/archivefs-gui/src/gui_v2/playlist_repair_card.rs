@@ -257,14 +257,13 @@ pub(super) fn history_section(ui: &mut egui::Ui) {
     with_card(|card| {
         poll(card);
         load_history(card, &ctx);
-        if let Some(said) = &card.said {
-            if card
+        if let Some(said) = &card.said
+            && card
                 .history
                 .as_ref()
                 .is_some_and(|records| !records.is_empty())
-            {
-                ui.label(said);
-            }
+        {
+            ui.label(said);
         }
         history(ui, card, &ctx);
     });
