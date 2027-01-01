@@ -21907,7 +21907,8 @@ echo "$out"
                 format!(
                     r#"#!/bin/sh
 for a in "$@"; do case "$a" in --path=*) p="${{a#--path=}}";; --version) echo "ScummVM 2.8.0 (test)"; exit 0;; esac; done
-if [ -e '{journal}' ]; then echo "during $*" >> '{log}'; else echo "before $*" >> '{log}'; fi
+f=; for a in "$@"; do case "$a" in --config=*|--path=*) ;; *) f="$f$a";; esac; done
+if [ -e '{journal}' ]; then echo "D:$(basename "$p"):$f" >> '{log}'; else echo "B:$(basename "$p"):$f" >> '{log}'; fi
 out=$(find "$p" -type d | sort | while read -r d; do
   [ -e "$d/queen.1c" ] && printf '%-30s %-58s %s\n' 'queen:queen' 'Flight of the Amazon Queen (CD/DOS/English)' "$d"
 done)
@@ -21952,11 +21953,11 @@ echo "$out"
         };
         // The stand-in does see the write when it is asked inside it.
         let (inside, games_inside) = scan("scummvm-asked-inside", false);
-        assert!(inside.contains("during"), "{inside:?}");
+        assert!(inside.contains("D:"), "{inside:?}");
         // Asked ahead: never while the library is being written, same games.
         let (ahead, games_ahead) = scan("scummvm-asked-ahead", true);
-        assert!(ahead.contains("before"), "{ahead:?}");
-        assert!(!ahead.contains("during"), "{ahead:?}");
+        assert!(ahead.contains("B:"), "{ahead:?}");
+        assert!(!ahead.contains("D:"), "{ahead:?}");
         assert!(games_ahead >= 1);
         assert_eq!(games_ahead, games_inside);
     }
