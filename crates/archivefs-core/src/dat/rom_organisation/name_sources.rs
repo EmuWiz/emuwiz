@@ -1618,7 +1618,7 @@ struct SlowestGames {
     games: Vec<(
         std::time::Duration,
         usize,
-        PathBuf,
+        std::path::PathBuf,
         Step,
         std::time::Duration,
     )>,
