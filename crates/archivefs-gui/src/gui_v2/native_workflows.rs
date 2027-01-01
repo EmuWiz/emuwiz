@@ -8482,7 +8482,7 @@ mod lifecycle_setup_journey_tests {
                 "The Cemu you chose can't be used: it is gone. Choose again.",
             ),
         ] {
-            assert_eq!(on_this_page(said), here);
+            assert_eq!(super::on_this_page(said), here);
         }
     }
 }
