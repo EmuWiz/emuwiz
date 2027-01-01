@@ -168,22 +168,52 @@ pub(super) fn probe_read_only(rows: &[RuleRow]) {
 /// starts, from the library's saved identity report. Never a catalogue name.
 /// The bool is true for a raw header name (upper case, cut short): offered
 /// only where the game still has just its file name for a title.
+#[cfg(not(test))]
 static DETECTED: std::sync::RwLock<Option<HashMap<PathBuf, (String, bool)>>> =
     std::sync::RwLock::new(None);
 
+// Each test has its own: every preview a test starts replaces the whole map,
+// so one shared by the process let one test empty another's titles.
+#[cfg(test)]
+thread_local! {
+    static DETECTED: std::cell::RefCell<Option<HashMap<PathBuf, (String, bool)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(not(test))]
 pub(super) fn set_detected(titles: HashMap<PathBuf, (String, bool)>) {
     *DETECTED.write().unwrap_or_else(|e| e.into_inner()) = Some(titles);
+}
+
+#[cfg(test)]
+pub(super) fn set_detected(titles: HashMap<PathBuf, (String, bool)>) {
+    DETECTED.with(|detected| *detected.borrow_mut() = Some(titles));
+}
+
+#[cfg(not(test))]
+fn detected_for(path: &Path) -> Option<(String, bool)> {
+    DETECTED
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|titles| titles.get(path).cloned())
+}
+
+#[cfg(test)]
+fn detected_for(path: &Path) -> Option<(String, bool)> {
+    DETECTED.with(|detected| {
+        detected
+            .borrow()
+            .as_ref()
+            .and_then(|titles| titles.get(path).cloned())
+    })
 }
 
 /// The detected title to offer for this game: a raw header name only while
 /// the library title is still the bare file name (or empty), never against a
 /// catalogue name or a title the person typed.
 pub(super) fn detected_title(row: &RuleRow) -> Option<String> {
-    let (title, raw) = DETECTED
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|titles| titles.get(&row.source).cloned())?;
+    let (title, raw) = detected_for(&row.source)?;
     if !raw {
         return Some(title);
     }
