@@ -103,7 +103,12 @@ pub(super) fn shown_row(row: &RuleRow) -> Vec<Shown> {
                 name: candidate.stem.clone(),
                 region,
                 revision,
-                source: candidate.label.clone(),
+                // The label says "catalogue ..."; "Source:" already does.
+                source: candidate
+                    .label
+                    .strip_prefix("catalogue ")
+                    .unwrap_or(&candidate.label)
+                    .to_owned(),
             }
         })
         .collect()
