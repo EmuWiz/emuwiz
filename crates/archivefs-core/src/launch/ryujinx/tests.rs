@@ -66,6 +66,37 @@ impl Machine {
     }
 }
 
+/// The owner's machine: Ryujinx is installed as `app.ryujinx.Ryujinx`, which
+/// EmuWiz did not know, so it said Ryujinx was not installed.
+#[test]
+fn the_newer_flatpak_name_is_the_same_emulator_with_its_own_profile() {
+    let m = machine(false);
+    let deployed = m
+        .root
+        .join("home/.local/share/flatpak/app/app.ryujinx.Ryujinx/current/active");
+    fs::create_dir_all(&deployed).unwrap();
+    fs::write(deployed.join("metadata"), "[Application]\n").unwrap();
+    let program = m.root.join("bin/flatpak");
+    fs::write(&program, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let found = discover(&m.roots).unwrap();
+    assert_eq!(
+        found.installation,
+        LaunchInstallation::Flatpak {
+            app_id: "app.ryujinx.Ryujinx".into()
+        }
+    );
+    assert_eq!(
+        found.profile,
+        m.root
+            .join("home/.var/app/app.ryujinx.Ryujinx/config/Ryujinx")
+    );
+    assert_eq!(
+        crate::emulator_lifecycle::flatpak_emulator_id("app.ryujinx.Ryujinx"),
+        Some("Ryujinx")
+    );
+}
+
 /// Name, size and modification time of everything in `folder`.
 fn listing(folder: &Path) -> Vec<(OsString, u64, std::time::SystemTime)> {
     let mut entries: Vec<_> = fs::read_dir(folder)

@@ -433,6 +433,24 @@ pub const LAUNCH_COMPATIBILITY: &[LaunchCompatibility] = &[
         confidence: MappingConfidence::Exact,
     },
     LaunchCompatibility {
+        platform_id: "VC 4000",
+        standalone_adapters: &["mame_software"],
+        retroarch_core_hints: &[],
+        confidence: MappingConfidence::Exact,
+    },
+    LaunchCompatibility {
+        platform_id: "Apple IIGS",
+        standalone_adapters: &["mame_software"],
+        retroarch_core_hints: &[],
+        confidence: MappingConfidence::Exact,
+    },
+    LaunchCompatibility {
+        platform_id: "Sega Beena",
+        standalone_adapters: &["mame_software"],
+        retroarch_core_hints: &[],
+        confidence: MappingConfidence::Exact,
+    },
+    LaunchCompatibility {
         platform_id: "WiiU",
         standalone_adapters: &["cemu"],
         retroarch_core_hints: &[],

@@ -104,11 +104,8 @@ pub const SYSTEM_PREFERENCES: &[SystemPreference] = &[
     // system files; EmuWiz has no way to start it yet, and never offers the
     // MSX2 one for it.
     row("MSX turboR", &[], &[]),
-    // Their own systems, with no emulator set up yet (not the Apple II one).
-    row("Apple IIGS", &[], &[]),
-    row("VC 4000", &[], &[]),
+    // Its games need a laserdisc emulator EmuWiz cannot start yet.
     row("Daphne", &[], &[]),
-    row("Sega Beena", &[], &[]),
     row("NEC PC-8801", &[], &["quasi88"]),
     row("Sharp X68000", &[], &["px68k"]),
     row("ScummVM", &["ScummVM"], &["scummvm"]),
@@ -118,6 +115,9 @@ pub const SYSTEM_PREFERENCES: &[SystemPreference] = &[
     row("Acorn Archimedes", &["MAME"], &[]),
     row("Acorn Electron", &["MAME"], &[]),
     row("CasioLoopy", &["MAME"], &[]),
+    row("Apple IIGS", &["MAME"], &[]),
+    row("VC 4000", &["MAME"], &[]),
+    row("Sega Beena", &["MAME"], &[]),
 ];
 
 /// How well one system is served right now.
@@ -801,11 +801,11 @@ mod tests {
     #[test]
     fn a_known_system_with_no_startable_emulator_is_not_called_unknown() {
         let c = coverage(
-            &library(&[("Apple IIGS", 2), ("Totally New System", 1)]),
+            &library(&[("Daphne", 2), ("Totally New System", 1)]),
             &installed(&[], true, &[]),
         );
         let state_of = |name: &str| c.iter().find(|s| s.system == name).unwrap().state.clone();
-        assert_eq!(state_of("Apple IIGS"), CoverageState::NoLaunchSupport);
+        assert_eq!(state_of("Daphne"), CoverageState::NoLaunchSupport);
         assert_eq!(state_of("Totally New System"), CoverageState::Unsupported);
         assert_ne!(UNSUPPORTED_LINE, NO_LAUNCH_SUPPORT_LINE);
         assert!(UNSUPPORTED_LINE.contains("add it yourself"));

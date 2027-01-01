@@ -38,6 +38,9 @@ use super::process_spawn::{
 pub const ADAPTER_ID: &str = "ryujinx";
 pub const PLATFORM_ID: &str = "Switch";
 pub const FLATPAK_APP_ID: &str = "io.github.ryubing.Ryujinx";
+/// Every Flatpak name Ryujinx is installed under, in the order looked for.
+/// Each keeps its own profile folder.
+pub const FLATPAK_APP_IDS: &[&str] = &[FLATPAK_APP_ID, "app.ryujinx.Ryujinx"];
 /// Inside the profile folder. Checked for existence only.
 pub const KEYS_FILE: &str = "system/prod.keys";
 /// What a person does about missing keys, in Ryujinx's own words.
@@ -48,7 +51,7 @@ const NATIVE_NAMES: [&str; 2] = ["Ryujinx", "ryujinx"];
 pub const RYUJINX: KnownEmulator = KnownEmulator {
     id: "Ryujinx",
     appimage_stems: &["ryujinx"],
-    flatpak_ids: &[FLATPAK_APP_ID],
+    flatpak_ids: FLATPAK_APP_IDS,
     portable_markers: &[],
 };
 
@@ -116,23 +119,20 @@ fn executable_file(path: &Path) -> bool {
 /// updates), then an AppImage in `~/Applications`, then a program on `PATH`.
 /// `Err` is a plain reason.
 pub fn discover(roots: &Roots) -> Result<Installation, String> {
-    if discover_flatpaks(&RYUJINX, &roots.known)
-        .iter()
-        .any(|found| found.app_id == FLATPAK_APP_ID)
-    {
+    if let Some(found) = discover_flatpaks(&RYUJINX, &roots.known).into_iter().next() {
         let executable = flatpak_binary(&roots.known).ok_or_else(|| {
             "Ryujinx is installed as a Flatpak, but the flatpak program itself was not found. Install Flatpak, then re-check.".to_string()
         })?;
         return Ok(Installation {
             executable,
             installation: LaunchInstallation::Flatpak {
-                app_id: FLATPAK_APP_ID.into(),
+                app_id: found.app_id.clone(),
             },
             profile: roots
                 .known
                 .home
                 .join(".var/app")
-                .join(FLATPAK_APP_ID)
+                .join(&found.app_id)
                 .join("config/Ryujinx"),
         });
     }

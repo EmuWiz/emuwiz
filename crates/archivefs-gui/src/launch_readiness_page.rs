@@ -2146,6 +2146,7 @@ fn early_error_text(process: &mut StandaloneProcess, ran: std::time::Duration) -
         return None;
     }
     ended_words::failure_text(name, report)
+        .or_else(|| ended_words::hidden_failure_text(name, report))
 }
 
 enum StandaloneLaunchStage {

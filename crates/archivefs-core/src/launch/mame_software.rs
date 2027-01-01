@@ -21,6 +21,7 @@ pub struct SoftwareMachine {
     /// MAME machine (driver) shortname.
     pub machine: &'static str,
     /// The zip the player must supply (without `.zip`), found in a ROM path.
+    /// Empty for a machine that has no system ROM at all.
     pub bios_set: &'static str,
     /// MAME software lists that hold this platform's titles.
     pub software_lists: &'static [&'static str],
@@ -49,6 +50,29 @@ pub const SOFTWARE_MACHINES: &[SoftwareMachine] = &[
         machine: "casloopy",
         bios_set: "casloopy",
         software_lists: &["casloopy"],
+    },
+    // Measured with the installed MAME's `-listroms`: no ROMs required.
+    SoftwareMachine {
+        platform: "VC 4000",
+        machine: "vc4000",
+        bios_set: "",
+        software_lists: &["vc4000"],
+    },
+    SoftwareMachine {
+        platform: "Apple IIGS",
+        machine: "apple2gs",
+        bios_set: "apple2gs",
+        software_lists: &[
+            "apple2gs_flop_clcracked",
+            "apple2gs_flop_orig",
+            "apple2gs_flop_misc",
+        ],
+    },
+    SoftwareMachine {
+        platform: "Sega Beena",
+        machine: "beena",
+        bios_set: "beena",
+        software_lists: &["sega_beena_cart"],
     },
 ];
 
@@ -112,6 +136,14 @@ fn media_option(platform: &str, extension: &str) -> Option<&'static str> {
             "bin" | "rom" | "zip" => Some("-cart"),
             _ => None,
         },
+        "VC 4000" => match ext.as_str() {
+            "bin" | "rom" | "zip" => Some("-cart"),
+            "pgm" | "tvc" => Some("-quik"),
+            _ => None,
+        },
+        // The 3.5-inch drives are slots 3 and 4; only they take a 2MG.
+        "Apple IIGS" => (ext == "2mg").then_some("-flop3"),
+        "Sega Beena" => matches!(ext.as_str(), "bin" | "zip").then_some("-cart"),
         _ => None,
     }
 }
@@ -119,6 +151,9 @@ fn media_option(platform: &str, extension: &str) -> Option<&'static str> {
 /// BIOS zips from `bios_set` that no folder in `rom_paths` contains.
 #[must_use]
 pub fn missing_bios(machine: &SoftwareMachine, rom_paths: &[PathBuf]) -> Option<String> {
+    if machine.bios_set.is_empty() {
+        return None;
+    }
     let zip = format!("{}.zip", machine.bios_set);
     let present = rom_paths.iter().any(|dir| {
         let file = dir.join(&zip);
@@ -248,15 +283,19 @@ pub fn start_command(
                 && !path.to_string_lossy().contains(';')
         })
         .collect();
-    let Some((first, rest)) = folders.split_first() else {
-        return Err("MAME has no ROM folder set up.".into());
+    let mut arguments: Vec<OsString> = match folders.split_first() {
+        Some((first, rest)) => {
+            let extra: Vec<PathBuf> = rest.iter().map(|path| (*path).clone()).collect();
+            vec![
+                "-rompath".into(),
+                crate::arcade_mame_routing::rompath_argument(first, &extra),
+            ]
+        }
+        // A machine without system ROMs needs no ROM folder.
+        None if machine_for_platform(platform).is_some_and(|m| m.bios_set.is_empty()) => Vec::new(),
+        None => return Err("MAME has no ROM folder set up.".into()),
     };
     let plan = plan_software_launch(platform, media, rom_paths).map_err(|e| e.message())?;
-    let extra: Vec<PathBuf> = rest.iter().map(|path| (*path).clone()).collect();
-    let mut arguments: Vec<OsString> = vec![
-        "-rompath".into(),
-        crate::arcade_mame_routing::rompath_argument(first, &extra),
-    ];
     arguments.extend(plan.arguments);
     Ok(crate::launch::process_spawn::PreparedProcessCommand {
         executable: executable.to_path_buf(),
@@ -319,6 +358,48 @@ mod tests {
         let tape =
             plan_software_launch("Acorn Electron", Path::new("/g/Elite.uef"), &paths).unwrap();
         assert_eq!(args(&tape), ["electron", "-cass", "/g/Elite.uef"]);
+    }
+
+    /// Started for real on 2027-01-01 (installed MAME, jailed): the VC 4000
+    /// machine asks for no ROM zip and no ROM folder.
+    #[cfg(unix)]
+    #[test]
+    fn vc4000_starts_without_any_system_rom_or_rom_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("mame");
+        std::fs::write(&program, b"x").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let game = dir.path().join("Air-Sea Battle (Europe).zip");
+        std::fs::write(&game, b"x").unwrap();
+        assert_eq!(
+            setup_for("VC 4000", Some(&program), &[]),
+            Some(SoftwareSetup::Ready)
+        );
+        let command = start_command("VC 4000", &game, &program, &[]).unwrap();
+        assert_eq!(
+            command.arguments,
+            [
+                OsString::from("vc4000"),
+                "-cart".into(),
+                game.clone().into_os_string()
+            ]
+        );
+        // A machine that does need its ROM zip still says so.
+        assert!(start_command("Sega Beena", &game, &program, &[]).is_err());
+    }
+
+    #[test]
+    fn iigs_disks_go_in_the_three_and_a_half_inch_drive_and_need_the_rom_zip() {
+        let none = rom_dir_with(&[]);
+        let roms = rom_dir_with(&["apple2gs.zip"]);
+        let disk = Path::new("/g/Arkanoid.2mg");
+        assert_eq!(
+            plan_software_launch("Apple IIGS", disk, &[none.path().to_path_buf()]),
+            Err(SoftwarePlanError::MissingBios("apple2gs.zip".into()))
+        );
+        let plan = plan_software_launch("Apple IIGS", disk, &[roms.path().to_path_buf()]).unwrap();
+        assert_eq!(args(&plan), ["apple2gs", "-flop3", "/g/Arkanoid.2mg"]);
     }
 
     #[test]
