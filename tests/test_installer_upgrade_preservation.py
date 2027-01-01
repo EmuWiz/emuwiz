@@ -431,7 +431,7 @@ class UpgradePreservationTests(unittest.TestCase):
     def test_interrupted_after_preserving_resolves_by_itself(self):
         self.installed_old()
         self.release(NEW_CLI, NEW_GUI)
-        self.hook('manifest_records_tmp=$(mktemp -- "/proc/self/fd/8/.manifest-records.XXXXXX")',
+        self.hook('manifest_records_tmp="/proc/self/fd/8/$staging_records_name"',
                   "kill -KILL $$")
         self.assertEqual(self.run_install(new_session=True).returncode, -9)
         self.unhook()
@@ -521,7 +521,7 @@ class UpgradePreservationTests(unittest.TestCase):
     def test_missing_journal_line_blocks_the_change(self):
         self.installed_old()
         self.release(NEW_CLI, NEW_GUI)
-        self.hook('manifest_records_tmp=$(mktemp -- "/proc/self/fd/8/.manifest-records.XXXXXX")',
+        self.hook('manifest_records_tmp="/proc/self/fd/8/$staging_records_name"',
                   f": > {self.journal}")
         result = self.run_install()
         self.assertEqual(result.returncode, 1)
@@ -604,7 +604,7 @@ class UpgradePreservationTests(unittest.TestCase):
     def test_preserved_copy_removed_before_publication_blocks_the_change(self):
         self.installed_old()
         self.release(NEW_CLI, NEW_GUI)
-        self.hook('manifest_records_tmp=$(mktemp -- "/proc/self/fd/8/.manifest-records.XXXXXX")',
+        self.hook('manifest_records_tmp="/proc/self/fd/8/$staging_records_name"',
                   f"rm -f -- {self.kept('bin-emuwiz-cli', OLD_CLI)}")
         result = self.run_install()
         self.assertEqual(result.returncode, 1)

@@ -822,32 +822,61 @@ EOF
     manifest_loaded=1
 }
 
-# sweep_stale_staging - removes staging files an interrupted earlier run of
-# this installer left behind (D5-04). Called only while the bookkeeping lock is
-# held. Only regular files owned by the current user whose names match the
-# installer's own mktemp patterns exactly (a fixed prefix plus six characters)
-# are removed, in the directories this installer stages in; symlinks, other
-# owners, other names and directories are never touched, and the removal acts
-# on the directory entry itself, never on a link target. Concurrent installs
-# that share a prefix but not a data directory are not supported.
+# STAGING FILES
+#
+# Everything this installer writes is staged first, under one fixed name per
+# directory. An interrupted run can therefore leave at most these files, and
+# the next run removes each by its own full path: no pattern, no search.
+staging_records_name=.manifest-records.new
+staging_manifest_name=.manifest.new
+staging_intent_name=.install-intent.new
+staging_binary_name=.emuwiz-binary.new
+staging_desktop_name=".$desktop_id.new.desktop"
+staging_icon_name=".$desktop_id.new.png"
+
+# new_staging_file PATH - creates PATH empty and private (0600), never reusing
+# or following anything already there.
+new_staging_file() {
+    if [ -e "$1" ] || [ -L "$1" ]; then return 1; fi
+    (umask 077; set -C; : >"$1") 2>/dev/null
+}
+
+# lock_prefix - one installer at a time per prefix. The staging names are
+# fixed, so two runs with different data directories but the same prefix must
+# not stage there together. Held on fd 5. A filesystem that cannot lock a
+# directory is accepted; only a lock held by another run refuses.
+lock_prefix() {
+    [ -d "$bin_dir" ] || return 0
+    exec 5<"$bin_dir"
+    lp_status=0
+    flock -n 5 2>/dev/null || lp_status=$?
+    [ "$lp_status" -ne 1 ] || fail "another installer operation is using $bin_dir; nothing was installed or removed"
+}
+
+# remove_stale_staging_file PATH - removes one leftover of an interrupted
+# earlier run (D5-04). Only a regular file owned by the current user is removed.
+# Anything else at that name is not ours: an install stops there, before
+# anything is published; an uninstall leaves it alone.
+remove_stale_staging_file() {
+    if [ ! -e "$1" ] && [ ! -L "$1" ]; then return 0; fi
+    if [ -f "$1" ] && [ ! -L "$1" ] && [ "$(stat -c %u -- "$1" 2>/dev/null)" = "$(id -u)" ]; then
+        rm -f -- "$1" || fail "could not remove a leftover temporary file from an interrupted earlier run: $1"
+        printf 'Removed a leftover temporary file from an interrupted earlier run: %s\n' "$1"
+    elif [ "$do_uninstall" -ne 1 ]; then
+        fail "the installer needs the name $1, which is taken by something it did not create; move it away and run the installer again. Nothing was installed or changed."
+    fi
+}
+
+# sweep_stale_staging - called only while the bookkeeping lock is held.
 sweep_stale_staging() {
-    sweep_uid=$(id -u) || return 0
-    sweep_one() {
-        sweep_dir=$1
-        sweep_pattern=$2
-        if [ ! -d "$sweep_dir" ]; then return 0; fi
-        find "$sweep_dir/" -maxdepth 1 -type f -user "$sweep_uid" -name "$sweep_pattern" \
-            -print -delete 2>/dev/null | while IFS= read -r sweep_removed; do
-            printf 'Removed a leftover temporary file from an interrupted earlier run: %s\n' "$sweep_removed"
-        done || true
-    }
-    sweep_one "$manifest_dir" '.manifest-records.??????'
-    sweep_one "$manifest_dir" '.manifest.??????'
-    sweep_one "$manifest_dir" '.install-intent.??????'
-    sweep_one "$bin_dir" '.emuwiz-binary.??????'
-    sweep_one "$data_home/applications" ".$desktop_id.??????.desktop"
-    for sweep_icon_dir in "$data_home"/icons/hicolor/*/apps; do
-        sweep_one "$sweep_icon_dir" ".$desktop_id.??????.png"
+    lock_prefix
+    remove_stale_staging_file "$manifest_dir/$staging_records_name"
+    remove_stale_staging_file "$manifest_dir/$staging_manifest_name"
+    remove_stale_staging_file "$manifest_dir/$staging_intent_name"
+    remove_stale_staging_file "$bin_dir/$staging_binary_name"
+    remove_stale_staging_file "$data_home/applications/$staging_desktop_name"
+    for sweep_size in 32 64 128 256 512; do
+        remove_stale_staging_file "$data_home/icons/hicolor/${sweep_size}x${sweep_size}/apps/$staging_icon_name"
     done
 }
 
@@ -1022,7 +1051,8 @@ replaced_original_still_aside() {
 # a loaded intent or set when this run moves a foreign file aside) is written
 # with it, so a retry of a retry keeps checking the moved-aside original.
 write_install_intent() {
-    intent_tmp=$(mktemp -- "/proc/self/fd/8/.install-intent.XXXXXX") ||
+    intent_tmp="/proc/self/fd/8/$staging_intent_name"
+    new_staging_file "$intent_tmp" ||
         fail "could not create a temporary file for the install intent"
     {
         printf '# EmuWiz installer intent - machine-generated, do not hand-edit.\n'
@@ -3113,7 +3143,8 @@ preserve_binary_slot() {
 preserve_binary_slot bin-emuwiz-cli "$src_cli" "$bin_dir/emuwiz-cli"
 preserve_binary_slot bin-emuwiz "$src_gui" "$bin_dir/emuwiz"
 
-manifest_records_tmp=$(mktemp -- "/proc/self/fd/8/.manifest-records.XXXXXX") ||
+manifest_records_tmp="/proc/self/fd/8/$staging_records_name"
+new_staging_file "$manifest_records_tmp" ||
     fail "could not create a temporary file for the install manifest"
 # Record what is about to be published, before the first publication, so a run
 # killed part-way can be recognised and completed by the next one. Only a
@@ -3184,7 +3215,8 @@ install_binary_slot() {
         record_replaced_slot_in_intent "$slot" "$src"
     fi
     assert_manifest_binding
-    binary_tmp=$(mktemp -- "/proc/self/fd/7/.emuwiz-binary.XXXXXX") || fail "could not stage binary"
+    binary_tmp="/proc/self/fd/7/$staging_binary_name"
+    new_staging_file "$binary_tmp" || fail "could not stage binary"
     cp -- "$src" "$binary_tmp"
     chmod +x -- "$binary_tmp"
     publish_asset file "$slot" "$binary_tmp" "$gate"
@@ -3256,7 +3288,8 @@ prepare_asset "$desktop_file"
 # decision, so the "does the existing file match what we'd write" gate and
 # the eventual publication always compares against and uses the exact
 # same rendered bytes.
-desktop_tmp=$(mktemp -- "/proc/self/fd/7/.$desktop_id.XXXXXX.desktop") ||
+desktop_tmp="/proc/self/fd/7/$staging_desktop_name"
+new_staging_file "$desktop_tmp" ||
     fail "could not create a temporary file for the desktop entry"
 while IFS= read -r line || [ -n "$line" ]; do
     if [ "$line" = 'Exec=@EMUWIZ_EXEC@' ]; then
@@ -3312,7 +3345,8 @@ for size in 32 64 128 256 512; do
         resolve_asset_collision || continue
         icon_gate=absent
     fi
-    icon_tmp=$(mktemp -- "/proc/self/fd/7/.$desktop_id.XXXXXX.png") ||
+    icon_tmp="/proc/self/fd/7/$staging_icon_name"
+    new_staging_file "$icon_tmp" ||
         fail "could not create a temporary file for the $size pixel icon"
     cp -- "$icon_source" "$icon_tmp"
     chmod 0644 "$icon_tmp"
@@ -3328,7 +3362,8 @@ else
 fi
 
 # Compose complete metadata in the pinned directory, then recheck the binding.
-manifest_tmp=$(mktemp -- "/proc/self/fd/8/.manifest.XXXXXX") ||
+manifest_tmp="/proc/self/fd/8/$staging_manifest_name"
+new_staging_file "$manifest_tmp" ||
     fail "could not create a temporary file for the install manifest"
 record_count=$(wc -l <"$manifest_records_tmp" | tr -d '[:space:]')
 {
@@ -3373,6 +3408,7 @@ if [ -e /proc/self/fd/8/upgrade-pending ] || [ -L /proc/self/fd/8/upgrade-pendin
 fi
 exec 9<&-
 exec 8<&-
+exec 5<&-
 if [ -n "$preserved_copies" ]; then
     printf 'Kept the previous version of each upgraded binary:\n%s' "$preserved_copies"
     report_kept_versions "$manifest_dir/previous"
