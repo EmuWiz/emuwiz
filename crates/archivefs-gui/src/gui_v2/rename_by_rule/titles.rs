@@ -364,9 +364,34 @@ pub(super) fn hold_back_file_rename(row: &mut RuleRow) {
         return;
     }
     let asks = |why: &String| why == NO_VERIFIED_NAME || why.starts_with(NAME_OPEN);
+    // Read-only storage holds back only a game that WOULD be renamed. One
+    // with nothing to rename (already named correctly, an extra copy,
+    // checked without a match, a conflict) keeps its own reason, whatever
+    // the storage (owner 2027-01-01).
+    if row.preview.is_err() && only_read_only(&row.source) {
+        return;
+    }
     if title_only(&row.source) && !row.preview.as_ref().err().is_some_and(asks) {
         row.preview = Err(title_only_reason(&row.source).into());
     }
+}
+
+/// Marks a path as found read-only, as the preview worker's probe does.
+#[cfg(test)]
+pub(super) fn mark_read_only_for_tests(path: &Path) {
+    READ_ONLY
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(path.to_path_buf());
+}
+
+/// Title only for no other reason than read-only storage.
+fn only_read_only(path: &Path) -> bool {
+    known_read_only(path)
+        && scummvm_reason(path).is_none()
+        && !inside_collection_archive(path)
+        && !keeps_its_file_name(path)
 }
 
 /// The one catalogue name proved against the game's own file, if exactly one.

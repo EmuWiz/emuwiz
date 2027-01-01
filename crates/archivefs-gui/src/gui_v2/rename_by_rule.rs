@@ -2818,22 +2818,7 @@ pub(super) enum NotReady {
 }
 
 impl NotReady {
-    /// The group in the owner's words, as every count and chip says it.
-    pub(super) fn label(self) -> &'static str {
-        match self {
-            Self::AwaitingFirstCheck => "Awaiting first check",
-            Self::VerificationRequired => "File changed, verification required",
-            Self::CheckedNoMatch => "Checked, no catalogue match",
-            Self::NoSuitableCatalogue => "No suitable catalogue available",
-            Self::CannotRenameHere => "Cannot be renamed here",
-            Self::TitleOnly => "Keeps its name",
-            Self::NeedsDecision => "Needs a decision",
-        }
-    }
-}
-
-impl NotReady {
-    /// The same in the few words a row's chip has room for.
+    /// The group in the few words a row's chip has room for.
     pub(super) fn chip(self) -> &'static str {
         match self {
             Self::AwaitingFirstCheck => "Awaiting check",
@@ -4456,6 +4441,33 @@ mod tests {
             preview: Err("Not renamed in this synthetic list.".into()),
             refusal: None,
         }
+    }
+
+    /// On read-only storage a game that is already named correctly, an extra
+    /// copy and a checked game with no match keep their own reason: only a
+    /// game that would be renamed is "cannot be renamed here".
+    #[test]
+    fn read_only_storage_does_not_relabel_games_with_nothing_to_rename() {
+        use archivefs_core::dat::rom_organisation::name_sources as names;
+        use archivefs_core::dat::rom_organisation::name_sources::RenameGroup;
+        let held = |name: &str, why: String| {
+            let mut row = synthetic_row(1, Vec::new());
+            row.source = std::path::Path::new("/read-only-test-only").join(name);
+            titles::mark_read_only_for_tests(&row.source);
+            row.preview = Err(why);
+            titles::hold_back_file_rename(&mut row);
+            row
+        };
+        let named = held("named.gb", names::NAME_UNCHANGED.into());
+        assert_eq!(named.preview.as_ref().unwrap_err(), names::NAME_UNCHANGED);
+        assert_eq!(row_group(&named), RenameGroup::LeftAsIs);
+        assert!(unchanged(&named));
+        let no_match = held("nomatch.gb", names::checked_not_listed("2026-12-26"));
+        assert_eq!(row_group(&no_match), RenameGroup::CheckedNoMatch);
+        // The page's own read-only reason still groups as such.
+        let mut would_rename = synthetic_row(2, Vec::new());
+        would_rename.preview = Err(titles::READ_ONLY_SOURCE.into());
+        assert_eq!(row_group(&would_rename), RenameGroup::CannotRenameHere);
     }
 
     /// What the preview says of one 7z stays to be read, whatever it is; a

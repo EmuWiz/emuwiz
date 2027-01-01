@@ -420,10 +420,6 @@ mod tests {
             not_ready(&changed, outdated.expect("row")),
             Some(NotReady::VerificationRequired)
         );
-        assert_eq!(
-            NotReady::CheckedNoMatch.label(),
-            "Checked, no catalogue match"
-        );
         assert_eq!(NotReady::CheckedNoMatch.chip(), "Checked: no match");
         // An arcade set needs no catalogue check, and is never "not ready".
         let mut arcade = row("/g/arcade/set.zip");
