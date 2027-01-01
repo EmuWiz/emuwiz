@@ -2656,6 +2656,8 @@ impl App {
             }
         } else {
             self.parked_museum_game = None;
+            // Entered from another page: the selected game's exhibits open.
+            self.cheats_centre.known.in_library.entered();
         }
         // A held "Close the game window?" belongs to the page just left.
         self.finder_leave = None;

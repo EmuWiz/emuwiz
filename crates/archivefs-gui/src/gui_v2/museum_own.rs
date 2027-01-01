@@ -69,6 +69,8 @@ impl App {
         else {
             return;
         };
+        // The game whose exhibits are open is the selected game elsewhere too.
+        self.select_game(game.archive.id);
         ui.horizontal_wrapped(|ui| {
             small(
                 ui,
@@ -170,6 +172,7 @@ impl App {
         ui.add_space(kit::GAP);
         if let Some(game) = open {
             if let Some(game) = game {
+                // The same game on every page: it is not picked again there.
                 self.select_game(game);
             }
             self.go(Route::Section(Section::CheatsMods));
