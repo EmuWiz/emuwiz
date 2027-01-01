@@ -5,9 +5,15 @@
 //! looks for a game or an emulator among the running processes, by their
 //! short names. Of the one it finds it also reads the command line, only to
 //! name the game. A streaming host (Sunshine, Parsec) that is only installed
-//! says nothing: it runs all day as a service. A Sunshine stream somebody is
-//! connected to is playing on this computer, whatever is on the screen: its
-//! own log says when a client connected and when it left.
+//! says nothing: it runs all day as a service. Nor does a stream somebody is
+//! connected to, by itself (owner, 2027-01-01: "Distinguish Moonlight desktop
+//! streaming from actual gameplay or measurable resource contention. I am
+//! using EmuWiz remotely, not necessarily playing a game."): a person using
+//! the desktop from another device wants their games identified meanwhile.
+//! Work waits for an open stream only while the computer is measurably busy
+//! (more work waiting than it has processors), so the stream stays smooth;
+//! a game, also one started outside EmuWiz, is found as a game; and gaming
+//! mode, switched on by hand, covers what cannot be seen from here.
 //! It is a courtesy check, not a security one: a name it does not know is
 //! simply not noticed, and then the low priority is what protects the game.
 use std::path::Path;
@@ -118,8 +124,25 @@ fn game_in(arguments: &[String]) -> Option<String> {
     })
 }
 
-/// What is said while a stream is open and no game is known.
-const OPEN_STREAM: &str = "a stream to another device (Sunshine)";
+/// What is said while a stream is open, no game is known and the computer
+/// is busy ([`computer_is_busy`]).
+const BUSY_STREAM: &str = "this computer is busy while it streams to another device (Sunshine)";
+
+/// Whether these words of [`gaming_activity`] are a stream on a busy
+/// computer: no game was found.
+pub fn is_busy_stream(activity: &str) -> bool {
+    activity == BUSY_STREAM
+}
+
+/// Whether more work is waiting than the computer has processors: the load
+/// of the last minute, as the system itself measures it (`loadavg` under
+/// `proc_root`), against `processors`. Unreadable is not busy.
+fn computer_is_busy(proc_root: &Path, processors: usize) -> bool {
+    std::fs::read_to_string(proc_root.join("loadavg"))
+        .ok()
+        .and_then(|text| text.split_whitespace().next()?.parse::<f64>().ok())
+        .is_some_and(|load| load > processors as f64)
+}
 
 /// The streaming host whose log tells whether somebody is connected.
 const STREAM_HOST: &str = "sunshine";
@@ -171,9 +194,20 @@ pub fn gaming_activity_in(proc_root: &Path) -> Option<String> {
     gaming_activity_with(proc_root, &[])
 }
 
-/// [`gaming_activity_in`], and a stream somebody is connected to: only when
-/// the streaming host is running and one of `logs` says a client is there.
+/// [`gaming_activity_in`], and a stream somebody is connected to on a busy
+/// computer: only when the streaming host is running, one of `logs` says a
+/// client is there, and more work is waiting than there are processors. A
+/// connected stream alone is nobody playing.
 pub fn gaming_activity_with(proc_root: &Path, logs: &[std::path::PathBuf]) -> Option<String> {
+    let processors = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    gaming_activity_on(proc_root, logs, processors)
+}
+
+fn gaming_activity_on(
+    proc_root: &Path,
+    logs: &[std::path::PathBuf],
+    processors: usize,
+) -> Option<String> {
     let entries = std::fs::read_dir(proc_root).ok()?;
     let mut windows = false;
     let mut host = false;
@@ -211,7 +245,8 @@ pub fn gaming_activity_with(proc_root: &Path, logs: &[std::path::PathBuf]) -> Op
     if windows {
         return Some(WINDOWS_PROGRAM.to_string());
     }
-    (host && logs.iter().any(|log| stream_is_open(log))).then(|| OPEN_STREAM.to_string())
+    (host && logs.iter().any(|log| stream_is_open(log)) && computer_is_busy(proc_root, processors))
+        .then(|| BUSY_STREAM.to_string())
 }
 
 /// The file in EmuWiz's data folder that says gaming mode is on: one line,
@@ -330,6 +365,10 @@ pub fn is_gaming_mode(activity: &str) -> bool {
 pub fn paused_because(activity: &str) -> String {
     if is_gaming_mode(activity) {
         format!("because {activity}. It carries on by itself afterwards.")
+    } else if is_busy_stream(activity) {
+        format!(
+            "because {activity}, so the stream stays smooth. It carries on by itself when the computer is less busy or the stream ends."
+        )
     } else {
         format!(
             "while {activity} is running, so nothing slows your game. It carries on by itself when it stops."
@@ -460,37 +499,74 @@ mod tests {
         assert_eq!(found.as_deref(), Some("a Windows game or program"));
     }
 
-    /// A stream somebody is connected to is playing on this computer even
-    /// when no game is known; once they leave, work goes on.
+    /// Owner, 2027-01-01: "Do not treat my Moonlight desktop connection
+    /// alone as active gameplay." A connected stream by itself pauses
+    /// nothing, however long it lasts; it does only while more work is
+    /// waiting than the computer has processors, and no longer than that.
     #[test]
-    fn an_open_stream_is_somebody_playing_and_a_closed_one_is_not() {
+    fn a_connected_stream_alone_pauses_nothing_and_a_busy_computer_with_one_does() {
         let host = processes(&[("sunshine", &["/usr/bin/sunshine"])]);
         let log = host.path().join("sunshine.log");
-        let with = |text: &str| {
+        let with = |text: &str, load: &str| {
             std::fs::write(&log, text).unwrap();
-            gaming_activity_with(host.path(), std::slice::from_ref(&log))
+            std::fs::write(
+                host.path().join("loadavg"),
+                format!("{load} 1.00 1.00 2/900 4242\n"),
+            )
+            .unwrap();
+            gaming_activity_on(host.path(), std::slice::from_ref(&log), 8)
         };
-        assert_eq!(with("[1] Info: started\n"), None);
+        const CONNECTED: &str = "[1] Info: CLIENT CONNECTED\n";
+        // Using the desktop from another device: identification goes on.
+        assert_eq!(with(CONNECTED, "0.40"), None);
+        assert_eq!(with(CONNECTED, "7.90"), None);
+        assert_eq!(with(CONNECTED, "8.00"), None);
+        // More waiting than the eight processors can do: the stream first.
+        assert_eq!(with(CONNECTED, "8.01").as_deref(), Some(BUSY_STREAM));
+        assert_eq!(with(CONNECTED, "23.50").as_deref(), Some(BUSY_STREAM));
+        // A busy computer nobody streams from is not a reason.
+        assert_eq!(with("[1] Info: started\n", "23.50"), None);
         assert_eq!(
-            with("[1] Info: CLIENT CONNECTED\n").as_deref(),
-            Some(OPEN_STREAM)
-        );
-        assert_eq!(
-            with("[1] Info: CLIENT CONNECTED\n[2] Info: CLIENT DISCONNECTED\n"),
+            with(
+                "[1] Info: CLIENT CONNECTED\n[2] Info: CLIENT DISCONNECTED\n",
+                "23.50"
+            ),
             None
         );
         assert_eq!(
-            with("CLIENT CONNECTED\nCLIENT DISCONNECTED\nCLIENT CONNECTED\n").as_deref(),
-            Some(OPEN_STREAM)
+            with(
+                "CLIENT CONNECTED\nCLIENT DISCONNECTED\nCLIENT CONNECTED\n",
+                "23.50"
+            )
+            .as_deref(),
+            Some(BUSY_STREAM)
+        );
+        // A load that cannot be read is not "busy".
+        std::fs::write(&log, CONNECTED).unwrap();
+        std::fs::remove_file(host.path().join("loadavg")).unwrap();
+        assert_eq!(
+            gaming_activity_on(host.path(), std::slice::from_ref(&log), 8),
+            None
         );
         // The log of a host that is not running says nothing.
         let idle = processes(&[("bash", &["bash"])]);
+        std::fs::write(idle.path().join("loadavg"), "23.50 1.00 1.00 2/900 4242\n").unwrap();
         assert_eq!(
-            gaming_activity_with(idle.path(), std::slice::from_ref(&log)),
+            gaming_activity_on(idle.path(), std::slice::from_ref(&log), 8),
             None
         );
+        // What the person reads then, and that it is not called a game.
+        let words = paused_because(BUSY_STREAM);
+        assert_eq!(
+            words,
+            "because this computer is busy while it streams to another device (Sunshine), so the \
+             stream stays smooth. It carries on by itself when the computer is less busy or the \
+             stream ends."
+        );
+        assert!(is_busy_stream(BUSY_STREAM) && !is_gaming_mode(BUSY_STREAM));
     }
 
+    /// A game played through the stream is still a game, on an idle computer.
     #[test]
     fn a_game_played_through_a_stream_is_noticed_and_named() {
         let found = playing(&[

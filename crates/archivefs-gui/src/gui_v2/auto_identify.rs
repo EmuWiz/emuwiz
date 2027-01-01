@@ -867,10 +867,19 @@ impl State {
             )
             .on_hover_text(format!("Heavy background work is paused.\n{meanwhile}"));
         } else if let Some(game) = self.gaming.as_deref() {
-            // A game EmuWiz found by itself: say so, nothing to switch.
-            ui.weak("● Paused for your game").on_hover_text(format!(
-                "{game} is running, so heavy background work waits.\n{meanwhile}"
-            ));
+            // Found by EmuWiz itself: say so, nothing to switch. A stream
+            // on a busy computer is not called a game.
+            if archivefs_core::dat::gaming_guard::is_busy_stream(game) {
+                ui.weak("● Paused while this computer is busy")
+                    .on_hover_text(format!(
+                        "Heavy background work waits {}\n{meanwhile}",
+                        archivefs_core::dat::gaming_guard::paused_because(game)
+                    ));
+            } else {
+                ui.weak("● Paused for your game").on_hover_text(format!(
+                    "{game} is running, so heavy background work waits.\n{meanwhile}"
+                ));
+            }
         } else {
             ui.menu_button(GAMING_MODE_ON, |ui| {
                 ui.label("Pause heavy background work for:");
