@@ -453,6 +453,84 @@ fn a_format_recommends_nothing_when_anything_speaks_against_it() {
     }
 }
 
+/// One folder per game, as Wii collections are usually kept: asked once, and
+/// the one answer covers a game folder added later.
+#[test]
+fn a_folder_per_game_is_asked_about_once_for_all_of_them() {
+    let mut lib = Lib::new();
+    lib.file("New stuff/Game A/a.wbfs", b"WBFS a");
+    lib.file("New stuff/Game B/b.wbfs", b"WBFS b");
+    lib.file("New stuff/Game C/c.wbfs", b"WBFS c");
+    lib.file("New stuff/Game C/c2.wbfs", b"WBFS c2");
+    lib.file("New stuff/Game C/c.iso", b"no header");
+    // Already known to be for the Wii: not counted, and not in the way.
+    lib.game("New stuff/Game D/d.iso", Some(("Wii", "header_identity")));
+    // Another system's folder beside it stays its own matter.
+    lib.game("Snes/x.sfc", Some(("SNES", "header_identity")));
+    let found = lib.read();
+    let [row] = &found.folders[..] else {
+        panic!("one question: {:?}", found.folders);
+    };
+    assert_eq!(row.folder, lib.root.join("New stuff"));
+    assert!(row.asks_about(&lib.root.join("New stuff/Game B")));
+    assert!(!row.asks_about(&lib.root.join("New stuff/Game D")));
+    assert_eq!((row.games, found.total_games), (5, 5));
+    let says = row.format_says.as_ref().unwrap();
+    assert_eq!((says.system, says.folders, says.checked), ("Wii", 3, 4));
+    let chosen = vec![(row.folder.clone(), says.system.to_string())];
+    let effect = confirm_effect(&lib.db, &lib.store, &row.folder, "Wii").unwrap();
+    assert_eq!(effect.changed(), 5);
+    folders::confirm(&mut lib.db, &lib.store, &chosen).unwrap();
+    lib.db = Database::open_or_create(lib.store.with_file_name("lib.sqlite3")).unwrap();
+    assert!(lib.read().folders.is_empty());
+    lib.file("New stuff/Game E/e.wbfs", b"WBFS e");
+    assert!(lib.read().folders.is_empty(), "covered by the same answer");
+}
+
+#[test]
+fn game_folders_are_asked_about_apart_when_anything_below_speaks_against_it() {
+    let asked = |others: &[(&str, Option<(&str, &str)>)]| {
+        let mut lib = Lib::new();
+        lib.file("New stuff/Game A/a.wbfs", b"WBFS a");
+        lib.file("New stuff/Game B/b.wbfs", b"WBFS b");
+        for (file, system) in others {
+            lib.game(file, *system);
+        }
+        lib.read()
+            .folders
+            .iter()
+            .filter(|row| row.format_says.is_some())
+            .map(|row| {
+                let below = row.folder.strip_prefix(&lib.root).unwrap();
+                below.to_string_lossy().into_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    let apart = ["New stuff/Game A", "New stuff/Game B"];
+    assert_eq!(asked(&[]), ["New stuff"]);
+    // A game of another system, one nothing is known about, and an archive.
+    let snes = Some(("SNES", "header_identity"));
+    assert_eq!(asked(&[("New stuff/Other/x.sfc", snes)]), apart);
+    assert_eq!(asked(&[("New stuff/Other/x.iso", None)]), apart);
+    assert_eq!(asked(&[("New stuff/Other/x.zip", None)]), apart);
+}
+
+/// The folder a scan starts from can get other systems later.
+#[test]
+fn the_scanned_folder_is_asked_about_only_when_it_holds_games_and_not_systems() {
+    let rows = |files: [&str; 2]| {
+        let mut lib = Lib::new();
+        for file in files {
+            lib.file(file, b"WBFS");
+        }
+        let root = lib.root.clone();
+        let rows = lib.read().folders;
+        (rows.len(), rows[0].folder == root)
+    };
+    assert_eq!(rows(["Game A/a.wbfs", "Game B/b.wbfs"]), (1, true));
+    assert_eq!(rows(["Wii Europe/a.wbfs", "Wii USA/b.wbfs"]), (2, false));
+}
+
 /// Accepted once, it is a confirmed folder: after a restart the folder, and
 /// a game added to it later, are not asked about again.
 #[test]

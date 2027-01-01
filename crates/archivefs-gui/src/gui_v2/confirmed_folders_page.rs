@@ -787,6 +787,16 @@ impl App {
                     state.review = found.review;
                 }
                 state.result = found.note.or(state.result.take());
+                // A game's own folder is asked about with the others beside it.
+                if let Some(first) = &mut state.first
+                    && let Some(row) = state
+                        .unsystemed
+                        .folders
+                        .iter()
+                        .find(|row| row.asks_about(first))
+                {
+                    first.clone_from(&row.folder);
+                }
                 // The folder Identify Games asked about has its system by now:
                 // say so, and put no other folder in its place.
                 if !outdated
@@ -1783,9 +1793,9 @@ fn disks_say_text(says: &archivefs_core::disk_system_names::FolderSays) -> Strin
 /// Why a system is recommended from the files' format, and what was checked.
 fn format_says_text(says: &unsystemed_folders::FormatSays, name: &str) -> String {
     let formats = says.formats.join(" and ");
-    let files = match says.games {
-        1 => "1 file is".to_string(),
-        n => format!("{} files are", super::browse_play::thousands(n)),
+    let (files, are) = match says.games {
+        1 => ("1 file".to_string(), "is"),
+        n => (format!("{} files", super::browse_play::thousands(n)), "are"),
     };
     let what = match says.formats.len() {
         1 => "a format",
@@ -1796,7 +1806,14 @@ fn format_says_text(says: &unsystemed_folders::FormatSays, name: &str) -> String
         1 => "1 file was opened and its contents begin the way that format does.".to_string(),
         n => format!("{n} files were opened and their contents begin the way that format does."),
     };
-    format!("{files} {formats}, {what} only {name} uses. {checked}")
+    let (within, covers) = match says.folders {
+        0 | 1 => (String::new(), ""),
+        n => (
+            format!(" in {} folders", super::browse_play::thousands(n)),
+            " One answer covers all of these folders, and game folders added here later.",
+        ),
+    };
+    format!("{files}{within} {are} {formats}, {what} only {name} uses.{covers} {checked}")
 }
 
 fn unsystemed_summary(folder: &UnsystemedFolder) -> String {
@@ -2215,6 +2232,7 @@ mod tests {
                 system: "Wii",
                 formats: vec![".wbfs".into()],
                 games: 2,
+                folders: 2,
                 checked: 2,
             }),
             ..folder_of(&[(Some(".wbfs"), &["a.wbfs", "b.wbfs"], &["Wii"])])
@@ -2255,7 +2273,9 @@ mod tests {
         let shown = text(&output).join("\n");
         assert!(shown.contains("Recommended: Nintendo Wii"), "{shown}");
         assert!(
-            shown.contains("2 files are .wbfs, a format only Nintendo Wii uses."),
+            shown.contains(
+                "2 files in 2 folders are .wbfs, a format only Nintendo Wii uses. One answer covers all of these folders, and game folders added here later."
+            ),
             "{shown}"
         );
         let pos = text_bounds(&output, "Use Nintendo Wii for this folder")[0].center();
