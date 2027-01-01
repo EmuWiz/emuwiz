@@ -63,6 +63,8 @@ pub(super) struct Form {
     pub turns: String,
     /// Plain game files the person picked by hand (for games that cannot be opened from their archive).
     pub manual: Vec<PathBuf>,
+    /// Set by "Try again" for the next start only: repeat an investigation that already ended.
+    again: bool,
     /// Plain files waiting for the archived games to be prepared.
     pending_plain: Vec<String>,
     /// Archived games are being prepared on a worker thread: its answer, and the flag that cancels it.
@@ -95,6 +97,7 @@ impl Default for Form {
             minutes: String::new(),
             turns: String::new(),
             manual: Vec::new(),
+            again: false,
             pending_plain: Vec::new(),
             staging: None,
             prepared: Vec::new(),
@@ -828,6 +831,7 @@ impl App {
             } else {
                 objective_of(&r.research).ok().flatten()
             },
+            again: std::mem::take(&mut r.research.again),
         };
         r.start(ctx, request);
     }
@@ -1017,6 +1021,29 @@ fn job_state_text(state: &str) -> &'static str {
     }
 }
 
+/// The one library game a record is about: the record keeps only the file name. A game inside an archive is matched by the
+/// archive's name without its extension. `None` when there is no such game or more than one.
+fn game_of_record(library: &super::library::Library, system: &str, file: &str) -> Option<i64> {
+    let stem = Path::new(file).file_stem();
+    let mut found = library.games.iter().filter(|g| {
+        let path = g.archive.absolute_path.as_path();
+        if research_system_of(g) == Some(system) {
+            path.file_name() == Some(std::ffi::OsStr::new(file))
+        } else {
+            archived_research_system_of(g) == Some(system) && path.file_stem() == stem
+        }
+    });
+    let id = found.next()?.archive.id;
+    found.next().is_none().then_some(id)
+}
+
+/// A repeat after the time ran out gets twice the time (at most two hours); the same time again would end the same way.
+fn retry_minutes(rec: &archivefs_core::research_job::JobRecord) -> Option<u32> {
+    use archivefs_core::research_job::Outcome;
+    let used = rec.request.as_ref()?.minutes?;
+    (rec.end_state() == Some(Outcome::BudgetUsed) && used < 120).then(|| (used * 2).min(120))
+}
+
 /// The chip for where a job stands, in the person's words.
 fn end_words(rec: &archivefs_core::research_job::JobRecord) -> (&'static str, Chip) {
     use archivefs_core::research_job::Outcome;
@@ -1054,10 +1081,53 @@ fn end_explanation(rec: &archivefs_core::research_job::JobRecord) -> Option<Stri
 }
 
 impl App {
+    /// Fills the page in exactly as the recorded investigation was asked and starts it through the usual Start, so an
+    /// archived game is prepared the same way. An ended one is marked as a wanted repeat.
+    pub(super) fn repeat_investigation(
+        &mut self,
+        ctx: &egui::Context,
+        game: i64,
+        rec: &archivefs_core::research_job::JobRecord,
+    ) {
+        let Some(q) = rec.request.as_ref() else {
+            return;
+        };
+        self.select_game(game);
+        let mut seen = self.rosetta.seen_game;
+        self.selected_game_changed(&mut seen);
+        self.rosetta.seen_game = seen;
+        self.rosetta.preselect(game, Some(&q.system));
+        let form = &mut self.rosetta.research;
+        form.not_available_for = None;
+        form.manual.clear();
+        form.mode = q.mode.clone();
+        form.chosen_profiles = q.profiles.iter().cloned().collect();
+        let objective = q
+            .objective
+            .clone()
+            .unwrap_or_else(JobObjective::hidden_content);
+        form.objective = objective.kind.clone();
+        if let Some(goal) = objective.goal_id {
+            form.goal_id = goal;
+        }
+        if let Some(text) = objective.text {
+            form.question = text;
+        }
+        let words = |n: Option<u32>| n.map(|n| n.to_string()).unwrap_or_default();
+        form.minutes = words(retry_minutes(rec).or(q.minutes));
+        form.turns = words(q.max_turns);
+        form.again = rec.end_state().is_some();
+        self.start_research(ctx);
+        // A start that was refused must not leave the wish behind for a later, different start.
+        if self.rosetta.research.staging.is_none() {
+            self.rosetta.research.again = false;
+        }
+    }
+
     /// "Your investigations": every recorded investigation of this system, kept permanently. One that did not finish can be
     /// continued: it keeps its findings. A finished one, or one that used its whole budget, is shown, never started again.
     fn research_investigations(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        use archivefs_core::research_job::RecordsScan;
+        use archivefs_core::research_job::{Outcome, RecordsScan};
         let system = self.rosetta.research.system.clone();
         if (!self.rosetta.jobs_loaded || self.rosetta.jobs_for != system) && self.rosetta.busy == 0
         {
@@ -1086,7 +1156,8 @@ impl App {
             None
         };
         let running = matches!(self.rosetta.status.state.as_str(), "running" | "paused");
-        let mut go: Option<archivefs_core::rosetta_bridge::JobRequest> = None;
+        let library = self.library.clone();
+        let mut go: Option<(i64, archivefs_core::research_job::JobRecord)> = None;
         match scan {
             None => wrapped(ui, "Looking at your investigations…", kit::BODY),
             Some(RecordsScan::Unavailable(why)) => {
@@ -1170,54 +1241,46 @@ impl App {
                                 wrapped(ui, &f.title, kit::BODY);
                             });
                         }
-                        if rec.blocks_a_new_start() {
-                            wrapped(ui, "Already investigated; this is its result.", kit::SMALL);
-                        } else if !rec.is_finished()
-                            || rec.state == "stopped"
-                            || rec.state == "failed"
-                        {
-                            let can = !running
-                                && q.game.is_some()
-                                && (q.mode == "documented" || !q.profiles.is_empty());
-                            if ui
-                                .add_enabled(
-                                    can,
-                                    egui::Button::new(if rec.end_state().is_some() {
-                                        "Try again"
-                                    } else {
-                                        "Continue this investigation"
-                                    }),
-                                )
-                                .clicked()
-                            {
-                                go = Some(archivefs_core::rosetta_bridge::JobRequest {
-                                    system: q.system.clone(),
-                                    mode: q.mode.clone(),
-                                    profiles: q.profiles.clone(),
-                                    games: q.game.iter().cloned().collect(),
-                                    minutes: q.minutes,
-                                    max_turns: q.max_turns,
-                                    objective: q
-                                        .objective
-                                        .clone()
-                                        .filter(|o| o.kind != "hidden_content"),
-                                });
-                            }
-                            if running {
+                        let label = match rec.end_state() {
+                            Some(_) if !rec.retry_offered() => {
                                 wrapped(
                                     ui,
-                                    "Another investigation is running; continue this one after it.",
+                                    "Already investigated; this is its result.",
                                     kit::SMALL,
                                 );
+                                return;
                             }
+                            // It is waiting and carries on by itself.
+                            Some(Outcome::PausedForGame) => return,
+                            Some(_) => match retry_minutes(rec) {
+                                Some(m) => format!("Try again with {m} minutes"),
+                                None => "Try again".into(),
+                            },
+                            None => "Continue this investigation".into(),
+                        };
+                        let found = game_of_record(&library, &system, &game);
+                        if running {
+                            wrapped(
+                                ui,
+                                "An investigation is running; this one can be started after it.",
+                                kit::SMALL,
+                            );
+                        } else if found.is_none() {
+                            wrapped(
+                                ui,
+                                "This game file was not found in your library, or more than one has its name. Tick the game above to investigate it.",
+                                kit::SMALL,
+                            );
+                        } else if kit::secondary_button(ui, &label).clicked() {
+                            go = found.map(|id| (id, rec.clone()));
                         }
                     });
                     ui.add_space(6.0);
                 }
             }
         }
-        if let Some(request) = go {
-            self.rosetta.start(ctx, request);
+        if let Some((id, rec)) = go {
+            self.repeat_investigation(ctx, id, &rec);
         }
     }
 }
