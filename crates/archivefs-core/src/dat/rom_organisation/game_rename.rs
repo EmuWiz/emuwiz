@@ -16,7 +16,8 @@
 //!   are renamed with the game in the same journalled transaction (one Undo
 //!   puts both back). Nothing is guessed: a save another library game could
 //!   own, a save name already taken, an unreadable save folder or a running
-//!   RetroArch refuses the whole rename;
+//!   RetroArch refuses the whole rename. A core's cheat file is found by
+//!   the same name and goes along in the same way;
 //! - the preview lists the consequences it cannot carry out yet.
 
 use serde::{Deserialize, Serialize};
@@ -611,6 +612,107 @@ pub struct RetroArchSaveLocations {
     /// A RetroArch profile may write a game's first battery save beside the
     /// game (see [`first_save_lands_beside`]).
     pub first_save_beside: bool,
+    /// Files other than saves that RetroArch finds by the game's file name:
+    /// they follow a rename like a save, and are not looked at for a move.
+    pub by_name: Vec<FilesByName>,
+}
+
+/// One folder where RetroArch keeps one file per game, named
+/// `<the game's file stem>.<ending>`, such as a core's folder of cheats.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilesByName {
+    pub folder: PathBuf,
+    /// The ending, in lower case: one of [`BY_NAME_ENDINGS`].
+    pub ending: &'static str,
+    /// Endings of the games this folder's core plays, in lower case; empty
+    /// when not known. A game the core does not play only shares the name.
+    pub plays: Vec<String>,
+}
+
+/// The endings [`FilesByName`] is used for.
+pub(crate) const BY_NAME_ENDINGS: [&str; 2] = ["cht", "lrtl"];
+
+impl FilesByName {
+    /// This folder's file of `game`, when its core could play the game.
+    fn of(&self, game: &Path) -> Option<PathBuf> {
+        let stem = game.file_stem()?.to_str()?;
+        let file = self.folder.join(format!("{stem}.{}", self.ending));
+        std::fs::symlink_metadata(&file).ok()?;
+        let ending = game.extension()?.to_str()?.to_ascii_lowercase();
+        let plays = |ending: &str| self.plays.iter().any(|known| known == ending);
+        if self.plays.is_empty() || plays(&ending) {
+            return Some(file);
+        }
+        // A core plays what is inside an archive. Looked at only now that a
+        // file of that name is there; what cannot be listed is not ruled out.
+        match ending.as_str() {
+            "zip" => std::fs::File::open(game)
+                .ok()
+                .and_then(|zip| zip::ZipArchive::new(zip).ok())
+                .is_none_or(|zip| {
+                    zip.file_names().any(|name| {
+                        Path::new(name)
+                            .extension()
+                            .and_then(|ending| ending.to_str())
+                            .is_some_and(|ending| plays(&ending.to_ascii_lowercase()))
+                    })
+                })
+                .then_some(file),
+            "7z" | "rar" => Some(file),
+            _ => None,
+        }
+    }
+}
+
+/// The cheat folder of every installed core: `<cheats>/<the core's own
+/// name>`, which is where RetroArch loads a game's cheats from. The folders
+/// of the downloaded cheat collection are named after systems and belong to
+/// no game, so they are never among these.
+fn cheat_folders(
+    report: &crate::emulator_environment::retroarch::RetroArchEnvironmentReport,
+) -> Vec<FilesByName> {
+    use crate::emulator_environment::retroarch::{CoreInfoFinding, PathPurpose};
+    let mut out: Vec<FilesByName> = Vec::new();
+    for profile in &report.profiles {
+        let Some(root) = profile
+            .paths
+            .iter()
+            .find(|path| path.purpose == PathPurpose::Cheats)
+            .and_then(|path| path.resolved_path.as_ref())
+            .filter(|path| !path.lossy)
+        else {
+            continue;
+        };
+        for core in &profile.cores {
+            let CoreInfoFinding::Found {
+                core_name: Some(name),
+                supported_extensions,
+                ..
+            } = &core.info
+            else {
+                continue;
+            };
+            if name.is_empty() || name.contains('/') || name.starts_with('.') {
+                continue;
+            }
+            let folder = Path::new(&root.display).join(name);
+            let plays: Vec<String> = supported_extensions
+                .iter()
+                .map(|ending| ending.to_ascii_lowercase())
+                .collect();
+            match out.iter_mut().find(|known| known.folder == folder) {
+                // Two cores of one name: what either plays, or not known.
+                Some(known) if known.plays.is_empty() || plays.is_empty() => known.plays.clear(),
+                Some(known) => known.plays.extend(plays),
+                None => out.push(FilesByName {
+                    folder,
+                    ending: "cht",
+                    plays,
+                }),
+            }
+        }
+    }
+    out
 }
 
 /// A configured RetroArch folder whose drive is away, and where it is set.
@@ -1150,6 +1252,7 @@ impl RetroArchSaveLocations {
         };
         let mut locations = Self {
             first_save_beside: first_save_lands_beside(&report),
+            by_name: cheat_folders(&report),
             ..Self::default()
         };
         let away_at = |locations: &mut Self,
@@ -1731,6 +1834,7 @@ pub(crate) fn first_save_on_undo(
         let since: Vec<PathBuf> = match find_retroarch_saves_with(now, locations, &mut index) {
             Ok(found) => found
                 .into_iter()
+                .chain(by_name_to_carry_back(now, before, locations))
                 .filter(|save| !known.contains(&save.as_path()))
                 .collect(),
             Err(error) => {
@@ -5380,7 +5484,54 @@ pub(crate) fn find_retroarch_saves(
     source: &Path,
     locations: &RetroArchSaveLocations,
 ) -> Result<Vec<PathBuf>, String> {
-    super::run_cache::with_save_index(|index| find_retroarch_saves_with(source, locations, index))
+    super::run_cache::with_save_index(|index| find_files_to_rename_with(source, locations, index))
+}
+
+/// Everything RetroArch finds by the game's file name, for a rename: its
+/// saves and save states, and each [`FilesByName`] file.
+pub(crate) fn find_files_to_rename_with(
+    source: &Path,
+    locations: &RetroArchSaveLocations,
+    index: &mut SaveSearchIndex,
+) -> Result<Vec<PathBuf>, String> {
+    let mut found = find_retroarch_saves_with(source, locations, index)?;
+    found.extend(files_by_name(source, locations));
+    found.sort();
+    found.dedup();
+    Ok(found)
+}
+
+fn files_by_name(source: &Path, locations: &RetroArchSaveLocations) -> Vec<PathBuf> {
+    locations
+        .by_name
+        .iter()
+        .filter_map(|place| place.of(source))
+        .collect()
+}
+
+/// For the Undo of a rename: the by-name files made since under the new
+/// name. One whose old name is taken stays where it is; unlike a save it
+/// never keeps the game from getting its name back.
+fn by_name_to_carry_back(
+    now: &Path,
+    before: &Path,
+    locations: &RetroArchSaveLocations,
+) -> Vec<PathBuf> {
+    let (Some(new), Some(old)) = (now.file_stem(), before.file_stem()) else {
+        return Vec::new();
+    };
+    if new == old {
+        return Vec::new();
+    }
+    files_by_name(now, locations)
+        .into_iter()
+        .filter(|file| {
+            let mut name = old.to_os_string();
+            name.push(".");
+            name.push(file.extension().unwrap_or_default());
+            std::fs::symlink_metadata(file.with_file_name(name)).is_err()
+        })
+        .collect()
 }
 
 /// [`find_retroarch_saves`] for a move (and its Undo): a refusal says
@@ -5572,7 +5723,9 @@ fn plan_save_renames_sorting(
                 ),
                 format!("It could also be the save of {}.", file_name_of(other)),
             ))
-        } else if !is_save_suffix(&rest.to_ascii_lowercase()) {
+        } else if !is_save_suffix(&rest.to_ascii_lowercase())
+            && !BY_NAME_ENDINGS.contains(&rest.as_str())
+        {
             Some((
                 format!(
                     "{} could belong to another game, so this game's saves cannot be told apart.",

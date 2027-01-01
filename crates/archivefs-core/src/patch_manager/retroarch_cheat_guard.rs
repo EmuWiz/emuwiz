@@ -226,6 +226,37 @@ pub fn record_tie(data_dir: &Path, game: &Path, cht: &Path) -> Result<(), String
     std::fs::rename(&temporary, dir.join(name)).map_err(|e| e.to_string())
 }
 
+/// The record of this very game under an earlier name or place: a rename
+/// takes the cheat file along, and the record names both by path. Only when
+/// the contents it holds are this game's; the newest of several. Found again
+/// each time, so an Undo of the rename needs nothing put back here.
+fn tie_of_earlier_name(game: &Path, data_dir: &Path) -> Option<WrittenCht> {
+    let mut name = game.file_stem()?.to_os_string();
+    name.push(".cht");
+    let beside: Vec<(Tie, std::path::PathBuf)> = all_ties(data_dir)
+        .into_iter()
+        .filter(|(of, _)| of != game)
+        .filter_map(|(_, tie)| {
+            let file = tie.cht.with_file_name(&name);
+            file.is_file().then_some((tie, file))
+        })
+        .collect();
+    if beside.is_empty() {
+        return None;
+    }
+    let sha = remembered_fingerprint(game).ok()?;
+    let (tie, file) = beside
+        .into_iter()
+        .filter(|(tie, _)| tie.game_sha == sha)
+        .max_by_key(|(tie, _)| tie.at)?;
+    let bytes = read_cht(&file).ok()?;
+    Some(if sha_hex(&bytes) == tie.cht_sha {
+        WrittenCht::Ours(file)
+    } else {
+        WrittenCht::Ask(file)
+    })
+}
+
 struct Tie {
     cht: std::path::PathBuf,
     game_sha: String,
@@ -235,7 +266,17 @@ struct Tie {
 
 /// The records for exactly this game path, newest first.
 fn ties_for(game: &Path, data_dir: &Path) -> Vec<Tie> {
-    let mut out: Vec<Tie> = Vec::new();
+    let mut out: Vec<Tie> = all_ties(data_dir)
+        .into_iter()
+        .filter_map(|(of, tie)| (of == game).then_some(tie))
+        .collect();
+    out.sort_by_key(|t| std::cmp::Reverse(t.at));
+    out
+}
+
+/// Every record, with the game path it was made for.
+fn all_ties(data_dir: &Path) -> Vec<(std::path::PathBuf, Tie)> {
+    let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(bindings_dir(data_dir)) else {
         return out;
     };
@@ -247,21 +288,23 @@ fn ties_for(game: &Path, data_dir: &Path) -> Vec<Tie> {
             continue;
         };
         let get = |k: &str| value.get(k).and_then(|v| v.as_str());
-        if get("game_path").map(Path::new) != Some(game) {
-            continue;
-        }
-        if let (Some(cht), Some(game_sha), Some(cht_sha)) =
-            (get("cht_path"), get("game_sha256"), get("cht_sha256"))
-        {
-            out.push(Tie {
-                cht: cht.into(),
-                game_sha: game_sha.into(),
-                cht_sha: cht_sha.into(),
-                at: value.get("at").and_then(|v| v.as_u64()).unwrap_or(0),
-            });
+        if let (Some(of), Some(cht), Some(game_sha), Some(cht_sha)) = (
+            get("game_path"),
+            get("cht_path"),
+            get("game_sha256"),
+            get("cht_sha256"),
+        ) {
+            out.push((
+                of.into(),
+                Tie {
+                    cht: cht.into(),
+                    game_sha: game_sha.into(),
+                    cht_sha: cht_sha.into(),
+                    at: value.get("at").and_then(|v| v.as_u64()).unwrap_or(0),
+                },
+            ));
         }
     }
-    out.sort_by_key(|t| std::cmp::Reverse(t.at));
     out
 }
 
@@ -337,13 +380,31 @@ fn legacy_switched(game: &Path, data_dir: &Path) -> Option<std::path::PathBuf> {
 /// file (to fingerprint it): never on the window's thread.
 #[must_use]
 pub fn written_cht_for_game(game: &Path, data_dir: &Path) -> WrittenCht {
+    let here = written_under_this_name(game, data_dir);
+    if matches!(here, Some(WrittenCht::Ours(_))) {
+        return here.unwrap_or(WrittenCht::None);
+    }
+    // Renamed since, or renamed back after a change under the other name.
+    match tie_of_earlier_name(game, data_dir) {
+        Some(earlier @ WrittenCht::Ours(_)) => earlier,
+        Some(earlier) => here.unwrap_or(earlier),
+        None => here.unwrap_or_else(|| {
+            legacy_written(game, data_dir)
+                .filter(|file| file.is_file())
+                .or_else(|| legacy_switched(game, data_dir))
+                .map_or(WrittenCht::None, WrittenCht::Ask)
+        }),
+    }
+}
+
+/// What the newest record made for exactly this path says.
+fn written_under_this_name(game: &Path, data_dir: &Path) -> Option<WrittenCht> {
     let ties = ties_for(game, data_dir);
-    let Some(tie) = ties.first() else {
-        let file = legacy_written(game, data_dir)
-            .filter(|file| file.is_file())
-            .or_else(|| legacy_switched(game, data_dir));
-        return file.map_or(WrittenCht::None, WrittenCht::Ask);
-    };
+    let tie = ties.first()?;
+    Some(written_by(tie, game))
+}
+
+fn written_by(tie: &Tie, game: &Path) -> WrittenCht {
     let file = tie.cht.clone();
     let Ok(bytes) = read_cht(&file) else {
         return WrittenCht::Unusable {

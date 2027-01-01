@@ -27,8 +27,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use super::game_rename::{
-    RetroArchSaveLocations, SaveSearchIndex, SaveSearchStats, find_retroarch_saves_with,
-    folder_sidecars, owning_source_root_in, plan_save_renames, refuse_arcade_set_in, save_entry,
+    RetroArchSaveLocations, SaveSearchIndex, SaveSearchStats, find_files_to_rename_with,
+    find_retroarch_saves_with, folder_sidecars, owning_source_root_in, plan_save_renames,
+    refuse_arcade_set_in, save_entry,
 };
 use super::model::{OrganisationMode, OrganisationPlan, OrganisationStatus};
 use super::split_disc_lock::{SplitSetLock, split_set_locks};
@@ -321,7 +322,12 @@ fn refusal_for(
             super::game_rename::AwayFor::Move,
         ));
     }
-    match find_retroarch_saves_with(source, save_locations, saves) {
+    let found = if mode == OrganisationMode::RenameInPlace {
+        find_files_to_rename_with(source, save_locations, saves)
+    } else {
+        find_retroarch_saves_with(source, save_locations, saves)
+    };
+    match found {
         Err(reason) => Some(reason),
         // O8: no save yet; only the game RetroArch has loaded is held back
         // (from the one process scan of this run).
@@ -398,7 +404,7 @@ pub fn bulk_save_entries(
         if super::transaction::entry_keeps_its_name(entry, true) {
             continue;
         }
-        let found = find_retroarch_saves_with(&entry.source_path, save_locations, &mut index)?;
+        let found = find_files_to_rename_with(&entry.source_path, save_locations, &mut index)?;
         if found.is_empty() {
             continue;
         }
@@ -708,7 +714,10 @@ pub fn first_save_gate_with(
         }
         // Loaded: only a game with no save yet is held back (its saves, if
         // any, are in this run and move with it).
-        match super::game_rename::find_retroarch_saves(source, &locations) {
+        // Only a save answers that: a cheat file says nothing about one.
+        match super::run_cache::with_save_index(|index| {
+            find_retroarch_saves_with(source, &locations, index)
+        }) {
             Ok(saves) if saves.is_empty() => {
                 super::game_rename::first_save_check(source, &entry.destination_path, &locations)
                     .err()
