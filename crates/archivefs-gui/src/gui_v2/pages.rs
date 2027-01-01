@@ -4524,8 +4524,12 @@ impl App {
         // The shared page owns wheel input and keyboard focus reveal.
         // A program chosen since the last setup check is checked again on
         // the check's worker; the card shows "Checking…" until then.
-        if workflows.show_setup(ui, environment.as_ref()) {
+        let answer = workflows.show_setup(ui, environment.as_ref());
+        if answer.recheck {
             self.refresh_environment(ui.ctx());
+        }
+        if answer.open_bios {
+            self.go(Route::Section(Section::Firmware));
         }
         self.setup_panel_action(ui.ctx(), panel);
     }

@@ -3486,7 +3486,7 @@ impl NativeWorkflows {
         &mut self,
         ui: &mut egui::Ui,
         environment: Option<&EnvironmentSnapshot>,
-    ) -> bool {
+    ) -> SetupPageAnswer {
         // First, so it is seen without scrolling past every emulator.
         if !super::setup_target::hides(ui.ctx(), "xemu") {
             self.app.emulator_readiness.show_xemu_drive(ui);
@@ -3497,6 +3497,12 @@ impl NativeWorkflows {
         self.app
             .navigate_to_main_view(crate::navigation::MainView::EmulatorSetup);
         self.app.show_emulator_setup_page(ui, &context);
+        let open_bios = super::setup_target::is_alone(&context)
+            && self
+                .app
+                .emulator_readiness
+                .bios_projection_page
+                .show_for_emulator(ui);
         // Updates sit below the page's own primary action so that action
         // stays visible without scrolling.
         ui.separator();
@@ -3507,7 +3513,7 @@ impl NativeWorkflows {
             .emulator_readiness
             .emulator_inventory_page
             .show_blue(ui, emulator_running);
-        recheck
+        SetupPageAnswer { recheck, open_bios }
     }
 
     fn poll_native_repairs(&mut self, context: &egui::Context) {
@@ -8463,6 +8469,13 @@ mod lifecycle_setup_journey_tests {
             }
         ));
     }
+}
+
+/// What Emulator Setup asks of the window after a draw.
+pub(super) struct SetupPageAnswer {
+    /// A program was chosen since the last setup check.
+    pub recheck: bool,
+    pub open_bios: bool,
 }
 
 fn lifecycle_setup_panel(
