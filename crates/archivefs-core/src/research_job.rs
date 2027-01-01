@@ -174,9 +174,12 @@ pub struct JobRecord {
 }
 
 impl JobRecord {
-    /// An investigation that is running, waiting or finished (in any way) is not started again.
+    /// The same rule as the research runner: a finished investigation (`done`), or one that used its whole budget
+    /// without a verified result, is not started again; the page shows its earlier result instead. A failed job, one the
+    /// person stopped, or one left "running" by a crash may be started again and keeps its findings.
     pub fn blocks_a_new_start(&self) -> bool {
-        !matches!(self.state.as_str(), "")
+        self.state == "done"
+            || (self.state == "stopped" && self.reason.starts_with("stopped: budget used"))
     }
 
     pub fn is_finished(&self) -> bool {
@@ -317,6 +320,15 @@ mod tests {
         };
         assert!(r.is_finished() && r.blocks_a_new_start());
         assert_eq!(r.findings[0].proof, "experimental");
+        let mut again = (*r).clone();
+        again.reason = "stopped by you".into();
+        assert!(!again.blocks_a_new_start());
+        again.state = "failed".into();
+        assert!(!again.blocks_a_new_start());
+        again.state = "running".into();
+        assert!(!again.blocks_a_new_start());
+        again.state = "done".into();
+        assert!(again.blocks_a_new_start());
         fs::write(folder.join("job.json"), "{oops").unwrap();
         assert!(matches!(
             find_record(dir.path(), &key),
