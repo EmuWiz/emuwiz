@@ -242,3 +242,66 @@ fn a_playlist_that_cannot_be_read_as_a_json_list_is_named_not_read() {
     assert!(read_playlist(&legacy).is_err());
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+#[test]
+fn a_list_is_never_followed_into_another_systems_folder_though_many_names_agree() {
+    let mut evidence = Evidence::default();
+    let mut there = Vec::new();
+    for name in ["a", "b", "c", "d"] {
+        let new = format!("/new/nes/{name}.zip");
+        // Even a size the library recorded for the old file is no reason.
+        evidence
+            .files
+            .insert(new.clone().into(), record(Some(9), None, true));
+        evidence.files.insert(
+            format!("/old/snes/{name}.zip").into(),
+            record(Some(9), None, false),
+        );
+        there.push(new);
+    }
+    let lists = [list(
+        "snes.lpl",
+        ["a", "b", "c", "d"]
+            .iter()
+            .map(|name| entry(&format!("/old/snes/{name}.zip"), None))
+            .collect(),
+    )];
+    let there: Vec<(&str, u64)> = there.iter().map(|path| (path.as_str(), 9)).collect();
+    let got = run(&lists, &evidence, &there);
+    assert!(got.folders.is_empty());
+    assert!(matches!(
+        kind_of(&got, "/old/snes/a.zip"),
+        Kind::Left(Left::OtherSystemFolder(_))
+    ));
+    assert_eq!(got.total().ticked(), 0);
+}
+
+#[test]
+fn a_folder_inside_the_same_systems_folder_is_the_same_system() {
+    let mut evidence = Evidence::default();
+    let mut there = Vec::new();
+    for name in ["a", "b", "c"] {
+        let new = format!("/new/gba/collection/{name}.zip");
+        evidence
+            .files
+            .insert(new.clone().into(), record(None, None, true));
+        there.push(new);
+    }
+    let lists = [list(
+        "gba.lpl",
+        ["a", "b", "c"]
+            .iter()
+            .map(|name| entry(&format!("/old/gba/{name}.zip"), None))
+            .collect(),
+    )];
+    let there: Vec<(&str, u64)> = there.iter().map(|path| (path.as_str(), 1)).collect();
+    let got = run(&lists, &evidence, &there);
+    assert_eq!(
+        got.folders.get(Path::new("/old/gba")),
+        Some(&PathBuf::from("/new/gba/collection"))
+    );
+    assert!(matches!(
+        kind_of(&got, "/old/gba/a.zip"),
+        Kind::Proven(Proof::Catalogue, _)
+    ));
+}

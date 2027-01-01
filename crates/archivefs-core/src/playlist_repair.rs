@@ -226,6 +226,18 @@ fn names_wanted(
     by_name
 }
 
+/// Whether `dir` has a component named like `old_dir`'s own name (ignoring case).
+fn lies_in_a_folder_named_like(dir: &Path, old_dir: &Path) -> bool {
+    let Some(wanted) = old_dir
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+    else {
+        return false;
+    };
+    dir.components()
+        .any(|part| part.as_os_str().to_string_lossy().to_lowercase() == wanted)
+}
+
 /// For each old folder the entries lie in, the folder their games are in now:
 /// chosen only where many entries agree (at least three, and at least twice
 /// as many as any other folder).
@@ -244,6 +256,12 @@ fn folder_map(
             let Some(dir) = candidate.parent() else {
                 continue;
             };
+            // Only a folder of the same system: one that is, or lies inside,
+            // a folder named as the old one was. The games of a SNES list are
+            // not followed into the NES folder because the names agree.
+            if !lies_in_a_folder_named_like(dir, old_dir) {
+                continue;
+            }
             if seen.insert(dir.to_path_buf()) && (disk.exists)(candidate) {
                 *votes
                     .entry(old_dir.to_path_buf())
