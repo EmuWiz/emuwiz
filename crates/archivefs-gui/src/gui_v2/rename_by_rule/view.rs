@@ -412,7 +412,7 @@ fn count_now(state: &RuleState, filter: RowFilter) -> usize {
             match filter {
                 RowFilter::All => true,
                 RowFilter::Ready => row.preview.is_ok() && kept,
-                RowFilter::Review => needs_review(row),
+                RowFilter::Review => super::needs_decision(row),
                 RowFilter::LeftOut => row.preview.is_ok() && !kept,
                 RowFilter::Catalogue => row.preview.is_ok() && from_catalogue(row),
                 RowFilter::Yours => row.preview.is_ok() && !from_catalogue(row),
@@ -1135,6 +1135,36 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
 
 /// "N are extra copies of games already named correctly: left as they are."
 /// Counts the rows the previewer proved identical; reads no file.
+/// The four groups of games that are not ready, each with its own number:
+/// only the last is for the person to look at.
+fn groups_line(ui: &mut egui::Ui, state: &RuleState) {
+    use archivefs_core::dat::rom_organisation::name_sources::RenameGroup as G;
+    let counts = state.memoised("group counts".to_owned(), || {
+        let mut counts = [0usize; 4];
+        for row in &state.rows {
+            match super::row_group(row) {
+                G::NotCheckedYet => counts[0] += 1,
+                G::CannotRenameHere => counts[1] += 1,
+                G::TitleOnly => counts[2] += 1,
+                G::NeedsDecision => counts[3] += 1,
+                G::Ready | G::LeftAsIs => {}
+            }
+        }
+        counts
+    });
+    if counts.iter().all(|n| *n == 0) {
+        return;
+    }
+    ui.label(
+        egui::RichText::new(format!(
+            "Not ready: {} not checked yet (waiting for identification, nothing to do) · {} cannot be renamed on disk here · {} title only (the file keeps its name) · {} need your decision.",
+            counts[0], counts[1], counts[2], counts[3]
+        ))
+        .size(page_kit::SMALL)
+        .color(blue::SECONDARY_TEXT),
+    );
+}
+
 fn extra_copies_line(ui: &mut egui::Ui, state: &RuleState) {
     let extra = state.memoised("extra copies".to_owned(), || {
         state
@@ -1168,6 +1198,7 @@ fn table(
     actions: &mut CardActions,
 ) {
     crate::gui_v2::frame_watch::timed("rename header", || header_line(ui, state, busy, actions));
+    groups_line(ui, state);
     extra_copies_line(ui, state);
     if std::mem::take(&mut actions.confirm) {
         state.confirming = true;
@@ -1399,8 +1430,15 @@ fn review_word(state: &RuleState) -> &'static str {
 
 /// The row's state in words.
 fn row_chip(row: &RuleRow, left_out: bool) -> (&'static str, Chip) {
+    use archivefs_core::dat::rom_organisation::name_sources::RenameGroup as G;
     if unchanged(row) {
         ("No change needed", Chip::Neutral)
+    } else if row.preview.is_err() && super::row_group(row) == G::LeftAsIs {
+        ("Left as it is", Chip::Neutral)
+    } else if row.preview.is_err() && super::row_group(row) == G::NotCheckedYet {
+        ("Not checked yet", Chip::Neutral)
+    } else if row.preview.is_err() && super::row_group(row) == G::CannotRenameHere {
+        ("Cannot be renamed here", Chip::Neutral)
     } else if keeps_name(row) {
         ("Keeps its name", Chip::Neutral)
     } else if row.preview.is_err() {

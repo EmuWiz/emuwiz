@@ -284,6 +284,10 @@ pub enum RefusalKind {
     SaveNameTaken,
     /// A 7z or RAR that keeps its file name; its title may change.
     TitleOnly(TitleOnly),
+    /// The wanted name is held by a file of the same size that is over the
+    /// limit for comparing in the preview: maybe an extra copy, never called
+    /// one until Duplicates has read both files.
+    PossibleExtraCopy,
 }
 
 /// Largest file compared byte for byte to prove an extra copy.
@@ -293,12 +297,32 @@ const EXTRA_COPY_LIMIT: u64 = 256 * 1024 * 1024;
 /// file with exactly the same bytes is an extra copy, which needs no decision.
 fn refusal_kind(entry: &super::model::OrganisationPlanEntry, source: &Path) -> Option<RefusalKind> {
     let conflict = entry.conflict?;
-    if conflict == super::model::ConflictKind::DestinationExists
-        && same_bytes_elsewhere(source, &entry.destination_path)
-    {
-        return Some(RefusalKind::ExtraCopy);
+    if conflict == super::model::ConflictKind::DestinationExists {
+        if same_bytes_elsewhere(source, &entry.destination_path) {
+            return Some(RefusalKind::ExtraCopy);
+        }
+        if same_size_over_limit(source, &entry.destination_path) {
+            return Some(RefusalKind::PossibleExtraCopy);
+        }
     }
     Some(RefusalKind::Conflict(conflict))
+}
+
+/// Two different plain files of the same size, over the comparing limit:
+/// decided from their sizes alone, nothing is read.
+fn same_size_over_limit(first: &Path, second: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(a), Ok(b)) = (
+        std::fs::symlink_metadata(first),
+        std::fs::symlink_metadata(second),
+    ) else {
+        return false;
+    };
+    a.is_file()
+        && b.is_file()
+        && a.len() == b.len()
+        && a.len() > EXTRA_COPY_LIMIT
+        && !(a.dev() == b.dev() && a.ino() == b.ino())
 }
 
 /// True only when both are plain files, are not the same file, and hold the

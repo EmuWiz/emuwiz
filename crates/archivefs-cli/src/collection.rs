@@ -749,6 +749,8 @@ fn rename_eligibility(
         // For a game whose new name is taken: what is at that name, by counts
         // only (never a name). Read-only.
         let mut taken_by: BTreeMap<&'static str, usize> = BTreeMap::new();
+        // The same groups the Rename Games page counts (owner 2027-01-01).
+        let mut groups: BTreeMap<&'static str, usize> = BTreeMap::new();
         let started = std::time::Instant::now();
         name_sources::preview_by_rule_streaming(
             &db,
@@ -762,6 +764,7 @@ fn rename_eligibility(
             Some(&control),
             &mut |rows| {
                 for row in rows {
+                    *groups.entry(group_name(row.group())).or_default() += 1;
                     if matches!(
                         row.refusal,
                         Some(game_rename::RefusalKind::Conflict(
@@ -800,11 +803,27 @@ fn rename_eligibility(
                 "skipped_in_fuse_mounts": skipped_fuse,
                 "seconds": started.elapsed().as_secs(),
                 "outcome": outcome,
+                "groups": groups,
                 "name_taken_by": taken_by,
             })
         );
     }
     Ok(())
+}
+
+/// The Rename Games page's own word for a group, as a stable key.
+fn group_name(
+    group: archivefs_core::dat::rom_organisation::name_sources::RenameGroup,
+) -> &'static str {
+    use archivefs_core::dat::rom_organisation::name_sources::RenameGroup;
+    match group {
+        RenameGroup::Ready => "ready",
+        RenameGroup::LeftAsIs => "left as it is",
+        RenameGroup::NotCheckedYet => "not checked yet",
+        RenameGroup::CannotRenameHere => "cannot be renamed on disk here",
+        RenameGroup::TitleOnly => "title only",
+        RenameGroup::NeedsDecision => "needs your decision",
+    }
 }
 
 /// Reads until `buffer` is full or the file ends: how many bytes it got.
