@@ -215,36 +215,53 @@ pub fn gaming_activity_with(proc_root: &Path, logs: &[std::path::PathBuf]) -> Op
 }
 
 /// The file in EmuWiz's data folder that says gaming mode is on: one line,
-/// the time it ends (seconds since 1970). Anything can write it, also from
-/// another computer; without it, or past that time, the mode is off.
+/// the time it ends (seconds since 1970), or [`UNTIL_OFF`] for "until it is
+/// switched off". Anything can write it, also from another computer;
+/// without it, or past that time, the mode is off.
 pub const GAMING_MODE_FILE: &str = "gaming-mode";
 
 /// How long gaming mode stays on when nobody says.
 pub const GAMING_MODE_DEFAULT: Duration = Duration::from_secs(4 * 3600);
 
-/// The longest gaming mode can be on. A file that names a later time is
-/// not believed (the mode is off): a switch somebody forgot, or a wrong
-/// number, never holds the background work for good.
+/// The longest a timed gaming mode can be on. A file that names a later
+/// time is not believed (the mode is off): a wrong number never holds the
+/// background work for good. Staying on with no end is asked for by name.
 pub const GAMING_MODE_LONGEST: Duration = Duration::from_secs(12 * 3600);
+
+/// What the file holds for a gaming mode without an end.
+pub const UNTIL_OFF: &str = "until-off";
+
+/// How long gaming mode is (still) on for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GamingModeFor {
+    /// It ends by itself after this long.
+    Time(Duration),
+    /// The person asked for no end: it stays on until it is switched off.
+    UntilSwitchedOff,
+}
 
 const GAMING_MODE: &str = "gaming mode is on";
 
 /// How much longer gaming mode is on, when it is. One small read.
-pub fn gaming_mode_left(data_dir: &Path, now: SystemTime) -> Option<Duration> {
+pub fn gaming_mode_left(data_dir: &Path, now: SystemTime) -> Option<GamingModeFor> {
     let text = std::fs::read_to_string(data_dir.join(GAMING_MODE_FILE)).ok()?;
+    if text.trim() == UNTIL_OFF {
+        return Some(GamingModeFor::UntilSwitchedOff);
+    }
     let until: u64 = text.trim().parse().ok()?;
     let now = now.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
     let left = until
         .checked_sub(now)
         .filter(|left| (1..=GAMING_MODE_LONGEST.as_secs()).contains(left))?;
-    Some(Duration::from_secs(left))
+    Some(GamingModeFor::Time(Duration::from_secs(left)))
 }
 
-/// Switches gaming mode on for `on_for` (at most [`GAMING_MODE_LONGEST`]),
-/// or off. Touches only [`GAMING_MODE_FILE`].
+/// Switches gaming mode on for `on_for` (a time of at most
+/// [`GAMING_MODE_LONGEST`], or until switched off), or off. Touches only
+/// [`GAMING_MODE_FILE`].
 pub fn set_gaming_mode(
     data_dir: &Path,
-    on_for: Option<Duration>,
+    on_for: Option<GamingModeFor>,
     now: SystemTime,
 ) -> std::io::Result<()> {
     let file = data_dir.join(GAMING_MODE_FILE);
@@ -254,27 +271,53 @@ pub fn set_gaming_mode(
             _ => Ok(()),
         };
     };
-    let until = now
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap_or_default()
-        + on_for.min(GAMING_MODE_LONGEST);
+    let line = match on_for {
+        GamingModeFor::UntilSwitchedOff => UNTIL_OFF.to_string(),
+        GamingModeFor::Time(long) => {
+            let until = now
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                + long.min(GAMING_MODE_LONGEST);
+            until.as_secs().to_string()
+        }
+    };
     std::fs::create_dir_all(data_dir)?;
     let new = data_dir.join(format!("{GAMING_MODE_FILE}.new"));
-    std::fs::write(&new, format!("{}\n", until.as_secs()))?;
+    std::fs::write(&new, format!("{line}\n"))?;
     std::fs::rename(new, file)
 }
 
 /// Gaming mode in words, as the activity it is: "gaming mode is on (you
 /// switched it on; it ends by itself in 3 h 58 min)".
-pub fn gaming_mode_words(left: Duration) -> String {
+pub fn gaming_mode_words(left: GamingModeFor) -> String {
+    match gaming_mode_time(left) {
+        Some(time) => format!("{GAMING_MODE} (you switched it on; it ends by itself in {time})"),
+        None => format!("{GAMING_MODE} (you switched it on; it stays on until you switch it off)"),
+    }
+}
+
+/// The time left in words ("3 h 58 min"); `None` for a mode without an end.
+pub fn gaming_mode_time(left: GamingModeFor) -> Option<String> {
+    let GamingModeFor::Time(left) = left else {
+        return None;
+    };
     let minutes = left.as_secs().div_ceil(60);
-    let time = match (minutes / 60, minutes % 60) {
+    Some(match (minutes / 60, minutes % 60) {
         (0, minutes) => format!("{minutes} min"),
         (hours, 0) => format!("{hours} h"),
         (hours, minutes) => format!("{hours} h {minutes} min"),
-    };
-    format!("{GAMING_MODE} (you switched it on; it ends by itself in {time})")
+    })
 }
+
+/// The heavy background work that waits while somebody plays or gaming
+/// mode is on, as the indicator names it. Only work that asks
+/// [`gaming_activity`] belongs here.
+pub const PAUSED_WORK: &str =
+    "identifying and checking games, catalogue checks and updates, comparing duplicates";
+
+/// What goes on as usual meanwhile.
+pub const NOT_PAUSED: &str =
+    "browsing, starting games, cheats, saves and everything you start yourself";
 
 /// Whether these words of [`gaming_activity`] are gaming mode, not a game
 /// that was found.
@@ -338,9 +381,13 @@ mod tests {
         let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
         let after = |seconds: u64| start + Duration::from_secs(seconds);
         assert_eq!(gaming_mode_left(data.path(), start), None);
-        set_gaming_mode(data.path(), Some(GAMING_MODE_DEFAULT), start).unwrap();
+        let default = GamingModeFor::Time(GAMING_MODE_DEFAULT);
+        set_gaming_mode(data.path(), Some(default), start).unwrap();
         let left = gaming_mode_left(data.path(), after(120)).unwrap();
-        assert_eq!(left, Duration::from_secs(4 * 3600 - 120));
+        assert_eq!(
+            left,
+            GamingModeFor::Time(Duration::from_secs(4 * 3600 - 120))
+        );
         let words = gaming_mode_words(left);
         assert_eq!(
             words,
@@ -367,12 +414,26 @@ mod tests {
         std::fs::write(&file, "1800003600\n").unwrap();
         assert_eq!(
             gaming_mode_left(data.path(), start),
-            Some(Duration::from_secs(3600))
+            Some(GamingModeFor::Time(Duration::from_secs(3600)))
         );
+        // No end, when that is asked for by name: on until switched off.
+        set_gaming_mode(data.path(), Some(GamingModeFor::UntilSwitchedOff), start).unwrap();
+        let days_later = after(30 * 24 * 3600);
+        assert_eq!(
+            gaming_mode_left(data.path(), days_later),
+            Some(GamingModeFor::UntilSwitchedOff)
+        );
+        assert_eq!(
+            gaming_mode_words(GamingModeFor::UntilSwitchedOff),
+            "gaming mode is on (you switched it on; it stays on until you switch it off)"
+        );
+        set_gaming_mode(data.path(), None, days_later).unwrap();
+        assert_eq!(gaming_mode_left(data.path(), days_later), None);
         std::fs::write(&file, "tonight").unwrap();
         assert_eq!(gaming_mode_left(data.path(), start), None);
-        assert!(gaming_mode_words(Duration::from_secs(60)).ends_with("in 1 min)"));
-        assert!(gaming_mode_words(Duration::from_secs(7200)).ends_with("in 2 h)"));
+        let time = |seconds| gaming_mode_time(GamingModeFor::Time(Duration::from_secs(seconds)));
+        assert_eq!(time(60).as_deref(), Some("1 min"));
+        assert_eq!(time(7200).as_deref(), Some("2 h"));
     }
 
     fn playing(list: &[(&str, &[&str])]) -> Option<String> {

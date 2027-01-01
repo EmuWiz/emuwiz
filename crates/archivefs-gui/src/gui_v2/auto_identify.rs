@@ -57,9 +57,24 @@ pub(super) const GAMING_LOOK: Duration = Duration::from_secs(5);
 
 pub(super) const ANYWAY: &str = "Identify now anyway";
 
-/// The switch for a game EmuWiz cannot see, off and on.
+/// The switch for a game EmuWiz cannot see, in the header of every page.
 pub(super) const GAMING_MODE_ON: &str = "Gaming mode";
-pub(super) const GAMING_MODE_OFF: &str = "End gaming mode";
+pub(super) const GAMING_MODE_OFF: &str = "End";
+
+/// How long gaming mode can be switched on for.
+pub(super) fn gaming_mode_choices() -> [(
+    &'static str,
+    archivefs_core::dat::gaming_guard::GamingModeFor,
+); 4] {
+    use archivefs_core::dat::gaming_guard::GamingModeFor::{Time, UntilSwitchedOff};
+    let hours = |hours: u64| Time(Duration::from_secs(hours * 3600));
+    [
+        ("1 hour", hours(1)),
+        ("2 hours", hours(2)),
+        ("4 hours", hours(4)),
+        ("Until I switch it off", UntilSwitchedOff),
+    ]
+}
 
 pub(super) const REMOTE_TOGGLE: &str =
     "Identify games on archive-mounted and network storage automatically in the background";
@@ -795,11 +810,12 @@ impl State {
 
     /// The gaming mode switch. Shown at once; the small file that other
     /// programs (and the next look) read is written off this thread.
-    pub(super) fn set_gaming_mode(&mut self, on: bool, now: Instant) {
-        use archivefs_core::dat::gaming_guard::{
-            GAMING_MODE_DEFAULT, gaming_mode_words, set_gaming_mode,
-        };
-        let long = on.then_some(GAMING_MODE_DEFAULT);
+    pub(super) fn set_gaming_mode(
+        &mut self,
+        long: Option<archivefs_core::dat::gaming_guard::GamingModeFor>,
+        now: Instant,
+    ) {
+        use archivefs_core::dat::gaming_guard::{gaming_mode_words, set_gaming_mode};
         self.note_gaming(long.map(gaming_mode_words));
         // The next look reads the file; not before it is written.
         self.gaming_checked = Some(now);
@@ -818,6 +834,60 @@ impl State {
                 log::warn!("gaming mode could not be switched: {why}");
             }
         });
+    }
+
+    /// The gaming mode control for the header of every page. Off: one
+    /// button that asks for how long. On: what is on, how much longer, what
+    /// waits meanwhile, and the way to end it.
+    pub(super) fn gaming_mode_control(&mut self, ui: &mut egui::Ui, now: Instant) {
+        use archivefs_core::dat::gaming_guard::{NOT_PAUSED, PAUSED_WORK};
+        let meanwhile = format!("Waiting meanwhile: {PAUSED_WORK}.\nAs usual: {NOT_PAUSED}.");
+        if self.in_gaming_mode() {
+            // Right to left in the header: the button first, then what is on.
+            if ui
+                .button(GAMING_MODE_OFF)
+                .on_hover_text("Ends gaming mode. Background work goes on where it stopped.")
+                .clicked()
+            {
+                self.set_gaming_mode(None, now);
+                return;
+            }
+            let on = self.gaming.as_deref().unwrap_or_default();
+            let left = on
+                .split_once("in ")
+                .map(|(_, time)| time.trim_end_matches(')'));
+            let text = match left {
+                Some(time) => format!("● Gaming mode on · {time} left"),
+                None => "● Gaming mode on".to_string(),
+            };
+            ui.label(
+                egui::RichText::new(text)
+                    .strong()
+                    .color(egui::Color32::from_rgb(0xf5, 0xc5, 0x42)),
+            )
+            .on_hover_text(format!("Heavy background work is paused.\n{meanwhile}"));
+        } else if let Some(game) = self.gaming.as_deref() {
+            // A game EmuWiz found by itself: say so, nothing to switch.
+            ui.weak("● Paused for your game").on_hover_text(format!(
+                "{game} is running, so heavy background work waits.\n{meanwhile}"
+            ));
+        } else {
+            ui.menu_button(GAMING_MODE_ON, |ui| {
+                ui.label("Pause heavy background work for:");
+                for (label, long) in gaming_mode_choices() {
+                    if ui.button(label).clicked() {
+                        self.set_gaming_mode(Some(long), now);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                ui.weak(meanwhile.as_str());
+            })
+            .response
+            .on_hover_text(
+                "For a game EmuWiz cannot see by itself, such as one on another computer that uses these drives.",
+            );
+        }
     }
 
     /// "Identify now anyway": goes on beside the game that is running now.
@@ -1481,24 +1551,6 @@ impl State {
                 {
                     self.identify_anyway(now);
                 }
-            }
-            if self.in_gaming_mode() {
-                if ui
-                    .small_button(GAMING_MODE_OFF)
-                    .on_hover_text("Background work goes on where it stopped.")
-                    .clicked()
-                {
-                    self.set_gaming_mode(false, now);
-                }
-            } else if self.gaming.is_none()
-                && ui
-                    .small_button(GAMING_MODE_ON)
-                    .on_hover_text(
-                        "For a game EmuWiz cannot see, such as one on another computer that uses these drives. Identification and other heavy background work wait for 4 hours or until you end it, then go on where they stopped.",
-                    )
-                    .clicked()
-            {
-                self.set_gaming_mode(true, now);
             }
             ui.weak(self.status_line());
         });

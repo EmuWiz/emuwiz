@@ -1521,7 +1521,8 @@ fn gaming_mode_holds_identification_like_a_game_until_it_is_switched_off() {
     let later = now + FIRST_DELAY + Duration::from_secs(1);
     assert!(!state.in_gaming_mode());
 
-    state.set_gaming_mode(true, later);
+    let four_hours = gaming_mode_choices()[2].1;
+    state.set_gaming_mode(Some(four_hours), later);
     assert!(state.in_gaming_mode());
     assert!(!state.free_of_games(), "the catalogue update waits too");
     let playing = Frame {
@@ -1541,8 +1542,20 @@ fn gaming_mode_holds_identification_like_a_game_until_it_is_switched_off() {
     state.identify_anyway(later);
     assert!(!state.tick(later, playing), "not beside gaming mode");
 
-    state.set_gaming_mode(false, later);
+    state.set_gaming_mode(None, later);
     assert!(!state.in_gaming_mode());
+    // With no end, when that is what was chosen.
+    let until_off = gaming_mode_choices()[3];
+    assert_eq!(until_off.0, "Until I switch it off");
+    state.set_gaming_mode(Some(until_off.1), later);
+    assert!(
+        state
+            .status_line()
+            .contains("it stays on until you switch it off"),
+        "{}",
+        state.status_line()
+    );
+    state.set_gaming_mode(None, later);
     assert!(state.free_of_games());
     assert!(state.tick(later, ready()), "carries on by itself");
 }

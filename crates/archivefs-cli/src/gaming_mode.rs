@@ -9,7 +9,8 @@
 //! It writes one small file in EmuWiz's data folder and nothing else: no
 //! library, no game, no save, no emulator setting.
 use archivefs_core::dat::gaming_guard::{
-    GAMING_MODE_DEFAULT, GAMING_MODE_LONGEST, gaming_mode_left, gaming_mode_words, set_gaming_mode,
+    GAMING_MODE_DEFAULT, GAMING_MODE_LONGEST, GamingModeFor, NOT_PAUSED, PAUSED_WORK,
+    gaming_mode_left, gaming_mode_words, set_gaming_mode,
 };
 use std::time::{Duration, SystemTime};
 
@@ -17,13 +18,14 @@ pub const HELP: &str =
     "  gaming-mode [status]       Say whether gaming mode is on and when it ends. Changes nothing.
   gaming-mode on [--hours N] Pause identification and other heavy background work as for a running
                              game, for N hours (default 4, at most 12). It ends by itself.
+  gaming-mode on --until-off The same, with no end: it stays on until it is switched off.
   gaming-mode off            End it now. The work goes on where it stopped.";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Request {
     Help,
     Status,
-    On(Duration),
+    On(GamingModeFor),
     Off,
 }
 
@@ -33,13 +35,14 @@ fn parse(args: &[String]) -> Result<Request, String> {
         [] | ["status"] => Ok(Request::Status),
         ["help"] | ["--help"] | ["-h"] => Ok(Request::Help),
         ["off"] => Ok(Request::Off),
-        ["on"] => Ok(Request::On(GAMING_MODE_DEFAULT)),
+        ["on"] => Ok(Request::On(GamingModeFor::Time(GAMING_MODE_DEFAULT))),
+        ["on", "--until-off"] => Ok(Request::On(GamingModeFor::UntilSwitchedOff)),
         ["on", "--hours", hours] => {
             let longest = GAMING_MODE_LONGEST.as_secs() / 3600;
             match hours.parse::<u64>() {
-                Ok(hours) if (1..=longest).contains(&hours) => {
-                    Ok(Request::On(Duration::from_secs(hours * 3600)))
-                }
+                Ok(hours) if (1..=longest).contains(&hours) => Ok(Request::On(
+                    GamingModeFor::Time(Duration::from_secs(hours * 3600)),
+                )),
                 _ => Err(format!("--hours takes a whole number from 1 to {longest}")),
             }
         }
@@ -47,9 +50,12 @@ fn parse(args: &[String]) -> Result<Request, String> {
     }
 }
 
-fn status(left: Option<Duration>) -> String {
+fn status(left: Option<GamingModeFor>) -> String {
     match left {
-        Some(left) => format!("On: {}. Background work waits.", gaming_mode_words(left)),
+        Some(left) => format!(
+            "On: {}.\nWaiting: {PAUSED_WORK}.\nAs usual: {NOT_PAUSED}.",
+            gaming_mode_words(left)
+        ),
         None => "Off. Background work waits only for games EmuWiz finds by itself.".to_string(),
     }
 }
@@ -92,10 +98,17 @@ mod tests {
         assert_eq!(asked(&["status"]), Ok(Request::Status));
         assert_eq!(asked(&["--help"]), Ok(Request::Help));
         assert_eq!(asked(&["off"]), Ok(Request::Off));
-        assert_eq!(asked(&["on"]), Ok(Request::On(GAMING_MODE_DEFAULT)));
+        assert_eq!(
+            asked(&["on"]),
+            Ok(Request::On(GamingModeFor::Time(GAMING_MODE_DEFAULT)))
+        );
         assert_eq!(
             asked(&["on", "--hours", "2"]),
-            Ok(Request::On(Duration::from_secs(7200)))
+            Ok(Request::On(GamingModeFor::Time(Duration::from_secs(7200))))
+        );
+        assert_eq!(
+            asked(&["on", "--until-off"]),
+            Ok(Request::On(GamingModeFor::UntilSwitchedOff))
         );
         for wrong in [
             &["on", "--hours", "0"][..],
@@ -106,10 +119,14 @@ mod tests {
         ] {
             assert!(asked(wrong).is_err(), "{wrong:?}");
         }
+        let on = status(Some(GamingModeFor::Time(Duration::from_secs(3 * 3600))));
         assert!(
-            status(Some(Duration::from_secs(3 * 3600))).starts_with(
-                "On: gaming mode is on (you switched it on; it ends by itself in 3 h)"
-            )
+            on.starts_with("On: gaming mode is on (you switched it on; it ends by itself in 3 h)"),
+            "{on}"
+        );
+        assert!(
+            on.contains("As usual: browsing, starting games, cheats, saves"),
+            "{on}"
         );
         assert!(status(None).starts_with("Off."));
     }
