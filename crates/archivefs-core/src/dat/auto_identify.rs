@@ -492,6 +492,7 @@ pub fn run_background_pass_reusing(
         .copied()
         .collect();
     order_by_yield(&mut all.first.plan, &yields, &checked_before);
+    give_every_system_a_share(&mut all.first.plan, &checked_before, limits.games_per_pass);
     log::info!(
         "pass: systems in order of expected names per GB read: {}",
         all.first
@@ -642,6 +643,73 @@ pub fn order_by_yield(
             .then_with(|| first.source_id.cmp(&second.source_id))
     });
     plan.groups = scored.into_iter().map(|(_, group)| group).collect();
+}
+
+/// The most one postponed system reads as its share of a pass.
+const SHARE_BYTES: u64 = 2 << 30;
+
+/// Gives every system a pass of `limit` games would not reach a bounded
+/// share of it, so that a system with large files (discs) or a low rate is
+/// never put off for as long as cheaper systems have games left: a few of
+/// its smallest games never checked, at most [`SHARE_BYTES`] but always one,
+/// read after the first fifth of the pass. The shares together are at most a
+/// fifth of the pass. Call it on a plan [`order_by_yield`] ordered; nothing
+/// is added or left out.
+pub fn give_every_system_a_share(
+    plan: &mut ReauditPlan,
+    checked_before: &std::collections::BTreeSet<i64>,
+    limit: usize,
+) {
+    let never_checked = |group: &super::reaudit::ReauditGroup| {
+        group
+            .items
+            .first()
+            .is_some_and(|item| !checked_before.contains(&item.archive_id))
+    };
+    // Where the shares go, and which systems the pass reaches by itself.
+    let (mut games, mut after) = (0, plan.groups.len());
+    let mut reached = std::collections::BTreeSet::new();
+    let mut postponed = Vec::new();
+    for (index, group) in plan.groups.iter().enumerate() {
+        if games < limit {
+            reached.insert(group.platform.clone());
+        } else if never_checked(group)
+            && !reached.contains(&group.platform)
+            && !postponed
+                .iter()
+                .any(|(_, system)| *system == group.platform)
+        {
+            postponed.push((index, group.platform.clone()));
+        }
+        games += group.items.len();
+        if after == plan.groups.len() && games >= limit / 5 {
+            after = index + 1;
+        }
+    }
+    if postponed.is_empty() {
+        return;
+    }
+    let each = (limit / 5 / postponed.len()).max(1);
+    let mut shares = Vec::new();
+    for (index, _) in &postponed {
+        let group = &mut plan.groups[*index];
+        let mut bytes = 0u64;
+        let mut take = 0;
+        for item in &group.items {
+            bytes = bytes.saturating_add(item.size_bytes.unwrap_or(1 << 30));
+            if take == each || (take > 0 && bytes > SHARE_BYTES) {
+                break;
+            }
+            take += 1;
+        }
+        let rest = group.items.split_off(take);
+        shares.push(super::reaudit::ReauditGroup {
+            items: std::mem::replace(&mut group.items, rest),
+            ..group.clone()
+        });
+    }
+    plan.groups.splice(after..after, shares);
+    plan.groups.retain(|group| !group.items.is_empty());
 }
 
 /// One line for how a pass ended: why it stopped, what it read and
@@ -1122,6 +1190,55 @@ mod order_by_yield_tests {
         let mut none = plan();
         order_by_yield(&mut none, &yields, &Default::default());
         assert_eq!(order(&none).last(), Some(&"GBA"));
+    }
+
+    /// r15 (owner: "Prevent larger disc-based systems from being
+    /// indefinitely postponed"): a system a pass would not reach gets a
+    /// bounded share of it, early in the pass; the cheap systems still come
+    /// first and nothing is left out.
+    #[test]
+    fn a_system_the_pass_would_not_reach_gets_a_bounded_share_of_it() {
+        const GB: u64 = 1 << 30;
+        let mut plan = ReauditPlan {
+            groups: vec![
+                group("NES", &[40_000; 30]),
+                group("GBA", &[4_000_000; 30]),
+                group("GameCube", &[GB, GB, GB, GB]),
+                group("PS2", &[4 * GB, 4 * GB]),
+            ],
+            blocked: Vec::new(),
+            current: 0,
+            saved_rows: 0,
+        };
+        // A pass of 40 games: NES and ten GBA games, no disc system.
+        give_every_system_a_share(&mut plan, &Default::default(), 40);
+        let shape: Vec<(&str, usize)> = plan
+            .groups
+            .iter()
+            .map(|g| (g.platform.as_str(), g.items.len()))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("NES", 30),
+                // Two games fit in the share's bytes; one too large still goes.
+                ("GameCube", 2),
+                ("PS2", 1),
+                ("GBA", 30),
+                ("GameCube", 2),
+                ("PS2", 1)
+            ]
+        );
+        assert_eq!(plan.games(), 66, "nothing is left out");
+        // A pass that reaches every system changes nothing.
+        let mut all = ReauditPlan {
+            groups: vec![group("NES", &[40_000; 3]), group("GameCube", &[GB])],
+            blocked: Vec::new(),
+            current: 0,
+            saved_rows: 0,
+        };
+        give_every_system_a_share(&mut all, &Default::default(), 40);
+        assert_eq!(order(&all), ["NES", "GameCube"]);
     }
 
     /// r15 (owner: "Prioritise games that have never been checked above
