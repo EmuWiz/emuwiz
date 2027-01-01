@@ -966,6 +966,29 @@ impl Database {
             judged_at.elapsed().as_secs_f64(),
             judge_times::words()
         );
+        // Measurement only (CHRONOS r13): verified proofs kept or not at this start.
+        let all_judged: Vec<_> = all_judged.into_iter().collect();
+        {
+            let mut counts: std::collections::BTreeMap<(String, bool), usize> = Default::default();
+            for judged in all_judged.iter().flatten() {
+                *counts
+                    .entry((
+                        format!("{:?}", judged.status),
+                        judged.saved.carries_identity(),
+                    ))
+                    .or_default() += 1;
+            }
+            let words: Vec<String> = counts
+                .iter()
+                .map(|((status, proof), n)| {
+                    format!(
+                        "{status}{} {n}",
+                        if *proof { " (identity)" } else { " (no match)" }
+                    )
+                })
+                .collect();
+            log::info!("evidence statuses: {}", words.join(", "));
+        }
         for judged in all_judged {
             let JudgedRow {
                 archive_id,
