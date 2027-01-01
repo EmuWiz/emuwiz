@@ -330,12 +330,16 @@ fn quarantine_outcome(transaction: &RenameTransaction) -> Option<Outcome> {
         count(&|one| one.state == EntryState::RolledBack),
         count(&|one| removed_for_good(one).is_some()),
     );
-    (back + gone > 0).then_some(Outcome::Quarantine { still, back, gone })
+    let settled = transaction.state == TransactionState::Applied;
+    (gone > 0 || settled && back > 0).then_some(Outcome::Quarantine { still, back, gone })
 }
 
 fn outcome_of(transaction: &RenameTransaction, source: Source) -> Outcome {
     if source == Source::DuplicateQuarantine
-        && transaction.state == TransactionState::Applied
+        && matches!(
+            transaction.state,
+            TransactionState::Applied | TransactionState::RolledBack
+        )
         && let Some(outcome) = quarantine_outcome(transaction)
     {
         return outcome;

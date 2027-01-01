@@ -8,6 +8,7 @@ use archivefs_core::dat::rename_apply::{
     EntryState, ExactResumeState, RecoveryCleanupClassification, RecoveryResolution,
     RenameTransaction, TransactionState, exact_resume_state,
 };
+use archivefs_core::repair::quarantine_removal::removed_for_good;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,6 +94,7 @@ fn technically_invalid(transaction: &RenameTransaction) -> bool {
         && transaction
             .entries
             .iter()
+            .filter(|entry| removed_for_good(entry).is_none())
             .any(|entry| entry.state != EntryState::RolledBack)
 }
 

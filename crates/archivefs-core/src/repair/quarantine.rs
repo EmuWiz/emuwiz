@@ -78,7 +78,7 @@ use super::duplicate::{
 };
 use super::plan::detect_plan_conflicts;
 use super::proposal::{RepairAction, RepairProposal, RepairProposalId, SafetyState};
-use super::quarantine_removal::removed_for_good;
+use super::quarantine_removal::{removed_for_good, settle_cut_off};
 
 /// The quarantine directory's name directly beneath a trusted scan root.
 pub const QUARANTINE_DIRECTORY_NAME: &str = ".emuwiz-quarantine";
@@ -1166,6 +1166,7 @@ pub fn rollback_quarantine_entries(
         journal_dir,
         &transaction.transaction_id,
     )?;
+    settle_cut_off(transaction, journal_dir)?;
     let keep = transaction
         .entries
         .iter()

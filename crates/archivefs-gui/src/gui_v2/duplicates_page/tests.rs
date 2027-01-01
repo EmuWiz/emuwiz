@@ -1631,7 +1631,9 @@ fn a_file_removed_for_good_frees_space_and_the_rest_can_still_come_back() {
     let undone = duplicate_undo::undo(record, &Default::default(), 1);
     assert!(undone.outcome.is_ok(), "{:?}", undone.outcome);
     assert!(all[1].from.exists() && !all[0].from.exists());
-    assert!(quarantine_page::aside(&[undone.record]).is_empty());
+    let record = undone.record;
+    assert!(quarantine_page::aside(std::slice::from_ref(&record)).is_empty());
+    assert_eq!(quarantine_page::removed_so_far(&[record]).1, 1);
 }
 
 #[test]

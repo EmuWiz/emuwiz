@@ -1,5 +1,5 @@
 use super::*;
-use crate::dat::rename_apply::journal::read_journal;
+use crate::dat::rename_apply::{journal::read_journal, rollback_transaction, write_journal};
 use crate::repair::{
     KEPT_COPY_KEY, KeeperEvidence, apply_quarantine_transaction, build_quarantine_transaction,
     plan_duplicate_quarantine, rollback_quarantine_transaction,
@@ -110,6 +110,19 @@ fn only_the_named_file_goes_and_the_other_can_still_be_put_back() {
     assert_eq!(removed_for_good(&recorded.entries[0]), Some(outcome.freed));
     assert_eq!(removed_for_good(&recorded.entries[1]), None);
 
+    // What an older EmuWiz runs: the ordinary Undo, which knows no such mark.
+    let (older, home_older) = (
+        aside.dir.path().join("older"),
+        aside.receipt.entries[1].source_path.clone(),
+    );
+    std::fs::create_dir(&older).unwrap();
+    let mut as_older = recorded.clone();
+    as_older.entries[0].unknown.remove(REMOVED_KEY);
+    write_journal(&older, &as_older).unwrap();
+    let back = rollback_transaction(&mut as_older, &older, &AtomicBool::new(false)).unwrap();
+    assert!(back.result.failed().is_empty() && home_older.exists());
+    std::fs::rename(&home_older, &stays).unwrap();
+
     let home = aside.receipt.entries[1].source_path.clone();
     let journals = aside.journals();
     let undone = rollback_quarantine_transaction(
@@ -198,8 +211,18 @@ fn a_run_cut_off_between_record_and_removal_is_settled_from_the_disk() {
     journal.save(&mut aside.receipt).unwrap();
     drop(journal);
     std::fs::remove_file(&gone).unwrap();
-    aside.remove(&[]).unwrap();
+    // Undo settles it too, and the file that is still there goes back.
+    let home = aside.receipt.entries[1].source_path.clone();
+    let undone = rollback_quarantine_transaction(
+        &mut aside.receipt,
+        &journals,
+        &AtomicBool::new(false),
+        aside.dir.path(),
+    )
+    .unwrap();
+    assert!(undone.rollback.result.failed().is_empty());
+    assert!(home.exists() && !stays.exists());
     let recorded = aside.on_disk();
     assert_eq!(removed_for_good(&recorded.entries[0]), Some(12288));
-    assert!(!recorded.entries[1].unknown.contains_key(REMOVED_KEY) && stays.exists());
+    assert!(!recorded.entries[1].unknown.contains_key(REMOVED_KEY));
 }

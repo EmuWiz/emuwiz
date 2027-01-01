@@ -46,6 +46,9 @@ fn mark(entry: &mut TransactionEntry, freed: u64, done: bool) {
     let mut mark = serde_json::json!({ "freed": freed });
     if done {
         mark["removed_at"] = now_unix().into();
+        // Older versions do not know the mark. Every version's Undo passes
+        // over a `Skipped` entry, and so still puts the other files back.
+        entry.state = EntryState::Skipped;
     }
     entry.unknown.insert(REMOVED_KEY.to_owned(), mark);
 }
@@ -84,6 +87,23 @@ fn settle(transaction: &mut RenameTransaction) -> bool {
     changed
 }
 
+/// Settles what a cut-off removal left open, so that Undo is not held up by it.
+pub(super) fn settle_cut_off(
+    transaction: &mut RenameTransaction,
+    journal_dir: &Path,
+) -> Result<(), String> {
+    let open = |entry: &TransactionEntry| {
+        entry.unknown.contains_key(REMOVED_KEY) && removed_for_good(entry).is_none()
+    };
+    if transaction.entries.iter().any(open) {
+        let mut journal = VerifiedJournal::open(transaction, journal_dir)?;
+        if settle(transaction) {
+            journal.save(transaction)?;
+        }
+    }
+    Ok(())
+}
+
 /// Removes the files of this receipt lying at `only` for good.
 ///
 /// `Err` when the receipt itself could not be trusted or written: what was
@@ -99,6 +119,9 @@ pub fn remove_from_quarantine(
     let mut journal = VerifiedJournal::open(transaction, journal_dir)?;
     if settle(transaction) {
         journal.save(transaction)?;
+    }
+    if transaction.state == TransactionState::RolledBack {
+        return Ok(RemovalOutcome::default());
     }
     if transaction.state != TransactionState::Applied {
         return Err(
