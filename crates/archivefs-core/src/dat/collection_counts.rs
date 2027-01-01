@@ -95,6 +95,12 @@ pub struct Buckets {
     /// Of `needs_checking_again`: the last try did not finish, and the next
     /// one waits as in `tried_again_later`.
     pub checked_again_later: usize,
+    /// Of `needs_checking_again`: the game's file changed since it was
+    /// checked, so its content has to be verified again.
+    pub file_changed: usize,
+    /// Of `needs_checking_again`: the file is as it was and only a catalogue
+    /// changed since; it waits to be compared with the new one.
+    pub catalogues_changed: usize,
     /// No result yet; accessible, with a catalogue that can check it now.
     pub ready_to_check: usize,
     /// No result yet: the last try could not read the file. Tried again by
@@ -758,6 +764,19 @@ pub fn plain_unsettled_reason(raw: &str) -> String {
     }
 }
 
+/// Why an earlier result of a game no longer applies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecheckCause {
+    /// The file was rewritten or replaced since it was checked.
+    FileChanged,
+    /// The file is as it was; a catalogue of its system changed since.
+    CatalogueChanged,
+    /// Nothing shows a change, but the saved result cannot be confirmed
+    /// (no proof kept with it, storage that cannot show a change, or only
+    /// results that do not apply to this game).
+    NotConfirmed,
+}
+
 /// Where one current game stands: the single decision behind every count and
 /// every one-game answer. [place] adds it to the counts; [Placed::why] reads it
 /// as the one game's check. Nothing else decides this.
@@ -783,8 +802,9 @@ pub enum Placed {
     UnsettledNoExactEntry,
     /// Checked against the installed lists: none lists it.
     NoMatch,
-    /// An earlier result no longer applies; whether a retry is waiting.
-    NeedsCheckingAgain { later: bool },
+    /// An earlier result no longer applies, and why; whether a retry is
+    /// waiting.
+    NeedsCheckingAgain { later: bool, cause: RecheckCause },
     /// Checked and not settled, with the saved reason text.
     Unsettled(String),
     /// The last try did not finish; the next try waits.
@@ -796,6 +816,15 @@ pub enum Placed {
 }
 
 impl Placed {
+    /// Why the game needs checking again, when it does.
+    pub fn recheck_cause(&self) -> Option<RecheckCause> {
+        match self {
+            Self::NeedsCheckingAgain { cause, .. } => Some(*cause),
+            _ => None,
+        }
+    }
+
+
     /// The game's check as a window shows it; [None] for a verified game, an
     /// arcade set or a game nothing could place.
     pub fn why(&self) -> Option<CheckWhy> {
@@ -810,8 +839,8 @@ impl Placed {
             Self::UnsettledNoExactEntry => CheckWhy::Unsettled(REASON_NO_EXACT_ENTRY.to_string()),
             Self::NeedsChoice => CheckWhy::NeedsChoice,
             Self::FileMoved => CheckWhy::FileMoved,
-            Self::NeedsCheckingAgain { later: true } => CheckWhy::CheckedAgainLater,
-            Self::NeedsCheckingAgain { later: false } => CheckWhy::NeedsCheckingAgain,
+            Self::NeedsCheckingAgain { later: true, .. } => CheckWhy::CheckedAgainLater,
+            Self::NeedsCheckingAgain { later: false, .. } => CheckWhy::NeedsCheckingAgain,
             Self::TriedAgainLater => CheckWhy::TriedAgainLater,
             Self::Ready => CheckWhy::Ready,
             Self::Waiting(wait) => CheckWhy::Waiting(*wait),
@@ -886,7 +915,20 @@ fn placed(facts: &Facts<'_>) -> Placed {
             S::MissingProof | S::FileChanged | S::ContentUnconfirmed | S::CatalogueChanged
         )
     }) {
-        Placed::NeedsCheckingAgain { later: *later }
+        // A changed file says most: its content has to be read whatever the
+        // catalogues did.
+        let has = |status| rows.iter().any(|row| row.status == status);
+        let cause = if has(S::FileChanged) {
+            RecheckCause::FileChanged
+        } else if has(S::CatalogueChanged) {
+            RecheckCause::CatalogueChanged
+        } else {
+            RecheckCause::NotConfirmed
+        };
+        Placed::NeedsCheckingAgain {
+            later: *later,
+            cause,
+        }
     } else if rows.iter().any(|row| row.status == S::FileUnavailable) {
         Placed::Waiting(WaitingFor::FileAccess)
     } else if rows.iter().any(|row| row.status == S::CatalogueUnavailable) {
@@ -901,7 +943,10 @@ fn placed(facts: &Facts<'_>) -> Placed {
     } else if plan.checked_before_catalogues_changed.contains(&id) {
         // Checked, and only the catalogues changed since: it is checked
         // again, but it is never "not checked yet".
-        Placed::NeedsCheckingAgain { later: *later }
+        Placed::NeedsCheckingAgain {
+            later: *later,
+            cause: RecheckCause::CatalogueChanged,
+        }
     } else if ready.contains(&id) {
         Placed::Ready
     } else if let Some((_, wait)) = plan.waiting_games.get(&id) {
@@ -918,7 +963,10 @@ fn placed(facts: &Facts<'_>) -> Placed {
         })
     } else if !rows.is_empty() {
         // Only results that do not apply to this game: it needs its own.
-        Placed::NeedsCheckingAgain { later: false }
+        Placed::NeedsCheckingAgain {
+            later: false,
+            cause: RecheckCause::NotConfirmed,
+        }
     } else {
         Placed::Unplaced
     }
@@ -972,9 +1020,11 @@ pub(crate) fn add_placed(buckets: &mut Buckets, placed: Placed) {
                 .or_insert(0) += 1;
         }
         Placed::NoMatch => buckets.checked_no_match += 1,
-        Placed::NeedsCheckingAgain { later } => {
+        Placed::NeedsCheckingAgain { later, cause } => {
             buckets.needs_checking_again += 1;
             buckets.checked_again_later += usize::from(later);
+            buckets.file_changed += usize::from(cause == RecheckCause::FileChanged);
+            buckets.catalogues_changed += usize::from(cause == RecheckCause::CatalogueChanged);
         }
         Placed::Unsettled(text) => {
             buckets.checked_unsettled += 1;
@@ -1006,13 +1056,38 @@ mod placed_tests {
             Placed::Waiting(WaitingFor::NetworkStorage),
             Placed::UnsettledNoExactEntry,
             Placed::NoMatch,
-            Placed::NeedsCheckingAgain { later: false },
-            Placed::NeedsCheckingAgain { later: true },
+            Placed::NeedsCheckingAgain {
+                later: false,
+                cause: RecheckCause::FileChanged,
+            },
+            Placed::NeedsCheckingAgain {
+                later: true,
+                cause: RecheckCause::CatalogueChanged,
+            },
             Placed::Unsettled("the catalogues could not settle it".into()),
             Placed::TriedAgainLater,
             Placed::Ready,
             Placed::Unplaced,
         ]
+    }
+
+    /// A changed file and a changed catalogue are counted apart, both inside
+    /// "needs checking again": a page can say which a game waits for.
+    #[test]
+    fn a_changed_file_is_counted_apart_from_a_changed_catalogue() {
+        let mut counts = Buckets::default();
+        for (cause, later) in [
+            (RecheckCause::FileChanged, false),
+            (RecheckCause::CatalogueChanged, false),
+            (RecheckCause::CatalogueChanged, true),
+            (RecheckCause::NotConfirmed, false),
+        ] {
+            add_placed(&mut counts, Placed::NeedsCheckingAgain { later, cause });
+        }
+        assert_eq!(counts.needs_checking_again, 4);
+        assert_eq!(counts.file_changed, 1);
+        assert_eq!(counts.catalogues_changed, 2);
+        assert_eq!(counts.checked_again_later, 1);
     }
 
     /// The one-game check read from the counts and the state read directly
