@@ -2920,11 +2920,14 @@ mod first_matching {
             let reads = full_reads();
             assert_eq!(unpacked(&[51]), (1, 0, 1));
             assert_eq!(full_reads() - reads, 1, "one proof for all four lists");
-            assert_eq!(unpacked(&[52]), (2, 1, 0));
+            // The save takes the checksum the screen just read from inside
+            // the unchanged zip (its size, times and place are the same):
+            // not unpacked a second time.
+            assert_eq!(unpacked(&[52]), (1, 1, 0));
             // Every list judged the kept hashes for itself.
             let verified = |list: &str| (list.to_string(), "verified_single_match".to_string());
             assert_eq!(rows_of(&c, 52), vec![verified("c64-arcade")]);
-            assert_eq!(unpacked(&[53]), (3, 1, 0));
+            assert_eq!(unpacked(&[53]), (1, 1, 0));
             let mut both = rows_of(&c, 53);
             both.sort();
             assert_eq!(
@@ -4470,6 +4473,100 @@ mod first_matching {
                 )]
             );
             assert!(record(&conn).is_none());
+        }
+
+        /// The record itself, as a check writes it, carries the date of the
+        /// read: when a new list names the game, its result is saved from
+        /// that record with no read at all, dated with the first read. A
+        /// record from before that date was kept has none made up for it:
+        /// the game is read once, and that read saves the date.
+        #[test]
+        fn a_new_list_names_a_game_listed_in_none_without_reading_it_again() {
+            use crate::dat::rename_apply::identity::full_reads;
+            use crate::dat::sources::archive_reads::let_files_settle;
+            use crate::identity_source::hashing::FILESYSTEM_TYPE;
+            const EXT4: u32 = 0xef53;
+            for dated in [true, false] {
+                FILESYSTEM_TYPE.set(Some(EXT4));
+                let mut c = c64_checked_against_one_list();
+                add_list(
+                    &mut c,
+                    "c64-arcade",
+                    "Arcade",
+                    ("Arcade Only", tape("Arcade Only")),
+                );
+                // A read that may stand in later is one made when the file's
+                // times were settled: written again here, so the checksum
+                // kept from the first check is not used, and read after a wait.
+                std::fs::write(c.f.root.join("unlisted.tap"), tape("Nobody lists me")).unwrap();
+                let_files_settle();
+                let conn = rusqlite::Connection::open(&c.f.db).unwrap();
+                conn.execute_batch(
+                    "DELETE FROM library_dat_identities WHERE archive_id = 5; \
+                     DELETE FROM dat_catalogue_set_no_matches WHERE archive_id = 5;",
+                )
+                .unwrap();
+                c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+                let first_read: String = conn
+                    .query_row(
+                        "SELECT json_extract(CAST(facts_json AS TEXT), '$.audited_at') \
+                         FROM dat_catalogue_set_no_matches WHERE archive_id = 5",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .expect("listed in none of the two lists");
+                assert!(
+                    crate::attention::receipt_utc_seconds(&first_read).is_some(),
+                    "the record says when the file was read: {first_read}"
+                );
+                // Only the record is left to say anything about the game.
+                conn.execute(
+                    "DELETE FROM library_dat_identities WHERE archive_id = 5",
+                    [],
+                )
+                .unwrap();
+                if !dated {
+                    // As every such record was written before r15.
+                    conn.execute(
+                        "UPDATE dat_catalogue_set_no_matches SET facts_json = \
+                         json_set(CAST(facts_json AS TEXT), '$.audited_at', 'preview') \
+                         WHERE archive_id = 5",
+                        [],
+                    )
+                    .unwrap();
+                }
+                let_files_settle();
+                add_list(
+                    &mut c,
+                    "c64-new-pack",
+                    "Puzzle",
+                    ("Nobody Lists Me", tape("Nobody lists me")),
+                );
+                let reads = full_reads();
+                c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+                let read_now = full_reads() - reads;
+                let (state, read, marked): (String, String, Option<String>) = conn
+                    .query_row(
+                        "SELECT verification_state, audited_at, \
+                                json_extract(CAST(facts_json AS TEXT), '$.saved_without_read_at') \
+                         FROM library_dat_identities \
+                         WHERE archive_id = 5 AND dat_source_id = 'c64-new-pack'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .unwrap();
+                FILESYSTEM_TYPE.set(None);
+                assert_eq!(state, "verified_single_match", "dated: {dated}");
+                if dated {
+                    assert_eq!(read_now, 0, "nothing read");
+                    assert_eq!(read, first_read, "the date of the first read is kept");
+                    assert!(marked.is_some(), "marked as saved without a read");
+                } else {
+                    assert_eq!(read_now, 1, "read once, no date made up");
+                    assert_eq!(marked, None, "an ordinary fresh result");
+                    assert!(read > first_read, "{read} after {first_read}");
+                }
+            }
         }
 
         #[test]

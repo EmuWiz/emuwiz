@@ -1828,8 +1828,33 @@ impl VerificationPreview {
         });
         outcome.dat_path = self.catalogue_path.to_string_lossy().into_owned();
         self.validate_inputs(cancel)?;
-        let projection = project_dat_audit_for_library_identity(&outcome, "preview")
-            .map_err(|e| e.to_string())?;
+        let mut projection = project_dat_audit_for_library_identity(
+            &outcome,
+            crate::dat::saved_checksum::NO_READ_DATE,
+        )
+        .map_err(|e| e.to_string())?;
+        // What a screen keeps about a game (a "listed in none" record) says
+        // when EmuWiz read the file, so that its checksum can stand in for a
+        // read later ([`crate::dat::saved_checksum`]). Only a date this run
+        // or an earlier read recorded; where there is none it stays undated.
+        for item in &mut projection.items {
+            let read = outcome
+                .cache
+                .reused_reads
+                .get(&item.local_path)
+                .cloned()
+                .or_else(|| {
+                    outcome
+                        .cache
+                        .read_dates
+                        .get(&item.local_path)
+                        .cloned()
+                        .flatten()
+                });
+            if let Some(read) = read {
+                item.identity.audited_at = read;
+            }
+        }
         let mut totals = VerificationTotals {
             catalogue: format!(
                 "{} · version {}",

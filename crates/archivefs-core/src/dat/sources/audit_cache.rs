@@ -39,6 +39,12 @@ pub struct AuditCacheMetrics {
     /// read (only a cache [`AuditCacheConfig::ForSaving`] notes them).
     #[serde(skip)]
     pub reused_reads: BTreeMap<String, String>,
+    /// When EmuWiz read each file whose checksum this run used or made:
+    /// the date kept with a reused checksum, now for one read in this run,
+    /// `None` where a checksum was reused that was kept without its date.
+    /// Never a date taken from anything else.
+    #[serde(skip)]
+    pub read_dates: BTreeMap<String, Option<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -311,6 +317,9 @@ impl AuditHashCache {
                 .insert(path.to_string_lossy().into_owned(), read_at);
         }
         entry.last_used_unix_seconds = now_unix_seconds();
+        self.metrics
+            .read_dates
+            .insert(path.to_string_lossy().into_owned(), entry.read_at.clone());
         self.metrics.cache_hits += 1;
         Some(CachedHashes {
             size_bytes: entry.fingerprint.size_bytes,
@@ -349,6 +358,9 @@ impl AuditHashCache {
         sha1: String,
         read_at: Option<String>,
     ) {
+        self.metrics
+            .read_dates
+            .insert(path.to_string_lossy().into_owned(), read_at.clone());
         let Some(fingerprint) = FileFingerprint::observe(path) else {
             return;
         };

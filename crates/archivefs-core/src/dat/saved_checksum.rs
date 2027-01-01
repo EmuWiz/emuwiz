@@ -38,6 +38,10 @@ pub fn storage_vouches_for(path: &Path) -> bool {
     crate::identity_source::hashing::storage_shows_every_change(path)
 }
 
+/// What stands where a date of reading would, in a record a screen kept
+/// before it saved that date (every "listed in none" record before r15).
+pub const NO_READ_DATE: &str = "preview";
+
 /// Why a game is read although a result was saved for it before.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReadReason {
@@ -51,6 +55,9 @@ pub enum ReadReason {
     FileChanged,
     /// Saved before EmuWiz kept what the storage said about the file.
     OlderRecord,
+    /// Saved without the date the file was read. No date is made up for it:
+    /// the one read now saves it.
+    NoReadDate,
 }
 
 impl ReadReason {
@@ -65,6 +72,9 @@ impl ReadReason {
             Self::FileChanged => "the file changed since it was last read",
             Self::OlderRecord => {
                 "its result was saved by an older version, without what is needed to recognise the file"
+            }
+            Self::NoReadDate => {
+                "its earlier result was saved without the date it was read; this read saves it"
             }
         }
     }
@@ -93,6 +103,9 @@ pub fn reason_to_read(path: &Path, saved: &PersistedLibraryDatIdentity) -> Optio
     };
     if file.path != path || hashes.size_bytes != Some(file.size_bytes) || !file.still_current() {
         return Some(ReadReason::FileChanged);
+    }
+    if crate::attention::receipt_utc_seconds(&saved.audited_at).is_none() {
+        return Some(ReadReason::NoReadDate);
     }
     None
 }
