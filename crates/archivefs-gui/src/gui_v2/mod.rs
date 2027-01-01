@@ -4357,7 +4357,16 @@ impl App {
                                     mame_reconstructions,
                                     evidence,
                                     interrupted_renames,
+                                    cut_off,
                                 } => {
+                                    if let Some(message) = cut_off {
+                                        self.repair_result = Some(message.clone());
+                                        self.notice = Some(Notice {
+                                            message,
+                                            done: true,
+                                            technical: String::new(),
+                                        });
+                                    }
                                     self.interrupted_renames_read(interrupted_renames);
                                     self.history_view.built_for = None;
                                     self.repair_history_read = true;

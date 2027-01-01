@@ -190,6 +190,8 @@ mod collection_records;
 mod disc_order_tests;
 pub use collection_records::{CollectionRecordRow, CollectionSourceFolder};
 pub(crate) mod combine_records;
+mod compared_files;
+pub use compared_files::ComparedFiles;
 mod duplicate_files_reads;
 mod folder_cleanup_reads;
 pub use duplicate_files_reads::{

@@ -809,6 +809,8 @@ pub(super) enum Payload {
         evidence: Vec<archivefs_core::dat::rename_apply::seal::JournalEvidence>,
         /// Renames EmuWiz ended in the middle of, read with History.
         interrupted_renames: Vec<super::organise::InterruptedRename>,
+        /// What a deletion cut off in the middle came to, in words.
+        cut_off: Option<String>,
     },
     /// The rename history could not be read at all (its folder unknown).
     RepairHistoryFailed(String),
@@ -1958,11 +1960,19 @@ pub(super) fn execute(
             let mut reporter = archivefs_core::job_progress::ProgressReporter::new(&mut send);
             // Configured game folders say what may be read, never which copy is
             // better: no folder here is a preferred "trusted root".
-            let report = archivefs_core::repair::scan_exact_duplicates_reporting(
+            let mut kept = default_database_path()
+                .and_then(|path| archivefs_core::ComparedFiles::load(&path))
+                .map_err(|error| log::debug!("the comparison is not kept: {error}"))
+                .ok();
+            let mut nothing = ();
+            let memory: &mut dyn archivefs_core::repair::ChecksumMemory = match &mut kept {
+                Some(kept) => kept,
+                None => &mut nothing,
+            };
+            let report = archivefs_core::repair::scan_exact_duplicates_remembering(
                 &candidates,
                 &trusted,
-                &[],
-                &std::collections::BTreeSet::new(),
+                memory,
                 Some(&cancel),
                 &mut reporter,
             )
@@ -2099,7 +2109,20 @@ pub(super) fn execute(
                 Ok(journal_dir) => {
                     let legacy_dirs =
                         archivefs_core::dat::rename_apply::seal::recognised_legacy_dirs();
-                    Ok(load_repair_history(&journal_dir, &legacy_dirs))
+                    let mut read = load_repair_history(&journal_dir, &legacy_dirs);
+                    // At the first look only: nothing is being deleted yet.
+                    static SETTLED: std::sync::Once = std::sync::Once::new();
+                    if let Payload::RepairHistory {
+                        duplicates,
+                        cut_off,
+                        ..
+                    } = &mut read
+                    {
+                        SETTLED.call_once(|| {
+                            *cut_off = super::quarantine_page::settle_cut_off_deletions(duplicates);
+                        });
+                    }
+                    Ok(read)
                 }
                 Err(error) => Ok(Payload::RepairHistoryFailed(error.to_string())),
             }
@@ -3705,5 +3728,6 @@ pub(super) fn load_repair_history(journal_dir: &Path, legacy_dirs: &[PathBuf]) -
         mame_reconstructions,
         evidence,
         interrupted_renames,
+        cut_off: None,
     }
 }

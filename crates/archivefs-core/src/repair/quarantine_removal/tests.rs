@@ -226,3 +226,26 @@ fn a_run_cut_off_between_record_and_removal_is_settled_from_the_disk() {
     assert_eq!(removed_for_good(&recorded.entries[0]), Some(12288));
     assert!(!recorded.entries[1].unknown.contains_key(REMOVED_KEY));
 }
+
+#[test]
+fn a_cut_off_run_is_settled_and_counted_once() {
+    let mut aside = Aside::new();
+    let gone = aside.at(0);
+    let journals = aside.journals();
+    assert_eq!(settle_cut_off(&mut aside.receipt, &journals), Ok(None));
+    let mut journal = VerifiedJournal::open(&mut aside.receipt, &journals).unwrap();
+    for entry in &mut aside.receipt.entries {
+        mark(entry, 12288, false);
+    }
+    journal.save(&mut aside.receipt).unwrap();
+    drop(journal);
+    std::fs::remove_file(&gone).unwrap();
+    assert_eq!(
+        settle_cut_off(&mut aside.receipt, &journals),
+        Ok(Some((1, 1)))
+    );
+    let recorded = aside.on_disk();
+    assert_eq!(removed_for_good(&recorded.entries[0]), Some(12288));
+    assert!(!recorded.entries[1].unknown.contains_key(REMOVED_KEY));
+    assert_eq!(settle_cut_off(&mut aside.receipt, &journals), Ok(None));
+}
