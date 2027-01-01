@@ -267,17 +267,19 @@ fn button(ui: &mut egui::Ui, state: &RuleState, line: &Line, busy: bool) -> Opti
                 .clicked()
                 .then(|| WhyAction::Route(RouteAction::Open(platform.clone()))),
         },
-        // Checked without a result: Check Again is always offered (owner
-        // 2026-12-28), and a catalogue added since makes it worth it.
+        // Checked against the current lists, with an answer: another check
+        // would say the same, so none is offered (owner 2027-01-01). Another
+        // list can change it, and the games are checked again by themselves
+        // when their lists change.
         Cause::KindNotListed | Cause::NotInLists | Cause::Unsettled => {
-            let again = if line.games == 1 {
-                "Check this game again".to_owned()
-            } else {
-                format!("Check these {} games again", line.games)
-            };
-            let mut asked = page_kit::secondary_button(ui, &again)
+            ui.label(
+                egui::RichText::new(super::ALREADY_CHECKED)
+                    .size(page_kit::SMALL)
+                    .color(crate::ui::theme::blue::SECONDARY_TEXT),
+            );
+            let mut asked = page_kit::secondary_button(ui, "Open DAT Catalogues")
                 .clicked()
-                .then(|| WhyAction::Check(line.paths.clone()));
+                .then(|| WhyAction::Route(RouteAction::Open(platform.clone())));
             // No exact check is possible for this kind of file: the names they
             // have can still be tidied, labelled as title only.
             if matches!(line.cause, Cause::KindNotListed | Cause::NotInLists)
@@ -360,6 +362,77 @@ mod tests {
         state
     }
 
+    /// A game that was checked and is in no list is counted apart from one
+    /// still waiting for its check, in the line, the review list and the
+    /// pills alike; neither is a decision for the person.
+    #[test]
+    fn a_checked_game_with_no_match_is_never_counted_as_not_checked_yet() {
+        use super::super::{NotReady, not_ready};
+        let state = page();
+        let of = |path: &str| {
+            let row = state
+                .rows
+                .iter()
+                .find(|row| row.source == std::path::Path::new(path))
+                .expect("row");
+            not_ready(&state, row)
+        };
+        assert_eq!(of("/g/n.nes"), Some(NotReady::CheckedNoMatch));
+        assert_eq!(of("/g/new1.chd"), Some(NotReady::AwaitingFirstCheck));
+        assert_eq!(of("/g/none1.chd"), Some(NotReady::NoSuitableCatalogue));
+        assert_eq!(of("/g/extra.chd"), Some(NotReady::NoSuitableCatalogue));
+        assert_eq!(of("/g/kind.chd"), Some(NotReady::NoSuitableCatalogue));
+        let count = |group| {
+            state
+                .rows
+                .iter()
+                .filter(|row| not_ready(&state, row) == Some(group))
+                .count()
+        };
+        assert_eq!(count(NotReady::CheckedNoMatch), 1);
+        assert_eq!(count(NotReady::NeedsDecision), 0);
+        // Saved checks say the same without this window's check: in no list
+        // or not settled is a no-match, lists that disagree are a decision.
+        let mut saved = row("/g/saved.nes");
+        saved.preview = Err(
+            archivefs_core::dat::rom_organisation::name_sources::checked_not_listed("2026-12-26"),
+        );
+        assert_eq!(not_ready(&state, &saved), Some(NotReady::CheckedNoMatch));
+        saved.preview = Err(
+            archivefs_core::dat::rom_organisation::name_sources::checked_no_answer("2026-12-26"),
+        );
+        assert_eq!(not_ready(&state, &saved), Some(NotReady::CheckedNoMatch));
+        saved.preview = Err(
+            archivefs_core::dat::rom_organisation::name_sources::checked_needs_choice("2026-12-26"),
+        );
+        assert_eq!(not_ready(&state, &saved), Some(NotReady::NeedsDecision));
+        // A file that changed since its check is neither.
+        let mut changed = page();
+        changed.check_games.set_outcome(
+            "/g/n.nes".into(),
+            GameOutcome::Outdated("the file changed".into()),
+        );
+        let outdated = changed
+            .rows
+            .iter()
+            .find(|row| row.source.ends_with("n.nes"));
+        assert_eq!(
+            not_ready(&changed, outdated.expect("row")),
+            Some(NotReady::VerificationRequired)
+        );
+        assert_eq!(
+            NotReady::CheckedNoMatch.label(),
+            "Checked, no catalogue match"
+        );
+        // A game on read-only storage cannot be renamed here: never a decision.
+        let mut read_only = row("/g/ro.nes");
+        read_only.preview = Err(super::super::titles::READ_ONLY_SOURCE.into());
+        assert_eq!(
+            not_ready(&state, &read_only),
+            Some(NotReady::CannotRenameHere)
+        );
+    }
+
     #[test]
     fn each_system_and_cause_is_one_line_with_its_count() {
         let lines = lines(&page());
@@ -415,8 +488,10 @@ mod tests {
         );
     }
 
+    /// Check Again takes the games a check can still help, never one already
+    /// settled against the current lists.
     #[test]
-    fn check_again_takes_the_games_shown_also_one_a_check_could_not_settle() {
+    fn check_again_leaves_out_games_settled_against_the_current_lists() {
         let mut state = page();
         state.rows.retain(|row| !state.gone.contains(&row.source));
         let mut unsettled = row("/g/unsettled.chd");
@@ -429,21 +504,18 @@ mod tests {
             .platforms
             .insert(PathBuf::from("/g/unsettled.chd"), PCE_CD.into());
         let again = super::super::check_again_paths(&state);
-        assert!(
-            again.contains(&PathBuf::from("/g/unsettled.chd")),
-            "{again:?}"
-        );
         assert!(again.contains(&PathBuf::from("/g/new1.chd")));
+        for settled in ["/g/unsettled.chd", "/g/kind.chd", "/g/n.nes"] {
+            assert!(!again.contains(&PathBuf::from(settled)), "{settled}");
+        }
         assert!(
             !again.contains(&PathBuf::from("/g/left.chd")),
             "left out stays out"
         );
-        assert_eq!(again.len(), 8, "{again:?}");
+        assert_eq!(again.len(), 5, "{again:?}");
         state.system = "NES".into();
-        assert_eq!(
-            super::super::check_again_paths(&state),
-            [PathBuf::from("/g/n.nes")]
-        );
+        assert!(super::super::check_again_paths(&state).is_empty());
+        assert!(super::super::ALREADY_CHECKED.contains("add or update a list"));
     }
 
     #[test]

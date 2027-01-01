@@ -934,10 +934,32 @@ fn second_copy_destination(row: &RuleRow) -> Option<(std::path::PathBuf, String)
     (dest != row.source).then_some((dest, file))
 }
 
+/// A game already checked against the lists installed now, with a firm
+/// answer (in no list, lists disagree, or no list has this kind of file).
+/// Another check would say the same; another list can change it, and the
+/// game is offered again by itself once its lists change.
+pub(super) fn settled_against_current_lists(state: &RuleState, row: &RuleRow) -> bool {
+    use archivefs_core::dat::game_check::CheckState;
+    row.preview.is_err()
+        && matches!(
+            catalogue_route::state_of(state, row),
+            Some(
+                CheckState::AbsentFromCatalogues
+                    | CheckState::Inconclusive
+                    | CheckState::FormatNotSupported
+            )
+        )
+}
+
+/// What the page says where a check of settled games used to be offered.
+pub(super) const ALREADY_CHECKED: &str =
+    "Already checked against the current lists; add or update a list to try again.";
+
 /// The games shown (system and filter) that a check can still help: not
-/// ready, not left out, not title only (ScummVM, collections, 7z/RAR) and
-/// with a check state, so a stored "no catalogue could settle it" counts too.
-/// Missing files are never rows.
+/// ready, not left out, not title only (ScummVM, collections, 7z/RAR), with
+/// a check state, and not already settled against the current lists (owner
+/// 2027-01-01: no rechecks against unchanged catalogues). Missing files are
+/// never rows.
 pub(super) fn check_again_paths(state: &RuleState) -> Vec<std::path::PathBuf> {
     state
         .listed()
@@ -949,6 +971,7 @@ pub(super) fn check_again_paths(state: &RuleState) -> Vec<std::path::PathBuf> {
                 && !keeps_name(row)
                 && !state.excluded.contains(&row.source)
                 && catalogue_route::state_of(state, row).is_some()
+                && !settled_against_current_lists(state, row)
         })
         .map(|row| row.source.clone())
         .collect()
@@ -2107,7 +2130,7 @@ impl RuleState {
                     && match self.filter {
                         RowFilter::All => true,
                         RowFilter::Ready => row.preview.is_ok() && kept,
-                        RowFilter::Review => needs_decision(row),
+                        RowFilter::Review => needs_decision(self, row),
                         RowFilter::LeftOut => row.preview.is_ok() && !kept,
                         RowFilter::Catalogue => row.preview.is_ok() && from_catalogue(row),
                         RowFilter::Yours => row.preview.is_ok() && !from_catalogue(row),
@@ -2770,25 +2793,119 @@ pub(super) fn row_group(
     row: &RuleRow,
 ) -> archivefs_core::dat::rom_organisation::name_sources::RenameGroup {
     use archivefs_core::dat::rom_organisation::name_sources::RenameGroup;
-    let group = row.group();
-    if group == RenameGroup::TitleOnly
-        && row
-            .preview
-            .as_ref()
-            .err()
-            .is_some_and(|why| why == titles::READ_ONLY_SOURCE)
+    // The core does not know the page's read-only reason, so it is read
+    // here first: such a game is never a decision.
+    if row
+        .preview
+        .as_ref()
+        .err()
+        .is_some_and(|why| why == titles::READ_ONLY_SOURCE)
     {
         RenameGroup::CannotRenameHere
     } else {
-        group
+        row.group()
     }
 }
 
-/// Only these are for the person to look at: real conflicts and catalogue
-/// matches nothing could settle.
-fn needs_decision(row: &RuleRow) -> bool {
-    row_group(row)
-        == archivefs_core::dat::rom_organisation::name_sources::RenameGroup::NeedsDecision
+/// Why a game is not ready, as the page counts it. The core group says what
+/// the rename found; what the check found comes from the one shared check
+/// state (`catalogue_route::state_of`, the state the two check pills use), so
+/// the line, the pills and the chips never disagree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NotReady {
+    /// Never read: the background identification gets to it.
+    AwaitingFirstCheck,
+    /// Its earlier check no longer holds (the file changed): read again.
+    VerificationRequired,
+    /// Checked, and no installed list has it: another list can change that,
+    /// another check cannot.
+    CheckedNoMatch,
+    /// No installed list can check this game (none for its system, none
+    /// chosen, or none that lists this kind of file).
+    NoSuitableCatalogue,
+    CannotRenameHere,
+    TitleOnly,
+    /// Catalogues disagree, or the new name is taken.
+    NeedsDecision,
+}
+
+impl NotReady {
+    /// The group in the owner's words, as every count and chip says it.
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::AwaitingFirstCheck => "Awaiting first check",
+            Self::VerificationRequired => "File changed, verification required",
+            Self::CheckedNoMatch => "Checked, no catalogue match",
+            Self::NoSuitableCatalogue => "No suitable catalogue available",
+            Self::CannotRenameHere => "Cannot be renamed here",
+            Self::TitleOnly => "Keeps its name",
+            Self::NeedsDecision => "Needs a decision",
+        }
+    }
+}
+
+pub(super) fn not_ready(state: &RuleState, row: &RuleRow) -> Option<NotReady> {
+    use archivefs_core::dat::game_check::CheckState;
+    use archivefs_core::dat::rom_organisation::name_sources::RenameGroup;
+    let group = row_group(row);
+    // A row the rename itself refused (a real conflict) stays what the
+    // refusal says; the check state speaks only for rows without one.
+    if row.preview.is_err()
+        && row.refusal.is_none()
+        && matches!(
+            group,
+            RenameGroup::NotCheckedYet | RenameGroup::CheckedNoMatch | RenameGroup::NeedsDecision
+        )
+    {
+        if matches!(
+            state.check_games.outcome_of(&row.source),
+            Some(check_games::GameOutcome::Outdated(_))
+        ) {
+            return Some(NotReady::VerificationRequired);
+        }
+        match catalogue_route::state_of(state, row) {
+            Some(CheckState::AbsentFromCatalogues) => return Some(NotReady::CheckedNoMatch),
+            // Only lists that disagree leave a choice; any other check the
+            // lists could not settle is an answer with nothing to decide.
+            Some(CheckState::Inconclusive) => {
+                let choice = matches!(
+                    state.check_games.outcome_of(&row.source),
+                    Some(check_games::GameOutcome::FitsSeveral)
+                ) || row.preview.as_ref().err().is_some_and(|why| {
+                    archivefs_core::dat::rom_organisation::name_sources::is_checked_needs_choice(
+                        why,
+                    )
+                });
+                return Some(if choice {
+                    NotReady::NeedsDecision
+                } else {
+                    NotReady::CheckedNoMatch
+                });
+            }
+            Some(CheckState::NotCheckedYet) => return Some(NotReady::AwaitingFirstCheck),
+            Some(
+                CheckState::CatalogueNotInstalled
+                | CheckState::CatalogueInstalledButUnassigned
+                | CheckState::FormatNotSupported,
+            ) => return Some(NotReady::NoSuitableCatalogue),
+            _ => {}
+        }
+    }
+    match group {
+        RenameGroup::NotCheckedYet => Some(NotReady::AwaitingFirstCheck),
+        RenameGroup::CannotRenameHere => Some(NotReady::CannotRenameHere),
+        RenameGroup::TitleOnly => Some(NotReady::TitleOnly),
+        RenameGroup::CheckedNoMatch => Some(NotReady::CheckedNoMatch),
+        RenameGroup::NeedsDecision => Some(NotReady::NeedsDecision),
+        RenameGroup::Ready | RenameGroup::LeftAsIs => None,
+    }
+}
+
+/// Only these are for the person to look at: real conflicts and names the
+/// installed lists disagree about. A game that was checked and is in no
+/// list, and one still waiting for its check, are not.
+fn needs_decision(state: &RuleState, row: &RuleRow) -> bool {
+    not_ready(state, row) == Some(NotReady::NeedsDecision)
 }
 
 /// A file whose wanted name is held by a file with exactly the same bytes:
