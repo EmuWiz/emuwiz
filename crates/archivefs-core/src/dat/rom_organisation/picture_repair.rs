@@ -943,7 +943,8 @@ pub struct RepairSummary {
     pub conflicts: usize,
     /// Whether its notice has been put away.
     pub seen: bool,
-    rounds: usize,
+    /// How many repairs it covers.
+    pub rounds: usize,
 }
 
 /// One summary for each rename that has a saved repair, the newest first.
