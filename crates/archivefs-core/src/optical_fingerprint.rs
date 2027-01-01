@@ -35,6 +35,9 @@ pub enum OpticalRepresentation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpticalTrackMode {
     Mode1_2048,
+    /// Every track as raw 2352-byte sectors, hashed track by track
+    /// ([`crate::optical_track_fingerprint`]).
+    RawTracks,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

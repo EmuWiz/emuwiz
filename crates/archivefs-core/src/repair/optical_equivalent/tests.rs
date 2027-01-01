@@ -291,3 +291,241 @@ fn job10_optical_ids_separate_crc_collisions_and_full_content_identities() {
     let long = PathBuf::from("deep/".repeat(500)).join("track.bin");
     assert!(optical_proposal_id(&content, &long).unwrap().as_str().len() <= 128);
 }
+
+// ---- Discs with more than one track (compared track by track) ----
+
+/// One of the synthetic CHDs made with chdman (see
+/// `tests/fixtures/chd_cdrom/README.md`), copied beside the test's sheets.
+fn chdman_fixture(name: &str, into: &Path) -> PathBuf {
+    let to = into.join(name);
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/chd_cdrom")
+            .join(name),
+        &to,
+    )
+    .unwrap();
+    to
+}
+
+/// A raw MODE1 track as those fixtures were made from: sector `k` with a sync
+/// pattern, MSF `00:02:frame(k)`, mode 1, user byte `j` = `(k*31 + j*7 + add) % 251`.
+fn raw_data_track(frames: usize, frame: impl Fn(usize) -> u8, add: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(frames * RAW_SECTOR_BYTES);
+    for k in 0..frames {
+        let mut bytes = vec![0u8; RAW_SECTOR_BYTES];
+        bytes[..12].copy_from_slice(&crate::raw_cd_sector::SYNC_PATTERN);
+        bytes[13] = 2;
+        bytes[14] = frame(k);
+        bytes[15] = 1;
+        for (j, byte) in bytes[MODE1_USER_DATA_OFFSET..MODE1_USER_DATA_OFFSET + 2048]
+            .iter_mut()
+            .enumerate()
+        {
+            *byte = ((k * 31 + j * 7 + add) % 251) as u8;
+        }
+        out.extend_from_slice(&bytes);
+    }
+    out
+}
+
+/// An audio track of those fixtures: byte `j` of frame `k` is `(k*13 + j*5 + add) % 253`.
+fn audio_track(frames: usize, add: usize) -> Vec<u8> {
+    (0..frames)
+        .flat_map(|k| (0..RAW_SECTOR_BYTES).map(move |j| ((k * 13 + j * 5 + add) % 253) as u8))
+        .collect()
+}
+
+/// `redump-two-track.chd`: a 17-frame data track and a 20-frame audio track
+/// whose first 10 frames are its pregap, kept in the image.
+fn two_track_files() -> (Vec<u8>, Vec<u8>) {
+    (raw_data_track(17, |k| k as u8, 0), audio_track(20, 0))
+}
+
+const TWO_TRACK_SHEET_PER_FILE: &str = "FILE \"Orbit (Track 1).bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\nFILE \"Orbit (Track 2).bin\" BINARY\n  TRACK 02 AUDIO\n    INDEX 00 00:00:00\n    INDEX 01 00:00:10\n";
+const TWO_TRACK_SHEET_ONE_FILE: &str = "FILE \"Orbit.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    INDEX 00 00:00:17\n    INDEX 01 00:00:27\n";
+
+#[test]
+fn a_data_and_audio_disc_is_compared_track_by_track_with_its_chd() {
+    let dir = tempdir().unwrap();
+    let chd = chdman_fixture("redump-two-track.chd", dir.path());
+    let (data, audio) = two_track_files();
+    // One .bin per track, as Redump has it.
+    let per_file = dir.path().join("per-file");
+    std::fs::create_dir(&per_file).unwrap();
+    let cue = per_file.join("Orbit.cue");
+    let (bin1, bin2) = (
+        per_file.join("Orbit (Track 1).bin"),
+        per_file.join("Orbit (Track 2).bin"),
+    );
+    std::fs::write(&bin1, &data).unwrap();
+    std::fs::write(&bin2, &audio).unwrap();
+    std::fs::write(&cue, TWO_TRACK_SHEET_PER_FILE).unwrap();
+    // The same disc as one .bin with both tracks.
+    let one_file = dir.path().join("one-file");
+    std::fs::create_dir(&one_file).unwrap();
+    let single_cue = one_file.join("Orbit.cue");
+    std::fs::write(
+        one_file.join("Orbit.bin"),
+        [data.clone(), audio.clone()].concat(),
+    )
+    .unwrap();
+    std::fs::write(&single_cue, TWO_TRACK_SHEET_ONE_FILE).unwrap();
+    let trusted = TrustedRoots::from_paths([dir.path()]);
+    let report = scan_optical_equivalent_duplicates(
+        &[cue.clone(), single_cue.clone(), chd.clone()],
+        &trusted,
+        None,
+    );
+    assert!(report.excluded.is_empty(), "{:?}", report.excluded);
+    assert_eq!(report.groups.len(), 2, "{:?}", report.groups);
+    let group = report
+        .groups
+        .iter()
+        .find(|group| group.cue_bin.fingerprint.source == cue)
+        .unwrap();
+    assert_eq!(group.preferred, chd);
+    assert_eq!(group.structure.track_count, 2);
+    assert_eq!(group.structure.logical_sector_count, 37);
+    // The sheet and every file it names go together.
+    assert_eq!(group.quarantine_candidates, vec![cue, bin1, bin2]);
+    assert!(
+        report
+            .groups
+            .iter()
+            .any(|group| group.cue_bin.fingerprint.source == single_cue)
+    );
+}
+
+#[test]
+fn one_different_audio_byte_or_a_missing_track_is_never_the_same_disc() {
+    let dir = tempdir().unwrap();
+    let chd = chdman_fixture("redump-two-track.chd", dir.path());
+    let (data, mut audio) = two_track_files();
+    let last = audio.len() - 1;
+    audio[last] ^= 1;
+    let cue = dir.path().join("Orbit.cue");
+    std::fs::write(dir.path().join("Orbit (Track 1).bin"), &data).unwrap();
+    std::fs::write(dir.path().join("Orbit (Track 2).bin"), &audio).unwrap();
+    std::fs::write(&cue, TWO_TRACK_SHEET_PER_FILE).unwrap();
+    // Only the data track, which matches the CHD's first track exactly.
+    let data_only = dir.path().join("data-only.cue");
+    std::fs::write(dir.path().join("data-only.bin"), &data).unwrap();
+    std::fs::write(
+        &data_only,
+        "FILE \"data-only.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n",
+    )
+    .unwrap();
+    let report = scan_optical_equivalent_duplicates(
+        &[cue, data_only, chd],
+        &TrustedRoots::from_paths([dir.path()]),
+        None,
+    );
+    // All three were read; none is the same disc as another.
+    assert!(report.excluded.is_empty(), "{:?}", report.excluded);
+    assert_eq!(report.files_examined, 3);
+    assert!(report.groups.is_empty(), "{:?}", report.groups);
+}
+
+#[test]
+fn a_dreamcast_gd_rom_chd_is_compared_with_its_per_track_files() {
+    let dir = tempdir().unwrap();
+    let chd = chdman_fixture("gdrom-synthetic.chd", dir.path());
+    let gd_frame = |track: usize| move |k: usize| ((track * 7 + k) % 75) as u8;
+    std::fs::write(
+        dir.path().join("gd (Track 1).bin"),
+        raw_data_track(10, gd_frame(1), 113),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("gd (Track 2).bin"), audio_track(8, 2)).unwrap();
+    std::fs::write(
+        dir.path().join("gd (Track 3).bin"),
+        raw_data_track(12, gd_frame(3), 115),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("gd (Track 4).bin"), audio_track(6, 4)).unwrap();
+    let cue = dir.path().join("gd.cue");
+    std::fs::write(
+        &cue,
+        "REM SINGLE-DENSITY AREA\nFILE \"gd (Track 1).bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\nFILE \"gd (Track 2).bin\" BINARY\n  TRACK 02 AUDIO\n    INDEX 01 00:00:00\nREM HIGH-DENSITY AREA\nFILE \"gd (Track 3).bin\" BINARY\n  TRACK 03 MODE1/2352\n    INDEX 01 00:00:00\nFILE \"gd (Track 4).bin\" BINARY\n  TRACK 04 AUDIO\n    INDEX 01 00:00:00\n",
+    )
+    .unwrap();
+    let report = scan_optical_equivalent_duplicates(
+        &[cue.clone(), chd.clone()],
+        &TrustedRoots::from_paths([dir.path()]),
+        None,
+    );
+    assert!(report.excluded.is_empty(), "{:?}", report.excluded);
+    assert_eq!(report.groups.len(), 1, "{:?}", report.groups);
+    assert_eq!(report.groups[0].structure.track_count, 4);
+    assert_eq!(report.groups[0].structure.logical_sector_count, 36);
+    assert_eq!(report.groups[0].quarantine_candidates.len(), 5);
+}
+
+#[test]
+fn a_one_track_raw_sheet_is_compared_with_its_chd_on_the_raw_sectors() {
+    let dir = tempdir().unwrap();
+    let chd = chdman_fixture("cdzs.chd", dir.path());
+    let bcd = |k: usize| ((k / 10) * 16 + k % 10) as u8;
+    let mut bin = raw_data_track(16, bcd, 0);
+    let cue = dir.path().join("one.cue");
+    std::fs::write(
+        &cue,
+        "FILE \"one.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("one.bin"), &bin).unwrap();
+    let trusted = TrustedRoots::from_paths([dir.path()]);
+    let report = scan_optical_equivalent_duplicates(&[cue.clone(), chd.clone()], &trusted, None);
+    assert!(report.excluded.is_empty(), "{:?}", report.excluded);
+    assert_eq!(report.groups.len(), 1, "{:?}", report.groups);
+    // A byte outside the 2048 user bytes (the sector's error-correction
+    // area) differs: the raw sectors are not the same, so no match.
+    bin[RAW_SECTOR_BYTES - 1] ^= 1;
+    std::fs::write(dir.path().join("one.bin"), &bin).unwrap();
+    let report = scan_optical_equivalent_duplicates(&[cue, chd], &trusted, None);
+    assert!(report.groups.is_empty(), "{:?}", report.groups);
+}
+
+#[test]
+fn a_multi_track_sheet_and_all_its_files_are_set_aside_together_and_put_back() {
+    let dir = tempdir().unwrap();
+    let chd = chdman_fixture("redump-two-track.chd", dir.path());
+    let (data, audio) = two_track_files();
+    let cue = dir.path().join("Orbit.cue");
+    let (bin1, bin2) = (
+        dir.path().join("Orbit (Track 1).bin"),
+        dir.path().join("Orbit (Track 2).bin"),
+    );
+    std::fs::write(&bin1, &data).unwrap();
+    std::fs::write(&bin2, &audio).unwrap();
+    std::fs::write(&cue, TWO_TRACK_SHEET_PER_FILE).unwrap();
+    let journal = dir.path().join("journal");
+    std::fs::create_dir_all(&journal).unwrap();
+    let trusted = TrustedRoots::from_paths([dir.path()]);
+    let group = scan_optical_equivalent_duplicates(&[cue.clone(), chd.clone()], &trusted, None)
+        .groups
+        .into_iter()
+        .next()
+        .unwrap();
+    let cancel = AtomicBool::new(false);
+    // The audio track changes after the check: nothing is moved.
+    let mut changed = audio.clone();
+    changed[0] ^= 1;
+    std::fs::write(&bin2, &changed).unwrap();
+    let refused =
+        apply_optical_equivalent_group(&group, dir.path(), trusted.clone(), &journal, &cancel);
+    assert!(matches!(
+        refused,
+        Err(RepairExecutionError::StaleSource { .. })
+    ));
+    assert!(cue.exists() && bin1.exists() && bin2.exists());
+    std::fs::write(&bin2, &audio).unwrap();
+    let mut result =
+        apply_optical_equivalent_group(&group, dir.path(), trusted, &journal, &cancel).unwrap();
+    assert!(!cue.exists() && !bin1.exists() && !bin2.exists());
+    assert!(chd.exists());
+    rollback_optical_equivalent_group(&mut result.transaction, &journal, &cancel).unwrap();
+    assert!(cue.exists() && bin1.exists() && bin2.exists());
+    assert_eq!(std::fs::read(&bin2).unwrap(), audio);
+}
