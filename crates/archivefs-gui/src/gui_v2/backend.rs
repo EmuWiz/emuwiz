@@ -2074,9 +2074,13 @@ pub(super) fn execute(
             only,
             cancel,
             generation,
-        } => Ok(Payload::DuplicateUndone(Box::new(
-            super::duplicate_undo::undo_only(*record, only, &cancel, generation),
-        ))),
+        } => {
+            use super::duplicate_undo::{keep_saved_checks, still_aside, undo_only};
+            let before = still_aside(&record);
+            let result = undo_only(*record, only, &cancel, generation);
+            keep_saved_checks(&before, &result.record, &cancel);
+            Ok(Payload::DuplicateUndone(Box::new(result)))
+        }
         Command::RemoveQuarantined { wanted, cancel } => {
             let sources = archivefs_core::Config::load_default()
                 .map_err(|error| error.to_string())?

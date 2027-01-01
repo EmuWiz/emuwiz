@@ -435,3 +435,90 @@ pub fn reattest(
         }
     }
 }
+
+/// Files EmuWiz moved aside and put back where they were: each saved check
+/// that describes exactly this file but for the change time the moves left is
+/// re-pointed at it, when the whole file, read again now, still has every
+/// hash the check verified. Any other check stays as it is, and the game is
+/// checked again. Returns how many checks were re-pointed.
+pub fn reattest_put_back(
+    database: &Path,
+    files: &[PathBuf],
+    cancel: &std::sync::atomic::AtomicBool,
+) -> std::result::Result<usize, String> {
+    let c = open_durable_connection(database)?;
+    let mut changed = 0;
+    for path in files {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
+        let Some(observed) = FileFingerprint::observe(path) else {
+            continue;
+        };
+        let rows: Vec<(i64, Vec<u8>)> = c
+            .prepare(
+                "SELECT i.id, i.facts_json FROM library_dat_identities i \
+                 JOIN archives a ON a.id = i.archive_id WHERE a.absolute_path_cached = ?1",
+            )
+            .and_then(|mut statement| {
+                let rows = statement
+                    .query_map([path.as_os_str().as_bytes()], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?
+                    .collect();
+                rows
+            })
+            .map_err(|e| e.to_string())?;
+        let stale: Vec<_> = rows
+            .into_iter()
+            .filter_map(|(row, stored)| {
+                let facts: serde_json::Value = serde_json::from_slice(&stored).ok()?;
+                let recorded: FileFingerprint =
+                    serde_json::from_value(facts.get("audit_file")?.clone()).ok()?;
+                (recorded != observed && differs_in_change_time_only(&recorded, &observed))
+                    .then_some((row, stored, facts))
+            })
+            .collect();
+        if stale.is_empty() {
+            continue;
+        }
+        let none = crate::safe_read::TrustedRoots::none();
+        let Ok(fresh) = crate::identity_source::hashing::hash_file(path, &none, None) else {
+            continue;
+        };
+        if fresh.fingerprint != observed {
+            continue;
+        }
+        for (row, stored, mut facts) in stale {
+            // A check that also verified a SHA-256 is not confirmed here.
+            if !hashes_agree(&facts, &fresh, "") || !observed.still_current() {
+                continue;
+            }
+            facts["audit_file"] = serde_json::to_value(&observed).map_err(|e| e.to_string())?;
+            let updated = serde_json::to_vec(&facts).map_err(|e| e.to_string())?;
+            changed += c
+                .execute(
+                    "UPDATE library_dat_identities SET facts_json=?1 WHERE id=?2 AND facts_json=?3",
+                    params![updated, row, stored],
+                )
+                .map_err(|e| format!("the game library is busy ({e})"))?;
+        }
+    }
+    Ok(changed)
+}
+
+fn differs_in_change_time_only(recorded: &FileFingerprint, now: &FileFingerprint) -> bool {
+    let (Some(mut then), Some(object)) = (recorded.object, now.object) else {
+        return false;
+    };
+    then.changed_seconds = object.changed_seconds;
+    then.changed_nanoseconds = object.changed_nanoseconds;
+    FileFingerprint {
+        object: Some(then),
+        ..recorded.clone()
+    } == *now
+}
+
+#[cfg(test)]
+#[path = "put_back_tests.rs"]
+mod put_back_tests;

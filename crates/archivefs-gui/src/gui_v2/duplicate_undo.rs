@@ -115,6 +115,43 @@ fn same_receipt(a: &DuplicateRepairRecord, b: &DuplicateRepairRecord) -> bool {
         && a.journal_dir == b.journal_dir
 }
 
+/// The files this Undo put back keep what the library verified about them,
+/// where their contents are still the same.
+pub(super) fn keep_saved_checks(
+    before: &TransactionSnapshot,
+    after: &DuplicateRepairRecord,
+    cancel: &AtomicBool,
+) {
+    let back: Vec<PathBuf> = after
+        .transaction
+        .entries
+        .iter()
+        .filter(|entry| entry.state == EntryState::RolledBack)
+        .filter(|entry| before.contains(&entry.destination_path))
+        .map(|entry| entry.source_path.clone())
+        .collect();
+    if back.is_empty() {
+        return;
+    }
+    // Without it the games are only checked again, so it never fails an Undo.
+    if let Ok(database) = archivefs_core::default_database_path() {
+        let _ = archivefs_core::reattest_put_back(&database, &back, cancel);
+    }
+}
+
+/// Where the files of a receipt that are still in quarantine lie.
+pub(super) type TransactionSnapshot = BTreeSet<PathBuf>;
+
+pub(super) fn still_aside(record: &DuplicateRepairRecord) -> TransactionSnapshot {
+    record
+        .transaction
+        .entries
+        .iter()
+        .filter(|entry| needs_restore(entry))
+        .map(|entry| entry.destination_path.clone())
+        .collect()
+}
+
 impl App {
     pub(super) fn undo_history_entry(&mut self, transaction_id: &str) {
         self.undo_receipt(transaction_id, None);
