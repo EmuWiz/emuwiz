@@ -819,6 +819,7 @@ mod tests {
                 "/h/sms/A.zip",
             ])],
             playable_copies: vec![("/g/amiga/G.ipf".into(), "/g/amiga/G.adf".into())],
+            ..CopyEvidence::default()
         };
         let found = group_duplicates(&files, &evidence);
         assert!(found.compared);
