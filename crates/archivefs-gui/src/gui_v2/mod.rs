@@ -2846,6 +2846,11 @@ impl App {
                 .is_some_and(|snapshot| snapshot.is_fresh() && !self.welcome_dismissed);
             if !keep_onboarding {
                 self.router.current = preferences.route;
+                // The game page EmuWiz opens on again is the game being
+                // worked on, as it was before closing.
+                if let Some(id) = self.router.current.game() {
+                    self.select_game(id);
+                }
             }
             self.filter = preferences.filter;
             self.collections.sort = preferences.collection_sort;

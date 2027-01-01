@@ -24,11 +24,14 @@ pub(super) fn changed(seen: &mut Seen, now: Option<i64>) -> bool {
 
 impl App {
     /// The selected game, when it is still in the library. One that left the
-    /// library is forgotten.
+    /// library is forgotten; before the library is read nothing is known.
     pub(super) fn selected_game(&mut self) -> Option<i64> {
         let id = self.active_game?;
         if self.library.game(id).is_none() {
-            self.active_game = None;
+            if self.loaded {
+                self.active_game = None;
+            }
+            return None;
         }
         self.active_game
     }

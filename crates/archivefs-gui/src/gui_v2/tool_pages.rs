@@ -378,11 +378,8 @@ impl App {
 
     /// The strip with the page's own main action; the game when it is pressed.
     pub(super) fn working_on_strip(&mut self, ui: &mut egui::Ui, action: &str) -> Option<i64> {
-        let id = self.active_game?;
-        let Some(title) = self.library.game(id).map(|game| game.title.clone()) else {
-            self.active_game = None;
-            return None;
-        };
+        let id = self.selected_game()?;
+        let title = self.library.game(id)?.title.clone();
         let mut pressed = false;
         let mut forget = false;
         ui.horizontal_wrapped(|ui| {

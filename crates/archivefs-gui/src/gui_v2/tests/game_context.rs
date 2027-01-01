@@ -104,3 +104,24 @@ fn the_all_saves_page_offers_to_narrow_to_the_game_being_worked_on() {
     let strings = text(&frame(&context, &mut app, [1400.0, 900.0]));
     assert!(!strings.iter().any(|s| s == "Show only this game's saves"));
 }
+
+/// Closing EmuWiz on a game and opening it again: the pages that work on the
+/// selected game do not ask for it a second time.
+#[test]
+fn the_game_page_opened_again_after_a_restart_is_the_selected_game() {
+    let context = egui::Context::default();
+    let mut before = app_with_games(&context);
+    before.go(Route::BrowsePlayGame(2));
+    let saved = before.saved_preferences();
+
+    let mut app = fixture(&context);
+    app.simple.enabled = true;
+    app.loaded = false;
+    app.library = Arc::new(Library::default());
+    app.restore_preferences(saved);
+    // Asked before the library is read: not known yet, and not forgotten.
+    assert_eq!(app.selected_game(), None);
+    app.library = app_with_games(&context).library.clone();
+    app.loaded = true;
+    assert_eq!(app.selected_game(), Some(2));
+}

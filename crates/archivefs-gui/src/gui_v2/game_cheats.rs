@@ -275,7 +275,7 @@ impl GameCheats {
         if self.cheats.is_empty() && self.error.is_none() && self.note.is_none() {
             ui.horizontal_wrapped(|ui| {
                 ui.strong("Cheats");
-                ui.weak("None saved for this game yet.");
+                ui.weak("None saved with Cheat Finder for this game yet.");
                 if ui
                     .small_button("Find a cheat…")
                     .on_hover_text(

@@ -736,13 +736,13 @@ fn starts_by_itself(by_itself: Option<bool>) -> &'static str {
     match by_itself {
         Some(true) => "Cheats that are on work as soon as the game starts.",
         Some(false) => {
-            "RetroArch is not set to start cheats by itself. In the game, press F1, choose Quick \
-             Menu, then Cheats, then Apply Changes. To have it do so every time, switch on \
-             Auto-Apply Cheats During Game Load on that same page."
+            "Play in EmuWiz starts the game with the cheats that are on. RetroArch is not set to \
+             start cheats by itself: when you start the game there, press F1, choose Quick Menu, \
+             then Cheats, then Apply Changes."
         }
         None => {
-            "If a cheat that is on does not work when the game starts, press F1, choose Quick \
-             Menu, then Cheats, then Apply Changes."
+            "Play in EmuWiz starts the game with the cheats that are on. When you start the game \
+             in RetroArch itself, press F1, choose Quick Menu, then Cheats, then Apply Changes."
         }
     }
 }
