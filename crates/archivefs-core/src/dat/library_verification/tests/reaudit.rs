@@ -4151,6 +4151,34 @@ mod first_matching {
             assert!(is_planned(&c.plan(), 5));
         }
 
+        /// r15 (owner: "Prioritise games that have never been checked above
+        /// previously unsuccessful catalogue matches"): listed in none of an
+        /// earlier set and the file as it was, the game is planned again, but
+        /// as one checked before, so it is ordered and limited after first
+        /// checks and never shown as "not checked yet".
+        #[test]
+        fn a_game_listed_in_none_of_an_earlier_set_is_planned_as_checked_before() {
+            let mut c = c64_checked_against_one_list();
+            add_list(
+                &mut c,
+                "c64-arcade",
+                "Arcade",
+                ("Arcade Only", tape("Arcade Only")),
+            );
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            assert!(c.not_listed_rows().iter().any(|row| row.0 == 5));
+            assert!(!c.plan().checked_before_catalogues_changed.contains(&5));
+            add_list(
+                &mut c,
+                "c64-new-pack",
+                "Puzzle",
+                ("Nobody Lists Me", tape("Nobody lists me")),
+            );
+            let plan = c.plan();
+            assert!(is_planned(&plan, 5), "another set: tried again");
+            assert!(plan.checked_before_catalogues_changed.contains(&5));
+        }
+
         fn set_state(c: &C64Library, id: i64, state: &str) {
             let conn = rusqlite::Connection::open(&c.f.db).unwrap();
             let changed = conn
