@@ -156,6 +156,97 @@ pub struct AutoPassReport {
     /// The line logged when the pass ended: why, what it read and settled,
     /// and whether its plan was kept.
     pub end_line: String,
+    /// What the pass really cost, once it has ended.
+    pub measured: Option<PassMeasure>,
+}
+
+/// What a pass really cost (owner, r15: "Measure actual disk reads, CPU usage
+/// and identification throughput, rather than game file sizes alone"): the
+/// kernel's counters for the whole program between the pass's start and its
+/// end, so whatever else the program did in that time is in them too.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PassMeasure {
+    pub elapsed: std::time::Duration,
+    /// Bytes fetched from storage, not from memory (`read_bytes` of
+    /// `/proc/self/io`). `None` where the counters cannot be read.
+    pub read_bytes: Option<u64>,
+    /// Processor time, all threads.
+    pub cpu: Option<std::time::Duration>,
+}
+
+impl PassMeasure {
+    /// Names found per minute of the pass.
+    pub fn names_per_minute(&self, verified: usize) -> f64 {
+        verified as f64 * 60.0 / self.elapsed.as_secs_f64().max(1.0)
+    }
+
+    fn words(&self, verified: usize) -> String {
+        let seconds = self.elapsed.as_secs();
+        let mut words = format!("took {} min {} s", seconds / 60, seconds % 60);
+        if let (Some(bytes), Some(cpu)) = (self.read_bytes, self.cpu) {
+            words.push_str(&format!(
+                ", {:.2} GB fetched from the drives, {} s of processor time",
+                bytes as f64 / 1e9,
+                cpu.as_secs()
+            ));
+        }
+        words.push_str(&format!(
+            ", {:.1} names a minute",
+            self.names_per_minute(verified)
+        ));
+        words
+    }
+}
+
+/// The program's counters when a pass began.
+struct PassStart {
+    at: std::time::Instant,
+    used: Option<(u64, std::time::Duration)>,
+}
+
+impl PassStart {
+    fn now() -> Self {
+        Self {
+            at: std::time::Instant::now(),
+            used: used_now(),
+        }
+    }
+
+    fn until_now(&self) -> PassMeasure {
+        let used = self.used.zip(used_now());
+        PassMeasure {
+            elapsed: self.at.elapsed(),
+            read_bytes: used.map(|(then, now)| now.0.saturating_sub(then.0)),
+            cpu: used.map(|(then, now)| now.1.saturating_sub(then.1)),
+        }
+    }
+}
+
+/// Bytes fetched from storage and processor time of this program so far.
+fn used_now() -> Option<(u64, std::time::Duration)> {
+    // SAFETY: sysconf only reads a constant of the running system.
+    let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok()?;
+    used_in(
+        &std::fs::read_to_string("/proc/self/io").ok()?,
+        &std::fs::read_to_string("/proc/self/stat").ok()?,
+        ticks,
+    )
+}
+
+/// [`used_now`] from the text of `/proc/self/io` and `/proc/self/stat`.
+fn used_in(io: &str, stat: &str, ticks: u64) -> Option<(u64, std::time::Duration)> {
+    let read_bytes = io
+        .lines()
+        .find_map(|line| line.strip_prefix("read_bytes:"))?
+        .trim()
+        .parse()
+        .ok()?;
+    // The program's name may hold spaces and brackets: count from its end.
+    let mut fields = stat.rsplit_once(')')?.1.split_ascii_whitespace();
+    let user: u64 = fields.nth(11)?.parse().ok()?;
+    let system: u64 = fields.next()?.parse().ok()?;
+    let millis = (user + system).saturating_mul(1000) / ticks.max(1);
+    Some((read_bytes, std::time::Duration::from_millis(millis)))
 }
 
 impl AutoPassReport {
@@ -438,11 +529,12 @@ pub fn run_background_pass_reusing(
     plans: &mut Option<AutoPassPlans>,
 ) -> Result<AutoPassReport, String> {
     let mut report = AutoPassReport::default();
+    let began = PassStart::now();
     if let Some(why) = held(database_path, inputs, cancel) {
         // Nothing planned or read: a kept plan stays kept.
         report.held = Some(why);
         report.plan_kept = plans.is_some();
-        log_end(&mut report, "before planning");
+        log_end(&mut report, "before planning", &began);
         return Ok(report);
     }
     // A plan made with other catalogues is not read: planned again.
@@ -463,7 +555,7 @@ pub fn run_background_pass_reusing(
                     .load(Ordering::Relaxed) =>
             {
                 report.held = Some(AutoPassHeld::Cancelled);
-                log_end(&mut report, "while planning");
+                log_end(&mut report, "while planning", &began);
                 return Ok(report);
             }
             Err(error) => return Err(error),
@@ -515,7 +607,7 @@ pub fn run_background_pass_reusing(
         .truncated(limits.games_per_pass.saturating_sub(recheck.games()));
     report.left_for_later = left_out(&recheck) + first.left_out();
     if recheck.games() + first.plan.games() == 0 {
-        log_end(&mut report, "nothing to read");
+        log_end(&mut report, "nothing to read", &began);
         return Ok(report);
     }
     'reading: {
@@ -580,7 +672,7 @@ pub fn run_background_pass_reusing(
         report.plan_kept = true;
         *plans = Some(rest);
     }
-    log_end(&mut report, "after reading");
+    log_end(&mut report, "after reading", &began);
     Ok(report)
 }
 
@@ -626,7 +718,8 @@ pub fn order_by_yield(plan: &mut ReauditPlan, yields: &HashMap<String, (u64, u64
 
 /// One line for how a pass ended: why it stopped, what it read and
 /// settled, and whether its plan was kept.
-fn log_end(report: &mut AutoPassReport, when: &str) {
+fn log_end(report: &mut AutoPassReport, when: &str, began: &PassStart) {
+    let measured = began.until_now();
     let ended = match &report.held {
         None => "finished".to_string(),
         Some(AutoPassHeld::Gate(why)) => format!("held by the journal writer ({why})"),
@@ -635,12 +728,14 @@ fn log_end(report: &mut AutoPassReport, when: &str) {
         Some(AutoPassHeld::Backup(why)) => format!("held: library backup ({why})"),
     };
     report.end_line = format!(
-        "pass: ended {when}: {ended}; read {}, verified {}, settled before {}, plan kept {}",
+        "pass: ended {when}: {ended}; read {}, verified {}, settled before {}, plan kept {}; {}",
         report.read(),
         report.verified(),
         report.settled_before,
-        report.plan_kept
+        report.plan_kept,
+        measured.words(report.verified())
     );
+    report.measured = Some(measured);
     log::info!("{}", report.end_line);
 }
 
@@ -1102,6 +1197,40 @@ mod order_by_yield_tests {
         let mut none = plan();
         order_by_yield(&mut none, &yields);
         assert_eq!(order(&none).last(), Some(&"GBA"));
+    }
+
+    /// r15 (owner: "Measure actual disk reads, CPU usage and identification
+    /// throughput"): the kernel's own counters, read with a program name
+    /// that holds spaces and brackets; and a pass says what it cost.
+    #[test]
+    fn a_pass_is_measured_by_what_the_program_really_read_and_used() {
+        use std::time::Duration;
+        let io = "rchar: 999\nwchar: 5\nread_bytes: 1840000000\nwrite_bytes: 7\n";
+        let stat = "4242 (emu wiz (gui)) S 1 4242 4242 0 -1 4194304 100 0 0 0 31000 200 0 0 20 0 9 0 1000 1 1";
+        assert_eq!(
+            used_in(io, stat, 100),
+            Some((1_840_000_000, Duration::from_secs(312)))
+        );
+        assert_eq!(used_in("rchar: 1\n", stat, 100), None);
+        assert_eq!(used_in(io, "4242 (x) S 1", 100), None);
+        let measured = PassMeasure {
+            elapsed: Duration::from_secs(602),
+            read_bytes: Some(1_840_000_000),
+            cpu: Some(Duration::from_secs(312)),
+        };
+        assert_eq!(
+            measured.words(498),
+            "took 10 min 2 s, 1.84 GB fetched from the drives, 312 s of processor time, 49.6 names a minute"
+        );
+        // Where the counters cannot be read, nothing is made up.
+        let unread = PassMeasure {
+            read_bytes: None,
+            cpu: None,
+            ..measured
+        };
+        assert_eq!(unread.words(0), "took 10 min 2 s, 0.0 names a minute");
+        // The real counters of this test program can be read.
+        assert!(used_now().is_some());
     }
 }
 
