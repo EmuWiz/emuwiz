@@ -81,6 +81,11 @@ mod collections_tests;
 mod collections_upgrade_tests;
 pub mod confirmed_folders;
 mod discovery_import;
+mod inside_titles;
+pub use inside_titles::SavedInsideTitle;
+#[cfg(test)]
+#[path = "database/inside_titles_tests.rs"]
+mod inside_titles_tests;
 mod installed_games;
 mod unfinished_backups;
 pub use unfinished_backups::remove_unfinished_library_backups;
@@ -13024,6 +13029,8 @@ fn scan_and_persist_folders_transaction(
     let mut ingestion_recognised_sample: Vec<crate::ingestion::GameDiscovery> = Vec::new();
     let mut arcade_ingestion = crate::ingestion::ArcadeIngestionDiagnostics::default();
     let mut whdload_catalogues = crate::ingestion::whdload_dat::ScanCatalogues::default();
+    // Titles the files of this scan give from inside, saved at the end.
+    let mut inside_titles_read: Vec<(PathBuf, crate::ingestion::InsideTitle)> = Vec::new();
 
     // Files looked at in the folders read so far, for the progress line.
     let mut files_looked_at = 0_u64;
@@ -13405,6 +13412,9 @@ fn scan_and_persist_folders_transaction(
                     &report.detail_fingerprint,
                 )?;
             }
+            inside_titles_read.extend(report.structural_evidence.iter().filter_map(|evidence| {
+                Some((evidence.path.clone(), evidence.inside_title.clone()?))
+            }));
             for item in &report.items {
                 crate::exit_hold::progress();
                 if let Some(platform) = &item.platform_hint {
@@ -14145,6 +14155,11 @@ fn scan_and_persist_folders_transaction(
             .iter()
             .any(|folder| target.starts_with(folder) || folder.starts_with(target))
     });
+    // A title read from inside a file is an extra: failing to save it never
+    // fails the scan, and the next scan reads it again.
+    if let Err(error) = inside_titles::save_on(&database.connection, &inside_titles_read) {
+        warn!("titles read from inside files were not saved: {error}");
+    }
     Ok(ScanPersistSummary {
         scummvm: scummvm_report,
         scan_run_id,

@@ -60,6 +60,8 @@ pub(crate) mod whdload_dat;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) mod whdload_hdf_fixture;
 
 pub(crate) use arcade::discover_extracted_sets_excluding;
 pub use arcade::{
@@ -70,8 +72,8 @@ pub use container::{ArchiveFormat, ContainerKind, FolderRole};
 pub use content_registry::ContentKind;
 pub use discovery::{
     ArchiveListingEvidence, DiscoveredStructuralEvidence, DiscoveryError, DiscoveryReuseStats,
-    DiscoveryStats, GameDiscovery, INGESTION_PARSER_VERSION, IdentitySummary, SkipReason,
-    SkipReasonCounts, SourceDiscoveryReport, ValidationState, discover_source,
-    discover_source_with_fingerprints, discover_source_with_whdload_dat,
-    is_known_non_game_extension,
+    DiscoveryStats, GameDiscovery, INGESTION_PARSER_VERSION, IdentitySummary, InsideTitle,
+    InsideTitleSource, SkipReason, SkipReasonCounts, SourceDiscoveryReport, ValidationState,
+    discover_source, discover_source_with_fingerprints, discover_source_with_whdload_dat,
+    inside_title_file_key, is_known_non_game_extension,
 };
