@@ -109,12 +109,11 @@ mod tests {
     fn saved(path: &Path) -> PersistedLibraryDatIdentity {
         let file = FileFingerprint::observe(path).unwrap();
         let size = file.size_bytes;
-        serde_json::from_value(serde_json::json!({
+        let mut saved: PersistedLibraryDatIdentity = serde_json::from_value(serde_json::json!({
             "verification_state": {"state": "no_match"},
-            "source": {"source_id": "s", "source_name": "S", "ecosystem": "no-intro",
-                       "variant": "", "source_revision": "1", "catalogue_sha256": "00",
-                       "author": "", "configured_platform": "NES", "catalogue_names": [],
-                       "dat_path": "/x.dat"},
+            "source": {"source_id": "s", "source_name": "S", "ecosystem": "tosec",
+                       "variant": null, "source_revision": "1", "author": null,
+                       "catalogue_names": [], "dat_path": "/x.dat"},
             "canonical": {"canonical_dat_name": null, "canonical_rom_name": null,
                           "region": null, "revision": null},
             "hash_evidence": {"matched_algorithm": null, "matched_value": null,
@@ -124,9 +123,10 @@ mod tests {
                                "sha1": "00", "sha256": null},
             "audited_at": "2026-12-30T10:00:00Z",
             "completeness": "exhaustive",
-            "audit_file": file,
         }))
-        .expect("the saved form")
+        .expect("the saved form");
+        saved.audit_file = Some(file);
+        saved
     }
 
     /// Owner: by filesystem, not by how the drive is connected; and every
