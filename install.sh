@@ -3285,14 +3285,21 @@ else
     desktop_installed=1
 fi
 if [ "$desktop_installed" -eq 1 ]; then
+    desktop_unchanged=0
+    if [ "$desktop_gate" = owned ] && cmp -s -- "$desktop_file" "$desktop_tmp"; then desktop_unchanged=1; fi
     publish_asset file desktop "$desktop_tmp" "$desktop_gate"
     rm -f -- "$desktop_tmp"
-    printf 'Installed the EmuWiz desktop launcher below %s.\n' "$data_home"
+    if [ "$desktop_unchanged" -eq 1 ]; then
+        printf 'The EmuWiz desktop launcher below %s is already up to date.\n' "$data_home"
+    else
+        printf 'Installed the EmuWiz desktop launcher below %s.\n' "$data_home"
+    fi
 else
     rm -f -- "$desktop_tmp"
 fi
 exec 7<&-
 
+icons_changed=0
 for size in 32 64 128 256 512; do
     icon_dir="$data_home/icons/hicolor/${size}x${size}/apps"
     mkdir -p -- "$icon_dir"
@@ -3309,11 +3316,16 @@ for size in 32 64 128 256 512; do
         fail "could not create a temporary file for the $size pixel icon"
     cp -- "$icon_source" "$icon_tmp"
     chmod 0644 "$icon_tmp"
+    if [ "$icon_gate" != owned ] || ! cmp -s -- "$icon_dest" "$icon_tmp"; then icons_changed=1; fi
     publish_asset file "icon-$size" "$icon_tmp" "$icon_gate"
     rm -f -- "$icon_tmp"
     exec 7<&-
 done
-printf 'Installed the EmuWiz application icons below %s.\n' "$data_home"
+if [ "$icons_changed" -eq 1 ]; then
+    printf 'Installed the EmuWiz application icons below %s.\n' "$data_home"
+else
+    printf 'The EmuWiz application icons below %s are already up to date.\n' "$data_home"
+fi
 
 # Compose complete metadata in the pinned directory, then recheck the binding.
 manifest_tmp=$(mktemp -- "/proc/self/fd/8/.manifest.XXXXXX") ||

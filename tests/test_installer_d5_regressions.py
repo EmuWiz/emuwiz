@@ -177,6 +177,22 @@ class D5InstallerRegressions(D5Fixture):
                                                or p.name.startswith(f".{DESKTOP}.")))
         self.assertEqual(leftovers, [], "staging files from the interrupted run were never cleaned up")
 
+    def test_second_run_says_launcher_and_icons_are_up_to_date_and_changes_nothing(self):
+        first = self.run_sh("--prefix", self.bin)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("Installed the EmuWiz desktop launcher", first.stdout)
+        self.assertIn("Installed the EmuWiz application icons", first.stdout)
+        desktop = self.data / "applications" / f"{DESKTOP}.desktop"
+        before = (desktop.read_bytes(), desktop.stat().st_mtime_ns, self.manifest.read_bytes())
+        second = self.run_sh("--prefix", self.bin)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertIn("desktop launcher below", second.stdout)
+        self.assertIn("is already up to date", second.stdout)
+        self.assertNotIn("Installed the EmuWiz desktop launcher", second.stdout)
+        self.assertNotIn("Installed the EmuWiz application icons", second.stdout)
+        self.assertNotIn("leftover", second.stdout)
+        self.assertEqual(before, (desktop.read_bytes(), desktop.stat().st_mtime_ns, self.manifest.read_bytes()))
+
     # D5-05 ------------------------------------------------------------------
     def test_rerun_after_interrupted_first_install_adopts_its_own_binaries(self):
         self.interrupt_first_install()
