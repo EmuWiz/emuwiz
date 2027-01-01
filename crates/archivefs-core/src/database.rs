@@ -82,7 +82,7 @@ mod collections_upgrade_tests;
 pub mod confirmed_folders;
 mod discovery_import;
 mod inside_titles;
-pub use inside_titles::SavedInsideTitle;
+pub use inside_titles::{SavedInsideTitle, inside_titles_path};
 #[cfg(test)]
 #[path = "database/inside_titles_tests.rs"]
 mod inside_titles_tests;
@@ -14157,7 +14157,9 @@ fn scan_and_persist_folders_transaction(
     });
     // A title read from inside a file is an extra: failing to save it never
     // fails the scan, and the next scan reads it again.
-    if let Err(error) = inside_titles::save_on(&database.connection, &inside_titles_read) {
+    if let Err(error) =
+        inside_titles::save_on(&database.connection, database.path(), &inside_titles_read)
+    {
         warn!("titles read from inside files were not saved: {error}");
     }
     Ok(ScanPersistSummary {

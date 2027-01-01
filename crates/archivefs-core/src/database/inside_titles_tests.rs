@@ -18,16 +18,19 @@ fn config(source: &Path, root: &Path) -> Config {
     }
 }
 
-fn table_exists(database: &Database) -> bool {
-    database
+/// Everything the library's own schema holds, as text.
+fn library_schema(database: &Database) -> Vec<String> {
+    let mut statement = database
         .connection
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE name = 'archive_inside_titles'",
-            [],
-            |row| row.get::<_, i64>(0),
+        .prepare(
+            "SELECT type || ' ' || name || ' ' || COALESCE(sql, '') FROM sqlite_schema ORDER BY 1",
         )
+        .unwrap();
+    statement
+        .query_map([], |row| row.get(0))
         .unwrap()
-        == 1
+        .collect::<Result<_, _>>()
+        .unwrap()
 }
 
 fn id_of(database: &Database, path: &Path) -> (i64, Option<i64>, Option<i64>) {
@@ -64,16 +67,13 @@ fn a_scan_saves_the_title_a_whdload_hard_disk_image_gives_and_verifies_nothing()
     )
     .unwrap();
     let mut database = Database::open_or_create(root.path().join("library.sqlite3")).unwrap();
-    // A library nothing was read for has no table, and reads as no titles.
-    assert!(!table_exists(&database));
+    let library = root.path().join("library.sqlite3");
+    let beside = super::inside_titles_path(&library);
+    // A library nothing was read for has no such file, and reads as no titles.
+    assert!(!beside.exists());
     assert!(database.all_inside_titles().unwrap().is_empty());
     assert!(database.inside_title(1).unwrap().is_none());
-    let schema_before: i64 = database
-        .connection
-        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
+    let schema_before = library_schema(&database);
 
     scan_and_persist(&mut database, &config(&source, root.path()), "test").unwrap();
 
@@ -102,23 +102,36 @@ fn a_scan_saves_the_title_a_whdload_hard_disk_image_gives_and_verifies_nothing()
         )
         .unwrap();
     assert_eq!(verified, 0);
-    let schema_after: i64 = database
-        .connection
-        .query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    assert_eq!(schema_after, schema_before);
+    // The library itself is exactly as its migrations made it (an older
+    // EmuWiz opens it and adds found games as before): the titles are in
+    // the file beside it.
+    assert_eq!(library_schema(&database), schema_before);
+    assert!(beside.exists());
 
-    // The file changes: the saved title no longer stands for it.
-    assert!(!saved.stands_for(size.map(|size| size + 512), modified));
-    // The game's row now names another path (a rename by any EmuWiz
-    // version): the title is not shown for it until its file is read again.
+    // Another EmuWiz version renames the game: same number, same file. The
+    // title follows it.
     database
         .connection
         .execute(
             "UPDATE archives SET absolute_path_cached = CAST('/elsewhere/Other.hdf' AS BLOB) \
              WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+    assert_eq!(
+        database
+            .inside_title(id)
+            .unwrap()
+            .map(|saved| saved.inside.title),
+        Some("Nineteen Forty Three".to_string())
+    );
+    // The number now means a file of another size (a changed file, or a
+    // library restored from a backup): no title is given for it.
+    assert!(!saved.stands_for(size.map(|size| size + 512), modified));
+    database
+        .connection
+        .execute(
+            "UPDATE archives SET size_bytes = size_bytes + 512 WHERE id = ?1",
             [id],
         )
         .unwrap();
