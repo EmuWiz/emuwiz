@@ -271,6 +271,7 @@ mod scan_pause;
 mod scan_stopped;
 #[cfg(test)]
 mod scummvm_journey_tests;
+mod selected_game;
 mod session_tracking;
 mod setup_portability;
 #[cfg(test)]
