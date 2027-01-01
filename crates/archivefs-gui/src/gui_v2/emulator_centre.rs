@@ -49,7 +49,7 @@ impl TileAction {
     pub(super) fn label(self) -> &'static str {
         match self {
             Self::SetUp => "Set up",
-            Self::Check => "Check",
+            Self::Check => "Open",
         }
     }
 }
@@ -73,7 +73,7 @@ pub(super) struct EmulatorTile {
     pub method: Option<&'static str>,
 }
 
-/// Where "Set up", "Check" and "Settings" lead: the existing emulator page,
+/// Where a tile's button leads: that emulator's own page,
 /// which keeps every per-emulator control and safeguard.
 const DETAIL: Route = Route::Section(Section::Emulators);
 
@@ -150,14 +150,10 @@ fn show_tile(ui: &mut egui::Ui, tile: &EmulatorTile) -> Option<Route> {
     ui.horizontal_wrapped(|ui| {
         if page_kit::primary_button(ui, tile.primary.label())
             .on_hover_text(
-                "Opens this emulator's setup and checks. Nothing changes until you confirm.",
+                "Its copies, settings, BIOS files and updates. Nothing changes until you confirm.",
             )
             .clicked()
         {
-            super::setup_target::request(ui.ctx(), &tile.id);
-            route = Some(DETAIL);
-        }
-        if tile.status.is_installed() && page_kit::secondary_button(ui, "Settings").clicked() {
             super::setup_target::request(ui.ctx(), &tile.id);
             route = Some(DETAIL);
         }
@@ -170,6 +166,46 @@ fn show_tile(ui: &mut egui::Ui, tile: &EmulatorTile) -> Option<Route> {
         }
     });
     route
+}
+
+/// The top of one emulator's own page: the way back to all of them, its name
+/// and its one status, the same words its tile has.
+pub(super) fn one_emulator_header(
+    ui: &mut egui::Ui,
+    emulator: &str,
+    environment: Option<&super::environment::EnvironmentSnapshot>,
+) -> Option<Route> {
+    let tile = environment.and_then(|environment| {
+        tiles(&environment.lifecycle, &environment.play_states)
+            .into_iter()
+            .find(|tile| super::setup_target::about(emulator, &tile.id))
+    });
+    super::setup_target::note_found(
+        ui,
+        tile.as_ref().is_some_and(|tile| tile.status.is_installed()),
+    );
+    let back = page_kit::secondary_button(ui, "All emulators").clicked();
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        let name = tile
+            .as_ref()
+            .map_or_else(|| display_name(emulator), |tile| tile.name.clone());
+        ui.label(egui::RichText::new(name).size(page_kit::H2).strong());
+        if let Some(tile) = &tile {
+            status_chip(ui, tile.status.label(), chip(tile.status));
+        }
+    });
+    let systems = tile
+        .as_ref()
+        .map_or_else(|| systems_for(emulator), |tile| tile.systems.clone());
+    if let Some(text) = systems_text(&systems) {
+        ui.label(egui::RichText::new(format!("Plays: {text}")).size(page_kit::BODY));
+    }
+    if let Some(version) = tile.as_ref().and_then(|tile| tile.version.as_deref()) {
+        ui.label(egui::RichText::new(format!("Version {version}")).size(page_kit::SMALL));
+    }
+    ui.add_space(page_kit::GAP);
+    back.then_some(Route::Section(Section::EmulatorsFamily))
 }
 
 impl App {
@@ -382,7 +418,7 @@ pub(super) fn systems_for(id: &str) -> Vec<String> {
     let id = id.to_lowercase();
     let from_table: Vec<String> = platforms_for_standalone_adapter(&id)
         .into_iter()
-        .map(str::to_string)
+        .map(|system| archivefs_core::platform::display_name_for(system).to_string())
         .collect();
     if !from_table.is_empty() {
         return from_table;

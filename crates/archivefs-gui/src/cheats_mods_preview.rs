@@ -1536,6 +1536,23 @@ fn show_enhancement_section_switch(ui: &mut egui::Ui) -> EnhancementSection {
     active
 }
 
+const IDENTIFIED: &str = "Identified";
+const NOT_IDENTIFIED: &str = "Not identified yet";
+
+/// The badge for an identity check that ran: whether its report names one
+/// game, which is what matching cheats and mods needs.
+fn identity_badge(report: &archivefs_core::game_identity::GameIdentityReport) -> &'static str {
+    let resolved = matches!(
+        archivefs_core::launch::canonical_identity_for_saved_report(
+            report,
+            archivefs_core::launch::EvidenceFreshness::Current,
+        )
+        .0,
+        archivefs_core::launch::CanonicalIdentityStatus::Resolved(_)
+    );
+    if resolved { IDENTIFIED } else { NOT_IDENTIFIED }
+}
+
 fn show_selected_game_context(
     ui: &mut egui::Ui,
     workflow: Option<&CheatWorkflowState>,
@@ -1549,7 +1566,9 @@ fn show_selected_game_context(
     widgets::card(ui, |ui| {
         if let Some(workflow) = workflow {
             let identity_label = match &workflow.identity {
-                CheatStepResource::Ready(_) => "Identity checked",
+                // The step having run is not the game being identified: only
+                // a report that resolves to one game earns the green badge.
+                CheatStepResource::Ready((_, report)) => identity_badge(report),
                 CheatStepResource::Loading { .. } => "Checking identity",
                 CheatStepResource::Failed(_) => "Identity needs review",
                 CheatStepResource::NotLoaded => "Identity not checked",
@@ -1564,7 +1583,7 @@ fn show_selected_game_context(
                 widgets::status_badge(
                     ui,
                     identity_label,
-                    if identity_label == "Identity checked" {
+                    if identity_label == IDENTIFIED {
                         widgets::StatusTone::Success
                     } else {
                         widgets::StatusTone::Warning

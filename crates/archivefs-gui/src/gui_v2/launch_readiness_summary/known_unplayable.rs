@@ -196,9 +196,9 @@ fn words(kind: KnownUnplayable) -> (Cause, &'static str, &'static str) {
             "It is a Wii U game packed into one file. EmuWiz starts Wii U games only from an unpacked game folder so far. Cemu can open a .wua file itself: start Cemu and load the file there. Your file was not looked into and nothing was changed.",
         ),
         KnownUnplayable::PspVitaPackage => (
-            Cause::PlatformUnsupported,
-            "This is a PSP or PS Vita package, not a PS3 game",
-            "The file's own header marks it as a PSP / PS Vita install package, so RPCS3 cannot use it and choosing PS3 for it will not help. It belongs with your PS Vita or PSP games, where the emulator for that system installs it. Your file is fine and nothing was changed.",
+            Cause::FormatUnsupported,
+            "This package (.pkg) can't be started directly",
+            "A .pkg file is an installer, not the game itself. This one is marked for the PSP or PS Vita in its own header, and EmuWiz does not install those from here. It stays listed where you have it. Your file is fine and nothing was changed.",
         ),
     }
 }

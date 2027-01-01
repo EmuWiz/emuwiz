@@ -114,7 +114,7 @@ mod ps4_package_check;
 mod research_coverage;
 mod retroachievements_panel;
 mod running_work;
-mod setup_target;
+pub(crate) mod setup_target;
 mod thegamesdb_panel;
 mod untested_leads_view;
 mod waiting_settings;
@@ -146,6 +146,7 @@ mod media_sets;
 mod museum_copies;
 mod museum_explore;
 mod museum_library;
+mod museum_own;
 mod museum_starts;
 mod page_reads;
 #[cfg(test)]
@@ -270,6 +271,7 @@ mod scan_pause;
 mod scan_stopped;
 #[cfg(test)]
 mod scummvm_journey_tests;
+mod selected_game;
 mod session_tracking;
 mod setup_portability;
 #[cfg(test)]
@@ -1000,6 +1002,8 @@ pub(super) struct App {
     /// What the look at folder names just did, shown once on Home and the
     /// Library with Show and Undo, until it is used or hidden.
     folder_names_notice: Option<String>,
+    /// How many PlayStation packages this start put back, until hidden.
+    packages_notice: Option<usize>,
     library_folders: library_folders_page::State,
     identify_games: identify_games_page::State,
     multi: media_sets::MultiDiscState,
@@ -1221,6 +1225,7 @@ impl App {
             folder_names_running: false,
             folder_names_reload: false,
             folder_names_notice: None,
+            packages_notice: None,
             library_folders: Default::default(),
             identify_games: Default::default(),
             multi: Default::default(),
@@ -2651,6 +2656,8 @@ impl App {
             }
         } else {
             self.parked_museum_game = None;
+            // Entered from another page: the selected game's exhibits open.
+            self.cheats_centre.known.in_library.entered();
         }
         // A held "Close the game window?" belongs to the page just left.
         self.finder_leave = None;
@@ -4492,30 +4499,37 @@ impl App {
                                     self.activity.settle(id, note, settled);
                                     self.finish_folder_systems(Ok(found));
                                 }
-                                Payload::FolderNamesLooked(note) => match note {
-                                    Some(summary) => {
-                                        self.folder_names_running = false;
-                                        self.folder_names_notice = Some(summary.clone());
-                                        self.activity.settle(
-                                            id,
-                                            summary.clone(),
-                                            activity::Settled::Done,
-                                        );
-                                        self.folder_systems.loaded = false;
-                                        // Shown at once: the library is read
-                                        // again quietly.
+                                Payload::FolderNamesLooked { note, packages } => {
+                                    if packages > 0 {
+                                        self.packages_notice = Some(packages);
+                                        self.review.history_choices.read_again();
                                         self.folder_names_reload = true;
                                     }
-                                    None => {
-                                        self.folder_names_running = false;
-                                        self.activity.settle(
-                                            id,
-                                            String::new(),
-                                            activity::Settled::Done,
-                                        );
-                                        self.activity.forget_quiet(id);
+                                    match note {
+                                        Some(summary) => {
+                                            self.folder_names_running = false;
+                                            self.folder_names_notice = Some(summary.clone());
+                                            self.activity.settle(
+                                                id,
+                                                summary.clone(),
+                                                activity::Settled::Done,
+                                            );
+                                            self.folder_systems.loaded = false;
+                                            // Shown at once: the library is read
+                                            // again quietly.
+                                            self.folder_names_reload = true;
+                                        }
+                                        None => {
+                                            self.folder_names_running = false;
+                                            self.activity.settle(
+                                                id,
+                                                String::new(),
+                                                activity::Settled::Done,
+                                            );
+                                            self.activity.forget_quiet(id);
+                                        }
                                     }
-                                },
+                                }
                                 Payload::LibraryFolders(found) => {
                                     let arrived = found.arrived.as_ref();
                                     let note = arrived.map(|a| new_arrivals::said(a).join(" "));
