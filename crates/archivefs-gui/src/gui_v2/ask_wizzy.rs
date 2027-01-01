@@ -103,7 +103,7 @@ pub(super) const ANSWERS: &[Answer] = &[
     Answer {
         pages: &["identify-games", "detect-systems", "dat-catalogues"],
         question: "Why is my game unknown?",
-        answer: "Games are matched against catalogue lists (DATs). If a system has no catalogue, EmuWiz cannot confirm the file. Update the catalogues, then run Identify Games again. A game you cannot identify can still be played.",
+        answer: "Games are matched against catalogue lists (DATs). A game can be unknown for three reasons. It is awaiting its first check: press Identify on its system. No suitable catalogue is available for its system or file format: add a list under DAT Catalogues, and it then gets its first check. Or it was checked and no catalogue lists it: checking again will not change that, another list can. A game you cannot identify can still be played.",
         button: Some(("Open DAT Catalogues", || nav("dat-catalogues"))),
     },
     Answer {
