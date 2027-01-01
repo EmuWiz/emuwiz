@@ -54,6 +54,12 @@ pub const GAMES_PER_SET: usize = 25;
 /// an ordinary disk, so the work lost to a stop is seconds, not minutes.
 pub const BYTES_PER_SET: u64 = 256 * 1024 * 1024;
 
+/// The most games the automatic passes read in one EmuWiz session before
+/// they wait for the next one (or for the person to carry on now): a large
+/// backlog is worked through over several sessions instead of keeping the
+/// drives busy for hours on end. Rechecks and first-time matches together.
+pub const GAMES_PER_SESSION: usize = 5_000;
+
 impl Default for AutoPassLimits {
     fn default() -> Self {
         Self {
@@ -175,6 +181,18 @@ impl AutoPassReport {
     }
     pub fn need_choice(&self) -> usize {
         self.reports().map(|r| r.ambiguous).sum()
+    }
+    /// Games whose read did not answer in time in this pass (a slow or
+    /// sleeping drive, a collection that stopped answering). Never proof
+    /// that anything is missing or damaged; they are tried again later.
+    pub fn storage_slow(&self) -> usize {
+        self.reports()
+            .flat_map(|r| r.not_checked.iter())
+            .filter(|note| {
+                note.reason
+                    .starts_with(super::library_verification::TOOK_TOO_LONG)
+            })
+            .count()
     }
     /// Rows written to the library: the caller reloads it when non-zero.
     pub fn saved(&self) -> usize {

@@ -1830,3 +1830,66 @@ fn identification_waiting_for_a_rename_says_so() {
         "paused by the person: not waiting"
     );
 }
+
+/// r13 backlog bounds: once this session's share is read no pass starts by
+/// itself; the card says so and "Carry on now" reads another share. Each
+/// pass reads at most what is left of the share.
+#[test]
+fn the_backlog_stops_at_the_session_share_until_the_person_carries_on() {
+    use archivefs_core::dat::auto_identify::GAMES_PER_SESSION;
+    let mut state = State::default();
+    let t0 = Instant::now();
+    state.tick(t0, ready());
+    assert_eq!(state.games_left_this_session(), GAMES_PER_SESSION);
+    run(&mut state, t0, |_, _, _| {
+        Ok(report(GAMES_PER_SESSION - 10, 5, 900))
+    });
+    assert_eq!(state.games_left_this_session(), 10);
+    assert!(state.tick(t0 + NEXT_PASS, ready()));
+    run(&mut state, t0, |_, _, _| Ok(report(10, 10, 890)));
+    assert_eq!(state.games_left_this_session(), 0);
+    assert!(!state.up_to_date);
+    assert!(!state.tick(t0 + FIRST_DELAY * 100, ready()));
+    let line = state.status_line();
+    assert!(line.starts_with("Done for this session"), "{line}");
+    assert!(line.contains("Carry on now"), "{line}");
+    state.carry_on_now(t0);
+    assert_eq!(state.games_left_this_session(), GAMES_PER_SESSION);
+    assert!(state.tick(t0, ready()));
+}
+
+/// r13 backlog bounds: a pass whose reads did not answer in time (a slow or
+/// sleeping drive) is followed later, with a longer wait each time, and the
+/// card says why without calling anything missing; a pass that reads
+/// normally again goes back to the short wait.
+#[test]
+fn a_drive_that_does_not_answer_is_asked_again_later_each_time() {
+    use archivefs_core::dat::reaudit::ReauditNote;
+    fn slow(games: usize) -> AutoPassReport {
+        let mut slow = report(1, 1, 50);
+        slow.recheck.as_mut().unwrap().not_checked = (0..games)
+            .map(|i| ReauditNote {
+                archive_id: i as i64,
+                source_id: "gb".into(),
+                path: format!("/drive/{i}.gb").into(),
+                reason: "Could not read content: opening it took too long (tried 2 times)".into(),
+            })
+            .collect();
+        slow
+    }
+    let mut state = State::default();
+    let t0 = Instant::now();
+    state.tick(t0, ready());
+    run(&mut state, t0, |_, _, _| Ok(slow(3)));
+    assert!(!state.tick(t0 + NEXT_PASS, ready()));
+    let first = archivefs_core::storage_state::Backoff::FIRST * 2;
+    assert!(state.tick(t0 + first, ready()));
+    let line = state.status_line();
+    assert!(line.contains("did not answer in time"), "{line}");
+    assert!(line.contains("Nothing is marked missing"), "{line}");
+    run(&mut state, t0, |_, _, _| Ok(slow(2)));
+    assert!(!state.tick(t0 + first, ready()));
+    assert!(state.tick(t0 + first * 2, ready()));
+    run(&mut state, t0, |_, _, _| Ok(report(5, 5, 40)));
+    assert!(state.tick(t0 + NEXT_PASS, ready()));
+}

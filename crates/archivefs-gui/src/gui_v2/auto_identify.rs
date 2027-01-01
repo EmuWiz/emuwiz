@@ -148,6 +148,16 @@ pub(super) struct State {
     pub include_local_archives: bool,
     /// The person stopped it until EmuWiz is opened again.
     pub stopped_for_session: bool,
+    /// This session's share of the backlog is read
+    /// ([`archivefs_core::dat::auto_identify::GAMES_PER_SESSION`]): the rest
+    /// waits for the next session, or for "Carry on now".
+    session_share_done: bool,
+    /// The games a carry-on-now started from: the share counts from here.
+    share_from: usize,
+    /// The last pass found a drive too slow to answer (games not read):
+    /// the next one waits longer each time, and says why.
+    slow_storage: Option<usize>,
+    slow_backoff: archivefs_core::storage_state::Backoff,
     /// Something asked for a pass, not before this moment.
     pub due: Option<Instant>,
     pub running: Option<Running>,
@@ -285,6 +295,10 @@ impl Default for State {
             include_remote: false,
             include_local_archives: true,
             stopped_for_session: false,
+            session_share_done: false,
+            share_from: 0,
+            slow_storage: None,
+            slow_backoff: Default::default(),
             due: None,
             running: None,
             totals: Totals::default(),
@@ -463,6 +477,7 @@ impl State {
         frame.ready
             && self.enabled
             && !self.stopped_for_session
+            && !self.session_share_done
             && !frame.others_busy
             && !frame.loading
             && !self.waits_for_the_plan()
@@ -769,6 +784,19 @@ impl State {
 
     pub(super) fn resume(&mut self, now: Instant) {
         self.stopped_for_session = false;
+        self.ask(now);
+    }
+
+    /// How many more games this session's share allows.
+    pub(super) fn games_left_this_session(&self) -> usize {
+        archivefs_core::dat::auto_identify::GAMES_PER_SESSION
+            .saturating_sub(self.totals.read.saturating_sub(self.share_from))
+    }
+
+    /// "Carry on now": another share of the backlog in this session.
+    pub(super) fn carry_on_now(&mut self, now: Instant) {
+        self.session_share_done = false;
+        self.share_from = self.totals.read;
         self.ask(now);
     }
 
@@ -1233,7 +1261,30 @@ impl State {
                 self.totals.no_match += report.no_match();
                 self.totals.need_choice += report.need_choice();
                 self.up_to_date = false;
+                let slow = report.storage_slow();
+                self.slow_storage = (slow > 0).then_some(slow);
+                self.slow_backoff = if slow > 0 {
+                    self.slow_backoff
+                        .after(archivefs_core::storage_state::StorageState::TimedOut)
+                } else {
+                    Default::default()
+                };
                 match &report.held {
+                    None if report.more_to_do()
+                        && self.totals.read.saturating_sub(self.share_from)
+                            >= archivefs_core::dat::auto_identify::GAMES_PER_SESSION =>
+                    {
+                        log::info!(
+                            "pass: this session's share read ({} games); the rest waits for the next session",
+                            self.totals.read
+                        );
+                        self.session_share_done = true;
+                    }
+                    // A drive that did not answer is not asked again at once:
+                    // the wait grows (5 s doubling to 2 min) while it stays slow.
+                    None if report.more_to_do() && slow > 0 => {
+                        self.ask(now + self.slow_backoff.wait())
+                    }
                     None if report.more_to_do() => self.ask(now + NEXT_PASS),
                     None => {
                         self.up_to_date = true;
@@ -1317,6 +1368,13 @@ impl State {
         if let Some(problem) = &self.problem {
             return format!("Waiting to try again: {problem}");
         }
+        if self.session_share_done {
+            return format!(
+                "Done for this session: {} games read, so your drives are not kept busy for hours. The rest carries on by itself the next time EmuWiz opens, or press Carry on now. This session: {}.",
+                count(self.totals.read),
+                totals(&self.totals)
+            );
+        }
         if self.nothing_scanned {
             return NOTHING_SCANNED_SUMMARY.into();
         }
@@ -1350,6 +1408,15 @@ impl State {
                 totals(&self.totals)
             );
         }
+        if let Some(slow) = self.slow_storage
+            && self.due.is_some()
+        {
+            return format!(
+                "Waiting a little: {} games were on a drive that did not answer in time (it may be asleep or busy). Nothing is marked missing; they are tried again later, with longer waits while the drive stays slow. This session: {}.",
+                count(slow),
+                totals(&self.totals)
+            );
+        }
         if self.due.is_some() && self.waits_for_the_plan() {
             return "Counting your games first. Starts by itself right after that.".into();
         }
@@ -1376,6 +1443,16 @@ impl State {
                     }
                 } else if self.stopped_for_session && ui.small_button("Resume").clicked() {
                     self.resume(now);
+                } else if self.session_share_done
+                    && ui
+                        .small_button("Carry on now")
+                        .on_hover_text(format!(
+                            "Reads up to {} more games now, at the lowest priority.",
+                            count(archivefs_core::dat::auto_identify::GAMES_PER_SESSION)
+                        ))
+                        .clicked()
+                {
+                    self.carry_on_now(now);
                 } else if self.held_by_game().is_some()
                     && ui
                         .small_button(ANYWAY)
@@ -1952,6 +2029,7 @@ fn production_pass(
     person_stop: &AtomicBool,
     include_remote: bool,
     include_local_archives: bool,
+    games_left_this_session: usize,
 ) -> Result<AutoPassReport, String> {
     crate::gui_v2::backend::name_this_worker(c"identify-games");
     lower_this_thread_priority();
@@ -2002,7 +2080,13 @@ fn production_pass(
             include_local_archives,
             planning_stop: Some(person_stop),
         },
-        AutoPassLimits::default(),
+        {
+            let limits = AutoPassLimits::default();
+            AutoPassLimits {
+                games_per_pass: limits.games_per_pass.min(games_left_this_session.max(1)),
+                ..limits
+            }
+        },
         cancel,
         progress,
         &mut kept,
@@ -2295,6 +2379,7 @@ impl super::App {
             let person_stop = self.auto_identify.person_stop_for_pass();
             let include_remote = self.auto_identify.include_remote;
             let include_local_archives = self.auto_identify.include_local_archives;
+            let games_left = self.auto_identify.games_left_this_session();
             self.auto_identify
                 .start_with(move |cancel, others, progress| {
                     production_pass(
@@ -2305,6 +2390,7 @@ impl super::App {
                         &person_stop,
                         include_remote,
                         include_local_archives,
+                        games_left,
                     )
                 });
         }
