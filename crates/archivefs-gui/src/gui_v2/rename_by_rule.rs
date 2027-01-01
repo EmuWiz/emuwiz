@@ -2919,7 +2919,7 @@ impl super::App {
             // Handled on the page itself (the tidy rule), never sent here.
             WhyAction::Tidy => {}
             WhyAction::UseList { platform, list } => {
-                let outcome = self.use_list_for_system(&list, &platform);
+                let outcome = self.use_list_for_system(&list, &platform, context);
                 match outcome {
                     Ok(words) => {
                         self.rename_rule.message =
@@ -2940,16 +2940,33 @@ impl super::App {
         }
     }
 
+    /// The catalogue page's workflows, made now when no page has needed them
+    /// yet: they start empty in a new window, and this choice can be the
+    /// first thing to want them (it said "not available now" before).
+    fn ensure_catalogue_workflows(
+        &mut self,
+        context: &egui::Context,
+    ) -> &mut super::native_workflows::NativeWorkflows {
+        self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                context.clone(),
+            ))
+        })
+    }
+
     /// The person's choice of an installed list for a system, through the
     /// catalogue page's own writer (the same save and take-back as there).
     /// It marks nothing verified: the games are checked against it after.
-    fn use_list_for_system(&mut self, list: &str, platform: &str) -> Result<String, String> {
-        if let Some(workflows) = self.native_workflows.as_mut() {
-            workflows
-                .app
-                .ensure_dat_sources_page_loaded()
-                .map_err(|error| format!("Not saved: {error}"))?;
-        }
+    fn use_list_for_system(
+        &mut self,
+        list: &str,
+        platform: &str,
+        context: &egui::Context,
+    ) -> Result<String, String> {
+        self.ensure_catalogue_workflows(context)
+            .app
+            .ensure_dat_sources_page_loaded()
+            .map_err(|error| format!("Not saved: {error}"))?;
         let page = self
             .catalogue_page()
             .ok_or_else(|| "Not saved: the catalogue list is not available now.".to_owned())?;
@@ -3026,6 +3043,18 @@ pub(super) use view::{setup_open, show_rule_card};
 mod tests {
     use super::*;
     use archivefs_core::dat::rom_organisation::name_sources::CandidateStatus;
+
+    /// "Use it and check these games" was the first thing to want the
+    /// catalogue page in a new window: it found no workflows and said the
+    /// list was "not available now".
+    #[test]
+    fn choosing_a_list_in_a_new_window_makes_the_catalogue_workflows() {
+        let context = egui::Context::default();
+        let mut app = crate::gui_v2::tests::fixture(&context);
+        app.native_workflows = None;
+        app.ensure_catalogue_workflows(&context);
+        assert!(app.native_workflows.is_some());
+    }
 
     /// Reviewer B D3: the kept line is appended to failures and "not started",
     /// never replacing them.
