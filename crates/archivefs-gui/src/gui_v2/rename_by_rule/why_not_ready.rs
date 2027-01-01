@@ -392,7 +392,7 @@ mod tests {
         assert_eq!(count(NotReady::CheckedNoMatch), 1);
         assert_eq!(count(NotReady::NeedsDecision), 0);
         // Saved checks say the same without this window's check: in no list
-        // is a no-match, lists that disagree are a decision.
+        // or not settled is a no-match, lists that disagree are a decision.
         let mut saved = row("/g/saved.nes");
         saved.preview = Err(
             archivefs_core::dat::rom_organisation::name_sources::checked_not_listed("2026-12-26"),
@@ -400,6 +400,10 @@ mod tests {
         assert_eq!(not_ready(&state, &saved), Some(NotReady::CheckedNoMatch));
         saved.preview = Err(
             archivefs_core::dat::rom_organisation::name_sources::checked_no_answer("2026-12-26"),
+        );
+        assert_eq!(not_ready(&state, &saved), Some(NotReady::CheckedNoMatch));
+        saved.preview = Err(
+            archivefs_core::dat::rom_organisation::name_sources::checked_needs_choice("2026-12-26"),
         );
         assert_eq!(not_ready(&state, &saved), Some(NotReady::NeedsDecision));
         // A file that changed since its check is neither.

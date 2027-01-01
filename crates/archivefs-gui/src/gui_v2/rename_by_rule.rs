@@ -2839,7 +2839,7 @@ pub(super) fn not_ready(state: &RuleState, row: &RuleRow) -> Option<NotReady> {
     if row.preview.is_err()
         && matches!(
             group,
-            RenameGroup::NotCheckedYet | RenameGroup::NeedsDecision
+            RenameGroup::NotCheckedYet | RenameGroup::CheckedNoMatch | RenameGroup::NeedsDecision
         )
     {
         if matches!(
@@ -2850,7 +2850,23 @@ pub(super) fn not_ready(state: &RuleState, row: &RuleRow) -> Option<NotReady> {
         }
         match catalogue_route::state_of(state, row) {
             Some(CheckState::AbsentFromCatalogues) => return Some(NotReady::CheckedNoMatch),
-            Some(CheckState::Inconclusive) => return Some(NotReady::NeedsDecision),
+            // Only lists that disagree leave a choice; any other check the
+            // lists could not settle is an answer with nothing to decide.
+            Some(CheckState::Inconclusive) => {
+                let choice = matches!(
+                    state.check_games.outcome_of(&row.source),
+                    Some(check_games::GameOutcome::FitsSeveral)
+                ) || row.preview.as_ref().err().is_some_and(|why| {
+                    archivefs_core::dat::rom_organisation::name_sources::is_checked_needs_choice(
+                        why,
+                    )
+                });
+                return Some(if choice {
+                    NotReady::NeedsDecision
+                } else {
+                    NotReady::CheckedNoMatch
+                });
+            }
             Some(CheckState::NotCheckedYet) => return Some(NotReady::AwaitingFirstCheck),
             Some(
                 CheckState::CatalogueNotInstalled
@@ -2864,6 +2880,7 @@ pub(super) fn not_ready(state: &RuleState, row: &RuleRow) -> Option<NotReady> {
         RenameGroup::NotCheckedYet => Some(NotReady::AwaitingFirstCheck),
         RenameGroup::CannotRenameHere => Some(NotReady::CannotRenameHere),
         RenameGroup::TitleOnly => Some(NotReady::TitleOnly),
+        RenameGroup::CheckedNoMatch => Some(NotReady::CheckedNoMatch),
         RenameGroup::NeedsDecision => Some(NotReady::NeedsDecision),
         RenameGroup::Ready | RenameGroup::LeftAsIs => None,
     }

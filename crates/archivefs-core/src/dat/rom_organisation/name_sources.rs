@@ -609,6 +609,22 @@ pub fn checked_not_listed(date: &str) -> String {
     format!("{CHECKED_NO_ANSWER}{NONE_LISTS_IT} (checked {date}).")
 }
 
+/// The reason for a checked game whose lists disagree about it, or list it
+/// more than once: the one unsettled result a person can settle by choosing.
+pub fn checked_needs_choice(date: &str) -> String {
+    format!("{CHECKED_NO_ANSWER}{NEEDS_CHOICE} (checked {date}).")
+}
+
+/// Follows [`CHECKED_NO_ANSWER`] in the reason of such a game.
+pub const NEEDS_CHOICE: &str = ": its lists disagree about it, so the choice is yours";
+
+/// Whether `reason` is that of a checked game the person can settle.
+pub fn is_checked_needs_choice(reason: &str) -> bool {
+    reason
+        .strip_prefix(CHECKED_NO_ANSWER)
+        .is_some_and(|rest| rest.starts_with(NEEDS_CHOICE))
+}
+
 /// Follows [`CHECKED_NO_ANSWER`] in the reason of a game no installed
 /// catalogue lists (as against one the catalogues disagree about).
 pub const NONE_LISTS_IT: &str = ": none of them lists it";
@@ -703,7 +719,11 @@ pub enum RenameGroup {
     CannotRenameHere,
     /// The file keeps its name by design; its library title can change.
     TitleOnly,
-    /// A real conflict or an unsettled catalogue match: the person decides.
+    /// Checked against the installed lists and not named by them (in no
+    /// list, or nothing they say settles it): another list can change that,
+    /// another check cannot. Nothing to decide.
+    CheckedNoMatch,
+    /// A real conflict, or lists that disagree: the person decides.
     NeedsDecision,
 }
 
@@ -729,8 +749,14 @@ impl SkipKind {
                     RenameGroup::TitleOnly
                 }
             }
-            SkipKind::NoCatalogueListsIt
-            | SkipKind::NameOpen
+            SkipKind::NoCatalogueListsIt => {
+                if is_checked_needs_choice(reason) {
+                    RenameGroup::NeedsDecision
+                } else {
+                    RenameGroup::CheckedNoMatch
+                }
+            }
+            SkipKind::NameOpen
             | SkipKind::DestinationExists
             | SkipKind::PossibleExtraCopy
             | SkipKind::CaseOnly
@@ -1310,7 +1336,19 @@ fn preview_by_rule_streaming_inner(
                     })
                     .filter(|note| note.settled);
                 match noted {
-                    Some(note) => Err(checked_no_answer(&note.date)),
+                    // Only lists that disagree (or list it twice) leave a
+                    // choice to the person: the shared reading of the note.
+                    Some(note) => {
+                        let plain =
+                            crate::dat::collection_counts::plain_unsettled_reason(&note.reason);
+                        if plain == crate::dat::collection_counts::REASON_DIFFERENT_NAMES
+                            || plain == crate::dat::collection_counts::REASON_LISTED_TWICE
+                        {
+                            Err(checked_needs_choice(&note.date))
+                        } else {
+                            Err(checked_no_answer(&note.date))
+                        }
+                    }
                     // A current "none of them lists it" is an answer too,
                     // not a game waiting for a check.
                     None => match current_not_listed_date(database, id, catalogues) {
@@ -1782,7 +1820,16 @@ mod tests {
             RenameGroup::NeedsDecision,
             "a big same-size file is not called a copy until it is proved"
         );
-        assert_eq!(group(CHECKED_NO_ANSWER, None), RenameGroup::NeedsDecision);
+        assert_eq!(group(CHECKED_NO_ANSWER, None), RenameGroup::CheckedNoMatch);
+        assert_eq!(
+            group(&checked_not_listed("2026-12-26"), None),
+            RenameGroup::CheckedNoMatch
+        );
+        assert_eq!(
+            group(&checked_needs_choice("2026-12-26"), None),
+            RenameGroup::NeedsDecision,
+            "only lists that disagree leave a choice"
+        );
     }
 
     #[test]
