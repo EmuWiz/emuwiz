@@ -146,6 +146,7 @@ mod media_sets;
 mod museum_copies;
 mod museum_explore;
 mod museum_library;
+mod museum_own;
 mod museum_starts;
 mod page_reads;
 #[cfg(test)]

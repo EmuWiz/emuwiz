@@ -880,6 +880,8 @@ impl App {
                 );
                 self.cheats_centre.known.measured_width = ui.available_width();
                 self.museum_library(ui);
+                self.museum_investigate_link(ui);
+                self.museum_own_discoveries(ui);
                 self.cheats_centre
                     .known
                     .show_in_museum(ui, Some(&mut self.artwork));
