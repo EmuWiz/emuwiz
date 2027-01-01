@@ -1452,6 +1452,13 @@ fn the_receipts_of_one_selection_are_one_history_row_and_one_undo() {
     );
     // Read from the receipts, so also after a restart.
     assert!(duplicates_bulk::last_selection(&history).is_some());
+
+    // With the last one done, the page asks once for the library again.
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.library_reload_wanted = false;
+    app.put_back_next();
+    assert!(app.library_reload_wanted);
 }
 
 #[test]

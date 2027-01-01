@@ -337,6 +337,7 @@ fn confirm(context: &egui::Context, asked: &mut Removing) -> Option<bool> {
                     }
                 });
             ui.label("Each file is compared with its kept copy shortly before it is deleted. If that copy is missing or different, the file stays in quarantine. Do not move, change or delete the kept copies until this has finished.");
+            ui.label("The other files in quarantine can still be put back. Before going back to an older EmuWiz, put back what you want to keep. If an older one refuses, nothing is lost: put the files back here with this version.");
             ui.checkbox(
                 &mut asked.understood,
                 "I understand that these files are deleted for good",

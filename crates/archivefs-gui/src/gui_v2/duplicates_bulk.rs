@@ -692,7 +692,13 @@ impl App {
             |app: &Self, one: &PutBack| still_to_put_back(&app.repair_history, one) > 0;
         let tried = self.duplicate_review.bulk.trying.take();
         let trying = tried.is_some();
-        if tried.is_some_and(|one| still_aside(self, &one)) {
+        let cut_short = tried.is_some_and(|one| still_aside(self, &one));
+        if cut_short || self.duplicate_review.bulk.putting_back.is_empty() {
+            // The checks of what came back were saved again: show them now,
+            // once, when the last receipt is done.
+            self.library_reload_wanted = true;
+        }
+        if cut_short {
             self.duplicate_review.bulk.putting_back.clear();
             return;
         }
