@@ -172,9 +172,7 @@ impl LaunchAssessment {
             .iter()
             .find(|(id, _)| id.eq_ignore_ascii_case(emulator_id))
             .map(|(_, detail)| detail.as_str())
-            .unwrap_or(
-                "no usable settings folder was found for it yet; start the emulator once so it creates one",
-            );
+            .unwrap_or(NEEDS_FIRST_START);
         LaunchSupport::NotLaunchableYet {
             reason: first.to_string(),
         }
@@ -199,6 +197,11 @@ impl LaunchAssessment {
         }
     }
 }
+
+/// Why a copy that was never opened cannot start games yet. A page that shows
+/// this reason can offer to open the copy.
+pub const NEEDS_FIRST_START: &str =
+    "no usable settings folder was found for it yet; start the emulator once so it creates one";
 
 /// Every root the assessment needs. Built from the environment in
 /// production and from a temp directory in tests.
