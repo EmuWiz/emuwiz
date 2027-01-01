@@ -3527,6 +3527,7 @@ fn every_system_name_takes_the_article_it_is_spoken_with() {
         "Acorn Atom",
         "Acorn Electron",
         "Acorn Risc PC",
+        "Aleck 64",
         "Amiga",
         "Amiga CD32",
         "AmigaCD32",
@@ -3550,6 +3551,7 @@ fn every_system_name_takes_the_article_it_is_spoken_with() {
         "AtariST",
         "Enterprise",
         "Enterprise 64/128",
+        "Epoch Game Pocket Computer",
         "FM Towns",
         "Intellivision",
         "Interton VC 4000",
@@ -3563,7 +3565,11 @@ fn every_system_name_takes_the_article_it_is_spoken_with() {
         "NEC PC-98",
         "NEC PC-9801",
         "NES",
+        "NUON",
         "Oric",
+        "RCA Studio II",
+        "SC-3000",
+        "SG-1000",
         "Xbox",
         "Xbox360",
     ];
@@ -3604,6 +3610,177 @@ fn dragon_collection_folders_resolve_to_the_dragon_platform() {
             detect::platform_for_folder_name(folder).map(|platform| platform.id),
             Some("Dragon / Tandy CoCo"),
             "{folder}"
+        );
+    }
+}
+
+/// Every folder name the owner's RomM / ES-DE collections use for a system the
+/// registry did not know. Recognised, not playable: no emulator is implied.
+#[test]
+fn recovered_collection_folder_names_resolve_to_their_own_system() {
+    for (folder, expected) in [
+        ("sufami-turbo", "Sufami Turbo"),
+        ("sufami", "Sufami Turbo"),
+        ("fairchild-channel-f", "Channel F"),
+        ("channelf", "Channel F"),
+        ("fds", "Famicom Disk System"),
+        ("mega-duck-slash-cougar-boy", "Mega Duck"),
+        ("megaduck", "Mega Duck"),
+        ("myvision", "My Vision"),
+        ("videopac-g7400", "Videopac G7400"),
+        ("sc3000", "SC-3000"),
+        ("sg1000", "SG-1000"),
+        ("SG-1000", "SG-1000"),
+        ("yamaha-copera", "Yamaha Copera"),
+        ("epoch-game-pocket-computer", "Game Pocket Computer"),
+        ("rca-studio-ii", "RCA Studio II"),
+        ("aleck64", "Aleck 64"),
+        ("sharp-mz-80k7008001500", "Sharp MZ"),
+        ("sharp-mz-2200", "Sharp MZ-2200"),
+        ("x1", "Sharp X1"),
+        ("ti-994a", "TI-99/4A"),
+        ("ti99", "TI-99/4A"),
+        ("game-dot-com", "Game.com"),
+        ("gamecom", "Game.com"),
+        ("visicom", "Visicom"),
+        ("creativision", "CreatiVision"),
+        ("crvision", "CreatiVision"),
+        ("vsmile", "V.Smile"),
+        ("sanyo-mbc-550", "Sanyo MBC-550"),
+        ("telenova-compis", "Telenova Compis"),
+        ("nuon", "NUON"),
+        ("leapster", "Leapster"),
+        ("project-egg", "Project EGG"),
+        ("gizmondo", "Gizmondo"),
+        ("pasopia", "Pasopia"),
+        ("zeebo", "Zeebo"),
+    ] {
+        assert_eq!(platform_for_folder(folder), Some(expected), "{folder}");
+        let platform = platform_by_id(expected).expect("registered");
+        assert!(
+            platform.preferred_emulator.is_none(),
+            "{expected} must not imply an emulator route"
+        );
+    }
+    // The DSi is not folded into the Nintendo DS, and until the header's unit
+    // code is read its folder names no system at all (owner, 31 Dec 2026).
+    for folder in ["nintendo-dsi", "dsi", "nintendo-dsiware", "dsiware"] {
+        assert_eq!(platform_for_folder(folder), None, "{folder}");
+    }
+}
+
+/// Owner, 31 Dec 2026: a folder that names a system with no emulator route
+/// never outranks what the file shows for a playable system, and names only
+/// files that show nothing better.
+#[test]
+fn a_folder_only_system_never_takes_a_file_that_shows_a_playable_system() {
+    let tree = TempTree::new("folder-only-never-takes");
+    // A DS cartridge (unit code 00) and a DSi-enhanced one (02) in a DSi
+    // folder stay Nintendo DS.
+    for (name, unit) in [("Plain.nds", 0_u8), ("Enhanced.nds", 2_u8)] {
+        let mut rom = vec![0_u8; 0x200];
+        rom[0x12] = unit;
+        let target = tree.file(&format!("nintendo-dsi/{name}"), &rom);
+        let report = detect_platform_report(
+            &DetectionRequest::new(&target, tree.path()).inspecting_content(),
+        );
+        assert_eq!(report.platform, Some("Nintendo DS"), "{name}");
+    }
+    // A `.fds` disk under `fds/` stays with the system it can be played as.
+    let disk = tree.file("fds/Disk.fds", b"FDS\x1a");
+    let report =
+        detect_platform_report(&DetectionRequest::new(&disk, tree.path()).inspecting_content());
+    assert_ne!(report.platform, Some("Famicom Disk System"));
+    assert_ne!(report.deciding_source, Some(DetectionSource::FolderAlias));
+    // A file that shows nothing better is still named by the folder.
+    let unknown = tree.file("zeebo/Some.dat", b"nothing to see");
+    let report =
+        detect_platform_report(&DetectionRequest::new(&unknown, tree.path()).inspecting_content());
+    assert_eq!(report.platform, Some("Zeebo"));
+    assert_eq!(report.deciding_source, Some(DetectionSource::FolderAlias));
+}
+
+#[test]
+fn a_mega_drive_bin_or_md_in_a_folder_only_folder_stays_mega_drive() {
+    let tree = TempTree::new("project-egg-bin");
+    // A real Mega Drive header. `.bin` and `.md` are endings playable systems
+    // use too, so a folder naming a system with no emulator route never takes
+    // the file (owner, 31 Dec 2026).
+    let mut package = vec![0_u8; 0x200];
+    package[0x100..0x10f].copy_from_slice(b"SEGA MEGA DRIVE");
+    for folder in [
+        "project-egg",
+        "fairchild-channel-f",
+        "mega-duck-slash-cougar-boy",
+    ] {
+        for name in ["Game.bin", "Game.md"] {
+            let file = tree.file(&format!("{folder}/{name}"), &package);
+            let report = detect_platform_report(
+                &DetectionRequest::new(&file, tree.path()).inspecting_content(),
+            );
+            assert_eq!(report.platform, Some("MegaDrive"), "{folder}/{name}");
+        }
+    }
+    let target = tree.file("project-egg/Some Package.bin", &package);
+    // Still listed as a package of that folder, so it is not lost.
+    assert_eq!(
+        crate::archive_kind_in_root(&target, tree.path()),
+        Some(crate::ArchiveKind::DirectGameImage),
+        "a `.bin` under project-egg is listed, as a package of that folder"
+    );
+    assert_eq!(
+        crate::detect_platform_from_folder_alias_with_match(&target, tree.path())
+            .map(|(platform, _)| platform),
+        Some("Project EGG")
+    );
+    // A folder that names a system the scan has no listing for is only a
+    // hint: a real Mega Drive cartridge header there is still listed, as Mega
+    // Drive (owner, 31 Dec 2026), never left out.
+    let elsewhere = tree.file("zeebo/Some.bin", &package);
+    assert_eq!(
+        crate::archive_kind_in_root(&elsewhere, tree.path()),
+        Some(crate::ArchiveKind::MegaDriveRom)
+    );
+
+    // Control: the same bytes in a folder that names nothing still read as before.
+    let control = tree.file("unsorted/mystery.bin", &package);
+    assert_eq!(
+        crate::archive_kind_in_root(&control, tree.path()),
+        Some(crate::ArchiveKind::MegaDriveRom)
+    );
+}
+
+/// Owner, 31 Dec 2026: a valid Mega Drive cartridge is listed whatever folder
+/// it is in; a folder name is a hint, never a filter. A text file with the
+/// same ending is still never a game.
+#[test]
+fn a_mega_drive_cartridge_is_listed_whatever_folder_it_is_in() {
+    let tree = TempTree::new("md-in-other-folders");
+    let mut rom = vec![0_u8; 0x200];
+    rom[0x100..0x10f].copy_from_slice(b"SEGA MEGA DRIVE");
+    for folder in [
+        "fairchild-channel-f",
+        "mega-duck-slash-cougar-boy",
+        "project-egg",
+        "zeebo",
+        "unsorted",
+    ] {
+        let file = tree.file(&format!("{folder}/Game.md"), &rom);
+        assert_eq!(
+            crate::archive_kind_in_root(&file, tree.path()),
+            Some(crate::ArchiveKind::MegaDriveRom),
+            "{folder}/Game.md is not listed"
+        );
+    }
+    for folder in ["fairchild-channel-f", "project-egg", "unsorted"] {
+        let readme = tree.file(
+            &format!("{folder}/README.md"),
+            b"# Notes\nnot a cartridge\n",
+        );
+        assert_eq!(
+            crate::archive_kind_in_root(&readme, tree.path()),
+            None,
+            "{folder}/README.md"
         );
     }
 }

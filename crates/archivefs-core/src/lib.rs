@@ -416,6 +416,7 @@ pub use library_views::{
 /// DAT catalogues and Hasheous later.
 pub mod identity_source;
 pub mod loose_cartridge;
+mod package_listing;
 /// Explicit, user-approved descriptive metadata enrichment. This is kept
 /// separate from identity/platform evidence by construction.
 pub mod screenscraper_enrichment;
@@ -890,6 +891,8 @@ pub mod classic_poke_family;
 /// Per-game, read-only view of classic POKE trainers (never applies anything).
 pub mod classic_trainer_evidence;
 pub mod confirmed_folders;
+/// The person's word that a game worked, kept apart from play history.
+pub mod confirmed_playback;
 /// Re-points ES-DE gamelist entries at games EmuWiz moved.
 pub mod es_de_gamelist_relink;
 /// Renames ES-DE's downloaded artwork to follow games EmuWiz moved.
@@ -5825,6 +5828,12 @@ pub(crate) fn archive_kind_in_root(path: &Path, source_root: &Path) -> Option<Ar
     if let Some(kind) = archive_kind(path) {
         return Some(kind);
     }
+    // A raw dump under a folder that names a system EmuWiz can only name from
+    // the folder: listed as that system, not verified, from the folder name
+    // alone (see `package_listing`). Never a content guess.
+    if package_listing::lists(path, source_root) {
+        return Some(ArchiveKind::DirectGameImage);
+    }
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     // A `.bin` directly in a folder naming a cartridge system with raw `.bin`
     // dumps: catalogued when its size/header fits, unless it is a proven
@@ -5852,12 +5861,29 @@ pub(crate) fn archive_kind_in_root(path: &Path, source_root: &Path) -> Option<Ar
     // A folder that names a *different* platform is a positive refusal, not
     // merely an absence of support: a `.gen` inside a ScummVM game directory
     // is a resource file, whatever its extension suggests.
-    let contradicted = detect_platform_from_folder_alias_with_match(path, source_root)
-        .is_some_and(|(platform, _)| platform != "MegaDrive");
+    //
+    // A folder that names a system EmuWiz knows by its name alone (Channel F,
+    // Mega Duck, Project EGG...) is only a hint (owner, 31 Dec 2026): a file
+    // there that carries a real Mega Drive cartridge header is still listed,
+    // so it is never silently left out. Without that header it is not.
+    let folder_says = detect_platform_from_folder_alias_with_match(path, source_root)
+        .map(|(platform, _)| platform);
+    let folder_only = folder_says.is_some_and(package_listing::is_name_only);
+    let contradicted = folder_says.is_some_and(|platform| platform != "MegaDrive") && !folder_only;
     if contradicted {
         return None;
     }
-    let header_match = !nested_match && !source_root_match && has_mega_drive_cartridge_header(path);
+    // A folder that states another system in words ("project egg", or a name
+    // such as "microsoft_xbox360_f_part1") is the same refusal: a `.bin` there
+    // is never given a system from a content guess.
+    // Only the folders inside the source root count: nothing above it takes part.
+    let named_elsewhere = path.strip_prefix(source_root).is_ok_and(|inside| {
+        platform::other_system::other_system_from_folders(inside, "MegaDrive").is_some()
+    });
+    let header_match = !nested_match
+        && !source_root_match
+        && (folder_only || !named_elsewhere)
+        && has_mega_drive_cartridge_header(path);
     (nested_match || source_root_match || header_match).then_some(ArchiveKind::MegaDriveRom)
 }
 
@@ -8759,7 +8785,7 @@ impl<'a> ArchiveScanner<'a> {
                 && fingerprint.parser_version == ARCHIVE_PARSER_VERSION
                 && fingerprint.size_bytes == metadata.len()
                 && Some(fingerprint.modified_time_ns) == mtime_ns
-                && non_archive_verdict_is_still_current(path, verdict)
+                && non_archive_verdict_is_still_current_in_root(path, source_root, verdict)
             {
                 timings.reused += 1;
                 return None;
@@ -8917,7 +8943,9 @@ impl<'a> ArchiveScanner<'a> {
         fingerprint
             .non_archive_kind
             .as_deref()
-            .is_some_and(|verdict| non_archive_verdict_is_still_current(path, verdict))
+            .is_some_and(|verdict| {
+                non_archive_verdict_is_still_current_in_root(path, source_root, verdict)
+            })
             && fingerprint.cache_version == SCAN_CACHE_VERSION
             && fingerprint.scanner_version == SCANNER_VERSION
             && fingerprint.parser_version == ARCHIVE_PARSER_VERSION
@@ -9085,6 +9113,22 @@ fn non_archive_verdict_is_still_current(path: &Path, verdict: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// [`non_archive_verdict_is_still_current`], and a file the name-only table
+/// now lists is no longer "skipped": an earlier scan noted it as unsupported
+/// or ambiguous, but under a folder that names one of those systems, with that
+/// system's own ending, it is listed. Name only, no file read; the file's
+/// fresh row replaces the note, so this happens once per file.
+fn non_archive_verdict_is_still_current_in_root(
+    path: &Path,
+    source_root: &Path,
+    verdict: &str,
+) -> bool {
+    if matches!(verdict, "unsupported" | "ambiguous") && package_listing::lists(path, source_root) {
+        return false;
+    }
+    non_archive_verdict_is_still_current(path, verdict)
 }
 
 /// What kind of entry a recognised game folder is, read from its own

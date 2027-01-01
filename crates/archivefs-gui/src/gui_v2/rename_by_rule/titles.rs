@@ -310,7 +310,7 @@ pub(super) fn scummvm_reason_for(platform_source: Option<&str>) -> &'static str 
 }
 
 /// Why a game on read-only storage keeps its file name.
-const READ_ONLY_SOURCE: &str =
+pub(super) const READ_ONLY_SOURCE: &str =
     "Read-only here, so the file keeps its name. Its library title can change.";
 
 /// Why this row's file keeps its name, in words.
@@ -474,6 +474,9 @@ pub(in crate::gui_v2) struct Titles {
     pub editing: Option<(PathBuf, String)>,
     pub confirming: bool,
     running: Option<Receiver<Outcome>>,
+    /// What the page said of the last title change: with it stands the way to
+    /// its Undo.
+    pub said: Option<String>,
 }
 
 impl Titles {
@@ -591,23 +594,29 @@ impl RuleState {
         match result {
             Ok((done, applied)) => {
                 let mut line = format!(
-                    "Changed {} library title{}. Files were not touched. Undo is in History.",
+                    "Changed {} library title{}. Files were not touched. You can undo this in History.",
                     done.changed,
                     if done.changed == 1 { "" } else { "s" }
                 );
                 if let Some((_, why)) = done.skipped.first() {
                     line += &format!(" {} left as they were: {why}", done.skipped.len());
                 }
-                for (path, title) in &applied {
+                for (path, _) in &applied {
                     self.titles.typed.remove(path);
                     self.titles.accepted.remove(path);
                     self.titles.detected.forget(path);
-                    for game in self.last_games.iter_mut().filter(|g| g.path == *path) {
-                        game.title = title.clone();
+                }
+                // One pass: a search of the library per title held the window.
+                let titles: HashMap<&PathBuf, &String> =
+                    applied.iter().map(|(path, title)| (path, title)).collect();
+                for game in &mut self.last_games {
+                    if let Some(title) = titles.get(&game.path) {
+                        game.title = (*title).clone();
                     }
                 }
                 let games = self.last_games.clone();
                 self.start_preview(games);
+                self.titles.said = Some(line.clone());
                 self.message = Some(line);
                 Some(applied.into_iter().map(|(path, _)| path).collect())
             }
@@ -710,11 +719,12 @@ pub(super) const OWN_TITLE_HOVER: &str =
 pub(super) fn controls(ui: &mut egui::Ui, state: &mut RuleState, busy: bool) {
     // Two passes over every game, each frame: kept while nothing they read changed.
     let state_name = format!(
-        "{:?}:{}",
+        "{:?}:{}:{}",
         state.effective_kind(),
-        state.titles.accepted.len() + state.titles.detected.len()
+        state.titles.accepted.len() + state.titles.detected.len(),
+        state.titles.typed.len()
     );
-    let count = state.memoised(format!("titles-pending:{state_name}"), || {
+    let count_now = || {
         pending(
             &state.rows,
             &state.excluded,
@@ -722,7 +732,14 @@ pub(super) fn controls(ui: &mut egui::Ui, state: &mut RuleState, busy: bool) {
             &state.titles,
         )
         .len()
-    });
+    };
+    let name = format!("titles-pending:{state_name}");
+    // The number in the question is the number that changes, never an old one.
+    let count = if state.titles.confirming {
+        state.memoised_exact(name, count_now)
+    } else {
+        state.memoised(name, count_now)
+    };
     let suggested: Vec<PathBuf> = state.memoised(format!("titles-suggested:{state_name}"), || {
         state
             .rows
@@ -848,8 +865,11 @@ pub(in crate::gui_v2) struct TitleHistory {
     receipts: Vec<TitleReceipt>,
     read_at: Option<Instant>,
     confirm: Option<String>,
-    undoing: Option<Receiver<Result<String, String>>>,
-    notice: Option<String>,
+    /// The Undo at work: which change, and how it ended.
+    undoing: Option<Receiver<(String, Result<String, String>)>>,
+    /// What the last Undo did, and of which change.
+    notice: Option<(String, String)>,
+    bring_up: bool,
 }
 
 impl TitleHistory {
@@ -887,8 +907,9 @@ impl TitleHistory {
         if let Some(receiver) = &self.undoing
             && let Ok(result) = receiver.try_recv()
         {
+            let (id, result) = result;
             changed = result.is_ok();
-            self.notice = Some(result.unwrap_or_else(|why| why));
+            self.notice = Some((id, result.unwrap_or_else(|why| why)));
             self.undoing = None;
             self.read_at = None;
         }
@@ -898,73 +919,125 @@ impl TitleHistory {
         }
         ui.add_space(8.0);
         ui.heading("Library title changes");
-        if let Some(notice) = &self.notice {
+        if let Some((_, notice)) = &self.notice {
             ui.label(notice);
         }
-        let mut undo = None;
-        for receipt in self.receipts.iter().take(20) {
-            ui.horizontal_wrapped(|ui| {
-                let count = receipt.changes.len();
-                let first = receipt.changes.first().map_or_else(String::new, |c| {
-                    format!(": {} is now {}", c.old_title, c.new_title)
-                });
-                ui.label(format!(
-                    "{count} title{}{first}{}",
-                    if count == 1 { "" } else { "s" },
-                    if count > 1 { " and more" } else { "" }
-                ));
-                if receipt.state == TitleState::Undone {
-                    ui.label(egui::RichText::new("Undone").color(blue::DIM_TEXT));
-                } else if self.confirm.as_ref() == Some(&receipt.id) {
-                    if ui.button("Yes, put the old titles back").clicked() {
-                        undo = Some(receipt.id.clone());
-                    }
-                } else if ui
-                    .add_enabled(self.undoing.is_none(), egui::Button::new("Undo"))
-                    .clicked()
-                {
-                    self.confirm = Some(receipt.id.clone());
-                }
-            });
-        }
-        if let Some(id) = undo {
-            let database = database
-                .map(Path::to_path_buf)
-                .or_else(|| archivefs_core::default_database_path().ok());
-            if let Some(database) = database {
-                let (sender, receiver) = std::sync::mpsc::channel();
-                crate::gui_v2::backend::spawn_worker(move || {
-                    let result = archivefs_core::Database::open_or_create(&database)
-                        .map_err(|e| e.to_string())
-                        .and_then(|mut db| db.undo_title_changes(&dir, &id))
-                        .map(|done| {
-                            let mut line = if done.restored == 1 {
-                                "1 title put back.".to_string()
-                            } else {
-                                format!("{} titles put back.", done.restored)
-                            };
-                            if done.kept > 0 {
-                                line += &if done.kept == 1 {
-                                    " 1 was changed again since and was left alone.".to_string()
-                                } else {
-                                    format!(
-                                        " {} were changed again since and were left alone.",
-                                        done.kept
-                                    )
-                                };
-                            }
-                            line
-                        });
-                    let _ = sender.send(result);
-                });
-                self.undoing = Some(receiver);
-                self.confirm = None;
-            }
+        for at in 0..self.receipts.len().min(20) {
+            self.row(ui, at, database);
         }
         if self.undoing.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
         changed
+    }
+
+    /// The receipts last read, newest first.
+    pub(in crate::gui_v2) fn receipts(&self) -> &[TitleReceipt] {
+        &self.receipts
+    }
+
+    /// History is about to be opened for the change just made: read again and
+    /// show the newest changes, wherever the page was left.
+    pub(in crate::gui_v2) fn bring_up(&mut self) {
+        self.read_at = None;
+        self.bring_up = true;
+    }
+
+    pub(in crate::gui_v2) fn take_bring_up(&mut self) -> bool {
+        std::mem::take(&mut self.bring_up)
+    }
+
+    /// One change among the newest, with what its Undo did.
+    pub(in crate::gui_v2) fn show_one(&mut self, ui: &mut egui::Ui, id: &str) {
+        let Some(at) = self.receipts.iter().position(|receipt| receipt.id == id) else {
+            return;
+        };
+        self.row(ui, at, None);
+        if let Some((undone, notice)) = &self.notice
+            && undone == id
+        {
+            ui.label(notice);
+        }
+    }
+
+    /// The buttons come first, the words wrapped after them: a click on Undo
+    /// and the one that confirms it are in the same place, however long the
+    /// titles are.
+    fn row(&mut self, ui: &mut egui::Ui, at: usize, database: Option<&Path>) {
+        let Some(receipt) = self.receipts.get(at) else {
+            return;
+        };
+        let id = receipt.id.clone();
+        let count = receipt.changes.len();
+        let undone = receipt.state == TitleState::Undone;
+        let first = receipt.changes.first().map_or_else(String::new, |c| {
+            format!(": {} is now {}", c.old_title, c.new_title)
+        });
+        let words = format!(
+            "{}: {count} library title{} changed{first}{}{}",
+            crate::gui_v2::history_view::format_time(receipt.created_at_unix),
+            if count == 1 { "" } else { "s" },
+            if count > 1 { " and more" } else { "" },
+            if undone { " (undone)" } else { "" }
+        );
+        let mut undo = false;
+        ui.horizontal_top(|ui| {
+            if undone {
+                // Nothing left to undo.
+            } else if self.confirm.as_ref() == Some(&id) {
+                undo = ui.button("Yes, put the old titles back").clicked();
+                if ui.button("Cancel").clicked() {
+                    self.confirm = None;
+                }
+            } else if ui
+                .add_enabled(self.undoing.is_none(), egui::Button::new("Undo"))
+                .clicked()
+            {
+                self.confirm = Some(id.clone());
+            }
+            ui.add(egui::Label::new(words).wrap());
+        });
+        if undo {
+            self.start_undo(id, database);
+        }
+    }
+
+    fn start_undo(&mut self, id: String, database: Option<&Path>) {
+        let Ok(dir) = default_title_receipt_dir() else {
+            return;
+        };
+        let database = database
+            .map(Path::to_path_buf)
+            .or_else(|| archivefs_core::default_database_path().ok());
+        if let Some(database) = database {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            crate::gui_v2::backend::spawn_worker(move || {
+                let result = archivefs_core::Database::open_or_create(&database)
+                    .map_err(|e| e.to_string())
+                    .and_then(|mut db| db.undo_title_changes(&dir, &id))
+                    .map(|done| {
+                        let mut line = if done.restored == 1 {
+                            "1 title put back.".to_string()
+                        } else {
+                            format!("{} titles put back.", done.restored)
+                        };
+                        if done.kept > 0 {
+                            line += &if done.kept == 1 {
+                                " 1 was changed again since and was left alone.".to_string()
+                            } else {
+                                format!(
+                                    " {} were changed again since and were left alone.",
+                                    done.kept
+                                )
+                            };
+                        }
+                        line
+                    });
+                let _ = sender.send((id, result));
+            });
+            self.undoing = Some(receiver);
+            self.confirm = None;
+        }
     }
 }
 

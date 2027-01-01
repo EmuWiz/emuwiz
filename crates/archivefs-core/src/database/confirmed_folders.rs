@@ -562,10 +562,25 @@ pub(crate) fn format_fits(direct: bool, path: &Path, platform: &str) -> bool {
 /// No system, a path guess, or an earlier folder-name system the name now
 /// corrects (the alias list moved a system, as Apple IIGS left Apple II).
 /// Anything stronger stays.
-fn folder_name_may_set(previous: &Option<(String, String)>, platform: &str) -> bool {
+///
+/// A system EmuWiz knows by its folder name alone (no emulator route) never
+/// replaces a system a game already has that is not one of those: a game is
+/// never moved by a folder name from a system it can be played as to one it
+/// cannot (owner, 31 Dec 2026). The one exception the owner allowed: an
+/// extension or header GUESS (`registry_detector`, never a catalogue match,
+/// a verified header or a person's choice) for a file whose ending belongs to
+/// that system alone, which the caller checks
+/// (`package_listing::has_listed_ending`): never `.bin`, `.md`, an archive or
+/// any ending a playable system also uses. One Undo puts it back.
+pub(crate) fn folder_name_may_set(previous: &Option<(String, String)>, platform: &str) -> bool {
     match previous {
         None => true,
         Some((current, source)) => {
+            if crate::package_listing::is_name_only(platform)
+                && !crate::package_listing::is_name_only(current)
+            {
+                return source == "registry_detector";
+            }
             source == crate::unsystemed_folders::GUESS_SOURCE
                 || (source == "folder_alias" && current != platform)
         }

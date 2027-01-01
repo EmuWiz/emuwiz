@@ -22,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rusqlite::{OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
@@ -854,6 +855,19 @@ impl Database {
         })
     }
 
+    /// When each record was made: with its id, what tells a record from a
+    /// later one.
+    pub(crate) fn record_creation_times(&self) -> Result<HashMap<i64, String>> {
+        self.connection
+            .prepare("SELECT id, created_at FROM archives")
+            .and_then(|mut statement| {
+                statement
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect()
+            })
+            .map_err(|e| db_error("read when the records were made", e))
+    }
+
     /// Puts the old records back exactly as they were and removes only the
     /// rows that were copied to their twins. All or nothing.
     pub fn undo_combine_records(
@@ -1094,6 +1108,59 @@ pub fn combine_runs(database: &Path) -> Vec<CombineRun> {
     runs
 }
 
+/// Old record to the one it was combined into, over every combine that still
+/// stands. Receipts can be large, so they are read again only when one was
+/// added or changed.
+pub(crate) fn combined_into(database: &Path) -> Arc<HashMap<i64, i64>> {
+    type Seen = Vec<(PathBuf, Option<std::time::SystemTime>, u64)>;
+    type Known = HashMap<PathBuf, (Seen, Arc<HashMap<i64, i64>>)>;
+    static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
+
+    let (Some(folder), Some(name)) = (database.parent(), database.file_name()) else {
+        return Arc::default();
+    };
+    let prefix = format!("{}.combine-records-", name.to_string_lossy());
+    let mut seen: Seen = fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            name.starts_with(&prefix) && name.ends_with(".json")
+        })
+        .filter_map(|entry| {
+            let metadata = entry.metadata().ok()?;
+            Some((entry.path(), metadata.modified().ok(), metadata.len()))
+        })
+        .collect();
+    seen.sort();
+    let mut known = KNOWN
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let known = known.get_or_insert_default();
+    if let Some((then, pairs)) = known.get(database)
+        && *then == seen
+    {
+        return pairs.clone();
+    }
+    let mut receipts: Vec<CombineReceipt> = seen
+        .iter()
+        .filter_map(|(path, ..)| read_receipt(path).ok())
+        .filter(|receipt| {
+            receipt.database_path == database && receipt.state != ReceiptState::Undone
+        })
+        .collect();
+    receipts.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+    let pairs: Arc<HashMap<i64, i64>> = Arc::new(
+        receipts
+            .into_iter()
+            .flat_map(|receipt| receipt.pairs)
+            .collect(),
+    );
+    known.insert(database.to_path_buf(), (seen, pairs.clone()));
+    pairs
+}
+
 #[cfg(test)]
 #[path = "combine_records_tests.rs"]
-mod tests;
+pub(crate) mod tests;

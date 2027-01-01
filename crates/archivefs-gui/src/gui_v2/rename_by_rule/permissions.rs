@@ -9,30 +9,30 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
+use archivefs_core::dat::rom_organisation::follow_overview::{self, Overview};
 use archivefs_core::dat::rom_organisation::follow_waiting;
 use archivefs_core::dat::rom_organisation::permission_preflight::{self, PreflightReport};
+use archivefs_core::dat::rom_organisation::picture_repair::{self, RepairSummary};
 use archivefs_core::dat::rom_organisation::playlist_follow as follow;
 use eframe::egui;
 
-use super::RuleState;
-use crate::ui::page_kit;
+use super::{RuleState, waiting_status};
 
 #[derive(Default)]
 pub(super) struct PermissionCheck {
     running: Option<Receiver<PreflightReport>>,
     pub report: Option<PreflightReport>,
-    finishing: Option<Receiver<(Option<String>, usize, String)>>,
+    finishing: Option<Receiver<(Option<String>, Overview)>>,
     /// A look at the waiting updates, made on a worker: reading the History
     /// folder is never done on the window's thread.
-    looking: Option<Receiver<(usize, String)>>,
-    /// Renames whose artwork or game list updates are still waiting.
-    pub pending: usize,
-    /// What they wait for, in words.
-    pub waits_for: String,
-    /// Where the games of the renames a running "Finish pending" works on are
-    /// (folder names). `None` until its worker has looked: then it is
-    /// treated as holding everything, briefly.
-    finishing_places: std::sync::Arc<std::sync::Mutex<Option<follow_waiting::PendingPlaces>>>,
+    looking: Option<Receiver<Overview>>,
+    /// The artwork and game list updates still waiting, by system.
+    pub waiting: Overview,
+    looking_repairs: Option<Receiver<Vec<RepairSummary>>>,
+    /// The repairs that did not finish.
+    pub unfinished: Vec<RepairSummary>,
+    /// The systems a running "Finish pending" works on.
+    finishing_places: std::sync::Arc<std::sync::Mutex<Overview>>,
     looked: Option<std::time::Instant>,
     /// The day EmuWiz last read RomM's list, when it ever did.
     pub romm_read_on: Option<String>,
@@ -61,22 +61,12 @@ fn moves_of(state: &RuleState) -> BTreeMap<PathBuf, PathBuf> {
     moves
 }
 
-/// The folders (by name) the shown previews would rename games into.
-pub(super) fn destination_folders(state: &RuleState) -> BTreeSet<String> {
+/// The files the rename on the page is about, by their old and new names.
+pub(super) fn files_of(state: &RuleState) -> BTreeSet<PathBuf> {
     moves_of(state)
-        .values()
-        .filter_map(|new| Some(new.parent()?.file_name()?.to_string_lossy().into_owned()))
+        .into_iter()
+        .flat_map(|(old, new)| [old, new])
         .collect()
-}
-
-/// The waiting count and what they wait for, read now (on a worker).
-fn waiting_now(journal: &std::path::Path) -> (usize, String) {
-    let found = (
-        follow::pending_follow_count(journal),
-        follow_waiting::waiting_words(journal),
-    );
-    follow_waiting::set_cached_waiting(found.0, &found.1);
-    found
 }
 
 impl PermissionCheck {
@@ -88,13 +78,28 @@ impl PermissionCheck {
         self.finishing.is_some()
     }
 
-    /// A "Finish pending" that never ends, working on `places` (`None`: its
-    /// worker has not looked yet). The returned sender keeps it running.
+    /// Whether the system shown has anything waiting or unfinished.
+    pub fn any_to_show(&self, system: &str) -> bool {
+        !waiting_status::of_system(&self.waiting, system)
+            .waiting
+            .is_empty()
+            || self.unfinished_of(system).next().is_some()
+    }
+
+    fn unfinished_of<'a>(&'a self, system: &str) -> impl Iterator<Item = &'a RepairSummary> {
+        let name = (!system.is_empty())
+            .then(|| archivefs_core::platform::display_name_for(system).to_owned());
+        self.unfinished
+            .iter()
+            .filter(move |one| name.is_none() || one.system == name)
+    }
+
+    /// A "Finish pending" that never ends, working on `places`. The returned sender keeps it running.
     #[cfg(test)]
     pub(super) fn pretend_finishing(
         &mut self,
-        places: Option<follow_waiting::PendingPlaces>,
-    ) -> std::sync::mpsc::Sender<(Option<String>, usize, String)> {
+        places: Overview,
+    ) -> std::sync::mpsc::Sender<(Option<String>, Overview)> {
         let (sender, receiver) = channel();
         self.finishing = Some(receiver);
         *self
@@ -104,10 +109,10 @@ impl PermissionCheck {
         sender
     }
 
-    /// Whether a running "Finish pending" works on games in any of `folders`:
-    /// only then may a rename into them not start. A repair of one system
-    /// never holds the renaming of another.
-    pub fn holds(&self, folders: &BTreeSet<String>) -> bool {
+    /// Whether a running "Finish pending" works in a system any of `files`
+    /// is in: only then may their rename not start. What merely waits holds
+    /// nothing, and one system never holds the renaming of another.
+    pub fn holds(&self, files: &BTreeSet<PathBuf>) -> bool {
         if self.finishing.is_none() {
             return false;
         }
@@ -115,20 +120,36 @@ impl PermissionCheck {
             .finishing_places
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        places.as_ref().is_none_or(|places| places.meets(folders))
+        places.meets(files.iter().map(PathBuf::as_path))
     }
 
-    /// Asks a worker for the waiting count and words; the answer is taken by
-    /// [`RuleState::poll_permissions`] when it is ready.
-    pub fn refresh_pending(&mut self, journal: &std::path::Path) {
-        self.looked = Some(std::time::Instant::now());
-        if self.looking.is_some() {
+    /// Asks workers what still waits and which repairs did not finish.
+    pub fn refresh_pending(&mut self, journal: &std::path::Path, just_made: &[String]) {
+        self.refresh_waiting(journal, just_made);
+        if self.looking_repairs.is_some() {
             return;
         }
         let journal = journal.to_path_buf();
         let (sender, receiver) = channel();
         std::thread::spawn(move || {
-            let _ = sender.send(waiting_now(&journal));
+            let mut all = picture_repair::summaries(&journal);
+            all.retain(|one| !one.finished);
+            let _ = sender.send(all);
+        });
+        self.looking_repairs = Some(receiver);
+    }
+
+    /// Asks a worker what still waits; the answer is taken by
+    /// [`RuleState::poll_permissions`] when it is ready.
+    fn refresh_waiting(&mut self, journal: &std::path::Path, just_made: &[String]) {
+        self.looked = Some(std::time::Instant::now());
+        if self.looking.is_some() {
+            return;
+        }
+        let (journal, just_made) = (journal.to_path_buf(), just_made.to_vec());
+        let (sender, receiver) = channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(follow_overview::read(&journal, &just_made));
         });
         self.looking = Some(receiver);
     }
@@ -180,43 +201,48 @@ impl RuleState {
         }
         if let Some(receiver) = &self.permissions.looking {
             match receiver.try_recv() {
-                Ok((pending, words)) => {
-                    self.permissions.pending = pending;
-                    self.permissions.waits_for = words;
+                Ok(waiting) => {
+                    self.permissions.waiting = waiting;
                     self.permissions.looking = None;
                 }
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => self.permissions.looking = None,
             }
         }
+        if let Some(receiver) = &self.permissions.looking_repairs {
+            match receiver.try_recv() {
+                Ok(unfinished) => {
+                    self.permissions.unfinished = unfinished;
+                    self.permissions.looking_repairs = None;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.permissions.looking_repairs = None,
+            }
+        }
         // EmuWiz finishes them by itself too: say so when it has.
-        if self.permissions.pending > 0
+        if !self.permissions.waiting.waiting.is_empty()
             && self
                 .permissions
                 .looked
                 .is_none_or(|at| at.elapsed() > std::time::Duration::from_secs(5))
             && let Ok((_, journal, _)) = self.locations()
         {
-            self.permissions.refresh_pending(&journal);
+            self.permissions
+                .refresh_waiting(&journal, &self.last_transaction);
         }
         let receiver = self.permissions.finishing.as_ref()?;
-        let (result, pending, words) = match receiver.try_recv() {
+        let (result, waiting) = match receiver.try_recv() {
             Ok(done) => done,
             Err(TryRecvError::Empty) => return None,
-            Err(TryRecvError::Disconnected) => (None, self.permissions.pending, String::new()),
+            Err(TryRecvError::Disconnected) => (None, self.permissions.waiting.clone()),
         };
         self.permissions.finishing = None;
-        self.permissions.pending = pending;
-        self.permissions.waits_for = words;
+        self.permissions.waiting = waiting;
         self.permissions.looked = Some(std::time::Instant::now());
-        Some(finish_words(
-            result,
-            self.permissions.pending,
-            &self.permissions.waits_for,
-        ))
+        Some(finish_words(result, &self.permissions.waiting))
     }
 
-    /// "Finish pending artwork and game list updates": the same catch-up
+    /// "Finish pending": the same catch-up
     /// EmuWiz runs at start-up, from the page.
     pub(super) fn start_finish_pending(&mut self) {
         let Ok((_, journal, _)) = self.locations() else {
@@ -227,42 +253,40 @@ impl RuleState {
         // The person asked: whatever failed before is tried again now.
         follow_waiting::forget_failures(&journal);
         let places = self.permissions.finishing_places.clone();
+        let just_made = self.last_transaction.clone();
+        // What the page shows waiting, until the worker has looked itself.
         *places
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = self.permissions.waiting.clone();
         std::thread::spawn(move || {
             *places
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                Some(follow_waiting::pending_places(&journal));
+                follow_overview::read(&journal, &just_made);
             let line = follow::finish_follows(home.as_deref(), &journal, None);
             // Still waiting after this try: not repeated by itself until
             // what it depended on changes (the button tries again).
             for id in follow::pending_follow_ids(&journal) {
                 follow_waiting::remember_failure(&journal, &id);
             }
-            let (pending, words) = waiting_now(&journal);
-            let _ = sender.send((line, pending, words));
+            let _ = sender.send((line, follow_overview::read(&journal, &just_made)));
         });
         self.permissions.finishing = Some(receiver);
     }
 }
 
-/// What to say when "Finish pending artwork and game list updates" ended.
-/// The first sentence follows the result, read again from the journal: it says
-/// "Finished" only when nothing is left waiting (a drive that does not answer
-/// leaves the lists waiting), and what happened comes after it.
-pub(super) fn finish_words(line: Option<String>, still_waiting: usize, waits_for: &str) -> String {
-    match (line, still_waiting) {
-        (Some(line), 0) => format!("Finished the waiting artwork and game list updates. {line}"),
-        (None, 0) => "Finished the waiting artwork and game list updates.".into(),
-        (line, n) => format!(
-            "Not finished: {n} update{} still waiting. {waits_for} {}",
-            if n == 1 { " is" } else { "s are" },
-            line.unwrap_or_default()
-        )
-        .trim_end()
-        .to_string(),
+/// What to say when "Finish pending" ended. It says "Finished" only when
+/// nothing is left waiting; what is left is on the line below this message,
+/// and what happened is among the message's details.
+pub(super) fn finish_words(line: Option<String>, left: &Overview) -> String {
+    let said = if left.waiting.is_empty() {
+        "Finished the waiting artwork and game list updates."
+    } else {
+        "EmuWiz tried again, but some artwork or game lists could not be finished yet."
+    };
+    match line {
+        Some(line) => format!("{said} {line}"),
+        None => said.into(),
     }
 }
 
@@ -356,59 +380,43 @@ pub(super) fn romm_age_words(day: &str) -> String {
     )
 }
 
-/// "Finish pending updates" line for the result box.
+/// What earlier renames still wait for, in the result box. Whether "Finish
+/// them now" was pressed.
 pub(super) fn show_pending(ui: &mut egui::Ui, state: &mut RuleState, busy: bool) -> bool {
-    if state.permissions.pending == 0 && !state.permissions.busy() {
-        return false;
-    }
-    let mut pressed = false;
     if state.permissions.busy() {
         ui.label("Finishing the waiting updates…");
         return false;
     }
-    ui.add(egui::Label::new(state.permissions.waits_for.as_str()).wrap());
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_secs(6));
-    ui.add_enabled_ui(!busy, |ui| {
-        if page_kit::secondary_button(ui, "Finish pending artwork and game list updates").clicked()
-        {
-            pressed = true;
-        }
-    });
-    pressed
+    if !state.permissions.any_to_show(&state.system) {
+        return false;
+    }
+    if !state.permissions.waiting.waiting.is_empty() {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(6));
+    }
+    let unfinished: Vec<_> = state.permissions.unfinished_of(&state.system).collect();
+    waiting_status::show(
+        ui,
+        &waiting_status::of_system(&state.permissions.waiting, &state.system),
+        &unfinished,
+        busy,
+    )
 }
 
 #[cfg(test)]
 mod finish_words_tests {
-    use super::finish_words;
+    use super::*;
 
     #[test]
     fn finished_is_said_only_when_nothing_is_left_waiting() {
-        assert_eq!(
-            finish_words(None, 0, ""),
-            "Finished the waiting artwork and game list updates."
-        );
-        assert_eq!(
-            finish_words(Some("3 lists were updated.".into()), 0, ""),
-            "Finished the waiting artwork and game list updates. 3 lists were updated."
-        );
-    }
-
-    #[test]
-    fn lists_still_waiting_for_a_drive_are_not_called_finished() {
-        let said = finish_words(
-            Some("The drive did not answer.".into()),
-            2,
-            "ES-DE is open.",
-        );
+        let done = finish_words(Some("3 lists were updated.".into()), &Overview::default());
+        assert!(done.starts_with("Finished") && done.ends_with("3 lists were updated."));
+        let left =
+            waiting_status::tests::overview(vec![waiting_status::tests::waiting("ZX Spectrum", 4)]);
+        let said = finish_words(Some("The drive did not answer.".into()), &left);
         assert!(!said.contains("Finished"), "{said}");
-        assert!(said.starts_with("Not finished: 2 updates are still waiting."));
         assert!(said.ends_with("The drive did not answer."));
-        assert!(
-            finish_words(Some("x".into()), 1, "").starts_with("Not finished: 1 update is still")
-        );
-        assert!(finish_words(None, 1, "ES-DE is open.").ends_with("ES-DE is open."));
-        assert!(!finish_words(None, 4, "").contains("Finished"));
+        assert!(!finish_words(None, &left).contains("Finished"));
     }
 }
 
@@ -431,42 +439,40 @@ mod romm_age_tests {
 #[cfg(test)]
 mod hold_tests {
     use super::*;
-    use follow_waiting::PendingPlaces;
 
-    fn folders(names: &[&str]) -> BTreeSet<String> {
-        names.iter().map(|name| (*name).to_string()).collect()
+    fn files(names: &[&str]) -> BTreeSet<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    fn spectrum() -> Overview {
+        let mut waiting = waiting_status::tests::waiting("ZX Spectrum", 4);
+        waiting.folder = Some("/games/zxs".into());
+        waiting_status::tests::overview(vec![waiting])
     }
 
     #[test]
-    fn a_finish_on_one_system_holds_only_renames_into_its_folders() {
-        let mut check = PermissionCheck::default();
-        assert!(
-            !check.holds(&folders(&["zxs"])),
-            "nothing running holds nothing"
-        );
-        let _running = check.pretend_finishing(Some(PendingPlaces::Some(folders(&["zxs"]))));
-        assert!(check.holds(&folders(&["zxs"])));
-        assert!(
-            check.holds(&folders(&["atari2600", "zxs"])),
-            "one shared folder is enough"
-        );
-        assert!(
-            !check.holds(&folders(&["atari2600"])),
-            "an unrelated system is free"
-        );
+    fn a_finish_on_one_system_holds_only_that_system() {
+        let zxs = files(&["/games/zxs/a/A.tap"]);
+        let gb = files(&["/games/gb/zxs.gb"]);
+        let mut check = PermissionCheck {
+            waiting: spectrum(),
+            ..Default::default()
+        };
+        assert!(!check.holds(&zxs), "what only waits holds nothing");
+        let _running = check.pretend_finishing(spectrum());
+        assert!(check.holds(&zxs));
+        assert!(!check.holds(&gb), "an unrelated system is free");
+        assert!(check.holds(&zxs.union(&gb).cloned().collect()));
+        let _second = check.pretend_finishing(Overview::default());
+        assert!(!check.holds(&zxs), "nothing waits, nothing to hold");
     }
 
     #[test]
-    fn a_finish_that_has_not_looked_yet_or_cannot_say_where_holds_everything() {
+    fn a_rename_of_no_known_system_holds_nothing_else() {
+        let mut unknown = waiting_status::tests::waiting("", 0);
+        (unknown.folder, unknown.system) = (None, None);
         let mut check = PermissionCheck::default();
-        let _first = check.pretend_finishing(None);
-        assert!(check.holds(&folders(&["atari2600"])));
-        let _second = check.pretend_finishing(Some(PendingPlaces::Anywhere));
-        assert!(check.holds(&folders(&["atari2600"])));
-        let _third = check.pretend_finishing(Some(PendingPlaces::None));
-        assert!(
-            !check.holds(&folders(&["atari2600"])),
-            "nothing waits, nothing to hold"
-        );
+        let _running = check.pretend_finishing(waiting_status::tests::overview(vec![unknown]));
+        assert!(!check.holds(&files(&["/games/gb/A.gb"])));
     }
 }

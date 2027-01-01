@@ -9248,3 +9248,36 @@ fn an_operations_name_index_follows_each_batchs_renames() {
         assert_eq!(ask(&lib, "Bros. 2"), ["Bros. 2.nes"]);
     });
 }
+
+#[test]
+fn a_name_held_by_the_same_bytes_is_an_extra_copy_and_anything_else_is_not() {
+    use super::game_rename::same_bytes_elsewhere;
+    let temp = tempfile::tempdir().unwrap();
+    let first = temp.path().join("Game (USA).gb");
+    let copy = temp.path().join("Game (USA) copy.gb");
+    let other = temp.path().join("Other.gb");
+    let longer = temp.path().join("Longer.gb");
+    std::fs::write(&first, vec![7u8; 200_000]).unwrap();
+    std::fs::write(&copy, vec![7u8; 200_000]).unwrap();
+    let mut changed = vec![7u8; 200_000];
+    changed[150_000] = 8;
+    std::fs::write(&other, changed).unwrap();
+    std::fs::write(&longer, vec![7u8; 200_001]).unwrap();
+    assert!(same_bytes_elsewhere(&first, &copy));
+    assert!(!same_bytes_elsewhere(&first, &other), "one byte differs");
+    assert!(!same_bytes_elsewhere(&first, &longer), "another size");
+    assert!(
+        !same_bytes_elsewhere(&first, &first),
+        "the same file is not a copy"
+    );
+    assert!(!same_bytes_elsewhere(
+        &first,
+        &temp.path().join("absent.gb")
+    ));
+    let link = temp.path().join("link.gb");
+    std::os::unix::fs::symlink(&first, &link).unwrap();
+    assert!(
+        !same_bytes_elsewhere(&first, &link),
+        "a link is never proof"
+    );
+}

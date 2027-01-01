@@ -873,7 +873,9 @@ pub mod display_read {
         }
 
         /// No folder is looked at: what the journals record, unchecked. Only
-        /// for [`crate::catalogue_supersession::RecordedRenames`].
+        /// for [`crate::catalogue_supersession::RecordedRenames`] and for
+        /// which systems a rename was of
+        /// ([`crate::dat::rom_organisation::follow_overview`]).
         pub(crate) fn records_only() -> Self {
             Self::open(true)
         }

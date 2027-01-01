@@ -978,6 +978,12 @@ pub(super) type CoverPainter<'a> =
 pub(super) struct RuleState {
     /// Whole-list answers drawn every frame, kept for a moment on a long list.
     memo: std::cell::RefCell<frame_memo::FrameMemo>,
+    /// The page showed an answer that waits for its turn to be worked out.
+    old_answers: std::cell::Cell<bool>,
+    /// One of them is older than a change to the list: in the frame being
+    /// drawn, and what the page says of it.
+    behind: std::cell::Cell<bool>,
+    behind_said: std::cell::Cell<bool>,
     /// Names suggested for games no catalogue verified, and the ones turned
     /// down. Never identity, never saved.
     suggestions: suggestions::Suggestions,
@@ -1310,6 +1316,7 @@ impl RuleState {
     pub fn start_preview(&mut self, games: Vec<RuleGame>) {
         self.message = None;
         self.rows.clear();
+        self.another_list();
         self.begin_whole_preview();
         let (database, _, saves) = match self.locations() {
             Ok(paths) => paths,
@@ -1406,12 +1413,12 @@ impl RuleState {
                 return;
             }
         };
-        // A "Finish pending" that works on games in the same folders is still
+        // A "Finish pending" that works in the same systems is still
         // running: wait for it. One working on other systems never holds this.
-        let folders = permissions::destination_folders(self);
-        if self.permissions.holds(&folders) {
+        let files = permissions::files_of(self);
+        if self.permissions.holds(&files) {
             self.message = Some(
-                "The artwork and game lists of an earlier rename in these folders are still being finished. Try again in a moment. Nothing was changed.".into(),
+                "The artwork and game lists of an earlier rename of this system are still being finished. Try again in a moment. Nothing was changed.".into(),
             );
             return;
         }
@@ -1797,7 +1804,8 @@ impl RuleState {
         }
         self.message = Some(self.resume.with_account(message));
         if let Ok((_, journal, _)) = self.locations() {
-            self.permissions.refresh_pending(&journal);
+            self.permissions
+                .refresh_pending(&journal, &self.last_transaction);
         }
         Some(renamed)
     }
@@ -2099,7 +2107,7 @@ impl RuleState {
                     && match self.filter {
                         RowFilter::All => true,
                         RowFilter::Ready => row.preview.is_ok() && kept,
-                        RowFilter::Review => needs_review(row),
+                        RowFilter::Review => needs_decision(row),
                         RowFilter::LeftOut => row.preview.is_ok() && !kept,
                         RowFilter::Catalogue => row.preview.is_ok() && from_catalogue(row),
                         RowFilter::Yours => row.preview.is_ok() && !from_catalogue(row),
@@ -2129,7 +2137,7 @@ impl RuleState {
     }
 
     pub fn ready_count(&self) -> usize {
-        self.memoised("ready".to_owned(), || self.ready_count_now())
+        self.memoised_exact("ready".to_owned(), || self.ready_count_now())
     }
 
     fn ready_count_now(&self) -> usize {
@@ -2404,7 +2412,9 @@ impl App {
         if !self.rename_rule.permissions.checked {
             self.rename_rule.permissions.checked = true;
             if let Ok((_, journal, _)) = self.rename_rule.locations() {
-                self.rename_rule.permissions.refresh_pending(&journal);
+                self.rename_rule
+                    .permissions
+                    .refresh_pending(&journal, &self.rename_rule.last_transaction);
             }
         }
         if !self.rename_rule.rows.is_empty() {
@@ -2469,6 +2479,9 @@ impl App {
                 ),
                 None => self.go(super::routes::Route::Section(super::routes::Section::Dat)),
             }
+        }
+        if actions.open_history {
+            self.open_newest_history();
         }
         if actions.use_tidy {
             self.rename_rule.kind = RuleKind::Cleanup;
@@ -2722,6 +2735,8 @@ pub(super) struct CardActions {
     pub open_catalogues: bool,
     /// "Tidy up names instead": the way of naming that needs no catalogue.
     pub use_tidy: bool,
+    /// Library titles were changed: open History at that change.
+    pub open_history: bool,
 }
 
 /// The rule leaves this name alone: nothing to do and nothing to look at.
@@ -2733,7 +2748,41 @@ fn unchanged(row: &RuleRow) -> bool {
 }
 
 fn needs_review(row: &RuleRow) -> bool {
-    row.preview.is_err() && !unchanged(row) && !keeps_name(row)
+    row.preview.is_err() && !unchanged(row) && !keeps_name(row) && !is_extra_copy(row)
+}
+
+/// Which counted group a row is in (owner 2027-01-01): the shared grouping,
+/// with the page's own read-only hold-back counted as "cannot be renamed
+/// here".
+pub(super) fn row_group(
+    row: &RuleRow,
+) -> archivefs_core::dat::rom_organisation::name_sources::RenameGroup {
+    use archivefs_core::dat::rom_organisation::name_sources::RenameGroup;
+    let group = row.group();
+    if group == RenameGroup::TitleOnly
+        && row
+            .preview
+            .as_ref()
+            .err()
+            .is_some_and(|why| why == titles::READ_ONLY_SOURCE)
+    {
+        RenameGroup::CannotRenameHere
+    } else {
+        group
+    }
+}
+
+/// Only these are for the person to look at: real conflicts and catalogue
+/// matches nothing could settle.
+fn needs_decision(row: &RuleRow) -> bool {
+    row_group(row)
+        == archivefs_core::dat::rom_organisation::name_sources::RenameGroup::NeedsDecision
+}
+
+/// A file whose wanted name is held by a file with exactly the same bytes:
+/// left as it is, nothing to decide (the previewer proved the bytes).
+pub(super) fn is_extra_copy(row: &RuleRow) -> bool {
+    row.refusal == Some(archivefs_core::dat::rom_organisation::game_rename::RefusalKind::ExtraCopy)
 }
 
 /// The games of a rename list, and apart the paths of those whose file is
@@ -2873,7 +2922,7 @@ impl super::App {
             // Handled on the page itself (the tidy rule), never sent here.
             WhyAction::Tidy => {}
             WhyAction::UseList { platform, list } => {
-                let outcome = self.use_list_for_system(&list, &platform);
+                let outcome = self.use_list_for_system(&list, &platform, context);
                 match outcome {
                     Ok(words) => {
                         self.rename_rule.message =
@@ -2894,16 +2943,33 @@ impl super::App {
         }
     }
 
+    /// The catalogue page's workflows, made now when no page has needed them
+    /// yet: they start empty in a new window, and this choice can be the
+    /// first thing to want them (it said "not available now" before).
+    fn ensure_catalogue_workflows(
+        &mut self,
+        context: &egui::Context,
+    ) -> &mut super::native_workflows::NativeWorkflows {
+        self.native_workflows.get_or_insert_with(|| {
+            Box::new(super::native_workflows::NativeWorkflows::new(
+                context.clone(),
+            ))
+        })
+    }
+
     /// The person's choice of an installed list for a system, through the
     /// catalogue page's own writer (the same save and take-back as there).
     /// It marks nothing verified: the games are checked against it after.
-    fn use_list_for_system(&mut self, list: &str, platform: &str) -> Result<String, String> {
-        if let Some(workflows) = self.native_workflows.as_mut() {
-            workflows
-                .app
-                .ensure_dat_sources_page_loaded()
-                .map_err(|error| format!("Not saved: {error}"))?;
-        }
+    fn use_list_for_system(
+        &mut self,
+        list: &str,
+        platform: &str,
+        context: &egui::Context,
+    ) -> Result<String, String> {
+        self.ensure_catalogue_workflows(context)
+            .app
+            .ensure_dat_sources_page_loaded()
+            .map_err(|error| format!("Not saved: {error}"))?;
         let page = self
             .catalogue_page()
             .ok_or_else(|| "Not saved: the catalogue list is not available now.".to_owned())?;
@@ -2973,6 +3039,7 @@ mod resume_tests;
 mod suggestions;
 pub(super) mod titles;
 mod view;
+mod waiting_status;
 mod why_not_ready;
 pub(super) use view::{setup_open, show_rule_card};
 
@@ -2980,6 +3047,18 @@ pub(super) use view::{setup_open, show_rule_card};
 mod tests {
     use super::*;
     use archivefs_core::dat::rom_organisation::name_sources::CandidateStatus;
+
+    /// "Use it and check these games" was the first thing to want the
+    /// catalogue page in a new window: it found no workflows and said the
+    /// list was "not available now".
+    #[test]
+    fn choosing_a_list_in_a_new_window_makes_the_catalogue_workflows() {
+        let context = egui::Context::default();
+        let mut app = crate::gui_v2::tests::fixture(&context);
+        app.native_workflows = None;
+        app.ensure_catalogue_workflows(&context);
+        assert!(app.native_workflows.is_some());
+    }
 
     /// Reviewer B D3: the kept line is appended to failures and "not started",
     /// never replacing them.
@@ -5918,8 +5997,8 @@ mod second_copy_tests {
     }
 
     /// The page asks for every pill, the list and the advice on every frame. On
-    /// a long list those are worked out about once a second, not once per ask:
-    /// thirty asks in a frame look through the rows once.
+    /// a long list those are kept while nothing changed: thirty asks in a frame
+    /// look through the rows once.
     #[test]
     fn a_long_list_is_looked_through_once_for_many_asks_in_a_frame() {
         let rows = (0..frame_memo::LONG_LIST + 100)
@@ -5947,8 +6026,8 @@ mod second_copy_tests {
         std::thread::sleep(std::time::Duration::from_millis(1100));
         state.listed();
         assert_eq!(state.worked_out(), before, "kept while nothing changed");
-        // A row replaced in place is seen at once.
-        state.rows_changed_in_place();
+        // Another list is seen at once.
+        state.another_list();
         state.listed();
         assert_eq!(state.worked_out(), before + 1);
         // A short list is always answered fresh.

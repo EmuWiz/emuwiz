@@ -272,3 +272,26 @@ fn rows_change_while_the_check_still_runs() {
     assert!(state.check_games.finishing());
     assert!(state.working_words().contains("discs"));
 }
+
+/// An extra copy is not a decision: it is not a review case, and the page
+/// counts it apart.
+#[test]
+fn an_extra_copy_is_not_a_review_case() {
+    use archivefs_core::dat::rom_organisation::game_rename::RefusalKind;
+    let (_f, mut state) = previewed(&["a.nes", "b.nes"], |state| {
+        state.kind = RuleKind::Catalogue;
+    });
+    let review = |state: &RuleState| super::view::count_for_tests(state, RowFilter::Review);
+    // Unchecked games are not review (they wait for identification).
+    assert_eq!(review(&state), 0);
+    for row in &mut state.rows {
+        row.refusal = Some(RefusalKind::Conflict(
+            archivefs_core::dat::rom_organisation::model::ConflictKind::DestinationExists,
+        ));
+    }
+    assert_eq!(review(&state), 2);
+    state.rows[0].refusal = Some(RefusalKind::ExtraCopy);
+    assert_eq!(review(&state), 1);
+    assert!(super::is_extra_copy(&state.rows[0]));
+    assert!(!super::is_extra_copy(&state.rows[1]));
+}

@@ -504,6 +504,12 @@ pub const KEEPS_ITS_NAME_ROW: &str =
 pub const ARCADE_KEEPS_ITS_NAME_ROW: &str =
     "Title only, the file keeps its name (arcade machine games are found by their file name)";
 
+/// An arcade machine set: its file name IS the set's name and the emulator
+/// finds it by it, so there is nothing to rename and nothing to check for a
+/// file name. Done by design (owner 2027-01-01), never unchecked or review.
+pub const ARCADE_SET_NAMED_ROW: &str =
+    "Named by set: the file name is kept (arcade machine games are found by their file name)";
+
 /// A ScummVM game ScummVM's own detector identified: title only.
 pub const SCUMMVM_ITSELF_ROW: &str = "Identified by ScummVM itself. ScummVM games are folders; EmuWiz changes the title they are shown with, not the folder or its files";
 
@@ -649,6 +655,9 @@ pub enum SkipKind {
     /// Another file already has the new name (often a correctly named copy
     /// of the same game: a duplicate). Nothing is overwritten.
     DestinationExists,
+    /// The new name is held by a file with exactly the same bytes: an extra
+    /// copy of a game already named correctly. Left as it is; not a decision.
+    ExtraCopy,
     /// A file whose name differs from the new name only by case exists.
     CaseOnly,
     /// Another game in the same list would get the same name.
@@ -657,8 +666,84 @@ pub enum SkipKind {
     SaveNameTaken,
     /// A 7z or RAR file that keeps its name: only its title changes.
     ArchiveTitleOnly,
+    /// An arcade set: the file name is the set's name, kept by design.
+    NamedBySet,
+    /// The new name is held by a file of the same size that is too big to
+    /// compare in the preview: possibly an extra copy, not proved.
+    PossibleExtraCopy,
     /// Any other reason.
     Other,
+}
+
+/// The four kinds of game the Rename Games page and the CLI count apart
+/// (owner 2027-01-01), plus what is ready and what needs nothing. Only
+/// `NeedsDecision` is for the person to look at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RenameGroup {
+    /// Can be renamed now.
+    Ready,
+    /// Nothing to do: already named, an extra copy left as it is, or an
+    /// arcade set named by its set.
+    LeftAsIs,
+    /// No proved catalogue name yet: waits on identification.
+    NotCheckedYet,
+    /// The file cannot be renamed on disk here (inside an archive mount,
+    /// read-only storage, a format not renamed): only its title can change.
+    CannotRenameHere,
+    /// The file keeps its name by design; its library title can change.
+    TitleOnly,
+    /// A real conflict or an unsettled catalogue match: the person decides.
+    NeedsDecision,
+}
+
+impl SkipKind {
+    /// The group a skipped row belongs to, from its reason's words for the
+    /// kinds that carry no refusal of their own.
+    pub fn group(self, reason: &str) -> RenameGroup {
+        match self {
+            SkipKind::AlreadyNamed | SkipKind::ExtraCopy | SkipKind::NamedBySet => {
+                RenameGroup::LeftAsIs
+            }
+            SkipKind::NoVerifiedName => RenameGroup::NotCheckedYet,
+            SkipKind::ArchiveTitleOnly => {
+                if [
+                    IN_COLLECTION_ARCHIVE,
+                    SPLIT_PACKAGE_ROW,
+                    COMPRESSED_SWITCH_ROW,
+                ]
+                .contains(&reason)
+                {
+                    RenameGroup::CannotRenameHere
+                } else {
+                    RenameGroup::TitleOnly
+                }
+            }
+            SkipKind::NoCatalogueListsIt
+            | SkipKind::NameOpen
+            | SkipKind::DestinationExists
+            | SkipKind::PossibleExtraCopy
+            | SkipKind::CaseOnly
+            | SkipKind::SameNameInList
+            | SkipKind::SaveNameTaken => RenameGroup::NeedsDecision,
+            SkipKind::Other => {
+                if keeps_its_file_name(reason) {
+                    if [
+                        IN_COLLECTION_ARCHIVE,
+                        SPLIT_PACKAGE_ROW,
+                        COMPRESSED_SWITCH_ROW,
+                    ]
+                    .contains(&reason)
+                    {
+                        RenameGroup::CannotRenameHere
+                    } else {
+                        RenameGroup::TitleOnly
+                    }
+                } else {
+                    RenameGroup::NeedsDecision
+                }
+            }
+        }
+    }
 }
 
 impl SkipKind {
@@ -666,6 +751,8 @@ impl SkipKind {
     pub fn of_reason(reason: &str) -> SkipKind {
         if reason == NAME_UNCHANGED {
             SkipKind::AlreadyNamed
+        } else if reason == ARCADE_SET_NAMED_ROW {
+            SkipKind::NamedBySet
         } else if reason.starts_with(NO_VERIFIED_NAME) {
             SkipKind::NoVerifiedName
         } else if reason.starts_with(CHECKED_NO_ANSWER) {
@@ -698,12 +785,90 @@ impl RuleRow {
                 ConflictKind::CaseOnlyExists | ConflictKind::CaseOnlyInPlan,
             )) => SkipKind::CaseOnly,
             Some(RefusalKind::Conflict(ConflictKind::SameNameInPlan)) => SkipKind::SameNameInList,
+            Some(RefusalKind::ExtraCopy) => SkipKind::ExtraCopy,
+            Some(RefusalKind::PossibleExtraCopy) => SkipKind::PossibleExtraCopy,
             Some(RefusalKind::SaveNameTaken) => SkipKind::SaveNameTaken,
             Some(RefusalKind::TitleOnly(_)) => SkipKind::ArchiveTitleOnly,
             // This page's own reasons: its own words, defined beside it.
             None => SkipKind::of_reason(reason),
         })
     }
+}
+
+/// One extra copy: `copy` holds exactly the bytes of `kept`, which already
+/// has the name the rule wants. Both stay as they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraCopy {
+    pub kept: std::path::PathBuf,
+    pub copy: std::path::PathBuf,
+    pub size: u64,
+}
+
+impl RuleRow {
+    /// Which of the counted groups this row is in (the words of the reason
+    /// decide only for the rows that carry no refusal of their own).
+    pub fn group(&self) -> RenameGroup {
+        match (&self.preview, self.skip_kind()) {
+            (Ok(_), _) => RenameGroup::Ready,
+            (Err(reason), Some(kind)) => kind.group(reason),
+            (Err(_), None) => RenameGroup::NeedsDecision,
+        }
+    }
+
+    /// The extra copy this row is, when it is one: the kept file is the one
+    /// that has the wanted name, and both files are compared again now. READS
+    /// FILES: call it on a worker, never while a page draws.
+    pub fn extra_copy(&self) -> Option<ExtraCopy> {
+        if self.refusal != Some(super::game_rename::RefusalKind::ExtraCopy) {
+            return None;
+        }
+        let kept = self.kept_file()?;
+        // The kept file is named only if it is, right now, a different file
+        // with exactly these bytes: never a name nobody compared.
+        if !super::game_rename::same_bytes_elsewhere(&self.source, &kept) {
+            return None;
+        }
+        Some(ExtraCopy {
+            kept,
+            copy: self.source.clone(),
+            size: std::fs::metadata(&self.source).map_or(0, |meta| meta.len()),
+        })
+    }
+
+    /// The pair of a row whose wanted name is held by a file of the same size
+    /// that is too big to compare here: a CANDIDATE for Duplicates to read,
+    /// never called a copy. Reads no file contents (sizes only).
+    pub fn possible_extra_copy(&self) -> Option<ExtraCopy> {
+        if self.refusal != Some(super::game_rename::RefusalKind::PossibleExtraCopy) {
+            return None;
+        }
+        let kept = self.kept_file()?;
+        Some(ExtraCopy {
+            kept,
+            copy: self.source.clone(),
+            size: std::fs::metadata(&self.source).map_or(0, |meta| meta.len()),
+        })
+    }
+
+    /// The file that already has the wanted name: beside the source, the
+    /// proposed name with the source's own extension.
+    fn kept_file(&self) -> Option<std::path::PathBuf> {
+        let proposed = self.proposed.as_ref()?;
+        let mut name = std::ffi::OsString::from(&proposed.stem);
+        if let Some(extension) = self.source.extension() {
+            name.push(".");
+            name.push(extension);
+        }
+        Some(self.source.with_file_name(name))
+    }
+}
+
+/// Every extra copy among the rows, in row order. READS FILES: each row's two
+/// files are compared byte for byte again, so call it on a worker, never while
+/// a page draws. To only count the extra copies, count the rows whose
+/// `refusal` is `RefusalKind::ExtraCopy`: that reads nothing.
+pub fn extra_copies<'a>(rows: impl IntoIterator<Item = &'a RuleRow>) -> Vec<ExtraCopy> {
+    rows.into_iter().filter_map(RuleRow::extra_copy).collect()
 }
 
 /// How many rows are not renamed, by kind, most first (then by kind). Pure:
@@ -1175,6 +1340,15 @@ fn preview_by_rule_streaming_inner(
         // The kind of the rename's own refusal, when it refuses.
         let refused = std::cell::Cell::new(None);
         let (proposed, preview) = match proposed {
+            Err(reason)
+                if (reason.starts_with(NO_VERIFIED_NAME)
+                    || reason.starts_with(CHECKED_NO_ANSWER))
+                    && crate::dat::rename_policy::system_keeps_file_names(Some(
+                        &game.platform[..],
+                    )) =>
+            {
+                (None, Err(ARCADE_SET_NAMED_ROW.into()))
+            }
             Err(reason) => (None, Err(reason)),
             Ok(None) => (None, Err(NAME_UNCHANGED.into())),
             Ok(Some(candidate))
@@ -1510,6 +1684,94 @@ mod tests {
         for row in rows {
             assert_eq!(row.preview.unwrap_err(), SWAP_WITH_ARCHIVE);
         }
+    }
+
+    #[test]
+    fn an_extra_copy_names_the_kept_file_it_was_compared_with_and_only_that() {
+        use super::super::game_rename::RefusalKind;
+        let temp = tempfile::tempdir().unwrap();
+        let kept = temp.path().join("Game (USA).gb");
+        let copy = temp.path().join("Game copy.gb");
+        let other = temp.path().join("Other.gb");
+        std::fs::write(&kept, vec![3u8; 70_000]).unwrap();
+        std::fs::write(&copy, vec![3u8; 70_000]).unwrap();
+        std::fs::write(&other, vec![4u8; 70_000]).unwrap();
+        let row = |source: &std::path::Path, refusal: Option<RefusalKind>| RuleRow {
+            source: source.to_path_buf(),
+            title: "Game".into(),
+            current: "x".into(),
+            proposed: Some(CandidateName {
+                stem: "Game (USA)".into(),
+                label: "catalogue".into(),
+                status: CandidateStatus::Applicable,
+                audited: None,
+                disc_tracks: Vec::new(),
+            }),
+            candidates: Vec::new(),
+            agreed: None,
+            preview: Err("x".into()),
+            refusal,
+        };
+        let rows = [
+            row(&copy, Some(RefusalKind::ExtraCopy)),
+            row(&other, Some(RefusalKind::ExtraCopy)),
+            row(&copy, Some(RefusalKind::SaveNameTaken)),
+        ];
+        let found = extra_copies(&rows);
+        assert_eq!(found.len(), 1, "a file that differs now is not named");
+        assert_eq!(found[0].kept, kept);
+        assert_eq!(found[0].copy, copy);
+        assert_eq!(found[0].size, 70_000);
+    }
+
+    #[test]
+    fn the_four_groups_keep_unchecked_unrenameable_title_only_and_real_decisions_apart() {
+        use super::super::game_rename::RefusalKind;
+        use super::super::model::ConflictKind;
+        let row = |reason: &str, refusal: Option<RefusalKind>| RuleRow {
+            source: "/games/a.gb".into(),
+            title: "A".into(),
+            current: "a".into(),
+            proposed: None,
+            candidates: Vec::new(),
+            agreed: None,
+            preview: Err(reason.into()),
+            refusal,
+        };
+        let group = |reason: &str, refusal| row(reason, refusal).group();
+        assert_eq!(group(NAME_UNCHANGED, None), RenameGroup::LeftAsIs);
+        assert_eq!(group(ARCADE_SET_NAMED_ROW, None), RenameGroup::LeftAsIs);
+        assert_eq!(
+            group("x", Some(RefusalKind::ExtraCopy)),
+            RenameGroup::LeftAsIs
+        );
+        assert_eq!(group(NO_VERIFIED_NAME, None), RenameGroup::NotCheckedYet);
+        assert_eq!(
+            group(IN_COLLECTION_ARCHIVE, None),
+            RenameGroup::CannotRenameHere
+        );
+        assert_eq!(
+            group(COMPRESSED_SWITCH_ROW, None),
+            RenameGroup::CannotRenameHere
+        );
+        assert_eq!(group(KEEPS_ITS_NAME_ROW, None), RenameGroup::TitleOnly);
+        assert_eq!(
+            group(ARCADE_KEEPS_ITS_NAME_ROW, None),
+            RenameGroup::TitleOnly
+        );
+        assert_eq!(
+            group(
+                "x",
+                Some(RefusalKind::Conflict(ConflictKind::DestinationExists))
+            ),
+            RenameGroup::NeedsDecision
+        );
+        assert_eq!(
+            group("x", Some(RefusalKind::PossibleExtraCopy)),
+            RenameGroup::NeedsDecision,
+            "a big same-size file is not called a copy until it is proved"
+        );
+        assert_eq!(group(CHECKED_NO_ANSWER, None), RenameGroup::NeedsDecision);
     }
 
     #[test]

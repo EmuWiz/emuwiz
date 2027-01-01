@@ -15,13 +15,14 @@
 
 use eframe::egui::{self, RichText};
 
-use super::game_detail_blue::{CONFIRMED, IT_WORKED, WHY_CONFIRM};
+use super::game_detail_blue::{IT_WORKED, WHY_CONFIRM, confirmed_label};
 use super::media_sources::Kind;
 use super::nav_groups::{NavIcon, paint_icon};
 use super::routes::{Route, Section, ToolPage};
 use super::save_continuity_page::{ShownSession, may_be_confirmed, ran_for};
 use crate::ui::components::{self as widgets};
 use crate::ui::page_kit::{self, Chip};
+use archivefs_core::save_continuity::ran_with::Standing;
 use archivefs_core::save_continuity::session::{ObservedStatus, SessionRecord, SessionState};
 
 const COVER: egui::Vec2 = egui::vec2(96.0, 128.0);
@@ -250,8 +251,13 @@ impl super::App {
                                 if session.game_shown && may_be_confirmed(session) {
                                     ui.horizontal_wrapped(|ui| {
                                         let id = &session.record.session_id;
-                                        if session.record.confirmed_working_unix.is_some() {
-                                            page_kit::status_chip(ui, CONFIRMED, Chip::Good);
+                                        if let Some(standing) = session.confirmed {
+                                            let (words, _) = confirmed_label(standing);
+                                            let chip = match standing {
+                                                Standing::Same => Chip::Good,
+                                                _ => Chip::Neutral,
+                                            };
+                                            page_kit::status_chip(ui, words, chip);
                                             if ui.small_button("Take back").clicked() {
                                                 said = Some((id.clone(), false));
                                             }

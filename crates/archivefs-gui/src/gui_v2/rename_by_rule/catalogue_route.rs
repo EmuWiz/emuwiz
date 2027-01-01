@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use archivefs_core::dat::bulk_verify::{KIND_NOT_LISTED, NO_CATALOGUE};
 use archivefs_core::dat::catalogue_support::{
@@ -194,6 +195,63 @@ pub(super) fn waiting_for_list(state: &RuleState, platform: &str) -> Vec<PathBuf
         .collect()
 }
 
+/// How many games of one system the page still says something about.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Waiting {
+    /// As [`waiting_for_list`] names them.
+    for_list: usize,
+    /// As [`waiting_without_known_list`] counts them.
+    without_known_list: usize,
+    /// Still without a name, for whatever reason.
+    unnamed: usize,
+}
+
+/// Every system's counts from one look through the games, kept while nothing
+/// they are made from changed: the page asks for each system, several times a
+/// frame, and a look per system made every frame take over a second on a
+/// library of 142,664 games. Counts only: what a button acts on is read fresh.
+fn waiting_by_system(state: &RuleState) -> Rc<BTreeMap<String, Waiting>> {
+    let name = format!(
+        "waiting-by-system:{:?}:{:?}",
+        state.no_catalogue_for,
+        state.lists_arrived.keys()
+    );
+    state.memoised(name, || {
+        let mut systems: BTreeMap<&str, Waiting> = BTreeMap::new();
+        for row in &state.rows {
+            if state.excluded.contains(&row.source) {
+                continue;
+            }
+            let platform = state.platform_of(&row.source);
+            let check = state_of(state, row);
+            let without_list = no_list_could_say(state, row);
+            if check.is_none() && !without_list {
+                continue;
+            }
+            let none_installed = state.no_catalogue_for.contains(platform)
+                || state.lists_arrived.contains_key(platform);
+            let waiting = systems.entry(platform).or_default();
+            waiting.unnamed += usize::from(check.is_some());
+            waiting.for_list +=
+                usize::from(check.is_some_and(|check| another_list_helps(check, none_installed)));
+            waiting.without_known_list += usize::from(without_list);
+        }
+        Rc::new(
+            systems
+                .into_iter()
+                .map(|(platform, waiting)| (platform.to_owned(), waiting))
+                .collect(),
+        )
+    })
+}
+
+fn waiting(state: &RuleState, platform: &str) -> Waiting {
+    waiting_by_system(state)
+        .get(platform)
+        .copied()
+        .unwrap_or_default()
+}
+
 /// After the person was away at the catalogues: what is installed now. A
 /// system whose list has arrived since is offered its check again.
 pub(super) fn take_new_needs(state: &mut RuleState, now: Needs) {
@@ -302,31 +360,24 @@ pub(super) fn no_list_known_sentence(platform: &str, waiting: usize) -> String {
 /// The games of a system no catalogue is known for that a check could not
 /// name for want of one.
 pub(super) fn waiting_without_known_list(state: &RuleState, platform: &str) -> usize {
-    state
-        .rows
-        .iter()
-        .filter(|row| !state.excluded.contains(&row.source))
-        .filter(|row| state.platform_of(&row.source) == platform)
-        .filter(|row| {
-            matches!(
-                state.check_games.outcome_of(&row.source),
-                Some(
-                    GameOutcome::NeedsCatalogue(_)
-                        | GameOutcome::KindNotListed
-                        | GameOutcome::NotProvenByLists
-                )
-            )
-        })
-        .count()
+    waiting(state, platform).without_known_list
+}
+
+/// A check could not name this game for want of a list that covers it.
+fn no_list_could_say(state: &RuleState, row: &RuleRow) -> bool {
+    matches!(
+        state.check_games.outcome_of(&row.source),
+        Some(
+            GameOutcome::NeedsCatalogue(_)
+                | GameOutcome::KindNotListed
+                | GameOutcome::NotProvenByLists
+        )
+    )
 }
 
 /// Whether any game of `platform` on the page is still without its name.
 fn has_unnamed(state: &RuleState, platform: &str) -> bool {
-    state.rows.iter().any(|row| {
-        !state.excluded.contains(&row.source)
-            && state.platform_of(&row.source) == platform
-            && state_of(state, row).is_some()
-    })
+    waiting(state, platform).unnamed > 0
 }
 
 /// The import button and its picker. Some(path) once a file is chosen.
@@ -370,7 +421,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &RuleState, busy: bool) -> Option<R
         }
     }
     for (platform, name) in &state.lists_arrived {
-        let waiting = waiting_for_list(state, platform).len();
+        let waiting = waiting(state, platform).for_list;
         if waiting == 0 {
             continue;
         }
@@ -392,7 +443,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &RuleState, busy: bool) -> Option<R
         if state.lists_arrived.contains_key(platform) {
             continue;
         }
-        let waiting = waiting_for_list(state, platform).len();
+        let waiting = waiting(state, platform).for_list;
         if waiting == 0 {
             continue;
         }
@@ -461,7 +512,7 @@ pub(super) fn has_box(state: &RuleState, platform: &str) -> bool {
     state.no_list_known.contains(platform)
         || (state.needed_lists.contains_key(platform)
             && !state.lists_arrived.contains_key(platform)
-            && !waiting_for_list(state, platform).is_empty())
+            && waiting(state, platform).for_list > 0)
 }
 
 #[cfg(test)]

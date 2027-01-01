@@ -8,6 +8,7 @@ use archivefs_core::dat::rom_organisation::name_sources::{
 use archivefs_core::plain_reason::{Reason, ReasonAction};
 use archivefs_core::platform::display_name_for;
 use eframe::egui;
+use std::rc::Rc;
 
 use super::permissions;
 use super::{
@@ -169,6 +170,7 @@ pub(in crate::gui_v2) fn show_rule_card(
     }
     ui.add_space(8.0);
     crate::gui_v2::frame_watch::timed("rename advice", || advice(ui, state, busy, &mut actions));
+    state.draw_again_for_old_answers(ui.ctx());
     actions
 }
 
@@ -255,6 +257,9 @@ fn names_panel(
 }
 
 /// What the last action said, its one Undo, and anything still running.
+/// Opens History with the change just made in view.
+pub(super) const SHOW_IN_HISTORY: &str = "Show it in History, with Undo";
+
 fn progress_and_result(
     ui: &mut egui::Ui,
     state: &mut RuleState,
@@ -264,7 +269,7 @@ fn progress_and_result(
     // While games are being renamed, what an earlier rename did (and its Undo,
     // which cannot be pressed) is not in the way of how far this one is.
     let last_shown = state.last_rename_shown() && state.applying.is_none();
-    if state.message.is_some() || last_shown || state.permissions.pending > 0 {
+    if state.message.is_some() || last_shown || state.permissions.any_to_show(&state.system) {
         egui::Frame::new()
             .fill(blue::INSET)
             .stroke(egui::Stroke::new(1.0_f32, blue::CYAN.gamma_multiply(0.7)))
@@ -275,6 +280,11 @@ fn progress_and_result(
                 if let Some(message) = &state.message {
                     let message = super::resume::card_pointer(message, state.card_shown);
                     page_kit::result_with_details(ui, &message, "rename-result-details");
+                    if state.titles.said == state.message
+                        && page_kit::secondary_button(ui, SHOW_IN_HISTORY).clicked()
+                    {
+                        actions.open_history = true;
+                    }
                 }
                 if permissions::show_pending(ui, state, busy) {
                     actions.finish_pending = true;
@@ -402,7 +412,7 @@ fn count_now(state: &RuleState, filter: RowFilter) -> usize {
             match filter {
                 RowFilter::All => true,
                 RowFilter::Ready => row.preview.is_ok() && kept,
-                RowFilter::Review => needs_review(row),
+                RowFilter::Review => super::needs_decision(row),
                 RowFilter::LeftOut => row.preview.is_ok() && !kept,
                 RowFilter::Catalogue => row.preview.is_ok() && from_catalogue(row),
                 RowFilter::Yours => row.preview.is_ok() && !from_catalogue(row),
@@ -453,14 +463,19 @@ fn pill(ui: &mut egui::Ui, text: String, chosen: bool) -> bool {
 }
 
 fn systems(state: &RuleState) -> Vec<(String, usize)> {
-    let mut counts = std::collections::BTreeMap::new();
-    for row in &state.rows {
-        let name = state.platform_of(&row.source);
-        if !name.is_empty() {
-            *counts.entry(name.to_owned()).or_insert(0) += 1;
+    state.memoised("systems".to_owned(), || {
+        let mut counts: std::collections::BTreeMap<&str, usize> = Default::default();
+        for row in &state.rows {
+            let name = state.platform_of(&row.source);
+            if !name.is_empty() {
+                *counts.entry(name).or_default() += 1;
+            }
         }
-    }
-    counts.into_iter().collect()
+        counts
+            .into_iter()
+            .map(|(name, games)| (name.to_owned(), games))
+            .collect()
+    })
 }
 
 fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: bool) {
@@ -508,16 +523,24 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
         }
         // Check Again for what is shown, also after a check that settled
         // nothing (owner 2026-12-28).
-        let again = super::check_again_paths(state);
-        if !again.is_empty()
-            && page_kit::secondary_button(ui, &format!("Check again ({})", again.len()))
+        let name = format!(
+            "check-again:{:?}:{}:{}",
+            state.filter,
+            state.system,
+            state.no_catalogue_for.len()
+        );
+        let again = state.memoised(name, || super::check_again_paths(state).len());
+        if again > 0
+            && page_kit::secondary_button(ui, &format!("Check again ({again})"))
                 .on_hover_text(
                     "Checks the games shown here that are not ready against your catalogues \
                      again, also those an earlier check could not settle. Nothing is renamed.",
                 )
                 .clicked()
         {
-            state.why_asked = Some(super::why_not_ready::WhyAction::Check(again));
+            state.why_asked = Some(super::why_not_ready::WhyAction::Check(
+                super::check_again_paths(state),
+            ));
         }
         let systems = systems(state);
         if !wide && systems.len() > 1 {
@@ -544,6 +567,13 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
             }
         }
     });
+    if let Some(line) = state.counts_line() {
+        ui.label(
+            egui::RichText::new(line)
+                .size(page_kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+        );
+    }
 }
 
 fn side_entry(ui: &mut egui::Ui, word: &str, number: usize, chosen: bool) -> bool {
@@ -907,11 +937,31 @@ pub(super) fn exact_names_to_accept(state: &RuleState) -> Vec<(std::path::PathBu
         .collect()
 }
 
+/// [`exact_names_to_accept`] to show and count; a button reads it fresh.
+fn exact_names(state: &RuleState) -> Rc<Vec<(std::path::PathBuf, CandidateName)>> {
+    let name = format!(
+        "advice:exact:{:?}:{}",
+        state.effective_kind(),
+        state.overrides.len()
+    );
+    state.memoised(name, || Rc::new(exact_names_to_accept(state)))
+}
+
+/// The games on the page only a check can name, to show and count.
+fn unchecked(state: &RuleState) -> Rc<Vec<std::path::PathBuf>> {
+    state.memoised("advice:unchecked".to_owned(), || {
+        Rc::new(super::check_games::unchecked_paths(
+            &state.rows,
+            &state.excluded,
+            &state.check_games,
+        ))
+    })
+}
+
 /// "Check all N unchecked games" and "Accept all N exact catalogue names",
 /// each with the number of games it will touch, whatever page they are on.
 fn bulk_names(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut CardActions) {
-    let unchecked =
-        super::check_games::unchecked_paths(&state.rows, &state.excluded, &state.check_games).len();
+    let unchecked = unchecked(state).len();
     if unchecked > 0
         && !super::check_games::needs_a_catalogue(state)
         && ui
@@ -925,7 +975,7 @@ fn bulk_names(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mu
         actions.check_games = true;
         ui.close();
     }
-    let exact = exact_names_to_accept(state);
+    let exact = exact_names(state);
     if !exact.is_empty()
         && ui
             .add_enabled(
@@ -937,13 +987,13 @@ fn bulk_names(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mu
             )
             .clicked()
     {
-        for (path, name) in exact {
+        for (path, name) in exact_names_to_accept(state) {
             state.overrides.insert(path, NameSource::Candidate(name));
         }
         actions.rechoose = true;
         ui.close();
     }
-    if unchecked > 0 || !exact_names_to_accept(state).is_empty() {
+    if unchecked > 0 || !exact.is_empty() {
         ui.separator();
     }
 }
@@ -982,13 +1032,7 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
             }
         });
         if matches!(state.effective_kind(), super::RuleKind::Catalogue) {
-            let unchecked = state.memoised("advice:unchecked".to_owned(), || {
-                super::check_games::unchecked_paths(
-                    &state.rows,
-                    &state.excluded,
-                    &state.check_games,
-                )
-            });
+            let unchecked = unchecked(state);
             // Not offered once it cannot help: no installed catalogue covers
             // these games' system, and a check would only say so.
             if !super::check_games::needs_a_catalogue(state)
@@ -1011,7 +1055,9 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
     }
     if state.ready_count() == 0
         && !state.rows.is_empty()
-        && state.rows.iter().all(super::titles::row_title_only)
+        && state.memoised("all title only".to_owned(), || {
+            state.rows.iter().all(super::titles::row_title_only)
+        })
     {
         ui.label(
             egui::RichText::new(
@@ -1087,6 +1133,63 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
     }
 }
 
+/// "N are extra copies of games already named correctly: left as they are."
+/// Counts the rows the previewer proved identical; reads no file.
+/// The four groups of games that are not ready, each with its own number:
+/// only the last is for the person to look at.
+fn groups_line(ui: &mut egui::Ui, state: &RuleState) {
+    use archivefs_core::dat::rom_organisation::name_sources::RenameGroup as G;
+    let counts = state.memoised("group counts".to_owned(), || {
+        let mut counts = [0usize; 4];
+        for row in &state.rows {
+            match super::row_group(row) {
+                G::NotCheckedYet => counts[0] += 1,
+                G::CannotRenameHere => counts[1] += 1,
+                G::TitleOnly => counts[2] += 1,
+                G::NeedsDecision => counts[3] += 1,
+                G::Ready | G::LeftAsIs => {}
+            }
+        }
+        counts
+    });
+    if counts.iter().all(|n| *n == 0) {
+        return;
+    }
+    ui.label(
+        egui::RichText::new(format!(
+            "Not ready: {} not checked yet (waiting for identification, nothing to do) · {} cannot be renamed on disk here · {} title only (the file keeps its name) · {} need your decision.",
+            counts[0], counts[1], counts[2], counts[3]
+        ))
+        .size(page_kit::SMALL)
+        .color(blue::SECONDARY_TEXT),
+    );
+}
+
+fn extra_copies_line(ui: &mut egui::Ui, state: &RuleState) {
+    let extra = state.memoised("extra copies".to_owned(), || {
+        state
+            .rows
+            .iter()
+            .filter(|row| super::is_extra_copy(row))
+            .count()
+    });
+    if extra == 0 {
+        return;
+    }
+    let (are, copies) = if extra == 1 {
+        ("is an extra copy", "a game")
+    } else {
+        ("are extra copies", "games")
+    };
+    ui.label(
+        egui::RichText::new(format!(
+            "{extra} {are} of {copies} already named correctly: left as they are. Nothing is renamed, overwritten or deleted."
+        ))
+        .size(page_kit::SMALL)
+        .color(blue::SECONDARY_TEXT),
+    );
+}
+
 fn table(
     ui: &mut egui::Ui,
     state: &mut RuleState,
@@ -1095,6 +1198,8 @@ fn table(
     actions: &mut CardActions,
 ) {
     crate::gui_v2::frame_watch::timed("rename header", || header_line(ui, state, busy, actions));
+    groups_line(ui, state);
+    extra_copies_line(ui, state);
     if std::mem::take(&mut actions.confirm) {
         state.confirming = true;
         state.start_permission_check();
@@ -1325,8 +1430,15 @@ fn review_word(state: &RuleState) -> &'static str {
 
 /// The row's state in words.
 fn row_chip(row: &RuleRow, left_out: bool) -> (&'static str, Chip) {
+    use archivefs_core::dat::rom_organisation::name_sources::RenameGroup as G;
     if unchanged(row) {
         ("No change needed", Chip::Neutral)
+    } else if row.preview.is_err() && super::row_group(row) == G::LeftAsIs {
+        ("Left as it is", Chip::Neutral)
+    } else if row.preview.is_err() && super::row_group(row) == G::NotCheckedYet {
+        ("Not checked yet", Chip::Neutral)
+    } else if row.preview.is_err() && super::row_group(row) == G::CannotRenameHere {
+        ("Cannot be renamed here", Chip::Neutral)
     } else if keeps_name(row) {
         ("Keeps its name", Chip::Neutral)
     } else if row.preview.is_err() {
@@ -1953,18 +2065,12 @@ fn offer(ui: &mut egui::Ui, row: &RuleRow, candidate: &CandidateName, asks: &mut
 
 /// Mr Wizzy's line, from the counts on this page.
 fn advice(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut CardActions) {
-    let unchecked = crate::gui_v2::frame_watch::timed("advice: unchecked", || {
-        state.memoised("advice:unchecked".to_owned(), || {
-            super::check_games::unchecked_paths(&state.rows, &state.excluded, &state.check_games)
-        })
-    });
+    let unchecked = crate::gui_v2::frame_watch::timed("advice: unchecked", || unchecked(state));
     let ready = state.ready_count();
     let review = crate::gui_v2::frame_watch::timed("advice: review count", || {
         count(state, RowFilter::Review)
     });
-    let exact = crate::gui_v2::frame_watch::timed("advice: exact names", || {
-        state.memoised("advice:exact".to_owned(), || exact_names_to_accept(state))
-    });
+    let exact = crate::gui_v2::frame_watch::timed("advice: exact names", || exact_names(state));
     let carrying = state.check_games.carrying_over()
         && matches!(state.effective_kind(), super::RuleKind::Catalogue)
         && !state.memoised("advice:carrying".to_owned(), || {
@@ -2011,15 +2117,18 @@ fn advice(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut Ca
         if unchecked.is_empty() || !matches!(state.effective_kind(), super::RuleKind::Catalogue) {
             words
         } else {
-            let systems: std::collections::BTreeSet<&str> = unchecked
-                .iter()
-                .map(|path| state.platform_of(path))
-                .filter(|platform| !platform.is_empty())
-                .collect();
-            let platform = (systems.len() == 1)
-                .then(|| systems.into_iter().next())
-                .flatten();
-            let platform = platform.map(display_name_for);
+            let platform = state.memoised("advice:one system".to_owned(), || {
+                let systems: std::collections::BTreeSet<&str> = unchecked
+                    .iter()
+                    .map(|path| state.platform_of(path))
+                    .filter(|platform| !platform.is_empty())
+                    .collect();
+                (systems.len() == 1)
+                    .then(|| systems.into_iter().next())
+                    .flatten()
+                    .map(str::to_owned)
+            });
+            let platform = platform.as_deref().map(display_name_for);
             let line = if super::check_games::needs_a_catalogue(state) {
                 super::check_games::no_catalogue_wizzy_line(unchecked.len())
             } else {
@@ -2061,7 +2170,7 @@ fn advice(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut Ca
                     )
                     .clicked()
             {
-                for (path, name) in exact {
+                for (path, name) in exact_names_to_accept(state) {
                     state.overrides.insert(path, NameSource::Candidate(name));
                 }
                 actions.rechoose = true;

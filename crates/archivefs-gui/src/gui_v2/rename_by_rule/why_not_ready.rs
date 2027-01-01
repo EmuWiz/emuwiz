@@ -177,7 +177,12 @@ pub(super) fn show(ui: &mut egui::Ui, state: &RuleState, busy: bool) -> Option<W
     if state.ready_count() > 0 {
         return None;
     }
-    let lines = lines(state);
+    let name = format!(
+        "why-not-ready:{}:{:?}",
+        state.gone.len(),
+        state.no_catalogue_for
+    );
+    let lines = state.memoised(name, || std::rc::Rc::new(lines(state)));
     // Never rows (a missing file cannot be renamed): counted from the scope.
     let gone = state.gone.len();
     if lines.is_empty() && gone == 0 {
@@ -186,7 +191,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &RuleState, busy: bool) -> Option<W
     let mut action = None;
     ui.add_space(4.0);
     ui.label(egui::RichText::new("Why nothing is ready").strong());
-    for line in &lines {
+    for line in lines.iter() {
         ui.push_id(("why-not-ready", &line.platform, line.cause), |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(sentence(line));

@@ -176,6 +176,18 @@ impl AutoPassReport {
     pub fn need_choice(&self) -> usize {
         self.reports().map(|r| r.ambiguous).sum()
     }
+    /// Games whose read did not answer in time in this pass (a slow or
+    /// sleeping drive, a collection that stopped answering). Never proof
+    /// that anything is missing or damaged; they are tried again later.
+    pub fn storage_slow(&self) -> usize {
+        self.reports()
+            .flat_map(|r| r.not_checked.iter())
+            .filter(|note| {
+                note.reason
+                    .starts_with(super::library_verification::TOOK_TOO_LONG)
+            })
+            .count()
+    }
     /// Rows written to the library: the caller reloads it when non-zero.
     pub fn saved(&self) -> usize {
         self.reports().map(|r| r.saved).sum()
@@ -438,7 +450,7 @@ pub fn run_background_pass_reusing(
         .take()
         .filter(|kept| same_catalogues(&kept.catalogues, inputs.configured));
     let reused = kept.is_some();
-    let all = match kept {
+    let mut all = match kept {
         Some(kept) => kept.without_moved(),
         None => match plan_run(database_path, inputs, cancel) {
             Ok(planned) => planned,
@@ -462,6 +474,33 @@ pub fn run_background_pass_reusing(
     } else {
         "pass: plans ready (the games to read are chosen)"
     });
+    // Most names for the least reading first (owner, r14), from what the
+    // library records now: each pass orders again, so a system that names
+    // fewer games than expected moves down by itself.
+    let yields = crate::Database::open_read_only(database_path)
+        .and_then(|db| db.identification_yield_by_system())
+        .map(|rows| {
+            rows.into_iter()
+                .map(|(system, verified, checked)| (system, (verified, checked)))
+                .collect::<HashMap<_, _>>()
+        })
+        .unwrap_or_default();
+    order_by_yield(&mut all.first.plan, &yields);
+    log::info!(
+        "pass: systems in order of expected names per GB read: {}",
+        all.first
+            .plan
+            .groups
+            .iter()
+            .map(|group| group.platform.as_str())
+            .fold(Vec::<&str>::new(), |mut seen, system| {
+                if seen.last() != Some(&system) {
+                    seen.push(system);
+                }
+                seen
+            })
+            .join(", ")
+    );
     report.settled_before = all.settled_before;
     report.retry_later = all.retry_later;
     log::info!(
@@ -543,6 +582,46 @@ pub fn run_background_pass_reusing(
     }
     log_end(&mut report, "after reading");
     Ok(report)
+}
+
+/// The share of a system's checked games that its installed lists named,
+/// from the library's own results, `(verified, checked)`; a system nothing
+/// was checked for yet starts at one in two. Never zero, so a system whose
+/// checks found nothing so far is read last rather than never (a list
+/// installed since can name its games).
+pub fn expected_rate((verified, checked): (u64, u64)) -> f64 {
+    (verified as f64 + 1.0) / (checked as f64 + 2.0)
+}
+
+/// Orders the systems of a plan by the names they are expected to give per
+/// gigabyte read (their own [`expected_rate`] times their games, over the
+/// size the library recorded), and within a system the small files first.
+/// Nothing is added or left out.
+pub fn order_by_yield(plan: &mut ReauditPlan, yields: &HashMap<String, (u64, u64)>) {
+    /// A file smaller than this costs about as much to open as to read.
+    const SMALLEST: u64 = 64 * 1024;
+    let mut scored: Vec<(f64, super::reaudit::ReauditGroup)> = std::mem::take(&mut plan.groups)
+        .into_iter()
+        .map(|mut group| {
+            group
+                .items
+                .sort_by_key(|item| item.size_bytes.unwrap_or(u64::MAX));
+            let bytes: u64 = group
+                .items
+                .iter()
+                .map(|item| item.size_bytes.unwrap_or(1 << 30).max(SMALLEST))
+                .sum();
+            let rate = expected_rate(yields.get(&group.platform).copied().unwrap_or((0, 0)));
+            let per_gigabyte = rate * group.items.len() as f64 / (bytes.max(1) as f64 / 1e9);
+            (per_gigabyte, group)
+        })
+        .collect();
+    scored.sort_by(|(a, first), (b, second)| {
+        b.total_cmp(a)
+            .then_with(|| first.platform.cmp(&second.platform))
+            .then_with(|| first.source_id.cmp(&second.source_id))
+    });
+    plan.groups = scored.into_iter().map(|(_, group)| group).collect();
 }
 
 /// One line for how a pass ended: why it stopped, what it read and
@@ -946,5 +1025,154 @@ mod give_way_tests {
             Duration::from_secs(2),
         );
         assert!(waited < Duration::from_millis(100), "nobody here, no wait");
+    }
+}
+
+#[cfg(test)]
+mod order_by_yield_tests {
+    use super::*;
+    use crate::dat::reaudit::{ReauditGroup, ReauditItem};
+
+    fn group(system: &str, sizes: &[u64]) -> ReauditGroup {
+        ReauditGroup {
+            source_id: format!("list-{system}"),
+            catalogue_name: system.to_string(),
+            platform: system.to_string(),
+            items: sizes
+                .iter()
+                .enumerate()
+                .map(|(i, size)| ReauditItem {
+                    archive_id: i as i64,
+                    path: format!("/games/{system}/{i}").into(),
+                    size_bytes: Some(*size),
+                    saved_verdict: String::new(),
+                    status: None,
+                    remote: false,
+                })
+                .collect(),
+            pool: Vec::new(),
+            chosen_only: false,
+        }
+    }
+
+    fn order(plan: &ReauditPlan) -> Vec<&str> {
+        plan.groups.iter().map(|g| g.platform.as_str()).collect()
+    }
+
+    /// r14 (owner: "according to achievable coverage, not simply the largest
+    /// unchecked count"): most expected names per GB read first, small files
+    /// first within a system, nothing left out; and the order follows what
+    /// the library records, so a system that names far fewer than expected
+    /// moves down by itself.
+    #[test]
+    fn systems_are_read_by_expected_names_per_gigabyte_and_adapt() {
+        const MB: u64 = 1_000_000;
+        let plan = || ReauditPlan {
+            groups: vec![
+                group("GameCube", &[1_400 * MB, 1_300 * MB]),
+                group("NES", &[40_000, 200_000, 30_000]),
+                group("PC-8801", &[100_000, 100_000]),
+                group("GBA", &[4 * MB, 8 * MB, 2 * MB]),
+            ],
+            blocked: Vec::new(),
+            current: 0,
+            saved_rows: 0,
+        };
+        let mut yields: HashMap<String, (u64, u64)> = [
+            ("NES".to_string(), (2600, 2600)),
+            ("GBA".to_string(), (950, 1000)),
+            ("PC-8801".to_string(), (800, 3900)),
+            ("GameCube".to_string(), (1, 1)),
+        ]
+        .into();
+        let mut first = plan();
+        order_by_yield(&mut first, &yields);
+        assert_eq!(order(&first), ["NES", "PC-8801", "GBA", "GameCube"]);
+        let sizes: Vec<_> = first.groups[0].items.iter().map(|i| i.size_bytes).collect();
+        assert_eq!(sizes, [Some(30_000), Some(40_000), Some(200_000)]);
+        assert_eq!(first.games(), plan().games(), "nothing is left out");
+        // PC-8801 reads find nothing for a while: it drops below GBA.
+        yields.insert("PC-8801".to_string(), (800, 60_000));
+        let mut later = plan();
+        order_by_yield(&mut later, &yields);
+        assert_eq!(order(&later), ["NES", "GBA", "PC-8801", "GameCube"]);
+        // A system whose checks found nothing at all is read last, never dropped.
+        assert!(expected_rate((0, 300)) > 0.0);
+        yields.insert("GBA".to_string(), (0, 3000));
+        let mut none = plan();
+        order_by_yield(&mut none, &yields);
+        assert_eq!(order(&none).last(), Some(&"GBA"));
+    }
+}
+
+#[cfg(test)]
+mod yield_by_system_tests {
+    /// r14: per system, games with a verified result and games checked. A
+    /// re-check note that said nothing about the catalogue (a read that took
+    /// too long) is not a check; one that did (no catalogue could decide) is.
+    #[test]
+    fn the_library_says_how_often_each_systems_checks_named_a_game() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("library.sqlite3");
+        crate::Database::open_or_create(&db).unwrap();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO source_folders(id,path,first_seen_at,last_seen_in_config_at) VALUES(1,?1,'now','now')",
+            [dir.path().as_os_str().as_bytes()],
+        )
+        .unwrap();
+        let game = |id: i64, system: &str| {
+            let name = format!("g{id}.bin");
+            conn.execute(
+                "INSERT INTO archives(id,source_folder_id,relative_path,absolute_path_cached,file_name_cached,archive_kind,display_name,normalized_name,first_seen_at,last_seen_at,created_at,updated_at) \
+                 VALUES(?1,1,?2,?2,?2,'direct_game_image',?2,?2,'now','now','now','now')",
+                rusqlite::params![id, name.as_bytes()],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO platform_assignments(archive_id,platform,source,is_current,assigned_at) VALUES(?1,?2,'test',1,'now')",
+                rusqlite::params![id, system],
+            )
+            .unwrap();
+        };
+        let result = |id: i64, list: &str, state: &str| {
+            conn.execute(
+                "INSERT INTO library_dat_identities \
+                 (archive_id, dat_source_id, verification_state, completeness, audited_at, facts_json, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, 'exhaustive', 'then', CAST('{}' AS BLOB), 'then', 'then')",
+                rusqlite::params![id, list, state],
+            )
+            .unwrap();
+        };
+        let note = |id: i64, reason: &str| {
+            conn.execute(
+                "INSERT INTO dat_recheck_attempts(archive_id,dat_source_id,archive_path,attempted_at,reason,catalogue_sha256) \
+                 VALUES(?1,'list','p','now',?2,'sha')",
+                rusqlite::params![id, reason],
+            )
+            .unwrap();
+        };
+        for id in 1..=6 {
+            game(id, if id <= 3 { "NES" } else { "GameCube" });
+        }
+        game(7, "NES");
+        result(1, "nes-a", "verified_single_match");
+        result(1, "nes-b", "no_match");
+        result(2, "nes-a", "no_match");
+        note(
+            4,
+            "No catalogue of the system could give a definitive result for it",
+        );
+        note(5, "Could not read content: opening it took too long");
+        let mut rows = crate::Database::open_read_only(&db)
+            .unwrap()
+            .identification_yield_by_system()
+            .unwrap();
+        rows.sort();
+        assert_eq!(
+            rows,
+            [("GameCube".to_string(), 0, 1), ("NES".to_string(), 1, 2)]
+        );
     }
 }

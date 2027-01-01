@@ -7,6 +7,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use archivefs_core::patch_manager::KnownFit;
+use archivefs_core::save_continuity::ran_with::Standing;
 use eframe::egui::{self, Rect, RichText, Sense, Stroke, vec2};
 
 use crate::gui_v2::{
@@ -28,21 +29,56 @@ use crate::ui::{
 const MUSEUM_NAMES: usize = 3;
 
 /// The person said so; EmuWiz never does.
-pub(in crate::gui_v2) const CONFIRMED: &str = "You confirmed it works";
+const CONFIRMED: &str = "You confirmed it works";
+/// Only where a change of the version, core or emulator was seen.
+const CONFIRMED_BEFORE: &str = "Previously confirmed working";
+const CONFIRMED_UNCHECKED: &str = "You confirmed it works (emulator version can't be checked)";
 pub(in crate::gui_v2) const NOT_CONFIRMED: &str = "Started before, not confirmed";
 pub(in crate::gui_v2) const IT_WORKED: &str = "It worked";
 pub(in crate::gui_v2) const WHY_CONFIRM: &str = "Optional. EmuWiz sees that the emulator opened, not whether the game played properly. This keeps your answer.";
 
+/// The words for a confirmation, and why where they say less than "it works".
+pub(in crate::gui_v2) fn confirmed_label(
+    standing: Standing,
+) -> (&'static str, Option<&'static str>) {
+    match standing {
+        Standing::Same => (CONFIRMED, None),
+        Standing::Changed => (
+            CONFIRMED_BEFORE,
+            Some(
+                "The emulator or its core is not the one you confirmed. Your confirmation is kept.",
+            ),
+        ),
+        Standing::Unknown => (
+            CONFIRMED_UNCHECKED,
+            Some(
+                "EmuWiz cannot tell whether the emulator was updated since. Your confirmation is kept.",
+            ),
+        ),
+    }
+}
+
 /// What was played with, and when the person confirmed it.
 pub(in crate::gui_v2) fn confirmed_words(
-    confirmed: &crate::gui_v2::save_continuity_page::Confirmed,
+    confirmed: &archivefs_core::confirmed_playback::Confirmation,
 ) -> String {
-    let when = crate::gui_v2::played_page::when_local(confirmed.unix);
-    if confirmed.emulator.is_empty() {
-        format!("Confirmed {when}")
-    } else {
-        format!("Played with {}, confirmed {when}", confirmed.emulator)
+    let when = crate::gui_v2::played_page::when_local(confirmed.confirmed_unix);
+    let setup = &confirmed.setup;
+    if setup.emulator.is_empty() {
+        return format!("Confirmed {when}");
     }
+    let mut with = setup.emulator.clone();
+    if setup.profile == "flatpak" {
+        with.push_str(" (Flatpak)");
+    }
+    if let Some(core) = &setup.core {
+        with.push_str(&format!(", core {core}"));
+    }
+    with.push_str(&match &setup.version {
+        Some(version) => format!(", version {version}"),
+        None => ", version not known".to_owned(),
+    });
+    format!("Played with {with}. Confirmed {when}.")
 }
 
 /// When a game was last played, and how often, in words.
@@ -288,9 +324,9 @@ impl App {
                 .loaded
                 .as_ref()
                 .and_then(|loaded| loaded.plays.get(&game.archive.id))
-                .is_some_and(|plays| plays.finished.is_some());
+                .is_some_and(|plays| plays.finished.is_some() || plays.confirmed.is_some());
             if known {
-                ui.horizontal(|ui| self.played_confirmation(ui, game.archive.id));
+                ui.horizontal_wrapped(|ui| self.played_confirmation(ui, game.archive.id));
             }
         }
     }
@@ -305,32 +341,50 @@ impl App {
         let Some(plays) = loaded.plays.get(&game) else {
             return;
         };
-        let mut said = None;
+        let (mut said, mut taken_back) = (None, None);
         if let Some(confirmed) = &plays.confirmed {
-            ui.label(RichText::new(CONFIRMED).color(blue::OK))
-                .on_hover_text(confirmed_words(confirmed));
+            let (words, why) = confirmed_label(plays.standing);
+            let color = match plays.standing {
+                Standing::Same => blue::OK,
+                Standing::Changed | Standing::Unknown => blue::BODY_TEXT,
+            };
+            let label = ui.label(RichText::new(words).color(color));
+            if let Some(why) = why {
+                label.on_hover_text(why);
+            }
+            ui.label(RichText::new(confirmed_words(confirmed)).color(blue::BODY_TEXT));
             if ui
                 .small_button("Take back")
                 .on_hover_text("Removes your confirmation. Your play history stays.")
                 .clicked()
             {
-                said = Some((confirmed.session.clone(), false));
+                taken_back = Some(confirmed.setup.clone());
             }
-        } else if let Some(session) = &plays.finished {
-            ui.label(RichText::new(NOT_CONFIRMED).color(blue::BODY_TEXT));
+        }
+        if !plays.finished_answered
+            && let Some(session) = &plays.finished
+        {
+            if plays.confirmed.is_none() {
+                ui.label(RichText::new(NOT_CONFIRMED).color(blue::BODY_TEXT));
+            }
             if ui
                 .small_button(IT_WORKED)
                 .on_hover_text(WHY_CONFIRM)
                 .clicked()
             {
-                said = Some((session.clone(), true));
+                said = Some(session.clone());
             }
             if loaded.not_kept.as_ref() == Some(session) {
                 ui.label("EmuWiz could not save that. Try again.");
             }
         }
-        if let Some((session, worked)) = said {
-            history.confirm(ui.ctx(), &session, worked);
+        if let Some(problem) = &loaded.problem {
+            ui.label(problem);
+        }
+        if let Some(session) = said {
+            history.confirm(ui.ctx(), &session, true);
+        } else if let Some(setup) = taken_back {
+            history.take_back(ui.ctx(), game, setup);
         }
     }
 
@@ -347,7 +401,10 @@ impl App {
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_secs() as i64);
         Some(played_words(
-            plays.map(|plays| plays.last),
+            // A confirmed game whose plays were cleared has none.
+            plays
+                .filter(|plays| plays.count > 0)
+                .map(|plays| plays.last),
             plays.map_or(0, |plays| plays.count),
             now,
         ))

@@ -358,7 +358,10 @@ reads no game content and changes nothing. Output: one JSON object per line.
   --rename <system>   also run the Rename page's own preview (catalogue names)
                       for every game of that system, and count what it would
                       do and why not (repeatable). Games in FUSE mounts are
-                      skipped and counted.";
+                      skipped and counted.
+  --carry-over        first do what the app's start does: move saved results
+                      to renamed lists of the same content (reads no game).
+                      WRITES the database given: use it on a copy only.";
 
 /// `collection breakdown`: the app's own count, game by game, and the
 /// saved-evidence judgement behind it.
@@ -366,6 +369,7 @@ fn breakdown(args: Vec<String>) -> Outcome {
     use std::collections::BTreeMap;
     let mut database = None;
     let mut rename_systems: Vec<String> = Vec::new();
+    let mut carry_over = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -373,6 +377,7 @@ fn breakdown(args: Vec<String>) -> Outcome {
                 println!("{BREAKDOWN_USAGE}");
                 return Ok(());
             }
+            "--carry-over" => carry_over = true,
             "--rename" => rename_systems.push(args.next().ok_or("--rename needs a system")?),
             "--database" => {
                 database = Some(absolute(&args.next().ok_or("--database needs a file")?))
@@ -390,6 +395,16 @@ fn breakdown(args: Vec<String>) -> Outcome {
         "{}",
         serde_json::json!({"kind": "catalogues", "configured": configured.len()})
     );
+    if carry_over {
+        // What the app's start does first: results whose list has the same
+        // content under a new id move to it, unread. Writes the database
+        // given, so only ever a copy.
+        let report = archivefs_core::dat::reaudit::relink_saved_results(&database, &configured)?;
+        println!(
+            "{}",
+            serde_json::json!({"kind": "carry_over", "relinked": report.relinked, "left": report.left(), "line": report.line()})
+        );
+    }
 
     // 1. Every saved verified result as the app judges it now.
     let db = archivefs_core::Database::open_read_only(&database)?;
@@ -731,6 +746,11 @@ fn rename_eligibility(
             ..Default::default()
         };
         let mut outcome: BTreeMap<String, usize> = BTreeMap::new();
+        // For a game whose new name is taken: what is at that name, by counts
+        // only (never a name). Read-only.
+        let mut taken_by: BTreeMap<&'static str, usize> = BTreeMap::new();
+        // The same groups the Rename Games page counts (owner 2027-01-01).
+        let mut groups: BTreeMap<&'static str, usize> = BTreeMap::new();
         let started = std::time::Instant::now();
         name_sources::preview_by_rule_streaming(
             &db,
@@ -744,8 +764,24 @@ fn rename_eligibility(
             Some(&control),
             &mut |rows| {
                 for row in rows {
+                    *groups.entry(group_name(row.group())).or_default() += 1;
+                    if matches!(
+                        row.refusal,
+                        Some(game_rename::RefusalKind::Conflict(
+                            archivefs_core::dat::rom_organisation::model::ConflictKind::DestinationExists
+                        ))
+                    ) && let Some(proposed) = &row.proposed
+                    {
+                        *taken_by
+                            .entry(what_holds_the_name(&row.source, &proposed.stem))
+                            .or_default() += 1;
+                    }
                     let key = match &row.preview {
                         Ok(_) => "ready to rename".to_string(),
+                        Err(_) if row.refusal == Some(game_rename::RefusalKind::ExtraCopy) => {
+                            "extra copy of a game already named correctly: left as it is"
+                                .to_string()
+                        }
                         Err(why) if why == name_sources::NAME_UNCHANGED => {
                             "already named".to_string()
                         }
@@ -767,10 +803,81 @@ fn rename_eligibility(
                 "skipped_in_fuse_mounts": skipped_fuse,
                 "seconds": started.elapsed().as_secs(),
                 "outcome": outcome,
+                "groups": groups,
+                "name_taken_by": taken_by,
             })
         );
     }
     Ok(())
+}
+
+/// The Rename Games page's own word for a group, as a stable key.
+fn group_name(
+    group: archivefs_core::dat::rom_organisation::name_sources::RenameGroup,
+) -> &'static str {
+    use archivefs_core::dat::rom_organisation::name_sources::RenameGroup;
+    match group {
+        RenameGroup::Ready => "ready",
+        RenameGroup::LeftAsIs => "left as it is",
+        RenameGroup::NotCheckedYet => "not checked yet",
+        RenameGroup::CannotRenameHere => "cannot be renamed on disk here",
+        RenameGroup::TitleOnly => "title only",
+        RenameGroup::NeedsDecision => "needs your decision",
+    }
+}
+
+/// Reads until `buffer` is full or the file ends: how many bytes it got.
+fn fill(file: &mut std::fs::File, buffer: &mut [u8]) -> std::io::Result<usize> {
+    use std::io::Read;
+    let mut got = 0;
+    while got < buffer.len() {
+        match file.read(&mut buffer[got..])? {
+            0 => break,
+            n => got += n,
+        }
+    }
+    Ok(got)
+}
+
+/// What holds the new name of a game whose rename would be refused because
+/// the name is taken: a file with the same bytes (a second copy), another
+/// file, or something that cannot be compared. Reads only; the answer is a
+/// category, never a name.
+fn what_holds_the_name(source: &Path, stem: &str) -> &'static str {
+    const LARGEST: u64 = 256 * 1024 * 1024;
+    let mut name = std::ffi::OsString::from(stem);
+    if let Some(extension) = source.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    let there = source.with_file_name(name);
+    let (Ok(a), Ok(b)) = (std::fs::metadata(source), std::fs::metadata(&there)) else {
+        return "cannot be read";
+    };
+    if !a.is_file() || !b.is_file() {
+        return "is not a file";
+    }
+    if a.len() != b.len() {
+        return "another file (different size)";
+    }
+    if a.len() > LARGEST {
+        return "too large to compare";
+    }
+    let (Ok(mut x), Ok(mut y)) = (std::fs::File::open(source), std::fs::File::open(&there)) else {
+        return "cannot be read";
+    };
+    let (mut left, mut right) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    loop {
+        let (Ok(n), Ok(m)) = (fill(&mut x, &mut left), fill(&mut y, &mut right)) else {
+            return "cannot be read";
+        };
+        if n != m || left[..n] != right[..m] {
+            return "another file (same size, different bytes)";
+        }
+        if n == 0 {
+            return "a copy with the same bytes";
+        }
+    }
 }
 
 const STANDINGS_USAGE: &str = "emuwiz-cli collection standings --database FILE [--times N]

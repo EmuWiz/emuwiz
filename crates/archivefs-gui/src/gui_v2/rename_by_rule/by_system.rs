@@ -54,7 +54,7 @@ impl RuleState {
     }
 
     fn ready_in(&self, system: &str) -> usize {
-        self.memoised(format!("ready in:{system}"), || {
+        self.memoised_exact(format!("ready in:{system}"), || {
             self.rows
                 .iter()
                 .filter(|row| {
@@ -120,13 +120,13 @@ impl RuleState {
         self.open = None;
         // Its Undo stays in view beside the systems that are left.
         self.last_rename_systems.clear();
-        self.rows_changed_in_place();
+        self.another_list();
     }
 
     /// The games Rename would rename, counted by system. Adds up to
     /// [`Self::ready_count`]: a filter on the list does not change it.
     pub(super) fn ready_by_system(&self) -> Vec<(String, usize)> {
-        self.memoised("ready by system".to_owned(), || {
+        self.memoised_exact("ready by system".to_owned(), || {
             let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
             for row in &self.rows {
                 if row.preview.is_ok() && !self.excluded.contains(&row.source) {

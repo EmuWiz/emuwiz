@@ -1830,3 +1830,83 @@ fn identification_waiting_for_a_rename_says_so() {
         "paused by the person: not waiting"
     );
 }
+
+/// r13: a pass whose reads did not answer in time (a slow or
+/// sleeping drive) is followed later, with a longer wait each time, and the
+/// card says why without calling anything missing; a pass that reads
+/// normally again goes back to the short wait.
+#[test]
+fn a_drive_that_does_not_answer_is_asked_again_later_each_time() {
+    use archivefs_core::dat::reaudit::ReauditNote;
+    fn slow(games: usize) -> AutoPassReport {
+        let mut slow = report(1, 1, 50);
+        slow.recheck.as_mut().unwrap().not_checked = (0..games)
+            .map(|i| ReauditNote {
+                archive_id: i as i64,
+                source_id: "gb".into(),
+                path: format!("/drive/{i}.gb").into(),
+                reason: "Could not read content: opening it took too long (tried 2 times)".into(),
+            })
+            .collect();
+        slow
+    }
+    let mut state = State::default();
+    let t0 = Instant::now();
+    state.tick(t0, ready());
+    run(&mut state, t0, |_, _, _| Ok(slow(3)));
+    assert!(!state.tick(t0 + NEXT_PASS, ready()));
+    let first = archivefs_core::storage_state::Backoff::FIRST * 2;
+    assert!(state.tick(t0 + first, ready()));
+    let line = state.status_line();
+    assert!(line.contains("did not answer in time"), "{line}");
+    assert!(line.contains("Nothing is marked missing"), "{line}");
+    run(&mut state, t0, |_, _, _| Ok(slow(2)));
+    assert!(!state.tick(t0 + first, ready()));
+    assert!(state.tick(t0 + first * 2, ready()));
+    run(&mut state, t0, |_, _, _| Ok(report(5, 5, 40)));
+    assert!(state.tick(t0 + NEXT_PASS, ready()));
+}
+
+/// r14 (owner: "Yield to gaming ... Resume automatically when resources
+/// become available"): a game started while a pass runs stops that pass at
+/// its next check, the finished set is kept, nothing starts while the game
+/// runs, and it carries on by itself once the game has closed, no click.
+#[test]
+fn a_game_started_during_a_pass_stops_it_and_it_carries_on_after_the_game() {
+    let mut state = State::default();
+    let t0 = Instant::now();
+    state.tick(t0, ready());
+    let (go, wait) = mpsc::channel::<()>();
+    state.start_with(move |cancel, _, _| {
+        wait.recv().unwrap();
+        assert!(cancel.load(Ordering::Relaxed), "the pass was asked to stop");
+        Ok(AutoPassReport {
+            held: Some(AutoPassHeld::Cancelled),
+            ..report(2, 2, 40)
+        })
+    });
+    state.gaming = Some("retroarch".into());
+    let playing = Frame {
+        gaming: true,
+        ..ready()
+    };
+    let now = t0 + FIRST_DELAY;
+    assert!(!state.tick(now, playing));
+    go.send(()).unwrap();
+    while state.busy() {
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll(now);
+    }
+    assert!(
+        state.take_saved(),
+        "the set finished before the game is kept"
+    );
+    assert_eq!(state.totals.verified, 2);
+    assert!(!state.tick(now + AFTER_OTHER_WORK, playing));
+    assert!(state.status_line().contains("retroarch"));
+    state.gaming = None;
+    assert!(
+        state.tick(now + AFTER_OTHER_WORK, ready()),
+        "no click needed"
+    );
+}

@@ -64,6 +64,7 @@ fn launch(through_launcher: bool) -> SessionLaunch {
         core: None,
         emulator_version: None,
         through_launcher,
+        ran_with: None,
     }
 }
 

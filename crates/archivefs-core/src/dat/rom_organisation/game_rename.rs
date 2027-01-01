@@ -276,10 +276,87 @@ pub struct Refusal {
 pub enum RefusalKind {
     /// The plan found a conflict ([`super::model::ConflictKind`]).
     Conflict(super::model::ConflictKind),
+    /// The new name is held by another file with exactly the same bytes: an
+    /// extra copy of a game that is already named correctly. It is left as
+    /// it is; nothing is renamed, overwritten or deleted.
+    ExtraCopy,
     /// A new save name is one another game would use for its saves.
     SaveNameTaken,
     /// A 7z or RAR that keeps its file name; its title may change.
     TitleOnly(TitleOnly),
+    /// The wanted name is held by a file of the same size that is over the
+    /// limit for comparing in the preview: maybe an extra copy, never called
+    /// one until Duplicates has read both files.
+    PossibleExtraCopy,
+}
+
+/// Largest file compared byte for byte to prove an extra copy.
+const EXTRA_COPY_LIMIT: u64 = 256 * 1024 * 1024;
+
+/// Why a plan entry was refused: its conflict, except that a name held by a
+/// file with exactly the same bytes is an extra copy, which needs no decision.
+fn refusal_kind(entry: &super::model::OrganisationPlanEntry, source: &Path) -> Option<RefusalKind> {
+    let conflict = entry.conflict?;
+    if conflict == super::model::ConflictKind::DestinationExists {
+        if same_bytes_elsewhere(source, &entry.destination_path) {
+            return Some(RefusalKind::ExtraCopy);
+        }
+        if same_size_over_limit(source, &entry.destination_path) {
+            return Some(RefusalKind::PossibleExtraCopy);
+        }
+    }
+    Some(RefusalKind::Conflict(conflict))
+}
+
+/// Two different plain files of the same size, over the comparing limit:
+/// decided from their sizes alone, nothing is read.
+fn same_size_over_limit(first: &Path, second: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(a), Ok(b)) = (
+        std::fs::symlink_metadata(first),
+        std::fs::symlink_metadata(second),
+    ) else {
+        return false;
+    };
+    a.is_file()
+        && b.is_file()
+        && a.len() == b.len()
+        && a.len() > EXTRA_COPY_LIMIT
+        && !(a.dev() == b.dev() && a.ino() == b.ino())
+}
+
+/// True only when both are plain files, are not the same file, and hold the
+/// same bytes, read now. Any doubt (too large, unreadable) is false.
+pub(crate) fn same_bytes_elsewhere(first: &Path, second: &Path) -> bool {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(a), Ok(b)) = (
+        std::fs::symlink_metadata(first),
+        std::fs::symlink_metadata(second),
+    ) else {
+        return false;
+    };
+    if !a.is_file() || !b.is_file() || a.len() != b.len() || a.len() > EXTRA_COPY_LIMIT {
+        return false;
+    }
+    if a.dev() == b.dev() && a.ino() == b.ino() {
+        return false;
+    }
+    let (Ok(mut x), Ok(mut y)) = (std::fs::File::open(first), std::fs::File::open(second)) else {
+        return false;
+    };
+    let (mut left, mut right) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+    loop {
+        let Ok(n) = x.read(&mut left) else {
+            return false;
+        };
+        if n == 0 {
+            return y.read(&mut right).is_ok_and(|m| m == 0);
+        }
+        if y.read_exact(&mut right[..n]).is_err() || left[..n] != right[..n] {
+            return false;
+        }
+    }
 }
 
 impl From<TitleOnly> for Refusal {
@@ -2518,7 +2595,7 @@ fn preview_refusing(
             .clone()
             .unwrap_or_else(|| format!("{:?}", entry.status));
         return Err(Refusal {
-            kind: entry.conflict.map(RefusalKind::Conflict),
+            kind: refusal_kind(entry, source),
             reason: format!("This rename cannot be done: {reason}. Nothing was changed."),
         });
     }
@@ -2588,7 +2665,7 @@ fn preview_refusing(
         .filter(|entry| entry.status != OrganisationStatus::Suggested)
     {
         return Err(Refusal {
-            kind: entry.conflict.map(RefusalKind::Conflict),
+            kind: refusal_kind(entry, source),
             reason: format!(
                 "{}. Nothing was changed.",
                 entry

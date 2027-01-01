@@ -11,7 +11,9 @@
 //! The page reads and never writes: it does not settle open sessions, take
 //! snapshots, restore anything or create the folder it reads. The one thing
 //! written from here is the person's own word that a game worked
-//! ([`State::confirm`]), and only when they press the button for it.
+//! ([`State::confirm`]), and only when they press the button for it. That
+//! word is kept beside the library ([`archivefs_core::confirmed_playback`]),
+//! where clearing the play history does not reach it.
 //!
 //! Sessions follow play history's rule for games
 //! ([`archivefs_core::save_continuity::play_history::TitleVisibility`]):
@@ -22,9 +24,11 @@
 use super::guidance::GuidanceCategory;
 use super::played_page::{did_not_start, played_at};
 use crate::ui::components::{self as widgets, ActionStyle, StatusTone};
+use archivefs_core::confirmed_playback::{Confirmation, ConfirmedPlayback, Setup};
 use archivefs_core::save_continuity::play_history::{
     PlayHistory, held_snapshots, recovery_available, safety_outcome,
 };
+use archivefs_core::save_continuity::ran_with::Standing;
 use archivefs_core::save_continuity::session::{
     SaveChange, SaveTracking, SessionEnd, SessionJournal, SessionRecord, SessionState,
     read_recorded_sessions,
@@ -52,22 +56,71 @@ const SESSIONS_COUNTED: usize = 1000;
 const READ_AGAIN: Duration = Duration::from_secs(15);
 
 /// One game's plays.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Plays {
     pub last: i64,
     pub count: usize,
     /// The newest play that is over: the one the person may say worked.
     pub finished: Option<String>,
-    /// The newest play the person said worked.
-    pub confirmed: Option<Confirmed>,
+    /// What that play was started with.
+    pub finished_with: Option<Setup>,
+    /// The person's own word that the game worked: for what it is played
+    /// with now, if there is one, else the newest.
+    pub confirmed: Option<Confirmation>,
+    /// How the emulator and core of that word compare with those of now.
+    pub standing: Standing,
+    /// The newest finished play has its answer already.
+    pub finished_answered: bool,
 }
 
-/// The person's own word that a game worked, and what it was played with.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Confirmed {
-    pub session: String,
-    pub unix: i64,
-    pub emulator: String,
+impl Default for Plays {
+    fn default() -> Self {
+        Self {
+            last: 0,
+            count: 0,
+            finished: None,
+            finished_with: None,
+            confirmed: None,
+            standing: Standing::Unknown,
+            finished_answered: false,
+        }
+    }
+}
+
+impl Plays {
+    /// `given`: newest first. An answer stays whatever happens to the
+    /// emulator. It is `Changed` only where a change was seen: in the
+    /// confirmed emulator or core, or to another one the game was last
+    /// played with. Looks at files: for a worker only.
+    fn choose_confirmed(&mut self, given: &[Confirmation]) {
+        let last = self.finished_with.as_ref();
+        // Which emulator was played last is not on record.
+        let last_unknown = last.is_some_and(|last| {
+            last.ran_with
+                .as_ref()
+                .is_none_or(|ran| ran.program.is_script())
+        });
+        let of_what_is_played: Vec<(&Confirmation, Standing)> = given
+            .iter()
+            .filter(|one| last.is_none_or(|last| !last.differs_from(&one.setup)))
+            .map(|one| (one, one.setup.standing()))
+            .collect();
+        // One that still holds; else the newest, and what is known of it.
+        let current = of_what_is_played
+            .iter()
+            .find(|(_, standing)| *standing == Standing::Same)
+            .or(of_what_is_played.first());
+        self.standing = match current {
+            Some((_, Standing::Same)) if last_unknown => Standing::Unknown,
+            Some((_, standing)) => *standing,
+            None => Standing::Changed,
+        };
+        let current = current.map(|(one, _)| *one);
+        self.finished_answered = given
+            .iter()
+            .any(|one| self.finished_with.as_ref() == Some(&one.setup));
+        self.confirmed = current.or(given.first()).cloned();
+    }
 }
 
 /// Whether the person can say of this launch that the game worked.
@@ -82,6 +135,8 @@ pub(super) struct Loaded {
     pub plays: HashMap<i64, Plays>,
     /// The session whose confirmation could not be written just now.
     pub not_kept: Option<String>,
+    /// Why the confirmations cannot be read, or one could not be taken back.
+    pub problem: Option<String>,
 }
 
 /// One recorded session and how much of it may be shown.
@@ -91,6 +146,8 @@ pub(super) struct ShownSession {
     pub game_shown: bool,
     /// A snapshot taken for it is still kept.
     pub recovery_available: bool,
+    /// The person said it worked: how what it ran with compares with now.
+    pub confirmed: Option<Standing>,
 }
 
 impl std::ops::Deref for ShownSession {
@@ -105,6 +162,9 @@ impl std::ops::Deref for ShownSession {
 pub(super) struct State {
     /// The save-continuity folder. `None` keeps the page inert (tests).
     root: Option<PathBuf>,
+    /// The library database: the confirmations are kept beside it. `None`:
+    /// only what the session records hold is known (tests).
+    library: Option<PathBuf>,
     loading: Option<Receiver<Loaded>>,
     pub(super) loaded: Option<Loaded>,
     asked: Option<Instant>,
@@ -120,6 +180,7 @@ impl State {
     pub(super) fn live() -> Self {
         Self {
             root: archivefs_core::save_continuity::default_root().ok(),
+            library: archivefs_core::default_database_path().ok(),
             ..Self::default()
         }
     }
@@ -140,11 +201,11 @@ impl State {
         self.loading = Some(receiver);
         self.asked = Some(Instant::now());
         self.error = None;
-        let context = context.clone();
+        let (context, library) = (context.clone(), self.library.clone());
         let spawned = std::thread::Builder::new()
             .name("emuwiz-save-continuity-page".to_string())
             .spawn(move || {
-                let _ = sender.send(load(&root));
+                let _ = sender.send(load_with(&root, library.as_deref()));
                 context.request_repaint();
             });
         if spawned.is_err() {
@@ -156,6 +217,32 @@ impl State {
     /// Keeps the person's word that the game worked in this session, or
     /// takes it back, on a worker; the sessions are then read again.
     pub(super) fn confirm(&mut self, context: &egui::Context, session: &str, worked: bool) {
+        let session = session.to_owned();
+        self.answer(context, move |root, library| {
+            let kept = if worked {
+                keep_answer(root, library, &session)
+            } else {
+                take_back_session(root, library, &session)
+            };
+            (kept.is_err().then_some(session), None)
+        });
+    }
+
+    /// Takes back that `game` worked with `setup`, whether or not the play
+    /// it was given for is still in the history.
+    pub(super) fn take_back(&mut self, context: &egui::Context, game: i64, setup: Setup) {
+        self.answer(context, move |root, library| {
+            (None, take_back(root, library, game, &setup).err())
+        });
+    }
+
+    /// Runs `work` on a worker and reads the sessions again. It says which
+    /// session's answer was not kept, and what else went wrong.
+    fn answer(
+        &mut self,
+        context: &egui::Context,
+        work: impl FnOnce(&Path, Option<&Path>) -> (Option<String>, Option<String>) + Send + 'static,
+    ) {
         let Some(root) = self.root.clone() else {
             return;
         };
@@ -163,15 +250,14 @@ impl State {
         self.loading = Some(receiver);
         self.asked = Some(Instant::now());
         self.error = None;
-        let (context, session) = (context.clone(), session.to_owned());
+        let (context, library) = (context.clone(), self.library.clone());
         let spawned = std::thread::Builder::new()
             .name("emuwiz-confirm-working".to_string())
             .spawn(move || {
-                // The device id is only written into new sessions.
-                let kept = SessionJournal::open(&root, "")
-                    .and_then(|journal| journal.confirm_working(&session, worked));
-                let mut loaded = load(&root);
-                loaded.not_kept = kept.is_err().then_some(session);
+                let (not_kept, problem) = work(&root, library.as_deref());
+                let mut loaded = load_with(&root, library.as_deref());
+                loaded.not_kept = not_kept;
+                loaded.problem = problem.or(loaded.problem);
                 let _ = sender.send(loaded);
                 context.request_repaint();
             });
@@ -205,9 +291,115 @@ impl State {
     }
 }
 
-/// Reads what is recorded under `root`. Creates and changes nothing; a
-/// folder that does not exist yet is simply nothing recorded.
+/// The device id is only written into new sessions.
+fn journal(root: &Path) -> Result<SessionJournal, String> {
+    SessionJournal::open(root, "").map_err(|error| error.to_string())
+}
+
+fn mark(journal: &SessionJournal, session: &str, worked: bool) -> Result<SessionRecord, String> {
+    journal
+        .confirm_working(session, worked)
+        .map_err(|error| error.to_string())
+}
+
+/// Marks the session, and keeps the answer where clearing the play history
+/// does not reach it. Both or neither.
+fn keep_answer(root: &Path, library: Option<&Path>, session: &str) -> Result<(), String> {
+    let journal = journal(root)?;
+    let before = journal
+        .get(session)
+        .map_err(|error| error.to_string())?
+        .confirmed_working_unix;
+    let record = mark(&journal, session, true)?;
+    if let (Some(library), Some(unix)) = (library, record.confirmed_working_unix)
+        && let Err(why) = ConfirmedPlayback::beside_database(library).confirm(&record, unix)
+    {
+        if before.is_none() {
+            drop(mark(&journal, session, false));
+        }
+        return Err(why);
+    }
+    Ok(())
+}
+
+fn take_back_session(root: &Path, library: Option<&Path>, session: &str) -> Result<(), String> {
+    let journal = journal(root)?;
+    let record = journal.get(session).map_err(|error| error.to_string())?;
+    match record.game.library_id {
+        Some(game) => take_back(root, library, game, &Setup::from(&record.launch)),
+        None => mark(&journal, session, false).map(drop),
+    }
+}
+
+/// The marks of the sessions go first: one left behind would bring the answer
+/// back.
+fn take_back(root: &Path, library: Option<&Path>, game: i64, setup: &Setup) -> Result<(), String> {
+    let sessions = read_recorded_sessions(root, SESSIONS_COUNTED);
+    let store = library.map(ConfirmedPlayback::beside_database);
+    let marked = match &store {
+        Some(store) => store.sessions_with(game, setup, &sessions)?,
+        None => sessions
+            .iter()
+            .filter(|session| {
+                session.game.library_id == Some(game)
+                    && session.confirmed_working_unix.is_some()
+                    && Setup::from(&session.launch) == *setup
+            })
+            .map(|session| session.session_id.clone())
+            .collect(),
+    };
+    if !marked.is_empty() {
+        let journal = journal(root)?;
+        for session in marked {
+            mark(&journal, &session, false)?;
+        }
+    }
+    if let Some(store) = store {
+        store.withdraw(game, setup)?;
+    }
+    Ok(())
+}
+
+/// What the person confirmed, by Library game and newest first: from the
+/// file beside the library, which first takes over what only sessions hold.
+fn confirmations(
+    library: Option<&Path>,
+    sessions: &[SessionRecord],
+) -> (HashMap<i64, Vec<Confirmation>>, Option<String>) {
+    let why = match library {
+        Some(library) => {
+            let store = ConfirmedPlayback::beside_database(library);
+            match store.take_over(sessions).and_then(|_| store.by_game()) {
+                Ok(given) => return (given, None),
+                Err(why) => Some(why),
+            }
+        }
+        None => None,
+    };
+    // Newest first, as the sessions are.
+    let mut given: HashMap<i64, Vec<Confirmation>> = HashMap::new();
+    for session in sessions {
+        if let (Some(game), Some(confirmed_unix)) =
+            (session.game.library_id, session.confirmed_working_unix)
+        {
+            given.entry(game).or_default().push(Confirmation {
+                setup: Setup::from(&session.launch),
+                confirmed_unix,
+            });
+        }
+    }
+    (given, why)
+}
+
+/// [`load_with`] without a library: what the sessions alone say.
+#[cfg(test)]
 pub(super) fn load(root: &Path) -> Loaded {
+    load_with(root, None)
+}
+
+/// Reads what is recorded under `root`. Creates and changes nothing there; a
+/// folder that does not exist yet is simply nothing recorded.
+fn load_with(root: &Path, library: Option<&Path>) -> Loaded {
     let store = SnapshotStore::open_existing(root).ok();
     let held = held_snapshots(store.as_ref());
     let sessions = read_recorded_sessions(root, SESSIONS_COUNTED);
@@ -223,23 +415,21 @@ pub(super) fn load(root: &Path) -> Loaded {
             // Newest first.
             game.last = game.last.max(played_at(record));
             game.count += 1;
-            if may_be_confirmed(record) {
-                if game.finished.is_none() {
-                    game.finished = Some(record.session_id.clone());
-                }
-                if let (None, Some(unix)) = (&game.confirmed, record.confirmed_working_unix) {
-                    game.confirmed = Some(Confirmed {
-                        session: record.session_id.clone(),
-                        unix,
-                        emulator: record.launch.emulator.clone(),
-                    });
-                }
+            if game.finished.is_none() && may_be_confirmed(record) {
+                game.finished = Some(record.session_id.clone());
+                game.finished_with = Some(Setup::from(&record.launch));
             }
         }
+    }
+    // Not play history: shown also when that is off or was cleared.
+    let (given, problem) = confirmations(library, &sessions);
+    for (game, given) in &given {
+        plays.entry(*game).or_default().choose_confirmed(given);
     }
     Loaded {
         plays,
         not_kept: None,
+        problem,
         sessions: sessions
             .into_iter()
             .zip(shown)
@@ -247,6 +437,9 @@ pub(super) fn load(root: &Path) -> Loaded {
             .map(|(record, game_shown)| ShownSession {
                 game_shown,
                 recovery_available: recovery_available(&record, &held),
+                confirmed: record
+                    .confirmed_working_unix
+                    .map(|_| Setup::from(&record.launch).standing()),
                 record,
             })
             .collect(),
@@ -826,8 +1019,9 @@ mod tests {
         assert_eq!(launched.confirmed, None, "a launch confirms nothing");
         state.confirm(&context, &id, true);
         let confirmed = settle(&mut state).confirmed.unwrap();
-        assert_eq!(confirmed.session, id);
-        assert_eq!(confirmed.emulator, "SameBoy");
+        assert_eq!(confirmed.setup.emulator, "SameBoy");
+        // Nothing was noted of what ran: that is no change.
+        assert_eq!(settle(&mut state).standing, Standing::Unknown);
         state.confirm(&context, &id, false);
         assert_eq!(settle(&mut state), launched, "the play itself stays");
         // One that cannot be written is said, not shown as kept.
@@ -839,6 +1033,215 @@ mod tests {
         }
         let loaded = state.loaded.as_ref().unwrap();
         assert_eq!(loaded.not_kept.as_deref(), Some("no-such-session"));
+    }
+
+    /// Owner, 2026-12-31: a confirmation does not belong to the history, is
+    /// never lost to an update, and never vouches for what came after it.
+    #[test]
+    fn a_confirmation_outlives_the_history_and_an_update_makes_it_previous() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("save-continuity");
+        let library = dir.path().join("library.sqlite3");
+        let game = library_with_one_game(dir.path(), &library);
+        let program = dir.path().join("retroarch");
+        let core = dir.path().join("snes9x_libretro.so");
+        std::fs::write(&program, "\x7fELF 1").unwrap();
+        std::fs::write(&core, "core 1").unwrap();
+        let journal = SessionJournal::open(&root, "dev").unwrap();
+        let play = || {
+            let asked = SessionGame {
+                title: "Game".into(),
+                library_id: Some(game),
+                ..Default::default()
+            };
+            let mut launch = SessionLaunch {
+                emulator: "RetroArch".into(),
+                profile: "native".into(),
+                ..Default::default()
+            };
+            let process = archivefs_core::launch::process_log::StartedProcess {
+                sequence: 1,
+                pid: u32::MAX,
+                start_ticks: None,
+                executable: program.clone(),
+                arguments: vec!["-L".into(), core.display().to_string()],
+                exit: None,
+                gate_token: None,
+            };
+            archivefs_core::save_continuity::ran_with::describe(
+                &mut launch,
+                &process,
+                None,
+                Some(i64::MAX),
+            );
+            let id = journal
+                .request(asked, launch, Vec::new())
+                .unwrap()
+                .session_id;
+            journal.mark_started(&id, 72, &Nothing).unwrap();
+            journal
+                .mark_ended(&id, ExitObservation::Code(0), None, &Nothing)
+                .unwrap();
+            id
+        };
+        let plays = || {
+            let loaded = load_with(&root, Some(&library));
+            assert_eq!(loaded.problem, None);
+            loaded.plays.get(&game).cloned().unwrap_or_default()
+        };
+        let first = play();
+        assert_eq!(plays().confirmed, None);
+        keep_answer(&root, Some(&library), &first).unwrap();
+        let now = plays();
+        assert!(now.standing == Standing::Same && now.finished_answered);
+        assert_eq!(now.confirmed.unwrap().setup.core.as_deref(), Some("snes9x"));
+
+        // The core is updated: still confirmed, but for the one before.
+        std::fs::write(&core, "core 2, newer").unwrap();
+        let now = plays();
+        assert!(now.confirmed.is_some() && now.standing == Standing::Changed);
+        // Played with it, and it worked too.
+        let second = play();
+        assert!(!plays().finished_answered);
+        keep_answer(&root, Some(&library), &second).unwrap();
+        assert_eq!(plays().standing, Standing::Same);
+        // Back on the first core: that one was confirmed as well.
+        std::fs::write(&core, "core 1").unwrap();
+        assert_eq!(plays().standing, Standing::Same);
+        std::fs::write(&core, "core 2, newer").unwrap();
+
+        // Without any history the answers are still there.
+        std::fs::remove_dir_all(root.join("sessions")).unwrap();
+        let cleared = plays();
+        assert_eq!((cleared.count, cleared.finished.as_deref()), (0, None));
+        assert_eq!(cleared.standing, Standing::Same);
+        std::fs::write(&program, "\x7fELF 2, newer").unwrap();
+        for _ in 0..2 {
+            let now = plays();
+            assert_eq!(now.standing, Standing::Changed);
+            let setup = now.confirmed.unwrap().setup;
+            take_back(&root, Some(&library), game, &setup).unwrap();
+        }
+        assert_eq!(plays().confirmed, None);
+    }
+
+    /// Owner, 2026-12-31: "Previously" only where a change was seen.
+    #[test]
+    fn it_worked_on_a_wrapper_launched_game_says_at_once_that_it_cannot_be_checked() {
+        use super::super::game_detail_blue::confirmed_label;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("save-continuity");
+        let library = dir.path().join("library.sqlite3");
+        let game = library_with_one_game(dir.path(), &library);
+        let wrapper = dir.path().join("mame");
+        std::fs::write(&wrapper, "#!/bin/sh\nexec /usr/games/mame \"$@\"\n").unwrap();
+        let journal = SessionJournal::open(&root, "dev").unwrap();
+        let asked = SessionGame {
+            title: "Game".into(),
+            library_id: Some(game),
+            ..Default::default()
+        };
+        let mut launch = SessionLaunch {
+            emulator: "mame".into(),
+            profile: "native".into(),
+            ..Default::default()
+        };
+        let process = archivefs_core::launch::process_log::StartedProcess {
+            sequence: 1,
+            pid: u32::MAX,
+            start_ticks: None,
+            executable: wrapper.clone(),
+            arguments: vec!["game".into()],
+            exit: None,
+            gate_token: None,
+        };
+        archivefs_core::save_continuity::ran_with::describe(
+            &mut launch,
+            &process,
+            None,
+            Some(i64::MAX),
+        );
+        let id = journal
+            .request(asked, launch, Vec::new())
+            .unwrap()
+            .session_id;
+        journal.mark_started(&id, 72, &Nothing).unwrap();
+        journal
+            .mark_ended(&id, ExitObservation::Code(0), None, &Nothing)
+            .unwrap();
+        let labels = || {
+            let loaded = load_with(&root, Some(&library));
+            assert_eq!(loaded.problem, None);
+            let plays = &loaded.plays[&game];
+            assert!(plays.confirmed.is_some());
+            let row = loaded.sessions[0].confirmed.unwrap();
+            (confirmed_label(plays.standing).0, confirmed_label(row).0)
+        };
+        keep_answer(&root, Some(&library), &id).unwrap();
+        let unchecked = "You confirmed it works (emulator version can't be checked)";
+        assert_eq!(labels(), (unchecked, unchecked));
+        std::fs::write(&wrapper, "#!/bin/sh\nexec /opt/mame \"$@\"\n").unwrap();
+        let before = "Previously confirmed working";
+        assert_eq!(labels(), (before, before));
+        assert_eq!(confirmed_label(Standing::Same).0, "You confirmed it works");
+    }
+
+    /// Taken back is taken back: no mark left in the history returns it.
+    #[test]
+    fn an_answer_taken_back_does_not_return_from_the_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("save-continuity");
+        let library = dir.path().join("library.sqlite3");
+        let game = library_with_one_game(dir.path(), &library);
+        let journal = SessionJournal::open(&root, "dev").unwrap();
+        let ids: Vec<String> = (0..2)
+            .map(|_| {
+                let game = SessionGame {
+                    title: "Game".into(),
+                    library_id: Some(game),
+                    ..Default::default()
+                };
+                let launch = SessionLaunch {
+                    emulator: "SameBoy".into(),
+                    profile: "native".into(),
+                    ..Default::default()
+                };
+                let id = journal
+                    .request(game, launch, Vec::new())
+                    .unwrap()
+                    .session_id;
+                journal.mark_started(&id, 72, &Nothing).unwrap();
+                journal
+                    .mark_ended(&id, ExitObservation::Code(0), None, &Nothing)
+                    .unwrap();
+                keep_answer(&root, Some(&library), &id).unwrap();
+                id
+            })
+            .collect();
+        take_back_session(&root, Some(&library), &ids[0]).unwrap();
+        let loaded = load_with(&root, Some(&library));
+        assert_eq!(loaded.plays[&game].confirmed, None);
+        assert_eq!(loaded.plays[&game].count, 2, "the plays stay");
+        let marked = |s: &ShownSession| s.record.confirmed_working_unix.is_some();
+        assert!(!loaded.sessions.iter().any(marked));
+    }
+
+    fn library_with_one_game(folder: &Path, library: &Path) -> i64 {
+        let games = folder.join("games");
+        std::fs::create_dir(&games).unwrap();
+        std::fs::write(games.join("game.zip"), "game").unwrap();
+        let mut db = archivefs_core::Database::open_or_create(library).unwrap();
+        let config = archivefs_core::Config {
+            configured_source_roots: None,
+            source_folders: vec![games],
+            mount_root: folder.join("mounts"),
+            ratarmount_bin: "ratarmount".into(),
+            master_rom_root: None,
+        };
+        archivefs_core::scan_and_persist(&mut db, &config, "test").unwrap();
+        let listed = db.load_archives().unwrap();
+        assert_eq!(listed.len(), 1);
+        listed[0].id
     }
 
     #[test]

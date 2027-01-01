@@ -1110,7 +1110,7 @@ fn a_picture_left_alone_in_a_finished_ring_keeps_the_mark_and_is_not_planned_by_
         &crate::retroarch_playlist_relink::RelinkReport {
             skipped: vec![(
                 lib.folder.join("covers").join("L [a].png"),
-                "its name is shared".into(),
+                "two renamed games share this name".into(),
             )],
             ..Default::default()
         },
@@ -1155,6 +1155,123 @@ fn a_picture_left_alone_in_a_finished_ring_keeps_the_mark_and_is_not_planned_by_
         say("the mark goes once the repair has recorded its follow")
     );
     assert_eq!(covers_of(&lib), followed, "no picture moved meanwhile");
+}
+
+/// Renames caught up together are each judged on their own moves: the
+/// picture one step leaves is its mark's reason, and another step with
+/// nothing left clears, whatever the first one's file is (window 2026-12-31:
+/// one Spectrum manual was written into all 48 waiting marks, 8 of them of
+/// other systems).
+#[test]
+fn renames_caught_up_together_each_keep_only_their_own_leftover() {
+    use crate::dat::rom_organisation::follow_waiting::{Waiting, note_of};
+    use crate::dat::rom_organisation::playlist_follow as follow;
+    let (lib, journal, _ids, followed) = followed_ring("T");
+    let journals = crate::dat::rename_apply::journal::list_journals(&journal).0;
+    let mut steps: Vec<(String, BTreeMap<PathBuf, PathBuf>)> = journals
+        .iter()
+        .filter_map(|journal| {
+            follow::ring_moves(journal, &journals)
+                .filter(|(forward, _)| !forward.is_empty())
+                .map(|(forward, _)| (journal.transaction_id.clone(), forward))
+        })
+        .collect();
+    steps.sort();
+    assert!(steps.len() >= 2, "a ring has several steps");
+    let left = lib.folder.join("covers").join("T [a].png");
+    for (number, (step, moves)) in steps.iter().take(2).enumerate() {
+        let skipped = if number == 0 {
+            vec![(left.clone(), "two renamed games share this name".into())]
+        } else {
+            Vec::new()
+        };
+        follow::record_event_for(
+            follow::Target::RomMedia,
+            &journal,
+            &[step.as_str()],
+            follow::FollowKind::Follow,
+            moves,
+            &crate::retroarch_playlist_relink::RelinkReport {
+                skipped,
+                ..Default::default()
+            },
+        );
+        follow::mark_follow_pending(&journal, step);
+    }
+    let both: Vec<String> = steps.iter().take(2).map(|(step, _)| step.clone()).collect();
+    follow::finish_follows(None, &journal, Some(&both));
+    let pending = follow::pending_follows(&journal);
+    assert!(
+        pending.contains(&both[0]),
+        "its picture is left: {pending:?}"
+    );
+    assert!(
+        !pending.contains(&both[1]),
+        "the other has nothing left and is not held by it: {pending:?}"
+    );
+    assert_eq!(
+        note_of(&journal, &both[0]).map(|note| note.why),
+        Some(Waiting::Artwork(left))
+    );
+    assert_eq!(covers_of(&lib), followed, "no picture moved");
+}
+
+/// What a repair left on purpose holds no mark and blocks nothing, but stays
+/// listed for as long as the files are there; a skipped file with any other
+/// reason is still a warning.
+#[test]
+fn files_a_repair_left_on_purpose_hold_no_mark_but_stay_listed() {
+    use crate::dat::rom_organisation::follow_left::{Left, left_of_step};
+    use crate::dat::rom_organisation::follow_waiting::{Waiting, note_of};
+    use crate::dat::rom_organisation::playlist_follow as follow;
+    let (lib, journal, _ids, followed) = followed_ring("P");
+    let journals = crate::dat::rename_apply::journal::list_journals(&journal).0;
+    let (step, moves) = journals
+        .iter()
+        .find_map(|journal| {
+            follow::ring_moves(journal, &journals)
+                .filter(|(forward, _)| !forward.is_empty())
+                .map(|(forward, _)| (journal.transaction_id.clone(), forward))
+        })
+        .expect("a finished ring has steps");
+    let covers = lib.folder.join("covers");
+    let shared = covers.join("P [a].png");
+    let broken = covers.join("P [a2].png");
+    let record = |skipped: Vec<(PathBuf, String)>| {
+        follow::record_event_for(
+            follow::Target::RomMedia,
+            &journal,
+            &[step.as_str()],
+            follow::FollowKind::Follow,
+            &moves,
+            &crate::retroarch_playlist_relink::RelinkReport {
+                skipped,
+                ..Default::default()
+            },
+        );
+        follow::mark_follow_pending(&journal, &step);
+        follow::finish_follows(None, &journal, Some(std::slice::from_ref(&step)));
+    };
+    record(vec![(shared.clone(), Left::SharedName.recorded().into())]);
+    assert!(
+        !follow::pending_follows(&journal).contains(&step),
+        "only files left on purpose: no pending update"
+    );
+    let left = left_of_step(&journal, &step).expect("it is listed");
+    assert_eq!(left.left, vec![(shared.clone(), Left::SharedName)]);
+    assert!(left.other.is_empty());
+    assert_eq!(left.still_there().left.len(), usize::from(shared.exists()));
+    // A file that could not be handled is a warning that holds the mark.
+    record(vec![
+        (shared, Left::SharedName.recorded().into()),
+        (broken.clone(), "it could not be renamed".into()),
+    ]);
+    assert!(follow::pending_follows(&journal).contains(&step));
+    assert_eq!(
+        note_of(&journal, &step).map(|note| note.why),
+        Some(Waiting::Artwork(broken))
+    );
+    assert_eq!(covers_of(&lib), followed, "no picture moved");
 }
 
 /// One title in two formats (the same name as .nes and as .sfc) with one
@@ -1782,4 +1899,212 @@ fn the_counts_of_a_run_come_from_its_journals_and_never_go_negative() {
     // A bigger count than the total never makes "not started" negative.
     let shrunk = run_counts(&journals, &group, Some(1));
     assert_eq!(shrunk.not_started, 0);
+}
+
+/// The proven-only repair: a picture wanting a name that a game outside the
+/// rename shares is left exactly where it is, and the picture that wanted its
+/// place is kept beside it. Undo puts everything back.
+#[test]
+fn a_repair_leaves_a_shared_name_picture_alone_and_keeps_the_one_wanting_its_place_beside_it() {
+    use crate::dat::rom_organisation::picture_listing::{Approved, list_pictures};
+    use crate::dat::rom_organisation::picture_repair::{repair, undo};
+    use crate::dat::rom_organisation::playlist_follow::{
+        FollowKind, PlaylistEvent, Target, append_event, events_of, pending_follow_ids,
+        record_folder,
+    };
+    let lib = Ring::new(&["A [a].nes", "A [a2].nes", "A [a3].nes", "A [a2].sfc"]);
+    let covers = lib.folder.join("covers");
+    std::fs::create_dir_all(&covers).unwrap();
+    let at = |name: &str| covers.join(name);
+    let read = |name: &str| std::fs::read_to_string(at(name)).ok();
+    std::fs::write(at("A [a].png"), "first game's").unwrap();
+    std::fs::write(at("A [a2].png"), "the unrenamed game's").unwrap();
+    std::fs::write(at("A [a3] (swapping).png"), "third game's").unwrap();
+    std::fs::write(at("Clash.png"), "since put right").unwrap();
+    std::fs::write(at("Failed.png"), "never moved").unwrap();
+    // The third game's ordinary name holds the same picture already.
+    std::fs::write(at("A [a3].png"), "the unrenamed game's").unwrap();
+    // There since before the rename.
+    std::fs::File::options()
+        .write(true)
+        .open(at("A [a].png"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1))
+        .unwrap();
+    let previews = lib.previews(&["A [a].nes", "A [a2].nes", "A [a3].nes"]);
+    let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+    let journal = lib.journal();
+    let applied = apply_rings(
+        &refs,
+        &lib.db,
+        &journal,
+        &RetroArchSaveLocations::default(),
+        1000,
+        &AtomicBool::new(false),
+        Hooks {
+            parent: "shared-left",
+            after_batch: &mut |_| {},
+            progress: &mut |_| {},
+        },
+    );
+    assert!(applied.results.iter().all(|(_, result)| result.is_ok()));
+    // History says the follow left these two behind.
+    // Applying leaves every step marked; this one begins with none.
+    for id in &applied.ids {
+        std::fs::remove_file(record_folder(&journal).join(format!("{id}.pending"))).unwrap();
+    }
+    let id = applied.ids[0].clone();
+    let left_by_follow = PlaylistEvent {
+        target: Target::RomMedia,
+        kind: FollowKind::Follow,
+        at_unix: 1,
+        moves: Vec::new(),
+        retroarch_running: false,
+        items: 0,
+        rewritten: Vec::new(),
+        skipped: vec![
+            (at("A [a].png"), "two renamed games share this name".into()),
+            (
+                at("A [a3] (swapping).png"),
+                "two renamed games share this name".into(),
+            ),
+            (at("Clash.png"), "B [a].nes shares the name".into()),
+            (at("Failed.png"), "it could not be renamed".into()),
+            (at("A [a2].png"), "two renamed games share this name".into()),
+        ],
+        planned: false,
+        identities: Vec::new(),
+        moved_entries: Vec::new(),
+        romm: Vec::new(),
+        tag_steps: Vec::new(),
+    };
+    append_event(&record_folder(&journal), &id, &left_by_follow).unwrap();
+    let listing = list_pictures(&journal, "shared-left");
+    assert!(
+        listing.name_shared.contains(&at("A [a].png")),
+        "{listing:?}"
+    );
+    let report = repair(&journal, "shared-left", &Approved::none()).unwrap();
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert_eq!(report.same_size_there, 1, "{report:?}");
+    let note = record_folder(&journal).join(format!("{id}.untouched"));
+    assert!(
+        std::fs::read_to_string(&note)
+            .unwrap()
+            .contains("same-size")
+    );
+    assert_eq!(read("A [a].png").as_deref(), Some("first game's"));
+    assert_eq!(read("A [a2].png").as_deref(), Some("the unrenamed game's"));
+    assert_eq!(read("A [a2] (alternative).png"), None);
+    assert_eq!(
+        read("A [a] (alternative).png").as_deref(),
+        Some("third game's")
+    );
+    assert_eq!(read("A [a3] (swapping).png"), None);
+    // What the repair left is still said to be left; the other is not.
+    let latest = events_of(&journal, &id).pop().unwrap();
+    assert_eq!(
+        latest.skipped,
+        vec![
+            (
+                at("A [a].png"),
+                "its name is also the name of a game that was not renamed".to_string()
+            ),
+            (at("Failed.png"), "it could not be renamed".to_string()),
+        ]
+    );
+
+    let report = undo(&journal, "shared-left").unwrap();
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert_eq!(
+        read("A [a3] (swapping).png").as_deref(),
+        Some("third game's")
+    );
+    assert_eq!(read("A [a].png").as_deref(), Some("first game's"));
+    assert_eq!(read("A [a] (alternative).png"), None);
+    // It had no waiting mark before the repair and has none after Undo.
+    assert!(pending_follow_ids(&journal).is_empty());
+    assert!(!note.exists());
+    assert_eq!(
+        events_of(&journal, &id).pop().unwrap().skipped,
+        left_by_follow.skipped
+    );
+}
+
+/// A repair never settles away a file that failed for a reason of its own: its
+/// rename keeps a mark naming it, the others are settled, and Undo puts the
+/// earlier mark back.
+#[test]
+fn a_repair_keeps_the_mark_of_a_rename_with_a_failed_file() {
+    use crate::dat::rom_organisation::follow_waiting::{Waiting, note, note_of};
+    use crate::dat::rom_organisation::picture_listing::Approved;
+    use crate::dat::rom_organisation::picture_repair::{repair, undo};
+    use crate::dat::rom_organisation::playlist_follow::{
+        FollowKind, PlaylistEvent, Target, append_event, mark_follow_pending, pending_follow_ids,
+        record_folder,
+    };
+    let lib = Ring::new(&["A [a].nes", "A [a2].nes", "A [a3].nes"]);
+    let covers = lib.folder.join("covers");
+    std::fs::create_dir_all(&covers).unwrap();
+    let at = |name: &str| covers.join(name);
+    std::fs::write(at("A [a3] (swapping).png"), "third game's").unwrap();
+    std::fs::write(at("Failed.png"), "never moved").unwrap();
+    let previews = lib.previews(&["A [a].nes", "A [a2].nes", "A [a3].nes"]);
+    let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+    let journal = lib.journal();
+    let applied = apply_rings(
+        &refs,
+        &lib.db,
+        &journal,
+        &RetroArchSaveLocations::default(),
+        1000,
+        &AtomicBool::new(false),
+        Hooks {
+            parent: "failed-kept",
+            after_batch: &mut |_| {},
+            progress: &mut |_| {},
+        },
+    );
+    assert!(applied.results.iter().all(|(_, result)| result.is_ok()));
+    // Applying leaves every step marked; this one begins with none.
+    for id in &applied.ids {
+        std::fs::remove_file(record_folder(&journal).join(format!("{id}.pending"))).unwrap();
+    }
+    let id = applied.ids[0].clone();
+    let event = PlaylistEvent {
+        target: Target::RomMedia,
+        kind: FollowKind::Follow,
+        at_unix: 1,
+        moves: vec![(lib.path("A [a].nes"), lib.path("A [a2].nes"))],
+        retroarch_running: false,
+        items: 0,
+        rewritten: Vec::new(),
+        skipped: vec![(at("Failed.png"), "it could not be renamed".into())],
+        planned: false,
+        identities: Vec::new(),
+        moved_entries: Vec::new(),
+        romm: Vec::new(),
+        tag_steps: Vec::new(),
+    };
+    append_event(&record_folder(&journal), &id, &event).unwrap();
+    mark_follow_pending(&journal, &id);
+    let before = Waiting::Artwork(at("Failed.png"));
+    note(&journal, &id, &before, &BTreeMap::new());
+
+    let report = repair(&journal, "failed-kept", &Approved::none()).unwrap();
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert_eq!(pending_follow_ids(&journal), vec![id.clone()]);
+    let kept = note_of(&journal, &id).unwrap();
+    assert_eq!(
+        kept.why,
+        Waiting::Failed {
+            file: at("Failed.png"),
+            why: "it could not be renamed".into()
+        }
+    );
+    assert_eq!(kept.places.len(), 1, "{kept:?}");
+
+    let report = undo(&journal, "failed-kept").unwrap();
+    assert!(report.failed.is_empty(), "{report:?}");
+    assert_eq!(note_of(&journal, &id).unwrap().why, before);
 }
