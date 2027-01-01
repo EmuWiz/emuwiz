@@ -1,7 +1,7 @@
 //! What the playlist-repair page says, in plain words, from a preview. Kept
 //! here, apart from the window, so the words and the counts can be tested.
 
-use super::{Counts, PlaylistRead, Preview, Proof, Unread};
+use super::{Counts, Kind, PlaylistRead, Preview, Proof, Unread};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
@@ -10,7 +10,12 @@ use std::path::PathBuf;
 pub struct TierLine {
     pub proof: Proof,
     pub label: &'static str,
+    /// Entries of the list this tier would re-point: the figure a repair
+    /// reports, so the button and the result agree.
     pub count: usize,
+    /// The distinct files behind those entries: fewer when a list names one
+    /// file twice (for example once with an archive member, once without).
+    pub files: usize,
     /// Whether the tier is ticked before the person touches anything.
     pub ticked_by_default: bool,
 }
@@ -90,10 +95,26 @@ pub fn page(preview: &Preview, lists: &[PlaylistRead], unread: &[Unread]) -> Pag
         let Some(counts) = counts.get(&list.path) else {
             continue;
         };
-        let tier = |proof: Proof, count: usize| TierLine {
+        // How often the list names each file, so a file listed twice counts
+        // as the two entries a repair will really change.
+        let mut named: std::collections::BTreeMap<&std::path::Path, usize> =
+            std::collections::BTreeMap::new();
+        for entry in &list.entries {
+            *named.entry(entry.file.as_path()).or_insert(0) += 1;
+        }
+        let tier = |proof: Proof, files: usize| TierLine {
             proof,
             label: proof.label(),
-            count,
+            count: preview
+                .lines
+                .iter()
+                .filter(|line| {
+                    line.playlist == list.path
+                        && matches!(&line.kind, Kind::Proven(kind, _) if *kind == proof)
+                })
+                .map(|line| named.get(line.old.as_path()).copied().unwrap_or(1).max(1))
+                .sum(),
+            files,
             ticked_by_default: proof.ticked_by_default(),
         };
         out.lists.push(ListLine {

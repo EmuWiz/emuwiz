@@ -80,6 +80,27 @@ pub(super) fn tier_total(shown: &Page, proof: Proof) -> usize {
         .sum()
 }
 
+/// How many distinct files are behind the entries of `proof`.
+pub(super) fn tier_files(shown: &Page, proof: Proof) -> usize {
+    shown
+        .lists
+        .iter()
+        .flat_map(|list| &list.tiers)
+        .filter(|tier| tier.proof == proof)
+        .map(|tier| tier.files)
+        .sum()
+}
+
+/// One tick's words: the entries a repair changes, and the files when a file
+/// is listed more than once.
+pub(super) fn tier_words(entries: usize, files: usize, label: &str) -> String {
+    if files == entries {
+        format!("{entries} · {label}")
+    } else {
+        format!("{entries} entries ({files} files) · {label}")
+    }
+}
+
 /// What an apply would repair with these tiers unticked: entries, lists.
 pub(super) fn ticked_total(shown: &Page, unticked: &BTreeSet<Proof>) -> (usize, usize) {
     let mut entries = 0;
@@ -278,12 +299,13 @@ fn ready(ui: &mut egui::Ui, card: &mut Card, ctx: &egui::Context) {
         Proof::Size,
     ] {
         let total = tier_total(&shown, proof);
+        let files = tier_files(&shown, proof);
         if total == 0 {
             continue;
         }
         let mut ticked = !card.unticked.contains(&proof);
         if ui
-            .checkbox(&mut ticked, format!("{total} · {}", proof.label()))
+            .checkbox(&mut ticked, tier_words(total, files, proof.label()))
             .changed()
         {
             if ticked {
@@ -305,7 +327,7 @@ fn ready(ui: &mut egui::Ui, card: &mut Card, ctx: &egui::Context) {
             for list in &shown.lists {
                 ui.strong(&list.name);
                 for tier in &list.tiers {
-                    ui.label(format!("{} · {}", tier.count, tier.label));
+                    ui.label(tier_words(tier.count, tier.files, tier.label));
                 }
                 for line in &list.left {
                     ui.weak(line);
@@ -406,6 +428,7 @@ mod tests {
 
     fn tier(proof: Proof, count: usize) -> TierLine {
         TierLine {
+            files: count,
             proof,
             label: proof.label(),
             count,
