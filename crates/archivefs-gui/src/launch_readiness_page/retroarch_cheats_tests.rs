@@ -1553,6 +1553,25 @@ fn a_file_of_an_earlier_version_asks_on_the_game_page_and_is_not_used_by_this_pl
 }
 
 #[test]
+fn saying_the_cheats_are_for_this_game_takes_away_why_the_last_play_left_them_out() {
+    let world = World::new("Genesis Plus GX");
+    let content = world.request.selected_content_path.clone();
+    let mut state = super::RetroArchLaunchState::default();
+    let (_keep, receiver) = std::sync::mpsc::channel();
+    state.tracked = Some((
+        super::RetroArchLaunchKey::from_request(&world.request),
+        super::RetroArchLaunchStage::Starting { receiver },
+    ));
+    state.note_not_used(&world.request, "left out".into());
+    assert_eq!(state.cheat_notes_for_content(&content).len(), 1);
+    // Another game's answer changes nothing here.
+    state.forget_not_used(&world.root.join("Other.gg"));
+    assert_eq!(state.cheat_notes_for_content(&content).len(), 1);
+    state.forget_not_used(&content);
+    assert!(state.cheat_notes_for_content(&content).is_empty());
+}
+
+#[test]
 fn a_game_in_a_zip_says_before_play_that_its_cheats_are_not_started_yet() {
     use super::installed_cheats::{CardButton, PlayUse, card_words, state};
     let dir = tempfile::tempdir().unwrap();

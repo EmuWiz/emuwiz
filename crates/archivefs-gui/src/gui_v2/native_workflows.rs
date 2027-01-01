@@ -2787,6 +2787,7 @@ impl NativeWorkflows {
     /// "Use them for this game": ties the cheat file to the game's contents as
     /// they are now, after which Play uses it.
     pub(super) fn use_earlier_cheats(&mut self, context: &egui::Context, content: &Path) {
+        self.app.launch_retroarch.forget_not_used(content);
         self.spawn_installed(context, content, true, None);
     }
 
