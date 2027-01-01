@@ -310,7 +310,7 @@ pub(super) fn scummvm_reason_for(platform_source: Option<&str>) -> &'static str 
 }
 
 /// Why a game on read-only storage keeps its file name.
-const READ_ONLY_SOURCE: &str =
+pub(super) const READ_ONLY_SOURCE: &str =
     "Read-only here, so the file keeps its name. Its library title can change.";
 
 /// Why this row's file keeps its name, in words.

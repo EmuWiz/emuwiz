@@ -2106,7 +2106,7 @@ impl RuleState {
                     && match self.filter {
                         RowFilter::All => true,
                         RowFilter::Ready => row.preview.is_ok() && kept,
-                        RowFilter::Review => needs_review(row),
+                        RowFilter::Review => needs_decision(row),
                         RowFilter::LeftOut => row.preview.is_ok() && !kept,
                         RowFilter::Catalogue => row.preview.is_ok() && from_catalogue(row),
                         RowFilter::Yours => row.preview.is_ok() && !from_catalogue(row),
@@ -2746,6 +2746,34 @@ fn unchanged(row: &RuleRow) -> bool {
 
 fn needs_review(row: &RuleRow) -> bool {
     row.preview.is_err() && !unchanged(row) && !keeps_name(row) && !is_extra_copy(row)
+}
+
+/// Which counted group a row is in (owner 2027-01-01): the shared grouping,
+/// with the page's own read-only hold-back counted as "cannot be renamed
+/// here".
+pub(super) fn row_group(
+    row: &RuleRow,
+) -> archivefs_core::dat::rom_organisation::name_sources::RenameGroup {
+    use archivefs_core::dat::rom_organisation::name_sources::RenameGroup;
+    let group = row.group();
+    if group == RenameGroup::TitleOnly
+        && row
+            .preview
+            .as_ref()
+            .err()
+            .is_some_and(|why| why == titles::READ_ONLY_SOURCE)
+    {
+        RenameGroup::CannotRenameHere
+    } else {
+        group
+    }
+}
+
+/// Only these are for the person to look at: real conflicts and catalogue
+/// matches nothing could settle.
+fn needs_decision(row: &RuleRow) -> bool {
+    row_group(row)
+        == archivefs_core::dat::rom_organisation::name_sources::RenameGroup::NeedsDecision
 }
 
 /// A file whose wanted name is held by a file with exactly the same bytes:
