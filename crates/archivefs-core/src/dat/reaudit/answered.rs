@@ -155,7 +155,10 @@ impl<'a> AnsweredLookup<'a> {
         let lists: Vec<_> = if choice.pool.is_empty() {
             one.to_vec()
         } else {
-            let pool = choice.pool.iter();
+            // Another PlayStation's list of packages is asked about a package
+            // only.
+            let package = crate::dat::catalogue_recognition::is_package(&game.absolute_path);
+            let pool = choice.pool.iter().filter(|c| package || !c.packages_only);
             pool.map(|c| (&c.source_id, &c.display_name, &c.sha256, &c.kinds))
                 .collect()
         };
@@ -207,7 +210,16 @@ fn system_lists(inputs: CatalogueInventoryInputs<'_>, platform: &str) -> Option<
     };
     let wanted: std::collections::HashSet<String> = list_installed_catalogues(inputs)
         .iter()
-        .filter(|row| row.enabled && here(&row.platform))
+        .filter(|row| {
+            row.enabled
+                && (here(&row.platform)
+                    // A package may be in another PlayStation's list too.
+                    || (crate::dat::catalogue_recognition::is_playstation(platform)
+                        && crate::dat::catalogue_recognition::playstation_package_list(
+                            &row.display_name,
+                        )
+                        .is_some()))
+        })
         .map(|row| match &row.reference {
             CatalogueRef::Local { source_id, .. } => source_id.clone(),
             CatalogueRef::ManagedCurrent { source_id, .. } => {
