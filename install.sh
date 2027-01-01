@@ -837,7 +837,9 @@ staging_records_name=.manifest-records.new
 staging_manifest_name=.manifest.new
 staging_intent_name=.install-intent.new
 staging_binary_name=.emuwiz-binary.new
-staging_desktop_name=".$desktop_id.new.desktop"
+# Never a name ending in .desktop: a running desktop menu reads any such file in
+# the applications folder, hidden or not, and would list EmuWiz twice.
+staging_desktop_name=".$desktop_id.launcher.new"
 staging_icon_name=".$desktop_id.new.png"
 
 # new_staging_file PATH - creates PATH empty and private (0600), never reusing
@@ -3367,23 +3369,25 @@ prepare_asset "$desktop_file"
 # decision, so the "does the existing file match what we'd write" gate and
 # the eventual publication always compares against and uses the exact
 # same rendered bytes.
-desktop_tmp="/proc/self/fd/7/$staging_desktop_name"
-new_staging_file "$desktop_tmp" ||
-    fail "could not create a temporary file for the desktop entry"
+# It is rendered and validated in the private snapshot, and only then staged
+# beside its destination.
+desktop_rendered="$release_snapshot/$desktop_id.desktop"
 while IFS= read -r line || [ -n "$line" ]; do
     if [ "$line" = 'Exec=@EMUWIZ_EXEC@' ]; then
         printf 'Exec=%s\n' "$desktop_exec"
     else
         printf '%s\n' "$line"
     fi
-done <"$desktop_template" >"$desktop_tmp"
-chmod 0644 "$desktop_tmp"
+done <"$desktop_template" >"$desktop_rendered"
 if command -v desktop-file-validate >/dev/null 2>&1; then
-    desktop-file-validate "$desktop_tmp" || {
-        rm -f -- "$desktop_tmp"
+    desktop-file-validate "$desktop_rendered" ||
         fail "rendered desktop entry failed desktop-file-validate"
-    }
 fi
+desktop_tmp="/proc/self/fd/7/$staging_desktop_name"
+new_staging_file "$desktop_tmp" ||
+    fail "could not create a temporary file for the desktop entry"
+cat -- "$desktop_rendered" >"$desktop_tmp" || fail "could not stage the desktop entry"
+chmod 0644 "$desktop_tmp"
 
 assert_manifest_binding
 desktop_gate=$(gate_content desktop "$asset_bound" "$desktop_tmp" exec)

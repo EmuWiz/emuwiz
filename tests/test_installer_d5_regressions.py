@@ -652,7 +652,7 @@ class D5RepairSafetyEdges(D5Fixture):
     def staging_paths(self):
         installer = self.data / "emuwiz-installer"
         return [installer / ".manifest-records.new", installer / ".manifest.new", installer / ".install-intent.new",
-                self.bin / ".emuwiz-binary.new", self.data / f"applications/.{DESKTOP}.new.desktop"] + [
+                self.bin / ".emuwiz-binary.new", self.data / f"applications/.{DESKTOP}.launcher.new"] + [
                 self.data / f"icons/hicolor/{n}x{n}/apps/.{DESKTOP}.new.png" for n in (32, 64, 128, 256, 512)]
 
     def test_every_leftover_is_removed_by_its_own_fixed_name(self):
@@ -668,6 +668,20 @@ class D5RepairSafetyEdges(D5Fixture):
                     self.assertIn(f"earlier run: {path}\n", result.stdout)
         # Nothing is ever deleted by searching or by a pattern.
         self.assertNotIn("-delete", (ROOT / "install.sh").read_text())
+
+    def test_the_menu_never_sees_a_second_launcher_while_installing(self):
+        # A desktop menu lists every *.desktop file in this folder, hidden ones too.
+        seen = self.root / "seen"
+        apps = self.data / "applications"
+        for marker in ('    publish_asset file desktop "$desktop_tmp" "$desktop_gate"', '    rm -f -- "$desktop_tmp"\n    if [ "$desktop_unchanged"'):
+            self.hook(marker, f"ls -A {apps} >> {seen}")
+            for _ in range(2):  # first installation, then again over it
+                self.assertEqual(self.run_sh("--prefix", self.bin).returncode, 0)
+            shutil.copyfile(ROOT / "install.sh", self.script)
+            self.write_sums()
+        names = seen.read_text().splitlines()
+        self.assertIn(f".{DESKTOP}.launcher.new", names, "fixture: looked while the launcher was staged")
+        self.assertEqual({n for n in names if n.endswith(".desktop")}, {f"{DESKTOP}.desktop"})
 
     def test_a_staging_name_that_is_not_ours_stops_before_anything_is_published(self):
         target = self.root / "target-file"
