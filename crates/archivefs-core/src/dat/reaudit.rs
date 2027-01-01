@@ -3288,7 +3288,11 @@ fn screen_pool(
         shas: Vec::new(),
     };
     // Every archive is unpacked once for all of them.
-    let _screening = super::sources::archive_reads::Screening::begin();
+    // And, between runs, not again while the file is the very same.
+    let _screening = match hash_cache.parent() {
+        Some(folder) => super::sources::archive_reads::Screening::begin_keeping(folder),
+        None => super::sources::archive_reads::Screening::begin(),
+    };
     let planned = group.pool.iter();
     let planned = planned.map(|c| (c.source_id.clone(), c.sha256.clone()));
     let _noting = note_long_reads(
