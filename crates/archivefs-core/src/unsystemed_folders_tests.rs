@@ -465,7 +465,7 @@ fn an_accepted_recommendation_is_not_asked_again_after_a_restart() {
     assert_eq!(lib.read(), before);
     let chosen = vec![(before.folders[0].folder.clone(), system.to_string())];
     folders::confirm(&mut lib.db, &lib.store, &chosen).unwrap();
-    lib.db = Database::open_or_create(&lib.store.with_file_name("lib.sqlite3")).unwrap();
+    lib.db = Database::open_or_create(lib.store.with_file_name("lib.sqlite3")).unwrap();
     assert!(lib.read().folders.is_empty());
     lib.file("New stuff/Two.wbfs", b"WBFS two");
     assert!(lib.read().folders.is_empty(), "covered by the same answer");
