@@ -5297,6 +5297,10 @@ fn gui_v2_dat_management_is_the_native_normal_route() {
 
     assert!(strings.iter().any(|value| value == "DAT Catalogues"));
     assert!(strings.iter().any(|value| value == "Your catalogues"));
+    // The systems table is on the page itself, above the catalogues.
+    let at = |wanted: &str| strings.iter().position(|value| value == wanted);
+    assert!(at("Your systems").is_some());
+    assert!(at("Your systems") < at("Your catalogues"));
     assert!(
         !strings
             .iter()

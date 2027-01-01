@@ -12,6 +12,8 @@ use archivefs_core::dat::model::DatEcosystem;
 pub(crate) enum DatPagePart {
     /// All below each other, as in the setup assistant.
     All,
+    /// "Your systems", above everything else.
+    Systems,
     Front,
     /// The list of catalogues with its search.
     List,
