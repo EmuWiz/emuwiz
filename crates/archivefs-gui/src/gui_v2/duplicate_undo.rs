@@ -122,13 +122,12 @@ pub(super) fn keep_saved_checks(
     after: &DuplicateRepairRecord,
     cancel: &AtomicBool,
 ) {
-    let back: Vec<PathBuf> = after
+    let back: Vec<&TransactionEntry> = after
         .transaction
         .entries
         .iter()
         .filter(|entry| entry.state == EntryState::RolledBack)
         .filter(|entry| before.contains(&entry.destination_path))
-        .map(|entry| entry.source_path.clone())
         .collect();
     if back.is_empty() {
         return;

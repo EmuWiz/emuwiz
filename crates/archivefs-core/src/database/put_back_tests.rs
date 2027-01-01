@@ -1,6 +1,8 @@
 //! A file that was moved aside and put back keeps its saved check; a file
 //! that changed meanwhile does not.
 use super::*;
+use crate::dat::rename_apply::identity::capture_identity;
+use crate::dat::rename_apply::model::{EntryState, TransactionEntry};
 use std::sync::atomic::AtomicBool;
 
 struct Fixture {
@@ -8,6 +10,7 @@ struct Fixture {
     db: Database,
     path: PathBuf,
     archive: i64,
+    entry: TransactionEntry,
 }
 
 impl Fixture {
@@ -44,11 +47,27 @@ impl Fixture {
                 params![archive, serde_json::to_vec(&facts).unwrap()],
             )
             .unwrap();
+        let entry = TransactionEntry {
+            source_path: path.clone(),
+            destination_path: temp.path().join("aside.gb"),
+            original_basename: "Game.gb".into(),
+            proposed_basename: "aside.gb".into(),
+            identity: capture_identity(&path).unwrap(),
+            operation: Default::default(),
+            preflight_passed: true,
+            preflight_failures: Vec::new(),
+            state: EntryState::RolledBack,
+            failure_reason: None,
+            applied_at_unix: Some(1),
+            rolled_back_at_unix: Some(1),
+            unknown: Default::default(),
+        };
         Self {
             temp,
             db,
             path,
             archive,
+            entry,
         }
     }
 
@@ -78,12 +97,7 @@ impl Fixture {
     }
 
     fn confirm(&self) -> usize {
-        reattest_put_back(
-            self.db.path(),
-            std::slice::from_ref(&self.path),
-            &AtomicBool::new(false),
-        )
-        .unwrap()
+        reattest_put_back(self.db.path(), &[&self.entry], &AtomicBool::new(false)).unwrap()
     }
 }
 
