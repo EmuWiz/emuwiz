@@ -335,6 +335,7 @@ fn asked(name: &str) -> archivefs_core::unsystemed_folders::UnsystemedFolder {
         together: vec!["Commodore 64"],
         suggested: None,
         disks_say: None,
+        format_says: None,
         reach: None,
     }
 }

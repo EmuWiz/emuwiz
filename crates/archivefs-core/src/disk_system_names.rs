@@ -50,6 +50,79 @@ fn dsk_systems(start: &[u8]) -> Option<&'static [&'static str]> {
         .then_some(&["Amstrad CPC", "ZX Spectrum"])
 }
 
+/// Formats that one system alone uses, with the first bytes each must have
+/// where the format defines them (empty: the ending is all there is to go by).
+///
+/// Chosen by hand from the platform registry, not derived from it: an ending
+/// the registry lists once can still be used elsewhere (`.cso` also holds
+/// PlayStation 2 discs, `.lha` any files at all). Shared endings (`.rvz`,
+/// `.pbp`, `.gb`) are never here.
+const ONE_SYSTEM_FORMATS: &[(&str, &[u8])] = &[
+    ("wbfs", b"WBFS"),
+    ("nes", b"NES\x1a"),
+    ("fds", b""),
+    ("unf", b"UNIF"),
+    ("nds", b""),
+    ("gba", b""),
+    ("gbc", b""),
+    ("3ds", b""),
+    ("cia", b""),
+    ("cci", b""),
+    ("z64", b""),
+    ("n64", b""),
+    ("v64", b""),
+    ("xci", b""),
+    ("nsp", b""),
+    ("nsz", b""),
+    ("wud", b""),
+    ("wux", b"WUX0"),
+    ("vpk", b"PK"),
+    ("xbe", b"XBEH"),
+    ("gdi", b""),
+    ("gg", b""),
+    ("sms", b""),
+    ("sfc", b""),
+    ("smc", b""),
+    ("32x", b""),
+    ("a26", b""),
+    ("a52", b""),
+    ("a78", b""),
+    ("lnx", b""),
+    ("stx", b"RSY\0"),
+    ("msa", b"\x0e\x0f"),
+    ("adz", b"\x1f\x8b"),
+    ("dms", b"DMS!"),
+    ("vb", b""),
+    ("ngc", b""),
+    ("wsc", b""),
+];
+
+/// The one system that uses files with this ending (lower case, no dot).
+pub fn only_system_of(extension: &str) -> Option<&'static str> {
+    ONE_SYSTEM_FORMATS.iter().find(|(e, _)| *e == extension)?;
+    let mut using = crate::platform::PLATFORMS
+        .iter()
+        .filter(|platform| platform.accepts_extension(extension));
+    let only = using.next()?;
+    using.next().is_none().then_some(only.id)
+}
+
+/// Whether a file starts the way its one-system format must. `None` when the
+/// format defines no start EmuWiz checks, or the file cannot be read now.
+/// Never follows a final symlink or blocks on a FIFO.
+pub fn starts_as_its_format(path: &Path) -> Option<bool> {
+    let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    let (_, wanted) = ONE_SYSTEM_FORMATS
+        .iter()
+        .find(|(e, start)| *e == extension && !start.is_empty())?;
+    let file = crate::launch::process_spawn::open_regular_file_nonblocking(path).ok()?;
+    let mut start = Vec::new();
+    file.take(wanted.len() as u64)
+        .read_to_end(&mut start)
+        .ok()?;
+    Some(start == *wanted)
+}
+
 /// What the disks of one folder say, all together.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderSays {
@@ -130,6 +203,22 @@ mod tests {
         for id in ["MSX", "MSX2", "MSX turboR", "Amstrad CPC", "ZX Spectrum"] {
             let known = crate::platform::platform_by_id(id).expect(id);
             assert!(known.accepts_extension("dsk"), "{id}");
+        }
+    }
+
+    /// Every format listed is one system's in the registry too, so neither
+    /// can start sharing an ending without this failing.
+    #[test]
+    fn a_one_system_format_belongs_to_exactly_one_system() {
+        for (extension, _) in ONE_SYSTEM_FORMATS {
+            let system = only_system_of(extension).unwrap_or_else(|| panic!("{extension}"));
+            let platform = crate::platform::platform_by_id(system).unwrap();
+            assert!(platform.has_strong_extension(extension), "{extension}");
+            assert!(!crate::platform::is_shared_extension(extension));
+        }
+        assert_eq!(only_system_of("wbfs"), Some("Wii"));
+        for shared in ["rvz", "gcz", "iso", "pbp", "cso", "gb", "ipf", "dsk", "lha"] {
+            assert_eq!(only_system_of(shared), None, "{shared}");
         }
     }
 

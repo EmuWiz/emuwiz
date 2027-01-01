@@ -1616,6 +1616,28 @@ fn unsystemed_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Optio
                 });
                 }
             } else {
+                if let Some(says) = &folder.format_says {
+                    let name = archivefs_core::platform::display_name_for(says.system);
+                    ui.label(egui::RichText::new(format!("Recommended: {name}")).strong());
+                    ui.label(format_says_text(says, name));
+                    if ui
+                        .add_enabled(
+                            !busy
+                                && folder
+                                    .reach
+                                    .is_none_or(|reach| reach == folders::Reach::Reachable),
+                            egui::Button::new(format!("Use {name} for this folder")),
+                        )
+                        .on_hover_text(CONFIRM_HELP)
+                        .clicked()
+                    {
+                        action = Some(FolderAction::Confirm(vec![(
+                            folder.folder.clone(),
+                            says.system.to_string(),
+                        )]));
+                    }
+                    ui.label("Or choose another system:");
+                }
                 let key = (folder.folder.clone(), None);
                 ui.horizontal_wrapped(|ui| {
                     system_list(
@@ -1756,6 +1778,25 @@ fn disks_say_text(says: &archivefs_core::disk_system_names::FolderSays) -> Strin
         ),
         [] => String::new(),
     }
+}
+
+/// Why a system is recommended from the files' format, and what was checked.
+fn format_says_text(says: &unsystemed_folders::FormatSays, name: &str) -> String {
+    let formats = says.formats.join(" and ");
+    let files = match says.games {
+        1 => "1 file is".to_string(),
+        n => format!("{} files are", super::browse_play::thousands(n)),
+    };
+    let what = match says.formats.len() {
+        1 => "a format",
+        _ => "formats",
+    };
+    let checked = match says.checked {
+        0 => "This goes by the file ending; the contents were not checked.".to_string(),
+        1 => "1 file was opened and its contents begin the way that format does.".to_string(),
+        n => format!("{n} files were opened and their contents begin the way that format does."),
+    };
+    format!("{files} {formats}, {what} only {name} uses. {checked}")
 }
 
 fn unsystemed_summary(folder: &UnsystemedFolder) -> String {
@@ -2064,6 +2105,7 @@ mod tests {
             together: Vec::new(),
             suggested: None,
             disks_say: None,
+            format_says: None,
             reach: None,
         };
         let says = |games, guessed| unsystemed_summary(&folder(games, guessed));
@@ -2133,6 +2175,7 @@ mod tests {
             together: Vec::new(),
             suggested: None,
             disks_say: None,
+            format_says: None,
             reach: None,
         }
     }
@@ -2158,6 +2201,78 @@ mod tests {
             lines[1],
             "Cannot tell from .xyz files: no system is known to use them."
         );
+    }
+
+    /// The owner's case: one press takes the recommended system, and the
+    /// reason stands beside it. Nothing happens without the press.
+    #[test]
+    fn a_folder_of_one_system_files_says_why_and_takes_one_press() {
+        use crate::gui_v2::tests::{text, text_bounds};
+        let folder = UnsystemedFolder {
+            games: 2,
+            together: vec!["Wii"],
+            format_says: Some(unsystemed_folders::FormatSays {
+                system: "Wii",
+                formats: vec![".wbfs".into()],
+                games: 2,
+                checked: 2,
+            }),
+            ..folder_of(&[(Some(".wbfs"), &["a.wbfs", "b.wbfs"], &["Wii"])])
+        };
+        let path = folder.folder.clone();
+        let mut state = State {
+            loaded: true,
+            unsystemed: Unsystemed {
+                folders: vec![folder],
+                total_games: 2,
+            },
+            ..State::default()
+        };
+        let context = egui::Context::default();
+        let mut draw = |events: Vec<egui::Event>| {
+            let mut action = None;
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 800.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |context| {
+                    #[allow(deprecated)]
+                    egui::CentralPanel::default().show(context, |ui| {
+                        action = unsystemed_section(ui, &mut state, false).or(action.take());
+                    });
+                },
+            );
+            (output, action)
+        };
+        draw(Vec::new());
+        let (output, action) = draw(Vec::new());
+        assert!(action.is_none(), "nothing without a press");
+        let shown = text(&output).join("\n");
+        assert!(shown.contains("Recommended: Nintendo Wii"), "{shown}");
+        assert!(
+            shown.contains("2 files are .wbfs, a format only Nintendo Wii uses."),
+            "{shown}"
+        );
+        let pos = text_bounds(&output, "Use Nintendo Wii for this folder")[0].center();
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(vec![egui::Event::PointerMoved(pos), press(true)]);
+        let (_, action) = draw(vec![press(false)]);
+        match action {
+            Some(FolderAction::Confirm(chosen)) => {
+                assert_eq!(chosen, vec![(path, "Wii".to_string())]);
+            }
+            _ => panic!("one press confirms the folder"),
+        }
     }
 
     fn candidate(games: usize, left_out: usize, conflicts: usize, mixed: usize) -> Candidate {

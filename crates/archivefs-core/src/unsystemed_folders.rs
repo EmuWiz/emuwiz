@@ -59,10 +59,75 @@ pub struct UnsystemedFolder {
     /// What the disks themselves say they are for, read from their first bytes
     /// for the same folders whose reach is asked. Only a help for the choice.
     pub disks_say: Option<crate::disk_system_names::FolderSays>,
+    /// The one system most of its files are in the format of.
+    pub format_says: Option<FormatSays>,
     /// Whether the folder can be reached now. Asked only for the folders a
     /// page can show first (a network drive can be slow to answer); `None`
     /// for the rest, which the worker checks again when asked to act.
     pub reach: Option<Reach>,
+}
+
+/// A system recommended because of the files' own format. Never set by
+/// itself: the person accepts it, and it is then a confirmed folder like any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormatSays {
+    pub system: &'static str,
+    /// The formats only that system uses (`".wbfs"`), and their files here.
+    pub formats: Vec<String>,
+    pub games: usize,
+    /// Files opened whose first bytes are right for their format. 0 when the
+    /// format has no start to check, or none could be opened.
+    pub checked: usize,
+}
+
+/// The system to recommend for a folder: most of its files are in a format
+/// only that system uses, and it uses every other kind of file there. Games
+/// inside archives can be anything, so a folder with any is left to the
+/// person, and one file that is not what its ending says withdraws it. Opens
+/// files only when `look`, and stops at `until`.
+fn format_says(kinds: &[Kind], look: bool, until: std::time::Instant) -> Option<FormatSays> {
+    let total: usize = kinds.iter().map(|kind| kind.games).sum();
+    let mut system = None;
+    let mut own: Vec<&Kind> = Vec::new();
+    for kind in kinds {
+        let extension = kind.extension.as_deref()?.trim_start_matches('.');
+        let Some(only) = crate::disk_system_names::only_system_of(extension) else {
+            continue;
+        };
+        if system.is_some_and(|other| other != only) {
+            return None;
+        }
+        system = Some(only);
+        own.push(kind);
+    }
+    let system = system?;
+    let games: usize = own.iter().map(|kind| kind.games).sum();
+    if games * 2 <= total || !kinds.iter().all(|kind| kind.systems.contains(&system)) {
+        return None;
+    }
+    let mut checked = 0;
+    if look {
+        for path in own
+            .iter()
+            .flat_map(|kind| &kind.paths)
+            .take(crate::disk_system_names::READ_PER_FOLDER)
+        {
+            if std::time::Instant::now() >= until {
+                break;
+            }
+            match crate::disk_system_names::starts_as_its_format(path) {
+                Some(true) => checked += 1,
+                Some(false) => return None,
+                None => {}
+            }
+        }
+    }
+    Some(FormatSays {
+        system,
+        formats: own.iter().filter_map(|k| k.extension.clone()).collect(),
+        games,
+        checked,
+    })
 }
 
 /// No more disks are looked into once this has passed, so a slow drive never
@@ -243,9 +308,15 @@ pub fn unsystemed_folders(
                 )
             })
             .flatten();
+        let format_says = format_says(
+            &kinds,
+            reach == Some(Reach::Reachable) && disks_took < DISKS_TIME,
+            began + DISKS_TIME.saturating_sub(disks_took),
+        );
         disks_took += began.elapsed();
         out.push(UnsystemedFolder {
             disks_say,
+            format_says,
             reach,
             folder,
             games: games.len(),

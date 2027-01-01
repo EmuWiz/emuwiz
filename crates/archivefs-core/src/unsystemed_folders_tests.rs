@@ -395,3 +395,78 @@ fn disks_that_name_two_systems_are_asked_about_with_both_and_nothing_is_set() {
     assert!(says.systems.iter().all(|id| folder.together.contains(id)));
     assert_eq!(folder.suggested, None, "two systems: no guess");
 }
+
+impl Lib {
+    fn file(&mut self, relative: &str, bytes: &[u8]) {
+        let path = self.root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        self.record(relative);
+    }
+}
+
+/// The owner's case: a folder of `.wbfs` files whose name says nothing.
+#[test]
+fn a_folder_of_wbfs_files_is_recommended_for_the_wii_and_nothing_is_set() {
+    let mut lib = Lib::new();
+    lib.file("New stuff/One.wbfs", b"WBFS one");
+    lib.file("New stuff/Two.wbfs", b"WBFS two");
+    lib.file("New stuff/Three.iso", b"no header");
+    let found = lib.read();
+    let folder = &found.folders[0];
+    let says = folder.format_says.as_ref().expect("the format says it");
+    assert_eq!(says.system, "Wii");
+    assert_eq!(says.formats, [".wbfs"]);
+    assert_eq!((says.games, says.checked), (2, 2));
+    assert!(folder.together.contains(&"Wii"));
+    assert_eq!(found.total_games, 3, "nothing is set by listing");
+}
+
+#[test]
+fn a_format_recommends_nothing_when_anything_speaks_against_it() {
+    type Files = &'static [(&'static str, &'static [u8])];
+    let cases: [(&str, Files); 5] = [
+        (
+            "one file is not what its ending says",
+            &[("a.wbfs", b"WBFS"), ("b.wbfs", b"RIFF")],
+        ),
+        ("a shared format", &[("a.rvz", b"RVZ\x01")]),
+        (
+            "mostly a shared format",
+            &[("a.wbfs", b"WBFS"), ("b.iso", b"x"), ("c.iso", b"x")],
+        ),
+        (
+            "formats of two systems",
+            &[("a.wbfs", b"WBFS"), ("b.nds", b"x")],
+        ),
+        (
+            "a kind the system does not use",
+            &[("a.wbfs", b"WBFS"), ("b.wbfs", b"WBFS"), ("c.d64", b"x")],
+        ),
+    ];
+    for (name, files) in cases {
+        let mut lib = Lib::new();
+        for (file, bytes) in files {
+            lib.file(&format!("New stuff/{file}"), bytes);
+        }
+        assert_eq!(lib.read().folders[0].format_says, None, "{name}");
+    }
+}
+
+/// Accepted once, it is a confirmed folder: after a restart the folder, and
+/// a game added to it later, are not asked about again.
+#[test]
+fn an_accepted_recommendation_is_not_asked_again_after_a_restart() {
+    let mut lib = Lib::new();
+    lib.file("New stuff/One.wbfs", b"WBFS one");
+    let before = lib.read();
+    let system = before.folders[0].format_says.as_ref().unwrap().system;
+    // Not accepted yet: a restart offers the same again.
+    assert_eq!(lib.read(), before);
+    let chosen = vec![(before.folders[0].folder.clone(), system.to_string())];
+    folders::confirm(&mut lib.db, &lib.store, &chosen).unwrap();
+    lib.db = Database::open_or_create(&lib.store.with_file_name("lib.sqlite3")).unwrap();
+    assert!(lib.read().folders.is_empty());
+    lib.file("New stuff/Two.wbfs", b"WBFS two");
+    assert!(lib.read().folders.is_empty(), "covered by the same answer");
+}
