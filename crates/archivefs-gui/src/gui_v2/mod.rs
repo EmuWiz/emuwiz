@@ -146,6 +146,7 @@ mod media_sets;
 mod museum_copies;
 mod museum_explore;
 mod museum_library;
+mod museum_own;
 mod museum_starts;
 mod page_reads;
 #[cfg(test)]
@@ -270,6 +271,7 @@ mod scan_pause;
 mod scan_stopped;
 #[cfg(test)]
 mod scummvm_journey_tests;
+mod selected_game;
 mod session_tracking;
 mod setup_portability;
 #[cfg(test)]

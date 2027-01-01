@@ -347,3 +347,112 @@ fn a_copy_never_writes_through_a_link_planted_at_its_partial_name() {
     copy_new(&from, &to).unwrap();
     assert_eq!(std::fs::read_to_string(&to).unwrap(), "picture");
 }
+
+/// Two pictures of the same size that turn out to be different: the steps
+/// that cannot be made as planned are left as they are and named, the repair
+/// ends all the same, and its Undo takes back exactly what it made.
+#[test]
+fn a_repair_with_steps_it_can_never_make_still_ends_and_its_undo_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let covers = dir.path().join("covers");
+    std::fs::create_dir(&covers).unwrap();
+    let parked = write(&covers, "X (swapping).png", "x picture");
+    let shared = write(&covers, "Y.png", "shared picture");
+    let free = write(&covers, "P (swapping).png", "p picture");
+    let listing = PictureListing {
+        lines: vec![
+            line(Action::Copy, &shared, Some(covers.join("A.png"))),
+            line(Action::GiveWay, &shared, None),
+        ],
+        moves: vec![
+            (parked.clone(), shared.clone()),
+            (free, covers.join("Q.png")),
+        ],
+        ..PictureListing::default()
+    };
+    let journal = dir.path().join("journal");
+    let plan = steps_of("stuck", &listing);
+    assert_eq!(plan.steps.len(), 4, "{plan:?}");
+    save(&journal, &plan).unwrap();
+    // Since the preview, a different picture has appeared where the copy goes.
+    write(&covers, "A.png", "someone else's");
+    let before = files(&covers);
+    let report = repair(&journal, "stuck", &Approved::none()).unwrap();
+    assert_eq!(report.failed, [], "{report:?}");
+    assert_eq!((report.made, report.left.len()), (1, 3), "{report:?}");
+    let saved = saved_plan(&journal, "stuck").unwrap().unwrap();
+    assert!(saved.finished);
+    assert_eq!(saved.steps.len(), 1);
+    assert!(saved.left.iter().any(|(file, _)| file == &parked));
+    // Nothing was overwritten and the three stayed where they were.
+    for (name, text) in [
+        ("A.png", "someone else's"),
+        ("Y.png", "shared picture"),
+        ("X (swapping).png", "x picture"),
+        ("Q.png", "p picture"),
+    ] {
+        assert_eq!(std::fs::read_to_string(covers.join(name)).unwrap(), text);
+    }
+    let again = repair(&journal, "stuck", &Approved::none()).unwrap();
+    assert_eq!((again.made, again.failed.len()), (0, 0), "{again:?}");
+    let back = undo(&journal, "stuck").unwrap();
+    assert_eq!((back.made, back.failed.len()), (1, 0), "{back:?}");
+    assert_eq!(files(&covers), before);
+    assert!(saved_plan(&journal, "stuck").unwrap().is_none());
+}
+
+/// A folder that cannot be read (its drive went away) says nothing about the
+/// files in it: the repair stays unfinished and goes on when it is back.
+#[test]
+fn a_folder_that_went_away_is_not_taken_for_a_changed_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let covers = dir.path().join("covers");
+    std::fs::create_dir(&covers).unwrap();
+    let parked = write(&covers, "X (swapping).png", "x picture");
+    let listing = PictureListing {
+        moves: vec![(parked, covers.join("X.png"))],
+        ..PictureListing::default()
+    };
+    let journal = dir.path().join("journal");
+    save(&journal, &steps_of("away", &listing)).unwrap();
+    let elsewhere = dir.path().join("unplugged");
+    std::fs::rename(&covers, &elsewhere).unwrap();
+    let report = repair(&journal, "away", &Approved::none()).unwrap();
+    assert_eq!((report.made, report.failed.len()), (0, 1), "{report:?}");
+    assert_eq!(report.left, []);
+    assert!(!saved_plan(&journal, "away").unwrap().unwrap().finished);
+    std::fs::rename(&elsewhere, &covers).unwrap();
+    let report = repair(&journal, "away", &Approved::none()).unwrap();
+    assert_eq!((report.made, report.failed.len()), (1, 0), "{report:?}");
+    assert!(saved_plan(&journal, "away").unwrap().unwrap().finished);
+}
+
+/// A repair cut short whose remaining step can no longer be made: Undo puts
+/// back what the record shows it made and is not refused.
+#[test]
+fn undo_of_a_repair_cut_short_is_never_refused_for_a_step_that_did_not_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let one = write(dir.path(), "one (swapping).png", "1");
+    let two = write(dir.path(), "two (swapping).png", "2");
+    let listing = PictureListing {
+        moves: vec![
+            (one, dir.path().join("one.png")),
+            (two, dir.path().join("two.png")),
+        ],
+        ..PictureListing::default()
+    };
+    let before = files(dir.path());
+    let journal = tempfile::tempdir().unwrap();
+    let plan = steps_of("cut", &listing);
+    assert_eq!(plan.steps.len(), 2);
+    save(journal.path(), &plan).unwrap();
+    cut_after(journal.path(), &plan, 1);
+    // The step that did not run can never be made now.
+    let blocked = plan.steps[1].to.clone();
+    std::fs::write(&blocked, "in the way").unwrap();
+    let back = undo(journal.path(), "cut").unwrap();
+    assert_eq!((back.made, back.failed.len()), (1, 0), "{back:?}");
+    std::fs::remove_file(&blocked).unwrap();
+    assert_eq!(files(dir.path()), before);
+    assert!(saved_plan(journal.path(), "cut").unwrap().is_none());
+}
