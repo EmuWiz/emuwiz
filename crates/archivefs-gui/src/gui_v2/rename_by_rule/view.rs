@@ -415,31 +415,22 @@ fn count(state: &RuleState, filter: RowFilter) -> usize {
 }
 
 fn count_now(state: &RuleState, filter: RowFilter) -> usize {
-    let unchanged_rows =
-        (filter == RowFilter::SecondCopy).then(|| super::unchanged_by_place(&state.rows));
+    let unchanged_rows = RowFilter::PARTS
+        .contains(&filter)
+        .then(|| super::unchanged_by_place(&state.rows));
     state
         .rows
         .iter()
-        .filter(|row| {
-            let kept = !state.excluded.contains(&row.source);
-            match filter {
-                RowFilter::All => true,
-                RowFilter::Ready => row.preview.is_ok() && kept,
-                RowFilter::Review => super::needs_decision(state, row),
-                RowFilter::LeftOut => row.preview.is_ok() && !kept,
-                RowFilter::Catalogue => row.preview.is_ok() && from_catalogue(row),
-                RowFilter::Yours => row.preview.is_ok() && !from_catalogue(row),
-                RowFilter::Suggested => !row.candidates.is_empty(),
-                RowFilter::Guessed => state.suggestions.any(&row.source),
-                RowFilter::Titles => state.title_ready(row),
-                RowFilter::Unchanged => unchanged(row),
-                RowFilter::KeepsName => keeps_name(row) && !super::arcade_set(row),
-                RowFilter::ArcadeSet => super::arcade_set(row),
-                RowFilter::NoMatch | RowFilter::NotChecked => super::check_pill(state, row, filter),
-                RowFilter::SecondCopy => unchanged_rows
-                    .as_ref()
-                    .is_some_and(|index| super::second_copy_in(index, row)),
-            }
+        .filter(|row| match filter {
+            RowFilter::All => true,
+            RowFilter::Catalogue => row.preview.is_ok() && from_catalogue(row),
+            RowFilter::Yours => row.preview.is_ok() && !from_catalogue(row),
+            RowFilter::Suggested => !row.candidates.is_empty(),
+            RowFilter::Guessed => state.suggestions.any(&row.source),
+            RowFilter::Titles => state.title_ready(row),
+            part => unchanged_rows
+                .as_ref()
+                .is_some_and(|index| super::part_of(state, row, index) == part),
         })
         .count()
 }
@@ -519,17 +510,24 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
                 set_filter(state, filter);
             }
         }
+        // With the three above, these hold every game exactly once: the
+        // counts add up to All. "Title changes" is not one of them: it marks
+        // games of any of these that also have a better title ready.
         for (filter, word) in [
-            (RowFilter::Titles, "Title changes"),
+            (RowFilter::NotChecked, "Awaiting first check"),
+            (RowFilter::NoMatch, "No catalogue match"),
+            (RowFilter::NeedsCatalogue, "No catalogue in use"),
+            (RowFilter::FileChanged, "File changed"),
+            (RowFilter::ReadOnlyHere, "Read-only here"),
             (RowFilter::KeepsName, "Keeps its name"),
             (RowFilter::ArcadeSet, "File name fixed by the arcade set"),
-            (RowFilter::NoMatch, "No catalogue match"),
-            (RowFilter::NotChecked, "Awaiting first check"),
             (
                 RowFilter::SecondCopy,
                 "Second copy of a game already named so",
             ),
             (RowFilter::Unchanged, "No change needed"),
+            (RowFilter::Other, "Not renamed: see the row"),
+            (RowFilter::Titles, "Also: title changes"),
         ] {
             let some = count(state, filter);
             if some > 0 && pill(ui, format!("{word} ({some})"), state.filter == filter) {

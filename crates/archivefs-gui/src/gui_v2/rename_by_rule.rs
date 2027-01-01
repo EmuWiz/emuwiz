@@ -806,6 +806,74 @@ pub(super) enum RowFilter {
     /// A second copy of a game: its catalogue name is already the name of
     /// another copy beside it on the page. Nothing is renamed or merged.
     SecondCopy,
+    /// No catalogue for its system is in use, so it cannot be checked.
+    NeedsCatalogue,
+    /// Its file changed since the check: it has to be verified again.
+    FileChanged,
+    /// The storage is read-only here: the file cannot be renamed on disk.
+    ReadOnlyHere,
+    /// Not renamed for a reason of its own, said in its row.
+    Other,
+}
+
+impl RowFilter {
+    /// The pills that between them hold every game exactly once, in the
+    /// order they are shown: their counts always add up to All.
+    pub(super) const PARTS: [RowFilter; 13] = [
+        RowFilter::Ready,
+        RowFilter::Review,
+        RowFilter::LeftOut,
+        RowFilter::NotChecked,
+        RowFilter::NoMatch,
+        RowFilter::NeedsCatalogue,
+        RowFilter::FileChanged,
+        RowFilter::ReadOnlyHere,
+        RowFilter::KeepsName,
+        RowFilter::ArcadeSet,
+        RowFilter::SecondCopy,
+        RowFilter::Unchanged,
+        RowFilter::Other,
+    ];
+}
+
+/// The one pill a game is counted under (owner 2027-01-01: "Never count one
+/// game in multiple mutually exclusive identification categories", and a
+/// system's games must all be accounted for). Every game gets exactly one.
+pub(super) fn part_of(
+    state: &RuleState,
+    row: &RuleRow,
+    unchanged_rows: &std::collections::HashMap<&std::path::Path, &str>,
+) -> RowFilter {
+    if row.preview.is_ok() {
+        return if state.excluded.contains(&row.source) {
+            RowFilter::LeftOut
+        } else {
+            RowFilter::Ready
+        };
+    }
+    if needs_decision(state, row) {
+        return RowFilter::Review;
+    }
+    if arcade_set(row) {
+        return RowFilter::ArcadeSet;
+    }
+    if is_extra_copy(row) || second_copy_in(unchanged_rows, row) {
+        return RowFilter::SecondCopy;
+    }
+    if unchanged(row) {
+        return RowFilter::Unchanged;
+    }
+    match not_ready(state, row) {
+        Some(NotReady::AwaitingFirstCheck) => RowFilter::NotChecked,
+        Some(NotReady::CheckedNoMatch) => RowFilter::NoMatch,
+        Some(NotReady::NoSuitableCatalogue) => RowFilter::NeedsCatalogue,
+        Some(NotReady::VerificationRequired) => RowFilter::FileChanged,
+        Some(NotReady::CannotRenameHere) => RowFilter::ReadOnlyHere,
+        Some(NotReady::TitleOnly) => RowFilter::KeepsName,
+        Some(NotReady::NeedsDecision) => RowFilter::Review,
+        None if keeps_name(row) => RowFilter::KeepsName,
+        None => RowFilter::Other,
+    }
 }
 
 /// The catalogue name this row would take is already the file name of
@@ -988,6 +1056,7 @@ pub(super) fn check_again_paths(state: &RuleState) -> Vec<std::path::PathBuf> {
 }
 
 /// Which of the two check pills a row belongs to.
+#[cfg(test)]
 pub(super) fn check_pill(state: &RuleState, row: &RuleRow, filter: RowFilter) -> bool {
     if row.preview.is_ok() {
         return false;
@@ -2148,33 +2217,24 @@ impl RuleState {
     }
 
     fn listed_now(&self) -> Vec<usize> {
-        let unchanged_rows =
-            (self.filter == RowFilter::SecondCopy).then(|| unchanged_by_place(&self.rows));
+        let unchanged_rows = RowFilter::PARTS
+            .contains(&self.filter)
+            .then(|| unchanged_by_place(&self.rows));
         self.rows
             .iter()
             .enumerate()
             .filter(|(_, row)| {
-                let kept = !self.excluded.contains(&row.source);
                 (self.system.is_empty() || self.platform_of(&row.source) == self.system)
                     && match self.filter {
                         RowFilter::All => true,
-                        RowFilter::Ready => row.preview.is_ok() && kept,
-                        RowFilter::Review => needs_decision(self, row),
-                        RowFilter::LeftOut => row.preview.is_ok() && !kept,
                         RowFilter::Catalogue => row.preview.is_ok() && from_catalogue(row),
                         RowFilter::Yours => row.preview.is_ok() && !from_catalogue(row),
                         RowFilter::Suggested => !row.candidates.is_empty(),
                         RowFilter::Guessed => self.suggestions.any(&row.source),
                         RowFilter::Titles => self.title_ready(row),
-                        RowFilter::Unchanged => unchanged(row),
-                        RowFilter::KeepsName => keeps_name(row) && !arcade_set(row),
-                        RowFilter::ArcadeSet => arcade_set(row),
-                        RowFilter::NoMatch | RowFilter::NotChecked => {
-                            check_pill(self, row, self.filter)
-                        }
-                        RowFilter::SecondCopy => unchanged_rows
+                        part => unchanged_rows
                             .as_ref()
-                            .is_some_and(|index| second_copy_in(index, row)),
+                            .is_some_and(|index| part_of(self, row, index) == part),
                     }
             })
             .map(|(index, _)| index)

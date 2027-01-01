@@ -528,6 +528,35 @@ mod tests {
         );
     }
 
+    /// Every game is under exactly one pill, so the pills add up to All.
+    #[test]
+    fn every_game_is_counted_under_exactly_one_pill() {
+        let mut state = page();
+        state.rows.retain(|row| !state.gone.contains(&row.source));
+        let mut arcade = row("/g/arcade/pacman.zip");
+        arcade.preview =
+            Err(archivefs_core::dat::rom_organisation::name_sources::ARCADE_SET_NAMED_ROW.into());
+        let mut read_only = row("/g/ro.nes");
+        read_only.preview = Err(super::super::titles::READ_ONLY_SOURCE.into());
+        let mut other = row("/g/odd.nes");
+        other.preview = Err("A reason of its own".into());
+        state.rows.extend([arcade, read_only, other]);
+        let all = super::super::view::count_for_tests(&state, RowFilter::All);
+        let parts: Vec<(RowFilter, usize)> = RowFilter::PARTS
+            .iter()
+            .map(|part| (*part, super::super::view::count_for_tests(&state, *part)))
+            .collect();
+        assert_eq!(
+            parts.iter().map(|(_, games)| games).sum::<usize>(),
+            all,
+            "{parts:?}"
+        );
+        let games = |part| parts.iter().find(|(p, _)| *p == part).map(|(_, n)| *n);
+        assert_eq!(games(RowFilter::ArcadeSet), Some(1));
+        assert_eq!(games(RowFilter::ReadOnlyHere), Some(1));
+        assert!(games(RowFilter::NotChecked) >= Some(1) && games(RowFilter::NoMatch) >= Some(1));
+    }
+
     /// Check Again takes the games a check can still help, never one already
     /// settled against the current lists.
     #[test]
