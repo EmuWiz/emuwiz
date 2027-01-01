@@ -4529,7 +4529,7 @@ mod first_matching {
                     // As every such record was written before r15.
                     conn.execute(
                         "UPDATE dat_catalogue_set_no_matches SET facts_json = \
-                         json_set(CAST(facts_json AS TEXT), '$.audited_at', 'preview') \
+                         CAST(json_set(CAST(facts_json AS TEXT), '$.audited_at', 'preview') AS BLOB) \
                          WHERE archive_id = 5",
                         [],
                     )
