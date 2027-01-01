@@ -239,7 +239,6 @@ mod installed_game_guard_tests;
 mod keep_progress_view;
 mod kept_copies;
 mod mods_patches;
-mod selected_game;
 mod naming_settings;
 mod nav_groups;
 mod page_memory;
@@ -271,6 +270,7 @@ mod scan_pause;
 mod scan_stopped;
 #[cfg(test)]
 mod scummvm_journey_tests;
+mod selected_game;
 mod session_tracking;
 mod setup_portability;
 #[cfg(test)]
