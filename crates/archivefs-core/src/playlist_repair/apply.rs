@@ -116,6 +116,29 @@ pub struct Applied {
 
 pub const RUNNING: &str = "RetroArch is running and rewrites its playlists when it closes: close it and try again. Nothing was changed.";
 
+/// Whether `after` is `before` with only `"path"` and `"label"` lines changed
+/// (same number of lines, every other line byte for byte the same).
+pub(crate) fn only_paths_and_labels_differ(before: &str, after: &str) -> bool {
+    let (mut old, mut new) = (before.split('\n'), after.split('\n'));
+    loop {
+        match (old.next(), new.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) => {
+                if a != b {
+                    let key = |line: &str| {
+                        let line = line.trim_start();
+                        line.starts_with("\"path\":") || line.starts_with("\"label\":")
+                    };
+                    if !(key(a) && key(b)) {
+                        return false;
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
 fn valid_operation(operation: &str) -> bool {
     !operation.is_empty()
         && operation
@@ -253,6 +276,10 @@ pub fn apply(
             continue;
         }
         match relink_text(&text, &plan.moves) {
+            Ok(Some((after, _))) if !only_paths_and_labels_differ(&text, &after) => skip(
+                &mut applied,
+                "writing it would have re-ordered or re-formatted the list, so it was left exactly as it is".into(),
+            ),
             Ok(Some((after, entries))) => work.push(Work {
                 plan: number,
                 after_sha256: sha256_hex(after.as_bytes()),
@@ -376,6 +403,16 @@ pub fn undo(folder: &Path, operation: &str, running: bool, now: u64) -> Result<U
                 .push((list.clone(), "it is not readable text now".into()));
             continue;
         };
+        if item.moves.iter().any(|(old, new)| {
+            crate::retroarch_playlist_relink::is_archive_name(&old.to_string_lossy())
+                && !crate::retroarch_playlist_relink::is_archive_name(&new.to_string_lossy())
+        }) {
+            done.left.push((
+                list.clone(),
+                "it was written to since and this repair turned archive entries into plain files, so the entries cannot be put back by path; its copy is beside it".into(),
+            ));
+            continue;
+        }
         let back: BTreeMap<PathBuf, PathBuf> = item
             .moves
             .iter()

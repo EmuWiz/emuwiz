@@ -425,4 +425,27 @@ mod apply_tests {
         assert_ne!(one, apply::fingerprint(&[changed]));
         assert_eq!(one, apply::fingerprint(&[s.plan.clone()]));
     }
+
+    #[test]
+    fn a_list_the_writer_would_reformat_is_left_and_an_archive_made_plain_loses_its_member() {
+        assert!(apply::only_paths_and_labels_differ(
+            LIST,
+            &LIST.replace("A.gb", "Z.gb")
+        ));
+        let reordered = LIST.replace(
+            "\"db_name\": \"gb.lpl\",\n      \"unknown_field\": 7",
+            "\"unknown_field\": 7,\n      \"db_name\": \"gb.lpl\"",
+        );
+        assert!(!apply::only_paths_and_labels_differ(LIST, &reordered));
+        let moves = BTreeMap::from([(
+            PathBuf::from("/old/zx/Game.7z"),
+            PathBuf::from("/new/zx/Game (1987).tzx"),
+        )]);
+        let text = "{\n  \"items\": [\n    {\n      \"path\": \"/old/zx/Game.7z#Game.tzx\",\n      \"label\": \"Custom\"\n    }\n  ]\n}\n";
+        let (after, _) = crate::retroarch_playlist_relink::relink_text(text, &moves)
+            .unwrap()
+            .unwrap();
+        assert!(after.contains("\"/new/zx/Game (1987).tzx\""), "{after}");
+        assert!(!after.contains('#'), "{after}");
+    }
 }
