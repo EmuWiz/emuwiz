@@ -135,7 +135,7 @@ fn a_folder_confirmed_afterwards_hides_neither_the_entry_nor_its_undo() {
         let id = library.id(file);
         library
             .db
-            .assign_platform(id, Some("PS3"), super::super::FOLDER_NAME_AUTO_SOURCE)
+            .file_package_under(id, ("PS3", super::super::FOLDER_NAME_AUTO_SOURCE), "", "t")
             .unwrap();
         assert_eq!(
             library.system(file).1,
