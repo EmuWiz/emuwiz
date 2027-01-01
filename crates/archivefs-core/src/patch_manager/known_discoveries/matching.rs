@@ -27,6 +27,10 @@ use crate::playing_library::{RevisionNumber, format_revision};
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KnownGame {
     pub platform: String,
+    /// The system it was made for, where it is a package of another
+    /// PlayStation's game. What is known of that game is shown, never as
+    /// confirmed for the package.
+    pub made_for: Option<String>,
     /// The library's name for it. Only a hint, and not used once a catalogue
     /// entry is known: the file may be misnamed.
     pub file_name: String,
@@ -61,6 +65,11 @@ pub enum MatchGap {
     ShortName,
     /// The same edition by name with a different checksum.
     OtherChecksum,
+    /// Made for the original game; yours is a package of it for another system.
+    Package {
+        made_for: String,
+        yours: String,
+    },
     OtherRevision {
         made_for: String,
         yours: String,
@@ -81,6 +90,7 @@ impl MatchGap {
         matches!(
             self,
             Self::OtherChecksum
+                | Self::Package { .. }
                 | Self::OtherRevision { .. }
                 | Self::OtherRegion { .. }
                 | Self::OtherSerial { .. }
@@ -113,6 +123,10 @@ impl MatchGap {
                 "the list has only a shortened N64 header name that begins this title".into()
             }
             Self::OtherChecksum => "your file's checksum is not the one this was made for".into(),
+            Self::Package { made_for, yours } => format!(
+                "made for the original {made_for} game; yours is a package of it for {yours}, and \
+                 codes of one need not work in the other"
+            ),
             Self::OtherRevision { made_for, yours } => {
                 format!("made for another revision ({made_for}; yours is {yours})")
             }
@@ -140,9 +154,10 @@ impl MatchGap {
             Self::EditionNotStated => 6,
             Self::ShortName => 7,
             Self::OtherChecksum => 8,
-            Self::OtherRevision { .. } => 9,
-            Self::OtherRegion { .. } => 10,
-            Self::OtherSerial { .. } => 11,
+            Self::Package { .. } => 9,
+            Self::OtherRevision { .. } => 10,
+            Self::OtherRegion { .. } => 11,
+            Self::OtherSerial { .. } => 12,
         }
     }
 }
@@ -647,7 +662,34 @@ fn gap(entry: &KnownDiscovery, made_for: &Release, yours: &Release, game: &Known
 impl KnownDiscoveries {
     /// The entries for one library game: verified ones first, then possible
     /// ones from nearest to furthest, best tier first within each.
+    ///
+    /// For a package, those of the original game follow. None of them counts
+    /// as verified: the package is other content than the game it holds.
     pub fn for_game(&self, game: &KnownGame) -> Vec<DiscoveryMatch<'_>> {
+        let mut found = self.on_its_system(game);
+        let Some(made_for) = &game.made_for else {
+            return found;
+        };
+        let original = KnownGame {
+            platform: made_for.clone(),
+            made_for: None,
+            sha1s: Vec::new(),
+            content_hashed: false,
+            ..game.clone()
+        };
+        found.extend(self.on_its_system(&original).into_iter().map(|mut found| {
+            if !found.gap.as_ref().is_some_and(MatchGap::other_version) {
+                found.gap = Some(MatchGap::Package {
+                    made_for: made_for.clone(),
+                    yours: game.platform.clone(),
+                });
+            }
+            found
+        }));
+        found
+    }
+
+    fn on_its_system(&self, game: &KnownGame) -> Vec<DiscoveryMatch<'_>> {
         let Some(platform) = system(&game.platform) else {
             return Vec::new();
         };

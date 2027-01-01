@@ -35,6 +35,10 @@ pub struct CurrentLibraryDatEvidence {
     /// is the system the game is already recorded under. Launch evidence
     /// only: never saved, and never a platform assignment.
     pub verified_systems: HashMap<i64, VerifiedSystem>,
+    /// The PlayStation the package behind an exact match was made for, where
+    /// it is not the one the game is recorded under. For artwork and cheat
+    /// lookups only: never a platform assignment.
+    pub made_for: HashMap<i64, &'static str>,
     /// What is known of each game whose storage cannot show a replaced file
     /// and that has no current result. Shown to the person only: never
     /// identity, launch, naming or duplicate evidence.
@@ -988,6 +992,12 @@ impl Database {
                 result.verified_systems.insert(archive_id, system);
             }
             if state == LibraryDatState::Verified {
+                if let Some(made_for) = crate::dat::catalogue_recognition::package_made_for(
+                    platform.as_deref(),
+                    saved.source.catalogue_names.iter().map(String::as_str),
+                ) {
+                    result.made_for.insert(archive_id, made_for);
+                }
                 let label = ecosystem
                     .and_then(|text| {
                         serde_json::from_value::<crate::dat::model::DatEcosystem>(text.into()).ok()

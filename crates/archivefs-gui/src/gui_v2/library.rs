@@ -374,6 +374,9 @@ pub(super) struct Game {
     /// The catalogue entries and the game's own checksum behind that exact
     /// match, also for a game inside an archive. Display and matching only.
     pub verified_content: Option<Box<VerifiedContent>>,
+    /// The PlayStation a package behind that match was made for, where it is
+    /// not the one it is kept under. Pictures and cheats are listed there.
+    pub made_for: Option<&'static str>,
     /// Hashes from this game's current saved catalogue checks, whatever they
     /// found. Used only for optional online lookups; never proof.
     pub saved_hashes: Option<archivefs_core::dat::library_identity_summary::LibraryItemHashes>,
@@ -606,6 +609,7 @@ impl Game {
             dat_exact_hashes: None,
             copies: 0,
             verified_content: None,
+            made_for: None,
             saved_hashes: None,
             dat_state: None,
             dat_proof_invalidated: false,

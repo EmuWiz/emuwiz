@@ -403,6 +403,18 @@ pub fn playstation_package_list(name: &str) -> Option<&'static str> {
         .map(|(_, made_for)| *made_for)
 }
 
+/// The system a game kept under `platform` was made for, when the lists that
+/// name it are lists of packages made for one other PlayStation. `None`: made
+/// for `platform` itself, or not known.
+pub fn package_made_for<'a>(
+    platform: Option<&str>,
+    lists: impl IntoIterator<Item = &'a str>,
+) -> Option<&'static str> {
+    let platform = platform.filter(|platform| is_playstation(platform))?;
+    let made_for = lists.into_iter().find_map(playstation_package_list)?;
+    (!same_platform(made_for, platform)).then_some(made_for)
+}
+
 /// Whether a package kept under `platform` may be one of any PlayStation.
 pub fn is_playstation(platform: &str) -> bool {
     ["PSX", "PS2", "PS3", "PS4", "PSP", "PlayStation Vita"]

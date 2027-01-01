@@ -71,6 +71,10 @@ pub struct GameEvidence {
     pub key: GameKey,
     /// Canonical EmuWiz platform id, e.g. `SNES`.
     pub platform: Option<String>,
+    /// The system the game was made for, where a verified match says it is
+    /// another than `platform`: a PlayStation package converted or released
+    /// again for the one it is played on. Providers list the game there.
+    pub made_for: Option<String>,
     pub verified: Option<VerifiedName>,
     /// A title that is not verified (file name, local catalogue). Used
     /// locally to compare with a provider's answer; sent to a provider only
@@ -95,6 +99,7 @@ impl GameEvidence {
         Self {
             key,
             platform: None,
+            made_for: None,
             verified: None,
             title_hint: None,
             send_unverified_name: false,
@@ -104,6 +109,11 @@ impl GameEvidence {
             serial: None,
             local_path: None,
         }
+    }
+
+    /// The system a provider is asked about: the one the game was made for.
+    pub fn lookup_platform(&self) -> Option<&str> {
+        self.made_for.as_deref().or(self.platform.as_deref())
     }
 
     pub fn has_hash(&self) -> bool {
@@ -159,30 +169,37 @@ pub fn evidence_from_view(
         .and_then(GameKey::from_sha1)
         .unwrap_or_else(|| GameKey::from_path(&archive.absolute_path));
     let serials = view.verified_values(RELEASE_SERIAL_KINDS);
+    let named: Vec<(&str, &crate::game_identity_view::ViewDatMatch)> = view
+        .dat_matches
+        .iter()
+        .filter_map(|matched| {
+            let name = matched.canonical_name.as_deref()?.trim();
+            (!name.is_empty()).then_some((name, matched))
+        })
+        .collect();
+    // Providers know a game without the release number that some catalogues
+    // put in front of its name.
+    let names: Vec<&str> = named.iter().map(|(name, _)| *name).collect();
+    let plain = crate::dat::release_names::plain_name(&names).unwrap_or(0);
+    let named = named.get(plain);
+    let platform = archive
+        .platform
+        .clone()
+        .filter(|platform| !platform.is_empty());
     GameEvidence {
         key,
-        platform: archive
-            .platform
-            .clone()
-            .filter(|platform| !platform.is_empty()),
-        verified: {
-            let named: Vec<(&str, &String)> = view
-                .dat_matches
-                .iter()
-                .filter_map(|matched| {
-                    let name = matched.canonical_name.as_deref()?.trim();
-                    (!name.is_empty()).then_some((name, &matched.source_id))
-                })
-                .collect();
-            // Providers know a game without the release number that some
-            // catalogues put in front of its name.
-            let names: Vec<&str> = named.iter().map(|(name, _)| *name).collect();
-            let plain = crate::dat::release_names::plain_name(&names).unwrap_or(0);
-            named.get(plain).map(|(name, source)| VerifiedName {
-                name: name.to_string(),
-                source: source.to_string(),
-            })
-        },
+        made_for: named.and_then(|(_, matched)| {
+            crate::dat::catalogue_recognition::package_made_for(
+                platform.as_deref(),
+                matched.lists.iter().map(String::as_str),
+            )
+            .map(str::to_string)
+        }),
+        platform,
+        verified: named.map(|(name, matched)| VerifiedName {
+            name: name.to_string(),
+            source: matched.source_id.clone(),
+        }),
         title_hint: archive
             .absolute_path
             .file_stem()
@@ -265,6 +282,10 @@ pub struct CandidateIdentity<'a> {
 pub fn decide(evidence: &GameEvidence, candidate: &CandidateIdentity<'_>) -> MatchDecision {
     if let (Some(ours), Some(theirs)) = (evidence.platform.as_deref(), candidate.platform)
         && !same_platform(ours, theirs)
+        && !evidence
+            .made_for
+            .as_deref()
+            .is_some_and(|made_for| same_platform(made_for, theirs))
     {
         return MatchDecision::Rejected {
             reason: format!("the provider record is for {theirs}, this game is {ours}"),
@@ -428,6 +449,62 @@ mod tests {
     }
 
     #[test]
+    fn a_package_is_looked_up_on_the_system_its_game_was_made_for() {
+        let mut archive = crate::database::PersistedArchive {
+            id: 7,
+            source_folder_id: 1,
+            relative_path: "a.pkg".into(),
+            absolute_path: "/library/a.pkg".into(),
+            archive_kind: "file".to_string(),
+            display_name: "a".to_string(),
+            normalized_name: "a".to_string(),
+            size_bytes: Some(1),
+            modified_time_unix_seconds: None,
+            platform: Some("PS3".into()),
+            platform_source: None,
+            last_known_health: "ok".to_string(),
+            last_seen_at: String::new(),
+            last_verified_missing_at: None,
+            identity_report: None,
+        };
+        let mut view = crate::game_identity_view::GameIdentityView::default();
+        view.dat_matches = vec![crate::game_identity_view::ViewDatMatch {
+            source_id: "1".into(),
+            canonical_name: Some("Fighter, The (Europe)".into()),
+            rom_name: None,
+            region: None,
+            revision: None,
+            matched_hash: None,
+            lists: vec!["Sony - PlayStation Portable (PSN) (Encrypted)".into()],
+        }];
+        let candidate = |platform| CandidateIdentity {
+            title: Some("The Fighter"),
+            platform: Some(platform),
+            basis: MatchBasis::TitlePlatform,
+        };
+        let refused = |evidence: &GameEvidence, platform| {
+            matches!(
+                decide(evidence, &candidate(platform)),
+                MatchDecision::Rejected { .. }
+            )
+        };
+        let evidence = evidence_from_view(&archive, &view);
+        assert_eq!(evidence.platform.as_deref(), Some("PS3"), "played there");
+        assert_eq!(evidence.lookup_platform(), Some("PSP"));
+        assert!(!refused(&evidence, "PSP"));
+        assert!(!refused(&evidence, "PS3"));
+        assert!(refused(&evidence, "PS4"));
+        // Kept under its own system, or matched in an ordinary list: as ever.
+        archive.platform = Some("PSP".into());
+        assert_eq!(evidence_from_view(&archive, &view).made_for, None);
+        archive.platform = Some("PS3".into());
+        view.dat_matches[0].lists = vec!["Sony - PlayStation 3".into()];
+        let evidence = evidence_from_view(&archive, &view);
+        assert_eq!(evidence.made_for, None);
+        assert!(refused(&evidence, "PSP"));
+    }
+
+    #[test]
     fn metadata_is_looked_up_by_the_name_without_a_release_number() {
         let matched = |source: &str, name: &str| crate::game_identity_view::ViewDatMatch {
             source_id: source.into(),
@@ -436,6 +513,7 @@ mod tests {
             region: None,
             revision: None,
             matched_hash: None,
+            lists: Vec::new(),
         };
         let archive = crate::database::PersistedArchive {
             id: 7,
