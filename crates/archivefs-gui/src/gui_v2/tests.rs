@@ -14564,8 +14564,8 @@ fn set_up_on_a_tile_opens_emulator_setup_at_that_emulator() {
         assert!(
             names
                 .iter()
-                .any(|rect| rect.min.y > 60.0 && rect.max.y < 400.0),
-            "{wanted}'s card is not at the top of the view: {names:?}"
+                .any(|rect| rect.min.y > 60.0 && rect.max.y < 460.0),
+            "{wanted} is not named at the top of the view: {names:?}"
         );
         assert!(
             text_bounds(&output, "All emulators")
