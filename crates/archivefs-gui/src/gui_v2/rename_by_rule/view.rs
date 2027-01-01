@@ -1454,14 +1454,16 @@ fn chip_of(
     }
 }
 
+/// The one-game way to read a settled game again, in the row's details.
+const READ_AGAIN: &str = "Read this file again";
+
 /// The chip with what the shared check state says: a game that was checked
 /// and is in no list says so, and is never shown as waiting for its check.
 fn checked_chip(
-    state: &RuleState,
-    row: &RuleRow,
+    group: Option<super::NotReady>,
     chip: (&'static str, Chip),
 ) -> (&'static str, Chip) {
-    match (super::not_ready(state, row), chip.0) {
+    match (group, chip.0) {
         (
             Some(
                 group @ (super::NotReady::AwaitingFirstCheck
@@ -1661,6 +1663,9 @@ fn row(
     let left_out = state.excluded.contains(&row.source);
     let open = state.open.as_ref() == Some(&row.source);
     let keep_title = state.keep_title;
+    // Worked out here: the row's closures borrow parts of the page state.
+    let group_now = super::not_ready(state, row);
+    let settled = super::settled_against_current_lists(state, row);
     // What the last check found for this game, in plain words.
     let checked = state.check_games.outcome_of(&row.source).map(|outcome| {
         outcome.row_text_for((!platform.is_empty()).then(|| display_name_for(&platform)))
@@ -1755,8 +1760,7 @@ fn row(
                         });
                         middle(ui, STATUS, |ui| {
                             let (word, tone) = checked_chip(
-                                state,
-                                row,
+                                group_now,
                                 chip_of(row, left_out, no_catalogue, collection && title.is_some()),
                             );
                             page_kit::status_chip(ui, word, tone);
@@ -1769,8 +1773,7 @@ fn row(
                             new_name(ui, asks);
                             ui.horizontal_wrapped(|ui| {
                                 let (word, tone) = checked_chip(
-                                    state,
-                                    row,
+                                    group_now,
                                     chip_of(
                                         row,
                                         left_out,
@@ -1815,6 +1818,26 @@ fn row(
                 if open {
                     for line in row_facts(row, keep_title) {
                         ui.label(egui::RichText::new(line).size(page_kit::SMALL));
+                    }
+                    // Never a dead end: one game can be read again when the
+                    // person knows something the program does not. Only
+                    // here, for one game, never as a bulk default.
+                    if settled {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(super::ALREADY_CHECKED).size(page_kit::SMALL),
+                            );
+                            if ui
+                                .small_button(READ_AGAIN)
+                                .on_hover_text(
+                                    "Reads this one game and compares it with your lists again. \
+                                     Use it when you know the file or a list has changed.",
+                                )
+                                .clicked()
+                            {
+                                asks.reason = Some((row.source.clone(), ReasonAction::RecheckGame));
+                            }
+                        });
                     }
                     ui.horizontal(|ui| {
                         let typed = state.typing.entry(row.source.clone()).or_default();
