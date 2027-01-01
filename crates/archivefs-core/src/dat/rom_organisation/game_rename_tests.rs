@@ -9283,121 +9283,241 @@ fn a_name_held_by_the_same_bytes_is_an_extra_copy_and_anything_else_is_not() {
 }
 
 // --- Files RetroArch keeps by a game's file name (cheats `.cht`, play-time
-// logs `.lrtl`) that are not saves: one folder each, carried by a rename only.
+// logs `.lrtl`) that are not saves: they follow a rename and its Undo, and
+// never stop either.
 
-fn by_name_in(folder: &Path, ending: &'static str, plays: &[&str]) -> RetroArchSaveLocations {
-    RetroArchSaveLocations {
-        by_name: vec![FilesByName {
-            folder: folder.to_path_buf(),
+/// One core's folder of such files, beside a library of one game.
+struct ByName {
+    lib: Lib,
+    places: Vec<FilesByName>,
+}
+
+impl ByName {
+    fn new(ending: &'static str, plays: &[&str]) -> Self {
+        let lib = Lib::new("Zelda.nes", Some("nes"));
+        let folder = lib.temp.path().join("by-name").join("Core");
+        std::fs::create_dir_all(&folder).unwrap();
+        let places = vec![FilesByName {
+            folder,
             ending,
             plays: plays.iter().map(|one| (*one).to_string()).collect(),
-        }],
-        ..Default::default()
+        }];
+        Self { lib, places }
+    }
+
+    fn file(&self, stem: &str) -> PathBuf {
+        self.places[0]
+            .folder
+            .join(format!("{stem}.{}", self.places[0].ending))
+    }
+
+    fn read(&self, stem: &str) -> Option<String> {
+        std::fs::read_to_string(self.file(stem)).ok()
+    }
+
+    /// Renames the game to `Zelda (USA)`; `.1` is what was said of the files.
+    fn rename(&self, retroarch_open: bool) -> (Renamed, Option<String>) {
+        let locations = RetroArchSaveLocations {
+            by_name: self.places.clone(),
+            ..Default::default()
+        };
+        let preview =
+            preview_game_rename(&self.lib.db, &self.lib.game, "Zelda (USA)", 1, &locations)
+                .unwrap();
+        assert!(preview.saves.is_empty(), "never counted as saves");
+        let outcome = apply_game_rename(
+            &preview,
+            &self.lib.db,
+            &self.lib.journal(),
+            &no_cancel(),
+            &locations,
+        )
+        .unwrap();
+        assert_eq!(outcome.transaction.state, TransactionState::Applied);
+        let renamed = Renamed {
+            root: preview.source_root.clone(),
+            applied: outcome.transaction,
+        };
+        let said = self.follow(&renamed, retroarch_open);
+        (renamed, said)
+    }
+
+    fn follow(&self, renamed: &Renamed, retroarch_open: bool) -> Option<String> {
+        let moves = super::playlist_follow::applied_moves(&renamed.applied);
+        assert!(!moves.is_empty());
+        super::by_name_follow::follow(
+            &self.places,
+            retroarch_open,
+            &self.lib.journal(),
+            &[(renamed.applied.transaction_id.as_str(), &moves)],
+            super::playlist_follow::FollowKind::Follow,
+        )
+    }
+
+    /// Undo of that rename: the game always has its old name back.
+    fn undo(&self, renamed: &Renamed) -> Option<String> {
+        let mut reopened =
+            super::open_history_transaction_for_undo(&self.lib.journal(), &renamed.applied)
+                .unwrap();
+        let before = reopened.clone();
+        let undo = rollback_organisation_transaction(
+            &mut reopened,
+            &self.lib.journal(),
+            &no_cancel(),
+            &renamed.root,
+        )
+        .unwrap();
+        assert_eq!(undo.rollback.result, RollbackResult::FullyRolledBack);
+        assert!(self.lib.game.exists());
+        let moves = super::playlist_follow::undone_moves(&before, &undo.rollback.transaction);
+        assert!(!moves.is_empty());
+        super::by_name_follow::follow(
+            &self.places,
+            false,
+            &self.lib.journal(),
+            &[(renamed.applied.transaction_id.as_str(), &moves)],
+            super::playlist_follow::FollowKind::Undo,
+        )
     }
 }
 
-fn undo_rename(
-    lib: &Lib,
-    preview: &GameRenamePreview,
-    outcome: &crate::dat::rename_apply::ApplyOutcome,
-) {
-    assert!(super::is_organisation_transaction(&outcome.transaction));
-    let mut reopened =
-        super::open_history_transaction_for_undo(&lib.journal(), &outcome.transaction).unwrap();
-    let undo = rollback_organisation_transaction(
-        &mut reopened,
-        &lib.journal(),
-        &no_cancel(),
-        &preview.source_root,
-    )
-    .unwrap();
-    assert_eq!(undo.rollback.result, RollbackResult::FullyRolledBack);
+struct Renamed {
+    root: PathBuf,
+    applied: crate::dat::rename_apply::model::RenameTransaction,
 }
 
-/// Owner, 2027-01-01: cheats and play history survive a rename. A file named
-/// after the game in the folder RetroArch reads it from goes with the game in
-/// the same journal, and one Undo puts it back.
+/// Owner, 2027-01-01: cheats and play history survive a rename. The file goes
+/// with the game, is played with (so it changes), and Undo brings it back.
 #[test]
 fn a_rename_carries_the_cheat_file_and_the_play_time_log_and_undo_puts_them_back() {
     for ending in ["cht", "lrtl"] {
-        let lib = Lib::new("Zelda.nes", Some("nes"));
-        let folder = lib.temp.path().join("by-name").join("Nestopia");
-        std::fs::create_dir_all(&folder).unwrap();
-        let old = folder.join(format!("Zelda.{ending}"));
-        let new = folder.join(format!("Zelda (USA).{ending}"));
-        std::fs::write(&old, b"mine").unwrap();
-        let locations = by_name_in(&folder, ending, &[]);
-        let preview =
-            preview_game_rename(&lib.db, &lib.game, "Zelda (USA)", 1, &locations).unwrap();
-        assert_eq!(preview.saves.len(), 1, "{ending}: {:?}", preview.saves);
-        let outcome =
-            apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &locations).unwrap();
-        assert_eq!(outcome.transaction.state, TransactionState::Applied);
-        assert!(!old.exists(), "{ending}");
-        assert_eq!(std::fs::read(&new).unwrap(), b"mine", "{ending}");
-        undo_rename(&lib, &preview, &outcome);
-        assert_eq!(std::fs::read(&old).unwrap(), b"mine", "{ending}");
-        assert!(!new.exists(), "{ending}");
+        let bench = ByName::new(ending, &["nes"]);
+        std::fs::write(bench.file("Zelda"), "mine").unwrap();
+        let (renamed, said) = bench.rename(false);
+        assert!(said.unwrap().starts_with("1 RetroArch cheat file"));
+        assert_eq!(bench.read("Zelda"), None);
+        assert_eq!(bench.read("Zelda (USA)").unwrap(), "mine");
+        // Asked again (a catch-up at the next start): nothing more to do.
+        assert_eq!(bench.follow(&renamed, false), None);
+
+        std::fs::write(bench.file("Zelda (USA)"), "mine, and played since").unwrap();
+        bench.undo(&renamed);
+        assert_eq!(bench.read("Zelda").unwrap(), "mine, and played since");
+        assert_eq!(bench.read("Zelda (USA)"), None);
     }
 }
 
-/// The new name is taken: nothing is overwritten and nothing changes.
+/// A log made by the first play after the rename goes back with the game; a
+/// file that already had the new name before the rename is not this game's.
 #[test]
-fn a_taken_cheat_file_name_refuses_the_rename_and_overwrites_nothing() {
-    let lib = Lib::new("Zelda.nes", Some("nes"));
-    let folder = lib.temp.path().join("by-name").join("Nestopia");
-    std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(folder.join("Zelda.cht"), b"mine").unwrap();
-    std::fs::write(folder.join("Zelda (USA).cht"), b"someone else's").unwrap();
-    let locations = by_name_in(&folder, "cht", &[]);
-    let error = preview_game_rename(&lib.db, &lib.game, "Zelda (USA)", 1, &locations).unwrap_err();
-    assert!(error.contains("would overwrite"), "{error}");
-    assert_eq!(
-        std::fs::read(folder.join("Zelda (USA).cht")).unwrap(),
-        b"someone else's"
-    );
-    assert_eq!(std::fs::read(folder.join("Zelda.cht")).unwrap(), b"mine");
-    assert!(lib.game.exists());
+fn undo_takes_back_what_was_made_since_and_leaves_what_stood_there_before() {
+    let bench = ByName::new("lrtl", &["nes"]);
+    let (renamed, said) = bench.rename(false);
+    assert_eq!(said, None);
+    std::fs::write(bench.file("Zelda (USA)"), "first play").unwrap();
+    bench.undo(&renamed);
+    assert_eq!(bench.read("Zelda").unwrap(), "first play");
+
+    let bench = ByName::new("lrtl", &["nes"]);
+    std::fs::write(bench.file("Zelda (USA)"), "was there").unwrap();
+    let (renamed, _) = bench.rename(false);
+    bench.undo(&renamed);
+    assert_eq!(bench.read("Zelda"), None);
+    assert_eq!(bench.read("Zelda (USA)").unwrap(), "was there");
 }
 
-/// A cheat file of the same name in a folder RetroArch does not read for this
-/// game (a system-named database folder), or one of another system's core, is
-/// not this game's and stays exactly where it is.
+/// The same name on another system says nothing: that game renames, plays and
+/// undoes as if the other were not there.
+#[test]
+fn a_game_of_the_same_name_on_another_system_changes_nothing() {
+    let mut bench = ByName::new("lrtl", &["nes", "fds"]);
+    add_game(&mut bench.lib, "Zelda.gb");
+    add_game(&mut bench.lib, "Zelda (USA).gb");
+    std::fs::write(bench.file("Zelda"), "mine").unwrap();
+    let (renamed, _) = bench.rename(false);
+    assert_eq!(bench.read("Zelda (USA)").unwrap(), "mine");
+    std::fs::write(bench.file("Zelda (USA)"), "played").unwrap();
+    bench.undo(&renamed);
+    assert_eq!(bench.read("Zelda").unwrap(), "played");
+}
+
+/// Another copy the same core plays could use the file as well: the game is
+/// renamed all the same, and the one file stays and is named.
+#[test]
+fn a_file_another_game_could_use_stays_and_is_named_and_the_game_is_renamed() {
+    let mut bench = ByName::new("cht", &["nes", "fds"]);
+    add_game(&mut bench.lib, "Zelda.fds");
+    std::fs::write(bench.file("Zelda"), "whose").unwrap();
+    let (renamed, said) = bench.rename(false);
+    let said = said.unwrap();
+    assert!(
+        said.contains("Zelda.cht keeps its name") && said.contains("Zelda.fds"),
+        "{said}"
+    );
+    assert_eq!(bench.read("Zelda").unwrap(), "whose");
+    assert_eq!(bench.undo(&renamed), None);
+    assert_eq!(bench.read("Zelda").unwrap(), "whose");
+}
+
+/// A taken name, at the rename and at its Undo: nothing is overwritten, the
+/// game goes on, and the line names the file and both names.
+#[test]
+fn a_taken_name_keeps_both_files_and_says_so_and_never_stops_the_game() {
+    let bench = ByName::new("cht", &["nes"]);
+    std::fs::write(bench.file("Zelda"), "mine").unwrap();
+    std::fs::write(bench.file("Zelda (USA)"), "someone else's").unwrap();
+    let (renamed, said) = bench.rename(false);
+    let said = said.unwrap();
+    assert!(
+        said.contains("Zelda.cht keeps its name") && said.contains("Zelda (USA).cht"),
+        "{said}"
+    );
+    bench.undo(&renamed);
+    assert_eq!(bench.read("Zelda").unwrap(), "mine");
+    assert_eq!(bench.read("Zelda (USA)").unwrap(), "someone else's");
+
+    let bench = ByName::new("lrtl", &["nes"]);
+    std::fs::write(bench.file("Zelda"), "mine").unwrap();
+    let (renamed, _) = bench.rename(false);
+    std::fs::write(bench.file("Zelda"), "came since").unwrap();
+    let said = bench.undo(&renamed).unwrap();
+    assert!(
+        said.contains("Zelda (USA).lrtl keeps its name") && said.contains("called Zelda.lrtl"),
+        "{said}"
+    );
+    assert_eq!(bench.read("Zelda").unwrap(), "came since");
+    assert_eq!(bench.read("Zelda (USA)").unwrap(), "mine");
+}
+
+/// RetroArch writes these files itself when it closes: while it is open they
+/// wait, and the catch-up finishes them.
+#[test]
+fn while_retroarch_is_open_the_files_wait_and_follow_later() {
+    let bench = ByName::new("lrtl", &["nes"]);
+    std::fs::write(bench.file("Zelda"), "mine").unwrap();
+    let (renamed, said) = bench.rename(true);
+    assert!(said.unwrap().contains("RetroArch is open"));
+    assert_eq!(bench.read("Zelda").unwrap(), "mine");
+    let id = renamed.applied.transaction_id.as_str();
+    assert!(super::by_name_follow::waits(&bench.lib.journal(), &[id]));
+    bench.follow(&renamed, false);
+    assert!(!super::by_name_follow::waits(&bench.lib.journal(), &[id]));
+    assert_eq!(bench.read("Zelda (USA)").unwrap(), "mine");
+}
+
+/// A file of the same name in a folder that is no core's (the downloaded
+/// collection) or whose core does not play this game stays where it is.
 #[test]
 fn a_same_named_cheat_file_elsewhere_or_for_another_system_is_left_alone() {
-    let lib = Lib::new("Zelda.nes", Some("nes"));
-    let cores = lib.temp.path().join("by-name");
-    let nestopia = cores.join("Nestopia");
-    let database = cores.join("Nintendo - Nintendo Entertainment System");
-    let other = cores.join("PrBoom");
-    for folder in [&nestopia, &database, &other] {
-        std::fs::create_dir_all(folder).unwrap();
-        std::fs::write(
-            folder.join("Zelda.cht"),
-            folder.to_string_lossy().as_bytes(),
-        )
-        .unwrap();
-    }
-    // Only the core's own folder is a place RetroArch loads this game's cheats
-    // from, and only for the game endings that core plays.
-    let locations = by_name_in(&nestopia, "cht", &["nes", "fds"]);
-    let preview = preview_game_rename(&lib.db, &lib.game, "Zelda (USA)", 1, &locations).unwrap();
-    assert_eq!(preview.saves.len(), 1);
-    apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &locations).unwrap();
-    assert!(nestopia.join("Zelda (USA).cht").exists());
-    for folder in [&database, &other] {
-        assert_eq!(
-            std::fs::read(folder.join("Zelda.cht")).unwrap(),
-            folder.to_string_lossy().as_bytes()
-        );
-        assert!(!folder.join("Zelda (USA).cht").exists());
-    }
-    // A core that plays other game endings never takes a file of this game.
-    let lib = Lib::new("Zelda.nes", Some("nes"));
-    let folder = lib.temp.path().join("by-name").join("Gambatte");
-    std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(folder.join("Zelda.cht"), b"gb").unwrap();
-    let locations = by_name_in(&folder, "cht", &["gb", "gbc"]);
-    let preview = preview_game_rename(&lib.db, &lib.game, "Zelda (USA)", 1, &locations).unwrap();
-    assert!(preview.saves.is_empty(), "{:?}", preview.saves);
+    let bench = ByName::new("cht", &["nes"]);
+    let database = bench.lib.temp.path().join("by-name").join("Nintendo - NES");
+    std::fs::create_dir_all(&database).unwrap();
+    std::fs::write(database.join("Zelda.cht"), "database").unwrap();
+    bench.rename(false);
+    assert!(database.join("Zelda.cht").exists());
+
+    let bench = ByName::new("cht", &["gb", "gbc"]);
+    std::fs::write(bench.file("Zelda"), "gb").unwrap();
+    assert_eq!(bench.rename(false).1, None);
+    assert_eq!(bench.read("Zelda").unwrap(), "gb");
 }

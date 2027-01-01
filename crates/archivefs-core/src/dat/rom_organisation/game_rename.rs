@@ -16,8 +16,8 @@
 //!   are renamed with the game in the same journalled transaction (one Undo
 //!   puts both back). Nothing is guessed: a save another library game could
 //!   own, a save name already taken, an unreadable save folder or a running
-//!   RetroArch refuses the whole rename. A core's cheat file is found by
-//!   the same name and goes along in the same way;
+//!   RetroArch refuses the whole rename. Cheat files and play-time logs are
+//!   found by the same name and follow afterwards ([`super::by_name_follow`]);
 //! - the preview lists the consequences it cannot carry out yet.
 
 use serde::{Deserialize, Serialize};
@@ -613,7 +613,8 @@ pub struct RetroArchSaveLocations {
     /// game (see [`first_save_lands_beside`]).
     pub first_save_beside: bool,
     /// Files other than saves that RetroArch finds by the game's file name:
-    /// they follow a rename like a save, and are not looked at for a move.
+    /// they follow a rename afterwards (see [`super::by_name_follow`]) and
+    /// never refuse one.
     pub by_name: Vec<FilesByName>,
 }
 
@@ -622,45 +623,65 @@ pub struct RetroArchSaveLocations {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilesByName {
     pub folder: PathBuf,
-    /// The ending, in lower case: one of [`BY_NAME_ENDINGS`].
+    /// The ending, in lower case (`cht`, `lrtl`).
     pub ending: &'static str,
     /// Endings of the games this folder's core plays, in lower case; empty
     /// when not known. A game the core does not play only shares the name.
     pub plays: Vec<String>,
 }
 
-/// The endings [`FilesByName`] is used for.
-pub(crate) const BY_NAME_ENDINGS: [&str; 2] = ["cht", "lrtl"];
-
 impl FilesByName {
+    /// Where this folder keeps the file of a game with this file stem.
+    pub(super) fn file_named(&self, stem: &str) -> PathBuf {
+        self.folder.join(format!("{stem}.{}", self.ending))
+    }
+
+    /// [`Self::file_named`], when something is there.
+    pub(super) fn named(&self, stem: &str) -> Option<PathBuf> {
+        let file = self.file_named(stem);
+        std::fs::symlink_metadata(&file).ok().map(|_| file)
+    }
+
+    /// Whether this folder's core could play `game`; what cannot be told is
+    /// not ruled out.
+    pub(super) fn could_play(&self, game: &Path) -> bool {
+        let Some(ending) = game.extension().and_then(|ending| ending.to_str()) else {
+            return false;
+        };
+        let ending = ending.to_ascii_lowercase();
+        if self.plays.is_empty() || self.plays.contains(&ending) {
+            return true;
+        }
+        // A core plays what is inside an archive.
+        match ending.as_str() {
+            "zip" => {
+                let (zip, plays) = (game.to_path_buf(), self.plays.clone());
+                // Through the storage gate: a silent drive is not waited for.
+                crate::look_through_a_gate(game, move || {
+                    std::fs::File::open(zip)
+                        .ok()
+                        .and_then(|zip| crate::zip_open::open_zip(zip).ok())
+                        .is_none_or(|zip| {
+                            zip.file_names().any(|name| {
+                                // A name that cannot be read is not ruled out.
+                                let Ok(name) = name else { return true };
+                                name.rsplit_once('.').is_some_and(|(_, ending)| {
+                                    plays.contains(&ending.to_ascii_lowercase())
+                                })
+                            })
+                        })
+                })
+                .unwrap_or(true)
+            }
+            "7z" | "rar" => true,
+            _ => false,
+        }
+    }
+
     /// This folder's file of `game`, when its core could play the game.
     fn of(&self, game: &Path) -> Option<PathBuf> {
-        let stem = game.file_stem()?.to_str()?;
-        let file = self.folder.join(format!("{stem}.{}", self.ending));
-        std::fs::symlink_metadata(&file).ok()?;
-        let ending = game.extension()?.to_str()?.to_ascii_lowercase();
-        let plays = |ending: &str| self.plays.iter().any(|known| known == ending);
-        if self.plays.is_empty() || plays(&ending) {
-            return Some(file);
-        }
-        // A core plays what is inside an archive. Looked at only now that a
-        // file of that name is there; what cannot be listed is not ruled out.
-        match ending.as_str() {
-            "zip" => std::fs::File::open(game)
-                .ok()
-                .and_then(|zip| crate::zip_open::open_zip(zip).ok())
-                .is_none_or(|zip| {
-                    zip.file_names().any(|name| {
-                        // A name that cannot be read is not ruled out.
-                        let Ok(name) = name else { return true };
-                        name.rsplit_once('.')
-                            .is_some_and(|(_, ending)| plays(&ending.to_ascii_lowercase()))
-                    })
-                })
-                .then_some(file),
-            "7z" | "rar" => Some(file),
-            _ => None,
-        }
+        self.named(game.file_stem()?.to_str()?)
+            .filter(|_| self.could_play(game))
     }
 }
 
@@ -1863,7 +1884,6 @@ pub(crate) fn first_save_on_undo(
         let since: Vec<PathBuf> = match find_retroarch_saves_with(now, locations, &mut index) {
             Ok(found) => found
                 .into_iter()
-                .chain(by_name_to_carry_back(now, before, locations))
                 .filter(|save| !known.contains(&save.as_path()))
                 .collect(),
             Err(error) => {
@@ -2834,6 +2854,12 @@ fn preview_refusing(
     }
     if let Some(notice) = first_save_notice {
         notes.push(notice.into());
+    }
+    for file in files_by_name(source, save_locations) {
+        notes.push(format!(
+            "RetroArch's {} follows the new name straight after the rename, and the old one after an Undo. If it cannot, it stays as it is and EmuWiz says why.",
+            file_name_of(&file)
+        ));
     }
     for save in &saves {
         notes.push(format!(
@@ -5513,21 +5539,7 @@ pub(crate) fn find_retroarch_saves(
     source: &Path,
     locations: &RetroArchSaveLocations,
 ) -> Result<Vec<PathBuf>, String> {
-    super::run_cache::with_save_index(|index| find_files_to_rename_with(source, locations, index))
-}
-
-/// Everything RetroArch finds by the game's file name, for a rename: its
-/// saves and save states, and each [`FilesByName`] file.
-pub(crate) fn find_files_to_rename_with(
-    source: &Path,
-    locations: &RetroArchSaveLocations,
-    index: &mut SaveSearchIndex,
-) -> Result<Vec<PathBuf>, String> {
-    let mut found = find_retroarch_saves_with(source, locations, index)?;
-    found.extend(files_by_name(source, locations));
-    found.sort();
-    found.dedup();
-    Ok(found)
+    super::run_cache::with_save_index(|index| find_retroarch_saves_with(source, locations, index))
 }
 
 /// The [`FilesByName`] files of a game: its cheats and the like.
@@ -5536,31 +5548,6 @@ pub(crate) fn files_by_name(source: &Path, locations: &RetroArchSaveLocations) -
         .by_name
         .iter()
         .filter_map(|place| place.of(source))
-        .collect()
-}
-
-/// For the Undo of a rename: the by-name files made since under the new
-/// name. One whose old name is taken stays where it is; unlike a save it
-/// never keeps the game from getting its name back.
-fn by_name_to_carry_back(
-    now: &Path,
-    before: &Path,
-    locations: &RetroArchSaveLocations,
-) -> Vec<PathBuf> {
-    let (Some(new), Some(old)) = (now.file_stem(), before.file_stem()) else {
-        return Vec::new();
-    };
-    if new == old {
-        return Vec::new();
-    }
-    files_by_name(now, locations)
-        .into_iter()
-        .filter(|file| {
-            let mut name = old.to_os_string();
-            name.push(".");
-            name.push(file.extension().unwrap_or_default());
-            std::fs::symlink_metadata(file.with_file_name(name)).is_err()
-        })
         .collect()
 }
 
@@ -5753,9 +5740,7 @@ fn plan_save_renames_sorting(
                 ),
                 format!("It could also be the save of {}.", file_name_of(other)),
             ))
-        } else if !is_save_suffix(&rest.to_ascii_lowercase())
-            && !BY_NAME_ENDINGS.contains(&rest.as_str())
-        {
+        } else if !is_save_suffix(&rest.to_ascii_lowercase()) {
             Some((
                 format!(
                     "{} could belong to another game, so this game's saves cannot be told apart.",

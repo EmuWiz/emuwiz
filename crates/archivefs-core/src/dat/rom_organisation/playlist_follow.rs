@@ -1412,7 +1412,12 @@ pub fn finish_follows(
             .collect();
         // The account counts what followed; that some games' drive is away
         // is said as well, or those renames would wait unmentioned.
-        let summary = summarise(&new, &lines);
+        let all: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let said: Vec<String> = summarise(&new, &lines)
+            .into_iter()
+            .chain(super::by_name_follow::account(journal_dir, &all))
+            .collect();
+        let summary = (!said.is_empty()).then(|| said.join(" "));
         return match (summary, games_away) {
             (Some(summary), true) => Some(format!("{summary} {GAMES_AWAY}")),
             (None, true) => Some(GAMES_AWAY.to_string()),
@@ -1956,7 +1961,8 @@ fn what_still_waits(
     }
     // Everything else is done: the mark stays until the playlists really
     // have been tried with RetroArch closed.
-    playlists_wait.then_some(Waiting::RetroArchOpen)
+    (playlists_wait || super::by_name_follow::waits(journal_dir, history_ids))
+        .then_some(Waiting::RetroArchOpen)
 }
 
 /// The first RetroArch playlist or ES-DE gamelist under `home` that could not
@@ -2300,6 +2306,21 @@ fn follow_in_home_locked(
             history_ids,
             kind,
             moves,
+        ));
+    }
+    if home.is_some() {
+        // Once per rename, under its own id. The lists of many renames come
+        // after their artwork: only what is not done yet is looked at again.
+        let steps: Vec<(&str, &BTreeMap<PathBuf, PathBuf>)> = match stage {
+            FollowStage::Lists if history_ids.len() > 1 => own.to_vec(),
+            _ => history_ids.iter().map(|id| (*id, moves)).collect(),
+        };
+        lines.extend(super::by_name_follow::follow(
+            &super::by_name_follow::places_now(),
+            retroarch_is_running(),
+            journal_dir,
+            &steps,
+            kind,
         ));
     }
     lines.extend(follow_folder_stage(
