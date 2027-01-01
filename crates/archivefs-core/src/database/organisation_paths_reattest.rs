@@ -454,19 +454,17 @@ pub fn reattest_put_back(
             break;
         }
         let path = &entry.source_path;
-        let rows: Vec<(i64, Vec<u8>)> = c
+        let mut statement = c
             .prepare(
                 "SELECT i.id, i.facts_json FROM library_dat_identities i \
                  JOIN archives a ON a.id = i.archive_id WHERE a.absolute_path_cached = ?1",
             )
-            .and_then(|mut statement| {
-                let rows = statement
-                    .query_map([path.as_os_str().as_bytes()], |r| {
-                        Ok((r.get(0)?, r.get(1)?))
-                    })?
-                    .collect();
-                rows
+            .map_err(|e| e.to_string())?;
+        let rows = statement
+            .query_map([path.as_os_str().as_bytes()], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?))
             })
+            .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
             .map_err(|e| e.to_string())?;
         let stale: Vec<_> = rows
             .into_iter()
