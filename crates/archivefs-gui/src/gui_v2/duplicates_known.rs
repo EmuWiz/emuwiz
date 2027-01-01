@@ -7,14 +7,16 @@ use super::backend::{Event, Payload};
 use super::duplicates_page::{build_report, published_game_files};
 use super::library::{DuplicateReport, Game, ReportOrigin};
 use super::{App, Route, Section, backend::Command, job_card::count};
-use archivefs_core::dat::rom_organisation::name_sources::{RuleRow, extra_copies};
+use archivefs_core::dat::gaming_guard::gaming_activity;
+use archivefs_core::dat::rom_organisation::name_sources::RuleRow;
+use archivefs_core::job_progress::JobProgress;
 use archivefs_core::repair::{
     ExactDuplicateGroup, ExactDuplicateScanReport, GroupQuarantineReadiness, MultiFileProtection,
     SavedCopies, apply_user_choice, list_saved_duplicates, scan_exact_duplicates_among,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 
 /// Which files a check for duplicates is about.
@@ -31,6 +33,71 @@ pub(super) enum Scope {
 
 // --- the worker --------------------------------------------------------------
 
+/// Holds a comparison while somebody plays. What was compared stays in memory,
+/// so it goes on with the next file. A game that was running when the person
+/// started the comparison does not hold it: they chose to start it beside it.
+pub(super) struct PlayGate<L> {
+    look: L,
+    every: std::time::Duration,
+    beside: Option<String>,
+    looked: std::time::Instant,
+}
+
+impl PlayGate<fn() -> Option<String>> {
+    pub(super) fn now() -> Self {
+        Self::new(gaming_activity, super::auto_identify::GAMING_LOOK)
+    }
+}
+
+impl<L: FnMut() -> Option<String>> PlayGate<L> {
+    fn new(mut look: L, every: std::time::Duration) -> Self {
+        let beside = look();
+        Self {
+            look,
+            every,
+            beside,
+            looked: std::time::Instant::now(),
+        }
+    }
+
+    /// Passes `progress` on; returns once nobody plays, or it was stopped.
+    pub(super) fn pass(
+        &mut self,
+        progress: JobProgress,
+        cancel: &AtomicBool,
+        mut send: impl FnMut(JobProgress),
+    ) {
+        send(progress.clone());
+        if self.looked.elapsed() < self.every {
+            return;
+        }
+        let mut held = false;
+        while !cancel.load(Ordering::Relaxed) {
+            let game = (self.look)();
+            self.looked = std::time::Instant::now();
+            if game != self.beside {
+                self.beside = None;
+            }
+            let Some(game) = game.filter(|_| self.beside.is_none()) else {
+                break;
+            };
+            if !held {
+                send(progress.clone().with_message(format!(
+                    "Paused while {game} is running. It carries on by itself when it stops."
+                )));
+                held = true;
+            }
+            // In short steps, so that Stop is answered at once.
+            while self.looked.elapsed() < self.every && !cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(self.every.min(std::time::Duration::from_millis(200)));
+            }
+        }
+        if held {
+            send(progress);
+        }
+    }
+}
+
 pub(super) fn look(
     id: u64,
     games: Vec<Game>,
@@ -38,8 +105,15 @@ pub(super) fn look(
     cancel: &AtomicBool,
     answers: &Sender<Event>,
 ) -> Result<Payload, String> {
+    let mut gate = (!matches!(scope, Scope::Saved)).then(PlayGate::now);
     let mut send = |progress| {
-        let _ = answers.send(Event::Progress { id, progress });
+        let pass_on = |progress| {
+            let _ = answers.send(Event::Progress { id, progress });
+        };
+        match &mut gate {
+            Some(gate) => gate.pass(progress, cancel, pass_on),
+            None => pass_on(progress),
+        }
     };
     let mut reporter = archivefs_core::job_progress::ProgressReporter::new(&mut send);
     let library: Vec<PathBuf> = games
@@ -63,11 +137,20 @@ pub(super) fn look(
             list_saved_duplicates(&saved, &library, Some(cancel), &mut reporter).map_err(stopped)?
         }
         Scope::ExtraCopies(rows) => {
-            reporter.phase("Comparing the extra copies", "files", None);
-            let mut files: Vec<PathBuf> = extra_copies(&rows)
-                .into_iter()
-                .flat_map(|one| [one.kept, one.copy])
-                .collect();
+            let total = rows.len() as u64;
+            reporter.phase("Comparing the extra copies", "files", Some(total));
+            let mut files: Vec<PathBuf> = Vec::new();
+            for (at, row) in rows.iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(activity::CANCELLED.into());
+                }
+                reporter.tick(at as u64);
+                files.extend(
+                    row.extra_copy()
+                        .into_iter()
+                        .flat_map(|one| [one.kept, one.copy]),
+                );
+            }
             files.sort();
             files.dedup();
             compare(&files, &library, cancel, &mut reporter)?
@@ -338,6 +421,49 @@ mod tests {
         )
         .unwrap()
         .groups
+    }
+
+    /// Plays `games` back, one per look; afterwards nobody plays.
+    fn held(games: &[Option<&str>], stop_at: Option<usize>) -> (usize, Vec<Option<String>>) {
+        let cancel = AtomicBool::new(false);
+        let looks = std::cell::Cell::new(0);
+        let mut gate = PlayGate::new(
+            || {
+                let at = looks.get();
+                looks.set(at + 1);
+                if stop_at == Some(at) {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                games.get(at).copied().flatten().map(str::to_owned)
+            },
+            std::time::Duration::ZERO,
+        );
+        let mut said = Vec::new();
+        let progress = JobProgress::new("Comparing", "files").with_total(9).at(4);
+        gate.pass(progress, &cancel, |one| {
+            assert_eq!(one.completed, 4);
+            said.push(one.message);
+        });
+        drop(gate);
+        (looks.get(), said)
+    }
+
+    #[test]
+    fn a_comparison_waits_while_a_game_runs_and_goes_on_where_it_was() {
+        // Nobody played at the start; a game then ran for three looks.
+        let (looks, said) = held(&[None, Some("Ico"), Some("Ico"), Some("Ico")], None);
+        assert_eq!(looks, 5);
+        assert_eq!(said.len(), 3, "{said:?}");
+        assert!(said[1].as_ref().unwrap().starts_with("Paused while Ico"));
+        assert_eq!(said[2], None);
+    }
+
+    #[test]
+    fn a_game_already_running_at_the_start_does_not_hold_it_and_stop_ends_the_wait() {
+        assert_eq!(held(&[Some("Ico"), Some("Ico")], None), (2, vec![None]));
+        // Another game than the one it was started beside does.
+        assert_eq!(held(&[Some("Ico"), Some("Rez")], None).1.len(), 3);
+        assert_eq!(held(&[None, Some("Ico"), Some("Ico")], Some(2)).0, 3);
     }
 
     #[test]
