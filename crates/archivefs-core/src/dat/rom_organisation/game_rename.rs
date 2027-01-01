@@ -648,13 +648,13 @@ impl FilesByName {
         match ending.as_str() {
             "zip" => std::fs::File::open(game)
                 .ok()
-                .and_then(|zip| zip::ZipArchive::new(zip).ok())
+                .and_then(|zip| crate::zip_open::open_zip(zip).ok())
                 .is_none_or(|zip| {
                     zip.file_names().any(|name| {
-                        Path::new(name)
-                            .extension()
-                            .and_then(|ending| ending.to_str())
-                            .is_some_and(|ending| plays(&ending.to_ascii_lowercase()))
+                        // A name that cannot be read is not ruled out.
+                        let Ok(name) = name else { return true };
+                        name.rsplit_once('.')
+                            .is_some_and(|(_, ending)| plays(&ending.to_ascii_lowercase()))
                     })
                 })
                 .then_some(file),
