@@ -2298,6 +2298,9 @@ impl super::App {
         if scoped_game.is_none() && self.title_history.show(ui, None) {
             self.game_rename.reload_pending = true;
         }
+        if scoped_game.is_none() {
+            super::history_system_choices::show_put_back(ui, self);
+        }
 
         ui.label("This is a record of what EmuWiz did earlier. It is history, not the current state of your files. Browsing it changes nothing.");
         if let Some(error) = self.repair_history_failed.clone() {

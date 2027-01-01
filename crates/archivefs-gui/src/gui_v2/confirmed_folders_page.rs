@@ -372,6 +372,21 @@ pub(super) fn look_at_folder_names(database_path: &Path) -> Option<String> {
     look_again_note(database_path, &folders::store_path(database_path))
 }
 
+/// PlayStation packages an earlier scan took out of their folder's system go
+/// back, before the folder names are looked at. How many.
+pub(super) fn put_packages_back(database_path: &Path) -> usize {
+    // Never creates a library.
+    if !database_path.exists() {
+        return 0;
+    }
+    archivefs_core::Database::open_or_create(database_path)
+        .and_then(|mut database| database.put_back_switched_packages())
+        .unwrap_or_else(|error| {
+            log::warn!("putting PlayStation packages back failed: {error}");
+            0
+        })
+}
+
 /// What is said of system folders that were not confirmed by themselves: why,
 /// and that nothing is asked of the person.
 fn left_out_words(left_out: &[std::path::PathBuf]) -> String {
@@ -423,14 +438,6 @@ fn look_again_note(database_path: &Path, store: &Path) -> Option<String> {
         return None;
     }
     let mut database = archivefs_core::Database::open_or_create(database_path).ok()?;
-    let put_back = match database.put_back_switched_packages() {
-        Ok(0) => None,
-        Ok(packages) => Some(super::history_system_choices::put_back_note(packages)),
-        Err(error) => {
-            log::warn!("putting PlayStation packages back failed: {error}");
-            None
-        }
-    };
     let mut parts = Vec::new();
     match redetect::look_again_stoppable(&mut database, database_path, store, &|| {
         redetect::CLOSING.load(std::sync::atomic::Ordering::Relaxed)
@@ -479,10 +486,7 @@ fn look_again_note(database_path: &Path, store: &Path) -> Option<String> {
             None => left_out,
         });
     }
-    match (put_back, note) {
-        (Some(put_back), Some(note)) => Some(format!("{put_back} {note}")),
-        (put_back, note) => put_back.or(note),
-    }
+    note
 }
 
 /// What a per-kind choice did, in plain words.
@@ -653,6 +657,7 @@ impl App {
     /// systems from folder names: what it did, Show (the page), Undo (the one
     /// bulk Undo) or Hide. Nothing here changes anything but Undo.
     pub(super) fn folder_names_notice_row(&mut self, ui: &mut egui::Ui) {
+        self.packages_notice_row(ui);
         let Some(text) = self.folder_names_notice.clone() else {
             return;
         };
@@ -686,6 +691,29 @@ impl App {
             self.start_folder_action(FolderAction::UndoFolderNames);
         } else if show {
             self.go(Route::FolderSystems);
+        }
+    }
+
+    /// The packages put back; Undo is at the top of History.
+    fn packages_notice_row(&mut self, ui: &mut egui::Ui) {
+        let Some(packages) = self.packages_notice else {
+            return;
+        };
+        let (mut show, mut hide) = (false, false);
+        page_kit::card_frame(ui, |ui| {
+            let text = super::history_system_choices::put_back_note(packages);
+            ui.add(egui::Label::new(text).wrap());
+            ui.horizontal_wrapped(|ui| {
+                show = ui.button("Show in History").clicked();
+                hide = ui.small_button("Hide").clicked();
+            });
+        });
+        ui.add_space(page_kit::GAP);
+        if show || hide {
+            self.packages_notice = None;
+        }
+        if show {
+            self.go(Route::Section(super::routes::Section::History));
         }
     }
 

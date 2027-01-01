@@ -85,7 +85,7 @@ fn file_name(choice: &ManualPlatformChoice) -> String {
 /// Said once, when packages were put back.
 pub(super) fn put_back_note(packages: usize) -> String {
     format!(
-        "{} put back under the system of {}: an earlier EmuWiz had filed {} by what is inside. No file was moved. History & Undo lists {}, with Undo.",
+        "{} put back under the system of {}: an earlier EmuWiz had filed {} by what is inside. No file was moved. History lists {}, with Undo.",
         if packages == 1 {
             "1 PlayStation package was".to_string()
         } else {
@@ -127,6 +127,11 @@ impl State {
     pub(super) fn rows_for_tests(&mut self, rows: Vec<ManualPlatformChoice>) {
         self.rows = rows;
         self.loaded = true;
+    }
+
+    /// The library changed: read it again when History is shown.
+    pub(super) fn read_again(&mut self) {
+        self.loaded = false;
     }
 
     fn start_load(&mut self, context: &egui::Context) {
@@ -286,14 +291,33 @@ fn package_list(
         });
 }
 
+/// The packages put back, above the list of operations: that one can be many
+/// screens long, and the notice points here.
+pub(super) fn show_put_back(ui: &mut egui::Ui, app: &mut super::App) {
+    let busy =
+        app.review.assign_job.is_some() || app.load_job.is_some() || app.catalogue_being_changed();
+    let mut state = std::mem::take(&mut app.review.history_choices);
+    let taken_back = state.poll_taking_back();
+    state.poll();
+    if !state.loaded || taken_back {
+        state.loaded = true;
+        state.start_load(ui.ctx());
+    }
+    state.show_put_back(ui, busy);
+    app.review.history_choices = state;
+    if taken_back {
+        app.packages_notice = None;
+        app.load(false);
+    }
+}
+
 pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App) {
     let busy = app.review.assign_job.is_some();
     let mut state = std::mem::take(&mut app.review.history_choices);
     state.poll();
     let finished = state.was_busy && !busy;
-    let taken_back = state.poll_taking_back();
     state.was_busy = busy;
-    let mut reload = !state.loaded || finished || taken_back;
+    let mut reload = !state.loaded || finished;
     if finished {
         state.preview = None;
     }
@@ -324,10 +348,6 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App) {
         });
     }
 
-    state.show_put_back(
-        ui,
-        busy || app.load_job.is_some() || app.catalogue_being_changed(),
-    );
     let mut open_preview = None;
     let mut close_preview = false;
     let mut undo = None;
@@ -414,9 +434,6 @@ pub(super) fn show(ui: &mut egui::Ui, app: &mut super::App) {
         }
     }
     app.review.history_choices = state;
-    if taken_back {
-        app.load(false);
-    }
 }
 
 #[cfg(test)]
@@ -521,6 +538,25 @@ mod tests {
         let output = tests::frame(&context, &mut app, [1290.0, 3000.0]);
         assert!(tests::page_reachability::visible_text(&output, UNDO_NOW));
         assert!(put_back_note(1).starts_with("1 PlayStation package was put back"));
+    }
+
+    #[test]
+    fn the_notice_of_the_packages_opens_history_and_can_be_hidden() {
+        let context = egui::Context::default();
+        let mut app = tests::fixture(&context);
+        app.packages_notice = Some(65);
+        app.go(Route::Section(Section::Home));
+        let output = tests::frame(&context, &mut app, [1290.0, 3000.0]);
+        for wanted in [
+            "65 PlayStation packages were put back",
+            "Show in History",
+            "Hide",
+        ] {
+            assert!(
+                tests::page_reachability::visible_text(&output, wanted),
+                "{wanted}"
+            );
+        }
     }
 
     #[test]
