@@ -1535,3 +1535,20 @@ fn the_listed_copy_stays_over_a_better_name_and_lists_left_behind_are_said() {
     assert_eq!(group.recommendation.retained_path(), Some(marked.as_path()));
     assert!(group.recommendation.reason().contains("better name"));
 }
+
+#[test]
+fn bios_files_are_kept_whatever_their_copies() {
+    let mut bench = Bench::new();
+    bench.add("gb/[BIOS] Boot ROM (World).gb", "gb", b"start");
+    bench.add("gb/[BIOS] Boot ROM (World) (copy 1).gb", "gb", b"start");
+    bench.add("ps1/bios/scph1001.bin", "ps1", b"another start");
+    bench.add("ps1/scph1001.bin", "ps1", b"another start");
+    bench.pair("Biosphere", b"a game");
+    let report = bench.report();
+    assert_eq!(report.exact_groups.len(), 3);
+    for group in &report.exact_groups {
+        let bios = group.members.iter().any(|member| is_bios(&member.path));
+        let blocked = matches!(group.readiness, GroupQuarantineReadiness::Blocked(_));
+        assert_eq!(bios, blocked, "{:?}", group.members[0].path);
+    }
+}

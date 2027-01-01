@@ -24,7 +24,7 @@ pub(super) struct Aside {
     pub moved: Option<u64>,
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(super) struct State {
     pub(super) open: bool,
     query: String,

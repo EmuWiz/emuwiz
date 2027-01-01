@@ -136,6 +136,11 @@ fn judge(mut group: ExactDuplicateGroup, known: &[&Game]) -> ExactDuplicateGroup
             &mut group,
             archivefs_core::library_cleanup::duplicates::ARCADE_KEPT,
         );
+    } else if group.members.iter().any(|member| is_bios(&member.path)) {
+        protect_group(
+            &mut group,
+            "emulators look for a BIOS or firmware file by its own name and place, so every copy is kept",
+        );
     } else if known.iter().any(|game| game.is_preservation_only()) {
         protect_group(&mut group, "preservation recordings are always kept");
     } else if different_switch_titles(known) {
@@ -263,6 +268,19 @@ pub(super) fn front_end_lists(games: &BTreeSet<PathBuf>) -> FrontEndLists {
         .then(archivefs_core::dat::rom_organisation::playlist_follow::home_folder)
         .flatten();
     FrontEndLists::read(home.as_deref(), games)
+}
+
+/// A system's own start-up file, as the catalogues mark it in its name, or
+/// anything kept in a folder for them.
+fn is_bios(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    name.to_ascii_lowercase().contains("[bios]")
+        || path.parent().is_some_and(|folder| {
+            folder.components().any(|part| {
+                part.as_os_str().eq_ignore_ascii_case("bios")
+                    || part.as_os_str().eq_ignore_ascii_case("firmware")
+            })
+        })
 }
 
 /// For the question before a move: the lists that still name files that go.
