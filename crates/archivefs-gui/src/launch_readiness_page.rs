@@ -4605,6 +4605,18 @@ impl RetroArchLaunchState {
         self.cheats_left_out = Some((key, CheatsLeftOut::Known(note)));
     }
 
+    /// The player just said the saved cheats are for this game: why the last
+    /// Play left them out is no longer true of the next one.
+    pub(crate) fn forget_not_used(&mut self, content: &Path) {
+        if self
+            .cheats_left_out
+            .as_ref()
+            .is_some_and(|(key, _)| key.content_path == content)
+        {
+            self.cheats_left_out = None;
+        }
+    }
+
     fn start_chosen(
         &mut self,
         request: RetroArchLaunchRequest,
