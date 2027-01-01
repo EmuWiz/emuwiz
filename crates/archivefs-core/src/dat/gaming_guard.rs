@@ -61,7 +61,7 @@ const GAMING_PROGRAMS: &[(&str, &str)] = &[
 ];
 
 const STEAM_GAME: &str = "a Steam game";
-const WINDOWS_PROGRAM: &str = "a Windows game";
+const WINDOWS_PROGRAM: &str = "a Windows game or program";
 
 /// What a person calls the program with this process name, when it is a game
 /// or an emulator.
@@ -200,7 +200,7 @@ mod tests {
             ("wineserver", &["/opt/wine/bin/wineserver"]),
             ("Game.exe", &["Z:\\games\\Game\\Game.exe"]),
         ]);
-        assert_eq!(found.as_deref(), Some("a Windows game"));
+        assert_eq!(found.as_deref(), Some("a Windows game or program"));
     }
 
     #[test]
