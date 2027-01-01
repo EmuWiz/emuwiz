@@ -430,6 +430,11 @@ fn not_checked_reason(records: FolderRecords, folders: usize) -> String {
     }
 }
 
+/// Said when ES-DE has no game lists here. It is about ES-DE only: pictures
+/// in folders beside the games are found game by game and are not counted on
+/// this card, so it must not say there are none.
+const NO_ES_DE_LISTS: &str = "No ES-DE game lists were found on this computer. Pictures kept in folders beside your games (covers, screenshots) are still used where they are; they are not counted here. Missing artwork can be filled from ScreenScraper or RomM when set up.";
+
 /// What the local artwork card says about ES-DE's game lists. The figure is
 /// games listed there, not pictures, and says so.
 fn es_de_lists_reason(games: usize, lists: usize) -> String {
@@ -5303,9 +5308,13 @@ impl NativeWorkflows {
             }, nature: SourceNature::Local, action: Some(if local_status == SourceStatus::NotChecked && folder_records == FolderRecords::Read { "Scan folders" } else { "Manage local folders" }), target: Some(HubAction::LocalSources), advanced: roots,
         });
 
-        let (local_art_status, local_art_reason) = match self.app.artwork_media.es_de_media.state() {
+        let (local_art_status, local_art_reason) = match self.app.artwork_media.es_de_media.state()
+        {
             crate::es_de_media_state::EsDeProviderState::Ready(snapshot)
-                if snapshot.indexes.iter().any(|index| !index.entries.is_empty()) =>
+                if snapshot
+                    .indexes
+                    .iter()
+                    .any(|index| !index.entries.is_empty()) =>
             {
                 let count: usize = snapshot
                     .indexes
@@ -5322,10 +5331,7 @@ impl NativeWorkflows {
                 SourceStatus::NotChecked,
                 "Looking for artwork already in your collection.".into(),
             ),
-            _ => (
-                SourceStatus::Ready,
-                "No local artwork found beside your games yet. Game Library still works; missing artwork can be filled from ScreenScraper or RomM when set up.".into(),
-            ),
+            _ => (SourceStatus::Ready, NO_ES_DE_LISTS.into()),
         };
         cards.push(ProviderCard {
             id: "local-artwork",
@@ -6796,6 +6802,7 @@ mod source_presentation_tests {
         assert!(!not_checked_reason(FolderRecords::Unreadable, 7).contains("not been scanned"));
         assert!(not_checked_reason(FolderRecords::Loading, 7).contains("Still loading"));
         assert!(es_de_lists_reason(2401, 20).contains("not a count of pictures"));
+        assert!(!NO_ES_DE_LISTS.contains("No local artwork"));
         assert!(!scan_history_loaded(&bare, false));
         // Once the snapshot has loaded, a source with no row is truly unscanned.
         assert!(scan_history_loaded(&bare, true));
