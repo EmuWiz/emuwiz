@@ -845,10 +845,12 @@ staging_desktop_name=".$desktop_id.launcher.new"
 staging_icon_name=".$desktop_id.new.png"
 
 # new_staging_file PATH - creates PATH empty and private (0600), never reusing
-# or following anything already there.
+# or following anything already there. The mode must be in the open itself, as
+# mktemp does it: a shell redirection asks for 0666, and in a folder with a
+# default ACL the umask is ignored, so a user named there could write the file.
 new_staging_file() {
-    if [ -e "$1" ] || [ -L "$1" ]; then return 1; fi
-    (umask 077; set -C; : >"$1") 2>/dev/null
+    python3 -I -c 'import os, sys
+os.close(os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600))' "$1" 2>/dev/null
 }
 
 # lock_prefix - one installer at a time per prefix. The staging names are
