@@ -628,7 +628,7 @@ impl App {
                         .map(|environment| environment.installed_emulator_count()),
                 ),
                 note: None,
-                route: Route::Section(Section::Emulators),
+                route: Route::Section(Section::EmulatorsFamily),
             },
             Figure {
                 label: "Problems",

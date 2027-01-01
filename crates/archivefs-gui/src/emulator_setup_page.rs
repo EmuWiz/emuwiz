@@ -880,7 +880,8 @@ pub(crate) fn show(
                                     CandidateState::NeedsSetup | CandidateState::NotChecked => "Needs setup",
                                 } } else { candidate.state.label() };
                                 if simple { ui.strong(label); }
-                                else { widgets::status_badge(ui, label, candidate.state.tone()); }
+                                // Its own page says its one status at the top.
+                                else if !alone { widgets::status_badge(ui, label, candidate.state.tone()); }
                             });
                             ui.label(
                                 egui::RichText::new(

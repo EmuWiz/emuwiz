@@ -8469,6 +8469,22 @@ mod lifecycle_setup_journey_tests {
             }
         ));
     }
+
+    #[test]
+    fn the_setup_page_never_sends_people_to_itself() {
+        for (said, here) in [
+            (
+                "No PCSX2 that Play can start was found. Set one up in Emulator Setup.",
+                "No PCSX2 that Play can start was found. Set one up below.",
+            ),
+            (
+                "The Cemu you chose can't be used: it is gone. Open Emulator Setup to choose again.",
+                "The Cemu you chose can't be used: it is gone. Choose again.",
+            ),
+        ] {
+            assert_eq!(on_this_page(said), here);
+        }
+    }
 }
 
 /// What Emulator Setup asks of the window after a draw.
@@ -8476,6 +8492,13 @@ pub(super) struct SetupPageAnswer {
     /// A program was chosen since the last setup check.
     pub recheck: bool,
     pub open_bios: bool,
+}
+
+/// A sentence written for the Play page, on the page it sends people to.
+fn on_this_page(sentence: &str) -> String {
+    sentence
+        .replace("Open Emulator Setup to choose", "Choose")
+        .replace(" in Emulator Setup", " below")
 }
 
 fn lifecycle_setup_panel(
@@ -9372,7 +9395,7 @@ fn lifecycle_setup_installations(
                         },
                     ));
                 }
-                ui.label(&play.sentence);
+                ui.label(on_this_page(&play.sentence));
             }
             // One card per emulator, shut to its name and one state word; it
             // opens on its own for the emulator a button asked for, one that
