@@ -315,6 +315,7 @@ pub use database::{
 pub use database::{KeptElsewhere, SourceRecordsPreview, SourceRecordsRemoved};
 pub use database::{MAX_SCAN_HISTORY_RUNS, RecordedScanCounts, ScanRunCoverage, ScanRunRecord};
 pub use database::{MemberKeyEvidence, MemberKeyScope, StoredMemberKey, member_key_from_saved};
+pub use database::{PackagesPutBack, PutBackPackage};
 pub use database::{SameContentsGroup, VerifiedContents, group_same_game_contents};
 pub use database::{
     VerifiedLibraryBackup, create_verified_library_backup,
@@ -5572,8 +5573,8 @@ impl Archive {
                     identity.platform = Some(XBOX_PLATFORM.into());
                     identity.platform_provenance = Some(PlatformProvenance::HeaderIdentity);
                 }
-                // A PS3 folder also holds what a PS3 downloader fetched for
-                // the PSP and the Vita: the file's own header says so.
+                // A PSP disc in a PS3 folder, and a package no folder names a
+                // system for: the file's own content says it.
                 if kind == ArchiveKind::DirectGameImage
                     && metadata.is_some()
                     && let Some(platform) = other_sony_system(path, identity.platform.as_deref())
@@ -9033,24 +9034,23 @@ fn row_predates_amiga_media_checks(
     }
 }
 
-/// A file listed as PS3 by its folder alone may predate the check for PSP
-/// discs and Vita packages ([`other_sony_system`]). One that really is PS3 is
-/// looked at again on every scan, which costs a few small reads.
+/// A disc listed as PS3 by its folder alone may predate the check for PSP
+/// discs ([`other_sony_system`]). One that really is PS3 is looked at again on
+/// every scan, which costs a few small reads.
 fn row_predates_sony_system_check(path: &Path, fingerprint: &ScanFingerprint) -> bool {
     fingerprint.platform.as_deref() == Some("PS3")
         && fingerprint.platform_provenance != Some(PlatformProvenance::HeaderIdentity)
         && path
             .extension()
             .and_then(|value| value.to_str())
-            .is_some_and(|value| {
-                value.eq_ignore_ascii_case("iso") || value.eq_ignore_ascii_case("pkg")
-            })
+            .is_some_and(|value| value.eq_ignore_ascii_case("iso"))
 }
 
-/// The PSP or the Vita, when a file its folder calls PS3 (or a package no
-/// folder names a system for) is really one of theirs: a disc with the PSP's
-/// own `UMD_DATA.BIN` and a verified disc ID, or a package whose header says
-/// that it is for the PSP, or has the Vita content type and a Vita title ID.
+/// The PSP, when a disc its folder calls PS3 has the PSP's own `UMD_DATA.BIN`
+/// and a verified disc ID. The PSP or the Vita, when a package that no folder
+/// names a system for says so in its header. A package in a folder that names a
+/// system keeps it: Classics, minis and converted packages are made from a game
+/// of one PlayStation to be played on another.
 fn other_sony_system(path: &Path, platform: Option<&str>) -> Option<&'static str> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
     match (extension.as_str(), platform) {
@@ -9058,7 +9058,7 @@ fn other_sony_system(path: &Path, platform: Option<&str>) -> Option<&'static str
             .verified_psp_disc_id()
             .is_some()
             .then_some("PSP"),
-        ("pkg", Some("PS3") | None) => package_kind::psp_or_vita_package(path),
+        ("pkg", None) => package_kind::psp_or_vita_package(path),
         _ => None,
     }
 }

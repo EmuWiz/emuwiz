@@ -423,6 +423,14 @@ fn look_again_note(database_path: &Path, store: &Path) -> Option<String> {
         return None;
     }
     let mut database = archivefs_core::Database::open_or_create(database_path).ok()?;
+    let put_back = match database.put_back_switched_packages() {
+        Ok(0) => None,
+        Ok(packages) => Some(super::history_system_choices::put_back_note(packages)),
+        Err(error) => {
+            log::warn!("putting PlayStation packages back failed: {error}");
+            None
+        }
+    };
     let mut parts = Vec::new();
     match redetect::look_again_stoppable(&mut database, database_path, store, &|| {
         redetect::CLOSING.load(std::sync::atomic::Ordering::Relaxed)
@@ -471,7 +479,10 @@ fn look_again_note(database_path: &Path, store: &Path) -> Option<String> {
             None => left_out,
         });
     }
-    note
+    match (put_back, note) {
+        (Some(put_back), Some(note)) => Some(format!("{put_back} {note}")),
+        (put_back, note) => put_back.or(note),
+    }
 }
 
 /// What a per-kind choice did, in plain words.
