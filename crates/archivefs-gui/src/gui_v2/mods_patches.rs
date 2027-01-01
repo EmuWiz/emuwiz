@@ -135,6 +135,8 @@ const MAX_OFFERED: usize = 8;
 #[derive(Default)]
 pub(super) struct PickerState {
     search: String,
+    /// The selection this page last drew for.
+    seen: super::selected_game::Seen,
 }
 
 /// Of games given as (id, title, searchable text), the ones whose text holds
@@ -166,8 +168,14 @@ impl super::App {
     /// already in memory; nothing is read from disk to draw this.
     pub(super) fn mods_patches_page(&mut self, ui: &mut egui::Ui) {
         let mut go = None;
+        // A game picked on another page: what was typed here is stale.
+        let mut seen = self.tools.mods_patches.seen;
+        if self.selected_game_changed(&mut seen) {
+            self.tools.mods_patches.search.clear();
+        }
+        self.tools.mods_patches.seen = seen;
         let picked = self
-            .active_game
+            .selected_game()
             .and_then(|id| self.library.game(id).cloned());
         ui.strong(if picked.is_some() {
             "Change to another game"
@@ -189,15 +197,19 @@ impl super::App {
         if offered.is_empty() && !self.tools.mods_patches.search.trim().is_empty() {
             ui.label("No game of yours has that name.");
         }
+        let mut chosen = None;
         for id in offered {
             let Some(game) = self.library.game(id) else {
                 continue;
             };
             let label = format!("{} · {}", game.shown_title(), game.platform);
             if ui.button(label).clicked() {
-                self.active_game = Some(id);
                 self.tools.mods_patches.search.clear();
+                chosen = Some(id);
             }
+        }
+        if let Some(id) = chosen {
+            self.select_game(id);
         }
         ui.add_space(10.0);
         if let Some(game) = &picked {

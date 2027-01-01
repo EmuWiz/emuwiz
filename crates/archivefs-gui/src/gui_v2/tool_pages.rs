@@ -396,7 +396,7 @@ impl App {
         });
         ui.add_space(6.0);
         if forget {
-            self.active_game = None;
+            self.clear_selected_game();
         }
         pressed.then_some(id)
     }
