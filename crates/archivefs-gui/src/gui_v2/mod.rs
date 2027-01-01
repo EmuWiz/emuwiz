@@ -4333,6 +4333,10 @@ impl App {
                                 Payload::DuplicateGroupsApplied(outcome) => {
                                     self.duplicate_groups_applied(id, *outcome);
                                 }
+                                Payload::QuarantinedRemoved(result) => {
+                                    self.quarantined_removed(id, *result);
+                                    continue;
+                                }
                                 Payload::DuplicateUndone(result) => {
                                     self.duplicate_undo_done(id, *result);
                                     self.put_back_next();

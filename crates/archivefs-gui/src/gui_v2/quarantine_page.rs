@@ -1,17 +1,25 @@
 //! What is in EmuWiz's quarantine, on the Duplicates page: every file moved
 //! aside, where it came from, the copy that was kept, and putting back the
 //! ones a person chooses. Read from the receipts; drawing reads no file.
-use super::backend::DuplicateRepairRecord;
+use super::activity::Settled;
+use super::backend::{Command, DuplicateRepairRecord, Event};
 use super::duplicate_undo::needs_restore;
 use super::duplicates_bulk::PutBack;
 use super::equivalent_duplicates::bytes;
 use super::job_card::count;
-use super::{App, pages::primary};
-use crate::ui::theme;
+use super::{App, Route, Section, pages::primary};
+use crate::ui::{
+    components::{ActionStyle, action_button},
+    theme,
+};
+use archivefs_core::repair::quarantine_removal::{remove_from_quarantine, removed_for_good};
 use archivefs_core::repair::{QUARANTINE_DIRECTORY_NAME, kept_copy_of};
+use archivefs_core::safe_read::TrustedRoots;
 use eframe::egui::{self, RichText};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Sender;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Aside {
@@ -29,6 +37,85 @@ pub(super) struct State {
     pub(super) open: bool,
     query: String,
     chosen: BTreeSet<PathBuf>,
+    removing: Option<Removing>,
+}
+
+/// The question before files are removed for good.
+#[derive(Debug)]
+struct Removing {
+    files: Vec<Aside>,
+    understood: bool,
+}
+
+/// What a removal did, with the receipts as they are now.
+pub(super) struct Removed {
+    records: Vec<DuplicateRepairRecord>,
+    removed: usize,
+    freed: u64,
+    refused: Vec<(PathBuf, String)>,
+    stopped: bool,
+    failed: Option<String>,
+}
+
+/// Space given back, and files removed for good, by every receipt.
+pub(super) fn removed_so_far(history: &[DuplicateRepairRecord]) -> (u64, usize) {
+    history
+        .iter()
+        .flat_map(|record| &record.transaction.entries)
+        .filter_map(removed_for_good)
+        .fold((0, 0), |(freed, files), one| (freed + one, files + 1))
+}
+
+/// Deletes the files named for each receipt (worker thread).
+pub(super) fn remove(
+    id: u64,
+    wanted: Vec<(DuplicateRepairRecord, BTreeSet<PathBuf>)>,
+    sources: &[PathBuf],
+    cancel: &AtomicBool,
+    answers: &Sender<Event>,
+) -> Removed {
+    let trusted = TrustedRoots::from_paths(sources.to_vec());
+    let mut all = Removed {
+        records: Vec::new(),
+        removed: 0,
+        freed: 0,
+        refused: Vec::new(),
+        stopped: false,
+        failed: None,
+    };
+    let total: usize = wanted.iter().map(|(_, only)| only.len()).sum();
+    let mut done = 0;
+    for (mut record, only) in wanted {
+        if all.stopped || all.failed.is_some() {
+            break;
+        }
+        let _ = answers.send(Event::Progress {
+            id,
+            progress: super::activity::JobProgress::new("Removing files for good", "files")
+                .with_total(total as u64)
+                .at(done as u64),
+        });
+        let root = record.trusted_root.clone();
+        match remove_from_quarantine(
+            &mut record.transaction,
+            &record.journal_dir,
+            &root,
+            &only,
+            &trusted,
+            cancel,
+        ) {
+            Ok(one) => {
+                all.removed += one.removed.len();
+                all.freed += one.freed;
+                all.refused.extend(one.refused);
+                all.stopped = one.stopped;
+            }
+            Err(why) => all.failed = Some(why),
+        }
+        done += only.len();
+        all.records.push(record);
+    }
+    all
 }
 
 /// Every file the receipts say is in quarantine now, newest first.
@@ -111,12 +198,174 @@ impl App {
         let all = aside(&self.repair_history);
         self.duplicate_repair_status(ui);
         let busy = self.undo_job.is_some() || self.repair_job.is_some() || self.load_job.is_some();
+        self.confirm_removal(ui.ctx());
         if let Some(wanted) = show(ui, &mut self.duplicate_review.quarantine, &all, busy) {
             self.duplicate_review.quarantine.chosen.clear();
             self.put_back(wanted);
         }
         true
     }
+
+    fn confirm_removal(&mut self, context: &egui::Context) {
+        let Some(asked) = self.duplicate_review.quarantine.removing.as_mut() else {
+            return;
+        };
+        let Some(answer) = confirm(context, asked) else {
+            return;
+        };
+        let asked = self.duplicate_review.quarantine.removing.take();
+        let busy = self.repair_job.is_some() || self.undo_job.is_some() || self.load_job.is_some();
+        if let (true, false, Some(asked)) = (answer, busy, asked) {
+            self.duplicate_review.quarantine.chosen.clear();
+            self.start_removal(&asked.files);
+        }
+    }
+
+    fn start_removal(&mut self, files: &[Aside]) {
+        let mut receipts: BTreeMap<&str, BTreeSet<PathBuf>> = BTreeMap::new();
+        for one in files {
+            receipts
+                .entry(&one.receipt)
+                .or_default()
+                .insert(one.now.clone());
+        }
+        let wanted = receipts
+            .into_iter()
+            .filter_map(|(receipt, only)| {
+                let record = self
+                    .repair_history
+                    .iter()
+                    .find(|record| record.transaction.transaction_id == receipt)?;
+                Some((record.clone(), only))
+            })
+            .collect();
+        let id = self.activity.queue(
+            "Removing files from quarantine for good",
+            Route::Section(Section::Duplicates),
+            true,
+        );
+        let cancel = self
+            .activity
+            .jobs
+            .get(&id)
+            .and_then(|job| job.cancel.clone())
+            .unwrap_or_default();
+        self.repair_job = Some(id);
+        self.repair_result = None;
+        self.duplicate_review.bulk.forget_refused();
+        self.send(id, Command::RemoveQuarantined { wanted, cancel });
+    }
+
+    pub(super) fn quarantined_removed(&mut self, id: u64, result: Removed) {
+        self.repair_job = None;
+        for record in result.records {
+            if let Some(known) = self
+                .repair_history
+                .iter_mut()
+                .find(|known| known.transaction.transaction_id == record.transaction.transaction_id)
+            {
+                *known = record;
+            }
+        }
+        self.history_view.built_for = None;
+        let mut message = match result.removed {
+            0 => "Nothing was removed.".to_string(),
+            files => format!(
+                "{} file(s) removed for good. {} of disk space is free again.",
+                count(files as u64),
+                bytes(result.freed)
+            ),
+        };
+        if !result.refused.is_empty() {
+            message.push_str(&format!(
+                " {} file(s) did not pass the check and are still in quarantine.",
+                count(result.refused.len() as u64)
+            ));
+        }
+        if let Some(why) = &result.failed {
+            message.push_str(&format!(" Then it stopped: {why}"));
+        } else if result.stopped {
+            message.push_str(" You stopped it; the rest is still in quarantine.");
+        }
+        self.duplicate_review.bulk.set_refused(result.refused);
+        self.repair_result = Some(message.clone());
+        let settled = match result.failed {
+            Some(_) => Settled::Failed(message.clone()),
+            None if result.stopped => Settled::Stopped,
+            None => Settled::Done,
+        };
+        self.activity.settle(id, message, settled);
+    }
+}
+
+/// `Some(true)` deletes, `Some(false)` closes. Cancel has the focus, and the
+/// person says they understood before the button works.
+fn confirm(context: &egui::Context, asked: &mut Removing) -> Option<bool> {
+    let mut answer = None;
+    let opened = egui::Id::new("v2_quarantine_removal_opened");
+    let modal = egui::Modal::new(egui::Id::new("v2_quarantine_removal"))
+        .backdrop_color(egui::Color32::from_rgba_unmultiplied(5, 10, 22, 188))
+        .show(context, |ui| {
+            ui.set_max_width(760.0);
+            let files = count(asked.files.len() as u64);
+            ui.label(theme::section_title(format!(
+                "Delete {files} file(s) for good?"
+            )));
+            ui.colored_label(
+                theme::warning(ui),
+                "This cannot be undone. EmuWiz keeps no other copy of these files than the one named as kept.",
+            );
+            let height = ui.text_style_height(&egui::TextStyle::Body);
+            egui::ScrollArea::both()
+                .max_height(320.0)
+                .auto_shrink([false, true])
+                .show_rows(ui, height, asked.files.len() * 2, |ui, rows| {
+                    for row in rows {
+                        let one = &asked.files[row / 2];
+                        let (word, colour, path) = if row % 2 == 0 {
+                            ("DELETE", theme::warning(ui), Some(&one.from))
+                        } else {
+                            ("KEPT", theme::blue::OK, one.kept.as_ref())
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(word).strong().color(colour));
+                            let path = path.map_or("not recorded".into(), |path| {
+                                path.display().to_string()
+                            });
+                            ui.add(egui::Label::new(path).extend());
+                        });
+                    }
+                });
+            ui.label("Each file is compared with the kept copy once more just before. If that copy is missing or different, the file stays in quarantine.");
+            ui.checkbox(
+                &mut asked.understood,
+                "I understand that these files are deleted for good",
+            );
+            ui.horizontal(|ui| {
+                let cancel = ui.button("Cancel");
+                if !ui
+                    .ctx()
+                    .data(|data| data.get_temp::<bool>(opened).unwrap_or(false))
+                {
+                    cancel.request_focus();
+                    ui.ctx().data_mut(|data| data.insert_temp(opened, true));
+                }
+                if cancel.clicked() {
+                    answer = Some(false);
+                }
+                let label = format!("Delete {files} file(s) for good");
+                if action_button(ui, label, ActionStyle::Destructive, asked.understood).clicked() {
+                    answer = Some(true);
+                }
+            });
+        });
+    if answer.is_none() && modal.should_close() {
+        answer = Some(false);
+    }
+    if answer.is_some() {
+        context.data_mut(|data| data.remove::<bool>(opened));
+    }
+    answer
 }
 
 /// Draws the list; the files to put back when that was pressed.
@@ -170,6 +419,20 @@ fn show(ui: &mut egui::Ui, state: &mut State, all: &[Aside], busy: bool) -> Opti
         );
         if ui.add_enabled_ui(!busy, |ui| primary(ui, &label)).inner {
             wanted = Some(by_receipt(all, &state.chosen));
+        }
+        if ui
+            .add_enabled(!busy, egui::Button::new("Delete for good…"))
+            .on_hover_text("Shows every file first and asks again")
+            .clicked()
+        {
+            state.removing = Some(Removing {
+                files: all
+                    .iter()
+                    .filter(|one| state.chosen.contains(&one.now))
+                    .cloned()
+                    .collect(),
+                understood: false,
+            });
         }
     });
     if shown.is_empty() {

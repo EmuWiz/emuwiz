@@ -1444,7 +1444,11 @@ fn the_receipts_of_one_selection_are_one_history_row_and_one_undo() {
     assert_eq!(whole.transaction_id, left[0].transaction_id);
     assert_eq!(
         whole.outcome,
-        history_view::Outcome::UndoUnfinished { back: 1, still: 1 }
+        history_view::Outcome::Quarantine {
+            still: 1,
+            back: 1,
+            gone: 0
+        }
     );
     // Read from the receipts, so also after a restart.
     assert!(duplicates_bulk::last_selection(&history).is_some());
@@ -1551,4 +1555,81 @@ fn bios_files_are_kept_whatever_their_copies() {
         let blocked = matches!(group.readiness, GroupQuarantineReadiness::Blocked(_));
         assert_eq!(bios, blocked, "{:?}", group.members[0].path);
     }
+}
+
+#[test]
+fn a_file_removed_for_good_frees_space_and_the_rest_can_still_come_back() {
+    use super::super::{duplicate_undo, duplicates_bulk, history_view, quarantine_page};
+    let mut bench = Bench::new();
+    bench.pair("Alpha", b"first body");
+    bench.pair("Beta", b"second body..");
+    let report = bench.report();
+    let library = bench.library();
+    let sources = [bench.temp.path().to_path_buf()];
+    let none = || Ok(Default::default());
+    let ground = duplicates_bulk::Ground {
+        library: &library,
+        matched: &report.matched,
+        sources: &sources,
+        run: "one",
+        journal_dir: &bench.temp.path().join("journals"),
+        published: &none,
+    };
+    let groups = report
+        .exact_groups
+        .iter()
+        .map(|group| apply_user_choice(group, &group.members[0].path).unwrap())
+        .collect();
+    let (answers, _rx) = std::sync::mpsc::channel();
+    let history = duplicates_bulk::apply(1, groups, &ground, &Default::default(), &answers)
+        .unwrap()
+        .records;
+    let all = quarantine_page::aside(&history);
+    let wanted = vec![(history[0].clone(), [all[0].now.clone()].into())];
+    let gone = quarantine_page::remove(2, wanted, &sources, &Default::default(), &answers);
+    assert!(!all[0].now.exists() && all[1].now.exists());
+    assert!(all[0].kept.as_ref().unwrap().exists());
+
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.repair_history = history;
+    let id = app
+        .activity
+        .queue("Removing", Route::Section(Section::Duplicates), true);
+    app.quarantined_removed(id, gone);
+    assert_eq!(quarantined(&app.repair_history).1, 1);
+    let (freed, files) = quarantine_page::removed_so_far(&app.repair_history);
+    assert!(files == 1 && freed > 0);
+    assert!(
+        app.repair_result
+            .as_ref()
+            .unwrap()
+            .contains("1 file(s) removed for good")
+    );
+    assert_eq!(
+        quarantine_page::aside(&app.repair_history),
+        [all[1].clone()]
+    );
+    let rows = history_view::build_entries(
+        &history_view::HistorySources {
+            quarantine: &app.repair_history,
+            playing_library: &[],
+            organisation: &[],
+            mame: &[],
+            evidence: &[],
+        },
+        None,
+    );
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].outcome.label(),
+        "1 still in quarantine, 1 removed for good"
+    );
+    assert_eq!(rows[0].undo, history_view::UndoStatus::Available);
+
+    let record = app.repair_history.remove(0);
+    let undone = duplicate_undo::undo(record, &Default::default(), 1);
+    assert!(undone.outcome.is_ok(), "{:?}", undone.outcome);
+    assert!(all[1].from.exists() && !all[0].from.exists());
+    assert!(quarantine_page::aside(&[undone.record]).is_empty());
 }

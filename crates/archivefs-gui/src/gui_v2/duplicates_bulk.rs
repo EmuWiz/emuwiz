@@ -457,6 +457,12 @@ impl State {
     pub(super) fn clear(&mut self) {
         self.ticked.clear();
     }
+    pub(super) fn forget_refused(&mut self) {
+        self.refused.clear();
+    }
+    pub(super) fn set_refused(&mut self, refused: Vec<(PathBuf, String)>) {
+        self.refused = refused;
+    }
     pub(super) fn confirming(&self) -> bool {
         self.review.is_some()
     }
@@ -513,7 +519,7 @@ impl App {
         let bulk = &self.duplicate_review.bulk;
         if !bulk.refused.is_empty() {
             ui.collapsing(
-                format!("{} group(s) were left alone: why", bulk.refused.len()),
+                format!("{} were left alone: why", bulk.refused.len()),
                 |ui| {
                     for (path, why) in &bulk.refused {
                         ui.label(format!("{}: {why}", path.display()));

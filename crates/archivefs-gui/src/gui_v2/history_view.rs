@@ -123,6 +123,13 @@ pub(super) enum Outcome {
         back: usize,
         still: usize,
     },
+    /// A move to quarantine of which files were since put back or removed for
+    /// good; counted in files.
+    Quarantine {
+        still: usize,
+        back: usize,
+        gone: usize,
+    },
     /// Interrupted, or an undo that did not finish; recovery state is recorded.
     NeedsAttention,
 }
@@ -148,6 +155,19 @@ impl Outcome {
                     "Undo did not finish ({still} of {} files still to put back)",
                     back + still
                 )
+            }
+            Self::Quarantine { still, back, gone } => {
+                let mut parts = Vec::new();
+                for (files, what) in [
+                    (still, "still in quarantine"),
+                    (back, "put back"),
+                    (gone, "removed for good"),
+                ] {
+                    if files > 0 {
+                        parts.push(format!("{files} {what}"));
+                    }
+                }
+                parts.join(", ")
             }
             Self::NeedsAttention => "Needs attention".into(),
         }
@@ -299,7 +319,27 @@ use archivefs_core::dat::rom_organisation::game_rename::{
     games_back, games_moved, moved_counts, was_moved,
 };
 
+/// `None` while every file is where the move put it.
+fn quarantine_outcome(transaction: &RenameTransaction) -> Option<Outcome> {
+    use archivefs_core::repair::quarantine_removal::removed_for_good;
+    let count = |test: &dyn Fn(&TransactionEntry) -> bool| {
+        transaction.entries.iter().filter(|one| test(one)).count()
+    };
+    let (still, back, gone) = (
+        count(&super::duplicate_undo::needs_restore),
+        count(&|one| one.state == EntryState::RolledBack),
+        count(&|one| removed_for_good(one).is_some()),
+    );
+    (back + gone > 0).then_some(Outcome::Quarantine { still, back, gone })
+}
+
 fn outcome_of(transaction: &RenameTransaction, source: Source) -> Outcome {
+    if source == Source::DuplicateQuarantine
+        && transaction.state == TransactionState::Applied
+        && let Some(outcome) = quarantine_outcome(transaction)
+    {
+        return outcome;
+    }
     match transaction.state {
         TransactionState::Applied | TransactionState::RolledBack
             if source == Source::CanonicalOrganisation
@@ -391,6 +431,19 @@ fn undo_status_of(transaction: &RenameTransaction, source: Source) -> UndoStatus
             "Finalising this replacement was interrupted. Undo is unavailable; finish or cancel it from the MAME rebuild page."
                 .into(),
         ),
+        TransactionState::Applied
+            if source == Source::DuplicateQuarantine
+                && quarantine_outcome(transaction).is_some()
+                && !transaction
+                    .entries
+                    .iter()
+                    .any(super::duplicate_undo::needs_restore) =>
+        {
+            UndoStatus::Unavailable(
+                "Nothing of this move is in quarantine any more. What you had removed for good cannot be put back."
+                    .into(),
+            )
+        }
         TransactionState::Applied if applied_count(transaction) > 0 => {
             // Quarantine undo runs in this page; the others run in the
             // workflow that owns their rollback.
@@ -1221,21 +1274,11 @@ fn one_selection(all: &[&DuplicateRepairRecord]) -> Option<HistoryEntry> {
     } else {
         TransactionState::RolledBack
     };
-    let mut entry = HistoryEntry::from_transaction(
+    Some(HistoryEntry::from_transaction(
         &whole,
         Source::DuplicateQuarantine,
         Some(&shown.journal_dir),
-    );
-    let still = whole
-        .entries
-        .iter()
-        .filter(|one| super::duplicate_undo::needs_restore(one))
-        .count();
-    let back = whole.entries.len() - still;
-    if back > 0 && still > 0 && whole.state == TransactionState::Applied {
-        entry.outcome = Outcome::UndoUnfinished { back, still };
-    }
-    Some(entry)
+    ))
 }
 
 /// What followed each rename (artwork, manuals, game lists, playlists) from

@@ -1,4 +1,5 @@
 //! Duplicate-quarantine Undo presentation. The core remains the sole rollback engine.
+use archivefs_core::repair::quarantine_removal::removed_for_good;
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -17,11 +18,13 @@ pub(super) struct DuplicateUndoResult {
     pub outcome: Result<QuarantineRollbackOutcome, String>,
 }
 
+/// Whether the file is in quarantine, as far as its receipt says.
 pub(super) fn needs_restore(entry: &TransactionEntry) -> bool {
-    matches!(
-        entry.state,
-        EntryState::Applied | EntryState::RollbackFailed | EntryState::RollingBack
-    )
+    removed_for_good(entry).is_none()
+        && matches!(
+            entry.state,
+            EntryState::Applied | EntryState::RollbackFailed | EntryState::RollingBack
+        )
 }
 
 #[cfg(test)]
@@ -237,10 +240,11 @@ impl App {
                 RollbackResult::FullyRolledBack if result.record.transaction.is_fully_rolled_back() => (
                     "The quarantined file was restored safely.".to_string(), activity::Settled::Done,
                 ),
-                RollbackResult::FullyRolledBack if only.as_ref().is_some_and(|only| {
-                    result.record.transaction.entries.iter().all(|entry| {
-                        entry.state == EntryState::RolledBack || !only.contains(&entry.destination_path)
-                    })
+                // Files left in quarantine on purpose, or removed for good.
+                RollbackResult::FullyRolledBack if result.record.transaction.entries.iter().all(|entry| {
+                    entry.state == EntryState::RolledBack
+                        || removed_for_good(entry).is_some()
+                        || only.as_ref().is_some_and(|only| !only.contains(&entry.destination_path))
                 }) => (
                     "The chosen files are back where they were.".to_string(), activity::Settled::Done,
                 ),

@@ -60,6 +60,7 @@ pub mod preflight;
 pub mod proposal;
 pub mod ps1_pbp_export;
 pub mod quarantine;
+pub mod quarantine_removal;
 
 #[cfg(test)]
 mod tests;

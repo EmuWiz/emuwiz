@@ -2397,6 +2397,47 @@ fn persist_waiting(
     persist_by(write_journal_waiting, journal_dir, transaction, fence)
 }
 
+/// A receipt's journal for a change other than an Undo: held against every
+/// other user of it, verified against its seal, and never written over when
+/// somebody else changed it.
+pub(crate) struct VerifiedJournal {
+    journal_dir: std::path::PathBuf,
+    fence: Option<JournalFence>,
+    _live: super::journal::LiveTransactionGuard,
+}
+
+impl VerifiedJournal {
+    /// `transaction` is what the journal on disk says afterwards, with the
+    /// numbers its drives have now.
+    pub(crate) fn open(
+        transaction: &mut RenameTransaction,
+        journal_dir: &Path,
+    ) -> Result<Self, String> {
+        super::writer_gate::protect(journal_dir);
+        super::writer_gate::protect(Path::new(&transaction.source_scan_root));
+        super::writer_gate::check()?;
+        let live = super::journal::mark_transaction_live(journal_dir, &transaction.transaction_id)?;
+        let fence = JournalFence::validate(transaction, journal_dir)?
+            .ok_or_else(|| integrity_lost("the journal is missing"))?;
+        *transaction = serde_json::from_slice(&fence.expected)
+            .map_err(|_| integrity_lost("the journal on disk can no longer be read"))?;
+        let mut journal = Self {
+            journal_dir: journal_dir.to_path_buf(),
+            fence: Some(fence),
+            _live: live,
+        };
+        #[cfg(unix)]
+        if super::drive_number::take_numbers_now(transaction) {
+            journal.save(transaction)?;
+        }
+        Ok(journal)
+    }
+
+    pub(crate) fn save(&mut self, transaction: &mut RenameTransaction) -> Result<(), String> {
+        persist_waiting(&self.journal_dir, transaction, &mut self.fence)
+    }
+}
+
 fn persist_by(
     write: fn(&Path, &mut RenameTransaction) -> Result<(), crate::ArchiveFsError>,
     journal_dir: &Path,

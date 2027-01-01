@@ -304,6 +304,11 @@ pub(super) enum Command {
         only: Option<std::collections::BTreeSet<PathBuf>>,
         cancel: Arc<AtomicBool>,
     },
+    /// Deletes files in quarantine, after the person's own confirmation.
+    RemoveQuarantined {
+        wanted: Vec<(DuplicateRepairRecord, std::collections::BTreeSet<PathBuf>)>,
+        cancel: Arc<AtomicBool>,
+    },
     LoadRepairHistory,
     LooseChecksums {
         files: Vec<PathBuf>,
@@ -516,6 +521,7 @@ impl Command {
             Command::ApplyDuplicateRepair { .. } => "ApplyDuplicateRepair",
             Command::ApplyDuplicateGroups { .. } => "ApplyDuplicateGroups",
             Command::UndoDuplicateRepair { .. } => "UndoDuplicateRepair",
+            Command::RemoveQuarantined { .. } => "RemoveQuarantined",
             Command::LoadRepairHistory => "LoadRepairHistory",
             Command::LooseChecksums { .. } => "LooseChecksums",
             Command::ZipLooseScan { .. } => "ZipLooseScan",
@@ -794,6 +800,7 @@ pub(super) enum Payload {
     DuplicateApplied(Box<DuplicateRepairRecord>),
     DuplicateGroupsApplied(Box<super::duplicates_bulk::Outcome>),
     DuplicateUndone(Box<super::duplicate_undo::DuplicateUndoResult>),
+    QuarantinedRemoved(Box<super::quarantine_page::Removed>),
     RepairHistory {
         duplicates: Vec<DuplicateRepairRecord>,
         playing_libraries: Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
@@ -2070,6 +2077,14 @@ pub(super) fn execute(
         } => Ok(Payload::DuplicateUndone(Box::new(
             super::duplicate_undo::undo_only(*record, only, &cancel, generation),
         ))),
+        Command::RemoveQuarantined { wanted, cancel } => {
+            let sources = archivefs_core::Config::load_default()
+                .map_err(|error| error.to_string())?
+                .source_folders;
+            Ok(Payload::QuarantinedRemoved(Box::new(
+                super::quarantine_page::remove(id, wanted, &sources, &cancel, answers),
+            )))
+        }
         Command::LoadRepairHistory => {
             // Always answers: History must learn the read ended, also when
             // it could not be done, never keep saying it is checking.

@@ -656,7 +656,7 @@ pub(super) struct Space {
     /// Moved to quarantine and not put back: still on the disk.
     pub quarantined: u64,
     pub quarantined_files: usize,
-    /// EmuWiz has no permanent removal, so nothing has been freed.
+    /// Given back by files the player had removed for good.
     pub recovered: u64,
 }
 
@@ -1268,6 +1268,8 @@ impl App {
         };
         let mut space = view.space;
         (space.quarantined, space.quarantined_files) = quarantined(&self.repair_history);
+        let (freed, removed) = super::quarantine_page::removed_so_far(&self.repair_history);
+        space.recovered = freed;
         ui.add_space(theme::SPACE_SM);
         for (title, amount, meaning) in [
             (
@@ -1294,7 +1296,13 @@ impl App {
             (
                 "Storage actually reclaimed",
                 bytes(space.recovered),
-                "EmuWiz has not permanently removed anything.".to_string(),
+                match removed {
+                    0 => "EmuWiz has not permanently removed anything.".to_string(),
+                    _ => format!(
+                        "{} file(s) removed for good, as you confirmed.",
+                        count(removed as u64)
+                    ),
+                },
             ),
         ] {
             ui.horizontal_wrapped(|ui| {

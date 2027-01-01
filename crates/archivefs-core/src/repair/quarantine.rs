@@ -78,6 +78,7 @@ use super::duplicate::{
 };
 use super::plan::detect_plan_conflicts;
 use super::proposal::{RepairAction, RepairProposal, RepairProposalId, SafetyState};
+use super::quarantine_removal::removed_for_good;
 
 /// The quarantine directory's name directly beneath a trusted scan root.
 pub const QUARANTINE_DIRECTORY_NAME: &str = ".emuwiz-quarantine";
@@ -1165,11 +1166,28 @@ pub fn rollback_quarantine_entries(
     let keep = transaction
         .entries
         .iter()
-        .map(|entry| &entry.destination_path)
-        .filter(|path| only.is_some_and(|only| !only.contains(*path)))
-        .cloned()
+        .filter(|entry| {
+            only.is_some_and(|only| !only.contains(&entry.destination_path))
+                || removed_for_good(entry).is_some()
+        })
+        .map(|entry| entry.destination_path.clone())
         .collect();
     let rollback = rollback_transaction_keeping(transaction, journal_dir, cancel, &keep)?;
+    let (directories_removed, directories_remaining) =
+        remove_empty_directories(transaction, trusted_root);
+    Ok(QuarantineRollbackOutcome {
+        rollback,
+        directories_removed,
+        directories_remaining,
+    })
+}
+
+/// Removes the quarantine folders this receipt created that are empty now:
+/// (removed, remaining).
+pub(super) fn remove_empty_directories(
+    transaction: &RenameTransaction,
+    trusted_root: &Path,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let quarantine_root = trusted_root.join(QUARANTINE_DIRECTORY_NAME);
 
     let mut directories_removed = Vec::new();
@@ -1198,11 +1216,7 @@ pub fn rollback_quarantine_entries(
             _ => {}
         }
     }
-    Ok(QuarantineRollbackOutcome {
-        rollback,
-        directories_removed,
-        directories_remaining,
-    })
+    (directories_removed, directories_remaining)
 }
 
 /// A directory EmuWiz may remove on rollback: the quarantine root itself, or
