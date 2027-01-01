@@ -377,6 +377,13 @@ fn progress_and_result(
         ui.label(
             egui::RichText::new(format!("Checked {done} of {total} games")).size(page_kit::BODY),
         );
+        if let Some(words) = state.slow_game_words() {
+            ui.label(
+                egui::RichText::new(words)
+                    .size(page_kit::SMALL)
+                    .color(blue::SECONDARY_TEXT),
+            );
+        }
         if page_kit::secondary_button(ui, "Cancel the preview").clicked() {
             state.cancel_preview();
         }

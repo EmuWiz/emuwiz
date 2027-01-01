@@ -401,6 +401,10 @@ pub struct PreviewControl {
     /// Each game's [`crate::Database::dat_evidence_mark`], read just before its
     /// row was made: a later look tells from it whether the row is out of date.
     pub marks: std::sync::Mutex<HashMap<std::path::PathBuf, u64>>,
+    /// While a preview runs: the game being looked at and since when, so the
+    /// page can say which game it is on when one takes long (the count alone
+    /// stands still then and looks like a freeze).
+    pub in_hand: std::sync::Mutex<Option<(std::path::PathBuf, std::time::Instant)>>,
 }
 
 /// Where an Apply is, for every place that shows it (the Rename page, the
@@ -423,6 +427,17 @@ pub struct RenameProgress {
 }
 
 impl PreviewControl {
+    /// The game a preview has been on for at least `long`, and for how long.
+    pub fn long_in_hand(
+        &self,
+        long: std::time::Duration,
+    ) -> Option<(std::path::PathBuf, std::time::Duration)> {
+        let in_hand = self.in_hand.lock().ok()?;
+        let (path, since) = in_hand.as_ref()?;
+        let waited = since.elapsed();
+        (waited >= long).then(|| (path.clone(), waited))
+    }
+
     /// Says which games are being renamed now; none when that part is over.
     pub fn set_at_work(&self, games: &[std::path::PathBuf]) {
         if let Ok(mut now) = self.at_work.lock() {
@@ -1290,6 +1305,9 @@ fn preview_by_rule_streaming_inner(
                 break;
             }
             control.done.store(index, Ordering::Relaxed);
+            if let Ok(mut in_hand) = control.in_hand.lock() {
+                *in_hand = Some((game.path.clone(), std::time::Instant::now()));
+            }
         }
         let mut clock = GameClock::start();
         if wanted.is_some_and(|wanted| !wanted.contains(&game.path)) {
@@ -1521,6 +1539,11 @@ fn preview_by_rule_streaming_inner(
     }
     if !rows.is_empty() {
         sink(rows);
+    }
+    if let Some(control) = control
+        && let Ok(mut in_hand) = control.in_hand.lock()
+    {
+        *in_hand = None;
     }
     slowest.report(games.len());
 }

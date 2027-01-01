@@ -1972,6 +1972,16 @@ impl RuleState {
         })
     }
 
+    /// While a preview has been on one game for two seconds or more: what to
+    /// say, so a count that stands still is never silent (owner 2027-01-01).
+    pub fn slow_game_words(&self) -> Option<String> {
+        let (path, waited) = self
+            .control
+            .as_ref()?
+            .long_in_hand(std::time::Duration::from_secs(2))?;
+        Some(slow_game_words(&path, waited))
+    }
+
     /// Reads the file of a catalogue name that needs a recheck again, on a
     /// worker; a match makes the name applicable and previews again.
     pub fn start_recheck(&mut self, path: std::path::PathBuf, candidate: CandidateName) {
@@ -2874,6 +2884,19 @@ pub(super) fn needs_no_catalogue_check(row: &RuleRow) -> bool {
         || row.preview.as_ref().err().is_some_and(|why| {
             why == ARCADE_SET_NAMED_ROW || why.starts_with(ARCADE_KEEPS_ITS_NAME_ROW)
         })
+}
+
+fn slow_game_words(path: &std::path::Path, waited: std::time::Duration) -> String {
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    format!(
+        "Still on \u{201c}{name}\u{201d} ({} s): reading the library and the drive. If another \
+         job is saving to the library, this waits for it to finish. Nothing is stuck and \
+         nothing is changed.",
+        waited.as_secs()
+    )
 }
 
 /// An arcade set whose file name is fixed by the set (owner 2027-01-01: such

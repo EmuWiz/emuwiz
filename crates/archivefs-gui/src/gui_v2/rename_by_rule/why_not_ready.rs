@@ -445,6 +445,15 @@ mod tests {
             )
             .is_empty()
         );
+        assert_eq!(
+            super::super::slow_game_words(
+                std::path::Path::new("/g/Pitfall.a26"),
+                std::time::Duration::from_secs(7)
+            )
+            .split(':')
+            .next(),
+            Some("Still on \u{201c}Pitfall.a26\u{201d} (7 s)")
+        );
         assert_eq!(super::super::arcade_sets_words(0, 0), None);
         let words = super::super::arcade_sets_words(28_904, 0).expect("words");
         assert!(words.starts_with("These 28904 arcade sets keep their file names"));
