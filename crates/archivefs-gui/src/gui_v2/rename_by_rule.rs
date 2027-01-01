@@ -3166,6 +3166,7 @@ mod by_system;
 mod catalogue_route;
 mod check_games;
 mod frame_memo;
+mod name_choice;
 pub(in crate::gui_v2) mod other_system;
 mod permissions;
 mod refresh;
@@ -4435,7 +4436,7 @@ mod tests {
         assert!(games.iter().all(|g| g.path.exists()), "nothing renamed");
     }
 
-    fn synthetic_row(n: usize, candidates: Vec<CandidateName>) -> RuleRow {
+    pub(super) fn synthetic_row(n: usize, candidates: Vec<CandidateName>) -> RuleRow {
         RuleRow {
             source: std::path::PathBuf::from(format!("/library/game {n}.nes")),
             title: format!("game {n}"),

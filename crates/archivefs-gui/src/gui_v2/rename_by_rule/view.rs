@@ -1829,11 +1829,42 @@ fn row(
                     // One offer per line: a long catalogue name wraps inside its
                     // button instead of widening the page past the window (the
                     // Rename button and the status column were cut off).
-                    ui.vertical(|ui| {
-                        for candidate in &row.candidates {
-                            offer(ui, row, candidate, asks);
+                    let later_id = egui::Id::new(("rename-decide-later", &row.source));
+                    let later = ui
+                        .ctx()
+                        .data(|data| data.get_temp::<bool>(later_id))
+                        .unwrap_or(false);
+                    if needs_review(row) && super::name_choice::applies(row) {
+                        // Names its catalogues disagree about: side by side,
+                        // with the three answers (owner 2027-01-01).
+                        if later {
+                            if ui.button("Choose a name now").clicked() {
+                                ui.ctx().data_mut(|data| data.insert_temp(later_id, false));
+                            }
+                        } else {
+                            match super::name_choice::show(ui, row) {
+                                Some(super::name_choice::Answer::Use(candidate)) => {
+                                    asks.chosen = Some((
+                                        row.source.clone(),
+                                        NameSource::Candidate(*candidate),
+                                    ));
+                                }
+                                Some(super::name_choice::Answer::KeepCurrent) => {
+                                    asks.include = Some((row.source.clone(), false));
+                                }
+                                Some(super::name_choice::Answer::Later) => {
+                                    ui.ctx().data_mut(|data| data.insert_temp(later_id, true));
+                                }
+                                None => {}
+                            }
                         }
-                    });
+                    } else {
+                        ui.vertical(|ui| {
+                            for candidate in &row.candidates {
+                                offer(ui, row, candidate, asks);
+                            }
+                        });
+                    }
                 }
                 if needs_review(row)
                     && let Some(ask) =
