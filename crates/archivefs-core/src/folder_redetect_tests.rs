@@ -509,22 +509,20 @@ fn a_name_that_cannot_be_kept_is_left_out_and_not_silently_dropped() {
     assert!(can_keep_a_rule_for(Path::new("/games/amiga")));
 }
 
-/// A system folder moved to another drive with a link left in its place:
-/// the link cannot carry a confirmed folder (that is tied to the folder's own
-/// identity), so it is left out and named, and the other folders are still
-/// confirmed. Before, it failed the whole step for every folder.
+/// A system folder moved to another drive with a link left in its place is
+/// confirmed by its name like any other, and stays confirmed.
 #[cfg(unix)]
 #[test]
-fn a_linked_system_folder_is_left_out_and_the_others_are_still_confirmed() {
+fn a_linked_system_folder_is_confirmed_like_the_others() {
     let mut lib = Lib::new();
     let elsewhere = lib.root.parent().unwrap().join("fast/c64");
     std::fs::create_dir_all(&elsewhere).unwrap();
     std::os::unix::fs::symlink(&elsewhere, lib.root.join("c64")).unwrap();
     lib.game("c64/Pac.d64", Some(("Commodore 64", "folder_alias")));
     lib.game("amiga/Ants.adf", Some(("Amiga", "folder_alias")));
-    let done = auto(&mut lib).expect("the plain folder is still confirmed");
-    assert_eq!((done.folders, done.games), (1, 1));
-    assert_eq!(done.left_out, vec![lib.root.join("c64")]);
+    let done = auto(&mut lib).expect("both folders are confirmed");
+    assert_eq!((done.folders, done.games), (2, 2));
+    assert!(done.left_out.is_empty());
     assert_eq!(
         lib.system_of("amiga/Ants.adf"),
         Some((
@@ -532,8 +530,14 @@ fn a_linked_system_folder_is_left_out_and_the_others_are_still_confirmed() {
             crate::database::FOLDER_NAME_AUTO_SOURCE.into()
         ))
     );
-    // The linked folder's game keeps the system its folder's name gave it.
-    assert_eq!(lib.system_of("c64/Pac.d64"), folder_alias("Commodore 64"));
+    assert_eq!(
+        lib.system_of("c64/Pac.d64"),
+        Some((
+            "Commodore 64".into(),
+            crate::database::FOLDER_NAME_AUTO_SOURCE.into()
+        ))
+    );
+    assert!(auto(&mut lib).is_none(), "settled: not asked or done again");
 }
 
 #[test]
