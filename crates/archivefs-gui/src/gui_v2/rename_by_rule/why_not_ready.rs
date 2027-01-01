@@ -424,6 +424,13 @@ mod tests {
             NotReady::CheckedNoMatch.label(),
             "Checked, no catalogue match"
         );
+        // A game on read-only storage cannot be renamed here: never a decision.
+        let mut read_only = row("/g/ro.nes");
+        read_only.preview = Err(super::super::titles::READ_ONLY_SOURCE.into());
+        assert_eq!(
+            not_ready(&state, &read_only),
+            Some(NotReady::CannotRenameHere)
+        );
     }
 
     #[test]

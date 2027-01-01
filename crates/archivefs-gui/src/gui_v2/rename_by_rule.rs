@@ -2781,17 +2781,17 @@ pub(super) fn row_group(
     row: &RuleRow,
 ) -> archivefs_core::dat::rom_organisation::name_sources::RenameGroup {
     use archivefs_core::dat::rom_organisation::name_sources::RenameGroup;
-    let group = row.group();
-    if group == RenameGroup::TitleOnly
-        && row
-            .preview
-            .as_ref()
-            .err()
-            .is_some_and(|why| why == titles::READ_ONLY_SOURCE)
+    // The core does not know the page's read-only reason, so it is read
+    // here first: such a game is never a decision.
+    if row
+        .preview
+        .as_ref()
+        .err()
+        .is_some_and(|why| why == titles::READ_ONLY_SOURCE)
     {
         RenameGroup::CannotRenameHere
     } else {
-        group
+        row.group()
     }
 }
 
