@@ -404,15 +404,7 @@ fn load_with(root: &Path, library: Option<&Path>) -> Loaded {
     let held = held_snapshots(store.as_ref());
     let sessions = read_recorded_sessions(root, SESSIONS_COUNTED);
     // A copy in quarantine is shown as the identical copy that stayed.
-    let stands_for = library
-        .and_then(|library| {
-            use archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir;
-            let journals = default_rename_transaction_dir().ok()?;
-            Some(archivefs_core::repair::quarantine_handover::stands_for(
-                &journals, library,
-            ))
-        })
-        .unwrap_or_default();
+    let stands_for = super::duplicate_undo::shown_with_the_copy_that_stayed(library);
     let shown_as = |id: i64| archivefs_core::repair::quarantine_handover::shown_as(&stands_for, id);
     let shown = PlayHistory::at(root)
         .title_visibility()

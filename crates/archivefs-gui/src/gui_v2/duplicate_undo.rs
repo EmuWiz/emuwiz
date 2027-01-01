@@ -161,6 +161,19 @@ pub(super) fn note_handover(journal_dir: &std::path::Path, transaction: &RenameT
     }
 }
 
+/// Library record of each copy in quarantine, to the record it is shown as.
+pub(super) fn shown_with_the_copy_that_stayed(
+    library: Option<&Path>,
+) -> std::collections::HashMap<i64, i64> {
+    use archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir;
+    match (library, default_rename_transaction_dir()) {
+        (Some(library), Ok(journals)) => {
+            archivefs_core::repair::quarantine_handover::stands_for(&journals, library)
+        }
+        _ => Default::default(),
+    }
+}
+
 /// Brings favourites, collections and details in line with a quarantine
 /// receipt, after a move or an Undo. Never fails either: what is cut short is
 /// finished at the next start.
