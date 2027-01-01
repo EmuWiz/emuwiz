@@ -2981,6 +2981,24 @@ impl NativeWorkflows {
                 // cheats. Never after "Play without cheats"; a refusal says
                 // why and the plain Play stays.
                 let mut not_used = None;
+                // "Play without cheats" while RetroArch's own settings switch
+                // them on at every start: said, never passed over in silence.
+                if plain
+                    && let launch_readiness_page::TypedLaunchRequest::RetroArch(r, _) = &*request
+                    && self.installed.as_ref().is_some_and(|entry| {
+                        entry.content == r.selected_content_path
+                            && entry.state.as_ref().is_some_and(|state| {
+                                !state.on.is_empty()
+                                    && state.play
+                                        == launch_readiness_page::installed_cheats::PlayUse::ByItself
+                            })
+                    })
+                {
+                    not_used = Some((
+                        r.clone(),
+                        launch_readiness_page::installed_cheats::MAY_START_ANYWAY.into(),
+                    ));
+                }
                 if !plain
                     && let launch_readiness_page::TypedLaunchRequest::RetroArch(r, None) = &*request
                     && let Some(found) =

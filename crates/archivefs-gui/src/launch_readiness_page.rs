@@ -4875,7 +4875,20 @@ impl RetroArchLaunchState {
                 }
             }
         }
+        let started = matches!(
+            self.tracked.as_ref().map(|(_, stage)| stage),
+            Some(
+                RetroArchLaunchStage::RunningCheats { .. }
+                    | RetroArchLaunchStage::ExitedCheats { .. }
+            )
+        );
         match left_out {
+            // "Started with …" only once RetroArch really did.
+            CheatsLeftOut::Known(note)
+                if !started && note.starts_with(installed_cheats::STARTED_WITH) =>
+            {
+                None
+            }
             CheatsLeftOut::Known(note) => Some(note.clone()),
             CheatsLeftOut::Waiting(_) => None,
         }
