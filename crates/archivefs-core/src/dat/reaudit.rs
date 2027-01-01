@@ -1546,7 +1546,7 @@ fn relink_by_matched_entry(
             continue;
         };
         for result in results {
-            let only = still_the_only_entry(entries, &result.entry);
+            let only = still_the_only_entry(entries, result);
             if only {
                 moves.push((result.id, result.archive_id, list));
             }
@@ -1567,7 +1567,7 @@ fn relink_by_matched_entry(
 /// Per (size, algorithm, value): every (game, file) a list gives it.
 type Dumps = HashMap<(u64, String, String), BTreeSet<(String, String)>>;
 
-fn dumps_of(parsed: &super::parser::ParsedDat) -> Dumps {
+fn dumps_of(parsed: &super::model::ParsedDat) -> Dumps {
     let mut entries: Dumps = HashMap::new();
     for game in &parsed.games {
         for rom in &game.roms {
@@ -1593,7 +1593,8 @@ fn dumps_of(parsed: &super::parser::ParsedDat) -> Dumps {
 /// Whether `entries` still gives the dump of `entry` exactly the entry the
 /// result matched, and no other: a second game with the same dump would make
 /// a new check say "several matches", never one.
-fn still_the_only_entry(entries: &Dumps, entry: &crate::database::ListedEntry) -> bool {
+fn still_the_only_entry(entries: &Dumps, result: &crate::database::GoneResult) -> bool {
+    let entry = &result.entry;
     let key = (
         entry.size,
         algorithm_key(&entry.algorithm),
@@ -1649,7 +1650,7 @@ fn keep_results_of_updated_lists(
             // Still the same list: its own name and kind, as the result saw it.
             if parsed.source.name.as_deref() == Some(result.list.as_str())
                 && its_ecosystem.as_deref() == Some(result.ecosystem.as_str())
-                && still_the_only_entry(&entries, &result.entry)
+                && still_the_only_entry(&entries, result)
             {
                 keeps.push((result.id, list, revision.clone()));
             }
