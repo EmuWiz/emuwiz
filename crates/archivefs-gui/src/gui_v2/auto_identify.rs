@@ -1778,17 +1778,29 @@ fn carry_results_over(
     reported: &AtomicBool,
 ) {
     let started = Instant::now();
+    let configured = archivefs_core::dat::configured_catalogues::configured_catalogues(inputs);
+    // Once per set of installed lists (r13): the start and the first count
+    // both come here, and with the same lists the second finds nothing to
+    // move (results EmuWiz saves are always under an installed list's id).
+    // A list installed, removed or replaced while EmuWiz runs changes the
+    // key, so its results are still carried over at the next count.
+    let key = lists_key(database, &configured);
+    if CARRIED_FOR.lock().is_ok_and(|done| *done == Some(key)) {
+        log::info!("saved results: already carried over for these lists in this session");
+        reported.store(true, Ordering::Relaxed);
+        return;
+    }
     // Two starters (this step and a count) may meet: the one that finds the
     // library held by the other's transaction asks again after it has ended,
     // and says nothing is carried over only once it really was or could not be.
     let mut tries = 0;
     loop {
         tries += 1;
-        match archivefs_core::dat::reaudit::relink_saved_results(
-            database,
-            &archivefs_core::dat::configured_catalogues::configured_catalogues(inputs),
-        ) {
+        match archivefs_core::dat::reaudit::relink_saved_results(database, &configured) {
             Ok(report) => {
+                if let Ok(mut done) = CARRIED_FOR.lock() {
+                    *done = Some(key);
+                }
                 if report.relinked > 0 || report.left() > 0 {
                     log::info!(
                         "saved results across a list update: {} ({:.1} s)",
@@ -1813,6 +1825,86 @@ fn carry_results_over(
         }
     }
     reported.store(true, Ordering::Relaxed);
+}
+
+/// The installed lists (and the library) the saved results were last carried
+/// over for in this session.
+static CARRIED_FOR: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
+
+/// A key for the library and its installed lists: the library file itself
+/// (a library restored from a backup is another file) and each list's id,
+/// content digest and place. Any list installed, removed or replaced changes
+/// it; the library's own writes do not.
+fn lists_key(
+    database: &std::path::Path,
+    configured: &std::collections::HashMap<
+        String,
+        archivefs_core::dat::configured_catalogues::ConfiguredCatalogue,
+    >,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut lists: Vec<_> = configured
+        .values()
+        .map(|list| (&list.source_id, &list.sha256, &list.revision, &list.path))
+        .collect();
+    lists.sort();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    database.hash(&mut hasher);
+    std::fs::metadata(database)
+        .ok()
+        .map(|m| {
+            use std::os::unix::fs::MetadataExt;
+            (m.dev(), m.ino())
+        })
+        .hash(&mut hasher);
+    lists.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[cfg(test)]
+mod carry_over_once_tests {
+    use super::lists_key;
+    use archivefs_core::dat::configured_catalogues::ConfiguredCatalogue;
+
+    fn list(id: &str, sha: &str) -> (String, ConfiguredCatalogue) {
+        (
+            id.to_string(),
+            ConfiguredCatalogue {
+                reference: archivefs_core::dat::catalogue_selection::CatalogueRef::local(id),
+                source_id: id.to_string(),
+                display_name: id.to_string(),
+                path: std::path::PathBuf::from(format!("/lists/{id}.dat")),
+                kind: archivefs_core::dat::sources::DatSourceKind::File,
+                sha256: Some(sha.to_string()),
+                revision: None,
+                needs_system: false,
+                naming: Default::default(),
+            },
+        )
+    }
+
+    /// r13: the same lists give the same key, so the second caller at a
+    /// start does not carry over again; a list replaced, added or removed
+    /// gives another key, so its results are still carried over.
+    #[test]
+    fn the_key_changes_only_when_the_installed_lists_do() {
+        let db = std::path::Path::new("/nonexistent/library.sqlite3");
+        let one: std::collections::HashMap<_, _> = [list("gb", "aa"), list("gba", "bb")].into();
+        let same: std::collections::HashMap<_, _> = [list("gba", "bb"), list("gb", "aa")].into();
+        let replaced: std::collections::HashMap<_, _> =
+            [list("gb", "cc"), list("gba", "bb")].into();
+        let added: std::collections::HashMap<_, _> =
+            [list("gb", "aa"), list("gba", "bb"), list("snes", "dd")].into();
+        let removed: std::collections::HashMap<_, _> = [list("gb", "aa")].into();
+        assert_eq!(lists_key(db, &one), lists_key(db, &same));
+        for other in [&replaced, &added, &removed] {
+            assert_ne!(lists_key(db, &one), lists_key(db, other));
+        }
+        assert_ne!(
+            lists_key(db, &one),
+            lists_key(std::path::Path::new("/elsewhere/library.sqlite3"), &one)
+        );
+    }
 }
 
 fn library_state_now() -> Option<u64> {
@@ -2212,6 +2304,8 @@ impl super::App {
                 // costs one index read). Never skipped because the start
                 // reported: that flag is also set by every finished count, so
                 // a later update's results would stay under the old list ids.
+                // Skipped only when the start already did it for the very
+                // same installed lists (see `lists_key`).
                 carry_results_over(
                     &database,
                     snapshot.inputs(),
