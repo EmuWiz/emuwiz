@@ -1017,6 +1017,42 @@ fn job_state_text(state: &str) -> &'static str {
     }
 }
 
+/// The chip for where a job stands, in the person's words.
+fn end_words(rec: &archivefs_core::research_job::JobRecord) -> (&'static str, Chip) {
+    use archivefs_core::research_job::Outcome;
+    match rec.end_state() {
+        Some(Outcome::PausedForGame) => ("Paused while a game is being played", Chip::Neutral),
+        Some(Outcome::BudgetUsed) => ("Budget used, nothing verified", Chip::Neutral),
+        Some(Outcome::NothingFound) => ("Finished: nothing found", Chip::Neutral),
+        Some(Outcome::Failed) => ("Did not finish: something went wrong", Chip::Attention),
+        Some(Outcome::FoundVerified) => ("Found and verified", Chip::Good),
+        None => (job_state_text(&rec.state), Chip::Neutral),
+    }
+}
+
+/// One plain sentence under the chip: what happened and what to do next. A failure names its cause; the other ends say
+/// plainly that they are not failures.
+fn end_explanation(rec: &archivefs_core::research_job::JobRecord) -> Option<String> {
+    use archivefs_core::research_job::Outcome;
+    Some(match rec.end_state()? {
+        Outcome::PausedForGame => "Research stepped aside so your game runs smoothly. It carries on by itself afterwards.".into(),
+        Outcome::BudgetUsed => "It used all the time you allowed without proving anything. This is not a fault; you can try again with more time.".into(),
+        Outcome::NothingFound => "It looked everywhere it planned to and found nothing for this goal. This is not a fault.".into(),
+        Outcome::Failed => {
+            let kind = match rec.failure_kind.as_deref() {
+                Some("model") => "The AI model",
+                Some("emulator") => "The emulator",
+                Some("game_file") => "The game file",
+                Some("storage") => "The storage",
+                _ => "Something",
+            };
+            let cause = if rec.reason.is_empty() { "did not work" } else { rec.reason.as_str() };
+            format!("{kind} failed: {cause}. What it had already tried is kept.")
+        }
+        Outcome::FoundVerified => "A result was found and checked in the emulator. Look at the evidence, then add it to your cheats if you want it.".into(),
+    })
+}
+
 impl App {
     /// "Your investigations": every recorded investigation of this system, kept permanently. One that did not finish can be
     /// continued: it keeps its findings. A finished one, or one that used its whole budget, is shown, never started again.
@@ -1093,16 +1129,33 @@ impl App {
                         ui.label(egui::RichText::new(&game).size(kit::H3).strong());
                         wrapped(ui, objective.describe(), kit::BODY);
                         ui.horizontal_wrapped(|ui| {
-                            let tone = match rec.state.as_str() {
-                                "done" => Chip::Good,
-                                "failed" => Chip::Attention,
-                                _ => Chip::Neutral,
-                            };
-                            kit::status_chip(ui, job_state_text(&rec.state), tone);
-                            if !rec.reason.is_empty() {
-                                wrapped(ui, &rec.reason, kit::SMALL);
-                            }
+                            let (words, tone) = end_words(rec);
+                            kit::status_chip(ui, words, tone);
                         });
+                        if let Some(line) = end_explanation(rec) {
+                            wrapped(ui, line, kit::BODY);
+                        }
+                        if let Some(p) = rec
+                            .progress
+                            .as_ref()
+                            .filter(|_| !rec.is_finished() && rec.end_state().is_none())
+                        {
+                            if !p.step.is_empty() {
+                                wrapped(ui, &p.step, kit::BODY);
+                            }
+                            let left = p
+                                .candidates_left
+                                .map(|n| format!(", {n} left to try"))
+                                .unwrap_or_default();
+                            wrapped(
+                                ui,
+                                format!(
+                                    "{:.0} of {:.0} minutes used{left}",
+                                    p.minutes_used, p.minutes_budget
+                                ),
+                                kit::SMALL,
+                            );
+                        }
                         for f in &rec.findings {
                             ui.horizontal_wrapped(|ui| {
                                 if f.proof == "verified" {
@@ -1127,7 +1180,14 @@ impl App {
                                 && q.game.is_some()
                                 && (q.mode == "documented" || !q.profiles.is_empty());
                             if ui
-                                .add_enabled(can, egui::Button::new("Continue this investigation"))
+                                .add_enabled(
+                                    can,
+                                    egui::Button::new(if rec.end_state().is_some() {
+                                        "Try again"
+                                    } else {
+                                        "Continue this investigation"
+                                    }),
+                                )
                                 .clicked()
                             {
                                 go = Some(archivefs_core::rosetta_bridge::JobRequest {
