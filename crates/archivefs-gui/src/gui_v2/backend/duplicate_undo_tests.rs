@@ -16,6 +16,8 @@ struct Fixture {
 
 impl Fixture {
     fn new(copies: usize) -> Self {
+        // Undo opens the library, so the test needs its own first.
+        archivefs_core::test_environment::isolate_test_data();
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("library");
         fs::create_dir(&root).unwrap();
