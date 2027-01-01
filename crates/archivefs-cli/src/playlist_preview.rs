@@ -8,6 +8,12 @@ use archivefs_core::playlist_repair::{
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+fn now_unix() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |age| age.as_secs())
+}
+
 fn lists_in(dir: &Path, found: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -185,7 +191,7 @@ pub fn apply(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
         )
         .into());
     }
-    let stamp = archivefs_core::dat::sources::now_unix();
+    let stamp = now_unix();
     let operation = args.operation.unwrap_or_else(|| format!("pr-{stamp}"));
     std::fs::create_dir_all(&record)?;
     let running = archivefs_core::retroarch_playlist_relink::retroarch_is_running();
@@ -215,12 +221,7 @@ pub fn undo(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
         return Err("playlist-repair-undo needs --record <folder> and --operation <id>. Nothing was changed.".into());
     };
     let running = archivefs_core::retroarch_playlist_relink::retroarch_is_running();
-    let done = writer::undo(
-        &record,
-        &operation,
-        running,
-        archivefs_core::dat::sources::now_unix(),
-    )?;
+    let done = writer::undo(&record, &operation, running, now_unix())?;
     let mut out = format!(
         "Playlist repair {operation} taken back: {} lists put back byte for byte, {} by path (they had been written to since).\n",
         done.restored.len(),
