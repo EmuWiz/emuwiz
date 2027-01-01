@@ -19,7 +19,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use md5::Md5;
 use sha1::Sha1;
-use sha1::digest::Digest as _;
 use sha2::{Digest as _, Sha256};
 
 use crate::chd_redump::{ChdRedumpError, verify_open_chd_with};
