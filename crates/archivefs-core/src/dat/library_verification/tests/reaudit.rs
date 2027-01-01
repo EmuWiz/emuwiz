@@ -2538,6 +2538,187 @@ mod first_matching {
         assert!(g.first_plan().retry.is_empty());
     }
 
+    /// A PlayStation package is matched with the lists of packages of every
+    /// PlayStation: the list gives its title, its folder keeps the system.
+    mod playstation_packages {
+        use super::*;
+
+        const PS3_LIST: &str = "Sony - PlayStation 3 (PSN) (Content)";
+        const PSP_LIST: &str = "Sony - PlayStation Portable (PSN) (Encrypted)";
+
+        /// A registered list: its name, its system and its (title, kind of
+        /// file, content) entries.
+        type List<'a> = (&'a str, Option<&'a str>, &'a [(&'a str, &'a str, &'a [u8])]);
+
+        fn registry(f: &Fixture, lists: &[List<'_>]) -> DatSourceRegistry {
+            let mut registry = DatSourceRegistry::default();
+            for (index, (name, system, games)) in lists.iter().enumerate() {
+                let mut xml = format!(
+                    "<datafile><header><name>{name}</name><description>{name}</description><version>1</version><author>No-Intro</author><homepage>No-Intro</homepage><url>https://www.no-intro.org</url></header>"
+                );
+                for (title, kind, content) in *games {
+                    let sha1: String = Sha1::digest(content)
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    xml.push_str(&format!(
+                        "<game name=\"{title}\"><rom name=\"{title}.{kind}\" size=\"{}\" sha1=\"{sha1}\"/></game>",
+                        content.len()
+                    ));
+                }
+                xml.push_str("</datafile>");
+                let path = f.dir.path().join(format!("list-{index}.dat"));
+                std::fs::write(&path, xml).unwrap();
+                let mut entry = DatSourceEntry::new(
+                    format!("list-{index}"),
+                    format!("No-Intro: {name}"),
+                    path,
+                    DatSourceKind::File,
+                );
+                if let Some(system) = system {
+                    entry.set_platform_by_person(Some((*system).into()));
+                }
+                validated(&mut entry);
+                registry.add(entry).unwrap();
+            }
+            registry
+        }
+
+        fn check(f: &Fixture, registry: &DatSourceRegistry) -> FirstMatchPlan {
+            f.sized();
+            let inputs = inputs_for(registry, f);
+            let plan = plan_with(&f.db, inputs);
+            run_with(
+                &f.db,
+                inputs,
+                &plan.plan,
+                10,
+                &AtomicBool::new(false),
+                &|_| {},
+            );
+            plan
+        }
+
+        /// (game, list, state, title) of every saved result.
+        fn results(f: &Fixture) -> Vec<(i64, String, String, String)> {
+            let conn = rusqlite::Connection::open(&f.db).unwrap();
+            conn.prepare("SELECT archive_id, dat_source_id, verification_state, facts_json FROM library_dat_identities ORDER BY archive_id, dat_source_id")
+                .unwrap()
+                .query_map([], |r| {
+                    let facts: serde_json::Value =
+                        serde_json::from_slice(&r.get::<_, Vec<u8>>(3)?).unwrap();
+                    let title = &facts["canonical"]["canonical_dat_name"];
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        title.as_str().unwrap_or_default().to_string(),
+                    ))
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        }
+
+        fn not_listed(f: &Fixture) -> Vec<(i64, i64)> {
+            let conn = rusqlite::Connection::open(&f.db).unwrap();
+            conn.prepare("SELECT archive_id, catalogue_count FROM dat_catalogue_set_no_matches ORDER BY archive_id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        }
+
+        #[test]
+        fn a_package_takes_its_title_from_another_playstations_list_and_keeps_its_system() {
+            let f = Fixture::new();
+            let (classic, disc, own) = (b"a PSP package", b"a PSP disc", b"a PS3 package");
+            let lists = registry(
+                &f,
+                &[
+                    (
+                        PS3_LIST,
+                        Some("PS3"),
+                        &[
+                            ("Own Title (Europe)", "pkg", own),
+                            ("Some Disc (Europe)", "iso", b"never here"),
+                        ],
+                    ),
+                    (
+                        PSP_LIST,
+                        Some("PSP"),
+                        &[
+                            ("Fighter, The (Europe)", "pkg", classic),
+                            ("Other Name (Europe)", "pkg", own),
+                            ("Portable Disc (Europe)", "iso", disc),
+                        ],
+                    ),
+                ],
+            );
+            f.add(1, "EP0000-NPEH00000.pkg", Some(classic), Some("PS3"));
+            f.add(2, "Portable Disc.iso", Some(disc), Some("PS3"));
+            f.add(3, "unlisted.pkg", Some(b"in no list"), Some("PS3"));
+            f.add(4, "own.pkg", Some(own), Some("PS3"));
+            check(&f, &lists);
+
+            let named = |id, list: &str, title: &str| {
+                (
+                    id,
+                    list.to_string(),
+                    "verified_single_match".to_string(),
+                    title.to_string(),
+                )
+            };
+            assert_eq!(
+                results(&f),
+                [
+                    named(1, "list-1", "Fighter, The (Europe)"),
+                    // The system's own list decides where it names the game.
+                    named(4, "list-0", "Own Title (Europe)"),
+                ]
+            );
+            // Only a package is looked up in another system's list; what no
+            // list names is settled for the whole set and not read again.
+            assert_eq!(not_listed(&f), [(2, 2), (3, 2)]);
+            let again = plan_with(&f.db, inputs_for(&lists, &f));
+            assert!(again.plan.groups.is_empty(), "{:?}", again.plan.groups);
+            let conn = rusqlite::Connection::open(&f.db).unwrap();
+            let moved: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM platform_assignments WHERE platform <> 'PS3'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(moved, 0, "the system stays the folder's");
+        }
+
+        #[test]
+        fn a_playstation_with_no_list_of_its_own_still_has_its_packages_named() {
+            let f = Fixture::new();
+            let classic = b"a PSP package";
+            let lists = registry(
+                &f,
+                &[(
+                    PSP_LIST,
+                    Some("PSP"),
+                    &[("Fighter, The (Europe)", "pkg", classic)],
+                )],
+            );
+            f.add(1, "one.pkg", Some(classic), Some("PlayStation Vita"));
+            f.add(2, "two.vpk", Some(b"no package"), Some("PlayStation Vita"));
+            f.add(3, "three.pkg", Some(classic), Some("SNES"));
+            let plan = check(&f, &lists);
+            let checked: Vec<i64> = results(&f).into_iter().map(|row| row.0).collect();
+            assert_eq!(checked, [1]);
+            let (system, why) = &plan.waiting_games[&2];
+            assert_eq!(system.as_deref(), Some("PlayStation Vita"));
+            assert_eq!(*why, FirstMatchWait::NoCatalogue);
+            assert!(plan.waiting_games.contains_key(&3), "not a PlayStation");
+        }
+    }
+
     /// Several trusted TOSEC lists for one system (synthetic Commodore 64
     /// genre lists): every game is read against all of them, and only one
     /// identity they agree on is saved.
