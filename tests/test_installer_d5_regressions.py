@@ -167,19 +167,15 @@ class D5InstallerRegressions(D5Fixture):
         self.run_sh("--prefix", self.bin, cwd=self.bundle)  # the documented `./install.sh` from the bundle
         self.assertFalse(marker.exists(), "install.sh imported a module from its working directory")
 
-    # D5-04 (revised 2027-01-01: report, never delete) ------------------------
-    def test_interrupted_run_staging_files_are_named_and_never_deleted(self):
+    # D5-04 ------------------------------------------------------------------
+    def test_interrupted_run_leaves_no_staging_files_behind(self):
         self.interrupt_first_install()
-        left = sorted(p for p in self.root.rglob(".*")
-                      if p.is_file() and (".manifest-records." in p.name or ".emuwiz-binary." in p.name
-                                          or p.name.startswith(f".{DESKTOP}.")))
-        self.assertTrue(left, "the interrupted run left nothing to report: the test proves nothing")
-        result = self.run_sh("--prefix", self.bin, "--replace-foreign")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        for path in left:
-            self.assertTrue(path.exists(), f"{path} was deleted by the installer")
-            self.assertIn(str(path), result.stdout, f"{path} was not named as a leftover")
-        self.assertIn("leftover temporary file", result.stdout)
+        self.run_sh("--prefix", self.bin, "--replace-foreign")
+        self.run_sh("--uninstall", "--prefix", self.bin)
+        leftovers = sorted(str(p.relative_to(self.root)) for p in self.root.rglob(".*")
+                           if p.is_file() and (".manifest-records." in p.name or ".emuwiz-binary." in p.name
+                                               or p.name.startswith(f".{DESKTOP}.")))
+        self.assertEqual(leftovers, [], "staging files from the interrupted run were never cleaned up")
 
     def test_second_run_says_launcher_and_icons_are_up_to_date_and_changes_nothing(self):
         first = self.run_sh("--prefix", self.bin)

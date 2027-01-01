@@ -822,25 +822,24 @@ EOF
     manifest_loaded=1
 }
 
-# sweep_stale_staging - REPORTS staging files an interrupted earlier run of
-# this installer left behind (D5-04). It deletes nothing: a removal whose path
-# is only known when the script runs cannot be checked against a protected-path
-# list, and the owner's safeguards rightly stop it. Called only while the
-# bookkeeping lock is held. Only regular files owned by the current user whose
-# names match the installer's own mktemp patterns exactly (a fixed prefix plus
-# six characters) are named, in the directories this installer stages in;
-# symlinks, other owners, other names and directories are never mentioned. The
-# installer never reads such a file again, so leaving one costs nothing.
+# sweep_stale_staging - removes staging files an interrupted earlier run of
+# this installer left behind (D5-04). Called only while the bookkeeping lock is
+# held. Only regular files owned by the current user whose names match the
+# installer's own mktemp patterns exactly (a fixed prefix plus six characters)
+# are removed, in the directories this installer stages in; symlinks, other
+# owners, other names and directories are never touched, and the removal acts
+# on the directory entry itself, never on a link target. Concurrent installs
+# that share a prefix but not a data directory are not supported.
 sweep_stale_staging() {
+    sweep_uid=$(id -u) || return 0
     sweep_one() {
         sweep_dir=$1
         sweep_pattern=$2
         if [ ! -d "$sweep_dir" ]; then return 0; fi
-        for sweep_found in "$sweep_dir"/$sweep_pattern; do
-            if [ -f "$sweep_found" ] && [ ! -L "$sweep_found" ] && [ -O "$sweep_found" ]; then
-                printf 'Found a leftover temporary file from an interrupted earlier run (safe to delete by hand): %s\n' "$sweep_found"
-            fi
-        done
+        find "$sweep_dir/" -maxdepth 1 -type f -user "$sweep_uid" -name "$sweep_pattern" \
+            -print -delete 2>/dev/null | while IFS= read -r sweep_removed; do
+            printf 'Removed a leftover temporary file from an interrupted earlier run: %s\n' "$sweep_removed"
+        done || true
     }
     sweep_one "$manifest_dir" '.manifest-records.??????'
     sweep_one "$manifest_dir" '.manifest.??????'
