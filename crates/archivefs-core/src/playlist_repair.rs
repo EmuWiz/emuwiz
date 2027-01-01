@@ -19,6 +19,7 @@ pub mod apply;
 pub mod library;
 pub mod logs;
 pub mod page;
+pub mod session;
 #[cfg(test)]
 mod tests;
 
