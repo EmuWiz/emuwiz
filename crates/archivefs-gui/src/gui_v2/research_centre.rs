@@ -4,6 +4,9 @@
 //! Start is pressed, and only Mega Drive has the disassembler and emulator tools so far: other
 //! systems are shown as not supported instead of pretending.
 use std::collections::BTreeSet;
+
+use archivefs_core::cheat_finder::assistant_goals::Goal;
+use archivefs_core::research_job::{JobObjective, MAX_QUESTION};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,6 +51,10 @@ pub(super) struct Form {
     /// The model that was ticked for the person because it was the only ready one.
     pub offered_model: Option<String>,
     pub chosen_games: BTreeSet<i64>,
+    /// What to look for: `hidden_content` (the usual search), `goal` (one of the guided cheat goals) or `question`.
+    pub objective: String,
+    pub goal_id: String,
+    pub question: String,
     pub filter: String,
     /// Same budget for every model in a comparison; empty = each profile's own.
     pub minutes: String,
@@ -78,6 +85,9 @@ impl Default for Form {
             chosen_profiles: BTreeSet::new(),
             offered_model: None,
             chosen_games: BTreeSet::new(),
+            objective: "hidden_content".into(),
+            goal_id: Goal::Lives.id().into(),
+            question: String::new(),
             filter: String::new(),
             minutes: String::new(),
             turns: String::new(),
@@ -236,6 +246,7 @@ impl App {
                 self.research_controls(ui, &ctx);
                 self.research_activity(ui);
                 self.research_compare(ui, &ctx);
+                self.research_investigations(ui, &ctx);
                 self.research_earlier_results(ui, &ctx);
             });
         if open_setup {
@@ -330,6 +341,62 @@ impl App {
                     egui::RichText::new(label).size(kit::H3).strong(),
                 );
                 wrapped(ui, text, kit::BODY);
+            });
+            ui.add_space(6.0);
+        }
+        if r.research.mode != "documented" {
+            kit::card_frame(ui, |ui| {
+                ui.label(
+                    egui::RichText::new("What to look for")
+                        .size(kit::H3)
+                        .strong(),
+                );
+                ui.radio_value(
+                    &mut r.research.objective,
+                    "hidden_content".to_string(),
+                    "Hidden menus, debug modes and level selects (the usual search)",
+                );
+                ui.radio_value(
+                    &mut r.research.objective,
+                    "goal".to_string(),
+                    "A cheat: choose which one",
+                );
+                if r.research.objective == "goal" {
+                    let chosen = Goal::from_id(&r.research.goal_id).unwrap_or(Goal::Lives);
+                    egui::ComboBox::from_id_salt("research_goal")
+                        .selected_text(chosen.title())
+                        .show_ui(ui, |ui| {
+                            for goal in Goal::ALL {
+                                ui.selectable_value(
+                                    &mut r.research.goal_id,
+                                    goal.id().to_string(),
+                                    goal.title(),
+                                );
+                            }
+                        });
+                    wrapped(
+                        ui,
+                        "Anything found is saved turned off and marked Experimental (not verified) until you confirm it.",
+                        kit::SMALL,
+                    );
+                }
+                ui.radio_value(
+                    &mut r.research.objective,
+                    "question".to_string(),
+                    "My own question about the game",
+                );
+                if r.research.objective == "question" {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut r.research.question)
+                            .hint_text("For example: is there a level select?")
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY),
+                    );
+                    if r.research.question.chars().count() > MAX_QUESTION {
+                        r.research.question =
+                            r.research.question.chars().take(MAX_QUESTION).collect();
+                    }
+                }
             });
             ui.add_space(6.0);
         }
@@ -607,6 +674,11 @@ impl App {
                     .into(),
             );
         }
+        if r.research.mode != "documented"
+            && let Err(why) = objective_of(&r.research)
+        {
+            return Some(format!("Before you start: {why}"));
+        }
         None
     }
 
@@ -658,6 +730,11 @@ impl App {
         if r.research.mode != "documented" && r.research.chosen_profiles.is_empty() {
             return r.note("Choose at least one AI model first.");
         }
+        if r.research.mode != "documented"
+            && let Err(why) = objective_of(&r.research)
+        {
+            return r.note(why);
+        }
         if archived.is_empty() {
             return self.send_research(ctx, games);
         }
@@ -705,6 +782,11 @@ impl App {
             games,
             minutes: parse(&r.research.minutes),
             max_turns: parse(&r.research.turns),
+            objective: if documented {
+                None
+            } else {
+                objective_of(&r.research).ok().flatten()
+            },
         };
         r.start(ctx, request);
     }
@@ -861,6 +943,180 @@ impl App {
                 );
             });
             ui.add_space(6.0);
+        }
+    }
+}
+
+/// What the person asked to look for, ready for the request. `Ok(None)` is the usual search for hidden menus and debug
+/// modes (the request then stays exactly as it always was); a question with no words is refused in plain words.
+pub(super) fn objective_of(form: &Form) -> Result<Option<JobObjective>, String> {
+    match form.objective.as_str() {
+        "goal" => Goal::from_id(&form.goal_id)
+            .map(|g| Some(JobObjective::goal(g)))
+            .ok_or_else(|| "Choose which cheat to look for.".to_string()),
+        "question" => JobObjective::question(&form.question)
+            .map(Some)
+            .ok_or_else(|| "Type your question about the game first.".to_string()),
+        _ => Ok(None),
+    }
+}
+
+/// Plain words for a job state.
+fn job_state_text(state: &str) -> &'static str {
+    match state {
+        "queued" => "Waiting in line",
+        "waiting_for_resources" => "Waiting for the AI model",
+        "running" => "Running, or stopped by a crash",
+        "verifying" => "Checking its result",
+        "paused" => "Paused",
+        "done" => "Finished",
+        "stopped" => "Stopped",
+        "failed" => "Did not finish",
+        _ => "Unknown",
+    }
+}
+
+impl App {
+    /// "Your investigations": every recorded investigation of this system, kept permanently. One that did not finish can be
+    /// continued: it keeps its findings. A finished one, or one that used its whole budget, is shown, never started again.
+    fn research_investigations(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        use archivefs_core::research_job::RecordsScan;
+        let system = self.rosetta.research.system.clone();
+        if (!self.rosetta.jobs_loaded || self.rosetta.jobs_for != system) && self.rosetta.busy == 0
+        {
+            self.rosetta.jobs_loaded = true;
+            let wanted = system.clone();
+            self.rosetta.spawn(ctx, move |b| {
+                let scan = match b.collection_root() {
+                    Some(root) => archivefs_core::research_job::list_records(&root, &wanted),
+                    None => {
+                        RecordsScan::Unavailable("the research folder could not be found".into())
+                    }
+                };
+                Ok(Reply::Jobs(wanted, scan))
+            });
+        }
+        ui.add_space(kit::GAP);
+        kit::section_title(ui, "8 · Your investigations");
+        wrapped(
+            ui,
+            "Each investigation is kept for good. One that did not finish can be continued and keeps what it found; a finished one is shown, not repeated.",
+            kit::SMALL,
+        );
+        let scan = if self.rosetta.jobs_for == system {
+            self.rosetta.jobs.clone()
+        } else {
+            None
+        };
+        let running = matches!(self.rosetta.status.state.as_str(), "running" | "paused");
+        let mut go: Option<archivefs_core::rosetta_bridge::JobRequest> = None;
+        match scan {
+            None => wrapped(ui, "Looking at your investigations…", kit::BODY),
+            Some(RecordsScan::Unavailable(why)) => {
+                kit::card_frame(ui, |ui| {
+                    wrapped(
+                        ui,
+                        format!(
+                            "Your investigations cannot be looked at right now: {why}. This does not mean there are none."
+                        ),
+                        kit::BODY,
+                    );
+                    if kit::secondary_button(ui, "Look again").clicked() {
+                        self.rosetta.jobs_loaded = false;
+                    }
+                });
+            }
+            Some(RecordsScan::List(list)) if list.is_empty() => {
+                wrapped(
+                    ui,
+                    "No investigations yet. Each one you start is listed here.",
+                    kit::BODY,
+                );
+            }
+            Some(RecordsScan::List(list)) => {
+                for rec in list.iter().take(SHOWN_RUNS) {
+                    let Some(q) = rec.request.as_ref() else {
+                        continue;
+                    };
+                    let game = q
+                        .game
+                        .as_deref()
+                        .and_then(|g| std::path::Path::new(g).file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "a game".into());
+                    let objective = q
+                        .objective
+                        .clone()
+                        .unwrap_or_else(JobObjective::hidden_content);
+                    kit::card_frame(ui, |ui| {
+                        ui.label(egui::RichText::new(&game).size(kit::H3).strong());
+                        wrapped(ui, objective.describe(), kit::BODY);
+                        ui.horizontal_wrapped(|ui| {
+                            let tone = match rec.state.as_str() {
+                                "done" => Chip::Good,
+                                "failed" => Chip::Attention,
+                                _ => Chip::Neutral,
+                            };
+                            kit::status_chip(ui, job_state_text(&rec.state), tone);
+                            if !rec.reason.is_empty() {
+                                wrapped(ui, &rec.reason, kit::SMALL);
+                            }
+                        });
+                        for f in &rec.findings {
+                            ui.horizontal_wrapped(|ui| {
+                                if f.proof == "verified" {
+                                    kit::status_chip(ui, "Verified", Chip::Good);
+                                } else {
+                                    kit::status_chip(
+                                        ui,
+                                        "Experimental (not verified)",
+                                        Chip::Attention,
+                                    );
+                                }
+                                wrapped(ui, &f.title, kit::BODY);
+                            });
+                        }
+                        if rec.blocks_a_new_start() {
+                            wrapped(ui, "Already investigated; this is its result.", kit::SMALL);
+                        } else if !rec.is_finished()
+                            || rec.state == "stopped"
+                            || rec.state == "failed"
+                        {
+                            let can = !running
+                                && q.game.is_some()
+                                && (q.mode == "documented" || !q.profiles.is_empty());
+                            if ui
+                                .add_enabled(can, egui::Button::new("Continue this investigation"))
+                                .clicked()
+                            {
+                                go = Some(archivefs_core::rosetta_bridge::JobRequest {
+                                    system: q.system.clone(),
+                                    mode: q.mode.clone(),
+                                    profiles: q.profiles.clone(),
+                                    games: q.game.iter().cloned().collect(),
+                                    minutes: q.minutes,
+                                    max_turns: q.max_turns,
+                                    objective: q
+                                        .objective
+                                        .clone()
+                                        .filter(|o| o.kind != "hidden_content"),
+                                });
+                            }
+                            if running {
+                                wrapped(
+                                    ui,
+                                    "Another investigation is running; continue this one after it.",
+                                    kit::SMALL,
+                                );
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+            }
+        }
+        if let Some(request) = go {
+            self.rosetta.start(ctx, request);
         }
     }
 }
@@ -1075,7 +1331,24 @@ impl App {
 
 #[cfg(test)]
 mod bridge_text_tests {
-    use super::{bridge_problem_text, when_text};
+    use super::{Form, bridge_problem_text, objective_of, when_text};
+
+    #[test]
+    fn what_to_look_for_becomes_the_request_or_a_plain_refusal() {
+        let mut form = Form::default();
+        assert_eq!(objective_of(&form), Ok(None));
+        form.objective = "goal".into();
+        let goal = objective_of(&form).unwrap().unwrap();
+        assert_eq!(goal.goal_id.as_deref(), Some("lives"));
+        form.goal_id = "nonsense".into();
+        assert!(objective_of(&form).is_err());
+        form.objective = "question".into();
+        assert!(objective_of(&form).is_err());
+        form.question = "  Is there a level select?  ".into();
+        let q = objective_of(&form).unwrap().unwrap();
+        assert_eq!(q.kind, "question");
+        assert_eq!(q.text.as_deref(), Some("Is there a level select?"));
+    }
 
     #[test]
     fn earlier_results_dates_read_in_plain_words() {

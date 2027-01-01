@@ -102,6 +102,9 @@ def main(jobfile):
                         notes = documented_for(fname)
                         if notes: known = ('\n\nSUPPORTING REFERENCE ONLY (previously documented for this exact file, untested here; verify in the code '
                                            'and the emulator, never just repeat):\n' + '\n'.join(notes))
+                    obj = job.get('objective') or {}
+                    if obj.get('instruction'):   # what the person asked to look for, in addition to the usual search; the emulator still decides what counts
+                        known += "\n\nTHE PERSON'S OBJECTIVE FOR THIS GAME (" + str(obj.get('kind', ''))[:20] + "): " + str(obj['instruction'])[:700]
                     try: r = R.investigate(fname, minutes=job.get('minutes') or prov['minutes_per_game'], max_turns=job.get('max_turns') or prov['max_turns'], known=known, system=job['system'])
                     except RR.Stop: raise   # the person pressed Stop: that is not an error
                     except Exception as ex: event(ev='error', game=fname, profile=pname, text=f'{type(ex).__name__}: {P.redact(ex, prov)}'[:300]); continue
