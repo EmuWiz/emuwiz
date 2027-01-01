@@ -1888,7 +1888,12 @@ fn row(
                 // so does one whose title alone can change; the typed name and
                 // the full facts open with the row's button.
                 let titled = collection && keeps_name(row);
-                if !row.candidates.is_empty() && (open || needs_review(row) || titled) {
+                // Names saved by the check count too: the preview of a game
+                // its lists disagree about offers none itself.
+                let saved_names = needs_review(row) && state.saved_names.contains_key(&row.source);
+                if saved_names
+                    || (!row.candidates.is_empty() && (open || needs_review(row) || titled))
+                {
                     // One offer per line: a long catalogue name wraps inside its
                     // button instead of widening the page past the window (the
                     // Rename button and the status column were cut off).
