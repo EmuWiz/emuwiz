@@ -1571,6 +1571,59 @@ fn saying_the_cheats_are_for_this_game_takes_away_why_the_last_play_left_them_ou
     assert!(state.cheat_notes_for_content(&content).is_empty());
 }
 
+/// Owner: "when EmuWiz displays a cheat as Off, it must actually be off."
+#[test]
+fn a_retroarch_that_switches_cheats_on_itself_is_never_promised_to_play_without_them() {
+    use super::installed_cheats::{
+        CardButton, InstalledState, MAY_START_ANYWAY, Offer, PlayUse, card_words, offer_from,
+    };
+    use archivefs_core::patch_manager::WrittenCht;
+    let world = World::new("Genesis Plus GX");
+    let file = world.cheat_file(GAMBATTE_STYLE);
+    let mut request = world.request.clone();
+    let settings = world.root.join("own.cfg");
+    request.expected_configuration_file = Some(settings.clone());
+    let said =
+        |request: &RetroArchLaunchRequest| match offer_from(request, WrittenCht::Ask(file.clone()))
+        {
+            Offer::Ordinary(why) => why,
+            other => panic!("{other:?}"),
+        };
+    fs::write(&settings, "apply_cheats_after_load = \"false\"\n").unwrap();
+    assert!(said(&request).contains("this Play does not use it"));
+    fs::write(&settings, "apply_cheats_after_load = \"true\"\n").unwrap();
+    assert_eq!(said(&request), MAY_START_ANYWAY);
+    let (words, button) = card_words(&InstalledState {
+        written: WrittenCht::Ours(file),
+        on: vec!["Infinite Health".into()],
+        note: None,
+        play: PlayUse::ByItself,
+    })
+    .unwrap();
+    assert!(words.contains("switch it off under Cheats"), "{words}");
+    assert_eq!(button, CardButton::None);
+}
+
+#[test]
+fn a_refused_start_never_says_started_with_cheats() {
+    let world = World::new("Genesis Plus GX");
+    let content = world.request.selected_content_path.clone();
+    let choice = world.choice(CHT, &["Infinite Lives"]);
+    // The file changes after it was read: the launch refuses.
+    fs::write(world.cheat_file(CHT), CHT.replace("8000AA00", "8000FF00")).unwrap();
+    let mut state = state_for(&world, choice.clone());
+    state.start_installed_cheats(
+        world.request.clone(),
+        choice,
+        "Started with 1 cheat on: Infinite Lives.".into(),
+    );
+    assert!(state.cheat_notes_for_content(&content).is_empty());
+    run_state(&mut state);
+    assert!(state.failure_detail().is_some());
+    assert!(state.cheat_notes_for_content(&content).is_empty());
+    assert!(!world.args().exists(), "RetroArch must not have started");
+}
+
 #[test]
 fn a_game_in_a_zip_says_before_play_that_its_cheats_are_not_started_yet() {
     use super::installed_cheats::{CardButton, PlayUse, card_words, state};

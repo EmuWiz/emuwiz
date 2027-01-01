@@ -54,7 +54,25 @@ pub(crate) enum PlayUse {
     Uses,
     /// Play would start the game without them; the whole sentence.
     Ordinary(String),
+    /// RetroArch's own settings switch enabled cheats on at every start, so
+    /// no Play can be promised to be without them.
+    ByItself,
 }
+
+/// Whether RetroArch switches enabled cheats on by itself when a game starts.
+/// `false` too when its settings do not say (that is its standard).
+fn by_itself(request: &RetroArchLaunchRequest) -> bool {
+    request
+        .expected_configuration_file
+        .as_deref()
+        .and_then(|file| {
+            archivefs_core::patch_manager::read_config_bool(file, None, "apply_cheats_after_load")
+        })
+        .unwrap_or(false)
+}
+
+/// What an ordinary Play says when RetroArch may start the cheats anyway.
+pub(crate) const MAY_START_ANYWAY: &str = "RetroArch is set to switch cheats on by itself, so this Play may have started with the cheats that are on. To play without them, switch them off under Cheats.";
 
 /// What Play does with the cheats in `written` when the game is set up as in
 /// `input`: the very request and the very decision Play uses. Worker only.
@@ -63,6 +81,7 @@ pub(crate) fn play_use(input: &super::LaunchReadinessInput, written: &WrittenCht
     match crate::storage_gate::waiting(|| gamer_play_action(input)) {
         GamerPlayAction::BlockedTyped(_) => PlayUse::NotReady,
         GamerPlayAction::Launch(request) => match *request {
+            TypedLaunchRequest::RetroArch(request, _) if by_itself(&request) => PlayUse::ByItself,
             TypedLaunchRequest::RetroArch(request, None) => {
                 match offer_from(&request, written.clone()) {
                     Offer::Ordinary(why) => PlayUse::Ordinary(why),
@@ -164,6 +183,20 @@ pub(crate) fn card_words(state: &InstalledState) -> Option<(String, CardButton)>
         ("are", "them")
     };
     let names = state.on.join(", ");
+    if state.play == PlayUse::ByItself
+        && matches!(
+            state.written,
+            WrittenCht::Ours(_) | WrittenCht::Unusable { .. }
+        )
+    {
+        // "Play without cheats" would be a promise EmuWiz cannot keep.
+        return Some((
+            format!(
+                "{n} {many} on: {names}. RetroArch is set to switch cheats on by itself, so every Play may use {them}. To play without {them}, switch {them} off under Cheats."
+            ),
+            CardButton::None,
+        ));
+    }
     match &state.written {
         WrittenCht::Ours(_) => Some((
             format!("{n} {many} on: {names}."),
@@ -193,6 +226,14 @@ pub(crate) enum CardButton {
 /// What a plain Play does, once it is known what EmuWiz wrote for the game.
 /// Read only; any doubt is an ordinary Play, never an error.
 pub(crate) fn offer_from(request: &RetroArchLaunchRequest, written: WrittenCht) -> Offer {
+    match decide(request, written) {
+        // "This Play does not use it" would not be true.
+        Offer::Ordinary(_) if by_itself(request) => Offer::Ordinary(MAY_START_ANYWAY.into()),
+        offer => offer,
+    }
+}
+
+fn decide(request: &RetroArchLaunchRequest, written: WrittenCht) -> Offer {
     let content = &request.selected_content_path;
     let file = match written {
         WrittenCht::Ours(file) => file,
