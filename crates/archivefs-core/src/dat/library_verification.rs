@@ -1530,6 +1530,54 @@ impl VerificationPreview {
             &super::library_identity_summary::PersistedLibraryDatIdentity,
         ) -> bool,
     ) -> Result<VerificationTotals, String> {
+        self.execute_expecting_with(
+            trusted,
+            cancel,
+            progress,
+            expected,
+            AuditCacheConfig::Disabled,
+        )
+    }
+
+    /// [`Self::execute_expecting`] that does not read a game whose saved
+    /// checksum stands in for the read ([`super::saved_checksum`]): loose
+    /// files from `hash_cache`, files inside archives from what is kept
+    /// beside it. Such a result keeps the date of the read and is marked as
+    /// saved without one. Every other game is read as before.
+    pub fn execute_expecting_reusing(
+        self,
+        trusted: &TrustedRoots,
+        cancel: &AtomicBool,
+        progress: &dyn Fn(DatAuditProgress),
+        expected: &dyn Fn(
+            &Path,
+            &super::library_identity_summary::PersistedLibraryDatIdentity,
+        ) -> bool,
+        hash_cache: &Path,
+    ) -> Result<VerificationTotals, String> {
+        let _kept = hash_cache
+            .parent()
+            .map(super::sources::archive_reads::Screening::begin_keeping);
+        self.execute_expecting_with(
+            trusted,
+            cancel,
+            progress,
+            expected,
+            AuditCacheConfig::ForSaving(hash_cache.to_path_buf()),
+        )
+    }
+
+    fn execute_expecting_with(
+        self,
+        trusted: &TrustedRoots,
+        cancel: &AtomicBool,
+        progress: &dyn Fn(DatAuditProgress),
+        expected: &dyn Fn(
+            &Path,
+            &super::library_identity_summary::PersistedLibraryDatIdentity,
+        ) -> bool,
+        cache: AuditCacheConfig,
+    ) -> Result<VerificationTotals, String> {
         if self.reads_nothing() {
             return self.nothing_to_read(cancel);
         }
@@ -1538,8 +1586,7 @@ impl VerificationPreview {
         // transaction ([`VerificationScope::validate`]), which is the check
         // that counts. Reading the whole library again first only failed
         // earlier, and cost a read of it for every catalogue saved.
-        let evaluated =
-            self.evaluate(trusted, cancel, progress, AuditCacheConfig::Disabled, false)?;
+        let evaluated = self.evaluate(trusted, cancel, progress, cache, false)?;
         for path in self.scope.eligible.keys() {
             let read = evaluated
                 .projection
@@ -1743,6 +1790,11 @@ impl VerificationPreview {
                 .map_err(|e| e.to_string())?;
         // (The audit itself saw only the frozen copy.)
         outcome.downloaded_disks = self.downloaded_disks.clone();
+        // Archives whose proof and contents an earlier run kept: unread now.
+        outcome
+            .cache
+            .reused_reads
+            .extend(super::sources::archive_reads::taken_from_earlier_runs());
         // A same-system catalogue may cover only TAP, for example. Decoded ZIP
         // members in other representations cannot authorize a negative identity.
         let incomplete_coverage: BTreeSet<_> = outcome
