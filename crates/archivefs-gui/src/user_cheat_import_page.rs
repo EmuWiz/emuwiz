@@ -3763,6 +3763,7 @@ mod tests {
         };
         let destination = Target {
             request,
+            game_file: None,
             core_file: Some(root.join("snes9x_libretro.so")),
             configuration: None,
             settings_folder: None,
