@@ -195,6 +195,7 @@ pub mod oric_tape;
 pub mod ready_to_play;
 /// Bounded, read-only availability probes for local and remote-backed paths.
 pub mod remote_source_health;
+pub mod research_results;
 /// Optional, read-only RetroAchievements game metadata and bounded cache.
 pub mod retroachievements;
 pub mod retrobios_provider;

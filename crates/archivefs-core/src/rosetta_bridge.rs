@@ -362,6 +362,11 @@ pub struct RosettaBridge {
 }
 
 impl RosettaBridge {
+    /// The collection folder this bridge belongs to (the folder holding `tools/`).
+    pub fn collection_root(&self) -> Option<PathBuf> {
+        self.script.parent()?.parent().map(Path::to_path_buf)
+    }
+
     /// Finds the bridge in a ROSETTA collection folder. The script must be a regular file
     /// (not a link), so a planted link cannot redirect what gets run.
     pub fn locate(collection: &Path) -> Result<Self, BridgeError> {
