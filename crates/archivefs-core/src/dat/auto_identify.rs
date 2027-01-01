@@ -485,7 +485,13 @@ pub fn run_background_pass_reusing(
                 .collect::<HashMap<_, _>>()
         })
         .unwrap_or_default();
-    order_by_yield(&mut all.first.plan, &yields);
+    let checked_before: std::collections::BTreeSet<i64> = all
+        .first
+        .retry
+        .union(&all.first.checked_before_catalogues_changed)
+        .copied()
+        .collect();
+    order_by_yield(&mut all.first.plan, &yields, &checked_before);
     log::info!(
         "pass: systems in order of expected names per GB read: {}",
         all.first
@@ -596,8 +602,14 @@ pub fn expected_rate((verified, checked): (u64, u64)) -> f64 {
 /// Orders the systems of a plan by the names they are expected to give per
 /// gigabyte read (their own [`expected_rate`] times their games, over the
 /// size the library recorded), and within a system the small files first.
-/// Nothing is added or left out.
-pub fn order_by_yield(plan: &mut ReauditPlan, yields: &HashMap<String, (u64, u64)>) {
+/// Groups of games in `checked_before` (an earlier check found no match, or
+/// did not finish) come after every group of games nobody has looked at,
+/// in the same order among themselves. Nothing is added or left out.
+pub fn order_by_yield(
+    plan: &mut ReauditPlan,
+    yields: &HashMap<String, (u64, u64)>,
+    checked_before: &std::collections::BTreeSet<i64>,
+) {
     /// A file smaller than this costs about as much to open as to read.
     const SMALLEST: u64 = 64 * 1024;
     let mut scored: Vec<(f64, super::reaudit::ReauditGroup)> = std::mem::take(&mut plan.groups)
@@ -616,8 +628,16 @@ pub fn order_by_yield(plan: &mut ReauditPlan, yields: &HashMap<String, (u64, u64
             (per_gigabyte, group)
         })
         .collect();
+    let again = |group: &super::reaudit::ReauditGroup| {
+        group
+            .items
+            .first()
+            .is_some_and(|item| checked_before.contains(&item.archive_id))
+    };
     scored.sort_by(|(a, first), (b, second)| {
-        b.total_cmp(a)
+        again(first)
+            .cmp(&again(second))
+            .then_with(|| b.total_cmp(a))
             .then_with(|| first.platform.cmp(&second.platform))
             .then_with(|| first.source_id.cmp(&second.source_id))
     });
@@ -1086,7 +1106,7 @@ mod order_by_yield_tests {
         ]
         .into();
         let mut first = plan();
-        order_by_yield(&mut first, &yields);
+        order_by_yield(&mut first, &yields, &Default::default());
         assert_eq!(order(&first), ["NES", "PC-8801", "GBA", "GameCube"]);
         let sizes: Vec<_> = first.groups[0].items.iter().map(|i| i.size_bytes).collect();
         assert_eq!(sizes, [Some(30_000), Some(40_000), Some(200_000)]);
@@ -1094,14 +1114,46 @@ mod order_by_yield_tests {
         // PC-8801 reads find nothing for a while: it drops below GBA.
         yields.insert("PC-8801".to_string(), (800, 60_000));
         let mut later = plan();
-        order_by_yield(&mut later, &yields);
+        order_by_yield(&mut later, &yields, &Default::default());
         assert_eq!(order(&later), ["NES", "GBA", "PC-8801", "GameCube"]);
         // A system whose checks found nothing at all is read last, never dropped.
         assert!(expected_rate((0, 300)) > 0.0);
         yields.insert("GBA".to_string(), (0, 3000));
         let mut none = plan();
-        order_by_yield(&mut none, &yields);
+        order_by_yield(&mut none, &yields, &Default::default());
         assert_eq!(order(&none).last(), Some(&"GBA"));
+    }
+
+    /// r15 (owner: "Prioritise games that have never been checked above
+    /// previously unsuccessful catalogue matches"): a group of games checked
+    /// before comes after every group nobody has looked at, however many
+    /// names its system usually gives.
+    #[test]
+    fn games_never_checked_are_read_before_games_checked_without_a_match() {
+        let mut plan = ReauditPlan {
+            groups: vec![
+                group("NES", &[40_000, 30_000]),
+                group("GameCube", &[1_400_000_000]),
+                group("GBA", &[4_000_000]),
+            ],
+            blocked: Vec::new(),
+            current: 0,
+            saved_rows: 0,
+        };
+        // Ids are per group in this fixture: give the NES games their own.
+        for (id, item) in plan.groups[0].items.iter_mut().enumerate() {
+            item.archive_id = 100 + id as i64;
+        }
+        let yields: HashMap<String, (u64, u64)> = [
+            ("NES".to_string(), (2600, 2600)),
+            ("GBA".to_string(), (950, 1000)),
+            ("GameCube".to_string(), (1, 1)),
+        ]
+        .into();
+        let checked_before = [100, 101].into();
+        order_by_yield(&mut plan, &yields, &checked_before);
+        assert_eq!(order(&plan), ["GBA", "GameCube", "NES"]);
+        assert_eq!(plan.games(), 4, "nothing is left out");
     }
 }
 

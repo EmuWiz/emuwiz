@@ -2147,10 +2147,24 @@ impl CatalogueSetNoMatch {
         set_sha256: &str,
         marked_missing: bool,
     ) -> bool {
+        self.set_sha256 == set_sha256
+            && self.holds_for_any_set(path, size_bytes, platform, marked_missing)
+    }
+
+    /// [`Self::holds`] without the catalogue set: the game is the one that
+    /// was checked and listed in none, whatever the lists are now. With
+    /// another set since, the game was checked before and waits for a
+    /// re-check; it is not a game nobody has looked at.
+    pub fn holds_for_any_set(
+        &self,
+        path: &std::path::Path,
+        size_bytes: Option<u64>,
+        platform: &str,
+        marked_missing: bool,
+    ) -> bool {
         !marked_missing
             && self.path == path
             && self.platform == platform
-            && self.set_sha256 == set_sha256
             && self.facts.verification_state == DatVerificationState::NoMatch
             && (self.facts.audit_file.is_some() || !self.facts.disc_members.is_empty())
             && match self.facts.file_state_for_path(path) {

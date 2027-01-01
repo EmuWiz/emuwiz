@@ -725,7 +725,11 @@ impl FirstMatchPlan {
         for retried in [false, true] {
             for (group, kept) in self.plan.groups.iter().zip(keep.iter_mut()) {
                 for (item, kept) in group.items.iter().zip(kept.iter_mut()) {
-                    if budget > 0 && self.retry.contains(&item.archive_id) == retried {
+                    let again = self.retry.contains(&item.archive_id)
+                        || self
+                            .checked_before_catalogues_changed
+                            .contains(&item.archive_id);
+                    if budget > 0 && again == retried {
                         *kept = true;
                         budget -= 1;
                     }
@@ -780,8 +784,9 @@ impl FirstMatchPlan {
         }
         self.retry
             .retain(|id| !settled.contains(id) && !later.contains(id));
-        let retry = &self.retry;
-        self.plan.last(|_, id| retry.contains(&id));
+        let (retry, before) = (&self.retry, &self.checked_before_catalogues_changed);
+        self.plan
+            .last(|_, id| retry.contains(&id) || before.contains(&id));
         (settled.len(), later.len())
     }
 
@@ -1095,6 +1100,21 @@ pub fn plan_first_matching_in(
             first.not_listed += 1;
             first.not_listed_games.insert(archive.id);
             continue;
+        }
+        // Listed in none of an earlier set of lists, and the file is as it
+        // was: checked before, and only the lists changed since. It is read
+        // again, after the games nobody has looked at.
+        if scope.game.is_none()
+            && not_listed.get(&archive.id).is_some_and(|record| {
+                record.holds_for_any_set(
+                    &archive.absolute_path,
+                    archive.size_bytes,
+                    platform,
+                    archive.last_verified_missing_at.is_some(),
+                )
+            })
+        {
+            first.checked_before_catalogues_changed.insert(archive.id);
         }
         // Last, so what is left out here is exactly what including it reads.
         let at = std::time::Instant::now();
