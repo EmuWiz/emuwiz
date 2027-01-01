@@ -4418,8 +4418,12 @@ mod first_matching {
             std::thread::sleep(std::time::Duration::from_millis(20));
             std::fs::write(c.f.root.join("unlisted.tap"), tape("Nobody lists me")).unwrap();
             c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
-            let (set, _) = record(&conn).expect("read, and in none of the new set");
-            assert_ne!(set, first_set);
+            // Read now, it is what the new list names.
+            assert_eq!(
+                rows_of(&c, 5),
+                vec![("c64-new-pack".to_string(), "verified_single_match".to_string())]
+            );
+            assert!(record(&conn).is_none());
         }
 
         #[test]
