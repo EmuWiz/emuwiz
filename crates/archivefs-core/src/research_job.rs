@@ -171,6 +171,31 @@ pub struct JobRecord {
     pub ended_at: Option<String>,
     #[serde(default)]
     pub findings: Vec<RecordFinding>,
+    #[serde(default)]
+    pub game_sha1: Option<String>,
+    /// What was asked, as the runner recorded it.
+    #[serde(default)]
+    pub request: Option<RecordRequest>,
+}
+
+/// The part of the original request the page needs to start the same investigation again.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct RecordRequest {
+    #[serde(default)]
+    pub system: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub profiles: Vec<String>,
+    #[serde(default)]
+    pub minutes: Option<u32>,
+    #[serde(default)]
+    pub max_turns: Option<u32>,
+    #[serde(default)]
+    pub objective: Option<JobObjective>,
+    /// The game file (a path) the job was about.
+    #[serde(default)]
+    pub game: Option<String>,
 }
 
 impl JobRecord {
@@ -231,6 +256,61 @@ pub fn find_record(collection: &Path, key: &str) -> RecordLookup {
         Ok(_) => RecordLookup::Unreadable("the record belongs to another job".into()),
         Err(_) => RecordLookup::Unreadable("the record cannot be understood".into()),
     }
+}
+
+/// Most records listed at once (newest first).
+pub const MAX_RECORDS: usize = 100;
+
+/// What looking at all the records of one system found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordsScan {
+    /// The records cannot be looked at (plain reason); never shown as "no investigations".
+    Unavailable(String),
+    List(Vec<JobRecord>),
+}
+
+/// Reads the job records of one system, newest first. Blocking: call from a worker thread. A record that cannot be
+/// understood is left out of the list but makes the answer `Unavailable` only when nothing at all could be read.
+pub fn list_records(collection: &Path, system_id: &str) -> RecordsScan {
+    let jobs = collection.join("research").join("jobs");
+    let entries = match fs::read_dir(&jobs) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return RecordsScan::List(Vec::new()),
+        Err(e) => {
+            return RecordsScan::Unavailable(format!(
+                "the investigations cannot be read ({})",
+                e.kind()
+            ));
+        }
+    };
+    let (mut list, mut bad) = (Vec::new(), 0usize);
+    for entry in entries.filter_map(Result::ok) {
+        let key = entry.file_name().to_string_lossy().into_owned();
+        if !valid_key(&key) || !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        match find_record(collection, &key) {
+            RecordLookup::Found(r) => {
+                if r.request.as_ref().is_some_and(|q| q.system == system_id) {
+                    list.push(*r);
+                }
+            }
+            RecordLookup::Unreadable(_) => bad += 1,
+            RecordLookup::None => {}
+        }
+    }
+    if list.is_empty() && bad > 0 {
+        return RecordsScan::Unavailable(format!(
+            "{bad} investigation record(s) could not be read"
+        ));
+    }
+    list.sort_by(|a, b| {
+        b.started_at
+            .cmp(&a.started_at)
+            .then_with(|| a.job_key.cmp(&b.job_key))
+    });
+    list.truncate(MAX_RECORDS);
+    RecordsScan::List(list)
 }
 
 #[cfg(test)]
@@ -337,6 +417,67 @@ mod tests {
         assert!(matches!(
             find_record(dir.path(), "../x"),
             RecordLookup::Unreadable(_)
+        ));
+    }
+
+    #[test]
+    fn the_records_of_one_system_are_listed_newest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            list_records(dir.path(), "megadrive"),
+            RecordsScan::List(Vec::new())
+        );
+        let mut keys = Vec::new();
+        for (i, (system, at)) in [
+            ("megadrive", "2026-12-30 10:00"),
+            ("snes", "2026-12-30 11:00"),
+            ("megadrive", "2026-12-31 09:00"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = job_key(&format!("{i:040x}"), &JobObjective::hidden_content(), "1");
+            let folder = dir.path().join("research/jobs").join(&key);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(
+                folder.join("job.json"),
+                format!(
+                    r#"{{"job_key":"{key}","state":"failed","reason":"r","started_at":"{at}","request":{{"system":"{system}","mode":"independent","profiles":["p"],"game":"/made/up/g{i}.md","objective":{{"kind":"goal","goal_id":"lives"}}}}}}"#
+                ),
+            )
+            .unwrap();
+            keys.push(key);
+        }
+        let RecordsScan::List(list) = list_records(dir.path(), "megadrive") else {
+            panic!("unavailable");
+        };
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].job_key, keys[2]);
+        let q = list[0].request.as_ref().unwrap();
+        assert_eq!(q.game.as_deref(), Some("/made/up/g2.md"));
+        assert_eq!(
+            q.objective.as_ref().unwrap().goal_id.as_deref(),
+            Some("lives")
+        );
+        // Only records nobody can read: unavailable, never "none".
+        let bad = job_key(&format!("{:040x}", 9), &JobObjective::hidden_content(), "1");
+        let folder = dir.path().join("research/jobs").join(&bad);
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("job.json"), "{oops").unwrap();
+        let only_bad = tempfile::tempdir().unwrap();
+        fs::create_dir_all(only_bad.path().join("research/jobs").join(&bad)).unwrap();
+        fs::write(
+            only_bad
+                .path()
+                .join("research/jobs")
+                .join(&bad)
+                .join("job.json"),
+            "{oops",
+        )
+        .unwrap();
+        assert!(matches!(
+            list_records(only_bad.path(), "megadrive"),
+            RecordsScan::Unavailable(_)
         ));
     }
 }

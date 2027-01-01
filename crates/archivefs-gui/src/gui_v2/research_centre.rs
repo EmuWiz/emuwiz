@@ -246,6 +246,7 @@ impl App {
                 self.research_controls(ui, &ctx);
                 self.research_activity(ui);
                 self.research_compare(ui, &ctx);
+                self.research_investigations(ui, &ctx);
                 self.research_earlier_results(ui, &ctx);
             });
         if open_setup {
@@ -957,6 +958,166 @@ pub(super) fn objective_of(form: &Form) -> Result<Option<JobObjective>, String> 
             .map(Some)
             .ok_or_else(|| "Type your question about the game first.".to_string()),
         _ => Ok(None),
+    }
+}
+
+/// Plain words for a job state.
+fn job_state_text(state: &str) -> &'static str {
+    match state {
+        "queued" => "Waiting in line",
+        "waiting_for_resources" => "Waiting for the AI model",
+        "running" => "Running, or stopped by a crash",
+        "verifying" => "Checking its result",
+        "paused" => "Paused",
+        "done" => "Finished",
+        "stopped" => "Stopped",
+        "failed" => "Did not finish",
+        _ => "Unknown",
+    }
+}
+
+impl App {
+    /// "Your investigations": every recorded investigation of this system, kept permanently. One that did not finish can be
+    /// continued: it keeps its findings. A finished one, or one that used its whole budget, is shown, never started again.
+    fn research_investigations(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        use archivefs_core::research_job::RecordsScan;
+        let system = self.rosetta.research.system.clone();
+        if (!self.rosetta.jobs_loaded || self.rosetta.jobs_for != system) && self.rosetta.busy == 0
+        {
+            self.rosetta.jobs_loaded = true;
+            let wanted = system.clone();
+            self.rosetta.spawn(ctx, move |b| {
+                let scan = match b.collection_root() {
+                    Some(root) => archivefs_core::research_job::list_records(&root, &wanted),
+                    None => {
+                        RecordsScan::Unavailable("the research folder could not be found".into())
+                    }
+                };
+                Ok(Reply::Jobs(wanted, scan))
+            });
+        }
+        ui.add_space(kit::GAP);
+        kit::section_title(ui, "8 · Your investigations");
+        wrapped(
+            ui,
+            "Each investigation is kept for good. One that did not finish can be continued and keeps what it found; a finished one is shown, not repeated.",
+            kit::SMALL,
+        );
+        let scan = if self.rosetta.jobs_for == system {
+            self.rosetta.jobs.clone()
+        } else {
+            None
+        };
+        let running = matches!(self.rosetta.status.state.as_str(), "running" | "paused");
+        let mut go: Option<archivefs_core::rosetta_bridge::JobRequest> = None;
+        match scan {
+            None => wrapped(ui, "Looking at your investigations…", kit::BODY),
+            Some(RecordsScan::Unavailable(why)) => {
+                kit::card_frame(ui, |ui| {
+                    wrapped(
+                        ui,
+                        format!(
+                            "Your investigations cannot be looked at right now: {why}. This does not mean there are none."
+                        ),
+                        kit::BODY,
+                    );
+                    if kit::secondary_button(ui, "Look again").clicked() {
+                        self.rosetta.jobs_loaded = false;
+                    }
+                });
+            }
+            Some(RecordsScan::List(list)) if list.is_empty() => {
+                wrapped(
+                    ui,
+                    "No investigations yet. Each one you start is listed here.",
+                    kit::BODY,
+                );
+            }
+            Some(RecordsScan::List(list)) => {
+                for rec in list.iter().take(SHOWN_RUNS) {
+                    let Some(q) = rec.request.as_ref() else {
+                        continue;
+                    };
+                    let game = q
+                        .game
+                        .as_deref()
+                        .and_then(|g| std::path::Path::new(g).file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "a game".into());
+                    let objective = q
+                        .objective
+                        .clone()
+                        .unwrap_or_else(JobObjective::hidden_content);
+                    kit::card_frame(ui, |ui| {
+                        ui.label(egui::RichText::new(&game).size(kit::H3).strong());
+                        wrapped(ui, objective.describe(), kit::BODY);
+                        ui.horizontal_wrapped(|ui| {
+                            let tone = match rec.state.as_str() {
+                                "done" => Chip::Good,
+                                "failed" => Chip::Attention,
+                                _ => Chip::Neutral,
+                            };
+                            kit::status_chip(ui, job_state_text(&rec.state), tone);
+                            if !rec.reason.is_empty() {
+                                wrapped(ui, &rec.reason, kit::SMALL);
+                            }
+                        });
+                        for f in &rec.findings {
+                            ui.horizontal_wrapped(|ui| {
+                                if f.proof == "verified" {
+                                    kit::status_chip(ui, "Verified", Chip::Good);
+                                } else {
+                                    kit::status_chip(
+                                        ui,
+                                        "Experimental (not verified)",
+                                        Chip::Attention,
+                                    );
+                                }
+                                wrapped(ui, &f.title, kit::BODY);
+                            });
+                        }
+                        if rec.blocks_a_new_start() {
+                            wrapped(ui, "Already investigated; this is its result.", kit::SMALL);
+                        } else if !rec.is_finished()
+                            || rec.state == "stopped"
+                            || rec.state == "failed"
+                        {
+                            let can = !running
+                                && q.game.is_some()
+                                && (q.mode == "documented" || !q.profiles.is_empty());
+                            if ui
+                                .add_enabled(can, egui::Button::new("Continue this investigation"))
+                                .clicked()
+                            {
+                                go = Some(archivefs_core::rosetta_bridge::JobRequest {
+                                    system: q.system.clone(),
+                                    mode: q.mode.clone(),
+                                    profiles: q.profiles.clone(),
+                                    games: q.game.iter().cloned().collect(),
+                                    minutes: q.minutes,
+                                    max_turns: q.max_turns,
+                                    objective: q
+                                        .objective
+                                        .clone()
+                                        .filter(|o| o.kind != "hidden_content"),
+                                });
+                            }
+                            if running {
+                                wrapped(
+                                    ui,
+                                    "Another investigation is running; continue this one after it.",
+                                    kit::SMALL,
+                                );
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
+            }
+        }
+        if let Some(request) = go {
+            self.rosetta.start(ctx, request);
+        }
     }
 }
 
