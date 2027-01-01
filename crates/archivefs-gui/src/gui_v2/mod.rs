@@ -47,6 +47,7 @@ mod documents;
 mod dreamcast_ipbin;
 mod duplicate_undo;
 mod duplicates_bulk;
+mod duplicates_known;
 mod duplicates_page;
 #[cfg(target_os = "linux")]
 mod electron_preview;
@@ -2938,6 +2939,7 @@ impl App {
             Command::ScanDuplicates {
                 // Installed games are never compared, hashed or offered.
                 games: self.library.file_games(),
+                scope: duplicates_known::Scope::WholeLibrary,
                 cancel,
             },
         );
@@ -2966,7 +2968,12 @@ impl App {
             id,
             Command::BuildProblemSummary {
                 library: self.library.clone(),
-                duplicates: self.duplicate_report.clone(),
+                // Only files that were compared are a problem to report.
+                duplicates: self
+                    .duplicate_report
+                    .as_ref()
+                    .filter(|report| report.origin == library::ReportOrigin::WholeLibrary)
+                    .cloned(),
             },
         );
     }
@@ -4267,6 +4274,17 @@ impl App {
                                         self.show_check_results();
                                     }
                                 }
+                                // Another check was asked for since: this one is not shown.
+                                Payload::Duplicates(report)
+                                    if self.duplicate_job.is_some_and(|current| current != id) =>
+                                {
+                                    self.activity.settle(
+                                        id,
+                                        "Replaced by a newer check".into(),
+                                        activity::Settled::Stopped,
+                                    );
+                                    free_later::free(report);
+                                }
                                 Payload::Duplicates(report) => {
                                     self.duplicate_job = None;
                                     self.activity.settle(
@@ -4300,6 +4318,9 @@ impl App {
                                     if let Some(unused) = unused {
                                         free_later::free_shared(unused);
                                     }
+                                }
+                                Payload::DuplicatesCompared(report) => {
+                                    self.ticked_duplicates_compared(id, report);
                                 }
                                 Payload::DuplicatePreview(preview) => {
                                     self.repair_preview = Some(*preview);
@@ -4551,6 +4572,7 @@ impl App {
                             }
                             if self.duplicate_job == Some(id) {
                                 self.duplicate_job = None;
+                                self.duplicate_review.comparing.clear();
                             }
                             if self.review.knowledge_job == Some(id) {
                                 self.review.knowledge_job = None;

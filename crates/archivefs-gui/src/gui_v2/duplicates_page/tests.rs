@@ -1314,3 +1314,23 @@ fn a_group_checked_before_a_new_emulator_appeared_does_not_move() {
     assert!(stale.members.iter().all(|member| member.path.exists()));
     set(&[]);
 }
+
+#[test]
+fn the_file_with_its_whole_catalogue_name_is_suggested_over_one_with_another_name() {
+    let mut bench = Bench::new();
+    let right = bench.add("Game (World).gb", "gb", b"cartridge");
+    let other = bench.add("Game.gb", "gb", b"cartridge");
+    let none = bench.report();
+    assert_eq!(none.exact_groups[0].recommendation.retained_path(), None);
+    for game in &mut bench.games {
+        game.verified_content = Some(Box::new(super::super::library::VerifiedContent {
+            names: vec!["Game (World)".into()],
+            sha1: None,
+            sha256: None,
+        }));
+    }
+    let report = bench.report();
+    let group = &report.exact_groups[0];
+    assert_eq!(group.recommendation.retained_path(), Some(right.as_path()));
+    assert_eq!(group.redundant_paths, [other]);
+}

@@ -1840,6 +1840,7 @@ fn scan_mounted(map: &StorageMap, files: &[PathBuf], root: &Path) -> ExactDuplic
     scan_on(
         map,
         files,
+        files,
         &trusted_for(root),
         &[],
         &BTreeSet::new(),
@@ -2034,4 +2035,102 @@ fn a_hard_linked_match_is_kept_among_the_places_to_read_again() {
         report.matched.iter().collect::<BTreeSet<_>>(),
         BTreeSet::from([&a, &hard])
     );
+}
+
+// ---------------------------------------------------------------------------
+// Copies known from saved checksums, and a check of some files only
+// ---------------------------------------------------------------------------
+
+#[test]
+fn saved_checksums_list_groups_that_cannot_move_until_they_are_compared() {
+    let temp = room();
+    let one = put(temp.path(), "Game (World).gb", b"cartridge");
+    let two = put(temp.path(), "Game.gb", b"cartridge");
+    let changed = put(temp.path(), "Game old.gb", b"another size");
+    let files = [one.clone(), two.clone(), changed.clone()];
+    let saved = [SavedCopies {
+        checksum: "abc".into(),
+        paths: files.to_vec(),
+    }];
+    let mut ignore = |_| {};
+    let listed = list_saved_duplicates(
+        &saved,
+        &files,
+        None,
+        &mut crate::job_progress::ProgressReporter::new(&mut ignore),
+    )
+    .unwrap();
+    assert_eq!(listed.groups.len(), 1);
+    assert_eq!(listed.storage.hashed_files, 0, "no file is read");
+    let group = &listed.groups[0];
+    assert!(group.known_by_saved_checksum());
+    assert!(group.members.iter().all(|member| member.path != changed));
+    let chosen = apply_user_choice(group, &one).unwrap();
+    assert_eq!(chosen.readiness, GroupQuarantineReadiness::Safe);
+    let refused = build_exact_duplicate_group_proposals(
+        &chosen,
+        temp.path(),
+        &mut DuplicateHashCache::new(),
+        &trusted_for(temp.path()),
+        None,
+    );
+    assert!(refused.unwrap_err().contains("not been compared again"));
+}
+
+#[test]
+fn a_check_of_some_files_still_sees_what_the_rest_of_the_library_links_to() {
+    let temp = room();
+    let one = put(temp.path(), "a/Game.gb", b"cartridge");
+    let two = put(temp.path(), "b/Game.gb", b"cartridge");
+    let link = temp.path().join("far/away/Game.gb");
+    std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&two, &link).unwrap();
+    let mut ignore = |_| {};
+    let report = scan_exact_duplicates_among(
+        &[one.clone(), two.clone()],
+        &[one, two.clone(), link],
+        &trusted_for(temp.path()),
+        None,
+        &mut crate::job_progress::ProgressReporter::new(&mut ignore),
+    )
+    .unwrap();
+    let linked = report.groups[0].members.iter().find(|m| m.path == two);
+    assert!(linked.unwrap().linked_from.is_some());
+    let advised = recommend_keeper(&report.groups[0], &BTreeSet::new(), true);
+    assert_eq!(advised.recommendation.retained_path(), Some(two.as_path()));
+}
+
+#[test]
+fn the_copy_with_its_catalogue_name_is_suggested_although_the_others_have_other_names() {
+    let temp = room();
+    let right = put(temp.path(), "Game (World).gb", b"cartridge");
+    let other = put(temp.path(), "GAME1.gb", b"cartridge");
+    let report = scan(&[right.clone(), other.clone()], temp.path());
+    let both = BTreeSet::from([right.clone(), other.clone()]);
+    let named = BTreeSet::from([right.clone()]);
+    let advised = recommend_named_keeper(&report.groups[0], &both, &named, true);
+    assert_eq!(
+        advised.recommendation.retained_path(),
+        Some(right.as_path())
+    );
+    assert!(advised.recommendation.reason().contains("catalogue"));
+    assert_eq!(advised.redundant_paths, [other.clone()]);
+    // Nothing singles one out: no name, or two right ones, or two systems.
+    for (named, same_system) in [
+        (BTreeSet::new(), true),
+        (both.clone(), true),
+        (named, false),
+    ] {
+        let none = recommend_named_keeper(&report.groups[0], &both, &named, same_system);
+        assert_eq!(none.recommendation.retained_path(), None);
+    }
+    // Something depends on the other one: no suggestion against it.
+    let mut needed = report.groups[0].clone();
+    for member in &mut needed.members {
+        if member.path == other {
+            member.own_saves = 1;
+        }
+    }
+    let none = recommend_named_keeper(&needed, &both, &BTreeSet::from([right]), true);
+    assert_eq!(none.recommendation.retained_path(), None);
 }

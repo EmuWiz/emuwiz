@@ -1135,7 +1135,7 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
 
 /// "N are extra copies of games already named correctly: left as they are."
 /// Counts the rows the previewer proved identical; reads no file.
-fn extra_copies_line(ui: &mut egui::Ui, state: &RuleState) {
+fn extra_copies_line(ui: &mut egui::Ui, state: &RuleState, actions: &mut CardActions) {
     let extra = state.memoised("extra copies".to_owned(), || {
         state
             .rows
@@ -1158,6 +1158,15 @@ fn extra_copies_line(ui: &mut egui::Ui, state: &RuleState) {
         .size(page_kit::SMALL)
         .color(blue::SECONDARY_TEXT),
     );
+    if ui
+        .button("Review the extra copies in Duplicates")
+        .on_hover_text(
+            "Opens exactly these. Nothing moves until you choose copies there and confirm.",
+        )
+        .clicked()
+    {
+        actions.open_extra_copies = true;
+    }
 }
 
 fn table(
@@ -1168,7 +1177,7 @@ fn table(
     actions: &mut CardActions,
 ) {
     crate::gui_v2::frame_watch::timed("rename header", || header_line(ui, state, busy, actions));
-    extra_copies_line(ui, state);
+    extra_copies_line(ui, state, actions);
     if std::mem::take(&mut actions.confirm) {
         state.confirming = true;
         state.start_permission_check();

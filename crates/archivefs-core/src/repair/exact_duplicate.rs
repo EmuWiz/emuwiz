@@ -550,6 +550,18 @@ pub fn recommend_keeper(
     verified: &BTreeSet<PathBuf>,
     same_system: bool,
 ) -> ExactDuplicateGroup {
+    recommend_named_keeper(group, verified, &BTreeSet::new(), same_system)
+}
+
+/// [`recommend_keeper`] where `named` holds the members that have the name the
+/// catalogue gives these contents. When that is one copy, the names of the
+/// others may differ: they are the same game under other names.
+pub fn recommend_named_keeper(
+    group: &ExactDuplicateGroup,
+    verified: &BTreeSet<PathBuf>,
+    named: &BTreeSet<PathBuf>,
+    same_system: bool,
+) -> ExactDuplicateGroup {
     if group.recommendation.retained_path().is_some()
         || matches!(group.readiness, GroupQuarantineReadiness::Blocked(_))
     {
@@ -578,7 +590,8 @@ pub fn recommend_keeper(
         blocked.multi_file = MultiFileProtection::Blocked(reason);
         return blocked;
     }
-    if !same_system || !members_share_one_name(group) {
+    let right_name = sole(&|member| named.contains(&member.path));
+    if !same_system || (right_name.is_none() && !members_share_one_name(group)) {
         return group.clone();
     }
     let unmarked = |member: &ExactDuplicateMember| {
@@ -592,6 +605,9 @@ pub fn recommend_keeper(
     let mut votes: Vec<(&ExactDuplicateMember, String)> = Vec::new();
     if let [only] = needed.as_slice() {
         votes.push((only, only.needed_here().unwrap_or_default().to_string()));
+    }
+    if let Some(only) = right_name {
+        votes.push((only, "it has the name its catalogue gives it".into()));
     }
     if let Some(only) = sole(&|member| member.storage.class == StorageClass::Local) {
         votes.push((only, "it is the only copy on this computer".into()));
@@ -722,6 +738,12 @@ pub struct ExactDuplicateGroup {
 }
 
 impl ExactDuplicateGroup {
+    /// Listed from saved checksums ([`list_saved_duplicates`]): `sha256` names
+    /// the group and is no SHA-256 of it.
+    pub fn known_by_saved_checksum(&self) -> bool {
+        self.sha256.starts_with(SAVED_KEY)
+    }
+
     /// Bytes stored more than once, whichever copy is kept. Hard links are one
     /// copy.
     pub fn redundant_bytes(&self) -> u64 {
@@ -957,6 +979,7 @@ pub fn scan_exact_duplicates_reporting(
     scan_on(
         &StorageMap::load(),
         candidates,
+        candidates,
         trusted,
         trusted_roots,
         elected_paths,
@@ -965,9 +988,144 @@ pub fn scan_exact_duplicates_reporting(
     )
 }
 
+/// [`scan_exact_duplicates_reporting`] of `candidates` only, which are files of
+/// `library`: what the rest of the library links to or lists still counts.
+pub fn scan_exact_duplicates_among(
+    candidates: &[PathBuf],
+    library: &[PathBuf],
+    trusted: &TrustedRoots,
+    cancel: Option<&AtomicBool>,
+    progress: &mut crate::job_progress::ProgressReporter<'_>,
+) -> Result<ExactDuplicateScanReport, ScanCancelled> {
+    scan_on(
+        &StorageMap::load(),
+        candidates,
+        library,
+        trusted,
+        &[],
+        &BTreeSet::new(),
+        cancel,
+        progress,
+    )
+}
+
+/// Files an earlier check saved one checksum of the whole file for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedCopies {
+    pub checksum: String,
+    pub paths: Vec<PathBuf>,
+}
+
+const SAVED_KEY: &str = "saved:";
+
+/// The groups an earlier check's saved checksums name, without reading a file:
+/// only where each copy is stored is looked at. Such a group can be reviewed
+/// and a copy chosen, and never moved: that needs
+/// [`scan_exact_duplicates_among`] of its files first.
+pub fn list_saved_duplicates(
+    saved: &[SavedCopies],
+    library: &[PathBuf],
+    cancel: Option<&AtomicBool>,
+    progress: &mut crate::job_progress::ProgressReporter<'_>,
+) -> Result<ExactDuplicateScanReport, ScanCancelled> {
+    let map = StorageMap::load();
+    let stop = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+    let total: usize = saved.iter().map(|one| one.paths.len()).sum();
+    progress.phase("Looking at the known copies", "files", Some(total as u64));
+    let mut seen = Seen::default();
+    let mut buckets: BTreeMap<(u64, String), Sha256Bucket> = BTreeMap::new();
+    let mut looked = 0;
+    for one in saved {
+        for path in &one.paths {
+            if stop() {
+                return Err(ScanCancelled);
+            }
+            progress.tick(looked);
+            looked += 1;
+            let Some(size) = seen.look(&map, path) else {
+                continue;
+            };
+            if size == 0 {
+                continue;
+            }
+            // A file of another size was changed since the check.
+            let key = format!("{SAVED_KEY}{}", one.checksum);
+            buckets
+                .entry((size, key.clone()))
+                .or_insert_with(|| Sha256Bucket {
+                    size_bytes: size,
+                    sha256: key,
+                    ..Sha256Bucket::default()
+                })
+                .paths
+                .push(path.clone());
+        }
+    }
+    progress.tick(looked);
+    progress.phase("Building results", "groups", None);
+    build_groups(&map, buckets, seen, library, &[], &BTreeSet::new(), &stop)
+}
+
+/// Where each candidate is stored, as far as it may be compared at all.
+#[derive(Default)]
+struct Seen {
+    excluded: Vec<ExcludedCandidate>,
+    summary: ScanStorageSummary,
+    observed: BTreeMap<PathBuf, FileStorage>,
+    objects: BTreeSet<(u64, u64)>,
+}
+
+impl Seen {
+    /// The size of a file that may be compared.
+    fn look(&mut self, map: &StorageMap, candidate: &Path) -> Option<u64> {
+        let summary = &mut self.summary;
+        match map.observe(candidate) {
+            Ok(storage) => {
+                if !self.objects.insert(storage.object()) {
+                    summary.hard_links += 1;
+                }
+                summary.comparable_files += 1;
+                summary.comparable_bytes += storage.size_bytes;
+                let size = storage.size_bytes;
+                self.observed.insert(candidate.to_path_buf(), storage);
+                Some(size)
+            }
+            Err(refusal) => {
+                match refusal {
+                    StorageRefusal::Virtual | StorageRefusal::Unknown => {
+                        summary.skipped_remote += 1
+                    }
+                    StorageRefusal::Symlink => {
+                        summary.symlinks += 1;
+                    }
+                    StorageRefusal::NotRegular | StorageRefusal::Unreadable(_) => {}
+                }
+                self.excluded.push(ExcludedCandidate {
+                    path: candidate.to_path_buf(),
+                    reason: refusal.to_string(),
+                });
+                None
+            }
+        }
+    }
+}
+
+/// Files with the same size and SHA-256. The legacy checksums are display only.
+#[derive(Default)]
+struct Sha256Bucket {
+    size_bytes: u64,
+    sha256: String,
+    legacy_crc32: String,
+    legacy_md5: String,
+    legacy_sha1: String,
+    paths: Vec<PathBuf>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn scan_on(
     map: &StorageMap,
     candidates: &[PathBuf],
+    library: &[PathBuf],
     trusted: &TrustedRoots,
     trusted_roots: &[PathBuf],
     elected_paths: &BTreeSet<PathBuf>,
@@ -983,48 +1141,21 @@ fn scan_on(
         "files",
         Some(candidates.len() as u64),
     );
-    let mut excluded = Vec::new();
-    let mut summary = ScanStorageSummary::default();
-    let mut observed: BTreeMap<PathBuf, FileStorage> = BTreeMap::new();
+    let mut seen = Seen::default();
     let mut by_size: BTreeMap<u64, Vec<PathBuf>> = BTreeMap::new();
-    let mut objects: BTreeSet<(u64, u64)> = BTreeSet::new();
     for (position, candidate) in candidates.iter().enumerate() {
         if stop() {
             return Err(ScanCancelled);
         }
         progress.tick(position as u64);
-        match map.observe(candidate) {
-            Ok(storage) => {
-                if !objects.insert(storage.object()) {
-                    summary.hard_links += 1;
-                }
-                summary.comparable_files += 1;
-                summary.comparable_bytes += storage.size_bytes;
-                by_size
-                    .entry(storage.size_bytes)
-                    .or_default()
-                    .push(candidate.clone());
-                observed.insert(candidate.clone(), storage);
-            }
-            Err(refusal) => {
-                match refusal {
-                    StorageRefusal::Virtual | StorageRefusal::Unknown => {
-                        summary.skipped_remote += 1
-                    }
-                    StorageRefusal::Symlink => {
-                        summary.symlinks += 1;
-                    }
-                    StorageRefusal::NotRegular | StorageRefusal::Unreadable(_) => {}
-                }
-                excluded.push(ExcludedCandidate {
-                    path: candidate.clone(),
-                    reason: refusal.to_string(),
-                });
-            }
+        if let Some(size) = seen.look(map, candidate) {
+            by_size.entry(size).or_default().push(candidate.clone());
         }
     }
     progress.tick(candidates.len() as u64);
-    let files_examined = summary.comparable_files;
+    let Seen {
+        excluded, summary, ..
+    } = &mut seen;
 
     // An empty file holds nothing to compare and frees nothing.
     by_size.retain(|size, paths| *size > 0 && paths.len() > 1);
@@ -1110,14 +1241,6 @@ fn scan_on(
     // Step 2 authorization key: (size_bytes, sha256) - the only key that
     // may ever form a group. Populated only from members of a step-1
     // bucket that already held two or more candidates.
-    struct Sha256Bucket {
-        size_bytes: u64,
-        sha256: String,
-        legacy_crc32: String,
-        legacy_md5: String,
-        legacy_sha1: String,
-        paths: Vec<PathBuf>,
-    }
     let mut sha256_buckets: BTreeMap<(u64, String), Sha256Bucket> = BTreeMap::new();
     let to_confirm: u64 = narrow_buckets
         .values()
@@ -1163,6 +1286,34 @@ fn scan_on(
     }
     progress.tick(to_confirm);
     progress.phase("Building results", "groups", None);
+    build_groups(
+        map,
+        sha256_buckets,
+        seen,
+        library,
+        trusted_roots,
+        elected_paths,
+        &stop,
+    )
+}
+
+/// The groups of files that are the same, with what depends on each copy.
+fn build_groups(
+    map: &StorageMap,
+    sha256_buckets: BTreeMap<(u64, String), Sha256Bucket>,
+    seen: Seen,
+    library: &[PathBuf],
+    trusted_roots: &[PathBuf],
+    elected_paths: &BTreeSet<PathBuf>,
+    stop: &dyn Fn() -> bool,
+) -> Result<ExactDuplicateScanReport, ScanCancelled> {
+    let Seen {
+        excluded,
+        summary,
+        observed,
+        ..
+    } = seen;
+    let files_examined = summary.comparable_files;
     // Descriptors and links near a match count even when they are not
     // candidates.
     let matched: Vec<PathBuf> = sha256_buckets
@@ -1171,7 +1322,7 @@ fn scan_on(
         .flat_map(|bucket| bucket.paths.iter().cloned())
         .collect();
     let subjects = matched.iter().map(PathBuf::as_path);
-    let Some(dependencies) = Dependencies::read(subjects, candidates, map, &stop) else {
+    let Some(dependencies) = Dependencies::read(subjects, library, map, stop) else {
         return Err(ScanCancelled);
     };
     let ownership = &dependencies.ownership;
@@ -1560,6 +1711,9 @@ fn proven_proposals(
 ) -> Result<Vec<RepairProposal>, String> {
     if group.readiness != GroupQuarantineReadiness::Safe {
         return Err("this group is not Safe to quarantine".to_string());
+    }
+    if group.known_by_saved_checksum() {
+        return Err("these files have not been compared again yet".to_string());
     }
     let Some(retained) = group.recommendation.retained_path() else {
         return Err("this group has no recommended retained copy".to_string());

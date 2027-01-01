@@ -235,6 +235,7 @@ pub(super) enum Command {
     },
     ScanDuplicates {
         games: Vec<Game>,
+        scope: super::duplicates_known::Scope,
         cancel: Arc<AtomicBool>,
     },
     /// Read-only: what the saved DAT audits say about one game.
@@ -785,6 +786,8 @@ pub(super) enum Payload {
     },
     Verification(VerificationResult),
     Duplicates(DuplicateReport),
+    /// The ticked groups of a list made from saved checksums, compared now.
+    DuplicatesCompared(DuplicateReport),
     DuplicatePreview(Box<DuplicateRepairPreview>),
     DuplicateApplied(Box<DuplicateRepairRecord>),
     DuplicateGroupsApplied(Box<super::duplicates_bulk::Outcome>),
@@ -1921,7 +1924,14 @@ pub(super) fn execute(
             super::identity_review_page::clear_system_at(&path, &archive_path)?;
             Ok(Payload::SystemCleared { archive_id })
         }
-        Command::ScanDuplicates { games, cancel } => {
+        Command::ScanDuplicates {
+            games,
+            scope,
+            cancel,
+        } if !matches!(scope, super::duplicates_known::Scope::WholeLibrary) => {
+            super::duplicates_known::look(id, games, scope, &cancel, answers)
+        }
+        Command::ScanDuplicates { games, cancel, .. } => {
             let candidates: Vec<_> = games
                 .iter()
                 .map(|game| game.archive.absolute_path.clone())

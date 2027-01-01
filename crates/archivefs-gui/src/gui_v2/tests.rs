@@ -3239,6 +3239,7 @@ fn gui_v2_duplicate_badge_keeps_separate_files_visible() {
         storage: Default::default(),
         from_previous_check: false,
         matched: Default::default(),
+        origin: Default::default(),
         exact_groups: Vec::new(),
         groups: vec![DuplicateGroup {
             exact_index: 0,
@@ -9522,6 +9523,7 @@ fn gui_v2_duplicate_scan_on_the_real_worker_emits_phase_progress() {
             7,
             super::backend::Command::ScanDuplicates {
                 games,
+                scope: super::duplicates_known::Scope::WholeLibrary,
                 cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             },
         )
@@ -9557,6 +9559,7 @@ fn gui_v2_cancelled_duplicate_scan_and_preview_stop_with_the_cancel_marker_and_c
             8,
             super::backend::Command::ScanDuplicates {
                 games: games.clone(),
+                scope: super::duplicates_known::Scope::WholeLibrary,
                 cancel: cancel.clone(),
             },
         )
@@ -9913,6 +9916,7 @@ fn the_duplicate_group_context_survives_a_page_switch_and_return() {
         storage: Default::default(),
         from_previous_check: false,
         matched: Default::default(),
+        origin: Default::default(),
         exact_groups: Vec::new(),
         groups: vec![super::library::DuplicateGroup {
             exact_index: 0,

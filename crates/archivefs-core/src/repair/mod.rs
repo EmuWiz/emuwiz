@@ -77,12 +77,12 @@ pub use duplicate_storage::{FileStorage, StorageClass, StorageMap, check_keeper_
 pub use exact_duplicate::{
     CanonicalRecommendation, EXACT_DUPLICATE_SCAN_VERSION, ExactDuplicateGroup,
     ExactDuplicateMember, ExactDuplicateScanReport, ExcludedCandidate, FullFileIdentity,
-    FullHashRefusal, GroupQuarantineReadiness, MultiFileProtection, ScanCancelled,
+    FullHashRefusal, GroupQuarantineReadiness, MultiFileProtection, SavedCopies, ScanCancelled,
     ScanStorageSummary, Surroundings, apply_user_choice, build_exact_duplicate_group_proposals,
     build_exact_duplicate_group_proposals_among, build_exact_duplicate_group_proposals_in,
-    exact_bytes_match, hash_full_file_sha256, members_share_one_name, protect_group,
-    recommend_keeper, scan_exact_duplicates, scan_exact_duplicates_reporting,
-    select_canonical_copy,
+    exact_bytes_match, hash_full_file_sha256, list_saved_duplicates, members_share_one_name,
+    protect_group, recommend_keeper, recommend_named_keeper, scan_exact_duplicates,
+    scan_exact_duplicates_among, scan_exact_duplicates_reporting, select_canonical_copy,
 };
 pub use execute::{
     RepairApplyExecution, RepairExecutionError, RepairExecutionOptions, RepairRecoveryReport,

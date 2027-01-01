@@ -8,7 +8,7 @@ use super::{
     equivalent_duplicates::bytes,
     imagery::{EmptyArt, empty_state},
     job_card::count,
-    library::{DuplicateGroup, DuplicateMember, DuplicateReport, Game},
+    library::{DuplicateGroup, DuplicateMember, DuplicateReport, Game, ReportOrigin},
     pages::{duplicate_readiness_label, primary},
 };
 use crate::ui::theme;
@@ -16,7 +16,7 @@ use archivefs_core::dat::rename_apply::model::{EntryState, TransactionOperation}
 use archivefs_core::repair::{
     CanonicalRecommendation, ExactDuplicateGroup, ExactDuplicateScanReport,
     GroupQuarantineReadiness, QUARANTINE_DIRECTORY_NAME, apply_user_choice, members_share_one_name,
-    protect_group, recommend_keeper,
+    protect_group, recommend_named_keeper,
 };
 use eframe::egui::{self, RichText};
 use serde::{Deserialize, Serialize};
@@ -113,6 +113,17 @@ fn different_switch_titles(known: &[&Game]) -> bool {
         > 1
 }
 
+/// Whether the file goes by the name the catalogue verified for it.
+fn has_its_catalogue_name(game: &Game) -> bool {
+    let stem = game.archive.absolute_path.file_stem();
+    game.verified_content.as_ref().is_some_and(|content| {
+        content
+            .names
+            .iter()
+            .any(|name| stem == Some(std::ffi::OsStr::new(name)))
+    })
+}
+
 /// What the library knows that bytes do not: groups that are never changed,
 /// and which copy the evidence points to.
 fn judge(mut group: ExactDuplicateGroup, known: &[&Game]) -> ExactDuplicateGroup {
@@ -140,7 +151,12 @@ fn judge(mut group: ExactDuplicateGroup, known: &[&Game]) -> ExactDuplicateGroup
         .filter(|game| game.dat_exact.is_some())
         .map(|game| game.archive.absolute_path.clone())
         .collect();
-    recommend_keeper(&group, &verified, same_system)
+    let named: BTreeSet<PathBuf> = known
+        .iter()
+        .filter(|game| has_its_catalogue_name(game))
+        .map(|game| game.archive.absolute_path.clone())
+        .collect();
+    recommend_named_keeper(&group, &verified, &named, same_system)
 }
 
 /// What the save check before a move covers, for the page and the question.
@@ -326,6 +342,7 @@ pub(super) fn build_report(
         storage: report.storage,
         from_previous_check: false,
         matched: Arc::new(report.matched),
+        origin: ReportOrigin::WholeLibrary,
     }
 }
 
@@ -573,6 +590,10 @@ pub(super) struct State {
     pub(super) kind: Option<archivefs_core::library_cleanup::duplicates::CopyKind>,
     /// Several groups at once.
     pub(super) bulk: super::duplicates_bulk::State,
+    /// What saved checksums tell was asked for since the page was opened.
+    pub(super) asked_known: bool,
+    /// The ticked groups being compared now: each copy, and the one to keep.
+    pub(super) comparing: HashMap<PathBuf, PathBuf>,
     /// Tests: where ignored groups are saved instead of the settings folder.
     pub(super) ignore_path: Option<PathBuf>,
 }
@@ -840,6 +861,7 @@ impl App {
         });
         self.duplicate_repair_status(ui);
         self.duplicates_bulk_parts(ui);
+        self.look_up_known_copies();
         let Some(report) = self.duplicate_report.take() else {
             self.duplicates_not_checked(ui);
             if !first {
@@ -873,6 +895,13 @@ impl App {
                 });
                 None
             }
+            Action::Preview(index) if report.origin == ReportOrigin::SavedChecksums => {
+                if let Some(group) = report.exact_groups.get(index) {
+                    let group = self.duplicate_review.effective(group);
+                    self.compare_chosen_copies(&[group]);
+                }
+                None
+            }
             Action::Preview(index) => Some(index),
             Action::Tick(sha, on) => {
                 self.duplicate_review.bulk.tick(sha, on);
@@ -889,9 +918,13 @@ impl App {
             }
             Action::PreviewTicked => {
                 let groups = self.duplicate_review.ticked_groups(&report);
-                self.duplicate_review
-                    .bulk
-                    .open(groups, report.matched.clone());
+                if report.origin == ReportOrigin::SavedChecksums {
+                    self.compare_chosen_copies(&groups);
+                } else {
+                    self.duplicate_review
+                        .bulk
+                        .open(groups, report.matched.clone());
+                }
                 None
             }
             Action::CheckAgain => {
@@ -991,25 +1024,45 @@ impl App {
         self.duplicate_review.load_ignores();
         self.duplicate_review.refresh(report);
         let storage = &report.storage;
-        ui.label(format!(
-            "{} files examined · {} exact groups · {} files shared a size, {} were read completely",
-            count(report.files_examined as u64),
-            count(report.groups.len() as u64),
-            count(storage.same_size_files as u64),
-            count(storage.hashed_files as u64),
-        ));
+        ui.label(match report.origin {
+            ReportOrigin::WholeLibrary => format!(
+                "{} files examined · {} exact groups · {} files shared a size, {} were read completely",
+                count(report.files_examined as u64),
+                count(report.groups.len() as u64),
+                count(storage.same_size_files as u64),
+                count(storage.hashed_files as u64),
+            ),
+            ReportOrigin::SavedChecksums => format!(
+                "{} groups of identical files, by the checksums earlier checks saved. The ones you choose are compared again before anything moves.",
+                count(report.groups.len() as u64),
+            ),
+            ReportOrigin::ExtraCopies => format!(
+                "{} games with extra copies, from Rename Games. They were compared just now.",
+                count(report.groups.len() as u64),
+            ),
+        });
+        if let Some(job) = self
+            .duplicate_job
+            .and_then(|id| self.activity.jobs.get(&id))
+            && super::job_card::show(ui, job, false).cancel
+        {
+            job.request_cancel();
+        }
         if report.from_previous_check {
             ui.colored_label(
                 theme::warning(ui),
                 "These are the results of the previous check, from before your last quarantine. EmuWiz reads a group again before it moves anything in it.",
             );
         }
-        let busy = self.repair_job.is_some() || self.repair_preview.is_some();
+        let busy = self.repair_job.is_some()
+            || self.repair_preview.is_some()
+            || self.duplicate_job.is_some();
         let mut action = None;
-        if ui
-            .add_enabled(!busy, egui::Button::new("Check again"))
-            .clicked()
-        {
+        let again = match report.origin {
+            ReportOrigin::WholeLibrary => "Check again",
+            _ => "Look through the whole library",
+        };
+        if ui.add_enabled(!busy, egui::Button::new(again)).clicked() {
             action = Some(Action::CheckAgain);
         }
         if storage.skipped_remote + storage.symlinks + storage.hard_links > 0 {

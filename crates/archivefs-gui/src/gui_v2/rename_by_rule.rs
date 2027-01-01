@@ -2483,6 +2483,16 @@ impl App {
         if actions.open_history {
             self.open_newest_history();
         }
+        if actions.open_extra_copies {
+            let rows = self
+                .rename_rule
+                .rows
+                .iter()
+                .filter(|row| is_extra_copy(row))
+                .cloned()
+                .collect();
+            self.open_extra_copies(rows);
+        }
         if actions.use_tidy {
             self.rename_rule.kind = RuleKind::Cleanup;
             actions.preview = true;
@@ -2737,6 +2747,8 @@ pub(super) struct CardActions {
     pub use_tidy: bool,
     /// Library titles were changed: open History at that change.
     pub open_history: bool,
+    /// Show the extra copies in Duplicates.
+    pub open_extra_copies: bool,
 }
 
 /// The rule leaves this name alone: nothing to do and nothing to look at.

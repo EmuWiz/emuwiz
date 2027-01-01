@@ -61,7 +61,11 @@ impl App {
         fn at<T>(list: Option<&Vec<T>>) -> (usize, usize) {
             list.map_or((0, 0), |list| (list.as_ptr() as usize, list.len()))
         }
-        let exact = self.duplicate_report.as_ref().map(|r| &r.exact_groups);
+        let exact = self
+            .duplicate_report
+            .as_ref()
+            .filter(|report| report.origin == super::library::ReportOrigin::WholeLibrary)
+            .map(|report| &report.exact_groups);
         let optical = self.equiv.optical.as_ref().map(|r| &r.groups);
         let n64 = self.equiv.n64.as_ref().map(|r| &r.groups);
         let seen = [
