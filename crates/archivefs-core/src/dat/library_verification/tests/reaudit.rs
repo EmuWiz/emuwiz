@@ -4324,6 +4324,78 @@ mod first_matching {
             assert!(c.not_listed_rows().iter().any(|row| row.0 == 5));
         }
 
+        /// r15 (owner: "Recheck only games affected by relevant catalogue
+        /// changes", without reading what is already known): a game listed
+        /// in none of an earlier set has no result row, only that record.
+        /// When the lists change it is screened from the record's hashes,
+        /// the file unread. A record altered to name another game shows it:
+        /// the screen follows the record, so it does not see "in none".
+        #[test]
+        fn a_game_listed_in_none_is_screened_again_from_its_saved_hashes() {
+            let mut c = c64_checked_against_one_list();
+            add_list(
+                &mut c,
+                "c64-arcade",
+                "Arcade",
+                ("Arcade Only", tape("Arcade Only")),
+            );
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            let conn = rusqlite::Connection::open(&c.f.db).unwrap();
+            let record = |conn: &rusqlite::Connection| -> (String, Vec<u8>) {
+                conn.query_row(
+                    "SELECT set_sha256, facts_json FROM dat_catalogue_set_no_matches WHERE archive_id = 5",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+            };
+            let (first_set, facts) = record(&conn);
+            // Only the record is left to say anything about the game.
+            conn.execute(
+                "DELETE FROM library_dat_identities WHERE archive_id = 5",
+                [],
+            )
+            .unwrap();
+            let other = c.f.root.join("other.tap");
+            std::fs::write(&other, tape("Arcade Only")).unwrap();
+            let hashes =
+                crate::identity_source::hashing::hash_file(&other, &TrustedRoots::none(), None)
+                    .unwrap();
+            let mut facts: serde_json::Value = serde_json::from_slice(&facts).unwrap();
+            facts["audited_hashes"]["crc32"] = hashes.crc32.into();
+            facts["audited_hashes"]["md5"] = hashes.md5.into();
+            facts["audited_hashes"]["sha1"] = hashes.sha1.into();
+            conn.execute(
+                "UPDATE dat_catalogue_set_no_matches SET facts_json = ?1 WHERE archive_id = 5",
+                [serde_json::to_vec(&facts).unwrap()],
+            )
+            .unwrap();
+            add_list(
+                &mut c,
+                "c64-new-pack",
+                "Puzzle",
+                ("Nobody Lists Me", tape("Nobody lists me")),
+            );
+            assert!(is_planned(&c.plan(), 5), "another set: screened again");
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            assert_eq!(
+                record(&conn).0,
+                first_set,
+                "screened from the saved hashes: not seen as in none of the new set"
+            );
+            assert!(rows_of(&c, 5).is_empty(), "the save read the real file");
+
+            // Once the file changes, the record's hashes are no longer used.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::fs::write(c.f.root.join("unlisted.tap"), tape("Nobody lists me")).unwrap();
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            assert_ne!(
+                record(&conn).0,
+                first_set,
+                "read, and in none of the new set"
+            );
+        }
+
         #[test]
         fn a_stopped_or_failed_run_never_records_not_listed() {
             // Stopped while reading the second list.
