@@ -406,6 +406,12 @@ mod tests {
             archivefs_core::dat::rom_organisation::name_sources::checked_needs_choice("2026-12-26"),
         );
         assert_eq!(not_ready(&state, &saved), Some(NotReady::NeedsDecision));
+        // A decision is counted once: never also under "No catalogue match".
+        assert!(!super::super::check_pill(
+            &state,
+            &saved,
+            super::super::RowFilter::NoMatch
+        ));
         // A file that changed since its check is neither.
         let mut changed = page();
         changed.check_games.set_outcome(

@@ -983,6 +983,11 @@ pub(super) fn check_pill(state: &RuleState, row: &RuleRow, filter: RowFilter) ->
     if row.preview.is_ok() {
         return false;
     }
+    // A game whose lists disagree is a decision, counted under Needs review
+    // only: never also as "no catalogue match".
+    if filter == RowFilter::NoMatch && needs_decision(state, row) {
+        return false;
+    }
     matches!(
         (filter, catalogue_route::state_of(state, row)),
         (
@@ -4462,6 +4467,7 @@ mod tests {
         assert_eq!(named.preview.as_ref().unwrap_err(), names::NAME_UNCHANGED);
         assert_eq!(row_group(&named), RenameGroup::LeftAsIs);
         assert!(unchanged(&named));
+        assert_eq!(titles::row_title_only_reason(&named), names::NAME_UNCHANGED);
         let no_match = held("nomatch.gb", names::checked_not_listed("2026-12-26"));
         assert_eq!(row_group(&no_match), RenameGroup::CheckedNoMatch);
         // The page's own read-only reason still groups as such.

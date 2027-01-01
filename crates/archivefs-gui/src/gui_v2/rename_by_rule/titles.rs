@@ -332,6 +332,8 @@ pub(super) fn row_title_only_reason(row: &RuleRow) -> &str {
     match &row.preview {
         Err(why) if !title_only(&row.source) && why == NO_VERIFIED_NAME => CHECK_IT_FIRST,
         Err(why) if !title_only(&row.source) => why,
+        // Read-only storage is the reason only for a game it holds back.
+        Err(why) if only_read_only(&row.source) => why,
         _ => title_only_reason(&row.source),
     }
 }
