@@ -13,7 +13,7 @@
 //! backup back byte for byte while the list is still as the repair left it.
 
 use super::{Preview, Proof, sha256_hex};
-use crate::retroarch_playlist_relink::relink_text;
+use crate::retroarch_playlist_relink::relink_paths_only;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -116,8 +116,8 @@ pub struct Applied {
 
 pub const RUNNING: &str = "RetroArch is running and rewrites its playlists when it closes: close it and try again. Nothing was changed.";
 
-/// Whether `after` is `before` with only `"path"` and `"label"` lines changed
-/// (same number of lines, every other line byte for byte the same).
+/// Whether `after` is `before` with only `"path"` lines changed (same number
+/// of lines, every other line, labels included, byte for byte the same).
 pub(crate) fn only_paths_and_labels_differ(before: &str, after: &str) -> bool {
     let (mut old, mut new) = (before.split('\n'), after.split('\n'));
     loop {
@@ -127,7 +127,7 @@ pub(crate) fn only_paths_and_labels_differ(before: &str, after: &str) -> bool {
                 if a != b {
                     let key = |line: &str| {
                         let line = line.trim_start();
-                        line.starts_with("\"path\":") || line.starts_with("\"label\":")
+                        line.starts_with("\"path\":")
                     };
                     if !(key(a) && key(b)) {
                         return false;
@@ -275,7 +275,7 @@ pub fn apply(
             );
             continue;
         }
-        match relink_text(&text, &plan.moves) {
+        match relink_paths_only(&text, &plan.moves) {
             Ok(Some((after, _))) if !only_paths_and_labels_differ(&text, &after) => skip(
                 &mut applied,
                 "writing it would have re-ordered or re-formatted the list, so it was left exactly as it is".into(),
@@ -418,7 +418,7 @@ pub fn undo(folder: &Path, operation: &str, running: bool, now: u64) -> Result<U
             .iter()
             .map(|(old, new)| (new.clone(), old.clone()))
             .collect();
-        match relink_text(&text, &back) {
+        match relink_paths_only(&text, &back) {
             Ok(Some((before, _))) => {
                 let result = keep_backup(list, now, text.as_bytes()).and_then(|_| {
                     crate::atomic_write_text(list, &before).map_err(|error| error.to_string())

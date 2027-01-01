@@ -448,7 +448,7 @@ mod apply_tests {
             PathBuf::from("/new/zx/Game (1987).tzx"),
         )]);
         let text = "{\n  \"items\": [\n    {\n      \"path\": \"/old/zx/Game.7z#Game.tzx\",\n      \"label\": \"Custom\"\n    }\n  ]\n}\n";
-        let (after, _) = crate::retroarch_playlist_relink::relink_text(text, &moves)
+        let (after, _) = crate::retroarch_playlist_relink::relink_paths_only(text, &moves)
             .unwrap()
             .unwrap();
         assert!(after.contains("\"/new/zx/Game (1987).tzx\""), "{after}");
@@ -464,4 +464,26 @@ fn a_size_match_is_never_ticked_by_default_and_never_called_verified() {
     assert!(Kind::Proven(Proof::Catalogue, "/new/gb/A.gb".into()).ticked());
     assert!(!Proof::Size.label().contains("same file"));
     assert!(Proof::Size.label().contains("not verified"));
+}
+
+#[test]
+fn a_repair_changes_no_label_even_one_made_from_the_old_file_name() {
+    let text = "{\n  \"items\": [\n    {\n      \"path\": \"/old/gb/Game.gb\",\n      \"label\": \"Game\"\n    }\n  ]\n}\n";
+    let moves = BTreeMap::from([(
+        PathBuf::from("/old/gb/Game.gb"),
+        PathBuf::from("/new/gb/Game (World).gb"),
+    )]);
+    let (after, n) = crate::retroarch_playlist_relink::relink_paths_only(text, &moves)
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(
+        after,
+        text.replace("/old/gb/Game.gb", "/new/gb/Game (World).gb")
+    );
+    // A rename still renames the title it derived.
+    let (renamed, _) = crate::retroarch_playlist_relink::relink_text(text, &moves)
+        .unwrap()
+        .unwrap();
+    assert!(renamed.contains("\"label\": \"Game (World)\""));
 }

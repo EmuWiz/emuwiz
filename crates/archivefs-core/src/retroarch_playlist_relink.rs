@@ -268,6 +268,23 @@ pub fn relink_text(
     text: &str,
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> Result<Option<(String, usize)>, String> {
+    relink_text_with(text, moves, true)
+}
+
+/// [`relink_text`] that never touches a label: only the game paths change.
+/// A playlist repair uses it, so every title stays as the person has it.
+pub fn relink_paths_only(
+    text: &str,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) -> Result<Option<(String, usize)>, String> {
+    relink_text_with(text, moves, false)
+}
+
+fn relink_text_with(
+    text: &str,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+    follow_labels: bool,
+) -> Result<Option<(String, usize)>, String> {
     let mut value: Value = serde_json::from_str(text).map_err(|_| LEGACY_REASON.to_string())?;
     let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) else {
         return Err("JSON without an items list".into());
@@ -304,7 +321,8 @@ pub fn relink_text(
             // The label follows the file name only while it is the title
             // RetroArch derived from the old name; a label the person edited
             // stays. The same rule runs backwards on Undo.
-            if let Some(game) = listed_game(file, |game| moves.contains_key(game))
+            if follow_labels
+                && let Some(game) = listed_game(file, |game| moves.contains_key(game))
                 && game == Path::new(file)
                 && let Some(new_file) = moves.get(game)
                 && let Some(label) = item.get("label").and_then(Value::as_str)
