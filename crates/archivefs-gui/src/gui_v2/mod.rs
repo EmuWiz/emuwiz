@@ -46,6 +46,7 @@ mod doctor_storage;
 mod documents;
 mod dreamcast_ipbin;
 mod duplicate_undo;
+pub(crate) use duplicate_undo::undo_quarantine_journal;
 mod duplicates_bulk;
 mod duplicates_known;
 mod duplicates_page;

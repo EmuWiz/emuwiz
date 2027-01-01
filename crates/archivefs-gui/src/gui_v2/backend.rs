@@ -2076,9 +2076,9 @@ pub(super) fn execute(
             generation,
         } => {
             use super::duplicate_undo::{keep_saved_checks, still_aside, undo_only};
-            let before = still_aside(&record);
+            let before = still_aside(&record.transaction);
             let result = undo_only(*record, only, &cancel, generation);
-            keep_saved_checks(&before, &result.record, &cancel);
+            keep_saved_checks(&before, &result.record.transaction, &cancel);
             Ok(Payload::DuplicateUndone(Box::new(result)))
         }
         Command::RemoveQuarantined { wanted, cancel } => {

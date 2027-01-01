@@ -1262,3 +1262,22 @@ fn history_page_shows_pending_undo_only_on_the_matching_receipt() {
         "a pending Undo must not queue another"
     );
 }
+
+#[test]
+fn repair_history_puts_a_quarantine_back_the_same_way() {
+    let fx = Fixture::new(2);
+    let mut transaction = fx.record.transaction.clone();
+    let folders = transaction.created_directories.clone();
+    assert!(!folders.is_empty() && folders.iter().all(|folder| folder.exists()));
+    crate::optical_conversion_page::rollback_journal_transaction(
+        &mut transaction,
+        &fx.record.journal_dir,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    for entry in &transaction.entries {
+        assert!(entry.source_path.exists() && !entry.destination_path.exists());
+    }
+    // Only the quarantine's own Undo also takes its empty folders away.
+    assert!(folders.iter().all(|folder| !folder.exists()));
+}

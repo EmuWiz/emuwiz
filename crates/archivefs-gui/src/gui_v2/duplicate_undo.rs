@@ -1,12 +1,12 @@
 //! Duplicate-quarantine Undo presentation. The core remains the sole rollback engine.
 use archivefs_core::repair::quarantine_removal::removed_for_good;
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use archivefs_core::dat::rename_apply::{
-    journal,
-    model::{EntryState, RollbackResult, TransactionEntry, TransactionState},
+    RollbackOutcome, journal,
+    model::{EntryState, RenameTransaction, RollbackResult, TransactionEntry, TransactionState},
 };
 use archivefs_core::repair::{QuarantineRollbackOutcome, rollback_quarantine_entries};
 
@@ -119,11 +119,10 @@ fn same_receipt(a: &DuplicateRepairRecord, b: &DuplicateRepairRecord) -> bool {
 /// where their contents are still the same.
 pub(super) fn keep_saved_checks(
     before: &TransactionSnapshot,
-    after: &DuplicateRepairRecord,
+    after: &RenameTransaction,
     cancel: &AtomicBool,
 ) {
     let back: Vec<&TransactionEntry> = after
-        .transaction
         .entries
         .iter()
         .filter(|entry| entry.state == EntryState::RolledBack)
@@ -141,14 +140,31 @@ pub(super) fn keep_saved_checks(
 /// Where the files of a receipt that are still in quarantine lie.
 pub(super) type TransactionSnapshot = BTreeSet<PathBuf>;
 
-pub(super) fn still_aside(record: &DuplicateRepairRecord) -> TransactionSnapshot {
-    record
-        .transaction
+pub(super) fn still_aside(transaction: &RenameTransaction) -> TransactionSnapshot {
+    transaction
         .entries
         .iter()
         .filter(|entry| needs_restore(entry))
         .map(|entry| entry.destination_path.clone())
         .collect()
+}
+
+/// Undo of a quarantine receipt chosen in Repair History or DATs; `None` for
+/// any other receipt.
+pub(crate) fn undo_quarantine_journal(
+    transaction: &mut RenameTransaction,
+    journal_dir: &Path,
+    cancel: &AtomicBool,
+) -> Option<Result<RollbackOutcome, String>> {
+    use super::history_view::{Source, source_of};
+    if source_of(transaction) != Source::DuplicateQuarantine {
+        return None;
+    }
+    let root = PathBuf::from(&transaction.source_scan_root);
+    let before = still_aside(transaction);
+    let outcome = rollback_quarantine_entries(transaction, journal_dir, cancel, &root, None);
+    keep_saved_checks(&before, transaction, cancel);
+    Some(outcome.map(|done| done.rollback))
 }
 
 impl App {

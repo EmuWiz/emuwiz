@@ -125,6 +125,10 @@ fn only_the_named_file_goes_and_the_other_can_still_be_put_back() {
         removed_for_good(&aside.on_disk().entries[0]),
         Some(outcome.freed)
     );
+    // Repair History then asks for nothing more about this receipt.
+    let settled = aside.on_disk();
+    assert!(crate::dat::rename_apply::classify_recovery_cleanup(&settled).is_stale());
+    assert!(crate::repair::reverify_transaction(&settled).is_empty());
     // Asked for again, there is nothing left to do.
     assert!(aside.remove(&[gone]).unwrap().removed.is_empty());
 }
