@@ -150,6 +150,25 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(self.ran, 2)
         self.assertEqual(self.record({'kind': 'goal', 'goal_id': 'lives'})['request']['objective']['goal_id'], 'lives')
 
+    def test_a_cheat_whose_value_falls_without_it_and_holds_with_it_twice_is_verified_with_its_evidence(self):
+        def ram(name, side, values):
+            for i, v in enumerate(values):
+                with open(f'{self.root}/research/{name}-{side}{i}.ram', 'wb') as f: f.write(bytes(0xFF10) + bytes([v]) + bytes(0xEF))
+        for name in ('e1', 'e1-again', 'e2', 'e2-again'): ram(name, 'control', [3, 2]); ram(name, 'test', [3, 3] if name.startswith('e1') else [3, 2])
+        watch = {'watch': {'addr': 0xFFFF10, 'size': 1}}
+        self.found = [{'title': 'Infinite lives', 'status': 'unverified lead', 'recipe': watch, 'verify_runs': ['research/e1', 'research/e1-again'], 'verify_alive': [True, True]},
+                      {'title': 'Lives that still fall', 'status': 'unverified lead', 'recipe': watch, 'verify_runs': ['research/e2', 'research/e2-again'], 'verify_alive': [True, True]},
+                      {'title': 'Tried once', 'status': 'unverified lead', 'recipe': watch, 'verify_runs': ['research/e1']},
+                      {'title': 'A screen change', 'status': 'screen change reproduced (meaning needs a human look at the picture)', 'recipe': {}}]
+        self.seconds = 12 * 60   # the whole budget was used, and a verified result still ends as done
+        self.run_job(objective={'kind': 'goal', 'goal_id': 'lives'})
+        d = self.record({'kind': 'goal', 'goal_id': 'lives'})
+        self.assertEqual([f['proof'] for f in d['findings']], ['verified', 'experimental', 'experimental', 'experimental'])
+        self.assertEqual((d['state'], d['reason']), ('done', '1 verified, 3 experimental'))
+        kept = json.load(open(f"{self.root}/research/jobs/{d['job_key']}/{d['findings'][0]['evidence']}"))
+        self.assertEqual((kept['passed'], kept['runs'][0]), (True, {'control': [3, 2], 'test': [3, 3]}))
+        self.assertIn('still fell', d['findings'][1]['verification'])
+
     def test_a_used_up_budget_stops_the_look_for_good(self):
         self.seconds = 5 * 60
         self.run_job(budget={'minutes_per_game': 5})

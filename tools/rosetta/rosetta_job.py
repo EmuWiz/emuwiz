@@ -12,6 +12,7 @@ import rosetta_providers as P
 import rosetta_systems as RS
 import rosetta_lease as L
 import rosetta_record as JR
+import rosetta_verify as V
 
 MODEL_WAIT = 1800   # seconds a job waits for Big Brain's model (a cold start may take 25 minutes); a running game ends the wait with its reason
 
@@ -78,13 +79,25 @@ def big_brain(lease, prov, minutes, game, pname):
     return lease, (None if ok else why)
 
 def close_record(rec, r, minutes):
-    """After a run: its findings go into the record as experimental, then the final state. No automatic check exists yet that can
-    tell what a screen change means, so nothing is marked verified here; a reproduced screen change stays experimental."""
+    """After a run: its findings go into the record as experimental, then the targeted check, then the final state. A screen that
+    merely changed stays experimental; only a value seen to fall without the code and hold with it, twice, is marked verified."""
     try: found = json.load(open(os.path.join(R.ROOT, r['out'], 'recipes.json')))
     except Exception: found = []
-    rec.add_findings(r.get('out') or '', found)
+    run = r.get('out') or ''
+    rec.add_findings(run, found)
     rec.set('verifying')
-    rec.finish(r.get('seconds') or 0, minutes, rec.verify(lambda f: None))
+    source = {f'{run}#{n}': f for n, f in enumerate(found, 1)}
+    def check(f):
+        """A finding is checked only when the engine named the value it is about (`recipe.watch`) and ran its experiment at least
+        twice (`verify_runs`: the experiments' file prefixes). Everything else stays experimental."""
+        src = source.get(f['id']) or {}; watch = (src.get('recipe') or {}).get('watch') or {}; runs = src.get('verify_runs') or []
+        if 'addr' not in watch or len(runs) < V.MIN_RUNS: return None
+        kept = f"verification-{f['id'].rsplit('#', 1)[-1]}.json"
+        v = V.check([os.path.join(R.ROOT, p) for p in runs], int(watch['addr']), int(watch.get('size') or 1), 0x1ffff if r.get('system') == 'snes' else 0xffff,
+                    alive=src.get('verify_alive'), save_to=os.path.join(rec.dir, kept))
+        f['evidence'] = kept; f['verification'] = v['why']
+        return v['passed'] is True
+    rec.finish(r.get('seconds') or 0, minutes, rec.verify(check))
     event(ev='record', game=os.path.basename(r.get('file') or ''), job_key=rec.key, state=rec.doc['state'], text=rec.doc['reason'])
 
 def main(jobfile):

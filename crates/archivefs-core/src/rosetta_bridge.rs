@@ -25,7 +25,7 @@ pub const REQUIRED_HELPER_VERSION: u64 = 5;
 /// provider layer and the per-system profile table. No game data, no findings, no keys, no personal paths (a test guards that). The
 /// research engine and the collection stay in the person's own ROSETTA folder. Every non-test `.py` file in `tools/rosetta/` must be
 /// listed here (a test fails otherwise), so a new dependency cannot be forgotten and later platforms need only a table entry.
-pub const HELPER_FILES: [(&str, &str); 6] = [
+pub const HELPER_FILES: [(&str, &str); 7] = [
     (
         "rosetta_bridge.py",
         include_str!("../../../tools/rosetta/rosetta_bridge.py"),
@@ -49,6 +49,10 @@ pub const HELPER_FILES: [(&str, &str); 6] = [
     (
         "rosetta_systems.py",
         include_str!("../../../tools/rosetta/rosetta_systems.py"),
+    ),
+    (
+        "rosetta_verify.py",
+        include_str!("../../../tools/rosetta/rosetta_verify.py"),
     ),
 ];
 

@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Checks of the targeted verification (rosetta_verify.py). No emulator, no model:  python3 -I tools/rosetta/test_rosetta_verify.py"""
+import json, os, sys, tempfile, unittest
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import rosetta_verify as V
+
+FALLS, HOLDS = [3, 3, 2], [3, 3, 3]
+run = lambda c=FALLS, t=HOLDS: {'control': list(c), 'test': list(t)}
+
+class JudgeTest(unittest.TestCase):
+    def test_a_value_that_falls_without_the_code_and_holds_with_it_twice_passes(self):
+        v = V.judge([run(), run()], alive=[True, True])
+        self.assertTrue(v['passed']); self.assertIn('fell from 3 to 2', v['why']); self.assertIn('2 tries', v['why'])
+
+    def test_one_try_is_never_enough(self):
+        self.assertFalse(V.judge([run()])['passed'])
+
+    def test_buttons_that_do_not_cost_the_value_prove_nothing(self):
+        v = V.judge([run(c=[3, 3, 3]), run(c=[3, 3, 3])])
+        self.assertFalse(v['passed']); self.assertIn('did not fall', v['why'])
+
+    def test_a_code_that_lets_the_value_fall_fails(self):
+        self.assertIn('still fell', V.judge([run(t=[3, 2, 3]), run(t=[3, 2, 3])])['why'])
+
+    def test_a_value_that_rises_with_the_code_still_counts_as_held(self):
+        self.assertTrue(V.judge([run(t=[3, 9, 9]), run(t=[3, 9, 9])])['passed'])
+
+    def test_different_numbers_in_the_second_try_fail(self):
+        self.assertIn('different numbers', V.judge([run(), run(c=[3, 2, 1])])['why'])
+
+    def test_runs_that_start_apart_or_lack_checkpoints_or_addresses_fail(self):
+        self.assertFalse(V.judge([run(t=[9, 9, 9]), run(t=[9, 9, 9])])['passed'])
+        self.assertFalse(V.judge([run(c=[3], t=[3]), run(c=[3], t=[3])])['passed'])
+        self.assertFalse(V.judge([run(c=[3, None, 2]), run(c=[3, None, 2])])['passed'])
+        self.assertFalse(V.judge([run(t=[3, 3]), run(t=[3, 3])])['passed'])
+
+    def test_a_game_that_died_with_the_code_on_fails(self):
+        self.assertIn('did not keep running', V.judge([run(), run()], alive=[True, False])['why'])
+        self.assertFalse(V.judge([run(), run()], alive=[True])['passed'])
+
+class FilesTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); self.dir = self.tmp.name
+    def tearDown(self): self.tmp.cleanup()
+    def write(self, name, side, values, addr=0xFF10, size=1):
+        for i, v in enumerate(values):
+            ram = bytearray(0x10000); ram[addr:addr + size] = v.to_bytes(size, 'big')
+            with open(f'{self.dir}/{name}-{side}{i}.ram', 'wb') as f: f.write(ram)
+        return f'{self.dir}/{name}'
+
+    def test_the_saved_memory_of_two_experiments_is_read_judged_and_the_evidence_kept(self):
+        for name in ('e1', 'e2'): self.write(name, 'control', FALLS); self.write(name, 'test', HOLDS)
+        v = V.check([self.dir + '/e1', self.dir + '/e2'], 0xFFFF10, alive=[True, True], save_to=self.dir + '/verification-1.json')
+        self.assertTrue(v['passed'])
+        kept = json.load(open(self.dir + '/verification-1.json'))
+        self.assertEqual((kept['passed'], kept['address'], kept['experiments'], kept['runs'][0]), (True, 0xFFFF10, ['e1', 'e2'], run()))
+
+    def test_two_byte_values_and_missing_files(self):
+        for name in ('e1', 'e2'): self.write(name, 'control', [500, 300], size=2); self.write(name, 'test', [500, 500], size=2)
+        self.assertTrue(V.check([self.dir + '/e1', self.dir + '/e2'], 0xFF10, size=2)['passed'])
+        self.assertFalse(V.check([self.dir + '/e1', self.dir + '/nothing'], 0xFF10, size=2)['passed'])
+        self.assertIsNone(V.value(b'\x00' * 4, 3, size=2, mask=0xffff))
+
+if __name__ == '__main__': unittest.main()

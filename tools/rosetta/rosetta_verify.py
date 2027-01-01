@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Targeted verification of one cheat for a goal such as lives, health or money: the only way a research finding becomes 'verified'.
+
+The question is narrow on purpose: on the same game file and the same button presses, does the watched value FALL without the
+code and HOLD with it, every time it is tried? The emulator experiment already saves the game's memory at each checkpoint for the
+untouched run ('control') and the run with the code ('test'); this file only reads those and decides. It starts no emulator and
+no model, and it never says 'verified' for a screen that merely looks different."""
+import json, os
+
+MIN_RUNS = 2   # a single run proves nothing: the same result is needed at least twice
+
+def value(ram, addr, size=1, mask=0xffff):
+    """The big-endian value of `size` bytes at `addr` in one saved memory image, or None when it is not inside it."""
+    at = addr & mask
+    if size not in (1, 2, 4) or at + size > len(ram): return None
+    return int.from_bytes(ram[at:at + size], 'big')
+
+def read_run(prefix, addr, size=1, mask=0xffff):
+    """{'control': [v0, v1, ...], 'test': [...]} from the files one experiment left: <prefix>-control<i>.ram and <prefix>-test<i>.ram."""
+    out = {}
+    for side in ('control', 'test'):
+        vals, i = [], 0
+        while os.path.isfile(f'{prefix}-{side}{i}.ram') and not os.path.islink(f'{prefix}-{side}{i}.ram'):
+            with open(f'{prefix}-{side}{i}.ram', 'rb') as f: vals.append(value(f.read(), addr, size, mask))
+            i += 1
+        out[side] = vals
+    return out
+
+def judge(runs, alive=None):
+    """runs: one {'control': [...], 'test': [...]} per repetition. Returns {'passed': bool, 'why': sentence, 'runs': runs}.
+    Passes only when, in every repetition: the value was read at two or more checkpoints on both sides, it starts the same on both
+    sides, it ends LOWER than it began without the code, it never goes below its start with the code, and every repetition gave the
+    same numbers. `alive` (one bool per repetition, from the experiment's own screen check) must be true where it is given."""
+    no = lambda why: {'passed': False, 'why': why, 'runs': runs}
+    if len(runs) < MIN_RUNS: return no(f'tried {len(runs)} time(s); the same result is needed at least {MIN_RUNS} times')
+    for r in runs:
+        c, t = r.get('control') or [], r.get('test') or []
+        if len(c) < 2 or len(t) < 2 or len(c) != len(t): return no('the value was not read at two or more checkpoints on both sides')
+        if any(v is None for v in c + t): return no('the watched address is outside the saved memory')
+        if c[0] != t[0]: return no('the value did not start the same with and without the code, so the two runs cannot be compared')
+        if not c[-1] < c[0]: return no('without the code the value did not fall, so these button presses do not test it')
+        if min(t) < t[0]: return no('with the code the value still fell')
+    if any(r != runs[0] for r in runs[1:]): return no('the repetitions gave different numbers')
+    if alive is not None and not (len(alive) == len(runs) and all(a is True for a in alive)): return no('the game did not keep running with the code on')
+    c, t = runs[0]['control'], runs[0]['test']
+    return {'passed': True, 'runs': runs,
+            'why': f'without the code the value fell from {c[0]} to {c[-1]}; with the code it stayed at {t[0]} or above; the same in {len(runs)} tries'}
+
+def check(prefixes, addr, size=1, mask=0xffff, alive=None, save_to=None):
+    """Judges the experiments whose files start with each of `prefixes`. The verdict, with every number it rests on, is written to
+    `save_to` (beside the job record) so the evidence stays with the result. Returns the verdict."""
+    verdict = judge([read_run(p, addr, size, mask) for p in prefixes], alive)
+    verdict.update(address=addr, size=size, experiments=[os.path.basename(p) for p in prefixes])
+    if save_to:
+        tmp = save_to + '.tmp'
+        with open(tmp, 'w') as f: json.dump(verdict, f, indent=1)
+        os.replace(tmp, save_to)
+    return verdict
