@@ -671,13 +671,35 @@ impl FilesByName {
 fn cheat_folders(
     report: &crate::emulator_environment::retroarch::RetroArchEnvironmentReport,
 ) -> Vec<FilesByName> {
-    use crate::emulator_environment::retroarch::{CoreInfoFinding, PathPurpose};
+    use crate::emulator_environment::retroarch::PathPurpose;
+    core_folders(report, PathPurpose::Cheats, None, "cht")
+}
+
+/// The play-time log folder of every installed core:
+/// `<playlists>/logs/<the core's own name>`, where RetroArch keeps
+/// `<game file stem>.lrtl`. A game's play time goes with it through a rename.
+fn play_log_folders(
+    report: &crate::emulator_environment::retroarch::RetroArchEnvironmentReport,
+) -> Vec<FilesByName> {
+    use crate::emulator_environment::retroarch::PathPurpose;
+    core_folders(report, PathPurpose::Playlists, Some("logs"), "lrtl")
+}
+
+/// `<the folder of `purpose`>[/below]/<core's own name>` for every installed
+/// core of every profile, each holding files ending `ending`.
+fn core_folders(
+    report: &crate::emulator_environment::retroarch::RetroArchEnvironmentReport,
+    purpose: crate::emulator_environment::retroarch::PathPurpose,
+    below: Option<&str>,
+    ending: &'static str,
+) -> Vec<FilesByName> {
+    use crate::emulator_environment::retroarch::CoreInfoFinding;
     let mut out: Vec<FilesByName> = Vec::new();
     for profile in &report.profiles {
         let Some(root) = profile
             .paths
             .iter()
-            .find(|path| path.purpose == PathPurpose::Cheats)
+            .find(|path| path.purpose == purpose)
             .and_then(|path| path.resolved_path.as_ref())
             .filter(|path| !path.lossy)
         else {
@@ -695,7 +717,11 @@ fn cheat_folders(
             if name.is_empty() || name.contains('/') || name.starts_with('.') {
                 continue;
             }
-            let folder = Path::new(&root.display).join(name);
+            let mut folder = PathBuf::from(&root.display);
+            if let Some(below) = below {
+                folder.push(below);
+            }
+            folder.push(name);
             let plays: Vec<String> = supported_extensions
                 .iter()
                 .map(|ending| ending.to_ascii_lowercase())
@@ -706,7 +732,7 @@ fn cheat_folders(
                 Some(known) => known.plays.extend(plays),
                 None => out.push(FilesByName {
                     folder,
-                    ending: "cht",
+                    ending,
                     plays,
                 }),
             }
@@ -1252,7 +1278,10 @@ impl RetroArchSaveLocations {
         };
         let mut locations = Self {
             first_save_beside: first_save_lands_beside(&report),
-            by_name: cheat_folders(&report),
+            by_name: cheat_folders(&report)
+                .into_iter()
+                .chain(play_log_folders(&report))
+                .collect(),
             ..Self::default()
         };
         let away_at = |locations: &mut Self,
