@@ -9281,3 +9281,123 @@ fn a_name_held_by_the_same_bytes_is_an_extra_copy_and_anything_else_is_not() {
         "a link is never proof"
     );
 }
+
+// --- Files RetroArch keeps by a game's file name (cheats `.cht`, play-time
+// logs `.lrtl`) that are not saves: one folder each, carried by a rename only.
+
+fn by_name_in(folder: &Path, ending: &'static str, plays: &[&str]) -> RetroArchSaveLocations {
+    RetroArchSaveLocations {
+        by_name: vec![FilesByName {
+            folder: folder.to_path_buf(),
+            ending,
+            plays: plays.iter().map(|one| (*one).to_string()).collect(),
+        }],
+        ..Default::default()
+    }
+}
+
+fn undo_rename(
+    lib: &Lib,
+    preview: &GameRenamePreview,
+    outcome: &crate::dat::rename_apply::ApplyOutcome,
+) {
+    assert!(super::is_organisation_transaction(&outcome.transaction));
+    let mut reopened =
+        super::open_history_transaction_for_undo(&lib.journal(), &outcome.transaction).unwrap();
+    let undo = rollback_organisation_transaction(
+        &mut reopened,
+        &lib.journal(),
+        &no_cancel(),
+        &preview.source_root,
+    )
+    .unwrap();
+    assert_eq!(undo.rollback.result, RollbackResult::FullyRolledBack);
+}
+
+/// Owner, 2027-01-01: cheats and play history survive a rename. A file named
+/// after the game in the folder RetroArch reads it from goes with the game in
+/// the same journal, and one Undo puts it back.
+#[test]
+fn a_rename_carries_the_cheat_file_and_the_play_time_log_and_undo_puts_them_back() {
+    for ending in ["cht", "lrtl"] {
+        let lib = Lib::new("Zelda.nes", Some("nes"));
+        let folder = lib.temp.path().join("by-name").join("Nestopia");
+        std::fs::create_dir_all(&folder).unwrap();
+        let old = folder.join(format!("Zelda.{ending}"));
+        let new = folder.join(format!("Zelda (USA).{ending}"));
+        std::fs::write(&old, b"mine").unwrap();
+        let locations = by_name_in(&folder, ending, &[]);
+        let preview =
+            preview_game_rename(&lib.db, &lib.game, "Zelda (USA)", 1, &locations).unwrap();
+        assert_eq!(preview.saves.len(), 1, "{ending}: {:?}", preview.saves);
+        let outcome =
+            apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &locations).unwrap();
+        assert_eq!(outcome.transaction.state, TransactionState::Applied);
+        assert!(!old.exists(), "{ending}");
+        assert_eq!(std::fs::read(&new).unwrap(), b"mine", "{ending}");
+        undo_rename(&lib, &preview, &outcome);
+        assert_eq!(std::fs::read(&old).unwrap(), b"mine", "{ending}");
+        assert!(!new.exists(), "{ending}");
+    }
+}
+
+/// The new name is taken: nothing is overwritten and nothing changes.
+#[test]
+fn a_taken_cheat_file_name_refuses_the_rename_and_overwrites_nothing() {
+    let lib = Lib::new("Zelda.nes", Some("nes"));
+    let folder = lib.temp.path().join("by-name").join("Nestopia");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("Zelda.cht"), b"mine").unwrap();
+    std::fs::write(folder.join("Zelda (USA).cht"), b"someone else's").unwrap();
+    let locations = by_name_in(&folder, "cht", &[]);
+    let error = preview_game_rename(&lib.db, &lib.game, "Zelda (USA)", 1, &locations).unwrap_err();
+    assert!(error.contains("would overwrite"), "{error}");
+    assert_eq!(
+        std::fs::read(folder.join("Zelda (USA).cht")).unwrap(),
+        b"someone else's"
+    );
+    assert_eq!(std::fs::read(folder.join("Zelda.cht")).unwrap(), b"mine");
+    assert!(lib.game.exists());
+}
+
+/// A cheat file of the same name in a folder RetroArch does not read for this
+/// game (a system-named database folder), or one of another system's core, is
+/// not this game's and stays exactly where it is.
+#[test]
+fn a_same_named_cheat_file_elsewhere_or_for_another_system_is_left_alone() {
+    let lib = Lib::new("Zelda.nes", Some("nes"));
+    let cores = lib.temp.path().join("by-name");
+    let nestopia = cores.join("Nestopia");
+    let database = cores.join("Nintendo - Nintendo Entertainment System");
+    let other = cores.join("PrBoom");
+    for folder in [&nestopia, &database, &other] {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(
+            folder.join("Zelda.cht"),
+            folder.to_string_lossy().as_bytes(),
+        )
+        .unwrap();
+    }
+    // Only the core's own folder is a place RetroArch loads this game's cheats
+    // from, and only for the game endings that core plays.
+    let locations = by_name_in(&nestopia, "cht", &["nes", "fds"]);
+    let preview = preview_game_rename(&lib.db, &lib.game, "Zelda (USA)", 1, &locations).unwrap();
+    assert_eq!(preview.saves.len(), 1);
+    apply_game_rename(&preview, &lib.db, &lib.journal(), &no_cancel(), &locations).unwrap();
+    assert!(nestopia.join("Zelda (USA).cht").exists());
+    for folder in [&database, &other] {
+        assert_eq!(
+            std::fs::read(folder.join("Zelda.cht")).unwrap(),
+            folder.to_string_lossy().as_bytes()
+        );
+        assert!(!folder.join("Zelda (USA).cht").exists());
+    }
+    // A core that plays other game endings never takes a file of this game.
+    let lib = Lib::new("Zelda.nes", Some("nes"));
+    let folder = lib.temp.path().join("by-name").join("Gambatte");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("Zelda.cht"), b"gb").unwrap();
+    let locations = by_name_in(&folder, "cht", &["gb", "gbc"]);
+    let preview = preview_game_rename(&lib.db, &lib.game, "Zelda (USA)", 1, &locations).unwrap();
+    assert!(preview.saves.is_empty(), "{:?}", preview.saves);
+}
