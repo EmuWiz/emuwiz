@@ -2107,7 +2107,7 @@ impl RuleState {
                     && match self.filter {
                         RowFilter::All => true,
                         RowFilter::Ready => row.preview.is_ok() && kept,
-                        RowFilter::Review => needs_decision(row),
+                        RowFilter::Review => needs_decision(self, row),
                         RowFilter::LeftOut => row.preview.is_ok() && !kept,
                         RowFilter::Catalogue => row.preview.is_ok() && from_catalogue(row),
                         RowFilter::Yours => row.preview.is_ok() && !from_catalogue(row),
@@ -2772,11 +2772,53 @@ pub(super) fn row_group(
     }
 }
 
-/// Only these are for the person to look at: real conflicts and catalogue
-/// matches nothing could settle.
-fn needs_decision(row: &RuleRow) -> bool {
-    row_group(row)
-        == archivefs_core::dat::rom_organisation::name_sources::RenameGroup::NeedsDecision
+/// Why a game is not ready, as the page counts it. The core group says what
+/// the rename found; whether the game was checked comes from the one shared
+/// check state (`catalogue_route::state_of`, the state the two check pills
+/// use), so the line, the pills and the chips never disagree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NotReady {
+    NotCheckedYet,
+    /// Checked, and no installed list has it: another list can change that,
+    /// another check cannot.
+    CheckedNoMatch,
+    CannotRenameHere,
+    TitleOnly,
+    NeedsDecision,
+}
+
+pub(super) fn not_ready(state: &RuleState, row: &RuleRow) -> Option<NotReady> {
+    use archivefs_core::dat::game_check::CheckState;
+    use archivefs_core::dat::rom_organisation::name_sources::RenameGroup;
+    let group = row_group(row);
+    if row.preview.is_err()
+        && matches!(
+            group,
+            RenameGroup::NotCheckedYet | RenameGroup::NeedsDecision
+        )
+    {
+        match catalogue_route::state_of(state, row) {
+            Some(CheckState::AbsentFromCatalogues | CheckState::Inconclusive) => {
+                return Some(NotReady::CheckedNoMatch);
+            }
+            Some(CheckState::NotCheckedYet) => return Some(NotReady::NotCheckedYet),
+            _ => {}
+        }
+    }
+    match group {
+        RenameGroup::NotCheckedYet => Some(NotReady::NotCheckedYet),
+        RenameGroup::CannotRenameHere => Some(NotReady::CannotRenameHere),
+        RenameGroup::TitleOnly => Some(NotReady::TitleOnly),
+        RenameGroup::NeedsDecision => Some(NotReady::NeedsDecision),
+        RenameGroup::Ready | RenameGroup::LeftAsIs => None,
+    }
+}
+
+/// Only these are for the person to look at: real conflicts and names the
+/// installed lists disagree about. A game that was checked and is in no
+/// list, and one still waiting for its check, are not.
+fn needs_decision(state: &RuleState, row: &RuleRow) -> bool {
+    not_ready(state, row) == Some(NotReady::NeedsDecision)
 }
 
 /// A file whose wanted name is held by a file with exactly the same bytes:

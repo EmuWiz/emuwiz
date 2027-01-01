@@ -360,6 +360,49 @@ mod tests {
         state
     }
 
+    /// A game that was checked and is in no list is counted apart from one
+    /// still waiting for its check, in the line, the review list and the
+    /// pills alike; neither is a decision for the person.
+    #[test]
+    fn a_checked_game_with_no_match_is_never_counted_as_not_checked_yet() {
+        use super::super::{NotReady, not_ready};
+        let state = page();
+        let of = |path: &str| {
+            let row = state
+                .rows
+                .iter()
+                .find(|row| row.source == std::path::Path::new(path))
+                .expect("row");
+            not_ready(&state, row)
+        };
+        assert_eq!(of("/g/n.nes"), Some(NotReady::CheckedNoMatch));
+        assert_eq!(of("/g/new1.chd"), Some(NotReady::NotCheckedYet));
+        let count = |group| {
+            state
+                .rows
+                .iter()
+                .filter(|row| not_ready(&state, row) == Some(group))
+                .count()
+        };
+        let pill = |filter| {
+            state
+                .rows
+                .iter()
+                .filter(|row| super::super::check_pill(&state, row, filter))
+                .count()
+        };
+        assert_eq!(count(NotReady::CheckedNoMatch), pill(RowFilter::NoMatch));
+        assert_eq!(count(NotReady::CheckedNoMatch), 1);
+        assert_eq!(count(NotReady::NeedsDecision), 0);
+        // A saved check that found nothing says the same without this
+        // window's check.
+        let mut saved = row("/g/saved.nes");
+        saved.preview = Err(
+            archivefs_core::dat::rom_organisation::name_sources::checked_not_listed("2026-12-26"),
+        );
+        assert_eq!(not_ready(&state, &saved), Some(NotReady::CheckedNoMatch));
+    }
+
     #[test]
     fn each_system_and_cause_is_one_line_with_its_count() {
         let lines = lines(&page());

@@ -412,7 +412,7 @@ fn count_now(state: &RuleState, filter: RowFilter) -> usize {
             match filter {
                 RowFilter::All => true,
                 RowFilter::Ready => row.preview.is_ok() && kept,
-                RowFilter::Review => super::needs_decision(row),
+                RowFilter::Review => super::needs_decision(state, row),
                 RowFilter::LeftOut => row.preview.is_ok() && !kept,
                 RowFilter::Catalogue => row.preview.is_ok() && from_catalogue(row),
                 RowFilter::Yours => row.preview.is_ok() && !from_catalogue(row),
@@ -1138,16 +1138,17 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
 /// The four groups of games that are not ready, each with its own number:
 /// only the last is for the person to look at.
 fn groups_line(ui: &mut egui::Ui, state: &RuleState) {
-    use archivefs_core::dat::rom_organisation::name_sources::RenameGroup as G;
+    use super::NotReady as N;
     let counts = state.memoised("group counts".to_owned(), || {
-        let mut counts = [0usize; 4];
+        let mut counts = [0usize; 5];
         for row in &state.rows {
-            match super::row_group(row) {
-                G::NotCheckedYet => counts[0] += 1,
-                G::CannotRenameHere => counts[1] += 1,
-                G::TitleOnly => counts[2] += 1,
-                G::NeedsDecision => counts[3] += 1,
-                G::Ready | G::LeftAsIs => {}
+            match super::not_ready(state, row) {
+                Some(N::NotCheckedYet) => counts[0] += 1,
+                Some(N::CheckedNoMatch) => counts[1] += 1,
+                Some(N::CannotRenameHere) => counts[2] += 1,
+                Some(N::TitleOnly) => counts[3] += 1,
+                Some(N::NeedsDecision) => counts[4] += 1,
+                None => {}
             }
         }
         counts
@@ -1156,13 +1157,19 @@ fn groups_line(ui: &mut egui::Ui, state: &RuleState) {
         return;
     }
     ui.label(
-        egui::RichText::new(format!(
-            "Not ready: {} not checked yet (waiting for identification, nothing to do) · {} cannot be renamed on disk here · {} title only (the file keeps its name) · {} need your decision.",
-            counts[0], counts[1], counts[2], counts[3]
-        ))
-        .size(page_kit::SMALL)
-        .color(blue::SECONDARY_TEXT),
+        egui::RichText::new(groups_text(counts))
+            .size(page_kit::SMALL)
+            .color(blue::SECONDARY_TEXT),
     );
+}
+
+/// The line's words: a game that was checked and is in no list is counted
+/// apart from one still waiting for its check.
+fn groups_text(counts: [usize; 5]) -> String {
+    format!(
+        "Not ready: {} not checked yet (waiting for identification, nothing to do) · {} checked, no catalogue match (another list can name them; checking again cannot) · {} cannot be renamed on disk here · {} title only (the file keeps its name) · {} need your decision.",
+        counts[0], counts[1], counts[2], counts[3], counts[4]
+    )
 }
 
 fn extra_copies_line(ui: &mut egui::Ui, state: &RuleState) {
@@ -1415,6 +1422,24 @@ fn chip_of(
         ("Title ready", Chip::Good)
     } else {
         chip_for(row, left_out, no_catalogue)
+    }
+}
+
+/// The chip with what the shared check state says: a game that was checked
+/// and is in no list says so, and is never shown as waiting for its check.
+fn checked_chip(
+    state: &RuleState,
+    row: &RuleRow,
+    chip: (&'static str, Chip),
+) -> (&'static str, Chip) {
+    match (super::not_ready(state, row), chip.0) {
+        (Some(super::NotReady::CheckedNoMatch), "Not checked yet" | "Needs review") => {
+            ("Checked, no catalogue match", Chip::Neutral)
+        }
+        (Some(super::NotReady::NotCheckedYet), "Needs review") => {
+            ("Not checked yet", Chip::Neutral)
+        }
+        _ => chip,
     }
 }
 
@@ -1697,8 +1722,11 @@ fn row(
                             }
                         });
                         middle(ui, STATUS, |ui| {
-                            let (word, tone) =
-                                chip_of(row, left_out, no_catalogue, collection && title.is_some());
+                            let (word, tone) = checked_chip(
+                                state,
+                                row,
+                                chip_of(row, left_out, no_catalogue, collection && title.is_some()),
+                            );
                             page_kit::status_chip(ui, word, tone);
                         });
                         toggle =
@@ -1708,11 +1736,15 @@ fn row(
                             current_name(ui, row, size, &platform);
                             new_name(ui, asks);
                             ui.horizontal_wrapped(|ui| {
-                                let (word, tone) = chip_of(
+                                let (word, tone) = checked_chip(
+                                    state,
                                     row,
-                                    left_out,
-                                    no_catalogue,
-                                    collection && title.is_some(),
+                                    chip_of(
+                                        row,
+                                        left_out,
+                                        no_catalogue,
+                                        collection && title.is_some(),
+                                    ),
                                 );
                                 page_kit::status_chip(ui, word, tone);
                                 if !platform.is_empty() {
