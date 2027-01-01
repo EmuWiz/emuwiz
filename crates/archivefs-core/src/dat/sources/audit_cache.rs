@@ -358,9 +358,6 @@ impl AuditHashCache {
         sha1: String,
         read_at: Option<String>,
     ) {
-        self.metrics
-            .read_dates
-            .insert(path.to_string_lossy().into_owned(), read_at.clone());
         let Some(fingerprint) = FileFingerprint::observe(path) else {
             return;
         };
@@ -368,6 +365,11 @@ impl AuditHashCache {
             self.entries.remove(&fingerprint.path);
             return;
         }
+        // Only for the file as it was read: one that changed meanwhile has
+        // no date of reading.
+        self.metrics
+            .read_dates
+            .insert(path.to_string_lossy().into_owned(), read_at.clone());
         self.entries.insert(
             fingerprint.path.clone(),
             CacheEntry {
