@@ -308,16 +308,41 @@ fn legacy_written(game: &Path, data_dir: &Path) -> Option<std::path::PathBuf> {
     newest.map(|(_, file)| file)
 }
 
+/// The cheat file of this game's name that an earlier version switched or
+/// added cheats in: its record names the file, not the game, so the player is
+/// asked. Files of that name in more than one core's folder say nothing.
+fn legacy_switched(game: &Path, data_dir: &Path) -> Option<std::path::PathBuf> {
+    use crate::cheat_finder::{native_export::CATALOGUE_SOURCE, native_undo::history_options};
+    let name = game.file_stem()?;
+    let mut files = std::collections::BTreeSet::new();
+    for run in &super::discover_cheat_history(&history_options(data_dir)).entries {
+        if run.catalogue_source != CATALOGUE_SOURCE || run.dry_run {
+            continue;
+        }
+        for entry in run.entries.iter().filter(|entry| entry.applied) {
+            let Some(to) = entry.destination_path.as_ref().filter(|to| !to.lossy) else {
+                continue;
+            };
+            let file = std::path::PathBuf::from(&to.display);
+            if is_cht(&file) && file.file_stem() == Some(name) && file.is_file() {
+                files.insert(file);
+            }
+        }
+    }
+    let only = files.pop_first()?;
+    files.is_empty().then_some(only)
+}
+
 /// The RetroArch cheat file EmuWiz keeps for exactly `game`. Reads the game
 /// file (to fingerprint it): never on the window's thread.
 #[must_use]
 pub fn written_cht_for_game(game: &Path, data_dir: &Path) -> WrittenCht {
     let ties = ties_for(game, data_dir);
     let Some(tie) = ties.first() else {
-        return match legacy_written(game, data_dir) {
-            Some(file) if file.is_file() => WrittenCht::Ask(file),
-            _ => WrittenCht::None,
-        };
+        let file = legacy_written(game, data_dir)
+            .filter(|file| file.is_file())
+            .or_else(|| legacy_switched(game, data_dir));
+        return file.map_or(WrittenCht::None, WrittenCht::Ask);
     };
     let file = tie.cht.clone();
     let Ok(bytes) = read_cht(&file) else {

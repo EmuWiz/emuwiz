@@ -358,3 +358,44 @@ fn fingerprints_follow_a_link_to_a_file_and_refuse_sheets_and_what_is_not_one_fi
             .contains("cannot be read")
     );
 }
+
+/// A switch by an earlier version left a record of the file, not of the game:
+/// the cheat is on, so the player is asked instead of nothing being said.
+#[test]
+fn a_cheat_an_earlier_version_switched_on_is_asked_about() {
+    use crate::cheat_finder::cht_add::{ChtPlace, cheats_of, switch};
+    let bench = bench(Some(&OWN.replace("= true", "= false")));
+    let game = bench.root.join("Game.gg");
+    fs::write(&game, b"game one").unwrap();
+    let place = |folder: &str| ChtPlace {
+        cheat_root: bench.root.join("cheats"),
+        folder: folder.into(),
+        file_name: "Game.cht".into(),
+    };
+    let here = place("Core");
+    let data = data(&bench);
+    assert_eq!(written_cht_for_game(&game, &data), WrittenCht::None);
+    let shown = cheats_of(&here).unwrap();
+    switch(&here, &shown, shown[0].0, true, &data, &closed).unwrap();
+    assert_eq!(
+        written_cht_for_game(&game, &data),
+        WrittenCht::Ask(bench.file.clone())
+    );
+    assert_eq!(
+        written_cht_for_game(&bench.root.join("Other.gg"), &data),
+        WrittenCht::None
+    );
+    tie_to_current_contents(&game, &data).unwrap();
+    assert_eq!(
+        written_cht_for_game(&game, &data),
+        WrittenCht::Ours(bench.file.clone())
+    );
+    // The same name in two cores' folders does not say which is meant.
+    let other = place("Another Core");
+    fs::create_dir_all(other.path().parent().unwrap()).unwrap();
+    fs::write(other.path(), OWN).unwrap();
+    let shown = cheats_of(&other).unwrap();
+    switch(&other, &shown, shown[0].0, false, &data, &closed).unwrap();
+    fs::remove_dir_all(data.join("retroarch-cheat-bindings")).unwrap();
+    assert_eq!(written_cht_for_game(&game, &data), WrittenCht::None);
+}
