@@ -5530,7 +5530,8 @@ pub(crate) fn find_files_to_rename_with(
     Ok(found)
 }
 
-fn files_by_name(source: &Path, locations: &RetroArchSaveLocations) -> Vec<PathBuf> {
+/// The [`FilesByName`] files of a game: its cheats and the like.
+pub(crate) fn files_by_name(source: &Path, locations: &RetroArchSaveLocations) -> Vec<PathBuf> {
     locations
         .by_name
         .iter()
