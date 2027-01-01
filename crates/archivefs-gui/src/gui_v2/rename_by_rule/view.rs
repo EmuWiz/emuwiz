@@ -1138,38 +1138,66 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
 /// The four groups of games that are not ready, each with its own number:
 /// only the last is for the person to look at.
 fn groups_line(ui: &mut egui::Ui, state: &RuleState) {
-    use super::NotReady as N;
     let counts = state.memoised("group counts".to_owned(), || {
-        let mut counts = [0usize; 5];
+        let mut counts = [0usize; GROUP_ORDER.len()];
         for row in &state.rows {
-            match super::not_ready(state, row) {
-                Some(N::NotCheckedYet) => counts[0] += 1,
-                Some(N::CheckedNoMatch) => counts[1] += 1,
-                Some(N::CannotRenameHere) => counts[2] += 1,
-                Some(N::TitleOnly) => counts[3] += 1,
-                Some(N::NeedsDecision) => counts[4] += 1,
-                None => {}
+            if let Some(group) = super::not_ready(state, row)
+                && let Some(at) = GROUP_ORDER.iter().position(|(known, _)| *known == group)
+            {
+                counts[at] += 1;
             }
         }
         counts
     });
-    if counts.iter().all(|n| *n == 0) {
-        return;
+    if let Some(text) = groups_text(&counts) {
+        ui.label(
+            egui::RichText::new(text)
+                .size(page_kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+        );
     }
-    ui.label(
-        egui::RichText::new(groups_text(counts))
-            .size(page_kit::SMALL)
-            .color(blue::SECONDARY_TEXT),
-    );
 }
 
-/// The line's words: a game that was checked and is in no list is counted
-/// apart from one still waiting for its check.
-fn groups_text(counts: [usize; 5]) -> String {
-    format!(
-        "Not ready: {} not checked yet (waiting for identification, nothing to do) · {} checked, no catalogue match (another list can name them; checking again cannot) · {} cannot be renamed on disk here · {} title only (the file keeps its name) · {} need your decision.",
-        counts[0], counts[1], counts[2], counts[3], counts[4]
-    )
+/// The groups in the order the line names them, each with what it means for
+/// the person.
+const GROUP_ORDER: [(super::NotReady, &str); 7] = [
+    (
+        super::NotReady::AwaitingFirstCheck,
+        "awaiting first check (identification gets to them, nothing to do)",
+    ),
+    (
+        super::NotReady::VerificationRequired,
+        "file changed, verification required",
+    ),
+    (
+        super::NotReady::CheckedNoMatch,
+        "checked, no catalogue match (another list can name them; checking again cannot)",
+    ),
+    (
+        super::NotReady::NoSuitableCatalogue,
+        "no suitable catalogue available",
+    ),
+    (
+        super::NotReady::CannotRenameHere,
+        "cannot be renamed on disk here",
+    ),
+    (
+        super::NotReady::TitleOnly,
+        "title only (the file keeps its name)",
+    ),
+    (super::NotReady::NeedsDecision, "need your decision"),
+];
+
+/// The line's words: each group with its own number, a group with no games
+/// left out. Nothing when every game is ready.
+fn groups_text(counts: &[usize; GROUP_ORDER.len()]) -> Option<String> {
+    let parts: Vec<String> = GROUP_ORDER
+        .iter()
+        .zip(counts)
+        .filter(|(_, count)| **count > 0)
+        .map(|((_, words), count)| format!("{count} {words}"))
+        .collect();
+    (!parts.is_empty()).then(|| format!("Not ready: {}.", parts.join(" \u{b7} ")))
 }
 
 fn extra_copies_line(ui: &mut egui::Ui, state: &RuleState) {
@@ -1433,12 +1461,15 @@ fn checked_chip(
     chip: (&'static str, Chip),
 ) -> (&'static str, Chip) {
     match (super::not_ready(state, row), chip.0) {
-        (Some(super::NotReady::CheckedNoMatch), "Not checked yet" | "Needs review") => {
-            ("Checked, no catalogue match", Chip::Neutral)
-        }
-        (Some(super::NotReady::NotCheckedYet), "Needs review") => {
-            ("Not checked yet", Chip::Neutral)
-        }
+        (
+            Some(
+                group @ (super::NotReady::AwaitingFirstCheck
+                | super::NotReady::VerificationRequired
+                | super::NotReady::CheckedNoMatch
+                | super::NotReady::NoSuitableCatalogue),
+            ),
+            "Not checked yet" | "Needs review",
+        ) => (group.label(), Chip::Neutral),
         _ => chip,
     }
 }

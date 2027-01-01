@@ -2773,18 +2773,40 @@ pub(super) fn row_group(
 }
 
 /// Why a game is not ready, as the page counts it. The core group says what
-/// the rename found; whether the game was checked comes from the one shared
-/// check state (`catalogue_route::state_of`, the state the two check pills
-/// use), so the line, the pills and the chips never disagree.
+/// the rename found; what the check found comes from the one shared check
+/// state (`catalogue_route::state_of`, the state the two check pills use), so
+/// the line, the pills and the chips never disagree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum NotReady {
-    NotCheckedYet,
+    /// Never read: the background identification gets to it.
+    AwaitingFirstCheck,
+    /// Its earlier check no longer holds (the file changed): read again.
+    VerificationRequired,
     /// Checked, and no installed list has it: another list can change that,
     /// another check cannot.
     CheckedNoMatch,
+    /// No installed list can check this game (none for its system, none
+    /// chosen, or none that lists this kind of file).
+    NoSuitableCatalogue,
     CannotRenameHere,
     TitleOnly,
+    /// Catalogues disagree, or the new name is taken.
     NeedsDecision,
+}
+
+impl NotReady {
+    /// The group in the owner's words, as every count and chip says it.
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::AwaitingFirstCheck => "Awaiting first check",
+            Self::VerificationRequired => "File changed, verification required",
+            Self::CheckedNoMatch => "Checked, no catalogue match",
+            Self::NoSuitableCatalogue => "No suitable catalogue available",
+            Self::CannotRenameHere => "Cannot be renamed here",
+            Self::TitleOnly => "Keeps its name",
+            Self::NeedsDecision => "Needs a decision",
+        }
+    }
 }
 
 pub(super) fn not_ready(state: &RuleState, row: &RuleRow) -> Option<NotReady> {
@@ -2797,16 +2819,26 @@ pub(super) fn not_ready(state: &RuleState, row: &RuleRow) -> Option<NotReady> {
             RenameGroup::NotCheckedYet | RenameGroup::NeedsDecision
         )
     {
+        if matches!(
+            state.check_games.outcome_of(&row.source),
+            Some(check_games::GameOutcome::Outdated(_))
+        ) {
+            return Some(NotReady::VerificationRequired);
+        }
         match catalogue_route::state_of(state, row) {
-            Some(CheckState::AbsentFromCatalogues | CheckState::Inconclusive) => {
-                return Some(NotReady::CheckedNoMatch);
-            }
-            Some(CheckState::NotCheckedYet) => return Some(NotReady::NotCheckedYet),
+            Some(CheckState::AbsentFromCatalogues) => return Some(NotReady::CheckedNoMatch),
+            Some(CheckState::Inconclusive) => return Some(NotReady::NeedsDecision),
+            Some(CheckState::NotCheckedYet) => return Some(NotReady::AwaitingFirstCheck),
+            Some(
+                CheckState::CatalogueNotInstalled
+                | CheckState::CatalogueInstalledButUnassigned
+                | CheckState::FormatNotSupported,
+            ) => return Some(NotReady::NoSuitableCatalogue),
             _ => {}
         }
     }
     match group {
-        RenameGroup::NotCheckedYet => Some(NotReady::NotCheckedYet),
+        RenameGroup::NotCheckedYet => Some(NotReady::AwaitingFirstCheck),
         RenameGroup::CannotRenameHere => Some(NotReady::CannotRenameHere),
         RenameGroup::TitleOnly => Some(NotReady::TitleOnly),
         RenameGroup::NeedsDecision => Some(NotReady::NeedsDecision),

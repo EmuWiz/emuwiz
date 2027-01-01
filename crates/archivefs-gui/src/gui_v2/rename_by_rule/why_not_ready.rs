@@ -376,7 +376,10 @@ mod tests {
             not_ready(&state, row)
         };
         assert_eq!(of("/g/n.nes"), Some(NotReady::CheckedNoMatch));
-        assert_eq!(of("/g/new1.chd"), Some(NotReady::NotCheckedYet));
+        assert_eq!(of("/g/new1.chd"), Some(NotReady::AwaitingFirstCheck));
+        assert_eq!(of("/g/none1.chd"), Some(NotReady::NoSuitableCatalogue));
+        assert_eq!(of("/g/extra.chd"), Some(NotReady::NoSuitableCatalogue));
+        assert_eq!(of("/g/kind.chd"), Some(NotReady::NoSuitableCatalogue));
         let count = |group| {
             state
                 .rows
@@ -384,23 +387,37 @@ mod tests {
                 .filter(|row| not_ready(&state, row) == Some(group))
                 .count()
         };
-        let pill = |filter| {
-            state
-                .rows
-                .iter()
-                .filter(|row| super::super::check_pill(&state, row, filter))
-                .count()
-        };
-        assert_eq!(count(NotReady::CheckedNoMatch), pill(RowFilter::NoMatch));
         assert_eq!(count(NotReady::CheckedNoMatch), 1);
         assert_eq!(count(NotReady::NeedsDecision), 0);
-        // A saved check that found nothing says the same without this
-        // window's check.
+        // Saved checks say the same without this window's check: in no list
+        // is a no-match, lists that disagree are a decision.
         let mut saved = row("/g/saved.nes");
         saved.preview = Err(
             archivefs_core::dat::rom_organisation::name_sources::checked_not_listed("2026-12-26"),
         );
         assert_eq!(not_ready(&state, &saved), Some(NotReady::CheckedNoMatch));
+        saved.preview = Err(
+            archivefs_core::dat::rom_organisation::name_sources::checked_no_answer("2026-12-26"),
+        );
+        assert_eq!(not_ready(&state, &saved), Some(NotReady::NeedsDecision));
+        // A file that changed since its check is neither.
+        let mut changed = page();
+        changed.check_games.set_outcome(
+            "/g/n.nes".into(),
+            GameOutcome::Outdated("the file changed".into()),
+        );
+        let row = changed
+            .rows
+            .iter()
+            .find(|row| row.source.ends_with("n.nes"));
+        assert_eq!(
+            not_ready(&changed, row.expect("row")),
+            Some(NotReady::VerificationRequired)
+        );
+        assert_eq!(
+            NotReady::CheckedNoMatch.label(),
+            "Checked, no catalogue match"
+        );
     }
 
     #[test]

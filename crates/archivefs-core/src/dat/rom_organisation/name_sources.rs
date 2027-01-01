@@ -606,7 +606,18 @@ pub fn checked_no_answer(date: &str) -> String {
 /// catalogue lists it. It starts as [`CHECKED_NO_ANSWER`] does, so every page
 /// that handles a checked game treats it alike.
 pub fn checked_not_listed(date: &str) -> String {
-    format!("{CHECKED_NO_ANSWER}: none of them lists it (checked {date}).")
+    format!("{CHECKED_NO_ANSWER}{NONE_LISTS_IT} (checked {date}).")
+}
+
+/// Follows [`CHECKED_NO_ANSWER`] in the reason of a game no installed
+/// catalogue lists (as against one the catalogues disagree about).
+pub const NONE_LISTS_IT: &str = ": none of them lists it";
+
+/// Whether `reason` is that of a game checked and listed by no catalogue.
+pub fn is_checked_not_listed(reason: &str) -> bool {
+    reason
+        .strip_prefix(CHECKED_NO_ANSWER)
+        .is_some_and(|rest| rest.starts_with(NONE_LISTS_IT))
 }
 
 /// When the game's current "not in any catalogue" result was saved (`YYYY-MM-DD`).

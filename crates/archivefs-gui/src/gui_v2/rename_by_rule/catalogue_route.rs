@@ -137,6 +137,14 @@ pub(super) fn state_of(state: &RuleState, row: &RuleRow) -> Option<CheckState> {
         {
             CheckState::NotCheckedYet
         }
+        // Checked before (the saved check says so) and no installed list has
+        // it: another list can change that, another check cannot.
+        None if row.preview.as_ref().err().is_some_and(|why| {
+            archivefs_core::dat::rom_organisation::name_sources::is_checked_not_listed(why)
+        }) =>
+        {
+            CheckState::AbsentFromCatalogues
+        }
         // Checked before (the saved check says so) and no catalogue could
         // settle it: an answer, not a game waiting for a check.
         None if row
