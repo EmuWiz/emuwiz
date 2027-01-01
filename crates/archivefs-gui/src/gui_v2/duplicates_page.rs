@@ -255,6 +255,38 @@ pub(super) fn saves_refusal(group: &ExactDuplicateGroup) -> Option<String> {
         })
 }
 
+/// Which of `games` the player's RetroArch playlists list, and in which one.
+pub(super) fn listed_in_retroarch(games: &BTreeSet<PathBuf>) -> HashMap<PathBuf, PathBuf> {
+    use archivefs_core::retroarch_playlist_relink::{playlist_dirs, playlists_listing};
+    // A test never reads the playlists of the machine it runs on.
+    if cfg!(test) {
+        return HashMap::new();
+    }
+    let home = archivefs_core::dat::rom_organisation::playlist_follow::home_folder();
+    let Some(home) = home else {
+        return HashMap::new();
+    };
+    playlists_listing(&playlist_dirs(&home), games)
+        .into_iter()
+        .filter_map(|(game, lists)| Some((game, lists.into_iter().next()?)))
+        .collect()
+}
+
+/// Why this group may not move now because a playlist lists a copy.
+pub(super) fn playlist_refusal(
+    group: &ExactDuplicateGroup,
+    listed: &HashMap<PathBuf, PathBuf>,
+) -> Option<String> {
+    group.redundant_paths.iter().find_map(|path| {
+        let list = listed.get(path)?;
+        Some(format!(
+            "RetroArch's playlist '{}' lists '{}', so it is not moved",
+            list.file_stem().unwrap_or_default().to_string_lossy(),
+            path.display()
+        ))
+    })
+}
+
 /// Joins the core scan with what the library knows, protects groups whose
 /// bytes cannot tell the whole story, and asks core for a keeper suggestion.
 pub(super) fn build_report(
@@ -276,7 +308,11 @@ pub(super) fn build_report(
         ),
         Err(why) => vec![Err(why.clone()); report.groups.len()],
     };
+    let listed = listed_in_retroarch(&report.groups.iter().flat_map(paths_of).collect());
     for (mut group, saves) in report.groups.into_iter().zip(saves) {
+        for member in &mut group.members {
+            member.listed_in = listed.get(&member.path).cloned();
+        }
         let known: Vec<&Game> = group
             .members
             .iter()

@@ -317,6 +317,9 @@ pub struct ExactDuplicateMember {
     /// Saves and save states of the player's that only this copy finds, by
     /// its name or place ([`super::duplicate_saves`]). The caller fills it in.
     pub own_saves: usize,
+    /// A RetroArch playlist of the player's that lists exactly this file. The
+    /// caller fills it in.
+    pub listed_in: Option<PathBuf>,
     /// The copies have different names, and these emulators are set up here
     /// whose saves EmuWiz cannot look through. The caller fills it in.
     pub saves_unchecked: Option<String>,
@@ -334,6 +337,8 @@ impl ExactDuplicateMember {
             Some("a link in the library points at it")
         } else if self.own_saves > 0 {
             Some("your saves are found by its name and place")
+        } else if self.listed_in.is_some() {
+            Some("a RetroArch playlist lists it")
         } else {
             None
         }
@@ -584,7 +589,7 @@ pub fn recommend_named_keeper(
     if needed.len() > 1 {
         let mut blocked = group.clone();
         let reason = "more than one of these copies is needed where it is: each belongs to a disc \
-                      set, a published library, a library link or your saves"
+                      set, a published library, a library link, a RetroArch playlist or your saves"
             .to_string();
         blocked.readiness = GroupQuarantineReadiness::Blocked(reason.clone());
         blocked.multi_file = MultiFileProtection::Blocked(reason);
@@ -1359,6 +1364,7 @@ fn build_groups(
                     part_of_set: ownership.covers(path),
                     linked_from: dependencies.linked_from(path).cloned(),
                     own_saves: 0,
+                    listed_in: None,
                     saves_unchecked: None,
                 })
             })

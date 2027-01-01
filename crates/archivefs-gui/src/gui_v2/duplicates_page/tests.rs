@@ -1334,3 +1334,28 @@ fn the_file_with_its_whole_catalogue_name_is_suggested_over_one_with_another_nam
     assert_eq!(group.recommendation.retained_path(), Some(right.as_path()));
     assert_eq!(group.redundant_paths, [other]);
 }
+
+#[test]
+fn a_copy_a_retroarch_playlist_lists_is_suggested_and_never_moved() {
+    let mut bench = Bench::new();
+    let listed = bench.add("a/Game.gb", "gb", b"cartridge");
+    let other = bench.add("b/Game.gb", "gb", b"cartridge");
+    let mut group = bench.report().exact_groups.remove(0);
+    for member in &mut group.members {
+        if member.path == listed {
+            member.listed_in = Some("/lists/Nintendo - Game Boy.lpl".into());
+        }
+    }
+    let advised = archivefs_core::repair::recommend_keeper(&group, &BTreeSet::new(), true);
+    assert_eq!(
+        advised.recommendation.retained_path(),
+        Some(listed.as_path())
+    );
+    let list = HashMap::from([(listed, PathBuf::from("/lists/Nintendo - Game Boy.lpl"))]);
+    assert_eq!(playlist_refusal(&advised, &list), None);
+    // The playlist was changed after the check: the last look says no.
+    let wrong = apply_user_choice(&group, &other).unwrap();
+    assert!(wrong.readiness != GroupQuarantineReadiness::Safe);
+    let refused = playlist_refusal(&wrong, &list).unwrap();
+    assert!(refused.contains("Nintendo - Game Boy"), "{refused}");
+}

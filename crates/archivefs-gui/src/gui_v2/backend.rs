@@ -2831,6 +2831,12 @@ pub(super) fn prove_duplicate_group_now(
     if let Some(why) = super::duplicates_page::saves_refusal(group) {
         return Err(why);
     }
+    let listed = super::duplicates_page::listed_in_retroarch(
+        &group.redundant_paths.iter().cloned().collect(),
+    );
+    if let Some(why) = super::duplicates_page::playlist_refusal(group, &listed) {
+        return Err(why);
+    }
     // Last: a library published while the files were read counts too.
     let published = published().map_err(|why| {
         format!("EmuWiz cannot tell which files your published libraries use: {why}")

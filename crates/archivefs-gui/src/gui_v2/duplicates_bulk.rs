@@ -70,6 +70,8 @@ pub(super) struct Outcome {
 struct Around {
     surroundings: Surroundings,
     published: Published,
+    /// The copies RetroArch's playlists list.
+    listed: HashMap<PathBuf, PathBuf>,
     read: Instant,
     took: Duration,
 }
@@ -79,6 +81,7 @@ impl Around {
         ground: &Ground<'_>,
         library: &[PathBuf],
         nearby: &[PathBuf],
+        moving: &BTreeSet<PathBuf>,
         cancel: &AtomicBool,
     ) -> Option<Self> {
         let read = Instant::now();
@@ -87,6 +90,7 @@ impl Around {
         Some(Self {
             surroundings,
             published,
+            listed: super::duplicates_page::listed_in_retroarch(moving),
             read,
             took: read.elapsed(),
         })
@@ -145,6 +149,10 @@ pub(super) fn apply(
             .iter()
             .flat_map(|group| group.members.iter().map(|member| member.path.clone())),
     );
+    let moving: BTreeSet<PathBuf> = groups
+        .iter()
+        .flat_map(|group| group.redundant_paths.iter().cloned())
+        .collect();
     let trusted = TrustedRoots::from_paths(ground.sources.to_vec());
     // Read once more now, so a save made a moment ago counts. When it cannot be
     // read, every group is refused below with that reason.
@@ -179,7 +187,7 @@ pub(super) fn apply(
         }
         if around.as_ref().is_none_or(Around::is_old) {
             tell("Reading what your other files depend on", done);
-            around = Around::read(ground, &library, &nearby, cancel);
+            around = Around::read(ground, &library, &nearby, &moving, cancel);
         }
         tell("Checking and moving duplicate groups", done);
         let proven = match &around {
@@ -267,7 +275,9 @@ fn prove(
         trusted,
         Some(cancel),
     )?;
-    if let Some(why) = super::duplicates_page::saves_refusal(group) {
+    if let Some(why) = super::duplicates_page::saves_refusal(group)
+        .or_else(|| super::duplicates_page::playlist_refusal(group, &around.listed))
+    {
         return Err(why);
     }
     Ok((root, proposals))
