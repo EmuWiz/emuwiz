@@ -50,6 +50,9 @@ const GAMING_PROGRAMS: &[(&str, &str)] = &[
     ("sameboy", "SameBoy"),
     // Steam runs every game under its "reaper" wrapper.
     ("reaper", STEAM_GAME),
+    // A Windows game started any other way (Lutris, Heroic, Bottles, plain
+    // Wine) has Wine's own server beside it for as long as it runs.
+    ("wineserver", WINDOWS_PROGRAM),
     // Watching a stream on this computer is playing on it.
     ("moonlight", "Moonlight"),
     // Displays made for one game.
@@ -58,6 +61,7 @@ const GAMING_PROGRAMS: &[(&str, &str)] = &[
 ];
 
 const STEAM_GAME: &str = "a Steam game";
+const WINDOWS_PROGRAM: &str = "a Windows game";
 
 /// What a person calls the program with this process name, when it is a game
 /// or an emulator.
@@ -116,6 +120,7 @@ fn game_in(arguments: &[String]) -> Option<String> {
 /// (`/proc`), in words: "Ico (PCSX2)", or "PCSX2" when its game is not known.
 pub fn gaming_activity_in(proc_root: &Path) -> Option<String> {
     let entries = std::fs::read_dir(proc_root).ok()?;
+    let mut windows = false;
     for entry in entries.flatten() {
         let file_name = entry.file_name();
         if !file_name
@@ -130,6 +135,11 @@ pub fn gaming_activity_in(proc_root: &Path) -> Option<String> {
         let Some(program) = known_program(&comm) else {
             continue;
         };
+        // Says least: a Steam game or an emulator beside it names the game.
+        if program == WINDOWS_PROGRAM {
+            windows = true;
+            continue;
+        }
         let arguments: Vec<String> = std::fs::read(entry.path().join("cmdline"))
             .unwrap_or_default()
             .split(|byte| *byte == 0)
@@ -141,7 +151,7 @@ pub fn gaming_activity_in(proc_root: &Path) -> Option<String> {
             None => program.to_string(),
         });
     }
-    None
+    windows.then(|| WINDOWS_PROGRAM.to_string())
 }
 
 /// Whether a game or an emulator is running now, and which.
@@ -179,6 +189,18 @@ mod tests {
         assert_eq!(playing(&[("parsecd", &["parsecd"])]), None);
         assert_eq!(playing(&[("bash", &["bash"]), ("firefox", &[])]), None);
         assert_eq!(playing(&[]), None);
+    }
+
+    /// A Windows game started outside Steam and outside EmuWiz (Lutris,
+    /// Heroic, plain Wine), played through a stream or at the computer.
+    #[test]
+    fn a_windows_game_started_outside_steam_is_somebody_playing() {
+        let found = playing(&[
+            ("sunshine", &["/usr/bin/sunshine"]),
+            ("wineserver", &["/opt/wine/bin/wineserver"]),
+            ("Game.exe", &["Z:\\games\\Game\\Game.exe"]),
+        ]);
+        assert_eq!(found.as_deref(), Some("a Windows game"));
     }
 
     #[test]
