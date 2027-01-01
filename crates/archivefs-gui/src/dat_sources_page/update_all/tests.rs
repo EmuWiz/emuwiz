@@ -326,7 +326,9 @@ fn counting_the_library_runs_on_a_worker_and_the_page_says_so() {
     let temp = tempfile::tempdir().unwrap();
     let mut page = page(temp.path());
     page.update_all.coverage_loaded = true;
-    assert_eq!(coverage_text(&page), "");
+    let before = coverage_text(&page);
+    assert!(before.contains("No systems yet"), "{before}");
+    assert!(!before.contains("Counting"), "{before}");
 
     let (thread, counted_on) = std::sync::mpsc::channel();
     let (answer, wait) = std::sync::mpsc::channel::<()>();

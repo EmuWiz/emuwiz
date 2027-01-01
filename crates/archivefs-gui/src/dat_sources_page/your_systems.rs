@@ -253,7 +253,7 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut 
             });
         } else if view.coverage_loading {
             ui.weak("Counting your library…");
-        } else if view.system_parts.is_none() {
+        } else if view.system_parts.is_none() && !rows.is_empty() {
             ui.weak("Your games are still being checked over; the figures follow.");
         }
         if rows.is_empty() {
