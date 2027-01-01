@@ -21,9 +21,9 @@ pub(super) fn cards() -> Vec<Card> {
             limit: "",
         },
         Card {
-            title: "Patch or translate a game",
+            title: "Make a patch of your own",
             icon: NavIcon::Swap,
-            line: "Apply an IPS or BPS patch, such as a fan translation, to a copy of a game. Your original file is only read.",
+            line: "Change bytes in a copy of a game and save the result as a new file or as an IPS or BPS patch. To apply a patch or translation you already have, pick the game above.",
             button: "Open Hex Workshop",
             route: Route::Tool(ToolPage::HexWorkshop),
             limit: "",
@@ -225,19 +225,20 @@ impl super::App {
                         game: id,
                     });
                 }
+                // The workshop's view of the game holds the one door that
+                // applies a patch file: it inspects the file first and
+                // writes a patched copy, never the original.
                 if ui
                     .button("Apply a patch file to this game")
                     .on_hover_text(
-                        "Opens this game's file in Hex Workshop. The patch goes onto a copy; your file is only read.",
+                        "Opens this game's view; choose the patch under \"Inspect a mod package\". The patch goes onto a copy and your file is only read.",
                     )
                     .clicked()
                 {
-                    // Work not yet saved there is never thrown away: the
-                    // page opens as it is and says what to do first.
-                    self.tools
-                        .hex_workshop
-                        .open_game(ui.ctx(), game.archive.absolute_path.clone());
-                    go = Some(Route::Tool(ToolPage::HexWorkshop));
+                    go = Some(Route::Task {
+                        section: Section::Mods,
+                        game: id,
+                    });
                 }
             });
             ui.add_space(12.0);
