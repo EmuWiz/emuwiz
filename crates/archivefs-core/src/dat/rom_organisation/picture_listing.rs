@@ -85,7 +85,8 @@ impl Approved {
 /// The rule that decides which of two different pictures takes a name.
 pub const DEFAULT_PICTURE_RULE: &str = "A picture the rename records show is another game's \
      moves on to that game. A game's own picture at the name stays; where whose it is cannot be \
-     told, both are left. Between two claims, one EmuWiz's records tie to the game is used before \
+     told, both are left, and a picture waiting under a temporary name is kept beside the name as \
+     an alternative. Between two claims, one EmuWiz's records tie to the game is used before \
      one matched by file name, then the first present file name in the alphabet, and the others \
      are kept beside it.";
 
@@ -521,10 +522,12 @@ pub fn list_pictures_approving(
 }
 
 /// A name a renamed game shares with a game file that was not renamed can
-/// show one picture only. The one there stays, and the renamed game's picture
-/// is left exactly where it is, unless the person chose for its folder that it
-/// takes the name and the one there is kept beside it. Returns the pictures
-/// left that way.
+/// show one picture only. The one there stays, unless the person chose for
+/// its folder that the renamed game's picture takes the name and the one
+/// there is kept beside it. The renamed game's picture is otherwise left
+/// exactly where it is when it has a name of its own, and kept beside the
+/// name as an alternative (see [`keep_both`]) when it waits under a temporary
+/// one. Returns the pictures left where they are.
 fn share_names(
     out: &mut PictureListing,
     shared_wants: &BTreeSet<PathBuf>,
@@ -546,7 +549,10 @@ fn share_names(
     }
     let Approved::Taking { shared, .. } = approved else {
         out.name_shared = held.into_iter().map(|(_, from, _)| from).collect();
-        return out.name_shared.clone();
+        return (out.name_shared.iter())
+            .filter(|from| !parked(from))
+            .cloned()
+            .collect();
     };
     let mut taken = BTreeSet::new();
     let mut moving = BTreeSet::new();
@@ -585,7 +591,10 @@ fn share_names(
         out.moves.push((from, to.clone()));
         out.alternatives.push((to, beside));
     }
-    out.name_shared.difference(&moving).cloned().collect()
+    (out.name_shared.difference(&moving))
+        .filter(|from| !parked(from))
+        .cloned()
+        .collect()
 }
 
 /// Takes every step of the pictures in `left` out of the plan: each gets one
@@ -639,6 +648,11 @@ fn alternative(to: &Path, number: u32) -> Option<PathBuf> {
     Some(to.with_file_name(name))
 }
 
+/// Whether `path` is a name a game was parked under while names were traded.
+fn parked(path: &Path) -> bool {
+    stem(path).is_some_and(|stem| stem.to_string_lossy().contains(" (swapping"))
+}
+
 /// A shared picture under a temporary name belongs to no game by that name:
 /// once every place it is wanted has its own copy, the original goes into
 /// quarantine instead of staying parked for ever.
@@ -655,9 +669,10 @@ fn retire_parked(out: &mut PictureListing) {
         *served.entry(line.from.clone()).or_insert(true) &= copied;
     }
     for line in &mut out.lines {
-        let parked =
-            stem(&line.from).is_some_and(|stem| stem.to_string_lossy().contains(" (swapping"));
-        if line.action == Action::Retain && parked && served.get(&line.from) == Some(&true) {
+        if line.action == Action::Retain
+            && parked(&line.from)
+            && served.get(&line.from) == Some(&true)
+        {
             line.action = Action::GiveWay;
             line.evidence = Evidence::Proven;
         }
@@ -766,8 +781,9 @@ fn keep_both(out: &mut PictureListing, own: &BTreeSet<PathBuf>, displaced: &BTre
             occupied.insert(to.clone());
             // Whose the picture there is, is not established: both stay as
             // they are. A picture that must leave another game's name is
-            // still moved out of the way.
-            if !own.contains(&to) && !displaced.contains(&line.from) {
+            // still moved out of the way, and one under a temporary name is
+            // no game's by that name: it never stays parked.
+            if !own.contains(&to) && !displaced.contains(&line.from) && !parked(&line.from) {
                 continue;
             }
         }
@@ -1139,6 +1155,68 @@ mod shared_name_tests {
         share_names(&mut out, &wants, &BTreeSet::new(), &taking);
         let beside = temp.path().join("a (alternative).png");
         assert_eq!(out.moves, [(held.clone(), beside), (stranded, held)]);
+    }
+
+    /// A picture parked under a temporary name does not stay parked when its
+    /// name holds a different picture, whether a game that was not renamed
+    /// shares that name or nobody can say whose the picture there is: it is
+    /// kept beside the name, and the one there is not touched. One at an
+    /// ordinary name stays as it is.
+    #[test]
+    fn a_parked_picture_never_stays_under_its_temporary_name() {
+        let temp = tempfile::tempdir().expect("temp");
+        let at = |name: &str| temp.path().join(name);
+        for (name, text) in [
+            ("A [a2] (swapping).png", "parked"),
+            ("A [a].png", "there"),
+            ("B [a2].png", "ordinary"),
+            ("B [a].png", "there"),
+            ("C [a2] (swapping).png", "parked"),
+            ("C [a].png", "shared"),
+        ] {
+            std::fs::write(at(name), text).expect("write");
+        }
+        let mut out = PictureListing::default();
+        for (from, to) in [
+            ("A [a2] (swapping).png", "A [a].png"),
+            ("B [a2].png", "B [a].png"),
+            ("C [a2] (swapping).png", "C [a].png"),
+        ] {
+            out.lines.push(Line {
+                action: Action::Conflict,
+                from: at(from),
+                to: Some(at(to)),
+                evidence: Evidence::Proven,
+            });
+            out.refused_moves.insert((at(from), at(to)));
+        }
+        let wants: BTreeSet<PathBuf> = [at("C [a].png")].into();
+        let alone = share_names(&mut out, &wants, &BTreeSet::new(), &Approved::none());
+        assert!(alone.is_empty(), "{alone:?}");
+        assert_eq!(out.name_shared, [at("C [a2] (swapping).png")].into());
+        leave_alone(&mut out, &alone);
+        keep_both(&mut out, &wants, &BTreeSet::new());
+        let actions: Vec<Action> = out.lines.iter().map(|line| line.action).collect();
+        assert_eq!(
+            actions,
+            [
+                Action::AlternativeMove,
+                Action::Conflict,
+                Action::AlternativeMove
+            ]
+        );
+        assert_eq!(
+            out.moves,
+            [
+                (at("A [a2] (swapping).png"), at("A [a] (alternative).png")),
+                (at("C [a2] (swapping).png"), at("C [a] (alternative).png")),
+            ]
+        );
+        assert_eq!(out.lines[1].to, Some(at("B [a].png")));
+        assert_eq!(out.alternatives.len(), 2);
+        for (name, text) in [("A [a].png", "there"), ("C [a].png", "shared")] {
+            assert_eq!(std::fs::read_to_string(at(name)).expect("read"), text);
+        }
     }
 
     #[test]
