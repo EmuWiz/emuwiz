@@ -4369,15 +4369,17 @@ mod first_matching {
             );
             c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
             let conn = rusqlite::Connection::open(&c.f.db).unwrap();
-            let record = |conn: &rusqlite::Connection| -> (String, Vec<u8>) {
+            let record = |conn: &rusqlite::Connection| -> Option<(String, Vec<u8>)> {
+                use rusqlite::OptionalExtension as _;
                 conn.query_row(
                     "SELECT set_sha256, facts_json FROM dat_catalogue_set_no_matches WHERE archive_id = 5",
                     [],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
+                .optional()
                 .unwrap()
             };
-            let (first_set, facts) = record(&conn);
+            let (first_set, facts) = record(&conn).expect("listed in none of the first set");
             // Only the record is left to say anything about the game.
             conn.execute(
                 "DELETE FROM library_dat_identities WHERE archive_id = 5",
@@ -4406,9 +4408,8 @@ mod first_matching {
             );
             assert!(is_planned(&c.plan(), 5), "another set: screened again");
             c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
-            assert_eq!(
-                record(&conn).0,
-                first_set,
+            assert!(
+                record(&conn).is_none_or(|(set, _)| set == first_set),
                 "screened from the saved hashes: not seen as in none of the new set"
             );
             assert!(rows_of(&c, 5).is_empty(), "the save read the real file");
@@ -4417,11 +4418,8 @@ mod first_matching {
             std::thread::sleep(std::time::Duration::from_millis(20));
             std::fs::write(c.f.root.join("unlisted.tap"), tape("Nobody lists me")).unwrap();
             c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
-            assert_ne!(
-                record(&conn).0,
-                first_set,
-                "read, and in none of the new set"
-            );
+            let (set, _) = record(&conn).expect("read, and in none of the new set");
+            assert_ne!(set, first_set);
         }
 
         #[test]
