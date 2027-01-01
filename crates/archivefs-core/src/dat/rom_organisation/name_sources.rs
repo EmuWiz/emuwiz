@@ -640,6 +640,26 @@ pub fn checked_needs_choice(date: &str) -> String {
     format!("{CHECKED_NO_ANSWER}{NEEDS_CHOICE} (checked {date}).")
 }
 
+/// The reason for a checked file that is more than one catalogue entry: an
+/// archive holding several versions of a game, or a file a list names twice.
+/// Its lists do not disagree and nothing is missing: its file name is kept
+/// (it cannot be named after one of them) and its title can change.
+pub fn checked_several_entries(date: &str) -> String {
+    format!("{CHECKED_NO_ANSWER}{SEVERAL_ENTRIES} (checked {date}).")
+}
+
+/// Follows [`CHECKED_NO_ANSWER`] in the reason of such a file.
+pub const SEVERAL_ENTRIES: &str = ": it holds more than one catalogue entry (an archive with \
+     several versions of the game, or a file the list names more than once), so the file keeps \
+     its name and only its title can change";
+
+/// Whether `reason` is that of a checked file holding several entries.
+pub fn is_checked_several_entries(reason: &str) -> bool {
+    reason
+        .strip_prefix(CHECKED_NO_ANSWER)
+        .is_some_and(|rest| rest.starts_with(SEVERAL_ENTRIES))
+}
+
 /// Follows [`CHECKED_NO_ANSWER`] in the reason of such a game.
 pub const NEEDS_CHOICE: &str = ": its lists disagree about it, so the choice is yours";
 
@@ -777,6 +797,8 @@ impl SkipKind {
             SkipKind::NoCatalogueListsIt => {
                 if is_checked_needs_choice(reason) {
                     RenameGroup::NeedsDecision
+                } else if is_checked_several_entries(reason) {
+                    RenameGroup::TitleOnly
                 } else {
                     RenameGroup::CheckedNoMatch
                 }
@@ -1389,10 +1411,11 @@ fn preview_by_rule_streaming_inner(
                     Some(note) => {
                         let plain =
                             crate::dat::collection_counts::plain_unsettled_reason(&note.reason);
-                        if plain == crate::dat::collection_counts::REASON_DIFFERENT_NAMES
-                            || plain == crate::dat::collection_counts::REASON_LISTED_TWICE
-                        {
+                        if plain == crate::dat::collection_counts::REASON_DIFFERENT_NAMES {
                             Err(checked_needs_choice(&note.date))
+                        } else if plain == crate::dat::collection_counts::REASON_LISTED_TWICE {
+                            // Not a disagreement: several entries in one file.
+                            Err(checked_several_entries(&note.date))
                         } else {
                             Err(checked_no_answer(&note.date))
                         }
@@ -1980,6 +2003,15 @@ mod tests {
         let group = |reason: &str, refusal| row(reason, refusal).group();
         assert_eq!(group(NAME_UNCHANGED, None), RenameGroup::LeftAsIs);
         assert_eq!(group(ARCADE_SET_NAMED_ROW, None), RenameGroup::LeftAsIs);
+        // A file that is several catalogue entries is not a disagreement and
+        // not unmatched: its file name is kept, its title can change.
+        let several = checked_several_entries("2027-01-01");
+        assert!(is_checked_several_entries(&several) && !is_checked_needs_choice(&several));
+        assert_eq!(group(&several, None), RenameGroup::TitleOnly);
+        assert_eq!(
+            group(&checked_needs_choice("2027-01-01"), None),
+            RenameGroup::NeedsDecision
+        );
         assert_eq!(
             group("x", Some(RefusalKind::ExtraCopy)),
             RenameGroup::LeftAsIs
