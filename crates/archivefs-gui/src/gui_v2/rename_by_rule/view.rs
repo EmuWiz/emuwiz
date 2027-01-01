@@ -412,7 +412,7 @@ fn count_now(state: &RuleState, filter: RowFilter) -> usize {
             match filter {
                 RowFilter::All => true,
                 RowFilter::Ready => row.preview.is_ok() && kept,
-                RowFilter::Review => super::needs_decision(row),
+                RowFilter::Review => super::needs_decision(state, row),
                 RowFilter::LeftOut => row.preview.is_ok() && !kept,
                 RowFilter::Catalogue => row.preview.is_ok() && from_catalogue(row),
                 RowFilter::Yours => row.preview.is_ok() && !from_catalogue(row),
@@ -521,8 +521,8 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
                 set_filter(state, filter);
             }
         }
-        // Check Again for what is shown, also after a check that settled
-        // nothing (owner 2026-12-28).
+        // Check Again for what is shown that a check can still help; games
+        // settled against the current lists are not offered (owner 2027-01-01).
         let name = format!(
             "check-again:{:?}:{}:{}",
             state.filter,
@@ -533,8 +533,9 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
         if again > 0
             && page_kit::secondary_button(ui, &format!("Check again ({again})"))
                 .on_hover_text(
-                    "Checks the games shown here that are not ready against your catalogues \
-                     again, also those an earlier check could not settle. Nothing is renamed.",
+                    "Checks the games shown here that still wait for a check. Games already \
+                     checked against the current lists are left out: add or update a list to \
+                     try those again. Nothing is renamed.",
                 )
                 .clicked()
         {
@@ -1138,31 +1139,66 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
 /// The four groups of games that are not ready, each with its own number:
 /// only the last is for the person to look at.
 fn groups_line(ui: &mut egui::Ui, state: &RuleState) {
-    use archivefs_core::dat::rom_organisation::name_sources::RenameGroup as G;
     let counts = state.memoised("group counts".to_owned(), || {
-        let mut counts = [0usize; 4];
+        let mut counts = [0usize; GROUP_ORDER.len()];
         for row in &state.rows {
-            match super::row_group(row) {
-                G::NotCheckedYet => counts[0] += 1,
-                G::CannotRenameHere => counts[1] += 1,
-                G::TitleOnly => counts[2] += 1,
-                G::NeedsDecision => counts[3] += 1,
-                G::Ready | G::LeftAsIs => {}
+            if let Some(group) = super::not_ready(state, row)
+                && let Some(at) = GROUP_ORDER.iter().position(|(known, _)| *known == group)
+            {
+                counts[at] += 1;
             }
         }
         counts
     });
-    if counts.iter().all(|n| *n == 0) {
-        return;
+    if let Some(text) = groups_text(&counts) {
+        ui.label(
+            egui::RichText::new(text)
+                .size(page_kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+        );
     }
-    ui.label(
-        egui::RichText::new(format!(
-            "Not ready: {} not checked yet (waiting for identification, nothing to do) · {} cannot be renamed on disk here · {} title only (the file keeps its name) · {} need your decision.",
-            counts[0], counts[1], counts[2], counts[3]
-        ))
-        .size(page_kit::SMALL)
-        .color(blue::SECONDARY_TEXT),
-    );
+}
+
+/// The groups in the order the line names them, each with what it means for
+/// the person.
+const GROUP_ORDER: [(super::NotReady, &str); 7] = [
+    (
+        super::NotReady::AwaitingFirstCheck,
+        "awaiting first check (identification gets to them, nothing to do)",
+    ),
+    (
+        super::NotReady::VerificationRequired,
+        "file changed, verification required",
+    ),
+    (
+        super::NotReady::CheckedNoMatch,
+        "checked, no catalogue match (another list can name them; checking again cannot)",
+    ),
+    (
+        super::NotReady::NoSuitableCatalogue,
+        "no suitable catalogue available",
+    ),
+    (
+        super::NotReady::CannotRenameHere,
+        "cannot be renamed on disk here",
+    ),
+    (
+        super::NotReady::TitleOnly,
+        "title only (the file keeps its name)",
+    ),
+    (super::NotReady::NeedsDecision, "need your decision"),
+];
+
+/// The line's words: each group with its own number, a group with no games
+/// left out. Nothing when every game is ready.
+fn groups_text(counts: &[usize; GROUP_ORDER.len()]) -> Option<String> {
+    let parts: Vec<String> = GROUP_ORDER
+        .iter()
+        .zip(counts)
+        .filter(|(_, count)| **count > 0)
+        .map(|((_, words), count)| format!("{count} {words}"))
+        .collect();
+    (!parts.is_empty()).then(|| format!("Not ready: {}.", parts.join(" \u{b7} ")))
 }
 
 fn extra_copies_line(ui: &mut egui::Ui, state: &RuleState, actions: &mut CardActions) {
@@ -1427,6 +1463,29 @@ fn chip_of(
     }
 }
 
+/// The one-game way to read a settled game again, in the row's details.
+const READ_AGAIN: &str = "Read this file again";
+
+/// The chip with what the shared check state says: a game that was checked
+/// and is in no list says so, and is never shown as waiting for its check.
+fn checked_chip(
+    group: Option<super::NotReady>,
+    chip: (&'static str, Chip),
+) -> (&'static str, Chip) {
+    match (group, chip.0) {
+        (
+            Some(
+                group @ (super::NotReady::AwaitingFirstCheck
+                | super::NotReady::VerificationRequired
+                | super::NotReady::CheckedNoMatch
+                | super::NotReady::NoSuitableCatalogue),
+            ),
+            "Not checked yet" | "Needs review",
+        ) => (group.label(), Chip::Neutral),
+        _ => chip,
+    }
+}
+
 /// What the list of games the person must look at is called: when the only
 /// thing missing is a catalogue, that is what it says.
 fn review_word(state: &RuleState) -> &'static str {
@@ -1613,6 +1672,9 @@ fn row(
     let left_out = state.excluded.contains(&row.source);
     let open = state.open.as_ref() == Some(&row.source);
     let keep_title = state.keep_title;
+    // Worked out here: the row's closures borrow parts of the page state.
+    let group_now = super::not_ready(state, row);
+    let settled = super::settled_against_current_lists(state, row);
     // What the last check found for this game, in plain words.
     let checked = state.check_games.outcome_of(&row.source).map(|outcome| {
         outcome.row_text_for((!platform.is_empty()).then(|| display_name_for(&platform)))
@@ -1706,8 +1768,10 @@ fn row(
                             }
                         });
                         middle(ui, STATUS, |ui| {
-                            let (word, tone) =
-                                chip_of(row, left_out, no_catalogue, collection && title.is_some());
+                            let (word, tone) = checked_chip(
+                                group_now,
+                                chip_of(row, left_out, no_catalogue, collection && title.is_some()),
+                            );
                             page_kit::status_chip(ui, word, tone);
                         });
                         toggle =
@@ -1717,11 +1781,14 @@ fn row(
                             current_name(ui, row, size, &platform);
                             new_name(ui, asks);
                             ui.horizontal_wrapped(|ui| {
-                                let (word, tone) = chip_of(
-                                    row,
-                                    left_out,
-                                    no_catalogue,
-                                    collection && title.is_some(),
+                                let (word, tone) = checked_chip(
+                                    group_now,
+                                    chip_of(
+                                        row,
+                                        left_out,
+                                        no_catalogue,
+                                        collection && title.is_some(),
+                                    ),
                                 );
                                 page_kit::status_chip(ui, word, tone);
                                 if !platform.is_empty() {
@@ -1760,6 +1827,26 @@ fn row(
                 if open {
                     for line in row_facts(row, keep_title) {
                         ui.label(egui::RichText::new(line).size(page_kit::SMALL));
+                    }
+                    // Never a dead end: one game can be read again when the
+                    // person knows something the program does not. Only
+                    // here, for one game, never as a bulk default.
+                    if settled {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(super::ALREADY_CHECKED).size(page_kit::SMALL),
+                            );
+                            if ui
+                                .small_button(READ_AGAIN)
+                                .on_hover_text(
+                                    "Reads this one game and compares it with your lists again. \
+                                     Use it when you know the file or a list has changed.",
+                                )
+                                .clicked()
+                            {
+                                asks.reason = Some((row.source.clone(), ReasonAction::RecheckGame));
+                            }
+                        });
                     }
                     ui.horizontal(|ui| {
                         let typed = state.typing.entry(row.source.clone()).or_default();

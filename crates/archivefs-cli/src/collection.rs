@@ -822,6 +822,7 @@ fn group_name(
         RenameGroup::NotCheckedYet => "not checked yet",
         RenameGroup::CannotRenameHere => "cannot be renamed on disk here",
         RenameGroup::TitleOnly => "title only",
+        RenameGroup::CheckedNoMatch => "checked, no catalogue match",
         RenameGroup::NeedsDecision => "needs your decision",
     }
 }

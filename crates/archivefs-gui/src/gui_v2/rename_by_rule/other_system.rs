@@ -44,6 +44,12 @@ pub(super) fn other_system_hint(state: &RuleState, row: &RuleRow) -> Option<Othe
     }
     let (named, folder) =
         archivefs_core::platform::other_system::other_system_from_folders(&row.source, filed)?;
+    // A PlayStation package is never moved or flagged because its original
+    // game belongs to another system (owner 2027-01-01): a Classic or
+    // converted package sits with the system that plays it.
+    if playstation_package(&row.source, filed, named) {
+        return None;
+    }
     let filed = archivefs_core::canonical_platform_for_alias(filed).unwrap_or(filed);
     let display = archivefs_core::platform::display_name_for(named);
     let filed_display = archivefs_core::platform::display_name_for(filed);
@@ -53,6 +59,23 @@ pub(super) fn other_system_hint(state: &RuleState, row: &RuleRow) -> Option<Othe
             "It is filed under {filed_display}, but the folder it is in, \u{201c}{folder}\u{201d}, names {display}."
         ),
     })
+}
+
+/// A PlayStation system, by the name the library shows for it.
+fn playstation(platform: &str) -> bool {
+    let canonical = archivefs_core::canonical_platform_for_alias(platform).unwrap_or(platform);
+    archivefs_core::platform::display_name_for(canonical).contains("PlayStation")
+}
+
+/// A package file of a PlayStation system, or any game whose two systems
+/// are both PlayStation ones.
+fn playstation_package(path: &std::path::Path, filed: &str, named: &str) -> bool {
+    let package = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pkg"));
+    (playstation(filed) && playstation(named))
+        || (package && (playstation(filed) || playstation(named)))
 }
 
 #[cfg(test)]
@@ -92,6 +115,28 @@ mod tests {
             "{}",
             hint.why
         );
+    }
+
+    /// A PlayStation package in a folder that names another system is left
+    /// where it is filed; other systems keep the offer.
+    #[test]
+    fn a_playstation_package_is_never_offered_another_system() {
+        let path = "/games/ps4/ps2/UP0000-CUSA00000_00-MADEUPCLASSIC000-A0100-V0100.pkg";
+        assert_eq!(
+            other_system_hint(&state_with(path, "PS4"), &row(path)),
+            None
+        );
+        let path = "/games/ps3/psx/Made Up Classic/EBOOT.PBP";
+        assert_eq!(
+            other_system_hint(&state_with(path, "PS3"), &row(path)),
+            None
+        );
+        let path = "/games/xbox/ps3/made-up.pkg";
+        assert_eq!(
+            other_system_hint(&state_with(path, "Xbox"), &row(path)),
+            None
+        );
+        assert!(playstation("PS2") && playstation("PSP") && !playstation("Xbox"));
     }
 
     #[test]
