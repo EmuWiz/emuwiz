@@ -1891,6 +1891,12 @@ mod tests {
     }
 
     pub(super) fn drawn(list: &Arc<KnownDiscoveries>, game: &Game) -> Vec<String> {
+        drawn_tall(list, game, 2400.0)
+    }
+
+    /// The same on a page long enough for several rows: text below the
+    /// bottom edge is not drawn at all.
+    fn drawn_tall(list: &Arc<KnownDiscoveries>, game: &Game, height: f32) -> Vec<String> {
         let mut view = KnownView {
             load: Load::Ready(list.clone()),
             ..KnownView::default()
@@ -1903,7 +1909,7 @@ mod tests {
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
-                    egui::vec2(1200.0, 2400.0),
+                    egui::vec2(1200.0, height),
                 )),
                 ..Default::default()
             },
@@ -1963,19 +1969,20 @@ mod tests {
         assert!(says(&texts, "Nothing in your list matches"), "{texts:?}");
     }
 
-    #[test]
-    fn one_games_discoveries_are_listed_as_verified_experimental_and_other_version() {
+    /// One game's list: a lead, a verified code for another version, a
+    /// published code, a verified code for this file and a research note.
+    fn mixed() -> (Arc<KnownDiscoveries>, Game, Vec<String>) {
         let system = "Sega - Mega Drive - Genesis";
+        let other = "f".repeat(40);
         let entry = |id: &str, tier: &str, sha: &str| {
             serde_json::json!({
                 "id": id, "system": system, "game": "Zed (USA)", "title": format!("Title {id}"),
-                "tier": tier, "sha1": sha, "kind": "code",
+                "tier": tier, "sha1": sha, "kind": "code", "verification": "retroarch_verified",
                 "native": {"format": "retroarch_cht", "code": "ABCD-1234"},
                 "launch": {"core": "genesis_plus_gx_libretro", "rom_sha1": sha,
                            "verified_with": "RetroArch 1.22.2"},
             })
         };
-        let other = "f".repeat(40);
         let text = serde_json::json!({"version": 2, "entries": [
             entry("lead", "lead", SHA),
             entry("elsewhere", "verified", &other),
@@ -1990,41 +1997,101 @@ mod tests {
             sha1: Some(SHA.into()),
             sha256: None,
         }));
-        let texts = drawn(&list, &own);
-        let at = |words: &str| {
-            texts
-                .iter()
-                .position(|text| text.contains(words))
-                .unwrap_or_else(|| panic!("{words} is not shown: {texts:?}"))
+        let texts = drawn_tall(&list, &own, 30_000.0);
+        (list, own, texts)
+    }
+
+    fn at(texts: &[String], words: &str) -> Option<usize> {
+        texts.iter().position(|text| text.contains(words))
+    }
+
+    #[test]
+    fn the_fixture_entries_are_sorted_into_the_three_lists() {
+        let (list, _, _) = mixed();
+        let group = |id: &str, fit| {
+            let entry = list.iter().find(|entry| entry.id == id).unwrap();
+            ForGame::of(entry, fit)
         };
-        let verified = at("Verified: 1 (1 with a cheat you can add)");
+        assert_eq!(group("seen", KnownFit::Exact), ForGame::Verified);
+        assert_eq!(group("seen", KnownFit::Unchecked), ForGame::Verified);
+        assert_eq!(group("seen", KnownFit::Other), ForGame::OtherVersion);
+        for id in ["lead", "published", "note"] {
+            assert_eq!(group(id, KnownFit::Exact), ForGame::Experimental);
+            assert_eq!(group(id, KnownFit::Other), ForGame::Experimental);
+        }
+        let seen = list.iter().find(|entry| entry.id == "seen").unwrap();
+        assert!(addable(seen));
+        assert_eq!(list.iter().filter(|entry| addable(entry)).count(), 2);
+        assert_eq!(
+            ForGame::Verified.heading(3, 2),
+            "Verified: 3 (2 with a cheat you can add)"
+        );
+        assert_eq!(ForGame::Verified.heading(3, 0), "Verified: 3");
+        assert_eq!(
+            ForGame::Experimental.heading(4, 0),
+            "Experimental (not verified): 4"
+        );
+    }
+
+    #[test]
+    fn the_verified_list_comes_first_with_its_count_of_cheats_to_add() {
+        let (_, _, texts) = mixed();
+        assert!(at(&texts, "Verified: 1 (1 with a cheat you can add)").is_some());
+    }
+
+    #[test]
+    fn the_experimental_list_has_its_own_heading_and_count() {
+        let (_, _, texts) = mixed();
+        assert!(at(&texts, "Experimental (not verified): 3").is_some());
+    }
+
+    #[test]
+    fn a_verified_code_for_another_version_is_not_called_experimental() {
+        let (_, _, texts) = mixed();
+        assert!(at(&texts, "Verified for another version: 1").is_some());
+    }
+
+    #[test]
+    fn each_discovery_is_drawn_under_its_own_heading() {
+        let (_, _, texts) = mixed();
+        let at = |words: &str| at(&texts, words).unwrap_or(usize::MAX);
+        let verified = at("Verified: 1");
         let experimental = at("Experimental (not verified): 3");
         let elsewhere = at("Verified for another version: 1");
-        assert!(
-            verified < experimental && experimental < elsewhere,
-            "{texts:?}"
-        );
-        // Each entry under its own heading, whatever order the list had.
+        assert!(verified < experimental && experimental < elsewhere);
         assert!((verified..experimental).contains(&at("Title seen")));
         for id in ["lead", "published", "note"] {
             assert!((experimental..elsewhere).contains(&at(&format!("Title {id}"))));
         }
-        assert!(at("Title elsewhere") > elsewhere);
-        // Exactly one entry can be added: the verified one for this very file.
-        let adds = texts.iter().filter(|text| *text == "Add cheat").count();
-        assert_eq!(adds, 1, "{texts:?}");
-        assert!((verified..experimental).contains(&at("Add cheat")));
+        assert!(at("Title elsewhere") > elsewhere && at("Title elsewhere") < usize::MAX);
+    }
+
+    #[test]
+    fn only_the_verified_code_for_this_very_file_can_be_added() {
+        let (_, _, texts) = mixed();
+        let adds: Vec<_> = (texts.iter().enumerate())
+            .filter(|(_, text)| *text == "Add cheat")
+            .map(|(place, _)| place)
+            .collect();
+        assert_eq!(adds.len(), 1);
+        let experimental = at(&texts, "Experimental (not verified)").unwrap();
+        assert!(adds[0] < experimental);
         assert!(says(&texts, "EmuWiz never adds one as a cheat"));
-        // A game with nothing verified gets no verified heading at all.
-        let only = serde_json::json!({"version": 2, "entries": [entry("lead", "lead", SHA)]});
+    }
+
+    #[test]
+    fn a_game_with_nothing_verified_gets_no_verified_heading() {
+        let (list, own, _) = mixed();
+        let lead = list.iter().find(|entry| entry.id == "lead").unwrap();
+        let only = serde_json::json!({"version": 2, "entries": [{
+            "id": "lead", "system": lead.system, "game": lead.game, "title": "Title lead",
+            "tier": "lead", "sha1": SHA, "kind": "note", "text": "Unproven.",
+        }]});
         let only = Arc::new(parse_known_discoveries(only.to_string().as_bytes()).unwrap());
-        let texts = drawn(&only, &own);
-        assert!(says(&texts, "Experimental (not verified): 1"), "{texts:?}");
-        assert!(
-            !texts.iter().any(|text| text.starts_with("Verified")),
-            "{texts:?}"
-        );
-        assert!(!says(&texts, "Add cheat"), "{texts:?}");
+        let texts = drawn_tall(&only, &own, 30_000.0);
+        assert!(says(&texts, "Experimental (not verified): 1"));
+        assert!(!texts.iter().any(|text| text.starts_with("Verified")));
+        assert!(!says(&texts, "Add cheat"));
     }
 
     #[test]
