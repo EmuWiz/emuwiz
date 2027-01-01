@@ -75,7 +75,9 @@ def big_brain(lease, prov, minutes, game, pname):
                           waiting=bool((a or {}).get('waiting_for_resources')), text=L.why_not(a))
     event(ev='resources', game=game, profile=pname, state='requested', gaming=False, waiting=True, text='Asking Big Brain for its model.')
     ok, why = lease.wait(MODEL_WAIT, stopped=lambda: os.path.exists(RR.STOP), say=say)
-    if ok: event(ev='resources', game=game, profile=pname, state='ready', gaming=False, waiting=False, text='Big Brain\'s model is ready.')
+    if ok:
+        R.gpu_decision = L.decision   # while Big Brain's model is used, its controller alone says when a game has priority
+        event(ev='resources', game=game, profile=pname, state='ready', gaming=False, waiting=False, text='Big Brain\'s model is ready.')
     return lease, (None if ok else why)
 
 def close_record(rec, r, minutes):

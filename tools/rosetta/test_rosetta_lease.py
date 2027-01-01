@@ -139,6 +139,21 @@ class JobTest(LeaseTest):
         lease.release()
         self.assertEqual(self.calls()[-1], f'release research-centre-{os.getpid()}')
 
+    def test_with_the_lease_the_engine_asks_the_controller_and_not_the_graphics_card(self):
+        self.answer('request', '{"state": "ready", "base_url": "http://172.19.0.1:18140/v1"}')
+        engine = sys.modules['local_researcher']; engine.gpu_decision = lambda: ('pause', 'a game is using 36% of the GPU (strata)', 0)
+        (lease, why), _ = self.run_it(None, 'http://172.19.0.1:18140/v1')
+        self.assertEqual(engine.gpu_decision(0), ('go', '', 0))   # Big Brain's own model at work is not a game
+        self.answer('info', dict(INFO, gaming=True, gaming_reason='a game is using the graphics card'))
+        level, reason, _ = engine.gpu_decision(0)
+        self.assertEqual(level, 'pause'); self.assertIn('A game is running', reason)
+        lease.release()
+
+    def test_another_provider_keeps_the_engines_own_reading(self):
+        engine = sys.modules['local_researcher']; own = engine.gpu_decision = lambda: ('go', '', 0)
+        self.run_it(None, 'http://192.0.2.7:8080/v1')
+        self.assertIs(engine.gpu_decision, own)
+
     def test_a_game_in_the_way_is_reported_with_its_reason_and_the_job_item_is_not_run(self):
         self.answer('request', 'not ready', rc=75)
         self.answer('info', dict(INFO, gaming=True, gaming_reason='a game is using the graphics card', waiting_for_resources=True))

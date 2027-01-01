@@ -43,6 +43,16 @@ def why_not(answer):
     if answer.get('state') == 'starting': return 'The model is loading.'
     return 'Waiting for Big Brain: ' + str(answer.get('reason') or answer.get('state') or 'not available') + '.'
 
+_seen = [0.0, ('go', '', 0)]
+def decision(every=10):
+    """('go' | 'pause', reason, 0) for a job that holds a lease: the controller's own answer to "is a game running?", asked at most
+    every `every` seconds. It replaces the research engine's own reading of the graphics card while the model is Big Brain's: that
+    reading counts Big Brain's model as a game and pauses the job whenever the model is busy answering it. One place decides."""
+    if time.time() - _seen[0] >= every:
+        a = info()
+        _seen[:] = [time.time(), ('pause', why_not(a), 0) if a and a.get('gaming') else ('go', '', 0)]
+    return _seen[1]
+
 class Lease:
     """with Lease(name, minutes) as lease: lease.wait(...) ; the model stays on until the block ends, however it ends."""
     def __init__(self, name, minutes, every=120):
