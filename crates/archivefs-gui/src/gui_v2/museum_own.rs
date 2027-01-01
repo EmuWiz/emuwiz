@@ -106,11 +106,12 @@ impl App {
             Err(why) => {
                 small(
                     ui,
-                    format!(
-                        "Your saved cheats could not be read just now, so they are not listed \
-                         here. They have not been changed. ({why})"
-                    ),
+                    "Your saved cheats could not be read just now, so they are not listed here. \
+                     They have not been changed.",
                 );
+                egui::CollapsingHeader::new("Technical details")
+                    .id_salt("museum_own_unreadable")
+                    .show(ui, |ui| small(ui, why));
                 ui.add_space(kit::GAP);
                 return;
             }
