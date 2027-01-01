@@ -148,6 +148,10 @@ pub(super) struct State {
     pub include_local_archives: bool,
     /// The person stopped it until EmuWiz is opened again.
     pub stopped_for_session: bool,
+    /// The last pass found a drive too slow to answer (games not read):
+    /// the next one waits longer each time, and says why.
+    slow_storage: Option<usize>,
+    slow_backoff: archivefs_core::storage_state::Backoff,
     /// Something asked for a pass, not before this moment.
     pub due: Option<Instant>,
     pub running: Option<Running>,
@@ -285,6 +289,8 @@ impl Default for State {
             include_remote: false,
             include_local_archives: true,
             stopped_for_session: false,
+            slow_storage: None,
+            slow_backoff: Default::default(),
             due: None,
             running: None,
             totals: Totals::default(),
@@ -1233,7 +1239,20 @@ impl State {
                 self.totals.no_match += report.no_match();
                 self.totals.need_choice += report.need_choice();
                 self.up_to_date = false;
+                let slow = report.storage_slow();
+                self.slow_storage = (slow > 0).then_some(slow);
+                self.slow_backoff = if slow > 0 {
+                    self.slow_backoff
+                        .after(archivefs_core::storage_state::StorageState::TimedOut)
+                } else {
+                    Default::default()
+                };
                 match &report.held {
+                    // A drive that did not answer is not asked again at once:
+                    // the wait grows (5 s doubling to 2 min) while it stays slow.
+                    None if report.more_to_do() && slow > 0 => {
+                        self.ask(now + self.slow_backoff.wait())
+                    }
                     None if report.more_to_do() => self.ask(now + NEXT_PASS),
                     None => {
                         self.up_to_date = true;
@@ -1347,6 +1366,15 @@ impl State {
         if self.up_to_date {
             return format!(
                 "Up to date: every game EmuWiz can check on local storage has a current result. This session: {}.{backup}",
+                totals(&self.totals)
+            );
+        }
+        if let Some(slow) = self.slow_storage
+            && self.due.is_some()
+        {
+            return format!(
+                "Waiting a little: {} games were on a drive that did not answer in time (it may be asleep or busy). Nothing is marked missing; they are tried again later, with longer waits while the drive stays slow. This session: {}.",
+                count(slow),
                 totals(&self.totals)
             );
         }
