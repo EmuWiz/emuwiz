@@ -2832,10 +2832,9 @@ pub(super) fn prove_duplicate_group_now(
     if let Some(why) = super::duplicates_page::saves_refusal(group) {
         return Err(why);
     }
-    let listed = super::duplicates_page::listed_in_retroarch(
-        &group.redundant_paths.iter().cloned().collect(),
-    );
-    if let Some(why) = super::duplicates_page::playlist_refusal(group, &listed) {
+    let members = group.members.iter().map(|one| one.path.clone()).collect();
+    let lists = super::duplicates_page::front_end_lists(&members);
+    if let Some(why) = super::duplicates_page::list_refusal(group, &lists) {
         return Err(why);
     }
     // Last: a library published while the files were read counts too.

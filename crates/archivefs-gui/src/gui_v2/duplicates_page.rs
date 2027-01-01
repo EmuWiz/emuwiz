@@ -13,6 +13,7 @@ use super::{
 };
 use crate::ui::theme;
 use archivefs_core::dat::rename_apply::model::{EntryState, TransactionOperation};
+use archivefs_core::repair::front_end_lists::FrontEndLists;
 use archivefs_core::repair::{
     CanonicalRecommendation, ExactDuplicateGroup, ExactDuplicateScanReport,
     GroupQuarantineReadiness, QUARANTINE_DIRECTORY_NAME, apply_user_choice, members_share_one_name,
@@ -255,34 +256,32 @@ pub(super) fn saves_refusal(group: &ExactDuplicateGroup) -> Option<String> {
         })
 }
 
-/// Which of `games` the player's RetroArch playlists list, and in which one.
-pub(super) fn listed_in_retroarch(games: &BTreeSet<PathBuf>) -> HashMap<PathBuf, PathBuf> {
-    use archivefs_core::retroarch_playlist_relink::{playlist_dirs, playlists_listing};
-    // A test never reads the playlists of the machine it runs on.
-    if cfg!(test) {
-        return HashMap::new();
-    }
-    let home = archivefs_core::dat::rom_organisation::playlist_follow::home_folder();
-    let Some(home) = home else {
-        return HashMap::new();
-    };
-    playlists_listing(&playlist_dirs(&home), games)
-        .into_iter()
-        .filter_map(|(game, lists)| Some((game, lists.into_iter().next()?)))
-        .collect()
+/// The front ends' lists that name some of `games`.
+pub(super) fn front_end_lists(games: &BTreeSet<PathBuf>) -> FrontEndLists {
+    // A test never reads the front ends of the machine it runs on.
+    let home = (!cfg!(test))
+        .then(archivefs_core::dat::rom_organisation::playlist_follow::home_folder)
+        .flatten();
+    FrontEndLists::read(home.as_deref(), games)
 }
 
-/// Why this group may not move now because a playlist lists a copy.
-pub(super) fn playlist_refusal(
-    group: &ExactDuplicateGroup,
-    listed: &HashMap<PathBuf, PathBuf>,
-) -> Option<String> {
+/// Why this group may not move now because of a front end's list.
+pub(super) fn list_refusal(group: &ExactDuplicateGroup, lists: &FrontEndLists) -> Option<String> {
+    let needed = match lists.needed(&paths_of(group)) {
+        Ok(needed) => needed,
+        Err(why) => return Some(why),
+    };
     group.redundant_paths.iter().find_map(|path| {
-        let list = listed.get(path)?;
+        let why = needed.get(path)?;
         Some(format!(
-            "RetroArch's playlist '{}' lists '{}', so it is not moved",
-            list.file_stem().unwrap_or_default().to_string_lossy(),
-            path.display()
+            "'{}' is in the game list {}, which {}, so it is not moved",
+            path.display(),
+            why.list.display(),
+            if why.own_data {
+                "holds something of yours for it"
+            } else {
+                "does not name the other copy"
+            }
         ))
     })
 }
@@ -308,10 +307,15 @@ pub(super) fn build_report(
         ),
         Err(why) => vec![Err(why.clone()); report.groups.len()],
     };
-    let listed = listed_in_retroarch(&report.groups.iter().flat_map(paths_of).collect());
+    let lists = front_end_lists(&report.groups.iter().flat_map(paths_of).collect());
     for (mut group, saves) in report.groups.into_iter().zip(saves) {
-        for member in &mut group.members {
-            member.listed_in = listed.get(&member.path).cloned();
+        match lists.needed(&paths_of(&group)) {
+            Ok(mut needed) => {
+                for member in &mut group.members {
+                    member.listed_in = needed.remove(&member.path);
+                }
+            }
+            Err(why) => protect_group(&mut group, &why),
         }
         let known: Vec<&Game> = group
             .members

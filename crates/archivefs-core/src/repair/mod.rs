@@ -45,6 +45,7 @@ pub mod duplicate_storage;
 pub mod empty_folders;
 pub mod exact_duplicate;
 pub mod execute;
+pub mod front_end_lists;
 mod identity;
 pub mod library;
 pub mod link_check;

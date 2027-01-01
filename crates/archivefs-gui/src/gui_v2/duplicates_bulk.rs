@@ -17,6 +17,7 @@ use super::{App, Route, Section};
 use crate::ui::components::{ActionStyle, action_button};
 use crate::ui::theme;
 use archivefs_core::dat::rename_apply::model::{EntryState, RenameTransaction};
+use archivefs_core::repair::front_end_lists::FrontEndLists;
 use archivefs_core::repair::{
     DuplicateHashCache, ExactDuplicateGroup, RepairProposal, Surroundings,
     build_exact_duplicate_group_proposals_among, quarantine_run_of,
@@ -72,8 +73,8 @@ pub(super) struct Outcome {
 struct Around {
     surroundings: Surroundings,
     published: Published,
-    /// The copies RetroArch's playlists list.
-    listed: HashMap<PathBuf, PathBuf>,
+    /// The front ends' lists that name these copies.
+    lists: FrontEndLists,
     read: Instant,
     took: Duration,
 }
@@ -83,7 +84,7 @@ impl Around {
         ground: &Ground<'_>,
         library: &[PathBuf],
         nearby: &[PathBuf],
-        moving: &BTreeSet<PathBuf>,
+        copies: &BTreeSet<PathBuf>,
         cancel: &AtomicBool,
     ) -> Option<Self> {
         let read = Instant::now();
@@ -92,7 +93,7 @@ impl Around {
         Some(Self {
             surroundings,
             published,
-            listed: super::duplicates_page::listed_in_retroarch(moving),
+            lists: super::duplicates_page::front_end_lists(copies),
             read,
             took: read.elapsed(),
         })
@@ -184,9 +185,9 @@ pub(super) fn apply(
             .iter()
             .flat_map(|group| group.members.iter().map(|member| member.path.clone())),
     );
-    let moving: BTreeSet<PathBuf> = groups
+    let copies: BTreeSet<PathBuf> = groups
         .iter()
-        .flat_map(|group| group.redundant_paths.iter().cloned())
+        .flat_map(|group| group.members.iter().map(|member| member.path.clone()))
         .collect();
     let trusted = TrustedRoots::from_paths(ground.sources.to_vec());
     // Read once more now, so a save made a moment ago counts. When it cannot be
@@ -222,7 +223,7 @@ pub(super) fn apply(
         }
         if around.as_ref().is_none_or(Around::is_old) {
             tell("Reading what your other files depend on", done);
-            around = Around::read(ground, &library, &nearby, &moving, cancel);
+            around = Around::read(ground, &library, &nearby, &copies, cancel);
         }
         tell("Checking and moving duplicate groups", done);
         let proven = match &around {
@@ -311,7 +312,7 @@ fn prove(
         Some(cancel),
     )?;
     if let Some(why) = super::duplicates_page::saves_refusal(group)
-        .or_else(|| super::duplicates_page::playlist_refusal(group, &around.listed))
+        .or_else(|| super::duplicates_page::list_refusal(group, &around.lists))
     {
         return Err(why);
     }

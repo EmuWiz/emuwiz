@@ -1338,28 +1338,32 @@ fn the_file_with_its_whole_catalogue_name_is_suggested_over_one_with_another_nam
 }
 
 #[test]
-fn a_copy_a_retroarch_playlist_lists_is_suggested_and_never_moved() {
+fn the_only_listed_copy_is_suggested_and_never_moved() {
     let mut bench = Bench::new();
-    let listed = bench.add("a/Game.gb", "gb", b"cartridge");
-    let other = bench.add("b/Game.gb", "gb", b"cartridge");
-    let mut group = bench.report().exact_groups.remove(0);
-    for member in &mut group.members {
-        if member.path == listed {
-            member.listed_in = Some("/lists/Nintendo - Game Boy.lpl".into());
-        }
-    }
-    let advised = archivefs_core::repair::recommend_keeper(&group, &BTreeSet::new(), true);
-    assert_eq!(
-        advised.recommendation.retained_path(),
-        Some(listed.as_path())
-    );
-    let list = HashMap::from([(listed, PathBuf::from("/lists/Nintendo - Game Boy.lpl"))]);
-    assert_eq!(playlist_refusal(&advised, &list), None);
-    // The playlist was changed after the check: the last look says no.
+    let listed = bench.add("gb/a/Game.gb", "gb", b"cartridge");
+    let other = bench.add("gb/b/Game.gb", "gb", b"cartridge");
+    let list = bench.temp.path().join("gb/gamelist.xml");
+    let entry = |name: &str| format!("<game><path>./{name}</path></game>");
+    std::fs::write(
+        &list,
+        format!("<gameList>{}</gameList>", entry("a/Game.gb")),
+    )
+    .unwrap();
+    let group = bench.report().exact_groups.remove(0);
+    assert_eq!(group.recommendation.retained_path(), Some(listed.as_path()));
+    assert!(group.recommendation.reason().contains("game list"));
     let wrong = apply_user_choice(&group, &other).unwrap();
     assert!(wrong.readiness != GroupQuarantineReadiness::Safe);
-    let refused = playlist_refusal(&wrong, &list).unwrap();
-    assert!(refused.contains("Nintendo - Game Boy"), "{refused}");
+    // The list changed after the check: the last look says so.
+    let all: BTreeSet<PathBuf> = [listed, other].into();
+    assert_eq!(list_refusal(&group, &front_end_lists(&all)), None);
+    std::fs::write(
+        &list,
+        format!("<gameList>{}</gameList>", entry("b/Game.gb")),
+    )
+    .unwrap();
+    let refused = list_refusal(&group, &front_end_lists(&all)).unwrap();
+    assert!(refused.contains("gamelist.xml"), "{refused}");
 }
 
 #[test]
