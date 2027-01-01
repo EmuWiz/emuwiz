@@ -9521,3 +9521,113 @@ fn a_same_named_cheat_file_elsewhere_or_for_another_system_is_left_alone() {
     assert_eq!(bench.rename(false).1, None);
     assert_eq!(bench.read("Zelda").unwrap(), "gb");
 }
+
+/// Undo while RetroArch still holds the files back, and Undo of a rename one
+/// of whose files went along and one did not: everything is exactly where it
+/// was before the rename.
+#[test]
+fn undo_of_a_waiting_or_partly_done_follow_puts_every_file_where_it_was() {
+    let bench = ByName::new("lrtl", &["nes"]);
+    std::fs::write(bench.file("Zelda"), "mine").unwrap();
+    let (renamed, _) = bench.rename(true);
+    bench.undo(&renamed);
+    assert_eq!(bench.read("Zelda").unwrap(), "mine");
+    assert_eq!(bench.read("Zelda (USA)"), None);
+    let id = renamed.applied.transaction_id.as_str();
+    assert!(!super::by_name_follow::waits(&bench.lib.journal(), &[id]));
+    assert_eq!(
+        super::by_name_follow::account(&bench.lib.journal(), &[id]),
+        None
+    );
+
+    let mut bench = ByName::new("cht", &["nes"]);
+    let other = bench.lib.temp.path().join("by-name").join("Other core");
+    std::fs::create_dir_all(&other).unwrap();
+    bench.places.push(FilesByName {
+        folder: other.clone(),
+        ending: "cht",
+        plays: vec!["nes".into()],
+    });
+    std::fs::write(bench.file("Zelda"), "goes along").unwrap();
+    std::fs::write(other.join("Zelda.cht"), "stays").unwrap();
+    std::fs::write(other.join("Zelda (USA).cht"), "stranger").unwrap();
+    let (renamed, _) = bench.rename(false);
+    assert_eq!(bench.read("Zelda (USA)").unwrap(), "goes along");
+    // History names the one that stayed, from its record alone.
+    let id = renamed.applied.transaction_id.as_str();
+    let history = super::by_name_follow::account(&bench.lib.journal(), &[id]).unwrap();
+    assert!(history.contains("Zelda.cht keeps its name"), "{history}");
+    bench.undo(&renamed);
+    assert_eq!(bench.read("Zelda").unwrap(), "goes along");
+    assert_eq!(bench.read("Zelda (USA)"), None);
+    let read = |name: &str| std::fs::read_to_string(other.join(name)).unwrap();
+    assert_eq!(read("Zelda.cht"), "stays");
+    assert_eq!(read("Zelda (USA).cht"), "stranger");
+}
+
+/// Two games of one rename, the second taking the name the first leaves:
+/// each keeps its own file, and Undo sorts them back.
+#[test]
+fn a_name_passed_on_within_one_rename_takes_each_file_with_its_own_game() {
+    use crate::dat::rename_apply::model::EntryState;
+    let bench = ByName::new("cht", &["nes"]);
+    std::fs::write(bench.file("Zelda"), "mine").unwrap();
+    let (renamed, _) = bench.rename(false);
+    // The same record with a second game: "Other" became "Zelda".
+    let mut transaction = renamed.applied.clone();
+    transaction.transaction_id = "1-77".into();
+    let mut second = transaction.entries[0].clone();
+    let at = |name: &str| bench.lib.game.with_file_name(name);
+    second.source_path = at("Other.nes");
+    second.destination_path = at("Zelda.nes");
+    second.state = EntryState::Applied;
+    transaction.entries.push(second);
+    crate::dat::rename_apply::journal::write_journal(&bench.lib.journal(), &transaction).unwrap();
+    std::fs::rename(bench.file("Zelda (USA)"), bench.file("Zelda")).unwrap();
+    std::fs::write(bench.file("Other"), "other's").unwrap();
+    let forward: std::collections::BTreeMap<PathBuf, PathBuf> = [
+        (at("Other.nes"), at("Zelda.nes")),
+        (at("Zelda.nes"), at("Zelda (USA).nes")),
+    ]
+    .into();
+    let go = |open: bool, moves: &std::collections::BTreeMap<PathBuf, PathBuf>, kind| {
+        super::by_name_follow::follow(
+            &bench.places,
+            open,
+            &bench.lib.journal(),
+            &[("1-77", moves)],
+            kind,
+        )
+    };
+    use super::playlist_follow::FollowKind::{Follow, Undo};
+    go(false, &forward, Follow);
+    assert_eq!(bench.read("Zelda (USA)").unwrap(), "mine");
+    assert_eq!(bench.read("Zelda").unwrap(), "other's");
+    let back = forward
+        .iter()
+        .map(|(a, b)| (b.clone(), a.clone()))
+        .collect();
+    go(false, &back, Undo);
+    assert_eq!(bench.read("Zelda").unwrap(), "mine");
+    assert_eq!(bench.read("Other").unwrap(), "other's");
+
+    // The first game has no file, and the follow waits for RetroArch. What
+    // then comes by the shared name is the second game's, and stays there.
+    std::fs::remove_file(bench.file("Zelda")).unwrap();
+    transaction.transaction_id = "1-78".into();
+    crate::dat::rename_apply::journal::write_journal(&bench.lib.journal(), &transaction).unwrap();
+    let go = |open: bool| {
+        super::by_name_follow::follow(
+            &bench.places,
+            open,
+            &bench.lib.journal(),
+            &[("1-78", &forward)],
+            Follow,
+        )
+    };
+    go(true);
+    std::fs::rename(bench.file("Other"), bench.file("Zelda")).unwrap();
+    go(false);
+    assert_eq!(bench.read("Zelda").unwrap(), "other's");
+    assert_eq!(bench.read("Zelda (USA)"), None);
+}

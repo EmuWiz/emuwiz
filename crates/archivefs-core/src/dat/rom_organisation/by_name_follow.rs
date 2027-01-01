@@ -49,6 +49,10 @@ struct Game {
 struct Record {
     /// By the game's new path.
     games: BTreeMap<PathBuf, Game>,
+    /// What the latest step set out to rename (from, to): one resumed later
+    /// renames these and nothing that came by the name meanwhile.
+    #[serde(default)]
+    planned: BTreeSet<(PathBuf, PathBuf)>,
     /// Each file renamed (from, to), and back again.
     moved: Vec<(PathBuf, PathBuf)>,
     /// Each file left where it is, with why, at the latest step.
@@ -282,6 +286,15 @@ fn follow_one(
     if games.is_empty() {
         return Ok(None);
     }
+    let (now, done) = match kind {
+        FollowKind::Follow => (Step::Waiting, Step::Followed),
+        FollowKind::Undo => (Step::WaitingBack, Step::Back),
+    };
+    let resumed: BTreeSet<&PathBuf> = games
+        .iter()
+        .map(|(key, _, _)| key)
+        .filter(|key| record.games.get(*key).is_some_and(|game| game.step == now))
+        .collect();
     let mut left: Vec<(PathBuf, String)> = Vec::new();
     // Each file once, with every name its games now ask for: two copies of
     // one name that were renamed apart both found it until now.
@@ -340,6 +353,9 @@ fn follow_one(
                 continue;
             }
             let target = place.file_named(is);
+            if resumed.contains(key) && !record.planned.contains(&(file.clone(), target.clone())) {
+                continue;
+            }
             wanted.entry(file.clone()).or_default().insert(target);
             owners
                 .entry(file)
@@ -347,10 +363,6 @@ fn follow_one(
         }
     }
     let waiting = retroarch_running && !wanted.is_empty();
-    let (now, done) = match kind {
-        FollowKind::Follow => (Step::Waiting, Step::Followed),
-        FollowKind::Undo => (Step::WaitingBack, Step::Back),
-    };
     let set = |record: &mut Record, step: Step| {
         for (key, _, _) in &games {
             if let Some(game) = record.games.get_mut(key) {
@@ -363,6 +375,10 @@ fn follow_one(
     } else {
         set(&mut record, now);
     }
+    record.planned = wanted
+        .iter()
+        .flat_map(|(file, targets)| targets.iter().map(|target| (file.clone(), target.clone())))
+        .collect();
     record.left = left.clone();
     // Noted before the first file moves.
     save(journal_dir, id, &record)?;

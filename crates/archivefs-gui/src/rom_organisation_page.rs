@@ -1448,6 +1448,9 @@ impl RomOrganisationPageState {
                 trusted_roots.push(canonical);
             }
         }
+        use archivefs_core::dat::rom_organisation::playlist_follow::NotedBefore;
+        let noted = (self.mode == OrganisationMode::RenameInPlace)
+            .then(|| NotedBefore::note(&journal, &transaction.transaction_id));
         let result = archivefs_core::dat::rom_organisation::apply_organisation_transaction(
             &mut transaction,
             &approved,
@@ -1459,6 +1462,12 @@ impl RomOrganisationPageState {
             &master_root,
             &database,
         );
+        if let Some(noted) = noted
+            && archivefs_core::dat::rom_organisation::playlist_follow::applied_moves(&transaction)
+                .is_empty()
+        {
+            noted.nothing_moved();
+        }
         self.record_apply_result(result, transaction);
         if let Some(notice) = &self.history_notice {
             self.result_message = Some(match self.result_message.take() {
@@ -1735,12 +1744,25 @@ impl RomOrganisationPageState {
             },
         };
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        match archivefs_core::dat::rom_organisation::rollback_organisation_transaction(
+        let noted = archivefs_core::dat::rom_organisation::playlist_follow::NotedBefore::note(
+            &journal,
+            &transaction.transaction_id,
+        );
+        let undone = archivefs_core::dat::rom_organisation::rollback_organisation_transaction(
             &mut transaction,
             &journal,
             cancel.as_ref(),
             &master_root,
-        ) {
+        );
+        if archivefs_core::dat::rom_organisation::playlist_follow::undone_moves(
+            &before,
+            &transaction,
+        )
+        .is_empty()
+        {
+            noted.nothing_moved();
+        }
+        match undone {
             Ok(outcome) => {
                 // RetroArch playlists follow what this Undo put back. Never
                 // part of the Undo: a playlist failure is only reported.

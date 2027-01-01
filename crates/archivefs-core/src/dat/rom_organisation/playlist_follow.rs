@@ -1043,6 +1043,35 @@ pub fn mark_follow_pending(journal_dir: &Path, history_id: &str) {
     let _ = marked_follow_pending(journal_dir, history_id);
 }
 
+/// [`mark_follow_pending`] right before a rename or Undo moves its first
+/// file, so that one cut short there is caught up at the next start. Call
+/// [`Self::nothing_moved`] when it then changed nothing.
+#[must_use]
+pub struct NotedBefore {
+    journal_dir: PathBuf,
+    history_id: String,
+    owed_already: bool,
+}
+
+impl NotedBefore {
+    pub fn note(journal_dir: &Path, history_id: &str) -> Self {
+        let owed_already = follow_is_pending(journal_dir, history_id);
+        mark_follow_pending(journal_dir, history_id);
+        Self {
+            journal_dir: journal_dir.to_path_buf(),
+            history_id: history_id.to_string(),
+            owed_already,
+        }
+    }
+
+    /// Takes the note back, unless it was there for an earlier step.
+    pub fn nothing_moved(self) {
+        if !self.owed_already {
+            clear_follow_pending(&self.journal_dir, &self.history_id);
+        }
+    }
+}
+
 /// [`mark_follow_pending`], saying whether the mark is there now.
 fn marked_follow_pending(journal_dir: &Path, history_id: &str) -> bool {
     let folder = record_folder(journal_dir);
