@@ -874,6 +874,7 @@ mod tests {
                 playlist_name: None,
                 catalogue_name: "Game".into(),
             },
+            game_file: None,
             core_file: None,
             configuration: Some(settings),
             settings_folder: None,

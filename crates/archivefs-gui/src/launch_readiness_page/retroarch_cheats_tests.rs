@@ -1505,7 +1505,9 @@ fn a_linked_disc_sheet_stays_on_the_ordinary_route_with_the_reason() {
 
 #[test]
 fn a_file_of_an_earlier_version_asks_on_the_game_page_and_is_not_used_by_this_play() {
-    use super::installed_cheats::{CardButton, InstalledState, Offer, card_words, offer_from};
+    use super::installed_cheats::{
+        CardButton, InstalledState, Offer, PlayUse, card_words, offer_from,
+    };
     use archivefs_core::patch_manager::WrittenCht;
     let world = World::new("Genesis Plus GX");
     let file = world.cheat_file(GAMBATTE_STYLE);
@@ -1517,6 +1519,7 @@ fn a_file_of_an_earlier_version_asks_on_the_game_page_and_is_not_used_by_this_pl
         written: WrittenCht::Ask(file.clone()),
         on: vec!["Infinite Health".into()],
         note: None,
+        play: PlayUse::Uses,
     };
     let (words, button) = card_words(&earlier).unwrap();
     assert!(
@@ -1529,6 +1532,7 @@ fn a_file_of_an_earlier_version_asks_on_the_game_page_and_is_not_used_by_this_pl
         written: WrittenCht::Ours(file),
         on: vec!["Infinite Health".into(), "Max Ammo".into()],
         note: None,
+        play: PlayUse::Uses,
     };
     let (words, button) = card_words(&ours).unwrap();
     assert!(
@@ -1542,6 +1546,7 @@ fn a_file_of_an_earlier_version_asks_on_the_game_page_and_is_not_used_by_this_pl
             written: WrittenCht::None,
             on: Vec::new(),
             note: None,
+            play: PlayUse::Uses,
         })
         .is_none()
     );
