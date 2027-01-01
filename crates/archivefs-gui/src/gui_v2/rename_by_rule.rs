@@ -972,6 +972,9 @@ pub(super) fn check_again_paths(state: &RuleState) -> Vec<std::path::PathBuf> {
                 && !state.excluded.contains(&row.source)
                 && catalogue_route::state_of(state, row).is_some()
                 && !settled_against_current_lists(state, row)
+                // A game never checked is not checked "again": it is under
+                // "Awaiting first check" only, with its own Check button.
+                && not_ready(state, row) != Some(NotReady::AwaitingFirstCheck)
         })
         .map(|row| row.source.clone())
         .collect()
@@ -988,12 +991,12 @@ pub(super) fn check_pill(state: &RuleState, row: &RuleRow, filter: RowFilter) ->
     if filter == RowFilter::NoMatch && needs_decision(state, row) {
         return false;
     }
+    // The same answer as the "Not ready" line under the pills, so a pill and
+    // the line can never count a game differently.
     matches!(
-        (filter, catalogue_route::state_of(state, row)),
-        (
-            RowFilter::NoMatch,
-            Some(CheckState::AbsentFromCatalogues | CheckState::Inconclusive)
-        ) | (RowFilter::NotChecked, Some(CheckState::NotCheckedYet))
+        (filter, not_ready(state, row)),
+        (RowFilter::NoMatch, Some(NotReady::CheckedNoMatch))
+            | (RowFilter::NotChecked, Some(NotReady::AwaitingFirstCheck))
     )
 }
 
@@ -2826,7 +2829,7 @@ impl NotReady {
     /// The group in the few words a row's chip has room for.
     pub(super) fn chip(self) -> &'static str {
         match self {
-            Self::AwaitingFirstCheck => "Awaiting check",
+            Self::AwaitingFirstCheck => "Awaiting first check",
             Self::VerificationRequired => "File changed",
             Self::CheckedNoMatch => "Checked: no match",
             Self::NoSuitableCatalogue => "Needs a catalogue",

@@ -509,7 +509,7 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
             (RowFilter::Titles, "Title changes"),
             (RowFilter::KeepsName, "Keeps its name"),
             (RowFilter::NoMatch, "No catalogue match"),
-            (RowFilter::NotChecked, "Not checked yet"),
+            (RowFilter::NotChecked, "Awaiting first check"),
             (
                 RowFilter::SecondCopy,
                 "Second copy of a game already named so",
@@ -1036,7 +1036,10 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
             let unchecked = unchecked(state);
             // Not offered once it cannot help: no installed catalogue covers
             // these games' system, and a check would only say so.
-            if !super::check_games::needs_a_catalogue(state)
+            // With nothing ready, "Why nothing is ready" below carries this
+            // button per system: never the same button twice.
+            if state.ready_count() > 0
+                && !super::check_games::needs_a_catalogue(state)
                 && super::check_games::toolbar_button(ui, state, unchecked.len(), busy)
             {
                 actions.check_games = true;
@@ -1502,7 +1505,7 @@ fn checked_chip(
                 | super::NotReady::CheckedNoMatch
                 | super::NotReady::NoSuitableCatalogue),
             ),
-            "Not checked yet" | "Needs review",
+            "Awaiting first check" | "Needs review",
         ) => (group.chip(), Chip::Neutral),
         _ => chip,
     }
@@ -1526,7 +1529,7 @@ fn row_chip(row: &RuleRow, left_out: bool) -> (&'static str, Chip) {
     } else if row.preview.is_err() && super::row_group(row) == G::LeftAsIs {
         ("Left as it is", Chip::Neutral)
     } else if row.preview.is_err() && super::row_group(row) == G::NotCheckedYet {
-        ("Not checked yet", Chip::Neutral)
+        ("Awaiting first check", Chip::Neutral)
     } else if row.preview.is_err() && super::row_group(row) == G::CannotRenameHere {
         ("Cannot be renamed here", Chip::Neutral)
     } else if keeps_name(row) {
@@ -2117,7 +2120,7 @@ fn proposed_name(
                 )
             } else if why.starts_with(NOT_CHECKED) {
                 (
-                    "Not renamed: not checked against a catalogue yet".to_string(),
+                    "Not renamed: awaiting first check".to_string(),
                     Some(why.to_string()),
                 )
             } else {

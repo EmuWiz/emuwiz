@@ -133,7 +133,7 @@ pub(super) fn sentence(line: &Line) -> String {
     let system = archivefs_core::platform::display_name_for(&line.platform);
     let n = games(line.games);
     match line.cause {
-        Cause::NotChecked => format!("{system}: {n} not checked against a catalogue yet."),
+        Cause::NotChecked => format!("{system}: {n} awaiting first check."),
         Cause::NoCatalogue => {
             format!("{system}: no catalogue for it is in use yet, so {n} cannot be checked.")
         }
@@ -502,6 +502,7 @@ mod tests {
     /// settled against the current lists.
     #[test]
     fn check_again_leaves_out_games_settled_against_the_current_lists() {
+        use super::super::{NotReady, not_ready};
         let mut state = page();
         state.rows.retain(|row| !state.gone.contains(&row.source));
         let mut unsettled = row("/g/unsettled.chd");
@@ -514,7 +515,27 @@ mod tests {
             .platforms
             .insert(PathBuf::from("/g/unsettled.chd"), PCE_CD.into());
         let again = super::super::check_again_paths(&state);
-        assert!(again.contains(&PathBuf::from("/g/new1.chd")));
+        // A game never checked is not checked "again" (owner 2027-01-01, from
+        // the installed r14: "Check again (2144)" beside 2,144 never checked):
+        // it is under "Awaiting first check" only.
+        assert!(!again.contains(&PathBuf::from("/g/new1.chd")));
+        for row in &state.rows {
+            if not_ready(&state, row) == Some(NotReady::AwaitingFirstCheck) {
+                assert!(!again.contains(&row.source), "{}", row.source.display());
+            }
+        }
+        assert_eq!(
+            sentence(&Line {
+                platform: PCE_CD.into(),
+                cause: Cause::NotChecked,
+                games: 2,
+                lists: Vec::new(),
+                paths: Vec::new(),
+            })
+            .split(": ")
+            .nth(1),
+            Some("2 games awaiting first check.")
+        );
         for settled in ["/g/unsettled.chd", "/g/kind.chd", "/g/n.nes"] {
             assert!(!again.contains(&PathBuf::from(settled)), "{settled}");
         }
@@ -522,7 +543,6 @@ mod tests {
             !again.contains(&PathBuf::from("/g/left.chd")),
             "left out stays out"
         );
-        assert_eq!(again.len(), 5, "{again:?}");
         state.system = "NES".into();
         assert!(super::super::check_again_paths(&state).is_empty());
         assert!(super::super::ALREADY_CHECKED.contains("add or update a list"));
