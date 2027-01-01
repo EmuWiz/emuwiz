@@ -2832,9 +2832,40 @@ impl NotReady {
     }
 }
 
+impl NotReady {
+    /// The same in the few words a row's chip has room for.
+    pub(super) fn chip(self) -> &'static str {
+        match self {
+            Self::AwaitingFirstCheck => "Awaiting check",
+            Self::VerificationRequired => "File changed",
+            Self::CheckedNoMatch => "Checked: no match",
+            Self::NoSuitableCatalogue => "Needs a catalogue",
+            Self::CannotRenameHere => "Read-only here",
+            Self::TitleOnly => "Keeps its name",
+            Self::NeedsDecision => "Needs a decision",
+        }
+    }
+}
+
+/// A game of a system that needs no catalogue check: an arcade set is named
+/// by its set, and ScummVM recognises its own games. Never "not checked".
+pub(super) fn needs_no_catalogue_check(row: &RuleRow) -> bool {
+    use archivefs_core::dat::rom_organisation::name_sources::{
+        ARCADE_KEEPS_ITS_NAME_ROW, ARCADE_SET_NAMED_ROW,
+    };
+    titles::scummvm_reason(&row.source).is_some()
+        || row.preview.as_ref().err().is_some_and(|why| {
+            why == ARCADE_SET_NAMED_ROW || why.starts_with(ARCADE_KEEPS_ITS_NAME_ROW)
+        })
+}
+
 pub(super) fn not_ready(state: &RuleState, row: &RuleRow) -> Option<NotReady> {
     use archivefs_core::dat::game_check::CheckState;
     use archivefs_core::dat::rom_organisation::name_sources::RenameGroup;
+    // Counted on its own line, never as "not ready".
+    if row.preview.is_err() && needs_no_catalogue_check(row) {
+        return None;
+    }
     let group = row_group(row);
     // A row the rename itself refused (a real conflict) stays what the
     // refusal says; the check state speaks only for rows without one.

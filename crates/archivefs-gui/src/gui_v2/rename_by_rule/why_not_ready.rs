@@ -424,6 +424,14 @@ mod tests {
             NotReady::CheckedNoMatch.label(),
             "Checked, no catalogue match"
         );
+        assert_eq!(NotReady::CheckedNoMatch.chip(), "Checked: no match");
+        // An arcade set needs no catalogue check, and is never "not ready".
+        let mut arcade = row("/g/arcade/set.zip");
+        arcade.preview =
+            Err(archivefs_core::dat::rom_organisation::name_sources::ARCADE_SET_NAMED_ROW.into());
+        assert!(super::super::needs_no_catalogue_check(&arcade));
+        assert_eq!(not_ready(&state, &arcade), None);
+        assert!(!super::super::needs_no_catalogue_check(&saved));
         // A game on read-only storage cannot be renamed here: never a decision.
         let mut read_only = row("/g/ro.nes");
         read_only.preview = Err(super::super::titles::READ_ONLY_SOURCE.into());

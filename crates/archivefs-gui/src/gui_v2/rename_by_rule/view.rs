@@ -1201,6 +1201,36 @@ fn groups_text(counts: &[usize; GROUP_ORDER.len()]) -> Option<String> {
     (!parts.is_empty()).then(|| format!("Not ready: {}.", parts.join(" \u{b7} ")))
 }
 
+/// Games of systems that need no catalogue check, counted apart from those
+/// not checked yet and those checked without a match (owner 2027-01-01).
+fn no_check_needed_line(ui: &mut egui::Ui, state: &RuleState) {
+    let games = state.memoised("no check needed".to_owned(), || {
+        state
+            .rows
+            .iter()
+            .filter(|row| super::needs_no_catalogue_check(row))
+            .count()
+    });
+    if let Some(text) = no_check_needed_text(games) {
+        ui.label(
+            egui::RichText::new(text)
+                .size(page_kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+        );
+    }
+}
+
+fn no_check_needed_text(games: usize) -> Option<String> {
+    let (count, need) = match games {
+        0 => return None,
+        1 => ("1 game".to_owned(), "needs"),
+        many => (format!("{many} games"), "need"),
+    };
+    Some(format!(
+        "{count} {need} no catalogue check: arcade sets are named by their set, and ScummVM recognises its own games."
+    ))
+}
+
 fn extra_copies_line(ui: &mut egui::Ui, state: &RuleState) {
     let extra = state.memoised("extra copies".to_owned(), || {
         state
@@ -1235,6 +1265,7 @@ fn table(
 ) {
     crate::gui_v2::frame_watch::timed("rename header", || header_line(ui, state, busy, actions));
     groups_line(ui, state);
+    no_check_needed_line(ui, state);
     extra_copies_line(ui, state);
     if std::mem::take(&mut actions.confirm) {
         state.confirming = true;
@@ -1472,7 +1503,7 @@ fn checked_chip(
                 | super::NotReady::NoSuitableCatalogue),
             ),
             "Not checked yet" | "Needs review",
-        ) => (group.label(), Chip::Neutral),
+        ) => (group.chip(), Chip::Neutral),
         _ => chip,
     }
 }
