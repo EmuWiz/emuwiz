@@ -29,20 +29,24 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// A time limit on one source's ScummVM discovery. There is none in normal
-/// use: every folder is searched in one scan, each finished folder is saved as
-/// it is done, and a scan that is stopped (cancelled, closed, yielding to a
-/// game) carries on from there next time without searching a finished,
-/// unchanged folder again. Only a test sets a limit, to stand in for a stop.
-/// Whenever a search does not reach the end, only ScummVM rows are withheld
-/// from missing reconciliation; every other row is still reconciled
+/// How long one scan searches one source for ScummVM games. The search runs
+/// inside the scan's write to the library, and renaming, Undo, saving
+/// identification results and closing the window all wait for that write: so
+/// one scan searches for this long at most (as the installed builds do) and
+/// the next scan carries on. Each finished folder is saved as it is done and
+/// a finished, unchanged folder is never searched again, so a large
+/// collection is complete after a few scans and later scans ask ScummVM
+/// nothing. Whenever a search does not reach the end, only ScummVM rows are
+/// withheld from missing reconciliation; every other row is still reconciled
 /// (production run 210).
+pub const SOURCE_DISCOVERY_BATCH: Duration = Duration::from_secs(300);
+
 pub fn source_discovery_budget() -> Option<Duration> {
     #[cfg(test)]
     if let Some(budget) = TEST_SOURCE_BUDGET.with(std::cell::Cell::get) {
         return Some(budget);
     }
-    None
+    Some(SOURCE_DISCOVERY_BATCH)
 }
 
 /// PC/DOS collection folders (registry ids) whose game folders are searched

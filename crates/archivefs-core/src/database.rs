@@ -13483,10 +13483,10 @@ fn scan_and_persist_folders_transaction(
                     ));
                 }
             }
-            // No fixed limit: the search runs to the end, and stops early
-            // only when the scan is asked to stop (or a test's limit). Each
-            // finished folder is saved as it is done, so a stopped search
-            // carries on next time without repeating it.
+            // One scan searches for one batch of time (the library is being
+            // written for as long as this runs), or until it is asked to
+            // stop. Each finished folder is saved as it is done, so the next
+            // scan carries on without repeating it.
             let budget = crate::scummvm_detection::source_discovery_budget();
             let budget_started = std::time::Instant::now();
             let search_deadline = budget.map(|limit| budget_started + limit);
