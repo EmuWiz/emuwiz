@@ -3,8 +3,7 @@
 //!
 //! It names exactly what stays (KEPT), what moves (QUARANTINED) and where,
 //! says that nothing is deleted and that everything is re-checked first, and
-//! makes no Undo promise: Undo is offered afterwards only when the record
-//! proves it is safe then. Cancel is first and focused. Presentation only;
+//! names the cases in which a file could not be put back. Cancel is first and focused. Presentation only;
 //! the caller runs the existing apply path on `Some(true)`.
 
 use std::path::Path;
@@ -29,7 +28,7 @@ pub(super) struct QuarantinePlan {
 }
 
 pub(super) const NOTHING_DELETED: &str = "Nothing is deleted. Everything is re-checked immediately before anything moves. If a file changed, nothing is moved.";
-pub(super) const UNDO_NOT_PROMISED: &str = "Undo: offered afterwards only if EmuWiz's record proves it is safe at that time. It is not promised now.";
+pub(super) const UNDO_WHEN: &str = "Undo: while the files are in quarantine you can put them back with Undo in History. Each file returns to its old place, except when another program has changed or moved it, something else has taken its old name, its old folder is gone or was replaced, or its drive is not connected or cannot be recognised. EmuWiz then says which, and leaves the file where it is.";
 pub(super) const NO_KEEPER: &str =
     "Choose the copy to keep first; nothing can move until one is kept.";
 
@@ -99,7 +98,7 @@ pub(super) fn show(context: &egui::Context, id: egui::Id, plan: &QuarantinePlan)
                         ui.colored_label(theme::warning(ui), note);
                     }
                     ui.label(NOTHING_DELETED);
-                    ui.label(UNDO_NOT_PROMISED);
+                    ui.label(UNDO_WHEN);
                 });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -182,7 +181,7 @@ mod tests {
     }
 
     #[test]
-    fn wording_counts_the_files_and_promises_no_undo() {
+    fn wording_counts_the_files_and_names_when_undo_cannot() {
         let two = plan(Some("/games/a.chd"), &["/games/b.chd", "/games/c.chd"]);
         assert_eq!(two.title(), "Move 2 copies to quarantine?");
         assert_eq!(two.confirm_label(), "Move 2 files to quarantine");
@@ -190,7 +189,9 @@ mod tests {
             plan(Some("/k"), &["/m"]).title(),
             "Move 1 copy to quarantine?"
         );
-        assert!(UNDO_NOT_PROMISED.contains("not promised"));
+        for case in ["changed or moved", "old name", "old folder", "drive"] {
+            assert!(UNDO_WHEN.contains(case), "{case}");
+        }
         assert!(NOTHING_DELETED.contains("Nothing is deleted"));
     }
 
@@ -279,7 +280,7 @@ mod tests {
             "/games/old/Game copy.chd",
             "/games/.emuwiz-quarantine",
             NOTHING_DELETED,
-            UNDO_NOT_PROMISED,
+            UNDO_WHEN,
             "Move 2 files to quarantine",
         ] {
             assert!(texts.iter().any(|text| text == wanted), "{wanted} missing");

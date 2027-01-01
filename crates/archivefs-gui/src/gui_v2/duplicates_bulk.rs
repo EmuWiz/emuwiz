@@ -11,7 +11,7 @@ use super::backend::{
 use super::duplicate_undo::needs_restore;
 use super::duplicates_page::Published;
 use super::library::{Game, Library};
-use super::quarantine_confirm::{NOTHING_DELETED, UNDO_NOT_PROMISED};
+use super::quarantine_confirm::UNDO_WHEN;
 use super::quarantine_outcome::classify;
 use super::{App, Route, Section};
 use crate::ui::components::{ActionStyle, action_button};
@@ -731,7 +731,7 @@ fn confirm(context: &egui::Context, review: &Review) -> Option<bool> {
             ));
             let height = ui.text_style_height(&egui::TextStyle::Body);
             egui::ScrollArea::both()
-                .max_height(320.0)
+                .max_height(220.0)
                 .auto_shrink([false, true])
                 .show_rows(ui, height, review.lines.len(), |ui, rows| {
                     for (moves, path) in &review.lines[rows] {
@@ -749,10 +749,9 @@ fn confirm(context: &egui::Context, review: &Review) -> Option<bool> {
             for line in &review.lists {
                 ui.colored_label(theme::warning(ui), line);
             }
-            ui.label(NOTHING_DELETED);
             ui.label(super::duplicates_page::SAVES_CHECKED);
-            ui.label("A group that no longer passes the check is left alone; the others still move. The quarantine is on the same disk, so no space is freed yet.");
-            ui.label(UNDO_NOT_PROMISED);
+            ui.label("Nothing is deleted. Every file is checked again just before it moves. A group that no longer passes is left alone; the others still move. The quarantine is on the same disk, so no space is freed yet.");
+            ui.label(UNDO_WHEN);
             ui.horizontal(|ui| {
                 let cancel = ui.button("Cancel");
                 if !ui

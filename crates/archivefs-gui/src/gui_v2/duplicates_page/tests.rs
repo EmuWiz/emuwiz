@@ -1633,3 +1633,21 @@ fn a_file_removed_for_good_frees_space_and_the_rest_can_still_come_back() {
     assert!(all[1].from.exists() && !all[0].from.exists());
     assert!(quarantine_page::aside(&[undone.record]).is_empty());
 }
+
+#[test]
+fn dropped_results_are_looked_up_again_and_found_ones_come_before_another_search() {
+    let mut bench = Bench::new();
+    bench.add("a/Game.z64", "N64", b"nintendo");
+    bench.add("b/Game.z64", "N64", b"nintendo");
+    let saved = bench.temp.path().join(IGNORE_FILE);
+    let (context, mut app) = app_with(bench.report(), saved);
+    let strings = text(&frame(&context, &mut app, SIZE));
+    let at = |wanted: &str| strings.iter().position(|s| s.starts_with(wanted));
+    let groups = at("All groups (1)").expect("the groups are listed");
+    assert!(at("Same game, different format").is_none_or(|other| groups < other));
+
+    app.duplicate_review.asked_known = true;
+    app.forget_duplicate_results();
+    assert!(app.duplicate_report.is_none());
+    assert!(!app.duplicate_review.asked_known);
+}

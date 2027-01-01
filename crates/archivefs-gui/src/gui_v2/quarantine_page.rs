@@ -317,7 +317,7 @@ fn confirm(context: &egui::Context, asked: &mut Removing) -> Option<bool> {
             );
             let height = ui.text_style_height(&egui::TextStyle::Body);
             egui::ScrollArea::both()
-                .max_height(320.0)
+                .max_height(220.0)
                 .auto_shrink([false, true])
                 .show_rows(ui, height, asked.files.len() * 2, |ui, rows| {
                     for row in rows {
@@ -336,7 +336,7 @@ fn confirm(context: &egui::Context, asked: &mut Removing) -> Option<bool> {
                         });
                     }
                 });
-            ui.label("Each file is compared with the kept copy once more just before. If that copy is missing or different, the file stays in quarantine.");
+            ui.label("Each file is compared with its kept copy shortly before it is deleted. If that copy is missing or different, the file stays in quarantine. Do not move, change or delete the kept copies until this has finished.");
             ui.checkbox(
                 &mut asked.understood,
                 "I understand that these files are deleted for good",

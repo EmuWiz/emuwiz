@@ -3157,7 +3157,7 @@ impl App {
                 }
             }
             ui.label("The transaction journal records the move; nothing is deleted and no disk space is freed while the files are in quarantine.");
-            ui.label(super::quarantine_confirm::UNDO_NOT_PROMISED);
+            ui.label(super::quarantine_confirm::UNDO_WHEN);
             ui.horizontal_wrapped(|ui| {
                 if primary(ui, "Confirm quarantine") { self.repair_confirm = true; }
                 if ui.button("Cancel preview").clicked() { self.repair_preview = None; }
