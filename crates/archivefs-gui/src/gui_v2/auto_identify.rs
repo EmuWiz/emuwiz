@@ -1861,52 +1861,6 @@ fn lists_key(
     hasher.finish()
 }
 
-#[cfg(test)]
-mod carry_over_once_tests {
-    use super::lists_key;
-    use archivefs_core::dat::configured_catalogues::ConfiguredCatalogue;
-
-    fn list(id: &str, sha: &str) -> (String, ConfiguredCatalogue) {
-        (
-            id.to_string(),
-            ConfiguredCatalogue {
-                reference: archivefs_core::dat::catalogue_selection::CatalogueRef::local(id),
-                source_id: id.to_string(),
-                display_name: id.to_string(),
-                path: std::path::PathBuf::from(format!("/lists/{id}.dat")),
-                kind: archivefs_core::dat::sources::DatSourceKind::File,
-                sha256: Some(sha.to_string()),
-                revision: None,
-                needs_system: false,
-                naming: Default::default(),
-            },
-        )
-    }
-
-    /// r13: the same lists give the same key, so the second caller at a
-    /// start does not carry over again; a list replaced, added or removed
-    /// gives another key, so its results are still carried over.
-    #[test]
-    fn the_key_changes_only_when_the_installed_lists_do() {
-        let db = std::path::Path::new("/nonexistent/library.sqlite3");
-        let one: std::collections::HashMap<_, _> = [list("gb", "aa"), list("gba", "bb")].into();
-        let same: std::collections::HashMap<_, _> = [list("gba", "bb"), list("gb", "aa")].into();
-        let replaced: std::collections::HashMap<_, _> =
-            [list("gb", "cc"), list("gba", "bb")].into();
-        let added: std::collections::HashMap<_, _> =
-            [list("gb", "aa"), list("gba", "bb"), list("snes", "dd")].into();
-        let removed: std::collections::HashMap<_, _> = [list("gb", "aa")].into();
-        assert_eq!(lists_key(db, &one), lists_key(db, &same));
-        for other in [&replaced, &added, &removed] {
-            assert_ne!(lists_key(db, &one), lists_key(db, other));
-        }
-        assert_ne!(
-            lists_key(db, &one),
-            lists_key(std::path::Path::new("/elsewhere/library.sqlite3"), &one)
-        );
-    }
-}
-
 fn library_state_now() -> Option<u64> {
     use std::hash::{Hash, Hasher};
     use std::os::unix::fs::MetadataExt;
@@ -2384,5 +2338,51 @@ impl super::App {
             self.auto_identify
                 .note_extras_answer(&source_id, &platform, answer);
         }
+    }
+}
+
+#[cfg(test)]
+mod carry_over_once_tests {
+    use super::lists_key;
+    use archivefs_core::dat::configured_catalogues::ConfiguredCatalogue;
+
+    fn list(id: &str, sha: &str) -> (String, ConfiguredCatalogue) {
+        (
+            id.to_string(),
+            ConfiguredCatalogue {
+                reference: archivefs_core::dat::catalogue_selection::CatalogueRef::local(id),
+                source_id: id.to_string(),
+                display_name: id.to_string(),
+                path: std::path::PathBuf::from(format!("/lists/{id}.dat")),
+                kind: archivefs_core::dat::sources::DatSourceKind::File,
+                sha256: Some(sha.to_string()),
+                revision: None,
+                needs_system: false,
+                naming: Default::default(),
+            },
+        )
+    }
+
+    /// r13: the same lists give the same key, so the second caller at a
+    /// start does not carry over again; a list replaced, added or removed
+    /// gives another key, so its results are still carried over.
+    #[test]
+    fn the_key_changes_only_when_the_installed_lists_do() {
+        let db = std::path::Path::new("/nonexistent/library.sqlite3");
+        let one: std::collections::HashMap<_, _> = [list("gb", "aa"), list("gba", "bb")].into();
+        let same: std::collections::HashMap<_, _> = [list("gba", "bb"), list("gb", "aa")].into();
+        let replaced: std::collections::HashMap<_, _> =
+            [list("gb", "cc"), list("gba", "bb")].into();
+        let added: std::collections::HashMap<_, _> =
+            [list("gb", "aa"), list("gba", "bb"), list("snes", "dd")].into();
+        let removed: std::collections::HashMap<_, _> = [list("gb", "aa")].into();
+        assert_eq!(lists_key(db, &one), lists_key(db, &same));
+        for other in [&replaced, &added, &removed] {
+            assert_ne!(lists_key(db, &one), lists_key(db, other));
+        }
+        assert_ne!(
+            lists_key(db, &one),
+            lists_key(std::path::Path::new("/elsewhere/library.sqlite3"), &one)
+        );
     }
 }
