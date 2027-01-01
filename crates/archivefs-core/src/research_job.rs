@@ -153,10 +153,51 @@ pub struct RecordFinding {
     /// `experimental` or `verified`; anything else reads as experimental.
     #[serde(default)]
     pub proof: String,
+    #[serde(default)]
+    pub reproduced: bool,
+    /// File name beside `job.json` holding every number behind a verified finding.
+    #[serde(default)]
+    pub evidence: Option<String>,
+}
+
+/// How far a running job has got.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+pub struct Progress {
+    #[serde(default)]
+    pub step: String,
+    #[serde(default)]
+    pub candidates_left: Option<u32>,
+    #[serde(default)]
+    pub minutes_used: f64,
+    #[serde(default)]
+    pub minutes_budget: f64,
+}
+
+/// One address or idea the job is testing; kept so a restart does not repeat finished experiments.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Candidate {
+    #[serde(default)]
+    pub address: String,
+    #[serde(default)]
+    pub description: String,
+    /// `untested`, `tested_no` or `tested_yes`.
+    #[serde(default)]
+    pub state: String,
+}
+
+/// The five ways a job ends (or waits), in the person's terms. A pause for a game, a used budget and an unsuccessful
+/// search are not failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    PausedForGame,
+    BudgetUsed,
+    NothingFound,
+    Failed,
+    FoundVerified,
 }
 
 /// What the runner wrote about one job.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct JobRecord {
     pub job_key: String,
     /// `queued`, `waiting_for_resources`, `running`, `verifying`, `paused`, `done`, `stopped` or `failed`.
@@ -171,6 +212,16 @@ pub struct JobRecord {
     pub ended_at: Option<String>,
     #[serde(default)]
     pub findings: Vec<RecordFinding>,
+    #[serde(default)]
+    pub progress: Option<Progress>,
+    #[serde(default)]
+    pub outcome: Option<String>,
+    #[serde(default)]
+    pub failure_kind: Option<String>,
+    #[serde(default)]
+    pub candidates: Vec<Candidate>,
+    #[serde(default)]
+    pub can_retry: Option<bool>,
     #[serde(default)]
     pub game_sha1: Option<String>,
     /// What was asked, as the runner recorded it.
@@ -199,6 +250,39 @@ pub struct RecordRequest {
 }
 
 impl JobRecord {
+    /// The outcome the runner wrote, or, for a record written before `outcome` existed, the one its state and reason mean.
+    /// `None` while the job is still going or was stopped by the person.
+    pub fn end_state(&self) -> Option<Outcome> {
+        match self.outcome.as_deref() {
+            Some("paused_for_game") => return Some(Outcome::PausedForGame),
+            Some("budget_used") => return Some(Outcome::BudgetUsed),
+            Some("nothing_found") => return Some(Outcome::NothingFound),
+            Some("failed") => return Some(Outcome::Failed),
+            Some("found_verified") => return Some(Outcome::FoundVerified),
+            _ => {}
+        }
+        match self.state.as_str() {
+            "waiting_for_resources" => Some(Outcome::PausedForGame),
+            "failed" => Some(Outcome::Failed),
+            "stopped" if self.reason.starts_with("stopped: budget used") => {
+                Some(Outcome::BudgetUsed)
+            }
+            "done" if self.findings.iter().any(|f| f.proof == "verified") => {
+                Some(Outcome::FoundVerified)
+            }
+            "done" => Some(Outcome::NothingFound),
+            _ => None,
+        }
+    }
+
+    /// Whether "Try again" is offered: the runner's word, else any end that is not a verified find.
+    pub fn retry_offered(&self) -> bool {
+        self.can_retry.unwrap_or(!matches!(
+            self.end_state(),
+            None | Some(Outcome::FoundVerified)
+        ))
+    }
+
     /// The same rule as the research runner: a finished investigation (`done`), or one that used its whole budget
     /// without a verified result, is not started again; the page shows its earlier result instead. A failed job, one the
     /// person stopped, or one left "running" by a crash may be started again and keeps its findings.
@@ -213,7 +297,7 @@ impl JobRecord {
 }
 
 /// What looking for a job record found.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RecordLookup {
     None,
     Found(Box<JobRecord>),
@@ -262,7 +346,7 @@ pub fn find_record(collection: &Path, key: &str) -> RecordLookup {
 pub const MAX_RECORDS: usize = 100;
 
 /// What looking at all the records of one system found.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RecordsScan {
     /// The records cannot be looked at (plain reason); never shown as "no investigations".
     Unavailable(String),
@@ -479,5 +563,79 @@ mod tests {
             list_records(only_bad.path(), "megadrive"),
             RecordsScan::Unavailable(_)
         ));
+    }
+
+    #[test]
+    fn the_end_of_a_job_is_told_apart_and_only_a_real_failure_is_a_failure() {
+        let rec = |state: &str, reason: &str, outcome: Option<&str>, proof: &str| JobRecord {
+            job_key: "k".into(),
+            state: state.into(),
+            reason: reason.into(),
+            lease: None,
+            started_at: None,
+            ended_at: None,
+            findings: if proof.is_empty() {
+                vec![]
+            } else {
+                vec![RecordFinding {
+                    id: "a#1".into(),
+                    title: "t".into(),
+                    proof: proof.into(),
+                    reproduced: true,
+                    evidence: None,
+                }]
+            },
+            progress: None,
+            outcome: outcome.map(String::from),
+            failure_kind: None,
+            candidates: vec![],
+            can_retry: None,
+            game_sha1: None,
+            request: None,
+        };
+        assert_eq!(
+            rec(
+                "stopped",
+                "stopped: budget used, nothing verified",
+                None,
+                "experimental"
+            )
+            .end_state(),
+            Some(Outcome::BudgetUsed)
+        );
+        assert_eq!(
+            rec("waiting_for_resources", "", None, "").end_state(),
+            Some(Outcome::PausedForGame)
+        );
+        assert_eq!(
+            rec(
+                "done",
+                "finished within the budget: nothing found",
+                None,
+                ""
+            )
+            .end_state(),
+            Some(Outcome::NothingFound)
+        );
+        assert_eq!(
+            rec("done", "1 verified", None, "verified").end_state(),
+            Some(Outcome::FoundVerified)
+        );
+        assert_eq!(
+            rec("failed", "model stopped", None, "").end_state(),
+            Some(Outcome::Failed)
+        );
+        assert_eq!(rec("stopped", "stopped by you", None, "").end_state(), None);
+        assert_eq!(rec("running", "", None, "").end_state(), None);
+        // The runner's own word wins.
+        assert_eq!(
+            rec("done", "", Some("budget_used"), "").end_state(),
+            Some(Outcome::BudgetUsed)
+        );
+        assert!(rec("stopped", "stopped by you", None, "").retry_offered());
+        assert!(!rec("done", "", Some("found_verified"), "verified").retry_offered());
+        let mut r = rec("failed", "x", None, "");
+        r.can_retry = Some(false);
+        assert!(!r.retry_offered());
     }
 }
