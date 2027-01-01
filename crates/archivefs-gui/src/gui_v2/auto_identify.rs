@@ -2027,8 +2027,7 @@ fn production_pass(
     progress: &dyn Fn(AutoPassProgress),
     plans: &Mutex<KeptPlans>,
     person_stop: &AtomicBool,
-    include_remote: bool,
-    include_local_archives: bool,
+    (include_remote, include_local_archives): (bool, bool),
     games_left_this_session: usize,
 ) -> Result<AutoPassReport, String> {
     crate::gui_v2::backend::name_this_worker(c"identify-games");
@@ -2388,8 +2387,7 @@ impl super::App {
                         progress,
                         &plans,
                         &person_stop,
-                        include_remote,
-                        include_local_archives,
+                        (include_remote, include_local_archives),
                         games_left,
                     )
                 });
