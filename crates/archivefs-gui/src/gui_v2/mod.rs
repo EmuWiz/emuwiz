@@ -265,6 +265,7 @@ mod saves_states;
 mod scan_history;
 mod scan_pause;
 mod scan_stopped;
+mod scummvm_continue;
 #[cfg(test)]
 mod scummvm_journey_tests;
 mod session_tracking;
@@ -819,6 +820,8 @@ pub(super) struct App {
     saved_recheck: saved_recheck::State,
     /// Pause and Resume for the folder scan.
     scan_pause: scan_pause::ScanPause,
+    /// Carries an unfinished ScummVM search on by itself, and yields to a game.
+    scummvm_continue: scummvm_continue::ScummVmContinue,
     auto_identify: auto_identify::State,
     dat_auto_update: dat_auto_update::State,
     folder_check: folder_check::State,
@@ -1086,6 +1089,7 @@ impl App {
             game_dat_check: Default::default(),
             saved_recheck: Default::default(),
             scan_pause: Default::default(),
+            scummvm_continue: Default::default(),
             auto_identify: Default::default(),
             dat_auto_update: Default::default(),
             folder_check: Default::default(),
@@ -5135,6 +5139,7 @@ impl eframe::App for App {
         // On every page: "Resume" is pressed where no picture is shown.
         self.catch_up_refresh_if_found();
         self.poll_auto_identify(ui.ctx());
+        self.poll_scummvm_continue();
         self.note_quiet(ui.ctx());
         self.sync_organise_lockout();
         self.folder_check.poll();

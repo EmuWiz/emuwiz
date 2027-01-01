@@ -13499,11 +13499,18 @@ fn scan_and_persist_folders_transaction(
                 &catalogued_games,
                 search_deadline,
             );
+            let truncated_search = truncated.is_some();
             if let Some(note) = truncated {
                 // Games past the bound were not searched: never evidence
                 // that ScummVM folders are gone.
                 scummvm_report.errors.push((folder.path.clone(), note));
                 scummvm_incomplete = true;
+            }
+            // Recorded before the first folder, so a search cut off by the
+            // program closing or failing is carried on at the next start.
+            let mut search_stopped = truncated_search;
+            if !roots.is_empty() {
+                note_scummvm_search(database.path(), &folder.path, true);
             }
             for (searched, detection_root) in roots.iter().cloned().enumerate() {
                 // Stopped before the end: the remaining folders are not
@@ -13519,6 +13526,7 @@ fn scan_and_persist_folders_transaction(
                         ),
                     ));
                     scummvm_incomplete = true;
+                    search_stopped = true;
                     break;
                 }
                 (control.progress)(
@@ -13794,6 +13802,12 @@ fn scan_and_persist_folders_transaction(
                         evict_scummvm_discovery_entry(&cache_path, &mut cache, &cache_key);
                     }
                 }
+            }
+            // Reached the end without being asked to stop: nothing is left
+            // to carry on (a folder ScummVM failed on is not an interruption
+            // and is tried again by an ordinary scan).
+            if !(search_stopped || stop_asked()) {
+                note_scummvm_search(database.path(), &folder.path, false);
             }
         }
         // A mounted pack under a ScummVM folder (Ratarmount of zips): games
@@ -14253,6 +14267,52 @@ fn catalogued_scummvm_game_folders(database: &Database, source_path: &Path) -> V
 }
 
 const MAX_SCUMMVM_DISCOVERY_CACHE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Sidecar naming the sources whose ScummVM search was started and has not
+/// reached its end: stopped (cancelled, paused, yielding to a game) or cut off
+/// by the program closing or failing. Whoever starts EmuWiz next reads it and
+/// carries those searches on by itself.
+fn scummvm_unfinished_path(database: &Path) -> PathBuf {
+    let mut name = database.as_os_str().to_os_string();
+    name.push(".scummvm-unfinished.json");
+    PathBuf::from(name)
+}
+
+/// The sources whose ScummVM search is not finished (see
+/// [`scummvm_unfinished_path`]). Unreadable or absent: none.
+pub fn unfinished_scummvm_searches(database_path: &Path) -> Vec<PathBuf> {
+    let path = scummvm_unfinished_path(database_path);
+    // Only a small regular file is read: a FIFO or device would block.
+    if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() <= 1024 * 1024) {
+        return Vec::new();
+    }
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<PathBuf>>(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Records that `source`'s ScummVM search is (`unfinished`) or is no longer
+/// waiting to be carried on.
+fn note_scummvm_search(database_path: &Path, source: &Path, unfinished: bool) {
+    let mut sources = unfinished_scummvm_searches(database_path);
+    let listed = sources.iter().any(|known| known == source);
+    if listed == unfinished {
+        return;
+    }
+    if unfinished {
+        sources.push(source.to_path_buf());
+        sources.sort();
+    } else {
+        sources.retain(|known| known != source);
+    }
+    let path = scummvm_unfinished_path(database_path);
+    if sources.is_empty() {
+        let _ = fs::remove_file(&path);
+    } else if let Ok(text) = serde_json::to_string(&sources) {
+        let _ = crate::atomic_write_text(&path, &text);
+    }
+}
 
 /// Reads the cache, treating anything unreadable, oversized or malformed as
 /// empty: a cache can only ever make a scan faster, never decide its outcome.
@@ -21761,6 +21821,22 @@ echo "$out"
             "{:?}",
             second.scummvm
         );
+        // The stopped search is on record for the next start to carry on,
+        // and a search that reaches the end takes it off again.
+        assert_eq!(
+            unfinished_scummvm_searches(database.path()),
+            vec![source.clone()]
+        );
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("queen.1c"), b"synthetic").unwrap();
+        crate::scummvm_detection::TEST_EXECUTABLE
+            .with(|c| *c.borrow_mut() = Some(fake_scummvm(&root)));
+        let third = scan_and_persist(&mut database, &config, "test").unwrap();
+        crate::scummvm_detection::TEST_EXECUTABLE.with(|c| *c.borrow_mut() = None);
+        assert!(third.scummvm.errors.is_empty(), "{:?}", third.scummvm);
+        assert!(unfinished_scummvm_searches(database.path()).is_empty());
+        fs::remove_dir_all(&game).unwrap();
+
         assert_eq!(second.counts.archives_missing, 1, "{second:?}");
         let archives = database.load_archives().unwrap();
         let missing = |name: &str| {

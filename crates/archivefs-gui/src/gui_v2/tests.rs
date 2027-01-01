@@ -106,6 +106,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         session_checks: (None, None),
         saved_recheck: Default::default(),
         scan_pause: Default::default(),
+        scummvm_continue: Default::default(),
         auto_identify: Default::default(),
         dat_auto_update: Default::default(),
         folder_check: Default::default(),
