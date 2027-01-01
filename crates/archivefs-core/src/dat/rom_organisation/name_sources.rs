@@ -1276,6 +1276,7 @@ fn preview_by_rule_streaming_inner(
         None => SavedChecksReadAhead::start(database, games),
         Some(_) => None,
     };
+    let mut slowest = SlowestGames::default();
     for (index, game) in games.iter().enumerate() {
         if let Some(ahead) = &read_ahead {
             ahead.reached(index);
@@ -1290,6 +1291,7 @@ fn preview_by_rule_streaming_inner(
             }
             control.done.store(index, Ordering::Relaxed);
         }
+        let mut clock = GameClock::start();
         if wanted.is_some_and(|wanted| !wanted.contains(&game.path)) {
             continue;
         }
@@ -1309,6 +1311,7 @@ fn preview_by_rule_streaming_inner(
         let mut candidates = id
             .map(|id| catalogue_candidates(database, id, &game.path, catalogues))
             .unwrap_or_default();
+        clock.mark(Step::SavedChecks);
         // Asked without a candidate too, for the reason: only a software list
         // may have verified the game, and checking it again changes nothing.
         let asked = !candidates.is_empty() || matches!(source, NameSource::Catalogue);
@@ -1319,6 +1322,7 @@ fn preview_by_rule_streaming_inner(
                 Err(error) => Err(format!("The saved check could not be read ({error})")),
             },
         };
+        clock.mark(Step::NameDecision);
         // The preferred list's name is offered like the others.
         if let Ok(one) = &agreed
             && !candidates.iter().any(|other| other.stem == one.stem)
@@ -1359,6 +1363,7 @@ fn preview_by_rule_streaming_inner(
             }
             (agreed, _) => agreed,
         };
+        clock.mark(Step::EarlierCheckNote);
         // A name chosen for this one game (typed, or one of its candidates)
         // replaces the rule's result for it.
         let resolved;
@@ -1487,6 +1492,8 @@ fn preview_by_rule_streaming_inner(
         } else {
             None
         };
+        clock.mark(Step::RenamePreview);
+        slowest.note(index, &game.path, &clock);
         let row = RuleRow {
             source: game.path.clone(),
             title: game.title.clone(),
@@ -1514,6 +1521,140 @@ fn preview_by_rule_streaming_inner(
     }
     if !rows.is_empty() {
         sink(rows);
+    }
+    slowest.report(games.len());
+}
+
+/// What a preview does for one game, in the order it does it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// The game's record, its saved catalogue results and its candidates.
+    SavedChecks,
+    /// Which of the saved names the lists agree on.
+    NameDecision,
+    /// The note of an earlier check without a result, and (once per system)
+    /// what that system's checks use now.
+    EarlierCheckNote,
+    /// The rename itself, looked at without changing anything: the file, the
+    /// place it would take, its saves and the library's record.
+    RenamePreview,
+}
+
+impl Step {
+    fn words(self) -> &'static str {
+        match self {
+            Step::SavedChecks => "reading its saved catalogue results",
+            Step::NameDecision => "reading which saved name applies",
+            Step::EarlierCheckNote => "reading its earlier check and the system's catalogue list",
+            Step::RenamePreview => "looking at the file, its new place, its saves and its record",
+        }
+    }
+}
+
+/// How long each step of one game took.
+struct GameClock {
+    began: std::time::Instant,
+    last: std::time::Instant,
+    steps: Vec<(Step, std::time::Duration)>,
+}
+
+impl GameClock {
+    fn start() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            began: now,
+            last: now,
+            steps: Vec::with_capacity(4),
+        }
+    }
+
+    fn mark(&mut self, step: Step) {
+        let now = std::time::Instant::now();
+        self.steps.push((step, now - self.last));
+        self.last = now;
+    }
+
+    fn total(&self) -> std::time::Duration {
+        self.last - self.began
+    }
+
+    fn longest(&self) -> Option<(Step, std::time::Duration)> {
+        self.steps.iter().copied().max_by_key(|(_, took)| *took)
+    }
+}
+
+/// A game that took this long is said at once, with the time of day the log
+/// gives it, so a stall can be set beside what else was saving then.
+const SLOW_GAME: std::time::Duration = std::time::Duration::from_millis(500);
+const SLOWEST_KEPT: usize = 10;
+
+/// The slowest games of one preview, by what they were doing: an average
+/// hides the one game a preview appears stuck on (owner 2027-01-01).
+#[derive(Default)]
+struct SlowestGames {
+    games: Vec<(
+        std::time::Duration,
+        usize,
+        PathBuf,
+        Step,
+        std::time::Duration,
+    )>,
+    all: std::time::Duration,
+    by_step: [std::time::Duration; 4],
+}
+
+impl SlowestGames {
+    fn note(&mut self, index: usize, path: &Path, clock: &GameClock) {
+        let total = clock.total();
+        self.all += total;
+        for (step, took) in &clock.steps {
+            self.by_step[*step as usize] += *took;
+        }
+        let Some((step, took)) = clock.longest() else {
+            return;
+        };
+        if total >= SLOW_GAME {
+            log::info!(
+                "rename preview: game {} took {:.1} s, {:.1} s of it {}: {}",
+                index + 1,
+                total.as_secs_f32(),
+                took.as_secs_f32(),
+                step.words(),
+                path.display()
+            );
+        }
+        if self.games.len() < SLOWEST_KEPT || self.games.last().is_some_and(|last| total > last.0) {
+            self.games
+                .push((total, index, path.to_path_buf(), step, took));
+            self.games.sort_by(|a, b| b.0.cmp(&a.0));
+            self.games.truncate(SLOWEST_KEPT);
+        }
+    }
+
+    fn report(&self, games: usize) {
+        if games < 50 {
+            return;
+        }
+        log::info!(
+            "rename preview: {games} games in {:.1} s of work: saved catalogue results {:.1} s, \
+             name decision {:.1} s, earlier check and catalogue list {:.1} s, file, place, saves \
+             and record {:.1} s",
+            self.all.as_secs_f32(),
+            self.by_step[Step::SavedChecks as usize].as_secs_f32(),
+            self.by_step[Step::NameDecision as usize].as_secs_f32(),
+            self.by_step[Step::EarlierCheckNote as usize].as_secs_f32(),
+            self.by_step[Step::RenamePreview as usize].as_secs_f32(),
+        );
+        for (total, index, path, step, took) in &self.games {
+            log::info!(
+                "rename preview: slowest: game {} took {} ms, {} ms of it {}: {}",
+                index + 1,
+                total.as_millis(),
+                took.as_millis(),
+                step.words(),
+                path.display()
+            );
+        }
     }
 }
 
@@ -2668,5 +2809,33 @@ mod tests {
             files as f64 / undo
         );
         assert!(games.iter().all(|game| game.path.exists()));
+    }
+}
+
+#[cfg(test)]
+mod slowest_games_tests {
+    use super::*;
+
+    #[test]
+    fn the_slowest_games_are_kept_by_what_they_were_doing_not_as_an_average() {
+        let mut slowest = SlowestGames::default();
+        for index in 0..40_usize {
+            let began = std::time::Instant::now();
+            let long = std::time::Duration::from_millis(if index == 7 { 900 } else { 1 });
+            let clock = GameClock {
+                began,
+                last: began + long + std::time::Duration::from_millis(1),
+                steps: vec![
+                    (Step::SavedChecks, std::time::Duration::from_millis(1)),
+                    (Step::RenamePreview, long),
+                ],
+            };
+            slowest.note(index, Path::new("/g/game.a26"), &clock);
+        }
+        assert_eq!(slowest.games.len(), SLOWEST_KEPT);
+        let (total, index, _, step, took) = &slowest.games[0];
+        assert_eq!((*index, *step), (7, Step::RenamePreview));
+        assert!(*took >= std::time::Duration::from_millis(900) && total >= took);
+        assert!(slowest.by_step[Step::RenamePreview as usize] > slowest.by_step[0]);
     }
 }
