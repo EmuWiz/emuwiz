@@ -223,8 +223,11 @@ fn carried_decision(
                 let path = PathBuf::from(OsString::from_vec(bytes));
                 match crate::dat::name_candidates::file_key(&path) {
                     Some(key) => same_file(&key, &old_file),
-                    // Not to be looked at now: left with the game it names.
-                    None => true,
+                    // Nothing to look at there. When the row is of the very
+                    // file now noted, that file has moved here (renamed
+                    // outside EmuWiz: the library then lists it under a new
+                    // number). Otherwise its drive may be away: left alone.
+                    None => !same_file(&old_file, file),
                 }
             });
             if still_its_game {
@@ -676,6 +679,39 @@ mod tests {
             db.name_candidates(3).unwrap().unwrap().standing_decision(),
             None
         );
+    }
+
+    /// A game renamed outside EmuWiz: a scan marks the old number missing
+    /// and lists the file under a new one. The decision goes with the file.
+    /// A copy with the same bytes does not take it from a game whose drive
+    /// is only away.
+    #[test]
+    fn a_decision_follows_a_file_renamed_outside_emuwiz_to_its_new_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut db = library(root, &[(1, "one.zip"), (2, "two.zip")]);
+        note(&mut db, root, 1, "one.zip", "aa");
+        note(&mut db, root, 2, "two.zip", "bb");
+        let chosen = use_first(&mut db, 1);
+        use_first(&mut db, 2);
+
+        std::fs::rename(root.join("one.zip"), root.join("moved.zip")).unwrap();
+        add(&mut db, root, 7, "moved.zip");
+        assert_eq!(db.name_candidates(7).unwrap(), None, "not noted yet");
+        assert_eq!(note(&mut db, root, 7, "moved.zip", "aa"), 1);
+        let moved = db.name_candidates(7).unwrap().unwrap();
+        assert_eq!(moved.chosen().map(NameCandidate::key), Some(chosen));
+        assert_eq!(db.name_candidates(1).unwrap(), None, "in one place only");
+
+        // Game 2 cannot be looked at; a copy of it is noted elsewhere.
+        std::fs::rename(root.join("two.zip"), root.join("away")).unwrap();
+        std::fs::write(root.join("copy.zip"), b"two.zip").unwrap();
+        add(&mut db, root, 8, "copy.zip");
+        assert_eq!(note(&mut db, root, 8, "copy.zip", "bb"), 1);
+        let copy = db.name_candidates(8).unwrap().unwrap();
+        assert_eq!(copy.standing_decision(), None);
+        std::fs::rename(root.join("away"), root.join("two.zip")).unwrap();
+        assert!(db.name_candidates(2).unwrap().unwrap().chosen().is_some());
     }
 
     #[test]
