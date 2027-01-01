@@ -1001,10 +1001,10 @@ impl App {
                                 wrapped(ui, &f.description, kit::SMALL);
                             }
                         }
-                        if run.has_report || run.pictures > 0 {
-                            if kit::secondary_button(ui, "Open the report and pictures").clicked() {
-                                open = Some(run.folder.clone());
-                            }
+                        if (run.has_report || run.pictures > 0)
+                            && kit::secondary_button(ui, "Open the report and pictures").clicked()
+                        {
+                            open = Some(run.folder.clone());
                         }
                     });
                     ui.add_space(6.0);
