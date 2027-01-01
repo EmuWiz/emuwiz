@@ -66,10 +66,6 @@ fn state_words(state: CatalogueSupport) -> &'static str {
     }
 }
 
-fn needs_none(system: &str) -> bool {
-    same_platform(system, "ScummVM") || arcade_machine(system).is_some()
-}
-
 fn detail(parts: &Buckets) -> String {
     let mut lines = Vec::new();
     for (why, count) in &parts.waiting {
@@ -140,9 +136,12 @@ pub(super) fn rows(
             !this
         });
         let state = system.support.state;
-        let not_needed = needs_none(name)
-            && system.needed.is_none()
-            && state != CatalogueSupport::InstalledWorking;
+        // ScummVM recognises its own games, whatever the coverage says of it.
+        // An arcade list that is there or wanted is still named.
+        let not_needed = same_platform(name, "ScummVM")
+            || (arcade_machine(name).is_some()
+                && system.needed.is_none()
+                && state != CatalogueSupport::InstalledWorking);
         let (catalogue, explanation) = if not_needed {
             (
                 NOT_NEEDED.to_owned(),
@@ -246,7 +245,11 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut 
     widgets::full_width_card(ui, |ui| {
         ui.label(egui::RichText::new("Your systems").size(18.0).strong());
         if view.coverage_unreadable {
-            ui.label("Your library could not be read just now, so this may be out of date. Nothing was changed.");
+            ui.label(if rows.is_empty() {
+                "Your library could not be read, so your systems are not listed. Nothing was changed. Close and reopen EmuWiz to try again."
+            } else {
+                "Your library could not be read just now. These are the figures from before."
+            });
         } else if view.coverage_loading {
             ui.weak("Counting your library…");
         } else if view.system_parts.is_none() {
