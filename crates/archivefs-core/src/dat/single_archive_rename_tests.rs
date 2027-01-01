@@ -271,6 +271,7 @@ mod renamed {
                 disc_member_hashes: Vec::new(),
                 audit_file: FileFingerprint::observe(&self.game),
                 raw_disks_as_dim: false,
+                saved_without_read_at: None,
                 also_listed_as: Vec::new(),
                 person_choice: None,
             };

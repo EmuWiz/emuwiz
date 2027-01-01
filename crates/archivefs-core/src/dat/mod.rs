@@ -99,6 +99,7 @@ pub mod parsers;
 pub mod platform_discovery;
 pub mod policy;
 pub mod reaudit;
+pub mod saved_checksum;
 #[cfg(test)]
 mod regression;
 pub mod release_names;

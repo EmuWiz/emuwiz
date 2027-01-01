@@ -100,6 +100,8 @@ struct KeptMember {
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct KeptArchive {
     file: KeptFile,
+    /// When the archive was read for this, as saved results are dated.
+    read_at: String,
     proof: ObjectIdentity,
     format: String,
     members: Vec<KeptMember>,
@@ -144,6 +146,7 @@ impl KeptArchive {
             .collect::<Option<Vec<_>>>()?;
         Some(Self {
             file,
+            read_at: crate::database::now_utc_string(),
             proof: proof.clone(),
             format: format.to_string(),
             members,
@@ -250,6 +253,9 @@ impl Kept {
 struct Reads {
     /// Between runs, when the screening keeps anything there.
     kept: Option<Kept>,
+    /// Archives taken from an earlier run in this screening, unread, with
+    /// when they were read.
+    taken: Vec<(String, String)>,
     proven: HashMap<PathBuf, (Metadata, ObjectIdentity)>,
     members: usize,
     unpacked: HashMap<PathBuf, (ObjectIdentity, &'static str, ArchivePassOutcome)>,
@@ -336,6 +342,17 @@ impl Drop for Screening {
     }
 }
 
+/// The archives this screening took from an earlier run instead of reading
+/// them, with when they were read. Empty outside a screening.
+pub(crate) fn taken_from_earlier_runs() -> Vec<(String, String)> {
+    READS.with_borrow(|reads| {
+        reads
+            .as_ref()
+            .map(|reads| reads.taken.clone())
+            .unwrap_or_default()
+    })
+}
+
 /// The proof of an earlier run for the very file `before` describes, with
 /// what unpacking found then: taken into this screening, nothing read.
 fn from_an_earlier_run(
@@ -347,10 +364,15 @@ fn from_an_earlier_run(
     let now = KeptFile::of(before)?;
     let found = READS.with_borrow(|reads| {
         let archive = reads.as_ref()?.kept.as_ref()?.archives.get(name)?;
-        (archive.file == now && archive.proof.kind == ObjectKind::RegularFile)
-            .then(|| Some((archive.proof.clone(), archive.pass(path)?)))?
+        (archive.file == now && archive.proof.kind == ObjectKind::RegularFile).then(|| {
+            Some((
+                archive.proof.clone(),
+                archive.pass(path)?,
+                archive.read_at.clone(),
+            ))
+        })?
     });
-    let (proof, (format, pass)) = found?;
+    let (proof, (format, pass), read_at) = found?;
     if !(settled(before, looked) && storage_shows_every_change(path)) {
         return None;
     }
@@ -366,6 +388,7 @@ fn from_an_earlier_run(
         reads
             .unpacked
             .insert(path.to_path_buf(), (proof.clone(), format, pass));
+        reads.taken.push((name.to_string(), read_at));
         Some(proof)
     })
 }
