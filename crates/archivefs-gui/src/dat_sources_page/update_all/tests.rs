@@ -294,7 +294,9 @@ fn only_catalogues_that_cannot_be_used_are_listed_with_their_reason() {
 fn coverage_text(page: &DatSourcesPageState) -> String {
     let view = page.view();
     let output = egui::Context::default().run(egui::RawInput::default(), |context| {
-        egui::CentralPanel::default().show(context, |ui| show_coverage(ui, &view));
+        egui::CentralPanel::default().show(context, |ui| {
+            crate::dat_sources_page::your_systems::show(ui, &view, &mut Default::default())
+        });
     });
     let mut text = String::new();
     for shape in &output.shapes {
