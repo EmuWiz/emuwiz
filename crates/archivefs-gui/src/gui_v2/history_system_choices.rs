@@ -307,7 +307,7 @@ pub(super) fn show_put_back(ui: &mut egui::Ui, app: &mut super::App) {
     app.review.history_choices = state;
     if taken_back {
         app.packages_notice = None;
-        app.load(false);
+        app.library_reload_wanted = true;
     }
 }
 
