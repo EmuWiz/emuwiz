@@ -504,13 +504,13 @@ impl App {
         let changed = self.selected_game_changed(&mut seen);
         self.rosetta.seen_game = seen;
         let mut unsupported = None;
-        if changed && let Some(id) = self.selected_game() {
-            if let Some(g) = self.library.game(id).cloned() {
-                let sys = research_system_of(&g).or_else(|| archived_research_system_of(&g));
-                match sys {
-                    Some(sys) => self.rosetta.preselect(id, Some(sys)),
-                    None => unsupported = Some(g.title.clone()),
-                }
+        if changed
+            && let Some(id) = self.selected_game()
+            && let Some(g) = self.library.game(id).cloned()
+        {
+            match research_system_of(&g).or_else(|| archived_research_system_of(&g)) {
+                Some(sys) => self.rosetta.preselect(id, Some(sys)),
+                None => unsupported = Some(g.title.clone()),
             }
         }
         if let Some(title) = unsupported {
