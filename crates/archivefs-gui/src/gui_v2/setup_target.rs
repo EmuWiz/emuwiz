@@ -44,7 +44,81 @@ pub(super) fn request(context: &egui::Context, emulator: &str) {
         since: context.input(|input| input.time),
         draws: 0,
     };
-    context.data_mut(|data| data.insert_temp(key(), target));
+    let alone = Alone {
+        emulator: target.emulator.clone(),
+        since: target.since,
+        drawn: None,
+    };
+    context.data_mut(|data| {
+        data.insert_temp(key(), target);
+        data.insert_temp(alone_key(), alone);
+    });
+}
+
+/// The emulator whose own page Emulator Setup shows: everything about it in
+/// one place and nothing about the others. It lasts while that page stays
+/// open; coming back without a button's request shows every emulator again.
+#[derive(Clone, Debug)]
+struct Alone {
+    emulator: String,
+    since: f64,
+    /// The pass that last drew the page for it, `None` until the first one.
+    drawn: Option<u64>,
+}
+
+fn alone_key() -> egui::Id {
+    egui::Id::new("emulator_setup_alone")
+}
+
+/// Called once at the start of each draw of Emulator Setup: the emulator it is
+/// about, or `None` for all of them. `known` answers whether the page has
+/// anything for an emulator; one it knows nothing about never empties it.
+pub(super) fn open_page(
+    context: &egui::Context,
+    known: impl FnOnce(&dyn Fn(&str) -> bool) -> bool,
+) -> Option<String> {
+    let mut alone = context.data(|data| data.get_temp::<Alone>(alone_key()))?;
+    let pass = context.cumulative_pass_nr();
+    let stays = match alone.drawn {
+        Some(drawn) => pass <= drawn + 1,
+        None => context.input(|input| input.time) - alone.since <= WAIT_SECONDS,
+    };
+    if !stays || !known(&|id: &str| about(&alone.emulator, id)) {
+        context.data_mut(|data| data.remove::<Alone>(alone_key()));
+        return None;
+    }
+    alone.drawn = Some(pass);
+    let emulator = alone.emulator.clone();
+    context.data_mut(|data| data.insert_temp(alone_key(), alone));
+    Some(emulator)
+}
+
+/// Whether the page drawn in this pass is one emulator's own page.
+pub(crate) fn is_alone(context: &egui::Context) -> bool {
+    shown_alone(context).is_some()
+}
+
+/// Whether `id` is left out because the page is about another emulator.
+pub(crate) fn hides(context: &egui::Context, id: &str) -> bool {
+    shown_alone(context).is_some_and(|emulator| !about(&emulator, id))
+}
+
+fn shown_alone(context: &egui::Context) -> Option<String> {
+    context
+        .data(|data| data.get_temp::<Alone>(alone_key()))
+        .filter(|alone| alone.drawn == Some(context.cumulative_pass_nr()))
+        .map(|alone| alone.emulator)
+}
+
+/// [`same`], and the lanes that are the same program under another id.
+pub(super) fn about(emulator: &str, id: &str) -> bool {
+    let program = |id: &str| match id {
+        "amiga_whdload" => "amiberry".to_owned(),
+        "mame_software" => "mame".to_owned(),
+        "dosbox-staging" | "DOSBox Staging" => "dosbox".to_owned(),
+        other => other.to_owned(),
+    };
+    same(&program(emulator), &program(id))
 }
 
 /// The way to Emulator Setup, opening at this emulator's card.
@@ -182,5 +256,37 @@ mod tests {
         assert!(same("fs-uae", "FS-UAE"));
         assert!(same("pcsx2", "PCSX2"));
         assert!(!same("mesen", "RMG"));
+    }
+
+    #[test]
+    fn one_program_under_two_ids_is_one_emulator() {
+        assert!(about("Amiberry", "amiga_whdload"));
+        assert!(about("MAME", "mame_software"));
+        assert!(about("DOSBox", "dosbox-staging"));
+        assert!(!about("Amiberry", "fsuae"));
+    }
+
+    #[test]
+    fn one_emulators_page_lasts_until_the_page_is_left() {
+        let context = egui::Context::default();
+        let draw = |page_open: bool, known: bool| {
+            let mut shown = None;
+            let _ = context.run(egui::RawInput::default(), |context| {
+                if page_open {
+                    shown = open_page(context, |is| known && is("PCSX2"));
+                    assert_eq!(hides(context, "Dolphin"), shown.is_some());
+                    assert!(!hides(context, "pcsx2"));
+                }
+            });
+            shown
+        };
+        assert_eq!(draw(true, true), None, "nobody asked for one");
+        request(&context, "pcsx2");
+        assert_eq!(draw(true, true).as_deref(), Some("pcsx2"));
+        assert_eq!(draw(true, true).as_deref(), Some("pcsx2"));
+        assert_eq!(draw(false, true), None);
+        assert_eq!(draw(true, true), None, "left and came back: all of them");
+        request(&context, "pcsx2");
+        assert_eq!(draw(true, false), None, "an unknown one never empties it");
     }
 }

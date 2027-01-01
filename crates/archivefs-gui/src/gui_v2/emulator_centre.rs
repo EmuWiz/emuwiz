@@ -172,6 +172,42 @@ fn show_tile(ui: &mut egui::Ui, tile: &EmulatorTile) -> Option<Route> {
     route
 }
 
+/// The top of one emulator's own page: the way back to all of them, its name
+/// and its one status, the same words its tile has.
+pub(super) fn one_emulator_header(
+    ui: &mut egui::Ui,
+    emulator: &str,
+    environment: Option<&super::environment::EnvironmentSnapshot>,
+) -> Option<Route> {
+    let back = page_kit::secondary_button(ui, "All emulators").clicked();
+    let tile = environment.and_then(|environment| {
+        tiles(&environment.lifecycle, &environment.play_states)
+            .into_iter()
+            .find(|tile| super::setup_target::about(emulator, &tile.id))
+    });
+    ui.add_space(8.0);
+    ui.horizontal_wrapped(|ui| {
+        let name = tile
+            .as_ref()
+            .map_or_else(|| display_name(emulator), |tile| tile.name.clone());
+        ui.label(egui::RichText::new(name).size(page_kit::H2).strong());
+        if let Some(tile) = &tile {
+            status_chip(ui, tile.status.label(), chip(tile.status));
+        }
+    });
+    let systems = tile
+        .as_ref()
+        .map_or_else(|| systems_for(emulator), |tile| tile.systems.clone());
+    if let Some(text) = systems_text(&systems) {
+        ui.label(egui::RichText::new(format!("Plays: {text}")).size(page_kit::BODY));
+    }
+    if let Some(version) = tile.as_ref().and_then(|tile| tile.version.as_deref()) {
+        ui.label(egui::RichText::new(format!("Version {version}")).size(page_kit::SMALL));
+    }
+    ui.add_space(page_kit::GAP);
+    back.then_some(Route::Section(Section::EmulatorsFamily))
+}
+
 impl App {
     /// The Emulators destination: every emulator as a tile with its status,
     /// version and game systems, and one clear action each. The full

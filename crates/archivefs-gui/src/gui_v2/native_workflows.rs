@@ -3488,7 +3488,9 @@ impl NativeWorkflows {
         environment: Option<&EnvironmentSnapshot>,
     ) -> bool {
         // First, so it is seen without scrolling past every emulator.
-        self.app.emulator_readiness.show_xemu_drive(ui);
+        if !super::setup_target::hides(ui.ctx(), "xemu") {
+            self.app.emulator_readiness.show_xemu_drive(ui);
+        }
         let recheck = environment
             .is_some_and(|environment| lifecycle_setup_panel(ui, environment, &mut self.app));
         let context = ui.ctx().clone();
@@ -8468,8 +8470,13 @@ fn lifecycle_setup_panel(
     environment: &EnvironmentSnapshot,
     app: &mut ArchiveFsApp,
 ) -> bool {
-    ui.heading("Your emulators");
-    ui.label("Each emulator shows every copy EmuWiz found and which one starts your games. Press Use this installation to change it. EmuWiz installs or updates an emulator only after you confirm it, or by itself where you switched on automatic updates.");
+    let alone = super::setup_target::is_alone(ui.ctx());
+    ui.heading(if alone {
+        "Installed copies"
+    } else {
+        "Your emulators"
+    });
+    ui.label(if alone { "Every copy EmuWiz found, and which one starts your games. Press Use this installation to change it. Nothing is installed or updated until you confirm it, or by itself where you switched on automatic updates." } else { "Each emulator shows every copy EmuWiz found and which one starts your games. Press Use this installation to change it. EmuWiz installs or updates an emulator only after you confirm it, or by itself where you switched on automatic updates." });
     if let Some(copy) = crate::emulator_install_choice::unreadable_choices_file() {
         ui.colored_label(
             egui::Color32::from_rgb(235, 120, 100),
@@ -9271,7 +9278,9 @@ fn lifecycle_setup_installations(
     play_states: &BTreeMap<String, super::environment::PlayState>,
     app: &mut ArchiveFsApp,
 ) -> bool {
-    let (view, pending) = lifecycle_setup_view_checked(projections, choices, checked);
+    let (mut view, pending) = lifecycle_setup_view_checked(projections, choices, checked);
+    let alone = super::setup_target::is_alone(ui.ctx());
+    view.retain(|projection| !super::setup_target::hides(ui.ctx(), &projection.emulator_id));
     if let Some(emulator) = super::setup_target::take_not_installed(ui, |wanted| {
         view.iter()
             .find(|projection| wanted(&projection.emulator_id))
@@ -9357,7 +9366,7 @@ fn lifecycle_setup_installations(
             // needs a choice, and one whose chosen copy has gone.
             // With a button's request only that emulator opens (the others stay
             // one line each); without one, those that need a choice open.
-            let open_at_first = if test_opens_all_cards() {
+            let open_at_first = if alone || test_opens_all_cards() {
                 true
             } else if super::setup_target::any_requested(ui) {
                 super::setup_target::is_requested(ui, &projection.emulator_id)
@@ -9366,7 +9375,8 @@ fn lifecycle_setup_installations(
                     || (projection.installations.len() > 1 && projection.selected.is_none())
             };
             egui::CollapsingHeader::new("Copies found and settings")
-                .id_salt(("emulator-card-open", &projection.emulator_id))
+                // Its own page opens it whatever was shut in the full list.
+                .id_salt(("emulator-card-open", &projection.emulator_id, alone))
                 .default_open(open_at_first)
                 .show(ui, |ui| {
             if pending.contains(&projection.emulator_id) {

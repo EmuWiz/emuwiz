@@ -697,7 +697,18 @@ impl EmulatorDownloadPageState {
     /// Render the approval-bound workflow for the two integrated policy
     /// targets. Other catalogue entries are intentionally not presented here.
     pub(crate) fn show_bootstrap(&self, ui: &mut egui::Ui) -> Option<EmulatorDownloadPageAction> {
-        let action = self.show_specs(ui, Self::managed_bootstrap_specs());
+        let context = ui.ctx().clone();
+        let shown =
+            |spec: &&EmulatorDownloadSpec| !crate::gui_v2::setup_target::hides(&context, spec.id);
+        // One emulator's own page has no download card when it has no download.
+        let action = if Self::managed_bootstrap_specs().any(|spec| shown(&spec)) {
+            self.show_specs(ui, Self::managed_bootstrap_specs().filter(shown))
+        } else {
+            None
+        };
+        if !self.beside_busy && !Self::managed_specs().any(|spec| shown(&spec)) {
+            return action;
+        }
         self.show_side_by_side(ui).or(action)
     }
 

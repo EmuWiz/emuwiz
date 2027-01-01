@@ -753,8 +753,17 @@ impl EmulatorInventoryPageState {
         if report.results.is_empty() {
             ui.label("No installed emulator was found to check.");
         }
-        ui.strong(check_summary(&report.results));
-        for result in &report.results {
+        let shown: Vec<UpdateResult> = report
+            .results
+            .iter()
+            .filter(|r| !crate::gui_v2::setup_target::hides(ui.ctx(), r.emulator.label()))
+            .cloned()
+            .collect();
+        if shown.is_empty() && !report.results.is_empty() {
+            ui.label("The last check found nothing to compare for this emulator.");
+        }
+        ui.strong(check_summary(&shown));
+        for result in &shown {
             let installation = inventory
                 .installations
                 .iter()
@@ -1162,6 +1171,17 @@ impl EmulatorInventoryPageState {
         let mut heading = false;
         for target in targets {
             if !self.undo_targets.contains(&target) {
+                continue;
+            }
+            // One emulator's own page offers its own Undo only. Unfinished
+            // updates below are shown for every emulator, wherever it is open.
+            if self
+                .records
+                .iter()
+                .filter_map(|e| e.journal.as_ref().ok())
+                .filter(|j| j.target_path == target)
+                .all(|j| crate::gui_v2::setup_target::hides(ui.ctx(), j.emulator.label()))
+            {
                 continue;
             }
             if !heading {

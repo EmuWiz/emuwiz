@@ -114,7 +114,7 @@ mod ps4_package_check;
 mod research_coverage;
 mod retroachievements_panel;
 mod running_work;
-mod setup_target;
+pub(crate) mod setup_target;
 mod thegamesdb_panel;
 mod untested_leads_view;
 mod waiting_settings;

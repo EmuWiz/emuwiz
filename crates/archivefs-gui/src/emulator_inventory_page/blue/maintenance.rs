@@ -188,6 +188,9 @@ impl EmulatorInventoryPageState {
              Programs installed by your Linux system always ask for your password and are never automatic.",
         );
         for (emulator, version) in &prefs.held_back {
+            if crate::gui_v2::setup_target::hides(ui.ctx(), emulator) {
+                continue;
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(
                     egui::Color32::from_rgb(235, 178, 76),
@@ -215,6 +218,7 @@ impl EmulatorInventoryPageState {
             .collect();
         names.sort_unstable();
         names.dedup();
+        names.retain(|name| !crate::gui_v2::setup_target::hides(ui.ctx(), name));
         for name in names {
             let name = name.as_str();
             let mut opted_out = prefs.opted_out.contains(name);
@@ -238,6 +242,7 @@ impl EmulatorInventoryPageState {
             })
             .count();
         if flatpaks > 0
+            && !crate::gui_v2::setup_target::is_alone(ui.ctx())
             && ui
                 .add_enabled(
                     !busy,
@@ -249,6 +254,9 @@ impl EmulatorInventoryPageState {
             *intent = Some(Intent::Maint(MaintIntent::UpdateAllFlatpaks));
         }
         for record in &self.blue.flatpak_records {
+            if crate::gui_v2::setup_target::hides(ui.ctx(), &record.emulator) {
+                continue;
+            }
             let label = record.emulator.clone();
             let from = record
                 .from_version
@@ -263,6 +271,9 @@ impl EmulatorInventoryPageState {
             }
         }
         for rec in &self.blue.apt_records {
+            if crate::gui_v2::setup_target::hides(ui.ctx(), &rec.emulator) {
+                continue;
+            }
             let exe = self
                 .inventory
                 .iter()

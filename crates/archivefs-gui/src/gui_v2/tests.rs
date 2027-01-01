@@ -14516,6 +14516,37 @@ fn set_up_on_a_tile_opens_emulator_setup_at_that_emulator() {
                 .any(|rect| rect.min.y > 60.0 && rect.max.y < 400.0),
             "{wanted}'s card is not at the top of the view: {names:?}"
         );
+        // Its own page: no other emulator, and one press back to all of them.
+        let output = frame(&context, &mut app, tall);
+        for other in ["Testemu01", "Testemu16"] {
+            assert!(text_bounds(&output, other).is_empty(), "{other} is shown");
+        }
+        let back = text_bounds(&output, "All emulators")[0].center();
+        for pressed in [true, false] {
+            frame_with_events(
+                &context,
+                &mut app,
+                tall,
+                vec![
+                    egui::Event::PointerMoved(back),
+                    egui::Event::PointerButton {
+                        pos: back,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert_eq!(app.router.current, Route::Section(Section::EmulatorsFamily));
+        frame(&context, &mut app, tall);
+        // Opened without naming one, the page lists every emulator as before.
+        app.go(Route::Section(Section::Emulators));
+        frame(&context, &mut app, tall);
+        let output = frame(&context, &mut app, tall);
+        for listed in ["Testemu01", "Testemu16"] {
+            assert!(!text_bounds(&output, listed).is_empty(), "{listed} is gone");
+        }
     }
 }
 

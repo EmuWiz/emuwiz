@@ -708,47 +708,51 @@ pub(crate) fn show(
     overrides: &EmulatorPathOverrides,
 ) -> Option<EmulatorSetupAction> {
     let mut action = None;
+    // One emulator's own page: its cards only, so there is nothing to filter.
+    let alone = crate::gui_v2::setup_target::is_alone(ui.ctx());
     let simple = crate::simple_mode::active(ui.ctx());
-    if simple {
+    if simple && !alone {
         ui.heading("Set up emulators");
         ui.label("An emulator is the program that plays your games. Choose a platform, then check which programs are ready. Verification with imported data does not require one.");
     }
     ui.horizontal_wrapped(|ui| {
-        ui.label("Platform");
-        egui::ComboBox::from_id_salt("emulator-setup-platform")
-            .selected_text(if state.platform_filter.is_empty() {
-                if simple {
-                    "Choose a platform"
-                } else {
-                    "All platforms"
-                }
-            } else {
-                archivefs_core::platform::display_name_for(&state.platform_filter)
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(
-                    &mut state.platform_filter,
-                    String::new(),
+        if !alone {
+            ui.label("Platform");
+            egui::ComboBox::from_id_salt("emulator-setup-platform")
+                .selected_text(if state.platform_filter.is_empty() {
                     if simple {
                         "Choose a platform"
                     } else {
                         "All platforms"
-                    },
-                );
-                for mapping in LAUNCH_COMPATIBILITY {
+                    }
+                } else {
+                    archivefs_core::platform::display_name_for(&state.platform_filter)
+                })
+                .show_ui(ui, |ui| {
                     ui.selectable_value(
                         &mut state.platform_filter,
-                        mapping.platform_id.to_string(),
-                        archivefs_core::platform::display_name_for(mapping.platform_id),
+                        String::new(),
+                        if simple {
+                            "Choose a platform"
+                        } else {
+                            "All platforms"
+                        },
                     );
-                }
-            });
-        ui.label("Search");
-        ui.add(
-            egui::TextEdit::singleline(&mut state.search)
-                .hint_text("Search emulators…")
-                .desired_width((ui.available_width() - 60.0).clamp(180.0, 360.0)),
-        );
+                    for mapping in LAUNCH_COMPATIBILITY {
+                        ui.selectable_value(
+                            &mut state.platform_filter,
+                            mapping.platform_id.to_string(),
+                            archivefs_core::platform::display_name_for(mapping.platform_id),
+                        );
+                    }
+                });
+            ui.label("Search");
+            ui.add(
+                egui::TextEdit::singleline(&mut state.search)
+                    .hint_text("Search emulators…")
+                    .desired_width((ui.available_width() - 60.0).clamp(180.0, 360.0)),
+            );
+        }
         if widgets::action_button(
             ui,
             if checking {
@@ -766,17 +770,25 @@ pub(crate) fn show(
     });
     ui.add_space(theme::SPACE_MD);
 
-    if simple && state.platform_filter.is_empty() {
+    if simple && !alone && state.platform_filter.is_empty() {
         ui.label("Choose a platform above to see its programs and next steps. Checking reads your setup; it does not install or change anything.");
         return action;
     }
 
-    let candidates = build_candidates(
+    let mut candidates = build_candidates(
         findings,
         retroarch,
-        (!state.platform_filter.is_empty()).then_some(state.platform_filter.as_str()),
-        &state.search,
+        (!alone && !state.platform_filter.is_empty()).then_some(state.platform_filter.as_str()),
+        if alone { "" } else { &state.search },
     );
+    if alone {
+        candidates.retain(|candidate| {
+            !crate::gui_v2::setup_target::hides(ui.ctx(), candidate.adapter_id)
+        });
+        if candidates.is_empty() {
+            return action;
+        }
+    }
     if candidates.is_empty() {
         widgets::empty_state(
             ui,
@@ -889,7 +901,10 @@ pub(crate) fn show(
                             );
                             if simple { ui.label("Open Change setup to see what is configured and what to do next. Your games are unchanged."); }
                             egui::CollapsingHeader::new(if simple { "Change setup" } else { "Setup details" })
-                                .id_salt(("candidate-setup", candidate.adapter_id, candidate.platform_id))
+                                .id_salt(("candidate-setup", candidate.adapter_id, candidate.platform_id, alone))
+                                // RetroArch has a card per system; only a
+                                // single emulator's few cards start open.
+                                .default_open(alone && candidate.adapter_id != "retroarch")
                                 .open(focused.then_some(true))
                                 .show(ui, |ui| {
                             ui.label(&candidate.reason);
@@ -990,8 +1005,10 @@ pub(crate) fn show(
         ui.add_space(CANDIDATE_CARD_GAP);
     }
 
-    ui.add_space(theme::SECTION_GAP);
-    show_frontends(ui, state);
+    if !alone {
+        ui.add_space(theme::SECTION_GAP);
+        show_frontends(ui, state);
+    }
 
     action
 }
