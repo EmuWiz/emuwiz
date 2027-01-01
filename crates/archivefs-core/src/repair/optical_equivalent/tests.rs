@@ -101,6 +101,60 @@ fn unsupported_and_malformed_optical_candidates_are_excluded() {
 }
 
 #[test]
+fn a_refused_disc_is_sorted_as_not_supported_unreadable_or_not_a_chd() {
+    use crate::optical_fingerprint::OpticalExclusionKind;
+    let dir = tempdir().unwrap();
+    // A data track followed by an audio track: a real disc form, not damage.
+    let mixed = dir.path().join("mixed.cue");
+    std::fs::write(dir.path().join("mixed.bin"), vec![0x22u8; 2048 + 2352]).unwrap();
+    std::fs::write(
+        &mixed,
+        "FILE \"mixed.bin\" BINARY\nTRACK 01 MODE1/2048\nINDEX 01 00:00:00\nTRACK 02 AUDIO\nINDEX 01 00:00:01\n",
+    )
+    .unwrap();
+    // The sheet names a file that is not there.
+    let missing = dir.path().join("missing.cue");
+    std::fs::write(
+        &missing,
+        "FILE \"gone.bin\" BINARY\nTRACK 01 MODE1/2048\nINDEX 01 00:00:00\n",
+    )
+    .unwrap();
+    // Named .chd, filled with zeros like an unfinished download.
+    let zeros = dir.path().join("zeros.chd");
+    std::fs::write(&zeros, [0u8; 4096]).unwrap();
+    // A CHD cut off inside its header.
+    let cut = dir.path().join("cut.chd");
+    std::fs::write(&cut, b"MComprHD").unwrap();
+    let report = scan_optical_equivalent_duplicates(
+        &[mixed.clone(), missing.clone(), zeros.clone(), cut.clone()],
+        &TrustedRoots::from_paths([dir.path()]),
+        None,
+    );
+    assert!(report.groups.is_empty());
+    let kind_of = |path: &std::path::Path| {
+        let found = report
+            .excluded
+            .iter()
+            .find(|excluded| excluded.path == path)
+            .unwrap_or_else(|| panic!("{} was not reported", path.display()));
+        assert!(!found.plain_reason.is_empty());
+        (found.kind, found.plain_reason.clone())
+    };
+    let (kind, words) = kind_of(&mixed);
+    assert_eq!(
+        kind,
+        OpticalExclusionKind::NotSupportedForComparison,
+        "{words}"
+    );
+    assert!(words.contains("cannot compare yet"), "{words}");
+    assert_eq!(kind_of(&missing).0, OpticalExclusionKind::CouldNotBeRead);
+    let (kind, words) = kind_of(&zeros);
+    assert_eq!(kind, OpticalExclusionKind::NotAChdFile, "{words}");
+    assert!(!words.contains("magic"), "{words}");
+    assert_eq!(kind_of(&cut).0, OpticalExclusionKind::CouldNotBeRead);
+}
+
+#[test]
 fn stale_or_missing_cue_bin_is_refused_before_any_move() {
     let dir = tempdir().unwrap();
     let cue = dir.path().join("disc.cue");

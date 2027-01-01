@@ -15,9 +15,9 @@ use crate::dat::rename_apply::identity::capture_identity;
 use crate::dat::sources::now_unix;
 use crate::ingestion::cue_bin::resolve_cue_layout;
 use crate::optical_fingerprint::{
-    CanonicalOpticalFingerprint, OpticalDiscStructure, OpticalFingerprintComparison,
-    OpticalRepresentation, compare_optical_fingerprints, fingerprint_chd,
-    fingerprint_cue_bin_exact,
+    CanonicalOpticalFingerprint, OpticalDiscStructure, OpticalExclusionKind,
+    OpticalFingerprintComparison, OpticalFingerprintError, OpticalRepresentation,
+    compare_optical_fingerprints, fingerprint_chd, fingerprint_cue_bin_exact,
 };
 use crate::repair::exact_duplicate::hash_full_file_sha256;
 use crate::repair::execute::{
@@ -60,7 +60,44 @@ pub struct OpticalEquivalentGroup {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpticalExcludedCandidate {
     pub path: PathBuf,
+    /// The refusal as the reader raised it (kept for logs and tests).
     pub reason: String,
+    /// Which of the three groups the refusal belongs to.
+    pub kind: OpticalExclusionKind,
+    /// The refusal in plain words for the window.
+    pub plain_reason: String,
+}
+
+/// A refusal on its way into [`OpticalExcludedCandidate`].
+struct Refusal {
+    reason: String,
+    kind: OpticalExclusionKind,
+    plain_reason: String,
+}
+
+impl From<OpticalFingerprintError> for Refusal {
+    fn from(error: OpticalFingerprintError) -> Self {
+        Self {
+            reason: error.to_string(),
+            kind: error.exclusion_kind(),
+            plain_reason: error.plain_reason(),
+        }
+    }
+}
+
+impl From<crate::ingestion::cue_bin::CueError> for Refusal {
+    fn from(error: crate::ingestion::cue_bin::CueError) -> Self {
+        OpticalFingerprintError::Cue(error).into()
+    }
+}
+
+/// A file that could not be opened or hashed as a plain file.
+fn unreadable(reason: String) -> Refusal {
+    Refusal {
+        plain_reason: format!("The file could not be read ({reason})."),
+        reason,
+        kind: OpticalExclusionKind::CouldNotBeRead,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -104,14 +141,12 @@ fn safe_physical_file(
 fn inspect_cue(
     path: &Path,
     trusted: &TrustedRoots,
-) -> Result<OpticalEquivalentRepresentation, String> {
-    let fingerprint = fingerprint_cue_bin_exact(path).map_err(|error| error.to_string())?;
-    let layout = resolve_cue_layout(path).map_err(|error| error.to_string())?;
-    let track = layout
-        .supported_single_mode1_2048()
-        .map_err(|error| error.to_string())?;
-    let cue = safe_physical_file(path, trusted)?;
-    let bin = safe_physical_file(&track.path, trusted)?;
+) -> Result<OpticalEquivalentRepresentation, Refusal> {
+    let fingerprint = fingerprint_cue_bin_exact(path)?;
+    let layout = resolve_cue_layout(path)?;
+    let track = layout.supported_single_mode1_2048()?;
+    let cue = safe_physical_file(path, trusted).map_err(unreadable)?;
+    let bin = safe_physical_file(&track.path, trusted).map_err(unreadable)?;
     Ok(OpticalEquivalentRepresentation {
         kind: OpticalRepresentation::CueBin,
         files: vec![cue, bin],
@@ -122,11 +157,11 @@ fn inspect_cue(
 fn inspect_chd(
     path: &Path,
     trusted: &TrustedRoots,
-) -> Result<OpticalEquivalentRepresentation, String> {
-    let fingerprint = fingerprint_chd(path).map_err(|error| error.to_string())?;
+) -> Result<OpticalEquivalentRepresentation, Refusal> {
+    let fingerprint = fingerprint_chd(path)?;
     Ok(OpticalEquivalentRepresentation {
         kind: OpticalRepresentation::Chd,
-        files: vec![safe_physical_file(path, trusted)?],
+        files: vec![safe_physical_file(path, trusted).map_err(unreadable)?],
         fingerprint,
     })
 }
@@ -189,9 +224,11 @@ pub fn scan_optical_equivalent_duplicates(
                     chds.push(value);
                 }
             }
-            Err(reason) => report.excluded.push(OpticalExcludedCandidate {
+            Err(refusal) => report.excluded.push(OpticalExcludedCandidate {
                 path: path.clone(),
-                reason,
+                reason: refusal.reason,
+                kind: refusal.kind,
+                plain_reason: refusal.plain_reason,
             }),
         }
     }
