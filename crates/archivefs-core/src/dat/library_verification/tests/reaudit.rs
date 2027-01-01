@@ -2694,7 +2694,14 @@ mod first_matching {
             assert_eq!(moved, 0, "the system stays the folder's");
             // The saved match counts as one, and says where the game is from
             // for its pictures; it is no evidence of the package's system.
-            let evidence = f.evidence();
+            let evidence = Database::open_read_only(&f.db)
+                .unwrap()
+                .current_library_dat_evidence(
+                    &crate::dat::configured_catalogues::configured_catalogues(inputs_for(
+                        &lists, &f,
+                    )),
+                )
+                .unwrap();
             assert!(evidence.exact.contains_key(&1));
             assert_eq!(evidence.made_for.get(&1), Some(&"PSP"));
             assert_eq!(evidence.made_for.get(&4), None);
