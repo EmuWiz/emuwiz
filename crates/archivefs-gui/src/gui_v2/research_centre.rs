@@ -1073,7 +1073,7 @@ impl App {
 
 #[cfg(test)]
 mod bridge_text_tests {
-    use super::bridge_problem_text;
+    use super::{bridge_problem_text, when_text};
 
     #[test]
     fn earlier_results_dates_read_in_plain_words() {
