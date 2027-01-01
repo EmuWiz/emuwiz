@@ -1294,8 +1294,12 @@ fn row(
                 restoration::origin_chip(ui, it);
             }
             match fit {
-                Some(KnownFit::Exact) => {
+                // The checksum fits; only a verified entry may say "verified".
+                Some(KnownFit::Exact) if entry.proof() == KnownProof::Verified => {
                     wrap_chip(ui, "Verified for your version", Chip::Good);
+                }
+                Some(KnownFit::Exact) => {
+                    wrap_chip(ui, "Made for your exact file", Chip::Neutral);
                 }
                 Some(_) => {
                     wrap_chip(ui, "Possible match", Chip::Attention);
@@ -2090,8 +2094,11 @@ mod tests {
         let only = Arc::new(parse_known_discoveries(only.to_string().as_bytes()).unwrap());
         let texts = drawn_tall(&only, &own, 30_000.0);
         assert!(says(&texts, "Experimental (not verified): 1"));
-        assert!(!texts.iter().any(|text| text.starts_with("Verified")));
+        assert!(!texts.iter().any(|text| text.starts_with("Verified:")));
         assert!(!says(&texts, "Add cheat"));
+        // Its checksum fits, and it is still not called verified.
+        assert!(says(&texts, "Made for your exact file"));
+        assert!(!texts.iter().any(|text| text == "Verified for your version"));
     }
 
     #[test]
