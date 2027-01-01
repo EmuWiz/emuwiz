@@ -212,3 +212,76 @@ fn a_copy_never_writes_through_a_link_planted_at_its_partial_name() {
     copy_new(&from, &to).unwrap();
     assert_eq!(std::fs::read_to_string(&to).unwrap(), "picture");
 }
+
+/// Two identical shared pictures each count the other as their copy, and one
+/// of the names is filled again by a later move: one run does it all.
+#[test]
+fn a_file_gives_way_only_after_the_move_that_puts_its_copy_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let covers = dir.path().join("covers");
+    std::fs::create_dir(&covers).unwrap();
+    let a = write(&covers, "a.png", "same");
+    let b = write(&covers, "b.png", "same");
+    let parked = write(&covers, "c (swapping).png", "same");
+    let before = files(&covers);
+    let listing = PictureListing {
+        lines: vec![
+            line(Action::GiveWay, &a, None),
+            line(Action::Reuse, &a, Some(b.clone())),
+            line(Action::GiveWay, &b, None),
+            line(Action::Reuse, &b, Some(a.clone())),
+        ],
+        moves: vec![(parked, a.clone())],
+        ..PictureListing::default()
+    };
+    let journal = tempfile::tempdir().unwrap();
+    save(journal.path(), &steps_of("shared", &listing)).unwrap();
+    let report = repair(journal.path(), "shared", &Approved::none()).unwrap();
+    assert_eq!(report.failed, []);
+    assert_eq!(report.made, 3);
+    assert_eq!(files(&covers), [("a.png".to_string(), "same".to_string())]);
+    assert!(!b.exists());
+    let back = undo(journal.path(), "shared").unwrap();
+    assert_eq!(back.failed, []);
+    assert_eq!(files(&covers), before);
+}
+
+/// A destination that holds the same bytes from the start is not a step of
+/// this repair: no earlier step may be taken as made because of it.
+#[test]
+fn an_identical_picture_at_a_later_destination_is_not_taken_for_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let covers = dir.path().join("covers");
+    std::fs::create_dir(&covers).unwrap();
+    let one = write(&covers, "one.png", "1");
+    let two = write(&covers, "two.png", "2");
+    let old = write(&covers, "old.png", "same");
+    let parked = write(&covers, "new (swapping).png", "same");
+    let listing = PictureListing {
+        lines: vec![
+            line(Action::GiveWay, &old, None),
+            line(Action::Reuse, &old, Some(parked.clone())),
+        ],
+        moves: vec![
+            (parked.clone(), old.clone()),
+            (one.clone(), two.clone()),
+            (two.clone(), one.clone()),
+        ],
+        ..PictureListing::default()
+    };
+    let journal = tempfile::tempdir().unwrap();
+    let mut plan = steps_of("later", &listing);
+    // The live order: the move onto the identical name comes after the ring.
+    let at = plan
+        .steps
+        .iter()
+        .position(|step| step.from == parked)
+        .unwrap();
+    let last = plan.steps.remove(at);
+    plan.steps.push(last);
+    save(journal.path(), &plan).unwrap();
+    let report = repair(journal.path(), "later", &Approved::none()).unwrap();
+    assert_eq!((report.already, report.failed.len()), (0, 0), "{report:?}");
+    assert_eq!(std::fs::read_to_string(one).unwrap(), "2");
+    assert_eq!(std::fs::read_to_string(two).unwrap(), "1");
+}
