@@ -133,7 +133,7 @@ pub(super) fn sentence(line: &Line) -> String {
     let system = archivefs_core::platform::display_name_for(&line.platform);
     let n = games(line.games);
     match line.cause {
-        Cause::NotChecked => format!("{system}: {n} not checked against a catalogue yet."),
+        Cause::NotChecked => format!("{system}: {n} awaiting first check."),
         Cause::NoCatalogue => {
             format!("{system}: no catalogue for it is in use yet, so {n} cannot be checked.")
         }
@@ -406,6 +406,12 @@ mod tests {
             archivefs_core::dat::rom_organisation::name_sources::checked_needs_choice("2026-12-26"),
         );
         assert_eq!(not_ready(&state, &saved), Some(NotReady::NeedsDecision));
+        // A decision is counted once: never also under "No catalogue match".
+        assert!(!super::super::check_pill(
+            &state,
+            &saved,
+            super::super::RowFilter::NoMatch
+        ));
         // A file that changed since its check is neither.
         let mut changed = page();
         changed.check_games.set_outcome(
@@ -420,10 +426,35 @@ mod tests {
             not_ready(&changed, outdated.expect("row")),
             Some(NotReady::VerificationRequired)
         );
-        assert_eq!(
-            NotReady::CheckedNoMatch.label(),
-            "Checked, no catalogue match"
+        assert_eq!(NotReady::CheckedNoMatch.chip(), "Checked: no match");
+        // An arcade set needs no catalogue check, and is never "not ready".
+        let mut arcade = row("/g/arcade/set.zip");
+        arcade.preview =
+            Err(archivefs_core::dat::rom_organisation::name_sources::ARCADE_SET_NAMED_ROW.into());
+        assert!(super::super::needs_no_catalogue_check(&arcade));
+        assert_eq!(not_ready(&state, &arcade), None);
+        // It is accounted for under its own name, is never sent through the
+        // ordinary catalogue check, and the page says one sentence about it.
+        assert!(super::super::arcade_set(&arcade));
+        assert!(!super::super::arcade_set(&saved));
+        assert!(
+            super::super::check_games::unchecked_paths_whenever(
+                std::slice::from_ref(&arcade),
+                &Default::default(),
+                &state.check_games,
+            )
+            .is_empty()
         );
+        assert_eq!(super::super::arcade_sets_words(0, 0), None);
+        let words = super::super::arcade_sets_words(28_904, 0).expect("words");
+        assert!(words.starts_with("These 28904 arcade sets keep their file names"));
+        assert!(words.ends_with("nothing needs renaming on disk."));
+        assert!(
+            super::super::arcade_sets_words(2, 1)
+                .expect("words")
+                .ends_with("1 display title can be improved without touching the file.")
+        );
+        assert!(!super::super::needs_no_catalogue_check(&saved));
         // A game on read-only storage cannot be renamed here: never a decision.
         let mut read_only = row("/g/ro.nes");
         read_only.preview = Err(super::super::titles::READ_ONLY_SOURCE.into());
@@ -492,6 +523,7 @@ mod tests {
     /// settled against the current lists.
     #[test]
     fn check_again_leaves_out_games_settled_against_the_current_lists() {
+        use super::super::{NotReady, not_ready};
         let mut state = page();
         state.rows.retain(|row| !state.gone.contains(&row.source));
         let mut unsettled = row("/g/unsettled.chd");
@@ -504,7 +536,27 @@ mod tests {
             .platforms
             .insert(PathBuf::from("/g/unsettled.chd"), PCE_CD.into());
         let again = super::super::check_again_paths(&state);
-        assert!(again.contains(&PathBuf::from("/g/new1.chd")));
+        // A game never checked is not checked "again" (owner 2027-01-01, from
+        // the installed r14: "Check again (2144)" beside 2,144 never checked):
+        // it is under "Awaiting first check" only.
+        assert!(!again.contains(&PathBuf::from("/g/new1.chd")));
+        for row in &state.rows {
+            if not_ready(&state, row) == Some(NotReady::AwaitingFirstCheck) {
+                assert!(!again.contains(&row.source), "{}", row.source.display());
+            }
+        }
+        assert_eq!(
+            sentence(&Line {
+                platform: PCE_CD.into(),
+                cause: Cause::NotChecked,
+                games: 2,
+                lists: Vec::new(),
+                paths: Vec::new(),
+            })
+            .split(": ")
+            .nth(1),
+            Some("2 games awaiting first check.")
+        );
         for settled in ["/g/unsettled.chd", "/g/kind.chd", "/g/n.nes"] {
             assert!(!again.contains(&PathBuf::from(settled)), "{settled}");
         }
@@ -512,7 +564,6 @@ mod tests {
             !again.contains(&PathBuf::from("/g/left.chd")),
             "left out stays out"
         );
-        assert_eq!(again.len(), 5, "{again:?}");
         state.system = "NES".into();
         assert!(super::super::check_again_paths(&state).is_empty());
         assert!(super::super::ALREADY_CHECKED.contains("add or update a list"));
