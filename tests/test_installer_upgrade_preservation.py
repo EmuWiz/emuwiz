@@ -224,11 +224,26 @@ class UpgradePreservationTests(unittest.TestCase):
         self.assertEqual(self.kept("bin-emuwiz-cli").read_bytes(), NEW_CLI)
         self.assertEqual(self.kept("bin-emuwiz").read_bytes(), NEW_GUI)
 
+    def test_an_older_installer_can_find_the_copy_until_the_upgrade_is_settled(self):
+        self.installed_old()
+        self.release(NEW_CLI, NEW_GUI)
+        self.interrupt_publication()
+        for slot, data in (("bin-emuwiz-cli", OLD_CLI), ("bin-emuwiz", OLD_GUI)):
+            self.assertEqual(self.older_kept(slot, data).read_bytes(), data)
+            self.assertTrue(self.older_kept(slot, data).samefile(self.kept(slot)))
+        shutil.copyfile(self.kept("bin-emuwiz-cli"), self.bin / "emuwiz-cli")
+        # An older installer's own copy of the GUI has the same name but is another file: it stays.
+        self.older_kept("bin-emuwiz", OLD_GUI).unlink()
+        self.older_kept("bin-emuwiz", OLD_GUI).write_bytes(OLD_GUI)
+        self.assertEqual(self.run_install().returncode, 0)
+        self.assertEqual(sorted(p.name for p in self.previous.iterdir()),
+                         sorted([self.older_kept("bin-emuwiz", OLD_GUI).name, "emuwiz", "emuwiz-cli", "version.txt"]))
+
     def test_upgrade_interrupted_under_an_older_installer_is_restorable(self):
         self.installed_old()
         self.release(NEW_CLI, NEW_GUI)
         self.interrupt_publication()
-        os.rename(self.kept("bin-emuwiz-cli"), self.older_kept("bin-emuwiz-cli", OLD_CLI))
+        self.kept("bin-emuwiz-cli").unlink()  # such an installer knows only the checksum name
         result = self.run_install()
         self.assertEqual(result.returncode, 1)
         subprocess.run(["sh", "-c", self.restore_command(result.stderr)], check=True)
@@ -513,6 +528,7 @@ class UpgradePreservationTests(unittest.TestCase):
         self.release(NEW_CLI, NEW_GUI)
         self.interrupt_publication()
         self.kept("bin-emuwiz-cli", OLD_CLI).unlink()
+        self.older_kept("bin-emuwiz-cli", OLD_CLI).unlink()
         result = self.run_install()
         self.assertEqual(result.returncode, 1)
         self.assertIn("missing or changed, so it cannot be restored from here", result.stderr)

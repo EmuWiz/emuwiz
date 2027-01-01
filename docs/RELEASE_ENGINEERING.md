@@ -178,8 +178,10 @@ and otherwise leaves the previous version in place.
 
 Installers up to dev.10.8-r13 kept every version as
 `previous/<slot>.<old sha256>`. Those copies still serve to recover an upgrade
-such an installer started. They are never added to or removed; each upgrade and
-`--uninstall` says how many there are and roughly how much disk they use.
+such an installer started. They are never removed; each upgrade and
+`--uninstall` says how many there are and roughly how much disk they use. While
+an upgrade is unfinished, the new copies carry those names too (hard links,
+dropped once it is settled), so an older installer can also recover it.
 
 The upgrade refuses with nothing installed when the copy cannot be made
 safely: less free space than the copies plus 16 MiB (or than larger new

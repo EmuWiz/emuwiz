@@ -46,7 +46,9 @@
 # run before anything is read or published and prints the exact cp command
 # that restores the kept copy. The installer never restores automatically.
 # Copies kept by older installers, previous/<slot>.<old sha256>, are still used
-# to recover an upgrade they started, and are never added to or removed.
+# to recover an upgrade they started, and are never removed. While an upgrade is
+# unfinished, the copies kept here have those names too (hard links), so such an
+# installer can also recover it.
 # Not enough free space (copies plus a 16 MiB margin, and room for larger
 # binaries), no fsync, something other than a file at a kept name, or a shared
 # "previous" directory refuse with nothing installed. Desktop entries and icons
@@ -1788,6 +1790,7 @@ def preserve(parent, location, bookkeeping, *fields):
                 del staged[kept]
         except OSError as error:
             raise Refused(f"could not keep the previous version ({error})") from error
+        link_older_names(directory, [line.split(" ")[:2] for line in journal_lines])
         fsync_dir(directory)
         journal = os.open(JOURNAL, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=8)
         try:
@@ -1807,6 +1810,39 @@ def preserve(parent, location, bookkeeping, *fields):
         os.close(directory)
     sys.stdout.flush()
     sys.stdout.buffer.write(os.fsencode(f"{version}, commit {commit}\n" if found_version else "version not recorded\n"))
+
+
+def link_older_names(directory, changed):
+    """Also name the kept copies as installers up to dev.10.8-r13 expect them.
+
+    Going back after an interrupted upgrade means running such an installer,
+    which looks for <slot>.<digest> only. A hard link takes no space and lasts
+    until the upgrade is settled. A file already there is never replaced.
+    """
+    for slot, digest in changed:
+        try:
+            os.link(KEPT[slot], f"{slot}.{digest}", src_dir_fd=directory, dst_dir_fd=directory)
+        except OSError:
+            pass  # Taken already, or no hard links here: this installer does not need it.
+
+
+def drop_older_names(entries):
+    """Remove the links of link_older_names, and only those: same file, second name."""
+    try:
+        directory = previous_dir(create=False)
+    except (OSError, Refused):
+        return
+    try:
+        for slot, old, new, dest in entries:
+            try:
+                kept = os.stat(KEPT[slot], dir_fd=directory, follow_symlinks=False)
+                link = os.stat(f"{slot}.{old}", dir_fd=directory, follow_symlinks=False)
+                if stat.S_ISREG(link.st_mode) and os.path.samestat(kept, link):
+                    os.unlink(f"{slot}.{old}", dir_fd=directory)
+            except FileNotFoundError:
+                continue
+    finally:
+        os.close(directory)
 
 
 def kept_name(directory, slot, digest):
@@ -1931,6 +1967,7 @@ def pending(bookkeeping):
             continue
         unresolved.append((slot, old, new, dest, state))
     if not unresolved:
+        drop_older_names(entries)
         os.unlink(JOURNAL, dir_fd=8)
         fsync_dir(8)
         return
@@ -1985,7 +2022,8 @@ def finish():
     The new binaries and the new manifest (fd 9) are fsynced before the
     journal is unlinked through fd 8, and the directory is fsynced after.
     """
-    for slot, old, new, dest in read_journal():
+    entries = read_journal()
+    for slot, old, new, dest in entries:
         try:
             fd = os.open(dest, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
@@ -1995,6 +2033,7 @@ def finish():
         finally:
             os.close(fd)
     os.fsync(9)
+    drop_older_names(entries)
     try:
         os.unlink(JOURNAL, dir_fd=8)
     except FileNotFoundError:
