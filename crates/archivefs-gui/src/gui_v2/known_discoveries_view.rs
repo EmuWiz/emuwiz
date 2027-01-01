@@ -10,8 +10,8 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use archivefs_core::patch_manager::{
     EXPLORE_MAME, KnownDiscoveries, KnownDiscovery, KnownExploration, KnownFit, KnownGame,
-    KnownGap, KnownLoading, KnownRefreshReport, KnownTier, MuseumKind, PREVIOUS_LIST_NAME,
-    load_known_discoveries, refresh_known_discoveries, undo_refresh,
+    KnownGap, KnownLoading, KnownProof, KnownRefreshReport, KnownTier, MuseumKind,
+    PREVIOUS_LIST_NAME, load_known_discoveries, refresh_known_discoveries, undo_refresh,
 };
 use eframe::egui;
 
@@ -607,8 +607,34 @@ impl KnownView {
                     code: &mut self.code,
                     page_game: Some(&game.archive.absolute_path),
                 };
-                for (entry, fit, gap) in &self.for_game {
-                    row(ui, entry, Some(*fit), gap.as_ref(), &mut env);
+                // Verified and experimental entries are never mixed; a
+                // verified one made for another version is neither for this copy.
+                for group in ForGame::ALL {
+                    let rows: Vec<_> = (self.for_game.iter())
+                        .filter(|(entry, fit, _)| ForGame::of(entry, *fit) == group)
+                        .collect();
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    let ready = rows
+                        .iter()
+                        .filter(|(entry, ..)| group.adds() && addable(entry))
+                        .count();
+                    ui.add_space(kit::GAP);
+                    ui.label(
+                        egui::RichText::new(group.heading(rows.len(), ready))
+                            .size(kit::BODY)
+                            .strong()
+                            .color(blue::PRIMARY_TEXT),
+                    );
+                    ui.label(
+                        egui::RichText::new(group.says())
+                            .size(kit::SMALL)
+                            .color(blue::SECONDARY_TEXT),
+                    );
+                    for (entry, fit, gap) in rows {
+                        row(ui, entry, Some(*fit), gap.as_ref(), &mut env);
+                    }
                 }
                 if self.for_game_total > self.for_game.len() {
                     ui.label(
@@ -1380,6 +1406,69 @@ struct Thumbs {
     enlarged: Option<String>,
 }
 
+/// The lists one game's discoveries are shown in, in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForGame {
+    Verified,
+    Experimental,
+    OtherVersion,
+}
+
+impl ForGame {
+    const ALL: [Self; 3] = [Self::Verified, Self::Experimental, Self::OtherVersion];
+
+    /// How far the entry is proved and whether it is for this copy are two
+    /// facts: one proved for another version is not experimental.
+    fn of(entry: &KnownDiscovery, fit: KnownFit) -> Self {
+        match (entry.proof(), fit) {
+            (KnownProof::Verified, KnownFit::Other) => Self::OtherVersion,
+            (KnownProof::Verified, _) => Self::Verified,
+            (KnownProof::Experimental, _) => Self::Experimental,
+        }
+    }
+
+    /// Only this list can hold a code that EmuWiz adds for the player.
+    fn adds(self) -> bool {
+        self == Self::Verified
+    }
+
+    fn heading(self, count: usize, ready: usize) -> String {
+        match self {
+            Self::Verified if ready > 0 => format!(
+                "{}: {count} ({ready} with a cheat you can add)",
+                KnownProof::Verified.heading()
+            ),
+            Self::Verified => format!("{}: {count}", KnownProof::Verified.heading()),
+            Self::Experimental => format!("{}: {count}", KnownProof::Experimental.heading()),
+            Self::OtherVersion => format!("Verified for another version: {count}"),
+        }
+    }
+
+    fn says(self) -> &'static str {
+        match self {
+            Self::Verified => {
+                "Seen working in an emulator. \"Add cheat\" puts a code in RetroArch for this \
+                 game, switched off unless you choose otherwise, with a backup and Undo."
+            }
+            Self::Experimental => {
+                "Research findings, leads and published codes that nobody has seen working \
+                 here. You can read and copy them. EmuWiz never adds one as a cheat."
+            }
+            Self::OtherVersion => {
+                "Seen working, but in a different version of this game than yours, so nothing \
+                 here is added to your copy."
+            }
+        }
+    }
+}
+
+/// A verified discovery whose code the existing "Add cheat" route takes.
+fn addable(entry: &KnownDiscovery) -> bool {
+    entry.code().is_some()
+        && super::museum_copies::explorable(entry)
+        && archivefs_core::cheat_finder::code_export::not_offered(entry).is_none()
+}
+
 /// What a row needs to draw its screenshots.
 struct RowEnv<'a> {
     thumbs: &'a mut Thumbs,
@@ -1685,6 +1774,70 @@ mod tests {
         // A demo of it is not it.
         let texts = drawn(&list, &game("Zed (USA) (Demo)", "MegaDrive"));
         assert!(says(&texts, "Nothing in your list matches"), "{texts:?}");
+    }
+
+    #[test]
+    fn one_games_discoveries_are_listed_as_verified_experimental_and_other_version() {
+        let system = "Sega - Mega Drive - Genesis";
+        let entry = |id: &str, tier: &str, sha: &str| {
+            serde_json::json!({
+                "id": id, "system": system, "game": "Zed (USA)", "title": format!("Title {id}"),
+                "tier": tier, "sha1": sha, "kind": "code",
+                "native": {"format": "retroarch_cht", "code": "ABCD-1234"},
+                "launch": {"core": "genesis_plus_gx_libretro", "rom_sha1": sha,
+                           "verified_with": "RetroArch 1.22.2"},
+            })
+        };
+        let other = "f".repeat(40);
+        let text = serde_json::json!({"version": 2, "entries": [
+            entry("lead", "lead", SHA),
+            entry("elsewhere", "verified", &other),
+            entry("published", "known_untested", SHA),
+            entry("seen", "verified", SHA),
+            entry("note", "research_note", SHA),
+        ]});
+        let list = Arc::new(parse_known_discoveries(text.to_string().as_bytes()).unwrap());
+        let mut own = game("Zed (USA)", "MegaDrive");
+        own.verified_content = Some(Box::new(super::super::library::VerifiedContent {
+            names: Vec::new(),
+            sha1: Some(SHA.into()),
+            sha256: None,
+        }));
+        let texts = drawn(&list, &own);
+        let at = |words: &str| {
+            texts
+                .iter()
+                .position(|text| text.contains(words))
+                .unwrap_or_else(|| panic!("{words} is not shown: {texts:?}"))
+        };
+        let verified = at("Verified: 1 (1 with a cheat you can add)");
+        let experimental = at("Experimental (not verified): 3");
+        let elsewhere = at("Verified for another version: 1");
+        assert!(
+            verified < experimental && experimental < elsewhere,
+            "{texts:?}"
+        );
+        // Each entry under its own heading, whatever order the list had.
+        assert!((verified..experimental).contains(&at("Title seen")));
+        for id in ["lead", "published", "note"] {
+            assert!((experimental..elsewhere).contains(&at(&format!("Title {id}"))));
+        }
+        assert!(at("Title elsewhere") > elsewhere);
+        // Exactly one entry can be added: the verified one for this very file.
+        let adds = texts.iter().filter(|text| *text == "Add cheat").count();
+        assert_eq!(adds, 1, "{texts:?}");
+        assert!((verified..experimental).contains(&at("Add cheat")));
+        assert!(says(&texts, "EmuWiz never adds one as a cheat"));
+        // A game with nothing verified gets no verified heading at all.
+        let only = serde_json::json!({"version": 2, "entries": [entry("lead", "lead", SHA)]});
+        let only = Arc::new(parse_known_discoveries(only.to_string().as_bytes()).unwrap());
+        let texts = drawn(&only, &own);
+        assert!(says(&texts, "Experimental (not verified): 1"), "{texts:?}");
+        assert!(
+            !texts.iter().any(|text| text.starts_with("Verified")),
+            "{texts:?}"
+        );
+        assert!(!says(&texts, "Add cheat"), "{texts:?}");
     }
 
     #[test]

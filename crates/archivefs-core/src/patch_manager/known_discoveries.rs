@@ -550,7 +550,50 @@ impl Tier {
     }
 }
 
+/// Whether an entry was seen working. The one pair of words every page uses
+/// for a discovery: only the verified tier is [`Proof::Verified`]; a research
+/// finding, a lead, a published code nobody tested here and an entry of an
+/// unknown tier are all [`Proof::Experimental`]. Whether an entry fits the
+/// player's own copy is a separate fact ([`Fit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Proof {
+    Verified,
+    Experimental,
+}
+
+impl Proof {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Verified => "Verified",
+            Self::Experimental => "Experimental",
+        }
+    }
+
+    /// The heading of a list of such entries.
+    pub fn heading(self) -> &'static str {
+        match self {
+            Self::Verified => "Verified",
+            Self::Experimental => "Experimental (not verified)",
+        }
+    }
+}
+
+impl Tier {
+    pub fn proof(self) -> Proof {
+        match self {
+            Self::Verified => Proof::Verified,
+            Self::ResearchNote | Self::Lead | Self::KnownUntested => Proof::Experimental,
+        }
+    }
+}
+
 impl KnownDiscovery {
+    /// Verified only for the verified tier; anything else, an unknown tier
+    /// included, is experimental.
+    pub fn proof(&self) -> Proof {
+        self.tier().map_or(Proof::Experimental, Tier::proof)
+    }
+
     /// Version 1 entries carry only a status; those marked untested are the
     /// "known, not tested" tier.
     pub fn tier(&self) -> Option<Tier> {
@@ -1374,6 +1417,34 @@ mod tests {
 
     fn v2() -> KnownDiscoveries {
         parse_known_discoveries(V2.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn only_the_verified_tier_is_verified_and_everything_else_is_experimental() {
+        let proof = |tier: &str, status: &str| {
+            let entry: KnownDiscovery = serde_json::from_value(serde_json::json!({
+                "system": "S", "game": "G", "title": "T", "kind": "code",
+                "tier": tier, "status": status, "verification": "retroarch_verified",
+            }))
+            .unwrap();
+            entry.proof()
+        };
+        assert_eq!(proof("verified", ""), Proof::Verified);
+        // A research finding, a lead, a published code, a tier this version
+        // does not know, and an entry that only claims a verification.
+        for (tier, status) in [
+            ("research_note", ""),
+            ("lead", ""),
+            ("known_untested", ""),
+            ("", "published_untested"),
+            ("confirmed", ""),
+            ("", "confirmed_by_owner"),
+            ("", ""),
+        ] {
+            assert_eq!(proof(tier, status), Proof::Experimental, "{tier} {status}");
+        }
+        assert_eq!(Proof::Experimental.heading(), "Experimental (not verified)");
+        assert!(Proof::Verified < Proof::Experimental);
     }
 
     #[test]
