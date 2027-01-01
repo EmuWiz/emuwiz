@@ -4496,11 +4496,27 @@ impl App {
     }
 
     fn emulator_setup(&mut self, ui: &mut egui::Ui) {
+        let environment = self.environment.clone();
+        let alone = super::setup_target::open_page(ui.ctx(), |is| {
+            use archivefs_core::launch::LAUNCH_COMPATIBILITY;
+            environment
+                .as_ref()
+                .is_some_and(|environment| environment.lifecycle.iter().any(|p| is(&p.emulator_id)))
+                || LAUNCH_COMPATIBILITY
+                    .iter()
+                    .any(|system| system.standalone_adapters.iter().any(|id| is(id)))
+                || is("RetroArch")
+        });
+        if let Some(emulator) = &alone
+            && let Some(route) =
+                super::emulator_centre::one_emulator_header(ui, emulator, environment.as_ref())
+        {
+            self.go(route);
+        }
         // First: without this step nothing else here makes Play work.
         if let Some(route) = self.fetched_first_start_section(ui) {
             self.go(route);
         }
-        let environment = self.environment.clone();
         let workflows = self.native_workflows.get_or_insert_with(|| {
             Box::new(super::native_workflows::NativeWorkflows::new(
                 ui.ctx().clone(),
@@ -4523,8 +4539,12 @@ impl App {
         // The shared page owns wheel input and keyboard focus reveal.
         // A program chosen since the last setup check is checked again on
         // the check's worker; the card shows "Checking…" until then.
-        if workflows.show_setup(ui, environment.as_ref()) {
+        let answer = workflows.show_setup(ui, environment.as_ref());
+        if answer.recheck {
             self.refresh_environment(ui.ctx());
+        }
+        if answer.open_bios {
+            self.go(Route::Section(Section::Firmware));
         }
         self.setup_panel_action(ui.ctx(), panel);
     }

@@ -3486,15 +3486,23 @@ impl NativeWorkflows {
         &mut self,
         ui: &mut egui::Ui,
         environment: Option<&EnvironmentSnapshot>,
-    ) -> bool {
+    ) -> SetupPageAnswer {
         // First, so it is seen without scrolling past every emulator.
-        self.app.emulator_readiness.show_xemu_drive(ui);
+        if !super::setup_target::hides(ui.ctx(), "xemu") {
+            self.app.emulator_readiness.show_xemu_drive(ui);
+        }
         let recheck = environment
             .is_some_and(|environment| lifecycle_setup_panel(ui, environment, &mut self.app));
         let context = ui.ctx().clone();
         self.app
             .navigate_to_main_view(crate::navigation::MainView::EmulatorSetup);
         self.app.show_emulator_setup_page(ui, &context);
+        let open_bios = super::setup_target::is_alone(&context)
+            && self
+                .app
+                .emulator_readiness
+                .bios_projection_page
+                .show_for_emulator(ui);
         // Updates sit below the page's own primary action so that action
         // stays visible without scrolling.
         ui.separator();
@@ -3505,7 +3513,7 @@ impl NativeWorkflows {
             .emulator_readiness
             .emulator_inventory_page
             .show_blue(ui, emulator_running);
-        recheck
+        SetupPageAnswer { recheck, open_bios }
     }
 
     fn poll_native_repairs(&mut self, context: &egui::Context) {
@@ -8461,6 +8469,36 @@ mod lifecycle_setup_journey_tests {
             }
         ));
     }
+
+    #[test]
+    fn the_setup_page_never_sends_people_to_itself() {
+        for (said, here) in [
+            (
+                "No PCSX2 that Play can start was found. Set one up in Emulator Setup.",
+                "No PCSX2 that Play can start was found. Set one up below.",
+            ),
+            (
+                "The Cemu you chose can't be used: it is gone. Open Emulator Setup to choose again.",
+                "The Cemu you chose can't be used: it is gone. Choose again.",
+            ),
+        ] {
+            assert_eq!(super::on_this_page(said), here);
+        }
+    }
+}
+
+/// What Emulator Setup asks of the window after a draw.
+pub(super) struct SetupPageAnswer {
+    /// A program was chosen since the last setup check.
+    pub recheck: bool,
+    pub open_bios: bool,
+}
+
+/// A sentence written for the Play page, on the page it sends people to.
+fn on_this_page(sentence: &str) -> String {
+    sentence
+        .replace("Open Emulator Setup to choose", "Choose")
+        .replace(" in Emulator Setup", " below")
 }
 
 fn lifecycle_setup_panel(
@@ -8468,8 +8506,13 @@ fn lifecycle_setup_panel(
     environment: &EnvironmentSnapshot,
     app: &mut ArchiveFsApp,
 ) -> bool {
-    ui.heading("Your emulators");
-    ui.label("Each emulator shows every copy EmuWiz found and which one starts your games. Press Use this installation to change it. EmuWiz installs or updates an emulator only after you confirm it, or by itself where you switched on automatic updates.");
+    let alone = super::setup_target::is_alone(ui.ctx());
+    ui.heading(if alone {
+        "Installed copies"
+    } else {
+        "Your emulators"
+    });
+    ui.label(if alone { "Every copy EmuWiz found, and which one starts your games. Press Use this installation to change it. Nothing is installed or updated until you confirm it, or by itself where you switched on automatic updates." } else { "Each emulator shows every copy EmuWiz found and which one starts your games. Press Use this installation to change it. EmuWiz installs or updates an emulator only after you confirm it, or by itself where you switched on automatic updates." });
     if let Some(copy) = crate::emulator_install_choice::unreadable_choices_file() {
         ui.colored_label(
             egui::Color32::from_rgb(235, 120, 100),
@@ -8872,21 +8915,78 @@ fn lifecycle_open_once(ui: &mut egui::Ui, copy: &crate::emulator_download_page::
     if first_time {
         ui.label("This version starts with its own empty settings. Open it once, then Play works.");
     }
+    let label = if !first_time {
+        "Open this version"
+    } else {
+        "Open this version once to set it up"
+    };
+    let (emulator_id, install_id) = (copy.emulator_id.clone(), copy.install_id.clone());
+    let closed = open_once_button(ui, &key, label, move || {
+        archivefs_core::app_dirs::data_dir()
+            .map_err(|error| error.to_string())
+            .and_then(|root| {
+                archivefs_core::managed_emulator_install::beside::open_beside_once(
+                    &root,
+                    &emulator_id,
+                    &install_id,
+                )
+            })
+    });
+    if closed {
+        // Look at the folders again after it was closed.
+        ui.data_mut(|data| data.remove_temp::<bool>(own_settings_key));
+    }
+}
+
+/// The player's own copy that Play can't use only because it was never
+/// opened: the button that does what the sentence above it asks for.
+fn lifecycle_open_own_once(
+    ui: &mut egui::Ui,
+    installation: &archivefs_core::emulator_lifecycle::EmulatorLifecycleInstallation,
+) {
+    let Some(program) = lifecycle_needs_first_start(installation) else {
+        return;
+    };
+    let program = program.to_path_buf();
+    open_once_button(
+        ui,
+        &format!("own/{}", program.display()),
+        "Open it once to make its settings",
+        move || archivefs_core::managed_emulator_install::first_start::open_own_copy_once(&program),
+    );
+}
+
+/// The program of a copy whose one missing step is its first start.
+fn lifecycle_needs_first_start(
+    installation: &archivefs_core::emulator_lifecycle::EmulatorLifecycleInstallation,
+) -> Option<&std::path::Path> {
+    use archivefs_core::launch::installation_support::{LaunchSupport, NEEDS_FIRST_START};
+    match &installation.launch_support {
+        LaunchSupport::NotLaunchableYet { reason } if reason == NEEDS_FIRST_START => {
+            lifecycle_executable_path(&installation.exact_binding)
+        }
+        _ => None,
+    }
+}
+
+/// One copy opened by itself: its button, and what is happening with it. The
+/// start runs on a worker. Returns whether the copy was closed just now.
+fn open_once_button(
+    ui: &mut egui::Ui,
+    key: &str,
+    label: &str,
+    open: impl FnOnce() -> Result<archivefs_core::launch::process_spawn::WatchedProcess, String>
+    + Send
+    + 'static,
+) -> bool {
     let mut start = false;
+    let mut closed_now = false;
     {
         let Ok(mut map) = OPEN_ONCE.lock() else {
-            return;
+            return false;
         };
-        let mut closed_now = false;
-        match map.get_mut(&key) {
-            None => {
-                let label = if !first_time {
-                    "Open this version"
-                } else {
-                    "Open this version once to set it up"
-                };
-                start = ui.button(label).clicked();
-            }
+        match map.get_mut(key) {
+            None => start = ui.button(label).clicked(),
             Some(OpenOnce::Opening) => {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -8917,31 +9017,20 @@ fn lifecycle_open_once(ui: &mut egui::Ui, copy: &crate::emulator_download_page::
             }
         }
         if closed_now {
-            // Look at the folders again after it was closed.
-            ui.data_mut(|data| data.remove_temp::<bool>(own_settings_key));
-            map.insert(key.clone(), OpenOnce::Closed);
+            map.insert(key.to_owned(), OpenOnce::Closed);
             note_installations_changed(ui.ctx());
         }
         if start {
-            map.insert(key.clone(), OpenOnce::Opening);
+            map.insert(key.to_owned(), OpenOnce::Opening);
         }
     }
     if start {
-        let (emulator_id, install_id) = (copy.emulator_id.clone(), copy.install_id.clone());
-        let context = ui.ctx().clone();
+        let (key, context) = (key.to_owned(), ui.ctx().clone());
         std::thread::spawn(move || {
-            let result = archivefs_core::app_dirs::data_dir()
-                .map_err(|error| error.to_string())
-                .and_then(|root| {
-                    archivefs_core::managed_emulator_install::beside::open_beside_once(
-                        &root,
-                        &emulator_id,
-                        &install_id,
-                    )
-                });
+            let result = open();
             if let Ok(mut map) = OPEN_ONCE.lock() {
                 map.insert(
-                    format!("{emulator_id}/{install_id}"),
+                    key,
                     match result {
                         Ok(process) => OpenOnce::Open(process),
                         Err(reason) => OpenOnce::Failed(reason),
@@ -8951,6 +9040,7 @@ fn lifecycle_open_once(ui: &mut egui::Ui, copy: &crate::emulator_download_page::
             context.request_repaint();
         });
     }
+    closed_now
 }
 
 /// "Another version" on one emulator's card: the copies EmuWiz installed beside
@@ -9271,7 +9361,9 @@ fn lifecycle_setup_installations(
     play_states: &BTreeMap<String, super::environment::PlayState>,
     app: &mut ArchiveFsApp,
 ) -> bool {
-    let (view, pending) = lifecycle_setup_view_checked(projections, choices, checked);
+    let (mut view, pending) = lifecycle_setup_view_checked(projections, choices, checked);
+    let alone = super::setup_target::is_alone(ui.ctx());
+    view.retain(|projection| !super::setup_target::hides(ui.ctx(), &projection.emulator_id));
     if let Some(emulator) = super::setup_target::take_not_installed(ui, |wanted| {
         view.iter()
             .find(|projection| wanted(&projection.emulator_id))
@@ -9350,14 +9442,14 @@ fn lifecycle_setup_installations(
                         },
                     ));
                 }
-                ui.label(&play.sentence);
+                ui.label(on_this_page(&play.sentence));
             }
             // One card per emulator, shut to its name and one state word; it
             // opens on its own for the emulator a button asked for, one that
             // needs a choice, and one whose chosen copy has gone.
             // With a button's request only that emulator opens (the others stay
             // one line each); without one, those that need a choice open.
-            let open_at_first = if test_opens_all_cards() {
+            let open_at_first = if alone || test_opens_all_cards() {
                 true
             } else if super::setup_target::any_requested(ui) {
                 super::setup_target::is_requested(ui, &projection.emulator_id)
@@ -9366,7 +9458,8 @@ fn lifecycle_setup_installations(
                     || (projection.installations.len() > 1 && projection.selected.is_none())
             };
             egui::CollapsingHeader::new("Copies found and settings")
-                .id_salt(("emulator-card-open", &projection.emulator_id))
+                // Its own page opens it whatever was shut in the full list.
+                .id_salt(("emulator-card-open", &projection.emulator_id, alone))
                 .default_open(open_at_first)
                 .show(ui, |ui| {
             if pending.contains(&projection.emulator_id) {
@@ -9499,6 +9592,7 @@ fn lifecycle_setup_installations(
                         ui.label(format!("Flatpak app: {app_id}"));
                     }
                     ui.label(installation.launch_support.label());
+                    lifecycle_open_own_once(ui, installation);
                     // Said before the choice is saved; the button stays, so
                     // the player may still choose it.
                     if let Some(note) =
