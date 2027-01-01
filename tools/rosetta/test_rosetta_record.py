@@ -79,6 +79,34 @@ class RecordTest(unittest.TestCase):
         os.remove(r.path); os.symlink('/etc/hostname', r.path)
         self.assertEqual(self.rec().earlier()['state'], 'unreadable')
 
+    def test_the_page_fields_tell_the_five_endings_apart_and_say_when_trying_again_makes_sense(self):
+        def end(how):
+            r = self.rec({'kind': 'goal', 'goal_id': how}); r.begin(); how_it_ends[how](r); d = self.on_disk(r)
+            return d['outcome'], d['failure_kind'], d['can_retry']
+        how_it_ends = {'budget': lambda r: r.finish(12 * 60, 12, 0), 'nothing': lambda r: r.finish(60, 12, 0),
+                       'found': lambda r: (r.add_findings('run', [{'title': 'a'}]), r.finish(60, 12, r.verify(lambda f: True))),
+                       'model': lambda r: r.set('failed', 'the model did not answer', failure_kind='model'), 'odd': lambda r: r.set('failed', 'x', failure_kind='weather'),
+                       'game': lambda r: r.set('paused', 'A game is running.', outcome='paused_for_game'), 'person': lambda r: r.set('stopped', 'stopped by you')}
+        self.assertEqual(end('budget'), ('budget_used', None, False)); self.assertEqual(end('nothing'), ('nothing_found', None, False))
+        self.assertEqual(end('found'), ('found_verified', None, False)); self.assertEqual(end('model'), ('failed', 'model', True))
+        self.assertEqual(end('odd'), ('failed', 'other', True)); self.assertEqual(end('game'), ('paused_for_game', None, True))
+        self.assertEqual(end('person'), (None, None, True))
+        r = self.rec(); r.begin()
+        self.assertEqual((self.on_disk(r)['outcome'], self.on_disk(r)['can_retry']), (None, False))   # still going: nothing to retry
+
+    def test_progress_and_candidates_are_written_at_every_step_and_survive_a_restart(self):
+        r = JR.Record(self.dir, SHA, {'budget': {'minutes_per_game': 15}}); r.begin()
+        r.progress('Comparing memory before and after a lost life', candidates_left=7)
+        r.candidate('FFD01B', 'fell by one when a life was lost'); r.candidate('FFFE12', 'fell by one when a life was lost')
+        r.candidate('FFD01B', '', 'tested_no'); r.progress('Testing address 2 of 2', candidates_left=1)
+        d = self.on_disk(r)   # what a restart finds if the job is killed here
+        self.assertEqual((d['progress']['step'], d['progress']['candidates_left'], d['progress']['minutes_budget']), ('Testing address 2 of 2', 1, 15.0))
+        self.assertEqual([(c['address'], c['state']) for c in d['candidates']], [('FFD01B', 'tested_no'), ('FFFE12', 'untested')])
+        again = JR.Record(self.dir, SHA, {'budget': {'minutes_per_game': 15}}); before = again.earlier()
+        self.assertEqual(before['state'], 'queued'); self.assertIsNone(again.blocked_by(before))
+        again.begin(before)
+        self.assertEqual([c['address'] for c in again.doc['candidates'] if c['state'] == 'untested'], ['FFFE12'])
+
     def test_verified_results_end_as_done_with_their_count(self):
         r = self.rec(); r.begin(); r.add_findings('run', [{'title': 'a'}, {'title': 'b'}])
         r.finish(seconds=12 * 60, minutes=12, verified=r.verify(lambda f: f['id'] == 'run#2'))

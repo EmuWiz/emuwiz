@@ -158,16 +158,20 @@ def main(jobfile):
                     prov = P.get(pname); R.set_provider(prov)
                     minutes = budget.get('minutes_per_game') or job.get('minutes') or prov['minutes_per_game']
                     if budget.get('local_only', True) and not JR.is_local(prov.get('base_url')):   # a paid or remote service is never used by a job that did not switch this off on purpose
-                        rec.set('failed', 'this provider is not a local model and the job allows local models only'); event(ev='error', game=fname, profile=pname, text=rec.doc['reason']); continue
+                        rec.set('failed', 'this provider is not a local model and the job allows local models only', failure_kind='other'); event(ev='error', game=fname, profile=pname, text=rec.doc['reason']); continue
                     rec.set('waiting_for_resources')
                     lease, why = big_brain(lease, prov, minutes, fname, pname)
                     if why == 'stopped': raise RR.Stop()
-                    if why: rec.set('failed', why); event(ev='error', game=fname, profile=pname, text=why); continue
+                    if why:   # a game has the graphics card: that is a pause, not a failure; anything else about the model is a failure of kind 'model'
+                        gaming = bool((L.info() or {}).get('gaming'))
+                        rec.set('paused' if gaming else 'failed', why, outcome='paused_for_game' if gaming else None, failure_kind='model')
+                        event(ev='error', game=fname, profile=pname, text=why); continue
                     try: R.start_model()    # only checks the endpoint answers
-                    except SystemExit as e: rec.set('failed', str(e)[:300]); event(ev='error', game=fname, profile=pname, text=str(e)); continue
+                    except SystemExit as e: rec.set('failed', str(e)[:300], failure_kind='model'); event(ev='error', game=fname, profile=pname, text=str(e)); continue
                     if prov.get('tools_ok') is not True:
-                        rec.set('failed', 'this model has not passed the tool-calling capability check'); event(ev='error', game=fname, profile=pname, text=rec.doc['reason']); continue
+                        rec.set('failed', 'this model has not passed the tool-calling capability check', failure_kind='model'); event(ev='error', game=fname, profile=pname, text=rec.doc['reason']); continue
                     rec.set('running', lease=(lease.name if lease is not None and lease.held else None))
+                    rec.progress('The model is investigating the game in the emulator.')
                     known = ''
                     if mode == 'combined':
                         notes = documented_for(fname)
@@ -189,9 +193,9 @@ def main(jobfile):
         RR.now('job finished')
     except RR.Stop:
         RR.now('job stopped by you'); event(ev='stopped')
-        if current is not None and current.doc['state'] not in ('done', 'stopped', 'failed'): current.set('stopped', 'stopped by you')
+        if current is not None and current.doc['state'] not in ('done', 'stopped', 'failed', 'paused'): current.set('stopped', 'stopped by you')
     finally:
-        if current is not None and current.doc['state'] not in ('done', 'stopped', 'failed'): current.set('failed', 'the job ended before this game was finished')
+        if current is not None and current.doc['state'] not in ('done', 'stopped', 'failed', 'paused'): current.set('failed', 'the job ended before this game was finished')
         if lease is not None: lease.release()
         if len(profs) > 1 and results:
             os.makedirs(RR.DIR + '/centre', exist_ok=True)

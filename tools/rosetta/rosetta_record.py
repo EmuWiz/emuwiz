@@ -13,6 +13,9 @@ from urllib.parse import urlsplit
 ENGINE_VERSION = '1'   # part of the job key: raise it when the research engine changes enough that an old result should not block a new look
 STATES = ('queued', 'waiting_for_resources', 'running', 'verifying', 'paused', 'done', 'stopped', 'failed')
 BUDGET_USED = 'stopped: budget used, nothing verified'
+# How a job ended, for the page, in five plain cases (and None while it runs or when the person stopped it):
+OUTCOMES = ('paused_for_game', 'budget_used', 'nothing_found', 'failed', 'found_verified')
+FAILURES = ('model', 'emulator', 'game_file', 'storage', 'other')
 
 def canonical(objective):
     o = objective or {}
@@ -42,7 +45,9 @@ class Record:
         s.key = job_key(sha1, request.get('objective'))
         s.dir = os.path.join(research_dir, 'jobs', s.key); s.path = s.dir + '/job.json'
         s.doc = {'job_key': s.key, 'engine_version': ENGINE_VERSION, 'game_sha1': sha1.lower(), 'request': request, 'state': 'queued',
-                 'reason': '', 'lease': None, 'started_at': None, 'ended_at': None, 'findings': []}
+                 'reason': '', 'lease': None, 'started_at': None, 'ended_at': None, 'findings': [],
+                 'progress': None, 'outcome': None, 'failure_kind': None, 'candidates': [], 'can_retry': False}
+        s.minutes = float((request.get('budget') or {}).get('minutes_per_game') or request.get('minutes') or 0); s._t0 = None
 
     def earlier(s):
         """The record already on disk, or None. A record that cannot be read is returned as {'state': 'unreadable'}: never as 'no record'."""
@@ -65,14 +70,36 @@ class Record:
         return None
 
     def begin(s, earlier=None):
-        if earlier and earlier.get('findings'): s.doc['findings'] = earlier['findings']   # results are kept, never dropped by a new attempt
-        s.doc['started_at'] = _now(); s.set('queued')
+        for kept in ('findings', 'candidates'):   # results and tested candidates are kept, never dropped by a new attempt
+            if earlier and earlier.get(kept): s.doc[kept] = earlier[kept]
+        s.doc['started_at'] = _now(); s._t0 = datetime.datetime.now(); s.set('queued')
 
-    def set(s, state, reason='', lease=None):
+    def set(s, state, reason='', lease=None, outcome=None, failure_kind=None):
         assert state in STATES, state
-        s.doc.update(state=state, reason=reason)
+        assert outcome is None or outcome in OUTCOMES, outcome
+        if state == 'failed': outcome, failure_kind = 'failed', failure_kind if failure_kind in FAILURES else 'other'
+        s.doc.update(state=state, reason=reason, outcome=outcome, failure_kind=failure_kind if outcome == 'failed' else None)
         if lease is not None: s.doc['lease'] = lease
-        if state in ('done', 'stopped', 'failed'): s.doc['ended_at'] = _now()
+        ended = state in ('done', 'stopped', 'failed', 'paused')
+        if ended: s.doc['ended_at'] = _now()
+        s.doc['can_retry'] = ended and outcome not in ('budget_used', 'nothing_found', 'found_verified')
+        s._write()
+
+    def progress(s, step, candidates_left=None):
+        """What the job is doing now, in one plain sentence, written at every step so the page and a restart see the same thing."""
+        used = (datetime.datetime.now() - s._t0).total_seconds() / 60 if s._t0 else 0
+        s.doc['progress'] = {'step': str(step)[:200], 'candidates_left': candidates_left, 'minutes_used': round(used, 1), 'minutes_budget': s.minutes, 'updated_at': _now()}
+        s._write()
+
+    def candidate(s, address, description, state='untested'):
+        """One candidate address and how far it got (untested, tested_no, tested_yes); written at once, so a restart does not test it again."""
+        assert state in ('untested', 'tested_no', 'tested_yes'), state
+        for c in s.doc['candidates']:
+            if c['address'] == address: c.update(description=description or c['description'], state=state); break
+        else: s.doc['candidates'].append({'address': address, 'description': description, 'state': state})
+        s._write()
+
+    def _write(s):
         os.makedirs(s.dir, exist_ok=True)
         tmp = s.path + '.tmp'
         with open(tmp, 'w') as f: json.dump(s.doc, f, indent=1)
@@ -101,6 +128,6 @@ class Record:
     def finish(s, seconds, minutes, verified):
         """The final state of an investigation that ran to its end. Nothing verified within the budget = stopped, and not tried again."""
         n = len(s.doc['findings'])
-        if verified: return s.set('done', f'{verified} verified, {n - verified} experimental')
-        if seconds >= minutes * 60 - 30: return s.set('stopped', BUDGET_USED)
-        s.set('done', f'finished within the budget: {n} experimental finding(s), nothing verified' if n else 'finished within the budget: nothing found')
+        if verified: return s.set('done', f'{verified} verified, {n - verified} experimental', outcome='found_verified')
+        if seconds >= minutes * 60 - 30: return s.set('stopped', BUDGET_USED, outcome='budget_used')
+        s.set('done', f'finished within the budget: {n} experimental finding(s), nothing verified' if n else 'finished within the budget: nothing found', outcome='nothing_found')
