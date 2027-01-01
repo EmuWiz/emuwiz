@@ -683,6 +683,44 @@ class D5RepairSafetyEdges(D5Fixture):
         self.assertIn(f".{DESKTOP}.launcher.new", names, "fixture: looked while the launcher was staged")
         self.assertEqual({n for n in names if n.endswith(".desktop")}, {f"{DESKTOP}.desktop"})
 
+    def test_staging_files_stay_private_in_folders_with_a_default_acl(self):
+        # A default ACL replaces the umask. A user it names must get nothing from a staging file:
+        # whoever can write one while it is staged decides what is installed.
+        if not shutil.which("setfacl") or not shutil.which("getfacl"):
+            self.skipTest("setfacl/getfacl unavailable: default-ACL coverage not established")
+        self.assertEqual(self.run_sh("--prefix", self.bin).returncode, 0)
+        folders = {path.parent for path in self.staging_paths()}
+        # Our own id is a valid named entry everywhere, also where other ids are not mapped.
+        named = os.getuid()
+        for folder in folders:
+            subprocess.run(["setfacl", "-m", f"d:u::rwx,d:u:{named}:rwx,d:g::rwx,d:g:{os.getgid()}:rwx,d:m::rwx,d:o::---",
+                            str(folder)], check=True)
+        seen = self.root / "seen"
+        text = self.script.read_text()
+        self.assertEqual(text.count("\nnew_staging_file() {\n"), 1)
+        self.script.write_text(text.replace("\nnew_staging_file() {\n", f"""
+new_staging_file() {{
+    create_staging_file "$1" || return 1
+    {{ echo "FILE ${{1##*/}} $(stat -c %a -- "$1")"; getfacl -cpn -- "$1"; }} >>'{seen}'
+}}
+create_staging_file() {{
+"""))
+        (self.bundle / "bin/emuwiz").write_bytes(GUI + b"# new\n")
+        self.write_sums()
+        result = self.run_sh("--prefix", self.bin)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        records = [record.splitlines() for record in seen.read_text().split("FILE ")[1:]]
+        self.assertEqual({record[0].split()[0] for record in records}, {path.name for path in self.staging_paths()})
+        for record in records:
+            with self.subTest(staged=record[0]):
+                self.assertTrue(record[0].endswith(" 600"), record)
+                self.assertIn("mask::---", record)
+                self.assertIn("other::---", record)
+                inherited = [line for line in record if line.startswith((f"user:{named}:", f"group:{os.getgid()}:"))]
+                self.assertEqual(len(inherited), 2, "fixture: the folder's default ACL was not inherited")
+                for line in inherited:
+                    self.assertIn("#effective:---", line)
+
     def test_a_staging_name_that_is_not_ours_stops_before_anything_is_published(self):
         target = self.root / "target-file"
         target.write_text("target")
