@@ -487,6 +487,37 @@ mod apply_tests {
         assert!(!after.contains('#'), "{after}");
     }
     #[test]
+    fn a_repair_never_replaces_the_record_of_an_earlier_one_of_the_same_name() {
+        let s = setup();
+        apply::apply(
+            &s.folder,
+            "pr-1",
+            std::slice::from_ref(&s.plan),
+            false,
+            100,
+            None,
+        )
+        .unwrap();
+        let record = std::fs::read(s.folder.join("pr-1.playlist-repair")).unwrap();
+        let again = apply::apply(
+            &s.folder,
+            "pr-1",
+            std::slice::from_ref(&s.plan),
+            false,
+            101,
+            None,
+        );
+        assert!(again.is_err());
+        assert_eq!(
+            std::fs::read(s.folder.join("pr-1.playlist-repair")).unwrap(),
+            record
+        );
+        // The first repair can still be taken back.
+        let undone = apply::undo(&s.folder, "pr-1", false, 200).unwrap();
+        assert_eq!(undone.restored, vec![s.list.clone()]);
+    }
+
+    #[test]
     fn a_play_time_log_follows_a_repaired_game_and_its_undo_and_never_replaces_one() {
         let s = setup();
         let logs = s.folder.parent().unwrap().join("logs");

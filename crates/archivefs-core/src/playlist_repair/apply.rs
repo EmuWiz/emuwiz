@@ -240,7 +240,13 @@ pub fn apply(
     if running {
         return Err(RUNNING.into());
     }
-    record_path(folder, operation)?;
+    // A repair's record is never replaced: two repairs with one name would
+    // leave the first without its Undo.
+    if record_path(folder, operation)?.exists() {
+        return Err(
+            "a repair with this name is already recorded: nothing was changed, try again".into(),
+        );
+    }
     let mut applied = Applied {
         operation: operation.to_string(),
         ..Applied::default()
@@ -396,6 +402,11 @@ pub fn undo(folder: &Path, operation: &str, running: bool, now: u64) -> Result<U
             continue;
         }
         let list = &item.playlist;
+        if !std::fs::symlink_metadata(list).is_ok_and(|meta| meta.file_type().is_file()) {
+            done.left
+                .push((list.clone(), "it is not a playlist file now".into()));
+            continue;
+        }
         let Ok(bytes) = std::fs::read(list) else {
             done.left
                 .push((list.clone(), "it could not be read".into()));
@@ -475,15 +486,20 @@ pub fn undo(folder: &Path, operation: &str, running: bool, now: u64) -> Result<U
         }
     }
     // The play-time logs go back to the names they had, never over anything.
+    let mut still_to_put_back = Vec::new();
     for step in record.logs.clone() {
         if std::fs::symlink_metadata(&step.to).is_ok() {
             match logs::rename_no_replace(&step.to, &step.from) {
                 Ok(()) => done.logs_back += 1,
-                Err(why) => done.left.push((step.to.clone(), why)),
+                Err(why) => {
+                    done.left.push((step.to.clone(), why));
+                    // Kept in the record, so a later Undo can try it again.
+                    still_to_put_back.push(step);
+                }
             }
         }
     }
-    record.logs.clear();
+    record.logs = still_to_put_back;
     save(folder, &record)?;
     Ok(done)
 }
