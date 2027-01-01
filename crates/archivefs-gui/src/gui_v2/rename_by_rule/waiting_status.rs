@@ -199,20 +199,20 @@ pub(super) mod tests {
         (unknown.folder, unknown.system) = (None, None);
         let all = overview(vec![
             unknown,
-            waiting("Game Boy", 1),
+            waiting("Nintendo Game Boy", 1),
             waiting("ZX Spectrum", 4002),
         ]);
         assert_eq!(
             lines(&all, &[]),
             [
                 "ZX Spectrum: artwork or game lists not finished for 4,002 games.",
-                "Game Boy: artwork or game lists not finished for 1 game.",
+                "Nintendo Game Boy: artwork or game lists not finished for 1 game.",
                 "System not known: artwork or game lists not finished for 1 rename.",
             ]
         );
         assert_eq!(
             lines(&of_system(&all, "Game Boy"), &[]),
-            ["Game Boy: artwork or game lists not finished for 1 game."]
+            ["Nintendo Game Boy: artwork or game lists not finished for 1 game."]
         );
         assert!(lines(&of_system(&all, "NES"), &[]).is_empty());
         let stopped = RepairSummary {
