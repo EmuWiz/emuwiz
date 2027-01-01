@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 
 pub mod apply;
 pub mod library;
+pub mod logs;
 #[cfg(test)]
 mod tests;
 

@@ -351,7 +351,7 @@ mod apply_tests {
     #[test]
     fn only_planned_entries_change_and_undo_restores_the_list_byte_for_byte() {
         let s = setup();
-        let done = apply::apply(&s.folder, "pr-1", &[s.plan.clone()], false, 100).unwrap();
+        let done = apply::apply(&s.folder, "pr-1", &[s.plan.clone()], false, 100, None).unwrap();
         assert_eq!((done.written.len(), done.entries), (1, 1));
         let after = std::fs::read_to_string(&s.list).unwrap();
         assert_eq!(after, LIST.replace("/old/gb/A.gb", "/new/gb/A.gb"));
@@ -378,7 +378,8 @@ mod apply_tests {
     #[test]
     fn nothing_is_written_while_the_front_end_runs() {
         let s = setup();
-        let error = apply::apply(&s.folder, "pr-1", &[s.plan.clone()], true, 100).unwrap_err();
+        let error =
+            apply::apply(&s.folder, "pr-1", &[s.plan.clone()], true, 100, None).unwrap_err();
         assert_eq!(error, apply::RUNNING);
         assert_eq!(std::fs::read_to_string(&s.list).unwrap(), LIST);
         assert!(
@@ -393,7 +394,7 @@ mod apply_tests {
         let s = setup();
         let changed = LIST.replace("\"label\": \"B\"", "\"label\": \"My B\"");
         std::fs::write(&s.list, &changed).unwrap();
-        let done = apply::apply(&s.folder, "pr-1", &[s.plan.clone()], false, 100).unwrap();
+        let done = apply::apply(&s.folder, "pr-1", &[s.plan.clone()], false, 100, None).unwrap();
         assert!(done.written.is_empty());
         assert_eq!(done.skipped.len(), 1);
         assert_eq!(std::fs::read_to_string(&s.list).unwrap(), changed);
@@ -403,7 +404,7 @@ mod apply_tests {
     #[test]
     fn a_list_written_to_since_gets_only_this_repairs_paths_put_back() {
         let s = setup();
-        apply::apply(&s.folder, "pr-1", &[s.plan.clone()], false, 100).unwrap();
+        apply::apply(&s.folder, "pr-1", &[s.plan.clone()], false, 100, None).unwrap();
         // RetroArch adds an entry and edits a label after the repair.
         let later = std::fs::read_to_string(&s.list)
             .unwrap()
@@ -486,4 +487,55 @@ fn a_repair_changes_no_label_even_one_made_from_the_old_file_name() {
         .unwrap()
         .unwrap();
     assert!(renamed.contains("\"label\": \"Game (World)\""));
+
+    #[test]
+    fn a_play_time_log_follows_a_repaired_game_and_its_undo_and_never_replaces_one() {
+        let s = setup();
+        let logs = s.folder.parent().unwrap().join("logs");
+        let core = logs.join("Gambatte");
+        std::fs::create_dir_all(&core).unwrap();
+        std::fs::write(core.join("A.lrtl"), "played").unwrap();
+        // Another game's log is not the repaired game's.
+        std::fs::write(core.join("Z.lrtl"), "other").unwrap();
+        let mut plan = s.plan.clone();
+        plan.moves = BTreeMap::from([("/old/gb/A.gb".into(), "/new/gb/A (World).gb".into())]);
+        let done =
+            apply::apply(&s.folder, "pr-1", &[plan.clone()], false, 100, Some(&logs)).unwrap();
+        assert_eq!(done.logs_moved, 1);
+        assert_eq!(
+            std::fs::read_to_string(core.join("A (World).lrtl")).unwrap(),
+            "played"
+        );
+        assert!(!core.join("A.lrtl").exists());
+        assert_eq!(
+            std::fs::read_to_string(core.join("Z.lrtl")).unwrap(),
+            "other"
+        );
+        let back = apply::undo(&s.folder, "pr-1", false, 200).unwrap();
+        assert_eq!(back.logs_back, 1);
+        assert_eq!(
+            std::fs::read_to_string(core.join("A.lrtl")).unwrap(),
+            "played"
+        );
+        assert!(!core.join("A (World).lrtl").exists());
+    }
+
+    #[test]
+    fn a_log_already_under_the_new_name_is_kept_and_reported() {
+        let s = setup();
+        let logs = s.folder.parent().unwrap().join("logs");
+        let core = logs.join("Gambatte");
+        std::fs::create_dir_all(&core).unwrap();
+        std::fs::write(core.join("A.lrtl"), "old").unwrap();
+        std::fs::write(core.join("A (World).lrtl"), "new").unwrap();
+        let mut plan = s.plan.clone();
+        plan.moves = BTreeMap::from([("/old/gb/A.gb".into(), "/new/gb/A (World).gb".into())]);
+        let done = apply::apply(&s.folder, "pr-1", &[plan], false, 100, Some(&logs)).unwrap();
+        assert_eq!((done.logs_moved, done.logs_left.len()), (0, 1));
+        assert_eq!(std::fs::read_to_string(core.join("A.lrtl")).unwrap(), "old");
+        assert_eq!(
+            std::fs::read_to_string(core.join("A (World).lrtl")).unwrap(),
+            "new"
+        );
+    }
 }

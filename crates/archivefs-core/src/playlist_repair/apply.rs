@@ -12,6 +12,7 @@
 //! front end runs, because it rewrites its lists when it closes. Undo puts the
 //! backup back byte for byte while the list is still as the repair left it.
 
+use super::logs::{self, LogMove};
 use super::{Preview, Proof, sha256_hex};
 use crate::retroarch_playlist_relink::relink_paths_only;
 use serde::{Deserialize, Serialize};
@@ -103,6 +104,9 @@ pub struct Record {
     pub operation: String,
     pub at_unix: u64,
     pub lists: Vec<ListRecord>,
+    /// Play-time logs renamed with the games; put back by Undo.
+    #[serde(default)]
+    pub logs: Vec<LogMove>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -112,6 +116,9 @@ pub struct Applied {
     pub entries: usize,
     /// (list, why) of the lists left exactly as they are.
     pub skipped: Vec<(PathBuf, String)>,
+    pub logs_moved: usize,
+    /// (log, why) of the play-time logs left where they are.
+    pub logs_left: Vec<(PathBuf, String)>,
 }
 
 pub const RUNNING: &str = "RetroArch is running and rewrites its playlists when it closes: close it and try again. Nothing was changed.";
@@ -228,6 +235,7 @@ pub fn apply(
     plans: &[ListPlan],
     running: bool,
     now: u64,
+    logs_root: Option<&Path>,
 ) -> Result<Applied, String> {
     if running {
         return Err(RUNNING.into());
@@ -311,6 +319,7 @@ pub fn apply(
                 state: State::Started,
             })
             .collect(),
+        logs: Vec::new(),
     };
     save(folder, &record)?;
     for (number, item) in work.iter().enumerate() {
@@ -336,6 +345,29 @@ pub fn apply(
             }
         }
     }
+    if let Some(root) = logs_root {
+        let written: Vec<&BTreeMap<PathBuf, PathBuf>> = record
+            .lists
+            .iter()
+            .filter(|item| item.state == State::Written)
+            .map(|item| &item.moves)
+            .collect();
+        let plan = logs::plan(root, &written);
+        applied.logs_left = plan.left;
+        for step in plan.moves {
+            // The intention is on disk before the log is renamed.
+            record.logs.push(step.clone());
+            save(folder, &record)?;
+            match logs::rename_no_replace(&step.from, &step.to) {
+                Ok(()) => applied.logs_moved += 1,
+                Err(why) => {
+                    record.logs.pop();
+                    save(folder, &record)?;
+                    applied.logs_left.push((step.from, why));
+                }
+            }
+        }
+    }
     Ok(applied)
 }
 
@@ -348,6 +380,7 @@ pub struct Undone {
     pub by_path: Vec<PathBuf>,
     /// (list, why) of those left as they are.
     pub left: Vec<(PathBuf, String)>,
+    pub logs_back: usize,
 }
 
 /// Takes the repair back.
@@ -441,6 +474,16 @@ pub fn undo(folder: &Path, operation: &str, running: bool, now: u64) -> Result<U
             Err(why) => done.left.push((list.clone(), why)),
         }
     }
+    // The play-time logs go back to the names they had, never over anything.
+    for step in record.logs.clone() {
+        if std::fs::symlink_metadata(&step.to).is_ok() {
+            match logs::rename_no_replace(&step.to, &step.from) {
+                Ok(()) => done.logs_back += 1,
+                Err(why) => done.left.push((step.to.clone(), why)),
+            }
+        }
+    }
+    record.logs.clear();
     save(folder, &record)?;
     Ok(done)
 }

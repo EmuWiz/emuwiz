@@ -86,12 +86,13 @@ struct Args {
     record: Option<PathBuf>,
     fingerprint: Option<String>,
     operation: Option<String>,
+    logs: Option<PathBuf>,
     unticked: std::collections::BTreeSet<Proof>,
 }
 
 fn parse(name: &str, args: Vec<String>, needs_library: bool) -> Result<Args, String> {
     let usage = format!(
-        "usage: {name} --lists <playlists folder> [--lists <folder>...] --library <library.sqlite3> --journal <rename journal folder> [--tier-off checksum|catalogue]... [--tier-on size] [--lines <file>] [--record <folder> --fingerprint <hex>] [--operation <id>]"
+        "usage: {name} --lists <playlists folder> [--lists <folder>...] --library <library.sqlite3> --journal <rename journal folder> [--tier-off checksum|catalogue]... [--tier-on size] [--lines <file>] [--record <folder> --fingerprint <hex>] [--operation <id>] [--logs <playlists/logs folder>]"
     );
     let mut parsed = Args {
         folders: Vec::new(),
@@ -101,6 +102,7 @@ fn parse(name: &str, args: Vec<String>, needs_library: bool) -> Result<Args, Str
         record: None,
         fingerprint: None,
         operation: None,
+        logs: None,
         unticked: std::collections::BTreeSet::from([Proof::Size]),
     };
     let mut args = args.into_iter();
@@ -113,6 +115,7 @@ fn parse(name: &str, args: Vec<String>, needs_library: bool) -> Result<Args, Str
             "--record" => parsed.record = args.next().map(PathBuf::from),
             "--fingerprint" => parsed.fingerprint = args.next(),
             "--operation" => parsed.operation = args.next(),
+            "--logs" => parsed.logs = args.next().map(PathBuf::from),
             "--tier-on" => match args.next().as_deref() {
                 Some("size") => {
                     parsed.unticked.remove(&Proof::Size);
@@ -201,7 +204,14 @@ pub fn apply(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
     let operation = args.operation.unwrap_or_else(|| format!("pr-{stamp}"));
     std::fs::create_dir_all(&record)?;
     let running = archivefs_core::retroarch_playlist_relink::retroarch_is_running();
-    let done = writer::apply(&record, &operation, &plans, running, stamp)?;
+    let done = writer::apply(
+        &record,
+        &operation,
+        &plans,
+        running,
+        stamp,
+        args.logs.as_deref(),
+    )?;
     let mut out = format!(
         "Playlist repair {}: {} lists rewritten, {} entries re-pointed; a copy of each list is kept beside it.\n",
         done.operation,
@@ -210,6 +220,14 @@ pub fn apply(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
     );
     for (list, why) in &done.skipped {
         let _ = writeln!(out, "Left as it is: {}: {why}", list.display());
+    }
+    let _ = writeln!(
+        out,
+        "Play-time logs renamed with their games: {}",
+        done.logs_moved
+    );
+    for (log, why) in &done.logs_left {
+        let _ = writeln!(out, "Log left where it is: {}: {why}", log.display());
     }
     let _ = writeln!(
         out,
@@ -229,9 +247,10 @@ pub fn undo(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
     let running = archivefs_core::retroarch_playlist_relink::retroarch_is_running();
     let done = writer::undo(&record, &operation, running, now_unix())?;
     let mut out = format!(
-        "Playlist repair {operation} taken back: {} lists put back byte for byte, {} by path (they had been written to since).\n",
+        "Playlist repair {operation} taken back: {} lists put back byte for byte, {} by path (they had been written to since), {} play-time logs back under their names.\n",
         done.restored.len(),
-        done.by_path.len()
+        done.by_path.len(),
+        done.logs_back
     );
     for (list, why) in &done.left {
         let _ = writeln!(out, "Left as it is: {}: {why}", list.display());
