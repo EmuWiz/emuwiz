@@ -1006,3 +1006,130 @@ fn sequels_and_subtitle_only_matches_are_checked_one_game_at_a_time() {
     assert_eq!(batch(false), ["6"], "only the same title");
     assert_eq!(batch(true), ["6"], "not even with likely ones included");
 }
+
+/// Two systems' files verified under one title are offered without RomM, in
+/// full catalogue names, apart from the suggestions a batch confirms. An
+/// unverified file with that title, a BIOS file, a sequel and a title RomM
+/// gives different games are not.
+#[test]
+fn the_same_verified_title_on_other_systems_is_offered_without_romm() {
+    let lib = Library::new(&[
+        (1, "Mega Drive", "Zed", true),
+        (2, "Game Gear", "Zed", true),
+        (3, "NES", "Zed", false),
+        (4, "Mega Drive", "Zed 2", true),
+        (5, "NES", "Boot", true),
+        (6, "SNES", "Boot", true),
+        (7, "NES", "Tetris", true),
+        (8, "Game Boy", "Tetris", true),
+        (9, "SNES", "Tetris", true),
+    ])
+    .catalogue(1, "Zed (Europe) (Rev 1)")
+    .catalogue(2, "Zed (Japan)")
+    .catalogue(4, "Zed 2 (Europe)")
+    .catalogue(5, "[BIOS] Boot (USA)")
+    .catalogue(6, "[BIOS] Boot (USA)")
+    .catalogue(7, "Tetris (USA)")
+    .catalogue(8, "Tetris (World)")
+    .catalogue(9, "Tetris (Japan)")
+    .romm(7, "200", HASH)
+    .romm(8, "201", HASH);
+    let view = lib.view(&Decisions::default());
+    assert!(view.suggestions.is_empty(), "{:#?}", view.suggestions);
+    assert!(batch_candidates(&view, true).is_empty(), "never in a batch");
+    assert!(view.groups.is_empty(), "nothing is grouped unasked");
+    let found: Vec<&SameTitle> = view.same_title(lib.entry(1)).collect();
+    assert_eq!(found.len(), 1);
+    let shown: Vec<(&str, &str)> = found[0]
+        .members
+        .iter()
+        .map(|m| (m.member.platform.as_str(), m.names[0].as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("Game Gear", "Zed (Japan)"),
+            ("Mega Drive", "Zed (Europe) (Rev 1)")
+        ]
+    );
+    assert!(found[0].group.is_some());
+    for id in [3, 4, 5, 6, 7, 8, 9] {
+        assert_eq!(view.same_title(lib.entry(id)).count(), 0, "file {id}");
+    }
+}
+
+/// Grouping the same title is the person's own group: kept through a
+/// rebuild, then a third system is offered as an addition, and Ungroup
+/// keeps it apart until undone.
+#[test]
+fn a_same_title_group_is_saved_extended_and_ungrouped_like_any_other() {
+    let (_dir, path) = prefs();
+    let lib = Library::new(&[
+        (1, "Mega Drive", "Zed", true),
+        (2, "Game Gear", "Zed", true),
+        (3, "Master System", "Zed", true),
+    ])
+    .catalogue(1, "Zed (Europe)")
+    .catalogue(2, "Zed (Japan)");
+    let offer = |lib: &Library, decisions: &Decisions| {
+        let view = lib.view(decisions);
+        let group = view
+            .same_title(lib.entry(1))
+            .next()
+            .and_then(|same| same.group.clone());
+        group.map(|group| {
+            NewGroup::from_same_title(&group, &lib.index, &lib.files, &lib.romm).unwrap()
+        })
+    };
+    let first = offer(&lib, &Decisions::default()).unwrap();
+    assert!(first.members.iter().all(|m| m.igdb.is_none()), "{first:?}");
+    confirm_at(&path, &[first], false).unwrap();
+    let decisions = saved(&path);
+    let view = lib.view(&decisions);
+    assert_eq!(view.groups[0].saved.tier, Tier::Manual);
+    assert_eq!(platforms(&view.groups[0].members).len(), 2);
+    assert!(offer(&lib, &decisions).is_none(), "nothing left to group");
+
+    let lib = lib.catalogue(3, "Zed (Brazil)");
+    let more = offer(&lib, &decisions).expect("the third system");
+    assert_eq!(more.extends.as_ref(), Some(&decisions.groups[0].id));
+    confirm_at(&path, &[more], false).unwrap();
+    let decisions = saved(&path);
+    assert_eq!(platforms(&lib.view(&decisions).groups[0].members).len(), 3);
+
+    ungroup_at(&path, &decisions.groups[0].id).unwrap();
+    let view = lib.view(&saved(&path));
+    assert!(view.groups.is_empty());
+    assert_eq!(view.same_title(lib.entry(1)).count(), 0, "kept apart");
+    assert!(view.separated[0].can_undo);
+    undo_separation_at(&path, &view.separated[0].id).unwrap();
+    assert_eq!(saved(&path).groups, decisions.groups);
+}
+
+/// "Not the same game" holds for the title and for RomM's id of the same
+/// files, until the person undoes it.
+#[test]
+fn not_the_same_game_holds_for_a_title_and_for_romms_id() {
+    let (_dir, path) = prefs();
+    let lib = Library::new(&[(1, "Arcade", "Zed", true), (2, "NES", "Zed", true)])
+        .catalogue(1, "Zed")
+        .catalogue(2, "Zed (USA)")
+        .romm(1, "9", HASH)
+        .romm(2, "9", HASH);
+    let view = lib.view(&Decisions::default());
+    assert_eq!(view.suggestions.len(), 1);
+    let group = view
+        .same_title(lib.entry(1))
+        .next()
+        .and_then(|same| same.group.clone())
+        .unwrap();
+    let new = NewGroup::from_same_title(&group, &lib.index, &lib.files, &lib.romm).unwrap();
+    reject_at(&path, &new).unwrap();
+    let view = lib.view(&saved(&path));
+    assert_eq!(view.same_title(lib.entry(1)).count(), 0);
+    assert!(view.suggestions.is_empty(), "{:#?}", view.suggestions);
+    undo_separation_at(&path, &view.separated[0].id).unwrap();
+    let view = lib.view(&saved(&path));
+    assert_eq!(view.same_title(lib.entry(1)).count(), 1);
+    assert_eq!(view.suggestions.len(), 1);
+}

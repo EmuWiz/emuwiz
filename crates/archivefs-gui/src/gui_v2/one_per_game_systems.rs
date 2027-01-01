@@ -13,7 +13,7 @@ use std::sync::mpsc::channel;
 use archivefs_core::editions::EditionIndex;
 use archivefs_core::editions::preferences::Saved;
 use archivefs_core::editions::systems::{
-    self, Entry, Group, MemberRef, NewGroup, RommFile, SystemFile, SystemsView, Tier,
+    self, Entry, Group, MemberRef, NewGroup, RommFile, Suggestion, SystemFile, SystemsView, Tier,
 };
 use archivefs_core::identity_source::cache::{IdentityCacheLocation, load_cache};
 use archivefs_core::identity_source::model::IdentityProvider;
@@ -204,6 +204,10 @@ pub(super) enum Change {
     SuggestAgain(String, String),
     /// "Not the same game", said to a suggestion.
     Reject(Box<NewGroup>),
+    /// Group the same verified title on several systems, one game at a time.
+    ConfirmTitle(Box<Suggestion>),
+    /// "Not the same game", said to that.
+    RejectTitle(Box<Suggestion>),
 }
 
 impl State {
@@ -224,6 +228,9 @@ impl State {
         let wake = context.clone();
         let (sender, receiver) = channel();
         super::super::backend::spawn_worker(move || {
+            let title_group = |suggestion: &Suggestion| {
+                NewGroup::from_same_title(suggestion, &index, &current.files, &current.romm)
+            };
             let saved = path.and_then(|path| match change {
                 Change::Confirm(groups, batch) => systems::confirm_at(&path, &groups, batch),
                 Change::Ungroup(group) => systems::ungroup_at(&path, &group),
@@ -236,6 +243,11 @@ impl State {
                 Change::UndoSeparation(id) => systems::undo_separation_at(&path, &id),
                 Change::SuggestAgain(id, igdb) => systems::suggest_again_at(&path, &id, &igdb),
                 Change::Reject(suggestion) => systems::reject_at(&path, &suggestion),
+                Change::ConfirmTitle(suggestion) => title_group(&suggestion)
+                    .and_then(|group| systems::confirm_at(&path, &[group], false)),
+                Change::RejectTitle(suggestion) => {
+                    title_group(&suggestion).and_then(|group| systems::reject_at(&path, &group))
+                }
             });
             let outcome = saved.map(|saved: Saved| {
                 let updated = current.rebuilt(&index, &saved.systems);
@@ -277,9 +289,13 @@ impl State {
 pub(super) const ORIGINAL_UNKNOWN: &str = "Which system had the original release is not known. \
      Choose a system for this game, or set your order of systems.";
 
+/// Said under the same verified title on other systems.
+pub(super) const SAME_TITLE_ONLY: &str = "Your catalogues verified these under the same title. \
+     Two different games can share a title, so nothing is grouped unless you say so.";
+
 fn release_text(member: &systems::Member) -> String {
     let mut parts = vec![member.platform.clone()];
-    if !member.checked {
+    if !member.checked && !member.verified {
         parts.push("matched by RomM by name or path only".into());
     }
     parts.join(" · ")
@@ -291,6 +307,21 @@ fn systems_list(members: &[systems::Member]) -> String {
         .map(|member| member.platform.as_str())
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// A member's verified catalogue names: what tells its versions apart.
+fn names_text(names: &[String]) -> String {
+    const SHOWN: usize = 3;
+    let mut text = names
+        .iter()
+        .take(SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("; ");
+    if names.len() > SHOWN {
+        text.push_str(&format!("; and {} more", names.len() - SHOWN));
+    }
+    text
 }
 
 impl App {
@@ -318,9 +349,9 @@ impl App {
     /// The Systems part of a game's panel: its other systems, the system it
     /// opens on, and ungrouping; or a suggestion to group it.
     pub(in crate::gui_v2) fn systems_panel(&mut self, ui: &mut egui::Ui, game: &Game) {
-        if !self.one_per_game.view.across_systems {
-            return;
-        }
+        let across = self.one_per_game.view.across_systems;
+        let one_row = across && self.one_per_game.view.enabled;
+        let mut show_one_row = false;
         let Some(current) = self.one_per_game.systems().cloned() else {
             return;
         };
@@ -411,6 +442,14 @@ impl App {
                     {
                         change = Some(Change::Ungroup(group.saved.id.clone()));
                     }
+                    if !one_row
+                        && ui
+                            .button("Show as one row in Game Library")
+                            .on_hover_text("Turns on One per Game and its option to group the same game across systems. Both are under View in Game Library")
+                            .clicked()
+                    {
+                        show_one_row = true;
+                    }
                 });
                 ui.separator();
             } else if let Some(separated) = current
@@ -450,7 +489,7 @@ impl App {
                 .view
                 .suggestions
                 .iter()
-                .find(|s| s.members.iter().any(|m| m.entry == entry))
+                .find(|s| across && s.members.iter().any(|m| m.entry == entry))
             {
                 ui.label(RichText::new("Also on other systems?").strong());
                 ui.small(format!(
@@ -481,7 +520,86 @@ impl App {
                 });
                 ui.separator();
             }
+            let group_at = current.view.group_index(entry);
+            // RomM's suggestion above already asks the same question.
+            let asked = across
+                && current
+                    .view
+                    .suggestions
+                    .iter()
+                    .any(|s| s.members.iter().any(|m| m.entry == entry));
+            for (at, same) in current.view.same_title(entry).enumerate() {
+                let others: Vec<_> = same
+                    .members
+                    .iter()
+                    .filter(|other| other.member.entry != entry)
+                    // Its own group's systems are listed above.
+                    .filter(|other| {
+                        group_at.is_none()
+                            || current.view.group_index(other.member.entry) != group_at
+                    })
+                    .collect();
+                if others.is_empty() {
+                    continue;
+                }
+                ui.push_id(("same_title", at), |ui| {
+                    ui.label(RichText::new("Also in your library on").strong());
+                    if let Some(this) = same.members.iter().find(|m| m.member.entry == entry) {
+                        ui.small(format!("This one: {}", names_text(&this.names)));
+                    }
+                    for other in others {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(format!(
+                                "{} · {}",
+                                other.member.platform,
+                                names_text(&other.names)
+                            ))
+                            .on_hover_text(other.names.join("\n"));
+                            if ui
+                                .button("Open")
+                                .on_hover_text("Open this system's version, to play it")
+                                .clicked()
+                            {
+                                open = Some(other.member.lead);
+                            }
+                        });
+                    }
+                    ui.small(SAME_TITLE_ONLY);
+                    if let Some(suggestion) = same.group.as_ref().filter(|_| !asked) {
+                        ui.horizontal_wrapped(|ui| {
+                            let text = match &suggestion.extends {
+                                Some(_) => "Add to its group",
+                                None => "Group as one game",
+                            };
+                            if ui
+                                .add_enabled(idle, egui::Button::new(text))
+                                .on_hover_text("Nothing is renamed, moved or merged. Ungroup takes it back")
+                                .clicked()
+                            {
+                                change = Some(Change::ConfirmTitle(Box::new(suggestion.clone())));
+                            }
+                            if ui
+                                .add_enabled(idle, egui::Button::new("Not the same game"))
+                                .on_hover_text("Keep these apart. Remembered through restarts; Undo or Suggest again reverses it")
+                                .clicked()
+                            {
+                                change = Some(Change::RejectTitle(Box::new(suggestion.clone())));
+                            }
+                        });
+                    }
+                    ui.separator();
+                });
+            }
+            if let Some(message) = &self.one_per_game.message {
+                ui.colored_label(ui.visuals().warn_fg_color, message);
+            }
         });
+        if show_one_row {
+            let before = self.one_per_game.view;
+            self.one_per_game.view.enabled = true;
+            self.one_per_game.view.across_systems = true;
+            self.one_per_game_view_changed(before);
+        }
         if let Some(change) = change {
             self.one_per_game.change_systems(change, ui.ctx());
         }
