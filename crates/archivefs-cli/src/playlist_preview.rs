@@ -204,11 +204,12 @@ pub fn apply(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
     let operation = args.operation.unwrap_or_else(|| format!("pr-{stamp}"));
     std::fs::create_dir_all(&record)?;
     let running = archivefs_core::retroarch_playlist_relink::retroarch_is_running();
-    let done = writer::apply(
+    let done = writer::apply_watching(
         &record,
         &operation,
         &plans,
         running,
+        &archivefs_core::retroarch_playlist_relink::retroarch_is_running,
         stamp,
         args.logs.as_deref(),
     )?;

@@ -237,6 +237,22 @@ pub fn apply(
     now: u64,
     logs_root: Option<&Path>,
 ) -> Result<Applied, String> {
+    apply_watching(folder, operation, plans, running, &|| false, now, logs_root)
+}
+
+/// [`apply`] that asks `opened_since` before each list is written, so a front
+/// end started after the repair began is not written under: that list and
+/// every later one stay exactly as they are, and what was written stays
+/// recorded for Undo.
+pub fn apply_watching(
+    folder: &Path,
+    operation: &str,
+    plans: &[ListPlan],
+    running: bool,
+    opened_since: &dyn Fn() -> bool,
+    now: u64,
+    logs_root: Option<&Path>,
+) -> Result<Applied, String> {
     if running {
         return Err(RUNNING.into());
     }
@@ -330,6 +346,15 @@ pub fn apply(
     save(folder, &record)?;
     for (number, item) in work.iter().enumerate() {
         let list = &plans[item.plan].playlist;
+        if opened_since() {
+            record.lists[number].state = State::Skipped;
+            applied.skipped.push((
+                list.clone(),
+                "RetroArch was opened while the repair ran; left exactly as it is".into(),
+            ));
+            save(folder, &record)?;
+            continue;
+        }
         let step = keep_backup(list, now, item.before.as_bytes()).and_then(|backup| {
             record.lists[number].backup = backup;
             // The backup's name is on disk before the list is replaced.

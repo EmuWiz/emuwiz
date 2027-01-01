@@ -126,11 +126,12 @@ pub fn apply_chosen(
     let running = crate::retroarch_playlist_relink::retroarch_is_running();
     std::fs::create_dir_all(&sources.records)
         .map_err(|error| format!("the repair's records folder could not be made: {error}"))?;
-    apply::apply(
+    apply::apply_watching(
         &sources.records,
         operation,
         &plans,
         running,
+        &crate::retroarch_playlist_relink::retroarch_is_running,
         now,
         sources.logs().as_deref(),
     )

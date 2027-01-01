@@ -582,6 +582,43 @@ mod apply_tests {
             "new"
         );
     }
+
+    #[test]
+    fn a_third_log_wanting_a_name_two_others_asked_for_is_left_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = dir.path().join("Gambatte");
+        std::fs::create_dir_all(&core).unwrap();
+        let mut lists = Vec::new();
+        for name in ["X", "Y", "Z"] {
+            std::fs::write(core.join(format!("{name}.lrtl")), name).unwrap();
+            lists.push(BTreeMap::from([(
+                PathBuf::from(format!("/old/gb/{name}.gb")),
+                PathBuf::from("/new/gb/New.gb"),
+            )]));
+        }
+        let per_list: Vec<&BTreeMap<PathBuf, PathBuf>> = lists.iter().collect();
+        let plan = super::super::logs::plan(dir.path(), &per_list);
+        assert!(plan.moves.is_empty(), "{:?}", plan.moves);
+        assert_eq!(plan.left.len(), 3, "{:?}", plan.left);
+    }
+
+    #[test]
+    fn a_list_is_not_written_once_the_front_end_has_been_opened() {
+        let s = setup();
+        let done = apply::apply_watching(
+            &s.folder,
+            "pr-1",
+            std::slice::from_ref(&s.plan),
+            false,
+            &|| true,
+            100,
+            None,
+        )
+        .unwrap();
+        assert!(done.written.is_empty());
+        assert_eq!(done.skipped.len(), 1, "{:?}", done.skipped);
+        assert_eq!(std::fs::read_to_string(&s.list).unwrap(), LIST);
+    }
 }
 
 #[test]

@@ -8,7 +8,7 @@
 //! the stem is moved by exactly one list, and exactly one core folder holds it.
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub const EXTENSION: &str = "lrtl";
@@ -66,6 +66,9 @@ pub fn plan(logs_root: &Path, per_list: &[&BTreeMap<PathBuf, PathBuf>]) -> LogPl
         .map(|entry| entry.path())
         .collect();
     let mut targets: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    // Names two or more logs asked for: none of them gets it, and a later
+    // log asking for one of them is left too, never planned as if alone.
+    let mut clashed: BTreeSet<PathBuf> = BTreeSet::new();
     for (old, (new, lists)) in wanted {
         let holders: Vec<PathBuf> = cores
             .iter()
@@ -90,6 +93,13 @@ pub fn plan(logs_root: &Path, per_list: &[&BTreeMap<PathBuf, PathBuf>]) -> LogPl
             ));
             continue;
         }
+        if clashed.contains(&to) {
+            out.left.push((
+                from.clone(),
+                "two logs would take the same name; both are kept".into(),
+            ));
+            continue;
+        }
         if let Some(other) = targets.insert(to.clone(), from.clone()) {
             out.left.push((
                 other,
@@ -100,6 +110,7 @@ pub fn plan(logs_root: &Path, per_list: &[&BTreeMap<PathBuf, PathBuf>]) -> LogPl
                 "two logs would take the same name; both are kept".into(),
             ));
             targets.remove(&to);
+            clashed.insert(to);
             continue;
         }
     }
