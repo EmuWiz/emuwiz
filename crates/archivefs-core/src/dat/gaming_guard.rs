@@ -138,7 +138,22 @@ pub fn gaming_activity_in(proc_root: &Path) -> Option<String> {
             .collect();
         // EmuWiz asking ScummVM which game a folder holds is no game being
         // played: a library scan starts hundreds of these, one after another.
-        if program == SCUMMVM && arguments.iter().any(|argument| argument == "--detect") {
+        // The same for its version and its list of known games: questions,
+        // answered in a moment, with no window and no game.
+        const QUESTIONS: &[&str] = &[
+            "--detect",
+            "--version",
+            "--dump-all-detection-entries",
+            "--list-games",
+            "--list-all-games",
+            "--list-engines",
+            "--help",
+        ];
+        if program == SCUMMVM
+            && arguments
+                .iter()
+                .any(|argument| QUESTIONS.contains(&argument.as_str()))
+        {
             continue;
         }
         return Some(match game_in(&arguments) {
@@ -185,6 +200,13 @@ mod tests {
             playing(&[(
                 "scummvm",
                 &["/usr/bin/scummvm", "--path=/games/scummvm/loom", "--detect"]
+            )]),
+            None
+        );
+        assert_eq!(
+            playing(&[(
+                "scummvm",
+                &["/usr/bin/scummvm", "--config=/x/scummvm.ini", "--version"]
             )]),
             None
         );

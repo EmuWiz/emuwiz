@@ -19,6 +19,9 @@ const LOOK_EVERY: Duration = Duration::from_secs(30);
 /// After a try, how long before the next one (a refused start says why once,
 /// not every half minute).
 const TRY_AGAIN_AFTER: Duration = Duration::from_secs(600);
+/// A scan asked to pause reports where it stopped a moment after it ends:
+/// how long that report is waited for before the pause is given up.
+const PAUSE_REPORT_WAIT: Duration = Duration::from_secs(20);
 
 #[derive(Default)]
 pub(super) struct ScummVmContinue {
@@ -27,6 +30,8 @@ pub(super) struct ScummVmContinue {
     tried: Option<Instant>,
     /// This paused the running scan because a game started.
     yielded_to_game: bool,
+    /// When the scan this paused was first seen ended with no game running.
+    yield_ended: Option<Instant>,
 }
 
 /// What to do now, decided from plain facts so it can be tested.
@@ -60,8 +65,21 @@ impl ScummVmContinue {
         if facts.scan_running || facts.library_busy {
             return Step::Nothing;
         }
-        if std::mem::take(&mut self.yielded_to_game) && facts.scan_paused {
-            return Step::ResumeAfterGame;
+        if self.yielded_to_game {
+            if facts.scan_paused {
+                self.yielded_to_game = false;
+                self.yield_ended = None;
+                return Step::ResumeAfterGame;
+            }
+            // The scan has ended but has not yet said where it stopped.
+            let since = *self.yield_ended.get_or_insert(now);
+            if now.duration_since(since) < PAUSE_REPORT_WAIT {
+                return Step::Nothing;
+            }
+            // It ended some other way (finished, or was cancelled): nothing
+            // to carry on here. An unfinished search is still found below.
+            self.yielded_to_game = false;
+            self.yield_ended = None;
         }
         let recently = |at: Option<Instant>, wait: Duration| {
             at.is_some_and(|at| now.duration_since(at) < wait)
@@ -157,6 +175,35 @@ mod tests {
             Step::ResumeAfterGame
         );
         assert_eq!(state.step(now, &facts(false, true, false)), Step::Nothing);
+    }
+
+    #[test]
+    fn a_scan_that_ends_a_moment_before_it_says_where_it_stopped_is_still_carried_on() {
+        let mut state = ScummVmContinue::default();
+        let now = Instant::now();
+        assert_eq!(
+            state.step(now, &facts(true, true, false)),
+            Step::PauseForGame
+        );
+        // The game ended and the scan ended, but its pause is not reported yet.
+        assert_eq!(state.step(now, &facts(false, false, false)), Step::Nothing);
+        let soon = now + Duration::from_secs(2);
+        assert_eq!(
+            state.step(soon, &facts(false, false, true)),
+            Step::ResumeAfterGame
+        );
+        // A scan that never reports a pause is given up, and the record of
+        // unfinished searches is looked for as usual.
+        let mut state = ScummVmContinue::default();
+        assert_eq!(
+            state.step(now, &facts(true, true, false)),
+            Step::PauseForGame
+        );
+        assert_eq!(state.step(now, &facts(false, false, false)), Step::Nothing);
+        assert_eq!(
+            state.step(now + PAUSE_REPORT_WAIT, &facts(false, false, false)),
+            Step::Look
+        );
     }
 
     #[test]
