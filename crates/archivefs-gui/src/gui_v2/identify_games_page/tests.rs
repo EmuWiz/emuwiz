@@ -619,3 +619,38 @@ fn wizzy_never_says_check_again_for_games_never_checked_or_without_a_list() {
     );
     assert_eq!(no_match.opens, None);
 }
+
+/// Arcade sets are never sent through the ordinary check: Mr Wizzy names no
+/// arcade system in his button and points to the Arcade card instead.
+#[test]
+fn wizzy_never_offers_the_ordinary_check_for_arcade_sets() {
+    let cards = [card("Arcade", 9), card("Dreamcast", 2)];
+    let mixed = advice(&cards, Some((0, 0, 0))).unwrap();
+    assert!(
+        mixed
+            .words
+            .starts_with("2 games are awaiting their first check."),
+        "{}",
+        mixed.words
+    );
+    assert_eq!(mixed.opens, Some(Opens::System("Dreamcast".into())));
+    assert!(
+        mixed.words.contains("on the Arcade card"),
+        "{}",
+        mixed.words
+    );
+
+    let only = advice(&[card("Arcade", 9)], Some((0, 0, 0))).unwrap();
+    assert_eq!(only.opens, None);
+    assert!(only.button.is_empty());
+    assert!(
+        only.words.contains("Arcade sets are checked as whole sets"),
+        "{}",
+        only.words
+    );
+    assert!(
+        !only.words.contains("Nothing needs you here"),
+        "{}",
+        only.words
+    );
+}

@@ -654,6 +654,26 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
     // Three different things, never one "check again": games waiting for
     // their first check, games whose earlier check no longer applies, and
     // games no installed list can check. The figures are the shared count's.
+    // Arcade sets are checked as whole sets with the arcade catalogue, from
+    // their own card: they are never sent through the ordinary check here.
+    let is_arcade = |card: &Card| card.platform.eq_ignore_ascii_case("Arcade");
+    let arcade_waits = cards
+        .iter()
+        .any(|card| is_arcade(card) && card.tally.not_checked + card.tally.no_catalogue > 0);
+    let kept: Vec<Card> = cards
+        .iter()
+        .filter(|card| !is_arcade(card))
+        .cloned()
+        .collect();
+    let cards = &kept[..];
+    let arcade_too = |words: &mut String| {
+        if arcade_waits {
+            words.push_str(
+                " Arcade sets are checked as whole sets with the arcade catalogue, on the \
+                 Arcade card.",
+            );
+        }
+    };
     let first_check = |card: &Card| {
         card.tally
             .not_checked
@@ -689,6 +709,7 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
             ));
         }
         no_list_too(&mut words);
+        arcade_too(&mut words);
         return Some(Advice {
             words,
             button: format!("Identify {name}"),
@@ -706,6 +727,7 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
             if again == 1 { "needs" } else { "need" },
         );
         no_list_too(&mut words);
+        arcade_too(&mut words);
         return Some(Advice {
             words,
             button: format!("Check {name} again"),
@@ -716,18 +738,25 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
         && no_list > 0
     {
         let name = archivefs_core::platform::display_name_for(&card.platform);
+        let mut words = format!(
+            "No suitable catalogue is available for {}, most of them {name}: no list covers \
+             them, so a check cannot name them. Add a list under DAT Catalogues; they then get \
+             their first check.",
+            lists::games(no_list),
+        );
+        arcade_too(&mut words);
         return Some(Advice {
-            words: format!(
-                "No suitable catalogue is available for {}, most of them {name}: no list covers \
-                 them, so a check cannot name them. Add a list under DAT Catalogues; they then \
-                 get their first check.",
-                lists::games(no_list),
-            ),
+            words,
             button: "Open DAT Catalogues".into(),
             opens: Some(Opens::Catalogues),
         });
     }
-    let mut words = "Everything I can check is checked. Nothing needs you here.".to_owned();
+    let mut words = if arcade_waits {
+        "Everything I check here is checked.".to_owned()
+    } else {
+        "Everything I can check is checked. Nothing needs you here.".to_owned()
+    };
+    arcade_too(&mut words);
     if not_listed > 0 {
         words.push_str(&format!(
             " {} {} checked, no catalogue match: checking again will not change that, another \
