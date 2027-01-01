@@ -543,12 +543,15 @@ pub fn discover_source_with_fingerprints(
     root: &Path,
     fingerprints: &[(i64, crate::ScanFingerprint)],
 ) -> Result<SourceDiscoveryReport, DiscoveryError> {
-    discover_with_annotations(root, fingerprints, &mut |_| String::new())
+    discover_with_annotations(root, fingerprints, &KnownInsideTitles::new(), &mut |_| {
+        String::new()
+    })
 }
 
 pub(crate) fn discover_with_annotations(
     root: &Path,
     fingerprints: &[(i64, crate::ScanFingerprint)],
+    known_titles: &KnownInsideTitles,
     annotate: &mut dyn FnMut(&[SlaveArtifact]) -> String,
 ) -> Result<SourceDiscoveryReport, DiscoveryError> {
     let cache: HashMap<&Path, &crate::ScanFingerprint> = fingerprints
@@ -568,7 +571,7 @@ pub(crate) fn discover_with_annotations(
         .iter()
         .map(|(path, fingerprint)| (path.as_path(), *fingerprint))
         .collect();
-    discover_source_inner(root, annotate, &cache)
+    discover_source_inner(root, annotate, &cache, known_titles)
 }
 
 /// [`discover_source`] with an optional generic DAT context for reconciling
@@ -586,6 +589,7 @@ pub fn discover_source_with_whdload_dat(
         root,
         &mut |slaves| super::whdload_dat::explain(slaves, &contexts),
         &HashMap::new(),
+        &KnownInsideTitles::new(),
     )
 }
 
@@ -593,6 +597,7 @@ fn discover_source_inner(
     root: &Path,
     annotate: &mut dyn FnMut(&[SlaveArtifact]) -> String,
     cache: &HashMap<&Path, &crate::ScanFingerprint>,
+    known_titles: &KnownInsideTitles,
 ) -> Result<SourceDiscoveryReport, DiscoveryError> {
     if !root.is_dir() {
         return Err(DiscoveryError::NotADirectory);
@@ -616,6 +621,12 @@ fn discover_source_inner(
 
     walk_source(root, |path| {
         if !consumed.contains(path) && extension_lowercase(path).as_deref() != Some("cue") {
+            // An unchanged file whose title is already known from inside is
+            // not opened again (see `KnownInsideTitles`).
+            if let Some(item) = known_inside_title(path, root, known_titles) {
+                items.push(item);
+                return Ok(());
+            }
             let item = discover_file(
                 path,
                 root,
@@ -1189,7 +1200,7 @@ fn discover_direct_file(
         return discover_amiga_adz_floppy(path, source_root, structural_evidence);
     }
     if matches!(extension.as_str(), "hdf" | "hdfx") {
-        return discover_ambiguous_disk_image(path, source_root, structural_evidence, annotate);
+        return discover_ambiguous_disk_image(path, source_root, structural_evidence);
     }
     if matches!(extension.as_str(), "lha" | "lzh") {
         return discover_whdload_archive(path, source_root, structural_evidence, annotate);
@@ -1824,28 +1835,30 @@ fn discover_ambiguous_disk_image(
     path: &Path,
     source_root: &Path,
     structural_evidence: &mut Vec<DiscoveredStructuralEvidence>,
-    annotate: &mut dyn FnMut(&[SlaveArtifact]) -> String,
 ) -> GameDiscovery {
     if let Ok(disk) = amiga_disk::inspect_amiga_image(path) {
-        let mut explanation = amiga_explanation(&disk);
         // No catalogue lists hard-disk images, so what the image says about
         // itself is the evidence there is: a WHDLoad install names its game,
-        // publisher and install version in its own `.slave` file.
+        // publisher and install version in its own `.slave` file. The slave's
+        // SHA-1 is kept with the title, so a list of slaves can be compared
+        // later without opening the image again.
         let (slaves, volume) = whdload_slaves_inside(&disk);
-        if !slaves.is_empty() {
-            let inside = inside_title_of(path, &slaves, volume.as_deref());
-            for slave in &slaves {
-                structural_evidence.push(DiscoveredStructuralEvidence {
-                    path: path.to_path_buf(),
-                    observation: amiga_disk::structural_discovered_slave_observation(slave),
-                    inside_title: inside.clone(),
-                });
-            }
-            explanation.push(' ');
-            explanation.push_str(&whdload_inside_explanation(&slaves));
-            let artifacts: Vec<SlaveArtifact> =
-                slaves.iter().map(|slave| slave.artifact.clone()).collect();
-            explanation.push_str(&annotate(&artifacts));
+        let inside = inside_title_of(path, &slaves, volume.as_deref());
+        let explanation = match &inside {
+            Some(inside) => inside_title_explanation(inside),
+            None if slaves.is_empty() => amiga_explanation(&disk),
+            None => format!(
+                "{} {} WHDLoad installs inside the image, so no one game is named.",
+                amiga_explanation(&disk),
+                slaves.len()
+            ),
+        };
+        for slave in &slaves {
+            structural_evidence.push(DiscoveredStructuralEvidence {
+                path: path.to_path_buf(),
+                observation: amiga_disk::structural_discovered_slave_observation(slave),
+                inside_title: inside.clone(),
+            });
         }
         return accepted(
             path.to_path_buf(),
@@ -1918,43 +1931,54 @@ fn whdload_slaves_inside(disk: &AmigaDisk) -> (Vec<amiga_disk::DiscoveredSlave>,
     (found, volume)
 }
 
-/// What a WHDLoad install inside a hard-disk image says about itself, in
-/// words: its game name, publisher line and install version. These come
-/// from inside the file, so they are a description to suggest a name from,
-/// never a catalogue match.
-pub(crate) fn whdload_inside_explanation(slaves: &[amiga_disk::DiscoveredSlave]) -> String {
-    let one = |slave: &amiga_disk::DiscoveredSlave| {
-        let parsed = &slave.artifact.parsed;
-        let mut text = match parsed.name.as_deref().map(plain_line) {
-            Some(name) if !name.is_empty() => format!("\"{name}\""),
-            _ => "a game it does not name (an older install format)".to_string(),
-        };
-        if let Some(copyright) = parsed.copyright.as_deref().map(plain_line)
-            && !copyright.is_empty()
-        {
-            text.push_str(&format!(" ({copyright})"));
-        }
-        if let Some(version) = parsed.info.as_deref().and_then(install_version_line) {
-            text.push_str(&format!(", install {version}"));
-        }
-        text.push_str(&format!(
-            " [{}]",
-            slave.in_image_path.trim_start_matches('/')
-        ));
-        text
-    };
-    if slaves.len() == 1 {
-        format!(
-            "WHDLoad install inside the image: {}. Read from inside the file; no catalogue lists hard-disk images.",
-            one(&slaves[0])
-        )
-    } else {
-        format!(
-            "{} WHDLoad installs inside the image: {}. Read from inside the file; no catalogue lists hard-disk images.",
-            slaves.len(),
-            slaves.iter().map(one).collect::<Vec<_>>().join("; ")
-        )
+/// What the image says about itself, in words. These come from inside the
+/// file, so they are a description to suggest a name from, never a catalogue
+/// match.
+fn inside_title_explanation(inside: &InsideTitle) -> String {
+    let mut text = format!(
+        "Amiga hard-disk image. WHDLoad install inside the image: \"{}\"",
+        inside.title
+    );
+    if inside.source == InsideTitleSource::VolumeName {
+        text.push_str(" (the disk's own name; this older install does not name its game)");
     }
+    if let Some(publisher) = &inside.publisher {
+        text.push_str(&format!(" ({publisher})"));
+    }
+    if let Some(version) = &inside.install_version {
+        text.push_str(&format!(", install {version}"));
+    }
+    text.push_str(". Read from inside the file; no catalogue lists hard-disk images.");
+    text
+}
+
+/// Titles earlier scans read from inside files, by the path they were read
+/// at. While the file there has the size and time of that read, a scan takes
+/// the saved title and does not open the file: looking inside a few thousand
+/// images on a slow drive takes many minutes, while the library is being
+/// written to.
+pub(crate) type KnownInsideTitles = HashMap<PathBuf, InsideTitle>;
+
+/// The scan's answer for a hard-disk image whose title is known and whose
+/// file is unchanged. Nothing new was read, so no evidence is added and
+/// nothing is saved again.
+fn known_inside_title(
+    path: &Path,
+    source_root: &Path,
+    known: &KnownInsideTitles,
+) -> Option<GameDiscovery> {
+    let inside = known.get(path)?;
+    let metadata = std::fs::symlink_metadata(path).ok()?;
+    if !metadata.is_file() || inside_title_file_key(&metadata) != inside.file_key {
+        return None;
+    }
+    Some(accepted(
+        path.to_path_buf(),
+        ContainerKind::DirectFile,
+        ContentKind::AmigaImage,
+        identity_for(path, source_root),
+        inside_title_explanation(inside),
+    ))
 }
 
 /// One line of readable text: control and non-ASCII bytes of a slave's own

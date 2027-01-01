@@ -13031,6 +13031,16 @@ fn scan_and_persist_folders_transaction(
     let mut whdload_catalogues = crate::ingestion::whdload_dat::ScanCatalogues::default();
     // Titles the files of this scan give from inside, saved at the end.
     let mut inside_titles_read: Vec<(PathBuf, crate::ingestion::InsideTitle)> = Vec::new();
+    // Titles earlier scans read. Unreadable ones are only read again.
+    let known_inside_titles: crate::ingestion::KnownInsideTitles = database
+        .all_inside_titles()
+        .unwrap_or_else(|error| {
+            warn!("titles read from inside files could not be loaded: {error}");
+            Vec::new()
+        })
+        .into_iter()
+        .map(|saved| (saved.path, saved.inside))
+        .collect();
 
     // Files looked at in the folders read so far, for the progress line.
     let mut files_looked_at = 0_u64;
@@ -13375,6 +13385,7 @@ fn scan_and_persist_folders_transaction(
             && let Ok(report) = crate::ingestion::whdload_dat::discover(
                 &folder.path,
                 &fingerprint_refs,
+                &known_inside_titles,
                 &mut whdload_catalogues,
             )
         {

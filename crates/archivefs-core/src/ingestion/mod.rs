@@ -70,6 +70,7 @@ pub use arcade::{
 };
 pub use container::{ArchiveFormat, ContainerKind, FolderRole};
 pub use content_registry::ContentKind;
+pub(crate) use discovery::KnownInsideTitles;
 pub use discovery::{
     ArchiveListingEvidence, DiscoveredStructuralEvidence, DiscoveryError, DiscoveryReuseStats,
     DiscoveryStats, GameDiscovery, INGESTION_PARSER_VERSION, IdentitySummary, InsideTitle,

@@ -685,7 +685,6 @@ fn a_whdload_hard_disk_image_says_which_game_and_install_version_it_holds() {
         "\"Nineteen Forty Three\"",
         "(1987 Somebody)",
         "install Version 1.2 (20.08.2006)",
-        "[game.slave]",
         "no catalogue lists hard-disk images",
     ] {
         assert!(item.explanation.contains(expected), "{}", item.explanation);
@@ -716,6 +715,58 @@ fn a_whdload_hard_disk_image_says_which_game_and_install_version_it_holds() {
         "{}",
         empty.explanation
     );
+}
+
+/// An unchanged image is not opened again: its saved title answers. A changed
+/// one is read again and never keeps the old title.
+#[test]
+fn a_whdload_hard_disk_image_is_read_once_while_it_is_unchanged() {
+    let dir = source_dir("whdload-hdf-once");
+    let path = dir.path().join("Game_v1.0.hdf");
+    let image = flat_whdload_hdf(&named_whdload_slave(
+        "Once Only",
+        "1990 Nobody",
+        "Version 1.0",
+    ));
+    std::fs::write(&path, &image).unwrap();
+    let scan = |known: &super::KnownInsideTitles| {
+        super::discovery::discover_with_annotations(dir.path(), &[], known, &mut |_| String::new())
+            .unwrap()
+    };
+    let first = scan(&Default::default());
+    let known: super::KnownInsideTitles = first
+        .structural_evidence
+        .iter()
+        .filter_map(|found| Some((found.path.clone(), found.inside_title.clone()?)))
+        .collect();
+    assert_eq!(known.len(), 1);
+
+    // Same size and time but nothing readable inside: only a scan that does
+    // not open the file can still give the title.
+    let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+    std::fs::write(&path, vec![0_u8; image.len()]).unwrap();
+    let set_time = |time| {
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+    };
+    set_time(modified);
+    let second = scan(&known);
+    assert_eq!(second.items, first.items);
+    assert_eq!(second.detail_fingerprint, first.detail_fingerprint);
+    assert!(
+        second.structural_evidence.is_empty(),
+        "nothing to save again"
+    );
+
+    // Changed since: read again, and the old title is gone.
+    set_time(modified + std::time::Duration::from_secs(60));
+    let third = scan(&known);
+    assert_eq!(third.items.len(), 1);
+    assert!(!third.items[0].explanation.contains("Once Only"));
 }
 
 /// Real X68000 collections ship hard-disk images as `.hdf` too - a genuine

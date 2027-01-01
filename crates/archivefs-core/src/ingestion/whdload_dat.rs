@@ -109,9 +109,10 @@ impl ScanCatalogues {
 pub(crate) fn discover(
     root: &Path,
     fingerprints: &[(i64, crate::ScanFingerprint)],
+    known_titles: &super::KnownInsideTitles,
     catalogues: &mut ScanCatalogues,
 ) -> Result<super::SourceDiscoveryReport, super::DiscoveryError> {
-    super::discovery::discover_with_annotations(root, fingerprints, &mut |slaves| {
+    super::discovery::discover_with_annotations(root, fingerprints, known_titles, &mut |slaves| {
         catalogues.annotate(slaves)
     })
 }
