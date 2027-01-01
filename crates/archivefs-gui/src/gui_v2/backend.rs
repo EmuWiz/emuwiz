@@ -1956,8 +1956,11 @@ pub(super) fn execute(
                 archivefs_core::Config::load_default().map_err(|error| error.to_string())?;
             let trusted =
                 archivefs_core::safe_read::TrustedRoots::from_paths(config.source_folders.clone());
+            let mut gate = super::duplicates_known::PlayGate::now();
             let mut send = |progress| {
-                let _ = answers.send(Event::Progress { id, progress });
+                gate.pass(progress, &cancel, |progress| {
+                    let _ = answers.send(Event::Progress { id, progress });
+                });
             };
             let mut reporter = archivefs_core::job_progress::ProgressReporter::new(&mut send);
             // Configured game folders say what may be read, never which copy is

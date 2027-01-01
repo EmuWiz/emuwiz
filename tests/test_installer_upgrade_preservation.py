@@ -118,7 +118,11 @@ class UpgradePreservationTests(unittest.TestCase):
         self.assertEqual((self.bin / "emuwiz").read_bytes(), OLD_GUI)
         self.assertEqual((self.directory / "manifest").read_bytes(), self.old_manifest)
 
-    def kept(self, slot, data):
+    def kept(self, slot, data=None):
+        return self.previous / {"bin-emuwiz-cli": "emuwiz-cli", "bin-emuwiz": "emuwiz"}[slot]
+
+    def older_kept(self, slot, data):
+        """Where installers up to dev.10.8-r13 kept a copy."""
         return self.previous / f"{slot}.{sha(data)}"
 
     def restore_command(self, stderr):
@@ -144,12 +148,12 @@ class UpgradePreservationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.bin / "emuwiz-cli").read_bytes(), NEW_CLI)
         self.assertEqual(self.kept("bin-emuwiz-cli", OLD_CLI).read_bytes(), OLD_CLI)
-        # The unchanged GUI needs no copy.
-        self.assertEqual(sorted(p.name for p in self.previous.iterdir()),
-                         [self.kept("bin-emuwiz-cli", OLD_CLI).name])
+        # The unchanged GUI is kept too: what is kept is one whole version.
+        self.assertEqual(sorted(p.name for p in self.previous.iterdir()), ["emuwiz", "emuwiz-cli", "version.txt"])
+        self.assertEqual(self.kept("bin-emuwiz").read_bytes(), OLD_GUI)
         self.assertFalse(self.journal.exists())
-        self.assertIn(str(self.kept("bin-emuwiz-cli", OLD_CLI)), result.stdout)
-        self.assertIn(f"Kept versions in {self.previous}: 1 file(s), about 1 MiB in total.", result.stdout)
+        self.assertIn(f"Kept the previous version (version not recorded) in {self.previous}.", result.stdout)
+        self.assertNotIn("Older copies", result.stdout)
         self.assertIn(f"bin-emuwiz-cli file {sha(NEW_CLI)}", (self.directory / "manifest").read_text())
         self.assertEqual(oct(self.previous.stat().st_mode & 0o777), "0o700")
 
@@ -159,16 +163,93 @@ class UpgradePreservationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(self.previous.exists())
 
-    def test_later_upgrades_never_delete_older_kept_versions(self):
+    def test_repeated_upgrades_keep_exactly_one_previous_version(self):
+        def cli(n):
+            return f"#!/bin/sh\necho 'emuwiz-cli dev.{n} (commit abcdef{n}{n})'\n".encode()
+
+        def gui(n):
+            return b"#!/bin/sh\n" + b"#" * (1000 * n) + b"\n"
+
+        self.release(cli(1), gui(1))
+        self.assertEqual(self.run_install().returncode, 0)
+        for n in (2, 3, 4, 5):
+            self.release(cli(n), gui(n))
+            result = self.run_install()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"Kept the previous version (dev.{n - 1}, commit abcdef{n - 1}{n - 1})", result.stdout)
+            self.assertEqual(sorted(p.name for p in self.previous.iterdir()), ["emuwiz", "emuwiz-cli", "version.txt"])
+            self.assertEqual(self.kept("bin-emuwiz-cli").read_bytes(), cli(n - 1))
+            self.assertEqual(self.kept("bin-emuwiz").read_bytes(), gui(n - 1))
+            self.assertEqual((self.previous / "version.txt").read_text().splitlines()[2:],
+                             [f"version dev.{n - 1}", f"commit abcdef{n - 1}{n - 1}",
+                              f"sha256 {sha(cli(n - 1))} emuwiz-cli", f"sha256 {sha(gui(n - 1))} emuwiz"])
+        # Installing the same version again does not touch what is kept.
+        before = {p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.previous.iterdir()}
+        self.assertEqual(self.run_install().returncode, 0)
+        self.assertEqual({p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in self.previous.iterdir()}, before)
+
+    def test_copies_kept_by_older_installers_are_left_alone(self):
+        self.installed_old()
+        self.previous.mkdir(mode=0o700)
+        older = {self.older_kept("bin-emuwiz-cli", b"ancient"): b"ancient",
+                 self.older_kept("bin-emuwiz", OLD_GUI): OLD_GUI, self.previous / "notes": b"the user's own"}
+        for path, data in older.items():
+            path.write_bytes(data)
+        self.release(NEW_CLI, NEW_GUI)
+        for action in ((), ("--uninstall",)):
+            result = self.run_install(*action)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"Older copies kept by earlier installers in {self.previous}: 2 file(s)", result.stdout)
+            for path, data in older.items():
+                self.assertEqual(path.read_bytes(), data)
+
+    def test_interrupted_while_keeping_leaves_the_version_kept_before(self):
         self.installed_old()
         self.release(NEW_CLI, NEW_GUI)
         self.assertEqual(self.run_install().returncode, 0)
+        before = {p.name: p.read_bytes() for p in self.previous.iterdir()}
         third = b"#!/bin/sh\necho third\n"
-        self.release(third, NEW_GUI)
+        self.release(third, third)
+        self.hook("            # PREVIOUS-COMPLETE: only now is the version kept before replaced.", "            " + KILL_GROUP)
+        self.assertEqual(self.run_install(new_session=True).returncode, -9)
+        self.unhook()
+        after = {p.name: p.read_bytes() for p in self.previous.iterdir()}
+        self.assertEqual({k: v for k, v in after.items() if not k.startswith(".")}, before)
+        self.assertEqual(sorted(k for k in after if k.startswith(".")),
+                         [".emuwiz-cli.new", ".emuwiz.new", ".version.txt.new"])
+        self.assertEqual((self.bin / "emuwiz-cli").read_bytes(), NEW_CLI)
+        result = self.run_install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sorted(p.name for p in self.previous.iterdir()), ["emuwiz", "emuwiz-cli", "version.txt"])
+        self.assertEqual(self.kept("bin-emuwiz-cli").read_bytes(), NEW_CLI)
+        self.assertEqual(self.kept("bin-emuwiz").read_bytes(), NEW_GUI)
+
+    def test_an_older_installer_can_find_the_copy_until_the_upgrade_is_settled(self):
+        self.installed_old()
+        self.release(NEW_CLI, NEW_GUI)
+        self.interrupt_publication()
+        for slot, data in (("bin-emuwiz-cli", OLD_CLI), ("bin-emuwiz", OLD_GUI)):
+            self.assertEqual(self.older_kept(slot, data).read_bytes(), data)
+            self.assertTrue(self.older_kept(slot, data).samefile(self.kept(slot)))
+        shutil.copyfile(self.kept("bin-emuwiz-cli"), self.bin / "emuwiz-cli")
+        # An older installer's own copy of the GUI has the same name but is another file: it stays.
+        self.older_kept("bin-emuwiz", OLD_GUI).unlink()
+        self.older_kept("bin-emuwiz", OLD_GUI).write_bytes(OLD_GUI)
         self.assertEqual(self.run_install().returncode, 0)
-        self.assertEqual(self.kept("bin-emuwiz-cli", OLD_CLI).read_bytes(), OLD_CLI)
-        self.assertEqual(self.kept("bin-emuwiz-cli", NEW_CLI).read_bytes(), NEW_CLI)
-        self.assertEqual(self.kept("bin-emuwiz", OLD_GUI).read_bytes(), OLD_GUI)
+        self.assertEqual(sorted(p.name for p in self.previous.iterdir()),
+                         sorted([self.older_kept("bin-emuwiz", OLD_GUI).name, "emuwiz", "emuwiz-cli", "version.txt"]))
+
+    def test_upgrade_interrupted_under_an_older_installer_is_restorable(self):
+        self.installed_old()
+        self.release(NEW_CLI, NEW_GUI)
+        self.interrupt_publication()
+        self.kept("bin-emuwiz-cli").unlink()  # such an installer knows only the checksum name
+        result = self.run_install()
+        self.assertEqual(result.returncode, 1)
+        subprocess.run(["sh", "-c", self.restore_command(result.stderr)], check=True)
+        self.assertEqual((self.bin / "emuwiz-cli").read_bytes(), OLD_CLI)
+        self.assertEqual(self.run_install().returncode, 0)
+        self.assertEqual((self.bin / "emuwiz-cli").read_bytes(), NEW_CLI)
 
     def test_uninstall_leaves_kept_versions_and_says_so(self):
         self.installed_old()
@@ -178,7 +259,7 @@ class UpgradePreservationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.bin / "emuwiz-cli").exists())
         self.assertEqual(self.kept("bin-emuwiz-cli", OLD_CLI).read_bytes(), OLD_CLI)
-        self.assertIn(f"Kept versions in {self.previous}: 2 file(s), about 1 MiB in total.", result.stdout)
+        self.assertIn(f"The previous version kept by the last upgrade remains in {self.previous};", result.stdout)
 
     # -- release integrity ----------------------------------------------------
 
@@ -431,7 +512,7 @@ class UpgradePreservationTests(unittest.TestCase):
     def test_interrupted_after_preserving_resolves_by_itself(self):
         self.installed_old()
         self.release(NEW_CLI, NEW_GUI)
-        self.hook('manifest_records_tmp=$(mktemp -- "/proc/self/fd/8/.manifest-records.XXXXXX")',
+        self.hook('manifest_records_tmp="/proc/self/fd/8/$staging_records_name"',
                   "kill -KILL $$")
         self.assertEqual(self.run_install(new_session=True).returncode, -9)
         self.unhook()
@@ -447,6 +528,7 @@ class UpgradePreservationTests(unittest.TestCase):
         self.release(NEW_CLI, NEW_GUI)
         self.interrupt_publication()
         self.kept("bin-emuwiz-cli", OLD_CLI).unlink()
+        self.older_kept("bin-emuwiz-cli", OLD_CLI).unlink()
         result = self.run_install()
         self.assertEqual(result.returncode, 1)
         self.assertIn("missing or changed, so it cannot be restored from here", result.stderr)
@@ -521,7 +603,7 @@ class UpgradePreservationTests(unittest.TestCase):
     def test_missing_journal_line_blocks_the_change(self):
         self.installed_old()
         self.release(NEW_CLI, NEW_GUI)
-        self.hook('manifest_records_tmp=$(mktemp -- "/proc/self/fd/8/.manifest-records.XXXXXX")',
+        self.hook('manifest_records_tmp="/proc/self/fd/8/$staging_records_name"',
                   f": > {self.journal}")
         result = self.run_install()
         self.assertEqual(result.returncode, 1)
@@ -580,16 +662,24 @@ class UpgradePreservationTests(unittest.TestCase):
         self.assertIn("no installed file was changed", result.stderr)
         self.assert_old_install_intact()
 
-    def test_unexpected_file_at_the_preserved_name_refuses(self):
-        self.installed_old()
-        self.release(NEW_CLI, NEW_GUI)
-        self.previous.mkdir(mode=0o700)
-        self.kept("bin-emuwiz-cli", OLD_CLI).write_bytes(b"someone else's file")
-        result = self.run_install()
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("is not the installed version", result.stderr)
-        self.assertEqual(self.kept("bin-emuwiz-cli", OLD_CLI).read_bytes(), b"someone else's file")
-        self.assert_old_install_intact()
+    def test_something_else_at_a_kept_name_refuses(self):
+        target = self.root / "target-file"
+        target.write_bytes(b"target")
+        for name in ("emuwiz-cli", "emuwiz", "version.txt"):
+            for kind in ("symlink", "directory"):
+                with self.subTest(name=name, kind=kind):
+                    self.setUp()
+                    self.installed_old()
+                    self.release(NEW_CLI, NEW_GUI)
+                    self.previous.mkdir(mode=0o700)
+                    path = self.previous / name
+                    path.symlink_to(target) if kind == "symlink" else path.mkdir()
+                    result = self.run_install()
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn(f"{path} is not a file; move it away", result.stderr)
+                    self.assertEqual(os.listdir(self.previous), [name])
+                    self.assertEqual(target.read_bytes(), b"target")
+                    self.assert_old_install_intact()
 
     def test_shared_preserved_directory_refuses(self):
         self.installed_old()
@@ -604,7 +694,7 @@ class UpgradePreservationTests(unittest.TestCase):
     def test_preserved_copy_removed_before_publication_blocks_the_change(self):
         self.installed_old()
         self.release(NEW_CLI, NEW_GUI)
-        self.hook('manifest_records_tmp=$(mktemp -- "/proc/self/fd/8/.manifest-records.XXXXXX")',
+        self.hook('manifest_records_tmp="/proc/self/fd/8/$staging_records_name"',
                   f"rm -f -- {self.kept('bin-emuwiz-cli', OLD_CLI)}")
         result = self.run_install()
         self.assertEqual(result.returncode, 1)

@@ -696,7 +696,13 @@ impl super::App {
     /// Called every frame: starts the session's one run once the library and
     /// preferences are ready, and reports it when it ends.
     pub(super) fn poll_dat_auto_update(&mut self, context: &eframe::egui::Context) -> bool {
-        if !self.dat_auto_update.started && self.loaded && self.preferences_restored {
+        // Not while somebody is playing: the downloads and the reading of
+        // the lists wait for the game to end, then start by themselves.
+        if !self.dat_auto_update.started
+            && self.loaded
+            && self.preferences_restored
+            && (cfg!(test) || self.auto_identify.free_of_games())
+        {
             self.dat_auto_update.started = true;
             // Tests never reach the network or the person's catalogues.
             if !cfg!(test) {

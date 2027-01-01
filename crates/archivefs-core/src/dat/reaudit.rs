@@ -1465,6 +1465,12 @@ pub fn relink_saved_results(
         }
         Err(error) => log::warn!("results were not carried over by their entries: {error}"),
     }
+    match keep_results_of_updated_lists(&mut database, configured, &installed) {
+        Ok(kept) => report.relinked += kept.relinked,
+        Err(error) => {
+            log::warn!("results of updated lists were not kept by their entries: {error}")
+        }
+    }
     Ok(report)
 }
 
@@ -1505,8 +1511,6 @@ fn relink_by_matched_entry(
     for ((ecosystem, name), results) in by_list {
         let lower = name.to_ascii_lowercase();
         // Only lists whose name or file says they are this list are read.
-        // Per (size, algorithm, value): every (game, file) the list gives it.
-        type Dumps = HashMap<(u64, String, String), BTreeSet<(String, String)>>;
         let mut same: Vec<(&crate::database::InstalledList, Dumps)> = Vec::new();
         for list in installed {
             let Some(row) = configured.get(&list.source_id) else {
@@ -1534,25 +1538,7 @@ fn relink_by_matched_entry(
             {
                 continue;
             }
-            let mut entries: Dumps = HashMap::new();
-            for game in &parsed.games {
-                for rom in &game.roms {
-                    let Some(size) = rom.size_bytes else { continue };
-                    for (algorithm, value) in [
-                        ("sha1", &rom.sha1),
-                        ("md5", &rom.md5),
-                        ("crc32", &rom.crc32),
-                        ("sha256", &rom.sha256),
-                    ] {
-                        if let Some(value) = value {
-                            entries
-                                .entry((size, algorithm.into(), value.to_ascii_lowercase()))
-                                .or_default()
-                                .insert((game.name.clone(), rom.name.clone()));
-                        }
-                    }
-                }
-            }
+            let entries = dumps_of(&parsed);
             same.push((list, entries));
         }
         // Exactly one newer form of the list, or none is chosen.
@@ -1560,18 +1546,7 @@ fn relink_by_matched_entry(
             continue;
         };
         for result in results {
-            let entry = &result.entry;
-            let key = (
-                entry.size,
-                algorithm_key(&entry.algorithm),
-                entry.value.clone(),
-            );
-            // The newer list must still give this dump exactly the entry the
-            // result matched, and no other: a second game with the same dump
-            // would make a new check say "several matches", never one.
-            let only = entries.get(&key).is_some_and(|named| {
-                named.len() == 1 && named.contains(&(entry.game.clone(), entry.rom.clone()))
-            });
+            let only = still_the_only_entry(entries, result);
             if only {
                 moves.push((result.id, result.archive_id, list));
             }
@@ -1585,6 +1560,109 @@ fn relink_by_matched_entry(
         report.relinked,
         gone.len(),
         report.already_there
+    );
+    Ok(report)
+}
+
+/// Per (size, algorithm, value): every (game, file) a list gives it.
+type Dumps = HashMap<(u64, String, String), BTreeSet<(String, String)>>;
+
+fn dumps_of(parsed: &super::model::ParsedDat) -> Dumps {
+    let mut entries: Dumps = HashMap::new();
+    for game in &parsed.games {
+        for rom in &game.roms {
+            let Some(size) = rom.size_bytes else { continue };
+            for (algorithm, value) in [
+                ("sha1", &rom.sha1),
+                ("md5", &rom.md5),
+                ("crc32", &rom.crc32),
+                ("sha256", &rom.sha256),
+            ] {
+                if let Some(value) = value {
+                    entries
+                        .entry((size, algorithm.into(), value.to_ascii_lowercase()))
+                        .or_default()
+                        .insert((game.name.clone(), rom.name.clone()));
+                }
+            }
+        }
+    }
+    entries
+}
+
+/// Whether `entries` still gives the dump of `entry` exactly the entry the
+/// result matched, and no other: a second game with the same dump would make
+/// a new check say "several matches", never one.
+fn still_the_only_entry(entries: &Dumps, result: &crate::database::GoneResult) -> bool {
+    let entry = &result.entry;
+    let key = (
+        entry.size,
+        algorithm_key(&entry.algorithm),
+        entry.value.clone(),
+    );
+    entries.get(&key).is_some_and(|named| {
+        named.len() == 1 && named.contains(&(entry.game.clone(), entry.rom.clone()))
+    })
+}
+
+/// A list that kept its id and got new content (a managed list updated in
+/// place): a verified result is kept, with no game read, when the very entry
+/// it matched is in the new content unchanged. It then names the new digest.
+/// Every other result of the list stays as it was and is checked again;
+/// nothing is promoted.
+fn keep_results_of_updated_lists(
+    database: &mut Database,
+    configured: &HashMap<String, ConfiguredCatalogue>,
+    installed: &[crate::database::InstalledList],
+) -> Result<crate::database::RelinkReport, String> {
+    let outdated = database
+        .verified_results_of_updated_lists(installed, &|id| {
+            configured.get(id).and_then(|list| list.revision.clone())
+        })
+        .map_err(|e| e.to_string())?;
+    if outdated.is_empty() {
+        return Ok(Default::default());
+    }
+    let mut by_list: BTreeMap<&str, Vec<&crate::database::GoneResult>> = BTreeMap::new();
+    for result in &outdated {
+        by_list
+            .entry(result.old_id.as_str())
+            .or_default()
+            .push(result);
+    }
+    let mut keeps: Vec<(i64, &crate::database::InstalledList, Option<String>)> = Vec::new();
+    for (id, results) in by_list {
+        let Some(list) = installed.iter().find(|list| list.source_id == id) else {
+            continue;
+        };
+        let Ok(parsed) =
+            super::parsers::parse_dat_file(&list.path, super::limits::DatLimits::default())
+        else {
+            continue;
+        };
+        let parsed = parsed.dat;
+        let its_ecosystem = serde_json::to_value(parsed.source.ecosystem)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string));
+        let entries = dumps_of(&parsed);
+        let revision = configured.get(id).and_then(|list| list.revision.clone());
+        for result in results {
+            // Still the same list: its own name and kind, as the result saw it.
+            if parsed.source.name.as_deref() == Some(result.list.as_str())
+                && its_ecosystem.as_deref() == Some(result.ecosystem.as_str())
+                && still_the_only_entry(&entries, result)
+            {
+                keeps.push((result.id, list, revision.clone()));
+            }
+        }
+    }
+    let report = database
+        .keep_results_in_updated_lists(&keeps)
+        .map_err(|e| e.to_string())?;
+    log::info!(
+        "saved results kept by their unchanged entries in a list updated in place: {} of {}",
+        report.relinked,
+        outdated.len()
     );
     Ok(report)
 }

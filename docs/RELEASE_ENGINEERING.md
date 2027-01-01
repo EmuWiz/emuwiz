@@ -164,25 +164,30 @@ damaged or modified packages; it is not a signature check, because
 extracting it.
 
 **Previous version.** Owned binaries are updated in place, which is not
-atomic. Before the first publication of a run, every owned binary whose bytes
-will change is copied to
-`$XDG_DATA_HOME/emuwiz-installer/previous/<slot>.<old sha256>` (fresh name,
-fsync, re-hash, no-replace link) and journalled in
+atomic. Before the first publication of a run that changes one, the installed
+version is copied to `$XDG_DATA_HOME/emuwiz-installer/previous` as
+`emuwiz-cli`, `emuwiz` and `version.txt` (version, commit, checksums). All
+three are staged under fixed names, fsynced and re-hashed before any is renamed
+into place, replacing the version kept by the upgrade before. One previous
+version is kept, so upgrades no longer add up. The change is then journalled in
 `emuwiz-installer/upgrade-pending` (fsynced). The in-place write is refused
 unless that copy and journal line exist. The journal is removed only after the
 new ownership manifest is written and the new binaries and manifest are
-fsynced. `--uninstall` refuses, removing nothing, while a journal is pending. Kept copies are never deleted by the
-installer, including by `--uninstall`; remove them yourself once the new
-version works. Each successful upgrade, and `--uninstall`, prints the kept
-directory, how many files it holds and roughly how much disk they use.
-Automatic deletion stays disabled by owner decision. Explicitly confirmed
-retirement of obsolete kept versions is recorded as a possible later
-enhancement; there is no pruning or retention subsystem today.
+fsynced. `--uninstall` refuses, removing nothing, while a journal is pending,
+and otherwise leaves the previous version in place.
+
+Installers up to dev.10.8-r13 kept every version as
+`previous/<slot>.<old sha256>`. Those copies still serve to recover an upgrade
+such an installer started. They are never removed; each upgrade and
+`--uninstall` says how many there are and roughly how much disk they use. While
+an upgrade is unfinished, the new copies carry those names too (hard links,
+dropped once it is settled), so an older installer can also recover it.
 
 The upgrade refuses with nothing installed when the copy cannot be made
-safely: less free space than the copy plus 16 MiB (or than a larger new binary
-needs), a filesystem without working `fsync`, an unexpected file at the kept
-name, or a `previous` directory that is a symlink or writable by others.
+safely: less free space than the copies plus 16 MiB (or than larger new
+binaries need), a filesystem without working `fsync`, something other than a
+file at a kept name, or a `previous` directory that is a symlink or writable by
+others.
 
 **Interrupted upgrade.** The next run checks the journal before anything else.
 A destination back at the previous digest, or holding the new digest that the
@@ -192,7 +197,7 @@ manifest record, stops the run (exit 1, nothing changed) with the exact
 restore steps, for example:
 
 ```
-cp -- '/home/me/.local/share/emuwiz-installer/previous/bin-emuwiz.<sha256>' '/home/me/.local/bin/emuwiz'
+cp -- '/home/me/.local/share/emuwiz-installer/previous/emuwiz' '/home/me/.local/bin/emuwiz'
 sha256sum -- '/home/me/.local/bin/emuwiz'    # must print <sha256>
 ```
 
