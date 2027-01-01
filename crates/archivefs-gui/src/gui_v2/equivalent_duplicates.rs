@@ -7,7 +7,7 @@ use super::{
     backend::{Command, DuplicateRepairRecord},
 };
 use crate::ui::theme;
-use archivefs_core::optical_fingerprint::OpticalExclusionKind;
+use archivefs_core::optical_fingerprint::{OpticalExclusionKind, OpticalRepresentation};
 use archivefs_core::repair::{
     N64EquivalentGroup, N64EquivalentScanReport, OpticalEquivalentGroup,
     OpticalEquivalentScanReport, OpticalExcludedCandidate, apply_n64_equivalent_group,
@@ -77,6 +77,9 @@ pub(super) struct GroupView {
     pub quarantine: Vec<String>,
     pub saves_bytes: u64,
     pub detail: Vec<String>,
+    /// Nothing proves the copy that stays better than the other, so it is
+    /// not called recommended and the person may keep the other instead.
+    pub either: bool,
 }
 
 fn name(path: &Path) -> String {
@@ -95,31 +98,53 @@ fn stem(path: &Path) -> String {
 
 pub(super) fn optical_view(group: &OpticalEquivalentGroup) -> GroupView {
     let chd_bytes: u64 = group.chd.files.iter().map(|f| f.size_bytes).sum();
-    let cue_bytes: u64 = group.cue_bin.files.iter().map(|f| f.size_bytes).sum();
+    let other_bytes: u64 = group.cue_bin.files.iter().map(|f| f.size_bytes).sum();
+    // "cue_bin" is the copy proposed to set aside; it may be a second CHD.
+    let two_chds = group.cue_bin.kind == OpticalRepresentation::Chd;
+    // Two CHDs often have the same name in different folders.
+    let shown = |path: &Path| {
+        if two_chds {
+            path.display().to_string()
+        } else {
+            name(path)
+        }
+    };
+    let kept = shown(&group.preferred);
     GroupView {
         title: stem(&group.preferred),
         identity: group.canonical_sha256.clone(),
-        preference_reason: "The existing disc review prefers CHD after proving it matches the CUE/BIN contents.",
-        keep: vec![format!("{} (recommended)", name(&group.preferred))],
+        preference_reason: if two_chds {
+            "Both are CHD files of the same disc and neither is better. Choose the one you want to keep."
+        } else {
+            "The existing disc review prefers CHD after proving it matches the CUE/BIN contents."
+        },
+        keep: vec![if two_chds {
+            kept
+        } else {
+            format!("{kept} (recommended)")
+        }],
         quarantine: group
             .quarantine_candidates
             .iter()
-            .map(|p| name(p))
+            .map(|p| shown(p))
             .collect(),
         saves_bytes: group.projected_savings,
         detail: vec![
             format!(
-                "CUE/BIN set: {} file(s), {}",
+                "{}: {} file(s), {}",
+                if two_chds { "Other CHD" } else { "CUE/BIN set" },
                 group.cue_bin.files.len(),
-                bytes(cue_bytes)
+                bytes(other_bytes)
             ),
             format!(
-                "CHD: {} file(s), {}",
+                "{}: {} file(s), {}",
+                if two_chds { "CHD that stays" } else { "CHD" },
                 group.chd.files.len(),
                 bytes(chd_bytes)
             ),
             format!("Matching disc fingerprint: {}", group.canonical_sha256),
         ],
+        either: two_chds,
     }
 }
 
@@ -151,6 +176,7 @@ pub(super) fn n64_view(group: &N64EquivalentGroup) -> GroupView {
                 group.canonical_sha256
             )])
             .collect(),
+        either: false,
     }
 }
 
@@ -174,6 +200,7 @@ enum GroupAction {
     Preview,
     Confirm,
     Cancel,
+    KeepOther,
 }
 
 /// Rendering emits an intent only on a click; the existing controller handles it.
@@ -181,17 +208,20 @@ fn show_group(ui: &mut egui::Ui, view: &GroupView, selected: bool) -> Option<Gro
     let mut action = None;
     egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.label(RichText::new(&view.title).strong());
-                    ui.label("Verified matching contents. Review the preferred copy before any move; nothing is deleted automatically.");
-                    for line in &view.keep { ui.colored_label(theme::success(ui), format!("Preferred copy: {line}")); }
+                    ui.label("Verified matching contents. Review which copy stays before any move; nothing is deleted automatically.");
+                    for line in &view.keep { ui.colored_label(theme::success(ui), format!("{}: {line}", if view.either { "Copy that stays" } else { "Preferred copy" })); }
                     ui.label(view.preference_reason);
                     ui.label(format!("Other copies: {}", view.quarantine.iter().take(super::library_reconciliation::PAGE_SIZE).cloned().collect::<Vec<_>>().join(", ")));
+                    if view.either && ui.button("Keep the other one instead").clicked() {
+                        action = Some(GroupAction::KeepOther);
+                    }
                     ui.collapsing("Details", |ui| {
                         for line in view.detail.iter().take(super::library_reconciliation::PAGE_SIZE) {
                             ui.small(line);
                         }
                     });
                     if selected {
-                        ui.label("Preview reads only. Apply moves the reviewed redundant files into recoverable quarantine; the preferred copy stays unchanged. History offers Undo afterwards when its record proves it is safe.");
+                        ui.label("Preview reads only. Apply moves the reviewed redundant files into recoverable quarantine; the copy that stays is not changed. History offers Undo afterwards when its record proves it is safe.");
                         for line in &view.keep {
                             ui.colored_label(theme::success(ui), format!("Keep: {line}"));
                         }
@@ -575,6 +605,7 @@ impl App {
                     }
                     Some(GroupAction::Confirm) => self.equiv.confirm = true,
                     Some(GroupAction::Cancel) => self.equiv.selected = None,
+                    Some(GroupAction::KeepOther) => self.keep_the_other_disc(index),
                     None => {}
                 },
             );
@@ -584,6 +615,21 @@ impl App {
                 "Showing the first {} groups; totals include all groups.",
                 super::library_reconciliation::PAGE_SIZE
             ));
+        }
+    }
+
+    /// The same two CHDs with the other one kept. What was being confirmed
+    /// named the first choice, so it is asked again.
+    fn keep_the_other_disc(&mut self, index: usize) {
+        if self.equiv.job.is_some() {
+            return;
+        }
+        self.equiv.confirm = false;
+        if let Some(group) =
+            (self.equiv.optical.as_mut()).and_then(|report| report.groups.get_mut(index))
+            && let Some(other) = group.keeping_the_other_chd()
+        {
+            *group = other;
         }
     }
 
@@ -820,7 +866,6 @@ mod tests {
 
     #[test]
     fn discs_that_took_no_part_are_sorted_into_plain_groups_and_all_listed() {
-        use egui_kittest::{Harness, kittest::Queryable};
         let disc = |name: String, kind, why: &str| OpticalExcludedCandidate {
             path: PathBuf::from("/games").join(name),
             reason: "developer wording".into(),
@@ -841,39 +886,86 @@ mod tests {
             OpticalExclusionKind::NotAChdFile,
             "The file does not begin like a CHD.",
         ));
-        let mut harness = Harness::builder()
-            .with_size(egui::vec2(700.0, 500.0))
-            .build_ui(move |ui| discs_left_out(ui, &discs));
-        harness.run();
-        assert!(
-            harness
-                .query_by_label_contains("Could not be read")
-                .is_none()
-        );
-        harness.get_by_label("Not a CHD file (1)").click();
-        harness.run();
-        harness.get_by_label("Download.chd");
-        harness.get_by_label("The file does not begin like a CHD.");
-        harness.get_by_label("Not a CHD file (1)").click();
-        harness
-            .get_by_label("Not supported for comparison yet (150)")
-            .click();
-        harness.run();
-        harness.get_by_label_contains("Nothing is wrong with these discs.");
-        harness.get_by_label("Disc 000.chd");
-        // Scrolled to the end, the last of them is there.
-        harness.get_by_label("Disc 000.chd").hover();
-        for _ in 0..40 {
-            harness.event(egui::Event::MouseWheel {
-                unit: egui::MouseWheelUnit::Point,
-                delta: egui::vec2(0.0, -400.0),
+        let ctx = egui::Context::default();
+        let mut time = 0.0;
+        // What is on the page, and where, after `events`.
+        let mut page = |events: Vec<egui::Event>| {
+            fn collect(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+                match shape {
+                    egui::Shape::Text(t) => out.push((t.galley.text().into(), t.pos)),
+                    egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| collect(s, out)),
+                    _ => {}
+                }
+            }
+            let mut events = Some(events);
+            let mut seen = Vec::new();
+            for _ in 0..20 {
+                time += 0.1;
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(700.0, 500.0),
+                    )),
+                    time: Some(time),
+                    events: events.take().unwrap_or_default(),
+                    ..Default::default()
+                };
+                let output = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| discs_left_out(ui, &discs));
+                });
+                seen.clear();
+                for shape in &output.shapes {
+                    collect(&shape.shape, &mut seen);
+                }
+            }
+            seen
+        };
+        let at = |seen: &[(String, egui::Pos2)], text: &str| {
+            let found = seen.iter().find(|(one, _)| one == text);
+            found
+                .unwrap_or_else(|| panic!("{text} is not in {seen:?}"))
+                .1
+                + egui::vec2(4.0, 4.0)
+        };
+        let click = |pos| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
                 modifiers: egui::Modifiers::NONE,
-                phase: egui::TouchPhase::Move,
-            });
-            harness.run();
+            };
+            vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+        };
+        let closed = page(Vec::new());
+        assert!(!closed.iter().any(|(t, _)| t.contains("Could not be read")));
+        assert!(!closed.iter().any(|(t, _)| t == "Download.chd"));
+        let chd = at(&closed, "Not a CHD file (1)");
+        let open = page(click(chd));
+        at(&open, "Download.chd");
+        at(&open, "The file does not begin like a CHD.");
+        page(click(chd));
+        let long = at(&closed, "Not supported for comparison yet (150)");
+        let open = page(click(long));
+        assert!(
+            open.iter()
+                .any(|(t, _)| t.starts_with("Nothing is wrong with these discs."))
+        );
+        let first = at(&open, "Disc 000.chd");
+        // Scrolled to the end, the last of them is there.
+        let mut end = Vec::new();
+        for _ in 0..40 {
+            end = page(vec![
+                egui::Event::PointerMoved(first),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -400.0),
+                    modifiers: egui::Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                },
+            ]);
         }
-        harness.get_by_label("Disc 149.chd");
-        assert!(harness.query_by_label_contains("developer").is_none());
+        at(&end, "Disc 149.chd");
+        assert!(!end.iter().any(|(t, _)| t.contains("developer")));
     }
 
     #[test]
@@ -1076,6 +1168,29 @@ mod tests {
     }
 
     #[test]
+    fn two_chds_of_one_disc_recommend_neither_and_either_can_stay() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("cdtv");
+        for folder in ["a", "b"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+            let disc = chd_for(&[raw_sector(0x11), raw_sector(0x11)]);
+            fs::write(root.join(folder).join("Disc.chd"), disc).unwrap();
+        }
+        let report = scan_optical(&root);
+        assert_eq!(report.groups.len(), 1);
+        let first = optical_view(&report.groups[0]);
+        let other = optical_view(&report.groups[0].keeping_the_other_chd().unwrap());
+        for view in [&first, &other] {
+            assert!(view.either);
+            let words = format!("{view:?}");
+            assert!(!words.contains("recommended") && !words.contains("CUE/BIN"));
+        }
+        assert_eq!(first.keep, other.quarantine);
+        assert_eq!(first.quarantine, other.keep);
+        assert_ne!(first.keep, first.quarantine, "the folders tell them apart");
+    }
+
+    #[test]
     fn stale_optical_group_moves_nothing() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("psx");
@@ -1149,6 +1264,7 @@ mod organisation_usability {
             quarantine: vec!["Game.v64".into()],
             saves_bytes: 1234,
             detail: vec!["fingerprint evidence".into()],
+            either: false,
         }
     }
 
