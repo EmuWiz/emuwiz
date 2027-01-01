@@ -229,7 +229,9 @@ pub fn scan(collection: &Path, system_id: &str) -> ResultsScan {
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
     if !valid_id {
-        return ResultsScan::Unavailable("that system name is not one the research tools use".into());
+        return ResultsScan::Unavailable(
+            "that system name is not one the research tools use".into(),
+        );
     }
     match fs::metadata(collection) {
         Ok(m) if m.is_dir() => {}
@@ -371,7 +373,11 @@ mod tests {
     #[test]
     fn a_run_is_listed_with_its_game_model_findings_and_pictures() {
         let dir = tempfile::tempdir().unwrap();
-        make_run(dir.path(), "20261230T232710Z", &["First lead", "Second lead"]);
+        make_run(
+            dir.path(),
+            "20261230T232710Z",
+            &["First lead", "Second lead"],
+        );
         let ResultsScan::Runs(runs) = scan(dir.path(), "megadrive") else {
             panic!("unavailable");
         };
@@ -390,7 +396,11 @@ mod tests {
     #[test]
     fn only_the_persons_own_confirmation_makes_a_finding_confirmed() {
         let dir = tempfile::tempdir().unwrap();
-        make_run(dir.path(), "20261230T232710Z", &["First lead", "Second lead"]);
+        make_run(
+            dir.path(),
+            "20261230T232710Z",
+            &["First lead", "Second lead"],
+        );
         // The model's own words never confirm anything, even a title that says so.
         let f = run_folder(dir.path(), "20261230T232710Z");
         write(
@@ -401,7 +411,12 @@ mod tests {
         let ResultsScan::Runs(before) = scan(dir.path(), "megadrive") else {
             panic!()
         };
-        assert!(before[0].findings.iter().all(|f| f.trust == Trust::Experimental));
+        assert!(
+            before[0]
+                .findings
+                .iter()
+                .all(|f| f.trust == Trust::Experimental)
+        );
         write(
             &dir.path()
                 .join(format!("discoveries/verified/megadrive/{SHA}.json")),
@@ -440,7 +455,9 @@ mod tests {
         let long = "y".repeat(5000);
         write(
             &f.join("recipes.json"),
-            &format!(r#"[{{"title":"{long}","description":"{long}\u0007","status":"s","recipe":null}}]"#),
+            &format!(
+                r#"[{{"title":"{long}","description":"{long}\u0007","status":"s","recipe":null}}]"#
+            ),
         );
         let ResultsScan::Runs(runs) = scan(dir.path(), "megadrive") else {
             panic!()

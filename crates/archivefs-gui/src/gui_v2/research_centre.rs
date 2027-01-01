@@ -868,8 +868,19 @@ impl App {
 /// `20261230T232710Z` as `2026-12-30 23:27 UTC`; anything else is shown as it is.
 fn when_text(raw: &str) -> String {
     let b = raw.as_bytes();
-    if b.len() >= 13 && b[8] == b'T' && raw[..8].bytes().all(|c| c.is_ascii_digit()) && raw[9..13].bytes().all(|c| c.is_ascii_digit()) {
-        format!("{}-{}-{} {}:{} UTC", &raw[..4], &raw[4..6], &raw[6..8], &raw[9..11], &raw[11..13])
+    if b.len() >= 13
+        && b[8] == b'T'
+        && raw[..8].bytes().all(|c| c.is_ascii_digit())
+        && raw[9..13].bytes().all(|c| c.is_ascii_digit())
+    {
+        format!(
+            "{}-{}-{} {}:{} UTC",
+            &raw[..4],
+            &raw[4..6],
+            &raw[6..8],
+            &raw[9..11],
+            &raw[11..13]
+        )
     } else {
         raw.to_string()
     }
@@ -884,13 +895,17 @@ impl App {
     fn research_earlier_results(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         use archivefs_core::research_results::{ResultsScan, Trust};
         let system = self.rosetta.research.system.clone();
-        if (!self.rosetta.results_loaded || self.rosetta.results_for != system) && self.rosetta.busy == 0 {
+        if (!self.rosetta.results_loaded || self.rosetta.results_for != system)
+            && self.rosetta.busy == 0
+        {
             self.rosetta.results_loaded = true;
             let wanted = system.clone();
             self.rosetta.spawn(ctx, move |b| {
                 let scan = match b.collection_root() {
                     Some(root) => archivefs_core::research_results::scan(&root, &wanted),
-                    None => ResultsScan::Unavailable("the research folder could not be found".into()),
+                    None => {
+                        ResultsScan::Unavailable("the research folder could not be found".into())
+                    }
                 };
                 Ok(Reply::Results(wanted, scan))
             });
@@ -905,29 +920,54 @@ impl App {
             ),
             kit::SMALL,
         );
-        let scan = if self.rosetta.results_for == system { self.rosetta.results.clone() } else { None };
+        let scan = if self.rosetta.results_for == system {
+            self.rosetta.results.clone()
+        } else {
+            None
+        };
         let mut open: Option<std::path::PathBuf> = None;
         match scan {
             None => wrapped(ui, "Looking at the earlier results…", kit::BODY),
             Some(ResultsScan::Unavailable(why)) => {
                 kit::card_frame(ui, |ui| {
-                    wrapped(ui, format!("The earlier results cannot be looked at right now: {why}. This does not mean there are none."), kit::BODY);
+                    wrapped(
+                        ui,
+                        format!(
+                            "The earlier results cannot be looked at right now: {why}. This does not mean there are none."
+                        ),
+                        kit::BODY,
+                    );
                     if kit::secondary_button(ui, "Look again").clicked() {
                         self.rosetta.results_loaded = false;
                     }
                 });
             }
             Some(ResultsScan::Runs(runs)) if runs.is_empty() => {
-                wrapped(ui, format!("No earlier {} runs yet. Results appear here after a run finishes.", system_label(&system)), kit::BODY);
+                wrapped(
+                    ui,
+                    format!(
+                        "No earlier {} runs yet. Results appear here after a run finishes.",
+                        system_label(&system)
+                    ),
+                    kit::BODY,
+                );
             }
             Some(ResultsScan::Runs(runs)) => {
                 if runs.len() > SHOWN_RUNS {
-                    wrapped(ui, format!("Showing the newest {SHOWN_RUNS} of {} runs.", runs.len()), kit::SMALL);
+                    wrapped(
+                        ui,
+                        format!("Showing the newest {SHOWN_RUNS} of {} runs.", runs.len()),
+                        kit::SMALL,
+                    );
                 }
                 for run in runs.iter().take(SHOWN_RUNS) {
                     kit::card_frame(ui, |ui| {
                         ui.label(egui::RichText::new(&run.game).size(kit::H3).strong());
-                        let model = if run.model.is_empty() { "a model".to_string() } else { run.model.clone() };
+                        let model = if run.model.is_empty() {
+                            "a model".to_string()
+                        } else {
+                            run.model.clone()
+                        };
                         wrapped(
                             ui,
                             format!(
@@ -941,9 +981,17 @@ impl App {
                         for f in &run.findings {
                             ui.horizontal_wrapped(|ui| {
                                 match &f.trust {
-                                    Trust::Experimental => kit::status_chip(ui, "Experimental (not verified)", Chip::Attention),
+                                    Trust::Experimental => kit::status_chip(
+                                        ui,
+                                        "Experimental (not verified)",
+                                        Chip::Attention,
+                                    ),
                                     Trust::ConfirmedByYou(date) => {
-                                        let text = if date.is_empty() { "Confirmed by you".to_string() } else { format!("Confirmed by you, {date}") };
+                                        let text = if date.is_empty() {
+                                            "Confirmed by you".to_string()
+                                        } else {
+                                            format!("Confirmed by you, {date}")
+                                        };
                                         kit::status_chip(ui, &text, Chip::Good)
                                     }
                                 };
