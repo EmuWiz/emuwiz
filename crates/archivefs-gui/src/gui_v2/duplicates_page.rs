@@ -265,6 +265,45 @@ pub(super) fn front_end_lists(games: &BTreeSet<PathBuf>) -> FrontEndLists {
     FrontEndLists::read(home.as_deref(), games)
 }
 
+/// For the question before a move: the lists that still name files that go.
+pub(super) fn lists_left_behind(groups: &[ExactDuplicateGroup]) -> Vec<String> {
+    const SHOWN: usize = 3;
+    let mut lists: BTreeMap<&Path, usize> = BTreeMap::new();
+    for group in groups {
+        for member in &group.members {
+            if group.redundant_paths.contains(&member.path) {
+                for list in &member.named_in {
+                    *lists.entry(list).or_default() += 1;
+                }
+            }
+        }
+    }
+    if lists.is_empty() {
+        return Vec::new();
+    }
+    let mut lines: Vec<String> = lists
+        .iter()
+        .take(SHOWN)
+        .map(|(list, files)| {
+            format!(
+                "{} of these files are still named in the game list {}.",
+                count(*files as u64),
+                list.display()
+            )
+        })
+        .collect();
+    if lists.len() > SHOWN {
+        lines.push(format!(
+            "{} other game lists name some of them too.",
+            count((lists.len() - SHOWN) as u64)
+        ));
+    }
+    lines.push(LISTS_LEFT_ALONE.into());
+    lines
+}
+
+const LISTS_LEFT_ALONE: &str = "Another program wrote that list, and EmuWiz does not change it. The moved copies will show as missing there until that program refreshes its list, or until you put the files back.";
+
 /// Why this group may not move now because of a front end's list.
 pub(super) fn list_refusal(group: &ExactDuplicateGroup, lists: &FrontEndLists) -> Option<String> {
     let needed = match lists.needed(&paths_of(group)) {
@@ -309,6 +348,9 @@ pub(super) fn build_report(
     };
     let lists = front_end_lists(&report.groups.iter().flat_map(paths_of).collect());
     for (mut group, saves) in report.groups.into_iter().zip(saves) {
+        for member in &mut group.members {
+            member.named_in = lists.naming(&member.path);
+        }
         match lists.needed(&paths_of(&group)) {
             Ok(mut needed) => {
                 for member in &mut group.members {

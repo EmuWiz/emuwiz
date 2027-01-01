@@ -1501,3 +1501,37 @@ fn one_file_of_a_receipt_is_put_back_and_the_rest_stays_in_quarantine() {
     assert!(undone.record.transaction.is_fully_rolled_back());
     assert!(all[1].from.exists());
 }
+
+#[test]
+fn the_listed_copy_stays_over_a_better_name_and_lists_left_behind_are_said() {
+    let mut bench = Bench::new();
+    let (good, marked) = bench.pair("Alpha", b"cartridge");
+    let entry = |path: &Path| {
+        let name = path.file_name().unwrap().to_string_lossy();
+        format!("<game><path>./{name}</path></game>")
+    };
+    let folder = good.parent().unwrap().to_path_buf();
+    std::fs::write(
+        folder.join("gamelist.xml"),
+        format!("<gameList>{}{}</gameList>", entry(&good), entry(&marked)),
+    )
+    .unwrap();
+    // Both are listed: the name decides, and the question says what is left.
+    let group = bench.report().exact_groups.remove(0);
+    assert_eq!(group.recommendation.retained_path(), Some(good.as_path()));
+    let said = lists_left_behind(std::slice::from_ref(&group)).join(" ");
+    assert!(said.starts_with("1 of these files"), "{said}");
+    assert!(said.contains("gamelist.xml") && said.contains("show as missing"));
+    // Another list knows only the copy with the worse name.
+    std::fs::write(
+        folder.join("metadata.pegasus.txt"),
+        format!(
+            "game: Alpha\nfile: {}\n",
+            marked.file_name().unwrap().to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let group = bench.report().exact_groups.remove(0);
+    assert_eq!(group.recommendation.retained_path(), Some(marked.as_path()));
+    assert!(group.recommendation.reason().contains("better name"));
+}

@@ -116,6 +116,16 @@ impl FrontEndLists {
         }
     }
 
+    /// The lists that name this file: its entry fails once the file is moved.
+    #[must_use]
+    pub fn naming(&self, game: &Path) -> Vec<PathBuf> {
+        self.lists
+            .iter()
+            .filter(|(_, named)| named.contains_key(game))
+            .map(|(list, _)| list.clone())
+            .collect()
+    }
+
     /// The copies of one group that stay where they are because of a list.
     /// `Err` when a list that may name one of them could not be read.
     pub fn needed(&self, copies: &[PathBuf]) -> Result<HashMap<PathBuf, NeededByList>, String> {

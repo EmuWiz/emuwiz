@@ -320,6 +320,8 @@ pub struct ExactDuplicateMember {
     /// Why a front end's list needs exactly this file
     /// ([`super::front_end_lists`]). The caller fills it in.
     pub listed_in: Option<super::front_end_lists::NeededByList>,
+    /// Every list that names this file. The caller fills it in.
+    pub named_in: Vec<PathBuf>,
     /// The copies have different names, and these emulators are set up here
     /// whose saves EmuWiz cannot look through. The caller fills it in.
     pub saves_unchecked: Option<String>,
@@ -627,6 +629,20 @@ pub fn recommend_named_keeper(
     }
     if let Some(only) = sole(&unmarked) {
         votes.push((only, "the others are named as copies of it".into()));
+    }
+    // The copy a list needs is the only one that can stay, whatever the
+    // others are called: moving it is refused.
+    if let [only] = needed.as_slice()
+        && only.listed_in.is_some()
+    {
+        let all = votes.len();
+        votes.retain(|(member, _)| member.path == only.path);
+        if votes.len() < all {
+            votes.push((
+                only,
+                "another copy has the better name, but the list does not know it".into(),
+            ));
+        }
     }
     let Some((first, _)) = votes.first() else {
         return group.clone();
@@ -1370,6 +1386,7 @@ fn build_groups(
                     linked_from: dependencies.linked_from(path).cloned(),
                     own_saves: 0,
                     listed_in: None,
+                    named_in: Vec::new(),
                     saves_unchecked: None,
                 })
             })

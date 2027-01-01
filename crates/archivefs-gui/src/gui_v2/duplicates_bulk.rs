@@ -422,6 +422,8 @@ struct Review {
     lines: Vec<(bool, String)>,
     files: usize,
     bytes: u64,
+    /// The game lists that still name files that move.
+    lists: Vec<String>,
 }
 
 /// A receipt, and the files of it to put back when not all of them.
@@ -476,7 +478,9 @@ impl State {
                 bytes += group.size_bytes;
             }
         }
+        let lists = super::duplicates_page::lists_left_behind(&groups);
         self.review = (files > 0).then_some(Review {
+            lists,
             groups,
             matched,
             lines,
@@ -736,6 +740,9 @@ fn confirm(context: &egui::Context, review: &Review) -> Option<bool> {
                         });
                     }
                 });
+            for line in &review.lists {
+                ui.colored_label(theme::warning(ui), line);
+            }
             ui.label(NOTHING_DELETED);
             ui.label(super::duplicates_page::SAVES_CHECKED);
             ui.label("A group that no longer passes the check is left alone; the others still move. The quarantine is on the same disk, so no space is freed yet.");
