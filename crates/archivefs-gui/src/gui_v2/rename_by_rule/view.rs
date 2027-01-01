@@ -420,7 +420,8 @@ fn count_now(state: &RuleState, filter: RowFilter) -> usize {
                 RowFilter::Guessed => state.suggestions.any(&row.source),
                 RowFilter::Titles => state.title_ready(row),
                 RowFilter::Unchanged => unchanged(row),
-                RowFilter::KeepsName => keeps_name(row),
+                RowFilter::KeepsName => keeps_name(row) && !super::arcade_set(row),
+                RowFilter::ArcadeSet => super::arcade_set(row),
                 RowFilter::NoMatch | RowFilter::NotChecked => super::check_pill(state, row, filter),
                 RowFilter::SecondCopy => unchanged_rows
                     .as_ref()
@@ -508,6 +509,7 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
         for (filter, word) in [
             (RowFilter::Titles, "Title changes"),
             (RowFilter::KeepsName, "Keeps its name"),
+            (RowFilter::ArcadeSet, "File name fixed by the arcade set"),
             (RowFilter::NoMatch, "No catalogue match"),
             (RowFilter::NotChecked, "Awaiting first check"),
             (
@@ -736,8 +738,8 @@ fn rename_button(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: 
 
 /// Why Rename cannot be pressed, on its own line so it never overlaps the
 /// buttons beside it.
-fn rename_reason(ui: &mut egui::Ui, ready: usize, busy: bool) {
-    if let Some(why) = rename_blocked_reason(ready, busy) {
+fn rename_reason(ui: &mut egui::Ui, state: &RuleState, ready: usize, busy: bool) {
+    if let Some(why) = nothing_ready_words(state, ready, busy) {
         ui.label(
             egui::RichText::new(why)
                 .size(page_kit::SMALL)
@@ -763,7 +765,12 @@ fn kept_names(state: &RuleState) -> Option<[String; 2]> {
     use archivefs_core::dat::rom_organisation::{game_rename::RefusalKind, name_sources as names};
     let mut why = std::collections::BTreeMap::new();
     let mut archives = std::collections::BTreeSet::new();
-    for row in state.rows.iter().filter(|row| keeps_name(row)) {
+    // Arcade sets have their own sentence (`arcade_words`), said once.
+    for row in state
+        .rows
+        .iter()
+        .filter(|row| keeps_name(row) && !super::arcade_set(row))
+    {
         let reason = row.preview.as_ref().err().map_or("", String::as_str);
         if matches!(row.refusal, Some(RefusalKind::TitleOnly(_))) {
             archives.insert(reason);
@@ -814,6 +821,36 @@ fn kept_names(state: &RuleState) -> Option<[String; 2]> {
         }
     });
     Some([line, reasons.collect::<Vec<_>>().join(" ")])
+}
+
+/// The arcade sets of the page, and how many of them have a better title
+/// ready: the words for them, said the same by the page and by Mr Wizzy.
+fn arcade_words(state: &RuleState) -> Option<String> {
+    state.memoised("arcade sets words".to_owned(), || {
+        let sets = count_now(state, RowFilter::ArcadeSet);
+        let titles = state
+            .rows
+            .iter()
+            .filter(|row| super::arcade_set(row) && state.title_ready(row))
+            .count();
+        super::arcade_sets_words(sets, titles)
+    })
+}
+
+/// What stands under a Rename button that cannot be pressed. "Check the
+/// games first" is said only while a game still awaits its first check: with
+/// every game accounted for, the line says so (owner 2027-01-01).
+fn nothing_ready_words(state: &RuleState, ready: usize, busy: bool) -> Option<String> {
+    if busy || ready > 0 {
+        return rename_blocked_reason(ready, busy).map(str::to_owned);
+    }
+    if count(state, RowFilter::NotChecked) > 0 {
+        return rename_blocked_reason(ready, busy).map(str::to_owned);
+    }
+    Some(arcade_words(state).unwrap_or_else(|| {
+        "Nothing needs renaming on disk: every game here is accounted for, and each row says why."
+            .to_owned()
+    }))
 }
 
 /// Why the Rename button cannot be pressed, and what to do, or `None`.
@@ -1080,7 +1117,7 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
             // "check the games first" would be an instruction nobody can follow:
             // the catalogue sentence below is the only one shown.
             if busy || !super::check_games::needs_a_catalogue(state) {
-                rename_reason(ui, state.ready_count(), busy);
+                rename_reason(ui, state, state.ready_count(), busy);
             }
         }
         for line in kept.into_iter().flatten() {
@@ -1211,7 +1248,7 @@ fn no_check_needed_line(ui: &mut egui::Ui, state: &RuleState) {
         state
             .rows
             .iter()
-            .filter(|row| super::needs_no_catalogue_check(row))
+            .filter(|row| super::needs_no_catalogue_check(row) && !super::arcade_set(row))
             .count()
     });
     if let Some(text) = no_check_needed_text(games) {
@@ -1230,7 +1267,7 @@ fn no_check_needed_text(games: usize) -> Option<String> {
         many => (format!("{many} games"), "need"),
     };
     Some(format!(
-        "{count} {need} no catalogue check: arcade sets are named by their set, and ScummVM recognises its own games."
+        "{count} {need} no catalogue check: ScummVM recognises its own games."
     ))
 }
 
@@ -2244,6 +2281,7 @@ fn advice(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut Ca
             "No rule is entered yet, so there are no new names. Type it above, or use the catalogue names."
                 .to_owned()
         }
+        (0, 0) if arcade_words(state).is_some() => arcade_words(state).unwrap_or_default(),
         (0, 0) => state.memoised("kept".to_owned(), || kept_names(state)).map_or_else(
             || "Nothing is waiting to be renamed.".to_owned(),
             |[line, _]| line,

@@ -793,6 +793,9 @@ pub(super) enum RowFilter {
     /// The file name stays: a verified game whose catalogue names no files, a
     /// 7z or RAR, or a game inside a collection archive.
     KeepsName,
+    /// An arcade set: the emulator finds it by its file name, so the file
+    /// name is fixed and only the title shown can change.
+    ArcadeSet,
     /// Checked, and no catalogue gave it a name (missing files are never rows).
     NoMatch,
     /// Not checked against the catalogues yet.
@@ -969,6 +972,7 @@ pub(super) fn check_again_paths(state: &RuleState) -> Vec<std::path::PathBuf> {
             row.preview.is_err()
                 && !unchanged(row)
                 && !keeps_name(row)
+                && !arcade_set(row)
                 && !state.excluded.contains(&row.source)
                 && catalogue_route::state_of(state, row).is_some()
                 && !settled_against_current_lists(state, row)
@@ -982,7 +986,6 @@ pub(super) fn check_again_paths(state: &RuleState) -> Vec<std::path::PathBuf> {
 
 /// Which of the two check pills a row belongs to.
 pub(super) fn check_pill(state: &RuleState, row: &RuleRow, filter: RowFilter) -> bool {
-    use archivefs_core::dat::game_check::CheckState;
     if row.preview.is_ok() {
         return false;
     }
@@ -2146,7 +2149,8 @@ impl RuleState {
                         RowFilter::Guessed => self.suggestions.any(&row.source),
                         RowFilter::Titles => self.title_ready(row),
                         RowFilter::Unchanged => unchanged(row),
-                        RowFilter::KeepsName => keeps_name(row),
+                        RowFilter::KeepsName => keeps_name(row) && !arcade_set(row),
+                        RowFilter::ArcadeSet => arcade_set(row),
                         RowFilter::NoMatch | RowFilter::NotChecked => {
                             check_pill(self, row, self.filter)
                         }
@@ -2850,6 +2854,39 @@ pub(super) fn needs_no_catalogue_check(row: &RuleRow) -> bool {
         || row.preview.as_ref().err().is_some_and(|why| {
             why == ARCADE_SET_NAMED_ROW || why.starts_with(ARCADE_KEEPS_ITS_NAME_ROW)
         })
+}
+
+/// An arcade set whose file name is fixed by the set (owner 2027-01-01: such
+/// games are accounted for under one name, never as unchecked or a fault).
+pub(super) fn arcade_set(row: &RuleRow) -> bool {
+    use archivefs_core::dat::rom_organisation::name_sources::{
+        ARCADE_KEEPS_ITS_NAME_ROW, ARCADE_SET_NAMED_ROW,
+    };
+    row.preview.as_ref().err().is_some_and(|why| {
+        why == ARCADE_SET_NAMED_ROW || why.starts_with(ARCADE_KEEPS_ITS_NAME_ROW)
+    })
+}
+
+/// What the page and Mr Wizzy say about arcade sets: how many keep their
+/// file names, and apart from that how many shown titles can be improved.
+pub(super) fn arcade_sets_words(sets: usize, titles: usize) -> Option<String> {
+    let kept = match sets {
+        0 => return None,
+        1 => "This arcade set keeps its file name: the arcade set decides the name, so nothing \
+              needs renaming on disk."
+            .to_owned(),
+        many => format!(
+            "These {many} arcade sets keep their file names: the arcade set decides the name, \
+             so nothing needs renaming on disk."
+        ),
+    };
+    Some(match titles {
+        0 => kept,
+        1 => format!("{kept} 1 display title can be improved without touching the file."),
+        many => {
+            format!("{kept} {many} display titles can be improved without touching the files.")
+        }
+    })
 }
 
 pub(super) fn not_ready(state: &RuleState, row: &RuleRow) -> Option<NotReady> {

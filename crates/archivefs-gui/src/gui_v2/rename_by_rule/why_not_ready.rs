@@ -433,6 +433,27 @@ mod tests {
             Err(archivefs_core::dat::rom_organisation::name_sources::ARCADE_SET_NAMED_ROW.into());
         assert!(super::super::needs_no_catalogue_check(&arcade));
         assert_eq!(not_ready(&state, &arcade), None);
+        // It is accounted for under its own name, is never sent through the
+        // ordinary catalogue check, and the page says one sentence about it.
+        assert!(super::super::arcade_set(&arcade));
+        assert!(!super::super::arcade_set(&saved));
+        assert!(
+            super::super::check_games::unchecked_paths_whenever(
+                std::slice::from_ref(&arcade),
+                &Default::default(),
+                &state.check_games,
+            )
+            .is_empty()
+        );
+        assert_eq!(super::super::arcade_sets_words(0, 0), None);
+        let words = super::super::arcade_sets_words(28_904, 0).expect("words");
+        assert!(words.starts_with("These 28904 arcade sets keep their file names"));
+        assert!(words.ends_with("nothing needs renaming on disk."));
+        assert!(
+            super::super::arcade_sets_words(2, 1)
+                .expect("words")
+                .ends_with("1 display title can be improved without touching the file.")
+        );
         assert!(!super::super::needs_no_catalogue_check(&saved));
         // A game on read-only storage cannot be renamed here: never a decision.
         let mut read_only = row("/g/ro.nes");
