@@ -412,12 +412,12 @@ mod tests {
             "/g/n.nes".into(),
             GameOutcome::Outdated("the file changed".into()),
         );
-        let row = changed
+        let outdated = changed
             .rows
             .iter()
             .find(|row| row.source.ends_with("n.nes"));
         assert_eq!(
-            not_ready(&changed, row.expect("row")),
+            not_ready(&changed, outdated.expect("row")),
             Some(NotReady::VerificationRequired)
         );
         assert_eq!(
