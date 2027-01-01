@@ -10,6 +10,9 @@ import local_researcher as R
 import rosetta_research as RR
 import rosetta_providers as P
 import rosetta_systems as RS
+import rosetta_lease as L
+
+MODEL_WAIT = 1800   # seconds a job waits for Big Brain's model (a cold start may take 25 minutes); a running game ends the wait with its reason
 
 SUPPORTED = {k: v['name'] for k, v in RS.PROFILES.items()}
 def event(**k): print('EVENT ' + json.dumps(k), flush=True)
@@ -59,6 +62,20 @@ def add_to_discoveries(r):
     tmp = path + '.tmp'; json.dump(doc, open(tmp, 'w'), indent=1); os.replace(tmp, path)
     return added
 
+def big_brain(lease, prov, minutes, game, pname):
+    """Holds Big Brain's model for the rest of the job when this provider is Big Brain's own address; any other provider is left alone.
+    Returns (lease, None) to go on, or (lease, reason) when the model cannot be had now. The controller decides; the job never starts,
+    stops or switches the model, and a lease is released when the job ends, however it ends."""
+    if lease is not None and lease.held: return lease, None
+    if not L.is_big_brain(prov.get('base_url')): return lease, None
+    lease = L.Lease(f'research-centre-{os.getpid()}', int(minutes) + 10)
+    say = lambda a: event(ev='resources', game=game, profile=pname, state=(a or {}).get('state'), gaming=bool((a or {}).get('gaming')),
+                          waiting=bool((a or {}).get('waiting_for_resources')), text=L.why_not(a))
+    event(ev='resources', game=game, profile=pname, state='requested', gaming=False, waiting=True, text='Asking Big Brain for its model.')
+    ok, why = lease.wait(MODEL_WAIT, stopped=lambda: os.path.exists(RR.STOP), say=say)
+    if ok: event(ev='resources', game=game, profile=pname, state='ready', gaming=False, waiting=False, text='Big Brain\'s model is ready.')
+    return lease, (None if ok else why)
+
 def main(jobfile):
     job = json.load(open(jobfile)); mode = job['mode']
     if job['system'] not in SUPPORTED: sys.exit(f"{job['system']}: not supported yet. Only {', '.join(SUPPORTED.values())} has the disassembler and emulator tools.")
@@ -74,7 +91,7 @@ def main(jobfile):
     except OSError: sys.exit('research is already running (the `rosetta` loop or another job holds the lock)')
     open(RR.PIDF, 'w').write(str(os.getpid()))
     if mode == 'documented': R.set_provider({'name': 'documented', 'model': '-', 'base_url': 'http://127.0.0.1'})   # emulator only: no model, nothing to unload
-    total, n, results = len(games) * len(profs), 0, []
+    total, n, results, lease = len(games) * len(profs), 0, [], None
     event(ev='start', total=total, mode=mode, games=len(games), profiles=[p for p in profs if p])
     try:
         for fname in games:
@@ -94,6 +111,9 @@ def main(jobfile):
                          'tokens_in': 0, 'tokens_out': 0, 'documented_entries': len(documented_for(fname))}
                 else:
                     prov = P.get(pname); R.set_provider(prov)
+                    lease, why = big_brain(lease, prov, job.get('minutes') or prov['minutes_per_game'], fname, pname)
+                    if why == 'stopped': raise RR.Stop()
+                    if why: event(ev='error', game=fname, profile=pname, text=why); continue
                     try: R.start_model()    # only checks the endpoint answers
                     except SystemExit as e: event(ev='error', game=fname, profile=pname, text=str(e)); continue
                     if prov.get('tools_ok') is not True: event(ev='error', game=fname, profile=pname, text='this model has not passed the tool-calling capability check'); continue
@@ -116,6 +136,7 @@ def main(jobfile):
         RR.now('job finished')
     except RR.Stop: RR.now('job stopped by you'); event(ev='stopped')
     finally:
+        if lease is not None: lease.release()
         if len(profs) > 1 and results:
             os.makedirs(RR.DIR + '/centre', exist_ok=True)
             path = RR.DIR + f"/centre/compare-{datetime.datetime.now().strftime('%Y%m%dT%H%M%S')}.json"
