@@ -552,7 +552,7 @@ impl<'a> Scraper<'a> {
                     .title
                     .as_deref()
                     .is_some_and(|title| same_title(evidence, title))
-                    && candidate.platform == evidence.platform
+                    && candidate.platform.as_deref() == evidence.lookup_platform()
             })
             .map(|candidate| candidate.provider_game_id.clone())
             .collect();
@@ -583,7 +583,7 @@ impl<'a> Scraper<'a> {
                         titled
                             && one_namesake
                             && evidence.platform.is_some()
-                            && candidate.platform == evidence.platform
+                            && candidate.platform.as_deref() == evidence.lookup_platform()
                     }
                     (Provider::SteamGridDb, MatchBasis::TitleOnly) => titled,
                     // The picture address is the file's own name in the
@@ -826,7 +826,7 @@ fn identity_of(evidence: &GameEvidence) -> Option<String> {
     let verified = evidence.verified.as_ref()?;
     Some(format!(
         "{}|{}",
-        evidence.platform.as_deref().unwrap_or_default(),
+        evidence.lookup_platform().unwrap_or_default(),
         title_key(&verified.name)
     ))
 }

@@ -3437,6 +3437,7 @@ pub(super) fn library_add_the_rest(
     for (archive_id, ecosystem) in dat_evidence.exact {
         if let Some(index) = library.by_id.get(&archive_id).copied() {
             library.games[index].mark_dat_exact(ecosystem);
+            library.games[index].made_for = dat_evidence.made_for.get(&archive_id).copied();
             library.games[index].dat_exact_hashes =
                 dat_evidence.exact_hashes.get(&archive_id).cloned();
             let entries = dat_evidence.exact_entries.get(&archive_id);

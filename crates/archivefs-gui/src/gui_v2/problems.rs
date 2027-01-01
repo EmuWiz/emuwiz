@@ -822,6 +822,7 @@ pub(in crate::gui_v2) mod tests {
             dat_exact_hashes: None,
             copies: 0,
             verified_content: None,
+            made_for: None,
             saved_hashes: None,
             dat_state: None,
             dat_proof_invalidated: false,

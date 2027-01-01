@@ -131,6 +131,7 @@ fn matched(game: &str) -> ViewDatMatch {
         region: None,
         revision: None,
         matched_hash: None,
+        lists: Vec::new(),
     }
 }
 

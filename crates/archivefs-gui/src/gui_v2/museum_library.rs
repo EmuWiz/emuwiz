@@ -67,6 +67,7 @@ pub(super) fn known_game(game: &Game) -> KnownGame {
     }
     KnownGame {
         platform: game.platform.clone(),
+        made_for: content.and(game.made_for).map(str::to_string),
         file_name: game.title.clone(),
         catalogue_names,
         content_hashed: verified.is_some() || (file.is_some() && !contained),
