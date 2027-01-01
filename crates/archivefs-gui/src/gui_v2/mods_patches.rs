@@ -55,7 +55,7 @@ pub(super) fn cards() -> Vec<Card> {
         Card {
             title: "Picture styles and shaders",
             icon: NavIcon::Palette,
-            line: "Sharp pixels or a CRT look live in Graphics. For PlayStation 2 widescreen and frame-rate patches, pick the game in Game Library and scroll down the right-hand panel to Enhancements.",
+            line: "Sharp pixels or a CRT look live in Graphics. PlayStation 2 widescreen and frame-rate patches appear on this page once you pick a PlayStation 2 game above.",
             button: "Open Graphics",
             route: Route::Tool(ToolPage::Graphics),
             limit: "",
@@ -112,10 +112,144 @@ fn show_places(ui: &mut egui::Ui) -> Option<Route> {
     None
 }
 
-pub(super) fn show(ui: &mut egui::Ui) -> Option<Route> {
-    let route = grid(ui, "mods-patches-cards", &cards());
+pub(super) fn show(ui: &mut egui::Ui, platform: Option<&str>) -> Option<Route> {
+    let route = grid(ui, "mods-patches-cards", &cards_for(platform));
     let places = show_places(ui);
     route.or(places)
+}
+
+/// The cards that make sense for the picked game's system; all of them when
+/// no game is picked.
+pub(super) fn cards_for(platform: Option<&str>) -> Vec<Card> {
+    let amiga = platform.is_none_or(super::picture_style::applies_to_platform);
+    cards()
+        .into_iter()
+        .filter(|card| amiga || card.route != Route::Tool(ToolPage::WhdloadOptions))
+        .collect()
+}
+
+/// How many games the picker lists at once.
+const MAX_OFFERED: usize = 8;
+
+/// What was typed into the page's own game picker.
+#[derive(Default)]
+pub(super) struct PickerState {
+    search: String,
+}
+
+/// Of games given as (id, title, searchable text), the ones whose text holds
+/// every typed word, those whose title starts with what was typed first.
+/// Nothing until something is typed.
+pub(super) fn offered<'a>(
+    games: impl Iterator<Item = (i64, &'a str, &'a str)>,
+    typed: &str,
+) -> Vec<i64> {
+    let wanted = typed.trim().to_lowercase();
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let mut found: Vec<(i64, &str)> = games
+        .filter(|(_, _, search)| wanted.split_whitespace().all(|word| search.contains(word)))
+        .map(|(id, title, _)| (id, title))
+        .collect();
+    found.sort_by_key(|(_, title)| !title.to_lowercase().starts_with(&wanted));
+    found
+        .into_iter()
+        .take(MAX_OFFERED)
+        .map(|(id, _)| id)
+        .collect()
+}
+
+impl super::App {
+    /// Mods & Patches with its own game picker: pick a game here, and the
+    /// page opens each thing for that game directly. The library is the one
+    /// already in memory; nothing is read from disk to draw this.
+    pub(super) fn mods_patches_page(&mut self, ui: &mut egui::Ui) {
+        let mut go = None;
+        let picked = self
+            .active_game
+            .and_then(|id| self.library.game(id).cloned());
+        ui.strong(if picked.is_some() {
+            "Change to another game"
+        } else {
+            "Which game do you want to change?"
+        });
+        ui.add(
+            egui::TextEdit::singleline(&mut self.tools.mods_patches.search)
+                .hint_text("Type part of a game's name…")
+                .desired_width(420.0),
+        );
+        let offered = offered(
+            self.library
+                .games
+                .iter()
+                .map(|game| (game.archive.id, game.title.as_str(), game.search.as_str())),
+            &self.tools.mods_patches.search,
+        );
+        if offered.is_empty() && !self.tools.mods_patches.search.trim().is_empty() {
+            ui.label("No game of yours has that name.");
+        }
+        for id in offered {
+            let Some(game) = self.library.game(id) else {
+                continue;
+            };
+            let label = format!("{} · {}", game.shown_title(), game.platform);
+            if ui.button(label).clicked() {
+                self.active_game = Some(id);
+                self.tools.mods_patches.search.clear();
+            }
+        }
+        ui.add_space(10.0);
+        if let Some(game) = &picked {
+            let id = game.archive.id;
+            ui.heading(format!("{} · {}", game.shown_title(), game.platform));
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("Patches, fixes and texture packs for this game")
+                    .clicked()
+                {
+                    go = Some(Route::Task {
+                        section: Section::Mods,
+                        game: id,
+                    });
+                }
+                if ui
+                    .button("Apply a patch file to this game")
+                    .on_hover_text(
+                        "Opens this game's file in Hex Workshop. The patch goes onto a copy; your file is only read.",
+                    )
+                    .clicked()
+                {
+                    // Work not yet saved there is never thrown away: the
+                    // page opens as it is and says what to do first.
+                    self.tools
+                        .hex_workshop
+                        .open_game(ui.ctx(), game.archive.absolute_path.clone());
+                    go = Some(Route::Tool(ToolPage::HexWorkshop));
+                }
+            });
+            if super::enhancements_panel::applies_to_platform(&game.platform) {
+                ui.add_space(8.0);
+                ui.strong("Widescreen and frame-rate patches");
+                super::enhancements_panel::show(
+                    ui,
+                    &mut self.enhancements,
+                    id,
+                    &game.archive.absolute_path,
+                    &game.title,
+                );
+            }
+            ui.add_space(12.0);
+        }
+        let platform = picked.as_ref().map(|game| game.platform.as_str());
+        if let Some(route) = show(ui, platform) {
+            go = Some(route);
+        }
+        if let Some(route) = go {
+            let route = super::tool_pages::mods_hub_route(route, self.active_game);
+            self.go(route);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -167,6 +301,35 @@ mod tests {
         }
         // Opening a link is the one outward action, and it is the browser's.
         assert!(code.contains("open_url"));
+    }
+
+    #[test]
+    fn the_amiga_door_shows_only_without_a_game_or_for_an_amiga_game() {
+        let amiga = |cards: Vec<Card>| {
+            cards
+                .iter()
+                .any(|card| card.route == Route::Tool(ToolPage::WhdloadOptions))
+        };
+        assert!(amiga(cards_for(None)));
+        assert!(amiga(cards_for(Some("Commodore Amiga"))));
+        assert!(!amiga(cards_for(Some("Sony PlayStation 2"))));
+        assert_eq!(
+            cards_for(Some("Sony PlayStation 2")).len(),
+            cards().len() - 1
+        );
+    }
+
+    #[test]
+    fn the_picker_offers_nothing_until_typed_and_the_typed_start_first() {
+        let games = [
+            (1, "Super Mario World", "super mario world"),
+            (2, "Mario Kart", "mario kart"),
+            (3, "Tetris", "tetris"),
+        ];
+        assert!(offered(games.into_iter(), "  ").is_empty());
+        assert_eq!(offered(games.into_iter(), "mario"), [2, 1]);
+        assert_eq!(offered(games.into_iter(), "World Mario"), [1]);
+        assert!(offered(games.into_iter(), "zelda").is_empty());
     }
 
     #[test]

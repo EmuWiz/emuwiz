@@ -44,6 +44,7 @@ pub(super) struct ToolPagesState {
     pub save_manager: Box<super::save_manager::State>,
     pub save_editor: super::save_editor::State,
     pub hex_workshop: super::hex_workshop::State,
+    pub mods_patches: super::mods_patches::PickerState,
     pub game_recovery: super::game_recovery::State,
     pub unknown_games: super::unknown_identify::State,
     pub unknown_games_inventory: super::unknown_identify::InventoryCache,
@@ -76,6 +77,7 @@ impl ToolPagesState {
             save_manager: Default::default(),
             save_editor: Default::default(),
             hex_workshop: Default::default(),
+            mods_patches: Default::default(),
             game_recovery: Default::default(),
             unknown_games: Default::default(),
             unknown_games_inventory: Default::default(),
@@ -224,10 +226,7 @@ impl App {
             ToolPage::SaveEditor => super::save_editor::show(ui, &mut self.tools.save_editor),
             ToolPage::RecentlyPlayed => self.recently_played_page(ui),
             ToolPage::ModsPatches => {
-                if let Some(route) = super::mods_patches::show(ui) {
-                    let route = mods_hub_route(route, self.active_game);
-                    self.go(route);
-                }
+                self.mods_patches_page(ui);
             }
             ToolPage::ResearchCentre => self.research_centre(ui),
             ToolPage::RosettaMuseum => self.rosetta_museum(ui),
@@ -354,7 +353,10 @@ impl ToolPage {
 
 /// The hub says "Working on: <game>", so "Improve a game" opens that game's
 /// Mods rather than asking for the game again.
-fn mods_hub_route(route: super::routes::Route, game: Option<i64>) -> super::routes::Route {
+pub(super) fn mods_hub_route(
+    route: super::routes::Route,
+    game: Option<i64>,
+) -> super::routes::Route {
     use super::routes::{Route, Section};
     match (route, game) {
         (Route::Section(Section::Mods), Some(game)) => Route::Task {
