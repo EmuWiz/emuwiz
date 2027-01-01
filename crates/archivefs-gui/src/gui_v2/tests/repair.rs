@@ -241,52 +241,21 @@ fn blue_repair_review_keyboard_navigation_keeps_preview_read_only() {
 }
 
 #[test]
-fn blue_fix_problems_reaches_exact_duplicate_review_without_scanning() {
+fn blue_fix_problems_reaches_the_duplicates_page_without_scanning() {
     for size in [[1920.0, 1080.0], [1024.0, 600.0]] {
         let ctx = egui::Context::default();
         let mut app = fixture(&ctx);
         app.go(Route::Section(Section::Problems));
         frame(&ctx, &mut app, size);
         let output = frame(&ctx, &mut app, size);
-        let targets = text_bounds(&output, "Exact duplicates");
-        assert!(
-            !targets.is_empty(),
-            "Fix Problems must expose Exact duplicates: {:?}",
-            text(&output)
-        );
-        click_at(&ctx, &mut app, size, targets[0].center());
+        // The last one is the page's own button, not the menu's.
+        let target = *text_bounds(&output, "Duplicates")
+            .last()
+            .expect("Fix Problems offers Duplicates");
+        click_at(&ctx, &mut app, size, target.center());
         frame(&ctx, &mut app, size);
-        let output = frame(&ctx, &mut app, size);
-        assert!(text(&output).iter().any(|text| text == "Source folder:"));
-        let native = app
-            .native_workflows
-            .as_mut()
-            .expect("existing workflow host");
-        assert_eq!(
-            native.app.view,
-            crate::navigation::MainView::ExactDuplicateReview
-        );
-        let page = native.app.exact_duplicate_review_page.as_mut().unwrap();
-        assert!(page.report().is_none());
-        assert!(!page.is_scan_running());
-        assert!(page.applied().is_none());
-        assert!(!page.is_expanded(0));
-        page.source_root_draft = "/tmp/emuwiz-unscanned-draft".into();
-        app.go(Route::Home);
-        frame(&ctx, &mut app, size);
-        app.go(Route::Section(Section::Build));
-        frame(&ctx, &mut app, size);
-        let page = app
-            .native_workflows
-            .as_ref()
-            .unwrap()
-            .app
-            .exact_duplicate_review_page
-            .as_ref()
-            .unwrap();
-        assert_eq!(page.source_root_draft, "/tmp/emuwiz-unscanned-draft");
-        assert!(page.report().is_none());
-        assert!(!page.is_scan_running());
+        assert_eq!(app.router.current, Route::Section(Section::Duplicates));
+        assert!(app.duplicate_job.is_none());
     }
 }
 
@@ -304,28 +273,24 @@ fn blue_exact_duplicate_quarantine_is_visible_in_repair_history_and_undoable() {
     fs::write(&redundant, b"disposable full-file duplicate").unwrap();
     let ctx = egui::Context::default();
     let mut app = organisation_app(&ctx);
-    app.organisation.view = OrganisationView::ExactDuplicates;
+    app.organisation.view = OrganisationView::RepairReview;
     frame(&ctx, &mut app, [1280.0, 900.0]);
     let native = app.native_workflows.as_mut().unwrap();
     let mut page = ExactDuplicateReviewPageState::with_journal_dir(journal.clone());
     page.source_root_draft = source.display().to_string();
     page.scan();
     native.app.exact_duplicate_review_page = Some(page);
-    // Poll the real embedded page, including after leaving and returning.
-    app.go(Route::Home);
-    frame(&ctx, &mut app, [1280.0, 900.0]);
-    app.go(Route::Section(Section::Build));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
-        frame(&ctx, &mut app, [1280.0, 900.0]);
         let page = app
             .native_workflows
-            .as_ref()
+            .as_mut()
             .unwrap()
             .app
             .exact_duplicate_review_page
-            .as_ref()
+            .as_mut()
             .unwrap();
+        page.poll_scan();
         if !page.is_scan_running() {
             break;
         }
@@ -372,8 +337,6 @@ fn blue_exact_duplicate_quarantine_is_visible_in_repair_history_and_undoable() {
             .iter()
             .any(|transaction| transaction.transaction_id == id)
     );
-    app.organisation.view = OrganisationView::ExactDuplicates;
-    frame(&ctx, &mut app, [1280.0, 900.0]);
     let page = app
         .native_workflows
         .as_mut()

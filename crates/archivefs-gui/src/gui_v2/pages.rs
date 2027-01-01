@@ -2855,9 +2855,8 @@ impl App {
                     self.go(Route::LibraryFiles);
                 }
             });
-            if game_id.is_none() && ui.button("Exact duplicates").clicked() {
-                self.organisation.view = super::organisation::OrganisationView::ExactDuplicates;
-                self.go(Route::Section(Section::Build));
+            if game_id.is_none() && ui.button("Duplicates").clicked() {
+                self.go(Route::Section(Section::Duplicates));
             }
             let problem_query = self.problem_query.trim().to_lowercase();
             let problem_filter = self.problem_filter;
