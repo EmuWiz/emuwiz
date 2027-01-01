@@ -824,7 +824,6 @@ impl Placed {
         }
     }
 
-
     /// The game's check as a window shows it; [None] for a verified game, an
     /// arcade set or a game nothing could place.
     pub fn why(&self) -> Option<CheckWhy> {
