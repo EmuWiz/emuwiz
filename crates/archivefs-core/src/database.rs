@@ -21907,7 +21907,7 @@ echo "$out"
                 format!(
                     r#"#!/bin/sh
 for a in "$@"; do case "$a" in --path=*) p="${{a#--path=}}";; --version) echo "ScummVM 2.8.0 (test)"; exit 0;; esac; done
-if [ -e '{journal}' ]; then echo during >> '{log}'; else echo before >> '{log}'; fi
+if [ -e '{journal}' ]; then echo "during $*" >> '{log}'; else echo "before $*" >> '{log}'; fi
 out=$(find "$p" -type d | sort | while read -r d; do
   [ -e "$d/queen.1c" ] && printf '%-30s %-58s %s\n' 'queen:queen' 'Flight of the Amazon Queen (CD/DOS/English)' "$d"
 done)

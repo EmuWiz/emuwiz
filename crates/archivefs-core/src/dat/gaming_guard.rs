@@ -136,10 +136,11 @@ pub fn gaming_activity_in(proc_root: &Path) -> Option<String> {
             .split(|byte| *byte == 0)
             .map(|argument| String::from_utf8_lossy(argument).into_owned())
             .collect();
-        // A process with no command line has ended and is only waiting to be
-        // collected (or is not a program at all): nobody is playing it. A
-        // scan leaves hundreds of these for an instant each.
-        if arguments.iter().all(String::is_empty) {
+        // A ScummVM with no command line has ended and is only waiting to be
+        // collected: nobody is playing it. A scan that asks ScummVM about
+        // folders leaves these for an instant each. (Other programs keep
+        // their meaning without a command line: a Steam game is one.)
+        if program == SCUMMVM && arguments.iter().all(String::is_empty) {
             continue;
         }
         // EmuWiz asking ScummVM which game a folder holds is no game being
