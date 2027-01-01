@@ -276,6 +276,27 @@ fn an_empty_library_gets_the_first_run_welcome() {
 }
 
 #[test]
+fn the_notice_of_the_packages_opens_history_and_can_be_hidden() {
+    let context = egui::Context::default();
+    let mut app = blue_app(&context, games());
+    app.go(Route::Section(Section::Home));
+    app.packages_notice = Some(65);
+    let strings = shown(&context, &mut app, WHOLE_PAGE);
+    assert!(
+        strings
+            .iter()
+            .any(|value| value.starts_with("65 PlayStation packages were put back"))
+    );
+    super::verify_games_entry::click_text(&context, &mut app, WHOLE_PAGE, "Hide");
+    assert_eq!(app.packages_notice, None);
+    assert_eq!(app.router.current, Route::Section(Section::Home));
+    app.packages_notice = Some(65);
+    super::verify_games_entry::click_text(&context, &mut app, WHOLE_PAGE, "Show in History");
+    assert_eq!(app.packages_notice, None);
+    assert_eq!(app.router.current, Route::Section(Section::History));
+}
+
+#[test]
 fn home_tiles_only_navigate_to_their_existing_pages() {
     for tile in &HOME_TILES {
         let context = egui::Context::default();

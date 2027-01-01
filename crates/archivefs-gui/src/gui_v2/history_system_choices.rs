@@ -541,25 +541,6 @@ mod tests {
     }
 
     #[test]
-    fn the_notice_of_the_packages_opens_history_and_can_be_hidden() {
-        let context = egui::Context::default();
-        let mut app = tests::fixture(&context);
-        app.packages_notice = Some(65);
-        app.go(Route::Section(Section::Home));
-        let output = tests::frame(&context, &mut app, [1290.0, 3000.0]);
-        for wanted in [
-            "65 PlayStation packages were put back",
-            "Show in History",
-            "Hide",
-        ] {
-            assert!(
-                tests::page_reachability::visible_text(&output, wanted),
-                "{wanted}"
-            );
-        }
-    }
-
-    #[test]
     fn history_lists_system_choices_and_explains_one_it_cannot_undo() {
         let context = egui::Context::default();
         let mut app = tests::fixture(&context);
