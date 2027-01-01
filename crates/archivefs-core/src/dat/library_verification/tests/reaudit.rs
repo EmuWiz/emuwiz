@@ -4290,6 +4290,17 @@ mod first_matching {
             for (kind, without_a_read) in [(EXT4, true), (WITHOUT_CHANGE_TIMES[1].1, false)] {
                 FILESYSTEM_TYPE.set(Some(kind));
                 let mut c = c64_checked_against_one_list();
+                // The read that may stand in later is one made when the
+                // file's times were settled: check the game once more then.
+                crate::dat::sources::archive_reads::let_files_settle();
+                rusqlite::Connection::open(&c.f.db)
+                    .unwrap()
+                    .execute_batch(
+                        "DELETE FROM library_dat_identities WHERE archive_id = 5; \
+                         DELETE FROM dat_catalogue_set_no_matches WHERE archive_id = 5;",
+                    )
+                    .unwrap();
+                c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
                 let first_read: String = rusqlite::Connection::open(&c.f.db)
                     .unwrap()
                     .query_row(
@@ -4450,8 +4461,15 @@ mod first_matching {
             std::thread::sleep(std::time::Duration::from_millis(20));
             std::fs::write(c.f.root.join("unlisted.tap"), tape("Nobody lists me")).unwrap();
             c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
-            let (set, _) = record(&conn).expect("read, and in none of the new set");
-            assert_ne!(set, first_set);
+            // Read now, it is what the new list names.
+            assert_eq!(
+                rows_of(&c, 5),
+                vec![(
+                    "c64-new-pack".to_string(),
+                    "verified_single_match".to_string()
+                )]
+            );
+            assert!(record(&conn).is_none());
         }
 
         #[test]

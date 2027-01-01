@@ -295,10 +295,12 @@ impl AuditHashCache {
         }
         if self.for_saving {
             // A save without a read: only EmuWiz's own dated read of a file
-            // on storage where any change since would show.
-            let usable = entry.read_at.clone().filter(|_| {
+            // on storage where any change since would show, and whose times
+            // were already settled when it was read (a change in the same
+            // moment as the read could hide in them for good).
+            let usable = entry.read_at.clone().filter(|read_at| {
                 crate::dat::saved_checksum::storage_vouches_for(path)
-                    && entry.fingerprint.settled(now_unix_seconds())
+                    && entry.fingerprint.settled_when_read(read_at)
             });
             let Some(read_at) = usable else {
                 self.metrics.cache_misses += 1;
@@ -584,6 +586,12 @@ fn process_is_alive(pid: u32) -> bool {
 impl FileFingerprint {
     /// Whether the file's times are old enough that a later change would
     /// have to show in them.
+    /// [`Self::settled`] at the time of the read (`YYYY-MM-DDTHH:MM:SSZ`).
+    /// A date that cannot be understood vouches for nothing.
+    fn settled_when_read(&self, read_at: &str) -> bool {
+        crate::attention::receipt_utc_seconds(read_at).is_some_and(|read| self.settled(read))
+    }
+
     fn settled(&self, now_unix_seconds: i64) -> bool {
         let modified = self
             .modified_unix_nanos
@@ -690,6 +698,23 @@ pub(crate) fn rewrite_in_place_keeping_mtime(path: &Path, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file changed in the same moment it was read could be changed once
+    /// more without its times moving: such a read never stands in for a
+    /// later one, however long ago it was.
+    #[test]
+    fn a_read_made_while_the_files_times_were_fresh_never_vouches_later() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("game.bin");
+        fs::write(&path, b"contents").unwrap();
+        let file = FileFingerprint::observe(&path).unwrap();
+        let changed = file.changed_unix_seconds;
+        let at = crate::format_unix_timestamp_utc;
+        assert!(!file.settled_when_read(&at(changed)));
+        assert!(!file.settled_when_read(&at(changed + 2)));
+        assert!(file.settled_when_read(&at(changed + 3)));
+        assert!(!file.settled_when_read("not a date"));
+    }
     use crate::identity_source::hashing::FileFingerprint as HashedFingerprint;
 
     fn hashed(path: &Path) -> HashedFingerprint {
