@@ -39,12 +39,12 @@ fn lists_in(dir: &Path, found: &mut Vec<PathBuf>) {
 
 fn counts_line(counts: &Counts) -> String {
     format!(
-        "ticked {} (journal {}, checksum {}, size {}, catalogue {}); name only {}; left: {} other system folder, {} several, {} checksum differs, {} same file twice, {} temporary, {} no match",
+        "ticked {} (journal {}, checksum {}, catalogue {}); size match only, not ticked {}; name only {}; left: {} other system folder, {} several, {} checksum differs, {} same file twice, {} temporary, {} no match",
         counts.ticked(),
         counts.journal,
         counts.checksum,
-        counts.size,
         counts.catalogue,
+        counts.size,
         counts.name_only,
         counts.other_system_folder,
         counts.several,
@@ -91,7 +91,7 @@ struct Args {
 
 fn parse(name: &str, args: Vec<String>, needs_library: bool) -> Result<Args, String> {
     let usage = format!(
-        "usage: {name} --lists <playlists folder> [--lists <folder>...] --library <library.sqlite3> --journal <rename journal folder> [--tier-off checksum|size|catalogue]... [--lines <file>] [--record <folder> --fingerprint <hex>] [--operation <id>]"
+        "usage: {name} --lists <playlists folder> [--lists <folder>...] --library <library.sqlite3> --journal <rename journal folder> [--tier-off checksum|catalogue]... [--tier-on size] [--lines <file>] [--record <folder> --fingerprint <hex>] [--operation <id>]"
     );
     let mut parsed = Args {
         folders: Vec::new(),
@@ -101,7 +101,7 @@ fn parse(name: &str, args: Vec<String>, needs_library: bool) -> Result<Args, Str
         record: None,
         fingerprint: None,
         operation: None,
-        unticked: std::collections::BTreeSet::new(),
+        unticked: std::collections::BTreeSet::from([Proof::Size]),
     };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -113,6 +113,12 @@ fn parse(name: &str, args: Vec<String>, needs_library: bool) -> Result<Args, Str
             "--record" => parsed.record = args.next().map(PathBuf::from),
             "--fingerprint" => parsed.fingerprint = args.next(),
             "--operation" => parsed.operation = args.next(),
+            "--tier-on" => match args.next().as_deref() {
+                Some("size") => {
+                    parsed.unticked.remove(&Proof::Size);
+                }
+                _ => return Err(format!("--tier-on takes size.\n{usage}")),
+            },
             "--tier-off" => {
                 let tier = match args.next().as_deref() {
                     Some("checksum") => Proof::Checksum,

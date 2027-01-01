@@ -64,6 +64,27 @@ pub enum Proof {
     Catalogue,
 }
 
+impl Proof {
+    /// Only a saved checksum, a rename journal or a catalogue-verified file of
+    /// the same name in the same system's folder is ticked by default; a size
+    /// match alone is not, and is never called verified.
+    #[must_use]
+    pub fn ticked_by_default(self) -> bool {
+        !matches!(self, Self::Size)
+    }
+
+    /// What the page says of the proof.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Journal => "moved by a rename EmuWiz recorded",
+            Self::Checksum => "same file by checksum",
+            Self::Size => "same size as recorded (a size match only, not verified)",
+            Self::Catalogue => "same name, verified game in this system's folder",
+        }
+    }
+}
+
 /// Why an entry is left exactly as it is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Left {
@@ -90,10 +111,11 @@ pub enum Kind {
 }
 
 impl Kind {
-    /// Whether the line is ticked by default.
+    /// Whether the line is ticked by default. A size match is shown and can be
+    /// ticked by hand, never by default (owner 2026-01-01).
     #[must_use]
     pub fn ticked(&self) -> bool {
-        matches!(self, Self::Proven(..))
+        matches!(self, Self::Proven(proof, _) if proof.ticked_by_default())
     }
 
     #[must_use]
@@ -485,12 +507,13 @@ impl Counts {
     /// Lines ticked by default.
     #[must_use]
     pub fn ticked(&self) -> usize {
-        self.journal + self.checksum + self.size + self.catalogue
+        self.journal + self.checksum + self.catalogue
     }
 
     #[must_use]
     pub fn all(&self) -> usize {
         self.ticked()
+            + self.size
             + self.name_only
             + self.temporary
             + self.checksum_differs
@@ -527,7 +550,7 @@ impl Preview {
     /// would write into that list (a line left in another list is not used).
     #[must_use]
     pub fn ticked_moves_for(&self, playlist: &Path) -> BTreeMap<PathBuf, PathBuf> {
-        self.chosen_moves_for(playlist, &BTreeSet::new())
+        self.chosen_moves_for(playlist, &BTreeSet::from([Proof::Size]))
     }
 
     /// [`Self::ticked_moves_for`] with whole tiers of proof unticked.

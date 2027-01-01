@@ -118,8 +118,14 @@ fn games_found_in_the_same_systems_folder_are_graded_by_what_is_known_of_them() 
     assert!(matches!(kind_of(&got, "/old/gb/c.gb"), Kind::NameOnly(_)));
     assert!(!kind_of(&got, "/old/gb/c.gb").ticked());
     let moves = got.ticked_moves_for(Path::new("gb.lpl"));
-    assert_eq!(moves.len(), 2);
+    // The size match is shown but not ticked; the catalogue-verified one is.
+    assert_eq!(moves.len(), 1);
+    assert!(moves.contains_key(Path::new("/old/gb/b.gb")));
+    assert!(!moves.contains_key(Path::new("/old/gb/a.gb")));
     assert!(!moves.contains_key(Path::new("/old/gb/c.gb")));
+    // Ticked by hand, the size match is written, and only then.
+    let by_hand = got.chosen_moves_for(Path::new("gb.lpl"), &BTreeSet::new());
+    assert!(by_hand.contains_key(Path::new("/old/gb/a.gb")));
 }
 
 #[test]
@@ -448,4 +454,14 @@ mod apply_tests {
         assert!(after.contains("\"/new/zx/Game (1987).tzx\""), "{after}");
         assert!(!after.contains('#'), "{after}");
     }
+}
+
+#[test]
+fn a_size_match_is_never_ticked_by_default_and_never_called_verified() {
+    let size = Kind::Proven(Proof::Size, "/new/gb/A.gb".into());
+    assert!(!size.ticked());
+    assert!(Kind::Proven(Proof::Checksum, "/new/gb/A.gb".into()).ticked());
+    assert!(Kind::Proven(Proof::Catalogue, "/new/gb/A.gb".into()).ticked());
+    assert!(!Proof::Size.label().contains("same file"));
+    assert!(Proof::Size.label().contains("not verified"));
 }
