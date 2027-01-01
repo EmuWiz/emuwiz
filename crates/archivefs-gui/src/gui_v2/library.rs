@@ -2909,6 +2909,8 @@ pub(super) struct Detail {
     pub dat_region: Option<(String, String)>,
     /// Which kind of Amiga disk image a ZIP holds, read from the ZIP.
     pub disk_format: Option<archivefs_core::amiga_disk_format::DiskFormat>,
+    /// Other systems the disk image itself says it is for.
+    pub other_systems: Option<archivefs_core::ipf_info::OtherSystems>,
     /// What a PlayStation 4 package says about itself; its picture is below.
     pub package: Option<archivefs_core::ps4_package::Ps4PackageFacts>,
     pub package_picture: Option<eframe::egui::ColorImage>,
