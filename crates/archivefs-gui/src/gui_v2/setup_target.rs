@@ -48,6 +48,7 @@ pub(super) fn request(context: &egui::Context, emulator: &str) {
         emulator: target.emulator.clone(),
         since: target.since,
         drawn: None,
+        found: false,
     };
     context.data_mut(|data| {
         data.insert_temp(key(), target);
@@ -64,6 +65,8 @@ struct Alone {
     since: f64,
     /// The pass that last drew the page for it, `None` until the first one.
     drawn: Option<u64>,
+    /// Whether a copy of it was found on this computer.
+    found: bool,
 }
 
 fn alone_key() -> egui::Id {
@@ -96,6 +99,45 @@ pub(super) fn open_page(
 /// Whether the page drawn in this pass is one emulator's own page.
 pub(crate) fn is_alone(context: &egui::Context) -> bool {
     shown_alone(context).is_some()
+}
+
+/// Says, on one emulator's own page, whether a copy of it was found. The page
+/// then opens at its top, where its name and the way back are; one without a
+/// copy opens at the card that sets it up.
+pub(super) fn note_found(ui: &egui::Ui, found: bool) {
+    let context = ui.ctx();
+    if let Some(mut alone) = context.data(|data| data.get_temp::<Alone>(alone_key())) {
+        alone.found = found;
+        context.data_mut(|data| data.insert_temp(alone_key(), alone));
+    }
+    let Some(mut target) = context.data(|data| data.get_temp::<Target>(key())) else {
+        return;
+    };
+    if !found {
+        return;
+    }
+    target.draws += 1;
+    let top = ui.cursor().min - egui::vec2(0.0, 2000.0);
+    ui.scroll_to_rect(
+        egui::Rect::from_min_size(top, egui::vec2(1.0, 1.0)),
+        Some(egui::Align::TOP),
+    );
+    context.request_repaint();
+    context.data_mut(|data| {
+        if target.draws < SCROLL_DRAWS {
+            data.insert_temp(key(), target);
+        } else {
+            data.remove::<Target>(key());
+        }
+    });
+}
+
+/// Whether this is one emulator's own page and a copy of it was found.
+pub(crate) fn alone_and_found(context: &egui::Context) -> bool {
+    is_alone(context)
+        && context
+            .data(|data| data.get_temp::<Alone>(alone_key()))
+            .is_some_and(|alone| alone.found)
 }
 
 /// Whether `id` is left out because the page is about another emulator.
@@ -212,6 +254,10 @@ pub(super) fn is_requested(ui: &egui::Ui, emulator: &str) -> bool {
 
 /// Called after each emulator's card is drawn, with the card's place.
 pub(super) fn reveal(ui: &egui::Ui, emulator: &str, card: egui::Rect) {
+    // Its own page has nothing above the card to scroll past.
+    if alone_and_found(ui.ctx()) {
+        return;
+    }
     let Some(mut target) = ui.data(|data| data.get_temp::<Target>(key())) else {
         return;
     };

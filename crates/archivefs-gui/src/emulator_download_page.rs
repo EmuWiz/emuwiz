@@ -742,7 +742,11 @@ impl EmulatorDownloadPageState {
                     );
                 }
                 EmulatorDownloadEntryState::NotInstalled => {
-                    widgets::status_badge(ui, "Not installed", widgets::StatusTone::Pending);
+                    // A copy of the player's own is above; this is about one
+                    // that EmuWiz would fetch.
+                    if !crate::gui_v2::setup_target::alone_and_found(ui.ctx()) {
+                        widgets::status_badge(ui, "Not installed", widgets::StatusTone::Pending);
+                    }
                     if ui
                         .add_enabled(!busy, egui::Button::new("Download emulator"))
                         .clicked()

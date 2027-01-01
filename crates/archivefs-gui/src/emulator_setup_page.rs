@@ -908,7 +908,14 @@ pub(crate) fn show(
                                 .default_open(alone && candidate.adapter_id != "retroarch")
                                 .open(focused.then_some(true))
                                 .show(ui, |ui| {
-                            ui.label(&candidate.reason);
+                            // The copies above were found, so this check's
+                            // "not looked for" would contradict them.
+                            let found_above = crate::gui_v2::setup_target::alone_and_found(ui.ctx())
+                                && (candidate.reason == NOT_LOOKED_FOR
+                                    || candidate.reason == NOT_FOUND);
+                            if !found_above {
+                                ui.label(&candidate.reason);
+                            }
                             let saved_problem = saved_choice_problem(candidate);
                             if let Some(line) = &saved_problem {
                                 ui.colored_label(egui::Color32::from_rgb(235, 178, 76), line);
@@ -932,7 +939,8 @@ pub(crate) fn show(
                             {
                                 action = Some(EmulatorSetupAction::CheckEmulators);
                             }
-                            if (candidate.reason == NOT_LOOKED_FOR || candidate.reason == NOT_FOUND)
+                            if !found_above
+                                && (candidate.reason == NOT_LOOKED_FOR || candidate.reason == NOT_FOUND)
                                 && ui
                                     .add_enabled(
                                         !checking,

@@ -175,12 +175,16 @@ pub(super) fn one_emulator_header(
     emulator: &str,
     environment: Option<&super::environment::EnvironmentSnapshot>,
 ) -> Option<Route> {
-    let back = page_kit::secondary_button(ui, "All emulators").clicked();
     let tile = environment.and_then(|environment| {
         tiles(&environment.lifecycle, &environment.play_states)
             .into_iter()
             .find(|tile| super::setup_target::about(emulator, &tile.id))
     });
+    super::setup_target::note_found(
+        ui,
+        tile.as_ref().is_some_and(|tile| tile.status.is_installed()),
+    );
+    let back = page_kit::secondary_button(ui, "All emulators").clicked();
     ui.add_space(8.0);
     ui.horizontal_wrapped(|ui| {
         let name = tile
