@@ -22103,6 +22103,7 @@ echo "$out"
             key: key.into(),
             output: "table".into(),
             checked_unix: 0,
+            confirmed: Vec::new(),
         };
         let mut cache = std::collections::BTreeMap::new();
         cache.insert("/a".to_string(), entry("ka"));

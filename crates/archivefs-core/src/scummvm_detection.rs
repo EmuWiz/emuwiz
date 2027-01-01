@@ -155,7 +155,7 @@ fn detection_timeout() -> Duration {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScummVmDetectedGame {
     pub game_id: String,
     pub engine_id: String,
@@ -1386,6 +1386,13 @@ pub struct DiscoveryCacheEntry {
     /// without it (older sidecars) read as 0 and so as long expired.
     #[serde(default)]
     pub checked_unix: u64,
+    /// The game folders ScummVM itself confirmed one by one in that run
+    /// (path, what it said). While `key` matches - nothing in the tree, and
+    /// not ScummVM, changed - they are not asked again, so a scan that was
+    /// interrupted carries on without repeating finished folders. Only what
+    /// the detector confirmed is ever stored; absent in older sidecars.
+    #[serde(default)]
+    pub confirmed: Vec<(PathBuf, ScummVmDetectedGame)>,
 }
 
 /// How long a cached run that found games may be reused.
@@ -1466,6 +1473,11 @@ fn tree_signature(root: &Path) -> Option<String> {
     let mut hasher = Sha256::new();
     let mut stack = vec![root.to_path_buf()];
     let mut entries = 0usize;
+    // A mounted pack (FUSE: Ratarmount) hands out file numbers, a device
+    // number and change times that differ from one look or one mount to the
+    // next for the same unchanged pack; only path, type, size and
+    // modification time identify its contents.
+    let stable_numbers = !crate::catalogue_health::directory_is_fuse(root);
     while let Some(directory) = stack.pop() {
         let mut names: Vec<_> = fs::read_dir(&directory)
             .ok()?
@@ -1487,12 +1499,18 @@ fn tree_signature(root: &Path) -> Option<String> {
                 metadata.len(),
                 metadata.mtime() as u64,
                 metadata.mtime_nsec() as u64,
-                metadata.ctime() as u64,
-                metadata.ctime_nsec() as u64,
-                metadata.ino(),
-                metadata.dev(),
             ] {
                 hasher.update(value.to_le_bytes());
+            }
+            if stable_numbers {
+                for value in [
+                    metadata.ctime() as u64,
+                    metadata.ctime_nsec() as u64,
+                    metadata.ino(),
+                    metadata.dev(),
+                ] {
+                    hasher.update(value.to_le_bytes());
+                }
             }
             if metadata.file_type().is_symlink() {
                 if fs::metadata(&path).ok()?.is_dir() {
@@ -1809,7 +1827,14 @@ pub fn discover_scummvm_game_directories_cached(
     // unreadable entry heals immediately instead of surfacing as an error.
     if let (Some(entry), Some(key)) = (cached, &key)
         && &entry.key == key
-        && let Ok(found) = analyse_detection_output(&root, executable, &entry.output)
+        && let Ok(found) = analyse_detection_output(&root, &entry.output, &mut |path| match entry
+            .confirmed
+            .iter()
+            .find(|(known, _)| known == path)
+        {
+            Some((_, game)) => Ok(game.clone()),
+            None => detect_scummvm_directory_with_executable(path, executable),
+        })
         && found.rejected.is_empty()
         && found.unreadable.is_empty()
         && entry_is_young_enough(entry, !found.games.is_empty(), unix_now())
@@ -1834,11 +1859,17 @@ pub fn discover_scummvm_game_directories_cached(
         String::from_utf8(output?)
             .map_err(|_| ScummVmDetectionError::MalformedOutput("output is not UTF-8".into()))?
     };
-    let discovery = analyse_detection_output(&root, executable, &text)?;
+    let mut confirmed: Vec<(PathBuf, ScummVmDetectedGame)> = Vec::new();
+    let discovery = analyse_detection_output(&root, &text, &mut |path| {
+        let game = detect_scummvm_directory_with_executable(path, executable)?;
+        confirmed.push((path.to_path_buf(), game.clone()));
+        Ok(game)
+    })?;
     let entry = key.map(|key| DiscoveryCacheEntry {
         key,
         output: text,
         checked_unix: unix_now(),
+        confirmed,
     });
     Ok((discovery, entry))
 }
@@ -1848,8 +1879,8 @@ pub fn discover_scummvm_game_directories_cached(
 /// or from the cache.
 fn analyse_detection_output(
     root: &Path,
-    executable: &Path,
     text: &str,
+    confirm: &mut dyn FnMut(&Path) -> Result<ScummVmDetectedGame, ScummVmDetectionError>,
 ) -> Result<ScummVmDiscovery, ScummVmDetectionError> {
     let mut discovery = ScummVmDiscovery::default();
     let rows = match parse_detection_table(text, Some(root))? {
@@ -1900,7 +1931,7 @@ fn analyse_detection_output(
         if contains_deeper_same_game {
             continue;
         }
-        match detect_scummvm_directory_with_executable(&path, executable) {
+        match confirm(&path) {
             Ok(checked)
                 if checked.engine_id == game.engine_id && checked.game_id == game.game_id =>
             {
@@ -2524,6 +2555,59 @@ queen:queen                    Flight of the Amazon Queen (CD/DOS/English)      
 
     #[cfg(unix)]
     #[test]
+    fn a_resumed_scan_does_not_ask_scummvm_again_about_a_finished_unchanged_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let exe = caching_fake(dir.path());
+        // Count every detector start (recursive and per folder), not only the
+        // recursive ones.
+        let script = fs::read_to_string(&exe).unwrap().replace(
+            "[ -n \"$rec\" ] && echo run >> \"$self.count\"",
+            "[ -n \"$rec\" ] && echo run >> \"$self.count\"\necho detect >> \"$self.all\"",
+        );
+        fs::write(&exe, script).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        let starts = || {
+            fs::read_to_string(format!("{}.all", exe.display()))
+                .map(|text| text.lines().count())
+                .unwrap_or(0)
+        };
+        let root = dir.path().join("lib");
+        let game = root.join("Queen");
+        fs::create_dir_all(&game).unwrap();
+        fs::write(game.join("queen.1c"), b"x").unwrap();
+        let (first, entry) = discover_scummvm_game_directories_cached(&root, &exe, None).unwrap();
+        let entry = entry.expect("cache entry");
+        assert_eq!(first.games.len(), 1);
+        assert_eq!(
+            entry.confirmed.len(),
+            1,
+            "only what ScummVM confirmed is kept"
+        );
+        let after_first = starts();
+        assert_eq!(after_first, 2, "one search of the folder, one confirmation");
+        let (again, kept) =
+            discover_scummvm_game_directories_cached(&root, &exe, Some(&entry)).unwrap();
+        assert_eq!(again.games, first.games);
+        assert_eq!(kept.as_ref(), Some(&entry));
+        assert_eq!(starts(), after_first, "nothing is asked again");
+        // An older sidecar without the confirmations still confirms fresh.
+        let mut older = entry.clone();
+        older.confirmed.clear();
+        let (checked, _) =
+            discover_scummvm_game_directories_cached(&root, &exe, Some(&older)).unwrap();
+        assert_eq!(checked.games, first.games);
+        assert_eq!(starts(), after_first + 1);
+        // A changed folder is searched and confirmed again.
+        fs::write(game.join("new.dat"), b"y").unwrap();
+        let (changed, _) =
+            discover_scummvm_game_directories_cached(&root, &exe, Some(&entry)).unwrap();
+        assert_eq!(changed.games.len(), 1);
+        assert_eq!(starts(), after_first + 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_cached_output_with_an_unreadable_row_is_never_reused() {
         let dir = tempfile::tempdir().unwrap();
         let exe = caching_fake(dir.path());
@@ -2943,6 +3027,7 @@ queen:queen                    Flight of the Amazon Queen (CD/DOS/English)      
             key: key.clone(),
             output: NO_GAMES.into(),
             checked_unix: now - age,
+            confirmed: Vec::new(),
         };
         // Within 24 hours the (untrusted, unverifiable) empty result is reused.
         let (young, _) =
