@@ -521,8 +521,8 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
                 set_filter(state, filter);
             }
         }
-        // Check Again for what is shown, also after a check that settled
-        // nothing (owner 2026-12-28).
+        // Check Again for what is shown that a check can still help; games
+        // settled against the current lists are not offered (owner 2027-01-01).
         let name = format!(
             "check-again:{:?}:{}:{}",
             state.filter,
@@ -533,8 +533,9 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
         if again > 0
             && page_kit::secondary_button(ui, &format!("Check again ({again})"))
                 .on_hover_text(
-                    "Checks the games shown here that are not ready against your catalogues \
-                     again, also those an earlier check could not settle. Nothing is renamed.",
+                    "Checks the games shown here that still wait for a check. Games already \
+                     checked against the current lists are left out: add or update a list to \
+                     try those again. Nothing is renamed.",
                 )
                 .clicked()
         {

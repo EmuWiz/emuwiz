@@ -934,10 +934,32 @@ fn second_copy_destination(row: &RuleRow) -> Option<(std::path::PathBuf, String)
     (dest != row.source).then_some((dest, file))
 }
 
+/// A game already checked against the lists installed now, with a firm
+/// answer (in no list, lists disagree, or no list has this kind of file).
+/// Another check would say the same; another list can change it, and the
+/// game is offered again by itself once its lists change.
+pub(super) fn settled_against_current_lists(state: &RuleState, row: &RuleRow) -> bool {
+    use archivefs_core::dat::game_check::CheckState;
+    row.preview.is_err()
+        && matches!(
+            catalogue_route::state_of(state, row),
+            Some(
+                CheckState::AbsentFromCatalogues
+                    | CheckState::Inconclusive
+                    | CheckState::FormatNotSupported
+            )
+        )
+}
+
+/// What the page says where a check of settled games used to be offered.
+pub(super) const ALREADY_CHECKED: &str =
+    "Already checked against the current lists; add or update a list to try again.";
+
 /// The games shown (system and filter) that a check can still help: not
-/// ready, not left out, not title only (ScummVM, collections, 7z/RAR) and
-/// with a check state, so a stored "no catalogue could settle it" counts too.
-/// Missing files are never rows.
+/// ready, not left out, not title only (ScummVM, collections, 7z/RAR), with
+/// a check state, and not already settled against the current lists (owner
+/// 2027-01-01: no rechecks against unchanged catalogues). Missing files are
+/// never rows.
 pub(super) fn check_again_paths(state: &RuleState) -> Vec<std::path::PathBuf> {
     state
         .listed()
@@ -949,6 +971,7 @@ pub(super) fn check_again_paths(state: &RuleState) -> Vec<std::path::PathBuf> {
                 && !keeps_name(row)
                 && !state.excluded.contains(&row.source)
                 && catalogue_route::state_of(state, row).is_some()
+                && !settled_against_current_lists(state, row)
         })
         .map(|row| row.source.clone())
         .collect()

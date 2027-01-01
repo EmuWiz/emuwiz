@@ -267,17 +267,19 @@ fn button(ui: &mut egui::Ui, state: &RuleState, line: &Line, busy: bool) -> Opti
                 .clicked()
                 .then(|| WhyAction::Route(RouteAction::Open(platform.clone()))),
         },
-        // Checked without a result: Check Again is always offered (owner
-        // 2026-12-28), and a catalogue added since makes it worth it.
+        // Checked against the current lists, with an answer: another check
+        // would say the same, so none is offered (owner 2027-01-01). Another
+        // list can change it, and the games are checked again by themselves
+        // when their lists change.
         Cause::KindNotListed | Cause::NotInLists | Cause::Unsettled => {
-            let again = if line.games == 1 {
-                "Check this game again".to_owned()
-            } else {
-                format!("Check these {} games again", line.games)
-            };
-            let mut asked = page_kit::secondary_button(ui, &again)
+            ui.label(
+                egui::RichText::new(super::ALREADY_CHECKED)
+                    .size(page_kit::SMALL)
+                    .color(crate::ui::theme::blue::SECONDARY_TEXT),
+            );
+            let mut asked = page_kit::secondary_button(ui, "Open DAT Catalogues")
                 .clicked()
-                .then(|| WhyAction::Check(line.paths.clone()));
+                .then(|| WhyAction::Route(RouteAction::Open(platform.clone())));
             // No exact check is possible for this kind of file: the names they
             // have can still be tidied, labelled as title only.
             if matches!(line.cause, Cause::KindNotListed | Cause::NotInLists)
@@ -475,8 +477,10 @@ mod tests {
         );
     }
 
+    /// Check Again takes the games a check can still help, never one already
+    /// settled against the current lists.
     #[test]
-    fn check_again_takes_the_games_shown_also_one_a_check_could_not_settle() {
+    fn check_again_leaves_out_games_settled_against_the_current_lists() {
         let mut state = page();
         state.rows.retain(|row| !state.gone.contains(&row.source));
         let mut unsettled = row("/g/unsettled.chd");
@@ -489,21 +493,18 @@ mod tests {
             .platforms
             .insert(PathBuf::from("/g/unsettled.chd"), PCE_CD.into());
         let again = super::super::check_again_paths(&state);
-        assert!(
-            again.contains(&PathBuf::from("/g/unsettled.chd")),
-            "{again:?}"
-        );
         assert!(again.contains(&PathBuf::from("/g/new1.chd")));
+        for settled in ["/g/unsettled.chd", "/g/kind.chd", "/g/n.nes"] {
+            assert!(!again.contains(&PathBuf::from(settled)), "{settled}");
+        }
         assert!(
             !again.contains(&PathBuf::from("/g/left.chd")),
             "left out stays out"
         );
-        assert_eq!(again.len(), 8, "{again:?}");
+        assert_eq!(again.len(), 5, "{again:?}");
         state.system = "NES".into();
-        assert_eq!(
-            super::super::check_again_paths(&state),
-            [PathBuf::from("/g/n.nes")]
-        );
+        assert!(super::super::check_again_paths(&state).is_empty());
+        assert!(super::super::ALREADY_CHECKED.contains("add or update a list"));
     }
 
     #[test]
