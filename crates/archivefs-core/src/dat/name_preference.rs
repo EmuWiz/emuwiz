@@ -151,10 +151,12 @@ pub enum OwnerChoice {
     Use(CandidateKey),
     /// Keep the name the file has now.
     KeepCurrent,
+    /// Decide later: not asked again while nothing changes, and still open to
+    /// the owner.
+    Deferred,
 }
 
-/// A stored decision, with what it was made against. "Decide later" stores
-/// nothing.
+/// A stored decision, with what it was made against.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnerDecision {
     pub choice: OwnerChoice,
@@ -180,7 +182,7 @@ impl OwnerDecision {
                 .all(|candidate| self.offered.contains(&candidate.key()))
             && match &self.choice {
                 OwnerChoice::Use(key) => candidates.iter().any(|c| c.key() == *key),
-                OwnerChoice::KeepCurrent => true,
+                OwnerChoice::KeepCurrent | OwnerChoice::Deferred => true,
             }
     }
 }
@@ -201,6 +203,10 @@ pub enum Preference {
     },
     /// The owner keeps the file's own name.
     KeepCurrent,
+    /// The owner put it off: nothing is renamed and no page asks.
+    Deferred {
+        keys: Vec<CandidateKey>,
+    },
     NeedsChoice {
         keys: Vec<CandidateKey>,
     },
@@ -224,6 +230,9 @@ pub fn choose(
                 why: Why::Owner,
             },
             OwnerChoice::KeepCurrent => Preference::KeepCurrent,
+            OwnerChoice::Deferred => Preference::Deferred {
+                keys: candidates.iter().map(NameCandidate::key).collect(),
+            },
         };
     }
     if candidates.iter().all(|c| c.entry_name == first.entry_name)
@@ -357,6 +366,15 @@ mod tests {
         );
         assert!(matches!(
             choose(&two, &first_wins(), Some(&said), "changed"),
+            Preference::NeedsChoice { .. }
+        ));
+        let later = OwnerDecision::new(OwnerChoice::Deferred, "f", &two);
+        assert!(matches!(
+            choose(&two, &first_wins(), Some(&later), "f"),
+            Preference::Deferred { .. }
+        ));
+        assert!(matches!(
+            choose(&two, &first_wins(), Some(&later), "changed"),
             Preference::NeedsChoice { .. }
         ));
         two.push(named("c", "Game (Japan)"));
