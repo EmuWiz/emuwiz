@@ -1325,8 +1325,16 @@ impl State {
             } else {
                 String::new()
             };
+            // Which system and why (owner, r14): the systems expected to give
+            // the most names for the least reading are checked first.
+            let why = match (&running.phase, &running.at) {
+                (Some(AutoPhase::FirstMatch), Some(system)) => format!(
+                    " Checking {system} now: the systems likely to give the most names for the least reading go first."
+                ),
+                _ => String::new(),
+            };
             return format!(
-                "{what}{of}. Runs at low priority and pauses for anything else you do. This session: {}.",
+                "{what}{of}.{why} Runs at low priority and pauses for anything else you do. This session: {}.",
                 totals(&self.totals)
             );
         }
