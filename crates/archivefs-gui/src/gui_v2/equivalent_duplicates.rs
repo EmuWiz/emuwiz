@@ -7,10 +7,12 @@ use super::{
     backend::{Command, DuplicateRepairRecord},
 };
 use crate::ui::theme;
+use archivefs_core::optical_fingerprint::OpticalExclusionKind;
 use archivefs_core::repair::{
     N64EquivalentGroup, N64EquivalentScanReport, OpticalEquivalentGroup,
-    OpticalEquivalentScanReport, apply_n64_equivalent_group, apply_optical_equivalent_group,
-    scan_n64_equivalent_duplicates, scan_optical_equivalent_duplicates,
+    OpticalEquivalentScanReport, OpticalExcludedCandidate, apply_n64_equivalent_group,
+    apply_optical_equivalent_group, scan_n64_equivalent_duplicates,
+    scan_optical_equivalent_duplicates,
 };
 use archivefs_core::safe_read::TrustedRoots;
 use eframe::egui::{self, RichText};
@@ -507,21 +509,30 @@ impl App {
                 (
                     r.files_examined,
                     r.groups.iter().map(optical_view).collect::<Vec<_>>(),
-                    r.excluded.iter().map(|e| (e.path.clone(), e.reason.clone())).collect::<Vec<_>>(),
                 )
             });
             let n64 = self.equiv.n64.as_ref().map(|r| {
                 (
                     r.files_examined,
                     r.groups.iter().map(n64_view).collect::<Vec<_>>(),
-                    r.excluded.iter().map(|e| (e.path.clone(), e.reason.clone())).collect::<Vec<_>>(),
                 )
             });
-            if let Some((examined, views, excluded)) = optical {
-                self.equivalent_results(ui, EquivalentKind::Optical, examined, &views, &excluded);
+            if let Some((examined, views)) = optical {
+                self.equivalent_results(ui, EquivalentKind::Optical, examined, &views);
+                if let Some(report) = &self.equiv.optical {
+                    discs_left_out(ui, &report.excluded);
+                }
             }
-            if let Some((examined, views, excluded)) = n64 {
-                self.equivalent_results(ui, EquivalentKind::N64, examined, &views, &excluded);
+            if let Some((examined, views)) = n64 {
+                self.equivalent_results(ui, EquivalentKind::N64, examined, &views);
+                if let Some(report) = &self.equiv.n64 {
+                    let left: Vec<_> = report
+                        .excluded
+                        .iter()
+                        .map(|left| (left.path.as_path(), left.reason.as_str()))
+                        .collect();
+                    left_out(ui, "Couldn't decide", "EmuWiz could not prove these match, so no action is offered.", &left);
+                }
             }
             self.zip_loose_section(ui);
         });
@@ -534,7 +545,6 @@ impl App {
         kind: EquivalentKind,
         examined: usize,
         views: &[GroupView],
-        excluded: &[(PathBuf, String)],
     ) {
         ui.separator();
         ui.strong(format!("Results: {}", kind.label()));
@@ -574,21 +584,6 @@ impl App {
                 "Showing the first {} groups; totals include all groups.",
                 super::library_reconciliation::PAGE_SIZE
             ));
-        }
-        if !excluded.is_empty() {
-            ui.label(format!(
-                "Needs review: {} candidates. No automatic choice or move is offered.",
-                excluded.len()
-            ));
-            ui.collapsing(format!("Couldn't decide ({})", excluded.len()), |ui| {
-                ui.label("EmuWiz could not prove these match, so no action is offered.");
-                for (path, reason) in excluded
-                    .iter()
-                    .take(super::library_reconciliation::PAGE_SIZE)
-                {
-                    ui.small(format!("{} — {reason}", path.display()));
-                }
-            });
         }
     }
 
@@ -707,6 +702,66 @@ fn undo_presentation(record: Option<&DuplicateRepairRecord>) -> (&'static str, b
     }
 }
 
+/// The groups of discs that took no part, in the order they are shown, and
+/// what each group means for the person.
+const LEFT_OUT: [(OpticalExclusionKind, &str, &str); 3] = [
+    (
+        OpticalExclusionKind::NotSupportedForComparison,
+        "Not supported for comparison yet",
+        "Nothing is wrong with these discs. EmuWiz cannot compare this form of disc yet, so it does not say whether there is a second copy.",
+    ),
+    (
+        OpticalExclusionKind::CouldNotBeRead,
+        "Could not be read",
+        "EmuWiz could not read these discs, or a file that belongs to one, to the end. Nothing was changed.",
+    ),
+    (
+        OpticalExclusionKind::NotAChdFile,
+        "Not a CHD file",
+        "These are named .chd, but what is inside is not a CHD disc image. An unfinished download can look like this.",
+    ),
+];
+
+fn discs_left_out(ui: &mut egui::Ui, excluded: &[OpticalExcludedCandidate]) {
+    for (kind, title, meaning) in LEFT_OUT {
+        let discs: Vec<_> = excluded
+            .iter()
+            .filter(|disc| disc.kind == kind)
+            .map(|disc| (disc.path.as_path(), disc.plain_reason.as_str()))
+            .collect();
+        left_out(ui, title, meaning, &discs);
+    }
+}
+
+/// One closed group of files that took no part, listed in full. Only the rows
+/// in view are drawn; a name or reason too long for its line is complete when
+/// pointed at.
+fn left_out(ui: &mut egui::Ui, title: &str, meaning: &str, files: &[(&Path, &str)]) {
+    if files.is_empty() {
+        return;
+    }
+    egui::CollapsingHeader::new(format!("{title} ({})", files.len()))
+        .id_salt(("left-out", title))
+        .show(ui, |ui| {
+            ui.label(meaning);
+            let line = ui.text_style_height(&egui::TextStyle::Body);
+            let row = line * 2.0 + ui.spacing().item_spacing.y;
+            egui::ScrollArea::vertical()
+                .id_salt(("left-out-list", title))
+                .max_height(320.0)
+                .auto_shrink([false, true])
+                .show_rows(ui, row, files.len(), |ui, shown| {
+                    for (path, reason) in &files[shown] {
+                        let name = path.file_name().unwrap_or(path.as_os_str());
+                        ui.add(egui::Label::new(name.to_string_lossy()).truncate())
+                            .on_hover_text(path.display().to_string());
+                        ui.add(egui::Label::new(egui::RichText::new(*reason).weak()).truncate())
+                            .on_hover_text(*reason);
+                    }
+                });
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -761,6 +816,64 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("Matching canonical content"))
         );
+    }
+
+    #[test]
+    fn discs_that_took_no_part_are_sorted_into_plain_groups_and_all_listed() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        let disc = |name: String, kind, why: &str| OpticalExcludedCandidate {
+            path: PathBuf::from("/games").join(name),
+            reason: "developer wording".into(),
+            kind,
+            plain_reason: why.into(),
+        };
+        let mut discs: Vec<_> = (0..150)
+            .map(|n| {
+                disc(
+                    format!("Disc {n:03}.chd"),
+                    OpticalExclusionKind::NotSupportedForComparison,
+                    "An older form of CHD.",
+                )
+            })
+            .collect();
+        discs.push(disc(
+            "Download.chd".into(),
+            OpticalExclusionKind::NotAChdFile,
+            "The file does not begin like a CHD.",
+        ));
+        let mut harness = Harness::builder()
+            .with_size(egui::vec2(700.0, 500.0))
+            .build_ui(move |ui| discs_left_out(ui, &discs));
+        harness.run();
+        assert!(
+            harness
+                .query_by_label_contains("Could not be read")
+                .is_none()
+        );
+        harness.get_by_label("Not a CHD file (1)").click();
+        harness.run();
+        harness.get_by_label("Download.chd");
+        harness.get_by_label("The file does not begin like a CHD.");
+        harness.get_by_label("Not a CHD file (1)").click();
+        harness
+            .get_by_label("Not supported for comparison yet (150)")
+            .click();
+        harness.run();
+        harness.get_by_label_contains("Nothing is wrong with these discs.");
+        harness.get_by_label("Disc 000.chd");
+        // Scrolled to the end, the last of them is there.
+        harness.get_by_label("Disc 000.chd").hover();
+        for _ in 0..40 {
+            harness.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, -400.0),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+            });
+            harness.run();
+        }
+        harness.get_by_label("Disc 149.chd");
+        assert!(harness.query_by_label_contains("developer").is_none());
     }
 
     #[test]
