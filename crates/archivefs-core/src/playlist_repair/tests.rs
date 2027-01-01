@@ -11,6 +11,7 @@ fn entry(file: &str, crc: Option<&str>) -> Entry {
 fn list(name: &str, entries: Vec<Entry>) -> PlaylistRead {
     PlaylistRead {
         path: PathBuf::from(name),
+        sha256: String::new(),
         entries,
     }
 }
@@ -304,4 +305,124 @@ fn a_folder_inside_the_same_systems_folder_is_the_same_system() {
         kind_of(&got, "/old/gba/a.zip"),
         Kind::Proven(Proof::Catalogue, _)
     ));
+}
+
+mod apply_tests {
+    use super::super::apply::{self, ListPlan, State};
+    use super::super::sha256_hex;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+
+    const LIST: &str = "{\n  \"version\": \"1.5\",\n  \"default_core_path\": \"\",\n  \"items\": [\n    {\n      \"path\": \"/old/gb/A.gb\",\n      \"label\": \"A\",\n      \"core_path\": \"DETECT\",\n      \"crc32\": \"12345678|crc\",\n      \"db_name\": \"gb.lpl\",\n      \"unknown_field\": 7\n    },\n    {\n      \"path\": \"/old/gb/B.gb\",\n      \"label\": \"B\",\n      \"core_path\": \"DETECT\",\n      \"crc32\": \"DETECT\",\n      \"db_name\": \"gb.lpl\"\n    }\n  ]\n}\n";
+
+    struct Setup {
+        _dir: tempfile::TempDir,
+        folder: PathBuf,
+        list: PathBuf,
+        plan: ListPlan,
+    }
+
+    fn setup() -> Setup {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("records");
+        std::fs::create_dir_all(&folder).unwrap();
+        let list = dir.path().join("gb.lpl");
+        std::fs::write(&list, LIST).unwrap();
+        // Only A is planned; B stays as it is.
+        let plan = ListPlan {
+            playlist: list.clone(),
+            before_sha256: sha256_hex(LIST.as_bytes()),
+            moves: BTreeMap::from([("/old/gb/A.gb".into(), "/new/gb/A.gb".into())]),
+        };
+        Setup {
+            _dir: dir,
+            folder,
+            list,
+            plan,
+        }
+    }
+
+    #[test]
+    fn only_planned_entries_change_and_undo_restores_the_list_byte_for_byte() {
+        let s = setup();
+        let done = apply::apply(&s.folder, "pr-1", &[s.plan.clone()], false, 100).unwrap();
+        assert_eq!((done.written.len(), done.entries), (1, 1));
+        let after = std::fs::read_to_string(&s.list).unwrap();
+        assert_eq!(after, LIST.replace("/old/gb/A.gb", "/new/gb/A.gb"));
+        assert!(
+            after.contains("/old/gb/B.gb"),
+            "an entry not planned is untouched"
+        );
+        let record = apply::load(&s.folder, "pr-1").unwrap();
+        assert_eq!(record.lists[0].state, State::Written);
+        assert_eq!(
+            std::fs::read_to_string(&record.lists[0].backup).unwrap(),
+            LIST
+        );
+
+        let undone = apply::undo(&s.folder, "pr-1", false, 200).unwrap();
+        assert_eq!(undone.restored, vec![s.list.clone()]);
+        assert_eq!(std::fs::read_to_string(&s.list).unwrap(), LIST);
+        assert_eq!(
+            apply::load(&s.folder, "pr-1").unwrap().lists[0].state,
+            State::Undone
+        );
+    }
+
+    #[test]
+    fn nothing_is_written_while_the_front_end_runs() {
+        let s = setup();
+        let error = apply::apply(&s.folder, "pr-1", &[s.plan.clone()], true, 100).unwrap_err();
+        assert_eq!(error, apply::RUNNING);
+        assert_eq!(std::fs::read_to_string(&s.list).unwrap(), LIST);
+        assert!(
+            apply::load(&s.folder, "pr-1").is_err(),
+            "no record, nothing started"
+        );
+        assert!(apply::undo(&s.folder, "pr-1", true, 1).is_err());
+    }
+
+    #[test]
+    fn a_list_that_changed_since_the_preview_is_left_exactly_as_it_is() {
+        let s = setup();
+        let changed = LIST.replace("\"label\": \"B\"", "\"label\": \"My B\"");
+        std::fs::write(&s.list, &changed).unwrap();
+        let done = apply::apply(&s.folder, "pr-1", &[s.plan.clone()], false, 100).unwrap();
+        assert!(done.written.is_empty());
+        assert_eq!(done.skipped.len(), 1);
+        assert_eq!(std::fs::read_to_string(&s.list).unwrap(), changed);
+        assert!(apply::load(&s.folder, "pr-1").is_err());
+    }
+
+    #[test]
+    fn a_list_written_to_since_gets_only_this_repairs_paths_put_back() {
+        let s = setup();
+        apply::apply(&s.folder, "pr-1", &[s.plan.clone()], false, 100).unwrap();
+        // RetroArch adds an entry and edits a label after the repair.
+        let later = std::fs::read_to_string(&s.list)
+            .unwrap()
+            .replace("\"label\": \"B\"", "\"label\": \"My B\"");
+        std::fs::write(&s.list, &later).unwrap();
+        let undone = apply::undo(&s.folder, "pr-1", false, 200).unwrap();
+        assert_eq!(undone.by_path, vec![s.list.clone()]);
+        assert_eq!(
+            std::fs::read_to_string(&s.list).unwrap(),
+            LIST.replace("\"label\": \"B\"", "\"label\": \"My B\"")
+        );
+    }
+
+    #[test]
+    fn the_fingerprint_follows_the_bytes_and_every_move() {
+        let s = setup();
+        let one = apply::fingerprint(&[s.plan.clone()]);
+        let mut other = s.plan.clone();
+        other
+            .moves
+            .insert("/old/gb/B.gb".into(), "/new/gb/B.gb".into());
+        assert_ne!(one, apply::fingerprint(&[other]));
+        let mut changed = s.plan.clone();
+        changed.before_sha256 = sha256_hex(b"x");
+        assert_ne!(one, apply::fingerprint(&[changed]));
+        assert_eq!(one, apply::fingerprint(&[s.plan.clone()]));
+    }
 }

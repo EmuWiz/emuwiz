@@ -1,8 +1,9 @@
 //! `playlist-repair-preview`: where the games of RetroArch playlists went.
 //! Read only: it changes no playlist, opens the library read only, scans no
 //! folder and writes only the evidence file named with `--lines`.
+use archivefs_core::playlist_repair::apply as writer;
 use archivefs_core::playlist_repair::{
-    Counts, Disk, Kind, Left, PlaylistRead, library, preview, read_playlist,
+    Counts, Disk, Kind, Left, PlaylistRead, Preview, Proof, Unread, library, preview, read_playlist,
 };
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -71,48 +72,90 @@ fn words(kind: &Kind) -> (&'static str, String) {
     }
 }
 
-pub fn run(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
-    let usage = "usage: playlist-repair-preview --lists <playlists folder> [--lists <folder>...] --library <library.sqlite3> --journal <rename journal folder> [--lines <file to write>]";
-    let (mut folders, mut library_path, mut journal, mut lines_file) =
-        (Vec::new(), None, None, None);
+struct Args {
+    folders: Vec<PathBuf>,
+    library: PathBuf,
+    journal: PathBuf,
+    lines_file: Option<PathBuf>,
+    record: Option<PathBuf>,
+    fingerprint: Option<String>,
+    operation: Option<String>,
+    unticked: std::collections::BTreeSet<Proof>,
+}
+
+fn parse(name: &str, args: Vec<String>, needs_library: bool) -> Result<Args, String> {
+    let usage = format!(
+        "usage: {name} --lists <playlists folder> [--lists <folder>...] --library <library.sqlite3> --journal <rename journal folder> [--tier-off checksum|size|catalogue]... [--lines <file>] [--record <folder> --fingerprint <hex>] [--operation <id>]"
+    );
+    let mut parsed = Args {
+        folders: Vec::new(),
+        library: PathBuf::new(),
+        journal: PathBuf::new(),
+        lines_file: None,
+        record: None,
+        fingerprint: None,
+        operation: None,
+        unticked: std::collections::BTreeSet::new(),
+    };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--lists" => folders.extend(args.next().map(PathBuf::from)),
-            "--library" => library_path = args.next().map(PathBuf::from),
-            "--journal" => journal = args.next().map(PathBuf::from),
-            "--lines" => lines_file = args.next().map(PathBuf::from),
+            "--lists" => parsed.folders.extend(args.next().map(PathBuf::from)),
+            "--library" => parsed.library = args.next().map(PathBuf::from).unwrap_or_default(),
+            "--journal" => parsed.journal = args.next().map(PathBuf::from).unwrap_or_default(),
+            "--lines" => parsed.lines_file = args.next().map(PathBuf::from),
+            "--record" => parsed.record = args.next().map(PathBuf::from),
+            "--fingerprint" => parsed.fingerprint = args.next(),
+            "--operation" => parsed.operation = args.next(),
+            "--tier-off" => {
+                let tier = match args.next().as_deref() {
+                    Some("checksum") => Proof::Checksum,
+                    Some("size") => Proof::Size,
+                    Some("catalogue") => Proof::Catalogue,
+                    _ => {
+                        return Err(format!(
+                            "--tier-off takes checksum, size or catalogue.\n{usage}"
+                        ));
+                    }
+                };
+                parsed.unticked.insert(tier);
+            }
             other => {
                 return Err(format!(
-                    "playlist-repair-preview: unknown argument {other}. Nothing was run.\n{usage}"
-                )
-                .into());
+                    "{name}: unknown argument {other}. Nothing was run.\n{usage}"
+                ));
             }
         }
     }
-    let (Some(library_path), Some(journal)) = (library_path, journal) else {
-        return Err(
-            format!("playlist-repair-preview needs --library and --journal.\n{usage}").into(),
-        );
-    };
-    if folders.is_empty() {
-        return Err(
-            format!("playlist-repair-preview needs at least one --lists folder.\n{usage}").into(),
-        );
+    if needs_library
+        && (parsed.library.as_os_str().is_empty() || parsed.journal.as_os_str().is_empty())
+    {
+        return Err(format!("{name} needs --library and --journal.\n{usage}"));
     }
-    let started = std::time::Instant::now();
+    if needs_library && parsed.folders.is_empty() {
+        return Err(format!(
+            "{name} needs at least one --lists folder.\n{usage}"
+        ));
+    }
+    Ok(parsed)
+}
+
+type Prepared = (Vec<PlaylistRead>, Vec<Unread>, Preview);
+
+/// What a preview and an apply both start from: the lists read, and the preview.
+fn prepare(args: &Args) -> Result<Prepared, Box<dyn std::error::Error>> {
     let mut files = Vec::new();
-    for folder in &folders {
+    for folder in &args.folders {
         lists_in(folder, &mut files);
     }
-    let (mut lists, mut unread): (Vec<PlaylistRead>, Vec<_>) = (Vec::new(), Vec::new());
+    let (mut lists, mut unread): (Vec<PlaylistRead>, Vec<Unread>) = (Vec::new(), Vec::new());
     for file in &files {
         match read_playlist(file) {
             Ok(list) => lists.push(list),
             Err(why) => unread.push(why),
         }
     }
-    let evidence = library::evidence(&library_path, &journal)?;
+    let evidence = library::evidence(&args.library, &args.journal)?;
     let exists = |path: &Path| std::fs::metadata(path).is_ok();
     let size_of = |path: &Path| std::fs::metadata(path).ok().map(|meta| meta.len());
     let result = preview(
@@ -123,6 +166,76 @@ pub fn run(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
             size_of: &size_of,
         },
     );
+    Ok((lists, unread, result))
+}
+
+/// `playlist-repair-apply`: writes exactly what the preview with this
+/// fingerprint showed.
+pub fn apply(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
+    let args = parse("playlist-repair-apply", args, true)?;
+    let (Some(record), Some(fingerprint)) = (args.record.clone(), args.fingerprint.clone()) else {
+        return Err("playlist-repair-apply needs --record <folder> and --fingerprint <what the preview printed>. Nothing was changed.".into());
+    };
+    let (lists, _, result) = prepare(&args)?;
+    let plans = writer::plans(&result, &lists, &args.unticked);
+    let now = writer::fingerprint(&plans);
+    if now != fingerprint {
+        return Err(format!(
+            "The preview is not what it was (its fingerprint is {now}, not {fingerprint}): a list, a file or the records changed. Preview again. Nothing was changed."
+        )
+        .into());
+    }
+    let stamp = archivefs_core::dat::sources::now_unix();
+    let operation = args.operation.unwrap_or_else(|| format!("pr-{stamp}"));
+    std::fs::create_dir_all(&record)?;
+    let running = archivefs_core::retroarch_playlist_relink::retroarch_is_running();
+    let done = writer::apply(&record, &operation, &plans, running, stamp)?;
+    let mut out = format!(
+        "Playlist repair {}: {} lists rewritten, {} entries re-pointed; a copy of each list is kept beside it.\n",
+        done.operation,
+        done.written.len(),
+        done.entries
+    );
+    for (list, why) in &done.skipped {
+        let _ = writeln!(out, "Left as it is: {}: {why}", list.display());
+    }
+    let _ = writeln!(
+        out,
+        "Undo: playlist-repair-undo --record {} --operation {}",
+        record.display(),
+        done.operation
+    );
+    Ok(out)
+}
+
+/// `playlist-repair-undo`: takes a repair back.
+pub fn undo(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
+    let args = parse("playlist-repair-undo", args, false)?;
+    let (Some(record), Some(operation)) = (args.record, args.operation) else {
+        return Err("playlist-repair-undo needs --record <folder> and --operation <id>. Nothing was changed.".into());
+    };
+    let running = archivefs_core::retroarch_playlist_relink::retroarch_is_running();
+    let done = writer::undo(
+        &record,
+        &operation,
+        running,
+        archivefs_core::dat::sources::now_unix(),
+    )?;
+    let mut out = format!(
+        "Playlist repair {operation} taken back: {} lists put back byte for byte, {} by path (they had been written to since).\n",
+        done.restored.len(),
+        done.by_path.len()
+    );
+    for (list, why) in &done.left {
+        let _ = writeln!(out, "Left as it is: {}: {why}", list.display());
+    }
+    Ok(out)
+}
+
+pub fn run(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
+    let args = parse("playlist-repair-preview", args, true)?;
+    let started = std::time::Instant::now();
+    let (lists, unread, result) = prepare(&args)?;
     let mut out = String::new();
     let entries: usize = lists.iter().map(|list| list.entries.len()).sum();
     let _ = writeln!(
@@ -154,7 +267,14 @@ pub fn run(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
     for one in &unread {
         let _ = writeln!(out, "Not read: {}: {}", one.playlist.display(), one.why);
     }
-    if let Some(file) = lines_file {
+    let plans = writer::plans(&result, &lists, &args.unticked);
+    let _ = writeln!(
+        out,
+        "Fingerprint of what an apply would write ({} lists): {}",
+        plans.len(),
+        writer::fingerprint(&plans)
+    );
+    if let Some(file) = args.lines_file {
         let mut text = String::new();
         for line in &result.lines {
             let (kind, to) = words(&line.kind);

@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+pub mod apply;
 pub mod library;
 #[cfg(test)]
 mod tests;
@@ -119,6 +120,9 @@ pub struct Line {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaylistRead {
     pub path: PathBuf,
+    /// SHA-256 of the file's bytes as read: an apply refuses a list that is
+    /// not exactly this any more.
+    pub sha256: String,
     pub entries: Vec<Entry>,
 }
 
@@ -177,8 +181,17 @@ pub fn read_playlist(path: &Path) -> Result<PlaylistRead, Unread> {
         .collect();
     Ok(PlaylistRead {
         path: path.to_path_buf(),
+        sha256: sha256_hex(text.as_bytes()),
         entries,
     })
+}
+
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// The checksum RetroArch saved in `crc32` (`"ABCD1234|crc"`), if it is a real one.
@@ -514,9 +527,25 @@ impl Preview {
     /// would write into that list (a line left in another list is not used).
     #[must_use]
     pub fn ticked_moves_for(&self, playlist: &Path) -> BTreeMap<PathBuf, PathBuf> {
+        self.chosen_moves_for(playlist, &BTreeSet::new())
+    }
+
+    /// [`Self::ticked_moves_for`] with whole tiers of proof unticked.
+    #[must_use]
+    pub fn chosen_moves_for(
+        &self,
+        playlist: &Path,
+        unticked: &BTreeSet<Proof>,
+    ) -> BTreeMap<PathBuf, PathBuf> {
         self.lines
             .iter()
-            .filter(|line| line.playlist == playlist && line.kind.ticked())
+            .filter(|line| {
+                line.playlist == playlist
+                    && match &line.kind {
+                        Kind::Proven(proof, _) => !unticked.contains(proof),
+                        _ => false,
+                    }
+            })
             .filter_map(|line| Some((line.old.clone(), line.kind.target()?.to_path_buf())))
             .collect()
     }

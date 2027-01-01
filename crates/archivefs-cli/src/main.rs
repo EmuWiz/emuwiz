@@ -1465,6 +1465,12 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         "playlist-repair-preview" => {
             print!("{}", playlist_preview::run(args.collect())?);
         }
+        "playlist-repair-apply" => {
+            print!("{}", playlist_preview::apply(args.collect())?);
+        }
+        "playlist-repair-undo" => {
+            print!("{}", playlist_preview::undo(args.collect())?);
+        }
         "rename-picture-repair" => {
             print!("{}", picture_preview::repair(args.collect())?);
         }
