@@ -277,7 +277,7 @@ fn wizzy_says_what_needs_the_person_then_what_is_unchecked() {
     assert!(
         unchecked
             .words
-            .starts_with("4 games are waiting for their first check."),
+            .starts_with("4 games are awaiting their first check."),
         "{}",
         unchecked.words
     );
@@ -543,7 +543,7 @@ fn wizzy_never_says_check_again_for_games_never_checked_or_without_a_list() {
     assert!(
         first
             .words
-            .starts_with("1,500 games are waiting for their first check."),
+            .starts_with("1,500 games are awaiting their first check."),
         "{}",
         first.words
     );
@@ -578,7 +578,7 @@ fn wizzy_never_says_check_again_for_games_never_checked_or_without_a_list() {
     .unwrap();
     assert!(
         both.words
-            .starts_with("7 games are waiting for their first check."),
+            .starts_with("7 games are awaiting their first check."),
         "{}",
         both.words
     );
@@ -588,14 +588,17 @@ fn wizzy_never_says_check_again_for_games_never_checked_or_without_a_list() {
         both.words
     );
     assert!(
-        both.words.contains("No list covers another 5 games"),
+        both.words
+            .contains("No suitable catalogue is available for another 5 games"),
         "{}",
         both.words
     );
 
     let no_list = advice(&with(|t| t.no_catalogue = 40), Some((0, 0, 0))).unwrap();
     assert!(
-        no_list.words.starts_with("No list covers 40 games"),
+        no_list
+            .words
+            .starts_with("No suitable catalogue is available for 40 games"),
         "{}",
         no_list.words
     );
@@ -610,7 +613,7 @@ fn wizzy_never_says_check_again_for_games_never_checked_or_without_a_list() {
     assert!(
         no_match
             .words
-            .contains("12 games were checked with no match: checking again will not change that"),
+            .contains("12 games were checked, no catalogue match: checking again will not change"),
         "{}",
         no_match.words
     );

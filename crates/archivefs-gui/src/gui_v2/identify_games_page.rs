@@ -666,7 +666,7 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
     let no_list_too = |words: &mut String| {
         if no_list > 0 {
             words.push_str(&format!(
-                " No list covers another {}; add one under DAT Catalogues.",
+                " No suitable catalogue is available for another {}; add a list under DAT Catalogues.",
                 lists::games(no_list)
             ));
         }
@@ -676,7 +676,7 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
     {
         let name = archivefs_core::platform::display_name_for(&card.platform);
         let mut words = format!(
-            "{} {} waiting for {} first check. Start with {name}; it only reads your files.",
+            "{} {} awaiting {} first check. Start with {name}; it only reads your files.",
             lists::games(first),
             if first == 1 { "is" } else { "are" },
             if first == 1 { "its" } else { "their" },
@@ -718,8 +718,9 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
         let name = archivefs_core::platform::display_name_for(&card.platform);
         return Some(Advice {
             words: format!(
-                "No list covers {}, most of them {name}, so a check cannot name them. Add a \
-                 list for them under DAT Catalogues; they are then checked for the first time.",
+                "No suitable catalogue is available for {}, most of them {name}: no list covers \
+                 them, so a check cannot name them. Add a list under DAT Catalogues; they then \
+                 get their first check.",
                 lists::games(no_list),
             ),
             button: "Open DAT Catalogues".into(),
@@ -729,7 +730,8 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
     let mut words = "Everything I can check is checked. Nothing needs you here.".to_owned();
     if not_listed > 0 {
         words.push_str(&format!(
-            " {} {} checked with no match: checking again will not change that, another list can.",
+            " {} {} checked, no catalogue match: checking again will not change that, another \
+             list can.",
             lists::games(not_listed),
             if not_listed == 1 { "was" } else { "were" },
         ));
