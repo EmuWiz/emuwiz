@@ -43,6 +43,12 @@ class JudgeTest(unittest.TestCase):
         self.assertIn('already looked different', V.judge([run(), run()], alive=[True, True], same_start=[True, False])['why'])
         self.assertTrue(V.judge([run(), run()], alive=[True, True], same_start=[True, True])['passed'])
 
+    def test_only_the_value_kind_has_a_judge_and_the_others_say_so(self):
+        self.assertIsNone(V.not_yet(V.VALUE_HOLDS))
+        self.assertIn('cannot be verified automatically yet (debug menus and hidden content)', V.not_yet('screen_reached'))
+        self.assertIn('unlocks and level selection', V.not_yet('state_reached'))
+        self.assertIn('no check', V.not_yet('the screen changed'))
+
 class FilesTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.dir = self.tmp.name

@@ -9,6 +9,20 @@ import json, os
 
 MIN_RUNS = 2   # a single run proves nothing: the same result is needed at least twice
 
+# One verification record, one judge per kind of objective. Only the first exists; the others are named so a finding of that kind
+# says plainly why it stays experimental instead of being judged by the wrong test ("the screen changed" is never a test).
+VALUE_HOLDS = 'value_holds'
+KINDS = {
+    VALUE_HOLDS: 'infinite resources (lives, health, money, time): the value falls without the code and holds with it',
+    'state_reached': 'unlocks and level selection: a game state that cannot be reached without the code is reached with it, twice from the same start',
+    'screen_reached': 'debug menus and hidden content: a named screen is reached with the code and not without, told by game state or a recognisable screen, not by a changed picture',
+}
+def not_yet(kind):
+    """Why a finding of this kind gets no automatic verdict, or None when a judge exists for it."""
+    if kind == VALUE_HOLDS: return None
+    if kind in KINDS: return 'this kind of discovery cannot be verified automatically yet (' + KINDS[kind].split(':')[0] + '); it stays experimental until a person confirms it'
+    return 'this kind of discovery has no check; it stays experimental'
+
 def value(ram, addr, size=1, mask=0xffff):
     """The big-endian value of `size` bytes at `addr` in one saved memory image, or None when it is not inside it."""
     at = addr & mask
@@ -54,7 +68,7 @@ def check(prefixes, addr, size=1, mask=0xffff, alive=None, same_start=None, save
     """Judges the experiments whose files start with each of `prefixes`. The verdict, with every number it rests on, is written to
     `save_to` (beside the job record) so the evidence stays with the result. Returns the verdict."""
     verdict = judge([read_run(p, addr, size, mask) for p in prefixes], alive, same_start)
-    verdict.update(address=addr, size=size, experiments=[os.path.basename(p) for p in prefixes])
+    verdict.update(kind=VALUE_HOLDS, address=addr, size=size, experiments=[os.path.basename(p) for p in prefixes])
     if save_to:
         tmp = save_to + '.tmp'
         with open(tmp, 'w') as f: json.dump(verdict, f, indent=1)

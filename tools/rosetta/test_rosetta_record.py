@@ -161,17 +161,20 @@ class RunnerTest(unittest.TestCase):
                       {'title': 'Writes elsewhere too', 'status': 'unverified lead', 'recipe': dict(watch, ram_writes=[{'addr': 0xFFFF10, 'value': 3}, {'addr': 0xFFFE10, 'value': 3}]),
                        'verify_runs': ['research/e1', 'research/e1-again'], 'verify_alive': [True, True], 'verify_same_start': [True, True]},
                       {'title': 'No screen comparison', 'status': 'unverified lead', 'recipe': watch, 'verify_runs': ['research/e1', 'research/e1-again']},
+                      {'title': 'A debug menu', 'status': 'unverified lead', 'recipe': {'verify_kind': 'screen_reached'}, 'verify_runs': ['research/e1', 'research/e1-again']},
                       {'title': 'Tried once', 'status': 'unverified lead', 'recipe': watch, 'verify_runs': ['research/e1']},
                       {'title': 'A screen change', 'status': 'screen change reproduced (meaning needs a human look at the picture)', 'recipe': {}}]
         self.seconds = 12 * 60   # the whole budget was used, and a verified result still ends as done
         self.run_job(objective={'kind': 'goal', 'goal_id': 'lives'})
         d = self.record({'kind': 'goal', 'goal_id': 'lives'})
-        self.assertEqual([f['proof'] for f in d['findings']], ['verified'] + ['experimental'] * 5)
-        self.assertEqual((d['state'], d['reason']), ('done', '1 verified, 5 experimental'))
+        self.assertEqual([f['proof'] for f in d['findings']], ['verified'] + ['experimental'] * 6)
+        self.assertEqual((d['state'], d['reason']), ('done', '1 verified, 6 experimental'))
         kept = json.load(open(f"{self.root}/research/jobs/{d['job_key']}/{d['findings'][0]['evidence']}"))
         self.assertEqual((kept['passed'], kept['runs'][0]), (True, {'control': [3, 2], 'test': [3, 3]}))
         self.assertIn('still fell', d['findings'][1]['verification'])
         self.assertIn('writes somewhere other', d['findings'][2]['verification'])
+        self.assertEqual((d['findings'][0]['kind'], d['findings'][4]['kind']), ('value_holds', 'screen_reached'))
+        self.assertIn('cannot be verified automatically yet', d['findings'][4]['verification'])
 
     def test_a_used_up_budget_stops_the_look_for_good(self):
         self.seconds = 5 * 60

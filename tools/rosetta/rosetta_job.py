@@ -91,6 +91,10 @@ def close_record(rec, r, minutes):
         """A finding is checked only when the engine named the value it is about (`recipe.watch`) and ran its experiment at least
         twice (`verify_runs`: the experiments' file prefixes). Everything else stays experimental."""
         src = source.get(f['id']) or {}; watch = (src.get('recipe') or {}).get('watch') or {}; runs = src.get('verify_runs') or []
+        kind = (src.get('recipe') or {}).get('verify_kind') or (V.VALUE_HOLDS if 'addr' in watch else None)
+        if kind is None: return None
+        f['kind'] = kind
+        if V.not_yet(kind): f['verification'] = V.not_yet(kind); return None
         if 'addr' not in watch or len(runs) < V.MIN_RUNS: return None
         if not isinstance(src.get('verify_alive'), list) or not isinstance(src.get('verify_same_start'), list): return None   # no screen comparison, no verdict
         size, mask = int(watch.get('size') or 1), 0x1ffff if r.get('system') == 'snes' else 0xffff
