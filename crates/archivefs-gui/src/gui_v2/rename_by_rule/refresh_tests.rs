@@ -282,6 +282,13 @@ fn an_extra_copy_is_not_a_review_case() {
         state.kind = RuleKind::Catalogue;
     });
     let review = |state: &RuleState| super::view::count_for_tests(state, RowFilter::Review);
+    // Unchecked games are not review (they wait for identification).
+    assert_eq!(review(&state), 0);
+    for row in &mut state.rows {
+        row.refusal = Some(RefusalKind::Conflict(
+            archivefs_core::dat::rom_organisation::model::ConflictKind::DestinationExists,
+        ));
+    }
     assert_eq!(review(&state), 2);
     state.rows[0].refusal = Some(RefusalKind::ExtraCopy);
     assert_eq!(review(&state), 1);
