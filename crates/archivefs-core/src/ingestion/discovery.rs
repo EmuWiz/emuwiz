@@ -1085,7 +1085,7 @@ fn discover_direct_file(
         return discover_amiga_adz_floppy(path, source_root, structural_evidence);
     }
     if matches!(extension.as_str(), "hdf" | "hdfx") {
-        return discover_ambiguous_disk_image(path, source_root);
+        return discover_ambiguous_disk_image(path, source_root, structural_evidence, annotate);
     }
     if matches!(extension.as_str(), "lha" | "lzh") {
         return discover_whdload_archive(path, source_root, structural_evidence, annotate);
@@ -1716,14 +1716,37 @@ fn discover_amiga_image(path: &Path, source_root: &Path) -> GameDiscovery {
 ///    known platform even though the exact disk format wasn't verified.
 /// 3. Neither -> visible but flagged [`SkipReason::AmbiguousPlatform`]:
 ///    genuinely unresolved which format/platform this is.
-fn discover_ambiguous_disk_image(path: &Path, source_root: &Path) -> GameDiscovery {
+fn discover_ambiguous_disk_image(
+    path: &Path,
+    source_root: &Path,
+    structural_evidence: &mut Vec<DiscoveredStructuralEvidence>,
+    annotate: &mut dyn FnMut(&[SlaveArtifact]) -> String,
+) -> GameDiscovery {
     if let Ok(disk) = amiga_disk::inspect_amiga_image(path) {
+        let mut explanation = amiga_explanation(&disk);
+        // No catalogue lists hard-disk images, so what the image says about
+        // itself is the evidence there is: a WHDLoad install names its game,
+        // publisher and install version in its own `.slave` file.
+        let slaves = whdload_slaves_inside(&disk);
+        if !slaves.is_empty() {
+            for slave in &slaves {
+                structural_evidence.push(DiscoveredStructuralEvidence {
+                    path: path.to_path_buf(),
+                    observation: amiga_disk::structural_discovered_slave_observation(slave),
+                });
+            }
+            explanation.push(' ');
+            explanation.push_str(&whdload_inside_explanation(&slaves));
+            let artifacts: Vec<SlaveArtifact> =
+                slaves.iter().map(|slave| slave.artifact.clone()).collect();
+            explanation.push_str(&annotate(&artifacts));
+        }
         return accepted(
             path.to_path_buf(),
             ContainerKind::DirectFile,
             ContentKind::AmigaImage,
             identity_for(path, source_root),
-            amiga_explanation(&disk),
+            explanation,
         );
     }
 
@@ -1749,6 +1772,111 @@ fn discover_ambiguous_disk_image(path: &Path, source_root: &Path) -> GameDiscove
                 .to_string(),
         ),
     }
+}
+
+/// How far a scan looks inside one hard-disk image for a WHDLoad install:
+/// the top folder and one level below it, a few small `.slave` files, and a
+/// fixed number of 512-byte reads. A WHDLoad install keeps its `.slave` at
+/// the top, so an ordinary image costs a few dozen reads.
+fn hdf_scan_limits() -> amiga_disk::PartitionTraversalLimits {
+    amiga_disk::PartitionTraversalLimits {
+        max_directory_depth: 1,
+        max_directory_entries: 2_000,
+        max_nodes_visited: 2_000,
+        max_slave_candidates: 4,
+        max_individual_slave_bytes: 1024 * 1024,
+        max_total_slave_bytes: 2 * 1024 * 1024,
+        max_block_reads: 12_000,
+    }
+}
+
+/// The valid WHDLoad slaves inside the first few partitions of an Amiga
+/// hard-disk image. Nothing found, or a filesystem the reader does not
+/// know, is simply no evidence: the image is still an Amiga image.
+fn whdload_slaves_inside(disk: &AmigaDisk) -> Vec<amiga_disk::DiscoveredSlave> {
+    let limits = hdf_scan_limits();
+    let mut found = Vec::new();
+    for partition in disk.rdb.partitions.iter().take(4) {
+        if let Ok(discovery) = amiga_disk::discover_whdload_slaves(disk, partition, &limits, None) {
+            found.extend(discovery.candidates);
+        }
+        if found.len() >= limits.max_slave_candidates {
+            break;
+        }
+    }
+    found.truncate(limits.max_slave_candidates);
+    found
+}
+
+/// What a WHDLoad install inside a hard-disk image says about itself, in
+/// words: its game name, publisher line and install version. These come
+/// from inside the file, so they are a description to suggest a name from,
+/// never a catalogue match.
+pub(crate) fn whdload_inside_explanation(slaves: &[amiga_disk::DiscoveredSlave]) -> String {
+    let one = |slave: &amiga_disk::DiscoveredSlave| {
+        let parsed = &slave.artifact.parsed;
+        let mut text = match parsed.name.as_deref().map(plain_line) {
+            Some(name) if !name.is_empty() => format!("\"{name}\""),
+            _ => "a game it does not name (an older install format)".to_string(),
+        };
+        if let Some(copyright) = parsed.copyright.as_deref().map(plain_line)
+            && !copyright.is_empty()
+        {
+            text.push_str(&format!(" ({copyright})"));
+        }
+        if let Some(version) = parsed.info.as_deref().and_then(install_version_line) {
+            text.push_str(&format!(", install {version}"));
+        }
+        text.push_str(&format!(" [{}]", slave.in_image_path));
+        text
+    };
+    if slaves.len() == 1 {
+        format!(
+            "WHDLoad install inside the image: {}. Read from inside the file; no catalogue lists hard-disk images.",
+            one(&slaves[0])
+        )
+    } else {
+        format!(
+            "{} WHDLoad installs inside the image: {}. Read from inside the file; no catalogue lists hard-disk images.",
+            slaves.len(),
+            slaves.iter().map(one).collect::<Vec<_>>().join("; ")
+        )
+    }
+}
+
+/// One line of readable text: control and non-ASCII bytes of a slave's own
+/// text become spaces, runs of spaces and dashes used as decoration go.
+fn plain_line(text: &str) -> String {
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_ascii_graphic() { c } else { ' ' })
+        .collect();
+    cleaned
+        .split_whitespace()
+        .filter(|word| word.chars().any(|c| c.is_ascii_alphanumeric()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The line of a slave's information text that gives the install version
+/// ("Version 1.2 (20.08.2006)", "V1.1 (09-Jul-2006)"), if it has one.
+fn install_version_line(info: &str) -> Option<String> {
+    info.split(|c: char| c == '\n' || c == '\r' || (c as u32) == 0xFF)
+        .map(plain_line)
+        .find_map(|line| {
+            let lower = line.to_ascii_lowercase();
+            let at = lower.find("version ").or_else(|| {
+                lower.match_indices('v').map(|(at, _)| at).find(|&at| {
+                    (at == 0 || lower.as_bytes()[at - 1] == b' ')
+                        && lower.as_bytes().get(at + 1).is_some_and(u8::is_ascii_digit)
+                })
+            })?;
+            let version = line[at..].trim();
+            lower[at..]
+                .chars()
+                .any(|c| c.is_ascii_digit())
+                .then(|| version.to_string())
+        })
 }
 
 fn amiga_explanation(disk: &AmigaDisk) -> String {
