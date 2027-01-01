@@ -8,6 +8,7 @@ fn nothing_found() -> confirmed_folders_page::FolderSystems {
         candidates: Vec::new(),
         note: None,
         reasons: Vec::new(),
+        links: Vec::new(),
         review: None,
         stopped_part_way: None,
         unsystemed: Default::default(),

@@ -794,10 +794,10 @@ pub use known_discoveries::{
     KnownDiscoveries, KnownDiscoveriesError, KnownDiscovery, KnownGame, KnownLaunch, KnownMystery,
     KnownProvenance, KnownRestoration, LaunchRefusal as KnownLaunchRefusal,
     LoadingLevel as KnownLoading, MAX_SESSION_STATE_BYTES, MatchGap as KnownGap, MuseumCounts,
-    MuseumKind, NOT_TESTED_LABEL, PREVIOUS_LIST_NAME, RefreshReport as KnownRefreshReport,
-    RestorationOrigin, RestorationRoom, RestorationVersion, Tier as KnownTier, TrySaves,
-    discovery_serial, load_known_discoveries, parse_known_discoveries, refresh_known_discoveries,
-    session_state_name, undo_refresh,
+    MuseumKind, NOT_TESTED_LABEL, PREVIOUS_LIST_NAME, Proof as KnownProof,
+    RefreshReport as KnownRefreshReport, RestorationOrigin, RestorationRoom, RestorationVersion,
+    Tier as KnownTier, TrySaves, discovery_serial, load_known_discoveries, parse_known_discoveries,
+    refresh_known_discoveries, session_state_name, undo_refresh,
 };
 pub use launch_activation::{
     ActivationMethod, ActivationStep, LaunchMethod, MAME as EXPLORE_MAME, MAX_FRAME, runner_can,
@@ -1024,8 +1024,10 @@ pub use retroarch_bezel::{
     flatpak_overlay_root, prepare_retroarch_bezel_plan,
 };
 pub use retroarch_cheat_guard::{
-    OWN_CHEATS_KEPT, execute_guarded_cheat_apply, execute_guarded_cheat_rollback,
-    retroarch_cheat_replaceable, retroarch_preview_replaceable,
+    CHEAT_FILE_WRITES, MAX_FINGERPRINT_BYTES, OWN_CHEATS_KEPT, WrittenCht,
+    execute_guarded_cheat_apply, execute_guarded_cheat_rollback, game_fingerprint, record_tie,
+    retroarch_cheat_replaceable, retroarch_preview_replaceable, tie_to_current_contents,
+    written_cht_for_game,
 };
 pub use retroarch_cheat_library::{
     RETROARCH_CHEAT_LIBRARY_MAX_DEPTH, RETROARCH_CHEAT_LIBRARY_MAX_ENTRIES,

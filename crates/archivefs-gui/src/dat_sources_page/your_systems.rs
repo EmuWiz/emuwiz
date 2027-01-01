@@ -149,10 +149,14 @@ pub(super) fn rows(
                     .to_owned(),
             )
         } else if let Some(needed) = &system.needed {
-            let how = if needed.automatic {
-                "Main list not there yet"
-            } else {
-                ADD_YOURSELF
+            let how = match (
+                state == CatalogueSupport::InstalledWorking,
+                needed.automatic,
+            ) {
+                (true, true) => "Installed; main list not there",
+                (true, false) => "Installed; add the main list yourself",
+                (false, true) => "Main list not there yet",
+                (false, false) => ADD_YOURSELF,
             };
             (how.to_owned(), format!("{}. {}", needed.name, needed.why))
         } else {
@@ -239,9 +243,6 @@ impl Filter {
 
 pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut DatSourcesPageUi) {
     let rows = rows(&view.catalogue_coverage, view.system_parts.as_deref());
-    if rows.is_empty() && !view.coverage_loading && !view.coverage_unreadable {
-        return;
-    }
     widgets::full_width_card(ui, |ui| {
         ui.label(egui::RichText::new("Your systems").size(18.0).strong());
         if view.coverage_unreadable {
@@ -252,8 +253,14 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut 
             });
         } else if view.coverage_loading {
             ui.weak("Counting your library…");
-        } else if view.system_parts.is_none() {
+        } else if view.system_parts.is_none() && !rows.is_empty() {
             ui.weak("Your games are still being checked over; the figures follow.");
+        }
+        if rows.is_empty() {
+            if !view.coverage_loading && !view.coverage_unreadable {
+                ui.weak("No systems yet. Add your games and they are listed here.");
+            }
+            return;
         }
         ui.horizontal_wrapped(|ui| {
             ui.label("Find a system");
@@ -266,7 +273,7 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut 
             .iter()
             .filter(|row| matches(row, &ui_state.system_search, ui_state.system_filter))
             .collect();
-        if shown.is_empty() && !rows.is_empty() {
+        if shown.is_empty() {
             ui.weak("No system matches.");
         }
         egui::ScrollArea::both()
@@ -389,6 +396,22 @@ mod tests {
     fn nothing_is_shown_as_zero_before_the_count_arrives() {
         let rows = rows(&[covered("NES")], None);
         assert_eq!(rows[0].standing, None);
+    }
+
+    #[test]
+    fn an_installed_list_is_not_hidden_by_a_missing_main_list() {
+        let mut row = covered("NES");
+        row.support.state = CatalogueSupport::InstalledWorking;
+        row.needed =
+            archivefs_core::dat::catalogue_support::needed_catalogue("NES", &Default::default());
+        assert!(row.needed.is_some());
+        let rows = rows(&[row], None);
+        assert!(
+            rows[0].catalogue.starts_with("Installed;"),
+            "{}",
+            rows[0].catalogue
+        );
+        assert!(matches(&rows[0], "", Filter::NeedsCatalogue));
     }
 
     #[test]

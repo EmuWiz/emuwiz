@@ -325,7 +325,7 @@ fn entry_line(line: &str) -> Option<(&str, u32, &str)> {
         .then_some((&line[..start], index, rest))
 }
 
-pub(super) fn history_options(data_dir: &Path) -> CheatHistoryOptions {
+pub(crate) fn history_options(data_dir: &Path) -> CheatHistoryOptions {
     CheatHistoryOptions {
         journal_root: data_dir.join(CHEAT_INSTALL_RUNS_DIRECTORY_NAME),
         backup_root: data_dir.join(CHEAT_INSTALL_BACKUPS_DIRECTORY_NAME),

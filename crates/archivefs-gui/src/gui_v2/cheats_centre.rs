@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use archivefs_core::cheat_finder::cheat_store::CheatStore;
+use archivefs_core::cheat_finder::cheat_store::{CheatStore, Stage};
 use eframe::egui::{self, Color32, Rect, RichText, Sense, Stroke, vec2};
 
 use super::{
@@ -44,6 +44,9 @@ const COUNT_AGAIN: Duration = Duration::from_secs(10);
 struct SavedGame {
     id: i64,
     cheats: usize,
+    /// How many of them the person saw change the game (stage 3). The rest
+    /// are experimental: imported, or written to memory and not confirmed.
+    confirmed: usize,
     last_saved: u64,
 }
 
@@ -55,7 +58,10 @@ pub(super) struct CheatsCentre {
     /// The games found for a search, for the library they were found in.
     found: Option<(String, usize, Vec<i64>)>,
     saved: Vec<SavedGame>,
-    counting: Option<Receiver<Vec<SavedGame>>>,
+    /// Why the saved cheats could not be read, when they could not: shown as
+    /// unavailable, never as "none saved".
+    saved_unavailable: Option<String>,
+    counting: Option<Receiver<Result<Vec<SavedGame>, String>>>,
     counted: Option<Instant>,
     /// Bring the game picker, or the saved cheats, into view once.
     to_picker: bool,
@@ -163,12 +169,34 @@ impl CheatsCentre {
         self.game = Some(game);
     }
 
+    /// The games with saved cheats as last counted, for the Museum's "Your own
+    /// discoveries"; an unreadable store is an error, never an empty list.
+    pub(super) fn own_discoveries(&self) -> Result<Vec<super::museum_own::Own>, String> {
+        if let Some(why) = &self.saved_unavailable {
+            return Err(why.clone());
+        }
+        Ok(self
+            .saved
+            .iter()
+            .map(|saved| super::museum_own::Own {
+                game: saved.id,
+                cheats: saved.cheats,
+                confirmed: saved.confirmed,
+            })
+            .collect())
+    }
+
     /// Counts the saved cheats away from the drawing thread, now and then.
-    fn count_saved(&mut self, context: &egui::Context, library: &Arc<Library>) {
+    pub(super) fn count_saved(&mut self, context: &egui::Context, library: &Arc<Library>) {
         if let Some(counting) = &self.counting {
             match counting.try_recv() {
-                Ok(saved) => {
+                Ok(Ok(saved)) => {
                     self.saved = saved;
+                    self.saved_unavailable = None;
+                    self.counting = None;
+                }
+                Ok(Err(why)) => {
+                    self.saved_unavailable = Some(why);
                     self.counting = None;
                 }
                 Err(TryRecvError::Empty) => return,
@@ -179,15 +207,19 @@ impl CheatsCentre {
             return;
         }
         self.counted = Some(Instant::now());
-        let Ok(root) = super::game_cheats::store_root() else {
-            return;
+        let root = match super::game_cheats::store_root() {
+            Ok(root) => root,
+            Err(why) => {
+                self.saved_unavailable = Some(why);
+                return;
+            }
         };
         let (library, repaint) = (library.clone(), context.clone());
         let (sender, receiver) = channel();
         let started = std::thread::Builder::new()
             .name("emuwiz-saved-cheats".into())
             .spawn_worker_thread(move || {
-                let _ = sender.send(games_with_cheats(&root, &library));
+                let _ = sender.send(saved_games(&root, &library));
                 repaint.request_repaint();
             });
         self.counting = started.is_ok().then_some(receiver);
@@ -333,21 +365,31 @@ fn tags_of(name: &str) -> String {
 /// Library games whose file has the name and size of one with saved cheats,
 /// last saved first. Only for finding the way back to a game: its cheats are
 /// shown and used only after the file itself proved to be that game.
+#[cfg(test)]
 fn games_with_cheats(root: &Path, library: &Library) -> Vec<SavedGame> {
+    saved_games(root, library).unwrap_or_default()
+}
+
+/// The same, telling a store that could not be read apart from one that
+/// holds nothing: no store yet is "nothing saved", an unreadable one is an
+/// error the page shows.
+fn saved_games(root: &Path, library: &Library) -> Result<Vec<SavedGame>, String> {
     // Looking never makes a store that is not there.
     if !root.join("games").is_dir() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(games) = CheatStore::open(root).and_then(|store| store.all_games()) else {
-        return Vec::new();
-    };
-    let mut wanted: std::collections::HashMap<(String, u64), (usize, u64)> = games
+    let games = CheatStore::open(root).and_then(|store| store.all_games())?;
+    let mut wanted: std::collections::HashMap<(String, u64), (usize, usize, u64)> = games
         .into_iter()
         .map(|(key, cheats)| {
             let last = cheats.iter().map(|cheat| cheat.saved_at).max();
+            let confirmed = cheats
+                .iter()
+                .filter(|cheat| cheat.stage == Stage::BehaviourVerified)
+                .count();
             (
                 (key.basename_hint, key.size),
-                (cheats.len(), last.unwrap_or(0)),
+                (cheats.len(), confirmed, last.unwrap_or(0)),
             )
         })
         .collect();
@@ -363,16 +405,17 @@ fn games_with_cheats(root: &Path, library: &Library) -> Vec<SavedGame> {
             continue;
         };
         let key = (name.to_string_lossy().into_owned(), size);
-        if let Some((cheats, last_saved)) = wanted.remove(&key) {
+        if let Some((cheats, confirmed, last_saved)) = wanted.remove(&key) {
             saved.push(SavedGame {
                 id: game.archive.id,
                 cheats,
+                confirmed,
                 last_saved,
             });
         }
     }
     saved.sort_by_key(|game| std::cmp::Reverse(game.last_saved));
-    saved
+    Ok(saved)
 }
 
 fn cheats_word(count: usize) -> String {

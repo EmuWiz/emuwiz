@@ -53,6 +53,8 @@ pub(super) struct State {
     pub error: Option<String>,
     /// Why a folder cannot be reached, in plain words, by folder.
     pub reasons: std::collections::HashMap<PathBuf, String>,
+    /// Folders that are links, with the place each leads to.
+    pub links: std::collections::HashMap<PathBuf, PathBuf>,
     /// The games a folder's confirmation leaves alone, read when the person
     /// presses Review: the folder, then what was found.
     pub review: Option<(PathBuf, folders::ReviewSamples)>,
@@ -106,6 +108,8 @@ pub(super) struct FolderSystems {
     pub candidates: Vec<Candidate>,
     pub note: Option<String>,
     pub reasons: Vec<(PathBuf, String)>,
+    /// Folders that are links, with the place each leads to.
+    pub links: Vec<(PathBuf, PathBuf)>,
     pub review: Option<(PathBuf, folders::ReviewSamples)>,
     /// What was asked stopped part-way (the error): never shown as a finished
     /// activity, although the page is read again to show what was done.
@@ -143,6 +147,7 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
             candidates: Vec::new(),
             note: None,
             reasons: Vec::new(),
+            links: Vec::new(),
             review: None,
             stopped_part_way: None,
             unsystemed: Unsystemed::default(),
@@ -162,6 +167,7 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
             candidates: Vec::new(),
             note: None,
             reasons: Vec::new(),
+            links: Vec::new(),
             review: None,
             stopped_part_way: None,
             unsystemed: Unsystemed::default(),
@@ -308,7 +314,7 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         archivefs_core::Database::open_or_create(database_path)
     }
     .map_err(|e| e.to_string())?;
-    let rules = folders::load(&store)
+    let rules: Vec<(Rule, RuleState)> = folders::load(&store)
         .map_err(|e| e.to_string())?
         .rules
         .into_iter()
@@ -330,6 +336,19 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
                 .map(|reason| (c.folder.clone(), reason.plain()))
         })
         .collect();
+    // Only folders that answered just now.
+    let links = candidates
+        .iter()
+        .filter(|c| c.reachable())
+        .map(|c| &c.folder)
+        .chain(
+            rules
+                .iter()
+                .filter(|(_, state)| *state == RuleState::Active)
+                .map(|(rule, _)| &rule.folder),
+        )
+        .filter_map(|folder| folders::link_target(folder).map(|to| (folder.clone(), to)))
+        .collect();
     let review = match action {
         FolderAction::Review(folder, platform) => Some((
             folder.clone(),
@@ -349,6 +368,7 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         candidates,
         note,
         reasons,
+        links,
         review,
         stopped_part_way,
         unsystemed,
@@ -372,48 +392,35 @@ pub(super) fn look_at_folder_names(database_path: &Path) -> Option<String> {
     look_again_note(database_path, &folders::store_path(database_path))
 }
 
+/// PlayStation packages an earlier scan took out of their folder's system go
+/// back, before the folder names are looked at. How many.
+pub(super) fn put_packages_back(database_path: &Path) -> usize {
+    // Never creates a library.
+    if !database_path.exists() {
+        return 0;
+    }
+    archivefs_core::Database::open_or_create(database_path)
+        .and_then(|mut database| database.put_back_switched_packages())
+        .unwrap_or_else(|error| {
+            log::warn!("putting PlayStation packages back failed: {error}");
+            0
+        })
+}
+
 /// What is said of system folders that were not confirmed by themselves: why,
 /// and that nothing is asked of the person.
 fn left_out_words(left_out: &[std::path::PathBuf]) -> String {
-    let (links, unstorable): (Vec<_>, Vec<_>) = left_out.iter().partition(|folder| {
-        std::fs::symlink_metadata(folder).is_ok_and(|meta| meta.file_type().is_symlink())
-    });
-    let names = |folders: &[&std::path::PathBuf]| {
-        folders
-            .iter()
-            .map(|folder| folder_name(folder))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let mut words = Vec::new();
-    if !links.is_empty() {
-        words.push(format!(
-            "{} system folder{} {} to a folder in another place: {}. A saved folder rule belongs \
-             to a real folder, so none is saved for a link.",
-            links.len(),
-            plural(links.len()),
-            if links.len() == 1 {
-                "is a link"
-            } else {
-                "are links"
-            },
-            names(&links),
-        ));
-    }
-    if !unstorable.is_empty() {
-        words.push(format!(
-            "{} folder{} with a name EmuWiz cannot store: {}. No folder rule is saved for {}.",
-            unstorable.len(),
-            plural(unstorable.len()),
-            names(&unstorable),
-            if unstorable.len() == 1 { "it" } else { "them" },
-        ));
-    }
-    words.push(
-        "You need to do nothing: their games keep the system their folder's name gives them."
-            .into(),
-    );
-    words.join(" ")
+    let names = left_out
+        .iter()
+        .map(|folder| folder_name(folder))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{} folder{} with a name EmuWiz cannot store: {names}. No folder rule is saved for {}. You need to do nothing: their games keep the system their folder's name gives them.",
+        left_out.len(),
+        plural(left_out.len()),
+        if left_out.len() == 1 { "it" } else { "them" },
+    )
 }
 
 fn look_again_note(database_path: &Path, store: &Path) -> Option<String> {
@@ -642,6 +649,7 @@ impl App {
     /// systems from folder names: what it did, Show (the page), Undo (the one
     /// bulk Undo) or Hide. Nothing here changes anything but Undo.
     pub(super) fn folder_names_notice_row(&mut self, ui: &mut egui::Ui) {
+        self.packages_notice_row(ui);
         let Some(text) = self.folder_names_notice.clone() else {
             return;
         };
@@ -675,6 +683,29 @@ impl App {
             self.start_folder_action(FolderAction::UndoFolderNames);
         } else if show {
             self.go(Route::FolderSystems);
+        }
+    }
+
+    /// The packages put back; Undo is at the top of History.
+    fn packages_notice_row(&mut self, ui: &mut egui::Ui) {
+        let Some(packages) = self.packages_notice else {
+            return;
+        };
+        let (mut show, mut hide) = (false, false);
+        page_kit::card_frame(ui, |ui| {
+            let text = super::history_system_choices::put_back_note(packages);
+            ui.add(egui::Label::new(text).wrap());
+            ui.horizontal_wrapped(|ui| {
+                show = ui.button("Show in History").clicked();
+                hide = ui.small_button("Hide").clicked();
+            });
+        });
+        ui.add_space(page_kit::GAP);
+        if show || hide {
+            self.packages_notice = None;
+        }
+        if show {
+            self.go(Route::Section(super::routes::Section::History));
         }
     }
 
@@ -745,6 +776,7 @@ impl App {
                 state.rules = found.rules;
                 state.candidates = found.candidates;
                 state.reasons = found.reasons.into_iter().collect();
+                state.links = found.links.into_iter().collect();
                 state.unsystemed = found.unsystemed;
                 state.choices = found.choices;
                 state.names_undoable = found.names_undoable;
@@ -1013,6 +1045,7 @@ impl App {
                             .strong(),
                     )
                     .on_hover_text(candidate.folder.display().to_string());
+                    ui.weak(where_it_is(&candidate.folder, &state.links));
                     ui.label(format!("The folder name suggests {name}"));
                     ui.horizontal_wrapped(|ui| {
                         page_kit::status_chip(
@@ -1156,6 +1189,7 @@ impl App {
                             .strong(),
                     )
                     .on_hover_text(rule.folder.display().to_string());
+                    ui.weak(where_it_is(&rule.folder, &state.links));
                     ui.label(archivefs_core::platform::display_name_for(&rule.platform));
                     if rule.by_name {
                         ui.label("From the folder's name. You did not confirm this.");
@@ -1171,7 +1205,6 @@ impl App {
                         archivefs_core::platform::display_name_for(&rule.platform),
                         rule.by_name,
                     ) {
-                        ui.label(rule.folder.display().to_string());
                         ui.label(why);
                     }
                     ui.horizontal_wrapped(|ui| {
@@ -1314,7 +1347,16 @@ fn told_apart<'a>(folder: &Path, shown: impl Iterator<Item = &'a Path>) -> Strin
     }
 }
 
-/// The folder's own name for a card title; the full path is on hover.
+/// Where a folder is, and for a link the place its games really are: two
+/// folders of one system are told apart by this.
+fn where_it_is(folder: &Path, links: &std::collections::HashMap<PathBuf, PathBuf>) -> String {
+    match links.get(folder) {
+        Some(to) => format!("{} (a link to {})", folder.display(), to.display()),
+        None => folder.display().to_string(),
+    }
+}
+
+/// The folder's own name for a card title; [`where_it_is`] stands below it.
 fn folder_name(folder: &Path) -> String {
     folder
         .file_name()
@@ -1878,15 +1920,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_linked_system_folder_is_explained_and_asks_nothing() {
+    fn two_folders_of_one_system_say_where_each_is() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("elsewhere")).unwrap();
         let link = root.path().join("ps3");
         std::os::unix::fs::symlink(root.path().join("elsewhere"), &link).unwrap();
-        let words = left_out_words(&[link]);
-        assert!(words.starts_with("1 system folder is a link to a folder in another place: ps3."));
-        assert!(words.contains("You need to do nothing"), "{words}");
-        assert!(!words.contains("cannot store"), "{words}");
+        let links =
+            std::collections::HashMap::from([(link.clone(), folders::link_target(&link).unwrap())]);
+        let words = where_it_is(&link, &links);
+        assert!(words.contains("/ps3 (a link to ") && words.contains("/elsewhere)"));
+        assert_eq!(where_it_is(Path::new("/games/PS3"), &links), "/games/PS3");
     }
 
     #[test]

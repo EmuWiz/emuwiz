@@ -51,9 +51,9 @@ pub struct VerifiedSystem {
 
 /// Device, inode, size, modification and change times of a file, where the
 /// storage keeps them honestly.
-type FileStamp = (u64, u64, u64, (i64, i64), (i64, i64));
+pub(crate) type FileStamp = (u64, u64, u64, (i64, i64), (i64, i64));
 
-fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+pub(crate) fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
     use std::os::unix::fs::MetadataExt;
     let m = std::fs::symlink_metadata(path).ok()?;
     if crate::identity_source::hashing::storage_is_weak(path) {
