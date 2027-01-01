@@ -518,7 +518,28 @@ pub fn list_pictures_approving(
         .collect();
     keep_both(&mut out, &settled, &displaced);
     retire_parked(&mut out);
+    let carried_names: BTreeSet<OsString> =
+        carried_after.iter().map(|(_, name)| name.clone()).collect();
+    keep_needed(&mut out, &carried_names);
     out
+}
+
+/// A picture whose content is already where its game wants it is redundant
+/// only when no game needs it where it is. One at the name of a game file
+/// that is there when the rename is over stays, unless another picture is on
+/// its way to that name: taking it to recovery storage would leave that game
+/// without a picture.
+fn keep_needed(out: &mut PictureListing, carried: &BTreeSet<OsString>) {
+    let arriving: BTreeSet<PathBuf> = out.moves.iter().map(|(_, to)| to.clone()).collect();
+    for line in &mut out.lines {
+        if line.action == Action::Duplicate
+            && !parked(&line.from)
+            && !arriving.contains(&line.from)
+            && stem(&line.from).is_some_and(|name| carried.contains(&name))
+        {
+            line.action = Action::Reuse;
+        }
+    }
 }
 
 /// A name a renamed game shares with a game file that was not renamed can
@@ -1155,6 +1176,46 @@ mod shared_name_tests {
         share_names(&mut out, &wants, &BTreeSet::new(), &taking);
         let beside = temp.path().join("a (alternative).png");
         assert_eq!(out.moves, [(held.clone(), beside), (stranded, held)]);
+    }
+
+    /// Three games that passed their names round share one picture's
+    /// content. The copy at a name a game still carries is not redundant:
+    /// it stays. One at a name no game carries, and one under a temporary
+    /// name, still go to recovery storage.
+    #[test]
+    fn a_redundant_picture_stays_at_the_name_of_a_game_that_is_there() {
+        let at = |name: &str| PathBuf::from("/pictures").join(name);
+        let mut out = PictureListing::default();
+        for from in [
+            "A [a2].png",
+            "A [a9].png",
+            "A [a3] (swapping).png",
+            "A [a4].png",
+        ] {
+            out.lines.push(Line {
+                action: Action::Duplicate,
+                from: at(from),
+                to: Some(at("A [a] (alternative).png")),
+                evidence: Evidence::Proven,
+            });
+        }
+        // Another picture is on its way to the last one's name.
+        out.moves.push((at("A [a5].png"), at("A [a4].png")));
+        let carried: BTreeSet<OsString> = ["A [a2]", "A [a3] (swapping)", "A [a4]"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        keep_needed(&mut out, &carried);
+        let actions: Vec<Action> = out.lines.iter().map(|line| line.action).collect();
+        assert_eq!(
+            actions,
+            [
+                Action::Reuse,
+                Action::Duplicate,
+                Action::Duplicate,
+                Action::Duplicate
+            ]
+        );
     }
 
     /// A picture parked under a temporary name does not stay parked when its
