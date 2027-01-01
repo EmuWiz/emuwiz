@@ -1,4 +1,5 @@
 use super::super::check_games::GameOutcome;
+use super::super::frame_memo::{COUNTS_BEHIND, COUNTS_CURRENT};
 use super::*;
 
 const CDTV: &str = "Commodore CDTV";
@@ -391,4 +392,86 @@ fn a_disc_no_installed_list_names_with_certainty_is_offered_its_list() {
         )
         .is_empty()
     );
+}
+
+/// A long list of three systems, every game checked and in no installed list.
+fn long_page() -> RuleState {
+    let mut state = RuleState::default();
+    for n in 0..super::super::frame_memo::LONG_LIST + 100 {
+        let path = PathBuf::from(format!("/g/{n}.bin"));
+        state.rows.push(row(&path.to_string_lossy()));
+        let system = [CDTV, NES, "Amiga"][n % 3];
+        state.platforms.insert(path.clone(), system.into());
+        state
+            .check_games
+            .set_outcome(path, GameOutcome::NotInCatalogue);
+    }
+    state
+}
+
+/// The page asks for every system, several times a frame: a look through all
+/// games for each made every redraw of a large library take over a second.
+#[test]
+fn a_long_list_is_looked_through_once_for_all_its_systems() {
+    let state = long_page();
+    let before = state.worked_out();
+    for _ in 0..20 {
+        for system in [CDTV, NES, "Amiga", "No such system"] {
+            let counted = waiting(&state, system);
+            assert_eq!(counted.for_list, waiting_for_list(&state, system).len());
+            assert_eq!(counted.unnamed > 0, system != "No such system");
+        }
+    }
+    assert_eq!(state.worked_out(), before + 1, "one look for every system");
+}
+
+/// The same number of outcomes as before a check, but another one: the counts
+/// follow.
+#[test]
+fn a_check_done_again_is_seen_although_the_number_of_outcomes_is_the_same() {
+    let mut state = long_page();
+    let before = waiting(&state, CDTV);
+    let game = PathBuf::from("/g/0.bin");
+    state.check_games.forget(std::slice::from_ref(&game));
+    state
+        .check_games
+        .set_outcome(game, GameOutcome::KindNotListed);
+    state.settles(before.without_known_list + 1, |state| {
+        waiting(state, CDTV).without_known_list
+    });
+}
+
+/// While a preview adds rows, and when rows are made again, the counts of a
+/// moment ago stand for a moment and then follow; how many games a rename
+/// covers is never old.
+#[test]
+fn counts_wait_their_turn_and_what_a_rename_covers_does_not() {
+    let mut state = long_page();
+    let before = waiting(&state, CDTV);
+    assert_eq!(state.ready_count(), 0);
+    let context = eframe::egui::Context::default();
+    state.draw_again_for_old_answers(&context);
+    assert_eq!(state.counts_line(), Some(COUNTS_CURRENT));
+    state.hold_old_answers(true);
+    let (path, more) = (PathBuf::from("/g/more.bin"), row("/g/more.bin"));
+    state.rows.push(more);
+    state.platforms.insert(path, CDTV.into());
+    let looks = state.worked_out();
+    assert_eq!(waiting(&state, CDTV), before, "not its turn yet");
+    assert_eq!(state.worked_out(), looks);
+    state.draw_again_for_old_answers(&context);
+    assert_eq!(state.counts_line(), Some(COUNTS_BEHIND), "the page says so");
+    state.ready_count();
+    assert_eq!(state.worked_out(), looks + 1, "counted at once");
+    state.hold_old_answers(false);
+    state.settles(before.unnamed + 1, |state| waiting(state, CDTV).unnamed);
+    state.draw_again_for_old_answers(&context);
+    waiting(&state, CDTV);
+    state.draw_again_for_old_answers(&context);
+    assert_eq!(state.counts_line(), Some(COUNTS_CURRENT));
+    // Another list: nothing of the old one is shown for a moment.
+    state.rows.pop();
+    state.hold_old_answers(true);
+    state.another_list();
+    assert_eq!(waiting(&state, CDTV), before);
 }

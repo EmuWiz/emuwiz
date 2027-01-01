@@ -649,6 +649,9 @@ pub enum SkipKind {
     /// Another file already has the new name (often a correctly named copy
     /// of the same game: a duplicate). Nothing is overwritten.
     DestinationExists,
+    /// The new name is held by a file with exactly the same bytes: an extra
+    /// copy of a game already named correctly. Left as it is; not a decision.
+    ExtraCopy,
     /// A file whose name differs from the new name only by case exists.
     CaseOnly,
     /// Another game in the same list would get the same name.
@@ -698,12 +701,58 @@ impl RuleRow {
                 ConflictKind::CaseOnlyExists | ConflictKind::CaseOnlyInPlan,
             )) => SkipKind::CaseOnly,
             Some(RefusalKind::Conflict(ConflictKind::SameNameInPlan)) => SkipKind::SameNameInList,
+            Some(RefusalKind::ExtraCopy) => SkipKind::ExtraCopy,
             Some(RefusalKind::SaveNameTaken) => SkipKind::SaveNameTaken,
             Some(RefusalKind::TitleOnly(_)) => SkipKind::ArchiveTitleOnly,
             // This page's own reasons: its own words, defined beside it.
             None => SkipKind::of_reason(reason),
         })
     }
+}
+
+/// One extra copy: `copy` holds exactly the bytes of `kept`, which already
+/// has the name the rule wants. Both stay as they are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraCopy {
+    pub kept: std::path::PathBuf,
+    pub copy: std::path::PathBuf,
+    pub size: u64,
+}
+
+impl RuleRow {
+    /// The extra copy this row is, when it is one: the kept file is the one
+    /// that has the wanted name, and both files are compared again now. READS
+    /// FILES: call it on a worker, never while a page draws.
+    pub fn extra_copy(&self) -> Option<ExtraCopy> {
+        if self.refusal != Some(super::game_rename::RefusalKind::ExtraCopy) {
+            return None;
+        }
+        let proposed = self.proposed.as_ref()?;
+        let mut name = std::ffi::OsString::from(&proposed.stem);
+        if let Some(extension) = self.source.extension() {
+            name.push(".");
+            name.push(extension);
+        }
+        let kept = self.source.with_file_name(name);
+        // The kept file is named only if it is, right now, a different file
+        // with exactly these bytes: never a name nobody compared.
+        if !super::game_rename::same_bytes_elsewhere(&self.source, &kept) {
+            return None;
+        }
+        Some(ExtraCopy {
+            kept,
+            copy: self.source.clone(),
+            size: std::fs::metadata(&self.source).map_or(0, |meta| meta.len()),
+        })
+    }
+}
+
+/// Every extra copy among the rows, in row order. READS FILES: each row's two
+/// files are compared byte for byte again, so call it on a worker, never while
+/// a page draws. To only count the extra copies, count the rows whose
+/// `refusal` is `RefusalKind::ExtraCopy`: that reads nothing.
+pub fn extra_copies<'a>(rows: impl IntoIterator<Item = &'a RuleRow>) -> Vec<ExtraCopy> {
+    rows.into_iter().filter_map(RuleRow::extra_copy).collect()
 }
 
 /// How many rows are not renamed, by kind, most first (then by kind). Pure:
@@ -1510,6 +1559,44 @@ mod tests {
         for row in rows {
             assert_eq!(row.preview.unwrap_err(), SWAP_WITH_ARCHIVE);
         }
+    }
+
+    #[test]
+    fn an_extra_copy_names_the_kept_file_it_was_compared_with_and_only_that() {
+        use super::super::game_rename::RefusalKind;
+        let temp = tempfile::tempdir().unwrap();
+        let kept = temp.path().join("Game (USA).gb");
+        let copy = temp.path().join("Game copy.gb");
+        let other = temp.path().join("Other.gb");
+        std::fs::write(&kept, vec![3u8; 70_000]).unwrap();
+        std::fs::write(&copy, vec![3u8; 70_000]).unwrap();
+        std::fs::write(&other, vec![4u8; 70_000]).unwrap();
+        let row = |source: &std::path::Path, refusal: Option<RefusalKind>| RuleRow {
+            source: source.to_path_buf(),
+            title: "Game".into(),
+            current: "x".into(),
+            proposed: Some(CandidateName {
+                stem: "Game (USA)".into(),
+                label: "catalogue".into(),
+                status: CandidateStatus::Applicable,
+                audited: None,
+                disc_tracks: Vec::new(),
+            }),
+            candidates: Vec::new(),
+            agreed: None,
+            preview: Err("x".into()),
+            refusal,
+        };
+        let rows = [
+            row(&copy, Some(RefusalKind::ExtraCopy)),
+            row(&other, Some(RefusalKind::ExtraCopy)),
+            row(&copy, Some(RefusalKind::SaveNameTaken)),
+        ];
+        let found = extra_copies(&rows);
+        assert_eq!(found.len(), 1, "a file that differs now is not named");
+        assert_eq!(found[0].kept, kept);
+        assert_eq!(found[0].copy, copy);
+        assert_eq!(found[0].size, 70_000);
     }
 
     #[test]

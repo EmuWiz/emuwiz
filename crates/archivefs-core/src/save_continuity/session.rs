@@ -279,6 +279,9 @@ pub struct SessionLaunch {
     pub emulator_version: Option<String>,
     /// The process EmuWiz starts is a launcher, not the emulator itself.
     pub through_launcher: bool,
+    /// The exact emulator build and core, where that could be told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran_with: Option<super::ran_with::RanWith>,
 }
 
 /// What showed that a session's game really ran, and when it was seen.
@@ -1612,6 +1615,23 @@ impl SessionJournal {
         record.emuwiz_marks = (!kept.is_empty()).then_some(kept);
         self.write(&record)?;
         Ok(record)
+    }
+
+    /// Notes the version, core and exact build of what was started, looked
+    /// up once the process was there. What it was started as stays.
+    pub fn note_ran_with(
+        &self,
+        session_id: &str,
+        launch: &SessionLaunch,
+    ) -> Result<(), ContinuityError> {
+        let mut record = self.get(session_id)?;
+        record.launch.core.clone_from(&launch.core);
+        record
+            .launch
+            .emulator_version
+            .clone_from(&launch.emulator_version);
+        record.launch.ran_with.clone_from(&launch.ran_with);
+        self.write(&record)
     }
 
     /// The person says the game worked in this session, or takes that back.

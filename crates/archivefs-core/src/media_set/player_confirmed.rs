@@ -38,6 +38,7 @@ const MAX_STORE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_ORDERS: usize = 4096;
 const LOCK_WAIT: Duration = Duration::from_secs(5);
 const LOCK_RETRY: Duration = Duration::from_millis(25);
+const LOCKED: &str = "the confirmed disc orders";
 
 /// One file a confirmation is bound to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -665,7 +666,7 @@ impl PlayerConfirmedStore {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .ok_or("the confirmed disc orders have no folder to be saved in")?;
-        let _lock = StoreLock::acquire(&self.path.with_extension("lock"), parent)?;
+        let _lock = StoreLock::acquire(&self.path.with_extension("lock"), parent, LOCKED)?;
         // Read under the lock. An unavailable file stops here, unchanged.
         let StoreFile {
             mut orders,
@@ -734,7 +735,7 @@ pub fn back_up_confirmations(database: &Path, backup: &Path) -> Result<Option<us
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .ok_or("the confirmed disc orders have no folder")?;
-        let _lock = StoreLock::acquire(&store.path.with_extension("lock"), parent)?;
+        let _lock = StoreLock::acquire(&store.path.with_extension("lock"), parent, LOCKED)?;
         store.load()?
     };
     if orders.is_empty() {
@@ -938,18 +939,17 @@ pub fn undo_restored_confirmations(database: &Path, added: &[String]) -> UndoneC
 
 /// An exclusive advisory lock on the store's own lock file, released when
 /// dropped or when the process ends.
-struct StoreLock {
+pub(crate) struct StoreLock {
     _file: std::fs::File,
 }
 
 impl StoreLock {
-    fn acquire(path: &Path, parent: &Path) -> Result<Self, String> {
-        let refused = |error: std::io::Error| {
-            format!("the confirmed disc orders could not be locked ({error})")
-        };
+    /// `what` names the store's content in the refusals.
+    pub(crate) fn acquire(path: &Path, parent: &Path, what: &str) -> Result<Self, String> {
+        let refused = |error: std::io::Error| format!("{what} could not be locked ({error})");
         if !parent.is_dir() {
             return Err(format!(
-                "the folder for confirmed disc orders is missing: {}",
+                "the folder for {what} is missing: {}",
                 parent.display()
             ));
         }
@@ -969,9 +969,7 @@ impl StoreLock {
                 Ok(true) => return Ok(Self { _file: file }),
                 Ok(false) if Instant::now() < deadline => std::thread::sleep(LOCK_RETRY),
                 Ok(false) => {
-                    return Err(
-                        "another EmuWiz window is saving confirmed disc orders; try again".into(),
-                    );
+                    return Err(format!("another EmuWiz window is saving {what}; try again"));
                 }
                 Err(error) => return Err(refused(error)),
             }

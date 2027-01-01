@@ -347,14 +347,20 @@ pub fn from_folder_names(
         else {
             continue;
         };
-        let open = match &game.current {
-            None => true,
-            Some((current, source)) => {
-                source == crate::unsystemed_folders::GUESS_SOURCE
-                    || (source == "folder_alias" && *current != platform)
-            }
-        };
-        if open {
+        // One rule for what a folder name may change, shared with the write.
+        let open =
+            crate::database::confirmed_folders::folder_name_may_set(&game.current, &platform);
+        // A detector guess gives way only for a file whose ending belongs to
+        // that system alone (owner, 31 Dec 2026); a `.bin` or `.md`, a
+        // misfiled file, or a system with no such ending (Aleck 64, a
+        // Famicom Disk System `.fds`) keeps its playable label.
+        let detector_guess = game
+            .current
+            .as_ref()
+            .is_some_and(|(_, source)| source == "registry_detector");
+        if open
+            && (!detector_guess || crate::package_listing::has_listed_ending(&platform, &game.path))
+        {
             found.push((game.archive_id, platform.to_string()));
         }
     }

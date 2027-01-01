@@ -80,6 +80,90 @@ const MOTIFS: &[(&str, &[u8])] = &[
         "watarasupervision",
         include_bytes!("../../assets/motifs/watarasupervision.png"),
     ),
+    (
+        "sufamiturbo",
+        include_bytes!("../../assets/motifs/sufamiturbo.png"),
+    ),
+    (
+        "channelf",
+        include_bytes!("../../assets/motifs/channelf.png"),
+    ),
+    (
+        "famicomdisksystem",
+        include_bytes!("../../assets/motifs/famicomdisksystem.png"),
+    ),
+    (
+        "megaduck",
+        include_bytes!("../../assets/motifs/megaduck.png"),
+    ),
+    (
+        "myvision",
+        include_bytes!("../../assets/motifs/myvision.png"),
+    ),
+    (
+        "nintendodsi",
+        include_bytes!("../../assets/motifs/nintendodsi.png"),
+    ),
+    (
+        "nintendodsiware",
+        include_bytes!("../../assets/motifs/nintendodsiware.png"),
+    ),
+    (
+        "videopacg7400",
+        include_bytes!("../../assets/motifs/videopacg7400.png"),
+    ),
+    ("sc3000", include_bytes!("../../assets/motifs/sc3000.png")),
+    ("sg1000", include_bytes!("../../assets/motifs/sg1000.png")),
+    (
+        "yamahacopera",
+        include_bytes!("../../assets/motifs/yamahacopera.png"),
+    ),
+    (
+        "gamepocketcomputer",
+        include_bytes!("../../assets/motifs/gamepocketcomputer.png"),
+    ),
+    (
+        "rcastudioii",
+        include_bytes!("../../assets/motifs/rcastudioii.png"),
+    ),
+    ("aleck64", include_bytes!("../../assets/motifs/aleck64.png")),
+    ("sharpmz", include_bytes!("../../assets/motifs/sharpmz.png")),
+    (
+        "sharpmz2200",
+        include_bytes!("../../assets/motifs/sharpmz2200.png"),
+    ),
+    ("sharpx1", include_bytes!("../../assets/motifs/sharpx1.png")),
+    ("ti994a", include_bytes!("../../assets/motifs/ti994a.png")),
+    ("gamecom", include_bytes!("../../assets/motifs/gamecom.png")),
+    ("visicom", include_bytes!("../../assets/motifs/visicom.png")),
+    (
+        "creativision",
+        include_bytes!("../../assets/motifs/creativision.png"),
+    ),
+    ("vsmile", include_bytes!("../../assets/motifs/vsmile.png")),
+    (
+        "sanyombc550",
+        include_bytes!("../../assets/motifs/sanyombc550.png"),
+    ),
+    (
+        "telenovacompis",
+        include_bytes!("../../assets/motifs/telenovacompis.png"),
+    ),
+    ("nuon", include_bytes!("../../assets/motifs/nuon.png")),
+    (
+        "leapster",
+        include_bytes!("../../assets/motifs/leapster.png"),
+    ),
+    (
+        "projectegg",
+        include_bytes!("../../assets/motifs/projectegg.png"),
+    ),
+    (
+        "gizmondo",
+        include_bytes!("../../assets/motifs/gizmondo.png"),
+    ),
+    ("pasopia", include_bytes!("../../assets/motifs/pasopia.png")),
+    ("zeebo", include_bytes!("../../assets/motifs/zeebo.png")),
 ];
 
 /// The stand-in picture for the canonical artwork stem `asset_id`, if any.

@@ -176,6 +176,18 @@ impl AutoPassReport {
     pub fn need_choice(&self) -> usize {
         self.reports().map(|r| r.ambiguous).sum()
     }
+    /// Games whose read did not answer in time in this pass (a slow or
+    /// sleeping drive, a collection that stopped answering). Never proof
+    /// that anything is missing or damaged; they are tried again later.
+    pub fn storage_slow(&self) -> usize {
+        self.reports()
+            .flat_map(|r| r.not_checked.iter())
+            .filter(|note| {
+                note.reason
+                    .starts_with(super::library_verification::TOOK_TOO_LONG)
+            })
+            .count()
+    }
     /// Rows written to the library: the caller reloads it when non-zero.
     pub fn saved(&self) -> usize {
         self.reports().map(|r| r.saved).sum()

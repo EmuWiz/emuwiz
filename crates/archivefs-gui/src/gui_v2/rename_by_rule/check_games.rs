@@ -195,6 +195,9 @@ pub(super) struct CheckGames {
     /// What every check on this page found for each game that is still not
     /// named, so a later check of other games does not lose it.
     outcomes: std::collections::HashMap<PathBuf, GameOutcome>,
+    /// Bumped whenever an outcome changes: a check done again can end with as
+    /// many outcomes as before, and other ones.
+    revision: u64,
     /// The start's count has not yet carried the saved checks over to the
     /// installed lists: games may look unchecked only because their results
     /// still wait under an older list id. Nothing is offered meanwhile.
@@ -202,6 +205,9 @@ pub(super) struct CheckGames {
     /// Results just moved to other list ids and the rows have not followed yet.
     settling: bool,
 }
+
+/// See [`CheckGames::memo_key`].
+pub(super) type MemoKey = (usize, u64, bool, bool, bool);
 
 /// The selection a check was made for: the games on the page, as a set.
 pub(super) type ScopeKey = u64;
@@ -316,18 +322,19 @@ impl CheckGames {
         (sender, told)
     }
 
-    /// What the last check found for this game, if it was checked.
     /// What the page's whole-list answers read of the checks, as a number
     /// that changes when it does.
-    pub fn memo_key(&self) -> (usize, bool, bool, bool) {
+    pub fn memo_key(&self) -> MemoKey {
         (
             self.outcomes.len(),
+            self.revision,
             self.carrying_over,
             self.settling,
             self.running.is_some(),
         )
     }
 
+    /// What the last check found for this game, if it was checked.
     pub fn outcome_of(&self, path: &Path) -> Option<&GameOutcome> {
         self.outcomes.get(path)
     }
@@ -378,13 +385,18 @@ impl CheckGames {
     /// What a check, now or earlier, found for one game.
     pub fn set_outcome(&mut self, path: PathBuf, outcome: GameOutcome) {
         self.outcomes.insert(path, outcome);
+        self.revision += 1;
     }
 
     /// Forgets what the last check found for these games: their list has
     /// changed, so it no longer holds and they may be checked again.
     pub fn forget(&mut self, paths: &[PathBuf]) {
+        let before = self.outcomes.len();
         for path in paths {
             self.outcomes.remove(path);
+        }
+        if self.outcomes.len() != before {
+            self.revision += 1;
         }
     }
 
@@ -450,6 +462,7 @@ impl CheckGames {
             for (path, outcome) in &summary.per_game {
                 self.outcomes.insert(path.clone(), outcome.clone());
             }
+            self.revision += 1;
             self.summary = scope.map(|scope| (scope, summary.clone()));
         }
         Some(result.map(|_| asked.unwrap_or_default()))

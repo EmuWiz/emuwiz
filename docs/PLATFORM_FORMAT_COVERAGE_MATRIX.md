@@ -15,12 +15,12 @@ GENERATED from the live registries by `archivefs_core::format_coverage_matrix` -
 
 | Measure | Count |
 |---|---:|
-| Registered platforms | 98 |
+| Registered platforms | 128 |
 | PLATFORM × EXTENSION rows | 473 |
 | Strong claims | 112 |
 | Strong claims the plain scan does not store | 4 |
 | Platforms with no Library route at all | 0 |
-| Platforms claiming no extension | 5 |
+| Platforms claiming no extension | 35 |
 | Registered extensions no platform claims | 7 |
 
 ## Deferred strong claims
@@ -49,10 +49,40 @@ None.
 ## Platforms claiming no extension
 
 - Apple IIGS
+- Sufami Turbo
 - Daphne
 - Dragon / Tandy CoCo
+- Game Pocket Computer
+- Channel F
+- Famicom Disk System
 - VC 4000
+- Leapster
+- Mega Duck
+- My Vision
+- Nintendo DSi
+- Nintendo DSiWare
+- Videopac G7400
+- Project EGG
+- RCA Studio II
+- Sanyo MBC-550
 - Sega Beena
+- SC-3000
+- SG-1000
+- Aleck 64
+- Sharp MZ-2200
+- Sharp MZ
+- Sharp X1
+- Telenova Compis
+- TI-99/4A
+- Game.com
+- Gizmondo
+- Pasopia
+- Visicom
+- NUON
+- CreatiVision
+- V.Smile
+- Yamaha Copera
+- Zeebo
 
 ## Matrix
 

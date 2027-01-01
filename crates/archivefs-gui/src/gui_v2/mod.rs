@@ -86,6 +86,7 @@ mod history_discovery_import;
 mod history_duckstation;
 mod history_emulator_versions;
 mod history_link_repair;
+mod history_newest;
 mod history_removed_catalogues;
 mod history_retroarch_cheats;
 mod history_save_restores;

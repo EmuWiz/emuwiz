@@ -42,6 +42,7 @@ pub mod discover;
 pub mod installation;
 pub mod model;
 pub mod play_history;
+pub mod ran_with;
 pub mod session;
 pub mod status;
 pub mod store;
