@@ -822,24 +822,25 @@ EOF
     manifest_loaded=1
 }
 
-# sweep_stale_staging - removes staging files an interrupted earlier run of
-# this installer left behind (D5-04). Called only while the bookkeeping lock is
-# held. Only regular files owned by the current user whose names match the
-# installer's own mktemp patterns exactly (a fixed prefix plus six characters)
-# are removed, in the directories this installer stages in; symlinks, other
-# owners, other names and directories are never touched, and the removal acts
-# on the directory entry itself, never on a link target. Concurrent installs
-# that share a prefix but not a data directory are not supported.
+# sweep_stale_staging - REPORTS staging files an interrupted earlier run of
+# this installer left behind (D5-04). It deletes nothing: a removal whose path
+# is only known when the script runs cannot be checked against a protected-path
+# list, and the owner's safeguards rightly stop it. Called only while the
+# bookkeeping lock is held. Only regular files owned by the current user whose
+# names match the installer's own mktemp patterns exactly (a fixed prefix plus
+# six characters) are named, in the directories this installer stages in;
+# symlinks, other owners, other names and directories are never mentioned. The
+# installer never reads such a file again, so leaving one costs nothing.
 sweep_stale_staging() {
-    sweep_uid=$(id -u) || return 0
     sweep_one() {
         sweep_dir=$1
         sweep_pattern=$2
         if [ ! -d "$sweep_dir" ]; then return 0; fi
-        find "$sweep_dir/" -maxdepth 1 -type f -user "$sweep_uid" -name "$sweep_pattern" \
-            -print -delete 2>/dev/null | while IFS= read -r sweep_removed; do
-            printf 'Removed a leftover temporary file from an interrupted earlier run: %s\n' "$sweep_removed"
-        done || true
+        for sweep_found in "$sweep_dir"/$sweep_pattern; do
+            if [ -f "$sweep_found" ] && [ ! -L "$sweep_found" ] && [ -O "$sweep_found" ]; then
+                printf 'Found a leftover temporary file from an interrupted earlier run (safe to delete by hand): %s\n' "$sweep_found"
+            fi
+        done
     }
     sweep_one "$manifest_dir" '.manifest-records.??????'
     sweep_one "$manifest_dir" '.manifest.??????'
@@ -3285,14 +3286,21 @@ else
     desktop_installed=1
 fi
 if [ "$desktop_installed" -eq 1 ]; then
+    desktop_unchanged=0
+    if [ "$desktop_gate" = owned ] && cmp -s -- "$desktop_file" "$desktop_tmp"; then desktop_unchanged=1; fi
     publish_asset file desktop "$desktop_tmp" "$desktop_gate"
     rm -f -- "$desktop_tmp"
-    printf 'Installed the EmuWiz desktop launcher below %s.\n' "$data_home"
+    if [ "$desktop_unchanged" -eq 1 ]; then
+        printf 'The EmuWiz desktop launcher below %s is already up to date.\n' "$data_home"
+    else
+        printf 'Installed the EmuWiz desktop launcher below %s.\n' "$data_home"
+    fi
 else
     rm -f -- "$desktop_tmp"
 fi
 exec 7<&-
 
+icons_changed=0
 for size in 32 64 128 256 512; do
     icon_dir="$data_home/icons/hicolor/${size}x${size}/apps"
     mkdir -p -- "$icon_dir"
@@ -3309,11 +3317,16 @@ for size in 32 64 128 256 512; do
         fail "could not create a temporary file for the $size pixel icon"
     cp -- "$icon_source" "$icon_tmp"
     chmod 0644 "$icon_tmp"
+    if [ "$icon_gate" != owned ] || ! cmp -s -- "$icon_dest" "$icon_tmp"; then icons_changed=1; fi
     publish_asset file "icon-$size" "$icon_tmp" "$icon_gate"
     rm -f -- "$icon_tmp"
     exec 7<&-
 done
-printf 'Installed the EmuWiz application icons below %s.\n' "$data_home"
+if [ "$icons_changed" -eq 1 ]; then
+    printf 'Installed the EmuWiz application icons below %s.\n' "$data_home"
+else
+    printf 'The EmuWiz application icons below %s are already up to date.\n' "$data_home"
+fi
 
 # Compose complete metadata in the pinned directory, then recheck the binding.
 manifest_tmp=$(mktemp -- "/proc/self/fd/8/.manifest.XXXXXX") ||
