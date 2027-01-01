@@ -51,6 +51,8 @@ pub(super) struct Form {
     /// The model that was ticked for the person because it was the only ready one.
     pub offered_model: Option<String>,
     pub chosen_games: BTreeSet<i64>,
+    /// Title of the selected game when its system has no research tools.
+    pub not_available_for: Option<String>,
     /// What to look for: `hidden_content` (the usual search), `goal` (one of the guided cheat goals) or `question`.
     pub objective: String,
     pub goal_id: String,
@@ -85,6 +87,7 @@ impl Default for Form {
             chosen_profiles: BTreeSet::new(),
             offered_model: None,
             chosen_games: BTreeSet::new(),
+            not_available_for: None,
             objective: "hidden_content".into(),
             goal_id: Goal::Lives.id().into(),
             question: String::new(),
@@ -496,6 +499,34 @@ impl App {
     }
 
     fn research_games(&mut self, ui: &mut egui::Ui) {
+        // The game picked anywhere in EmuWiz is ticked here too; this page keeps no picked game of its own.
+        let mut seen = self.rosetta.seen_game;
+        let changed = self.selected_game_changed(&mut seen);
+        self.rosetta.seen_game = seen;
+        let mut unsupported = None;
+        if changed && let Some(id) = self.selected_game() {
+            if let Some(g) = self.library.game(id).cloned() {
+                let sys = research_system_of(&g).or_else(|| archived_research_system_of(&g));
+                match sys {
+                    Some(sys) => self.rosetta.preselect(id, Some(sys)),
+                    None => unsupported = Some(g.title.clone()),
+                }
+            }
+        }
+        if let Some(title) = unsupported {
+            self.rosetta.research.not_available_for = Some(title);
+        } else if changed {
+            self.rosetta.research.not_available_for = None;
+        }
+        if let Some(title) = self.rosetta.research.not_available_for.clone() {
+            wrapped(
+                ui,
+                format!(
+                    "Research is not available for \"{title}\" (its system is not supported yet). Your other choices are unchanged."
+                ),
+                kit::SMALL,
+            );
+        }
         ui.add_space(kit::GAP);
         kit::section_title(ui, "3 · Which games (from your library)");
         let system = self.rosetta.research.system.clone();
@@ -587,6 +618,7 @@ impl App {
         if let Some(i) = remove {
             self.rosetta.research.manual.remove(i);
         }
+        let mut picked = None;
         for g in shown {
             let mut on = self.rosetta.research.chosen_games.contains(&g.archive.id);
             if ui
@@ -599,11 +631,20 @@ impl App {
                 .changed()
             {
                 if on {
+                    picked = Some(g.archive.id);
                     self.rosetta.research.chosen_games.insert(g.archive.id);
                 } else {
                     self.rosetta.research.chosen_games.remove(&g.archive.id);
                 }
             }
+        }
+        if let Some(id) = picked {
+            // Ticking a game makes it the game every page works on.
+            self.select_game(id);
+            let mut seen = self.rosetta.seen_game;
+            self.selected_game_changed(&mut seen);
+            self.rosetta.seen_game = seen;
+            self.rosetta.research.not_available_for = None;
         }
     }
 
