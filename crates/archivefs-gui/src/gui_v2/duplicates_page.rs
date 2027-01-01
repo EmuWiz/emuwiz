@@ -335,15 +335,23 @@ pub(super) fn library_refusal(
     group: &ExactDuplicateGroup,
     library: &super::library::Library,
 ) -> Option<String> {
+    library_refusal_by(group, |path| {
+        library
+            .games
+            .iter()
+            .find(|game| game.archive.absolute_path == path)
+    })
+}
+
+/// [`library_refusal`] with the library's games found by `find`.
+pub(super) fn library_refusal_by<'a>(
+    group: &ExactDuplicateGroup,
+    find: impl Fn(&Path) -> Option<&'a Game>,
+) -> Option<String> {
     let known: Vec<&Game> = group
         .members
         .iter()
-        .filter_map(|member| {
-            library
-                .games
-                .iter()
-                .find(|game| game.archive.absolute_path == member.path)
-        })
+        .filter_map(|member| find(&member.path))
         .collect();
     if known.len() != group.members.len() {
         return Some("the library no longer lists every copy".into());

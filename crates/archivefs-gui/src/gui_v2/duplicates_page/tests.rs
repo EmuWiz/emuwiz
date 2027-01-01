@@ -1132,8 +1132,8 @@ fn a_group_whose_link_moved_leaves_the_report() {
 
 // --- several groups at once ---
 
-/// One list, one confirmation: every approved group moves with its own
-/// receipt, a group that changed since the check is left alone and named, and
+/// One list, one confirmation: the approved groups move under one receipt and
+/// after one reading of what the library depends on, a group that changed since the check is left alone and named, and
 /// the whole selection goes back in one press.
 #[test]
 fn several_ready_groups_move_together_and_go_back_together() {
@@ -1185,12 +1185,17 @@ fn several_ready_groups_move_together_and_go_back_together() {
     let library = bench.library();
     let sources = [bench.temp.path().to_path_buf()];
     let journal_dir = bench.temp.path().join("journals");
+    let readings = std::cell::Cell::new(0);
+    let counted = || {
+        readings.set(readings.get() + 1);
+        none()
+    };
     let ground = duplicates_bulk::Ground {
         library: &library,
         matched: &report.matched,
         sources: &sources,
         journal_dir: &journal_dir,
-        published: &none,
+        published: &counted,
     };
     let (answers, _rx) = std::sync::mpsc::channel();
     let outcome = duplicates_bulk::apply(
@@ -1201,7 +1206,17 @@ fn several_ready_groups_move_together_and_go_back_together() {
         &answers,
     )
     .unwrap();
-    assert_eq!(outcome.records.len(), 2, "{outcome:?}");
+    assert_eq!(readings.get(), 1, "one reading for the whole run");
+    assert_eq!(outcome.records.len(), 1, "{outcome:?}");
+    assert_eq!(outcome.groups_moved, 2);
+    let receipt = &outcome.records[0].transaction;
+    assert_eq!(receipt.entries.len(), 2);
+    for (entry, group) in receipt.entries.iter().zip([&groups[0], &groups[2]]) {
+        assert_eq!(
+            archivefs_core::repair::kept_copy_of(entry).as_deref(),
+            group.recommendation.retained_path()
+        );
+    }
     assert_eq!(outcome.refused.len(), 1);
     assert_eq!(outcome.failed, None);
     assert!(changed.exists());
@@ -1232,7 +1247,7 @@ fn several_ready_groups_move_together_and_go_back_together() {
     assert!(said.contains("2 file(s) of 2 group(s)"), "{said}");
     assert!(said.contains("1 group(s) no longer passed"), "{said}");
     assert!(app.repair_job.is_none() && app.duplicate_report.is_none());
-    assert_eq!(app.repair_history.len(), 2);
+    assert_eq!(app.repair_history.len(), 1);
     let shown = crate::gui_v2::tests::text(&crate::gui_v2::tests::frame(
         &context,
         &mut app,
@@ -1241,7 +1256,7 @@ fn several_ready_groups_move_together_and_go_back_together() {
     assert!(
         shown
             .iter()
-            .any(|line| line.contains("Put the last selection back (2 groups)")),
+            .any(|line| line.contains("Put the last selection back (2 files)")),
         "{shown:?}"
     );
 }

@@ -2954,6 +2954,49 @@ pub(super) fn move_proven_group(
     })
 }
 
+/// Moves the proven copies of several groups under one receipt; each is proven
+/// again against the copy its own group keeps.
+pub(super) fn move_proven_batch(
+    id: u64,
+    proposals: &[archivefs_core::repair::RepairProposal],
+    trusted_root: &Path,
+    journal_dir: &Path,
+    trusted: archivefs_core::safe_read::TrustedRoots,
+    cancel_reading: &AtomicBool,
+    answers: &Sender<Event>,
+) -> Result<DuplicateRepairRecord, NotMoved> {
+    let mut cache = archivefs_core::repair::DuplicateHashCache::new();
+    let mut transaction = archivefs_core::repair::build_quarantine_batch(
+        proposals,
+        trusted_root,
+        0,
+        &mut cache,
+        &trusted,
+        Some(cancel_reading),
+    )
+    .map_err(NotMoved::Refused)?;
+    let _ = answers.send(Event::Progress {
+        id,
+        progress: super::activity::JobProgress::new("Moving copies to quarantine", "files")
+            .with_total(transaction.entries.len() as u64),
+    });
+    let outcome = archivefs_core::repair::apply_quarantine_batch(
+        &mut transaction,
+        trusted_root,
+        0,
+        trusted,
+        journal_dir,
+        &AtomicBool::new(false),
+        &mut cache,
+    )
+    .map_err(|error| NotMoved::Uncertain(error.to_string()))?;
+    Ok(DuplicateRepairRecord {
+        transaction: outcome.transaction,
+        trusted_root: trusted_root.to_path_buf(),
+        journal_dir: journal_dir.to_path_buf(),
+    })
+}
+
 pub(super) fn trusted_root_for(path: &Path, roots: &[PathBuf]) -> Result<PathBuf, String> {
     roots
         .iter()

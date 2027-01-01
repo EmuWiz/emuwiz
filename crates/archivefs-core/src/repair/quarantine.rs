@@ -445,12 +445,78 @@ pub fn build_quarantine_transaction(
     trusted: &TrustedRoots,
     cancel: Option<&AtomicBool>,
 ) -> Result<RenameTransaction, String> {
+    build_moves(
+        proposals,
+        &vec![survivor_path; proposals.len()],
+        trusted_root,
+        dat_generation,
+        cache,
+        trusted,
+        cancel,
+    )
+}
+
+/// Journal marker on a quarantine entry: the identical copy that stays. What
+/// an entry is proven against just before it moves, and what a person is told
+/// was kept. Records written before it existed have none.
+pub const KEPT_COPY_KEY: &str = "emuwiz_kept_copy_v1";
+
+/// The identical copy that stayed when this entry moved to quarantine.
+#[must_use]
+pub fn kept_copy_of(entry: &TransactionEntry) -> Option<PathBuf> {
+    entry
+        .unknown
+        .get(KEPT_COPY_KEY)?
+        .as_str()
+        .map(PathBuf::from)
+}
+
+/// [`build_quarantine_transaction`] for the moves of several groups, each
+/// proven against the copy its own proposal keeps, as one record.
+pub fn build_quarantine_batch(
+    proposals: &[RepairProposal],
+    trusted_root: &Path,
+    dat_generation: u64,
+    cache: &mut DuplicateHashCache,
+    trusted: &TrustedRoots,
+    cancel: Option<&AtomicBool>,
+) -> Result<RenameTransaction, String> {
+    let kept = proposals
+        .iter()
+        .map(|one| {
+            one.survivor_path
+                .as_deref()
+                .ok_or_else(|| format!("proposal '{}' names no copy that stays", one.id))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    build_moves(
+        proposals,
+        &kept,
+        trusted_root,
+        dat_generation,
+        cache,
+        trusted,
+        cancel,
+    )
+}
+
+fn build_moves(
+    proposals: &[RepairProposal],
+    kept: &[&Path],
+    trusted_root: &Path,
+    dat_generation: u64,
+    cache: &mut DuplicateHashCache,
+    trusted: &TrustedRoots,
+    cancel: Option<&AtomicBool>,
+) -> Result<RenameTransaction, String> {
     if proposals.is_empty() {
         return Err("the quarantine plan has no Safe proposals to build".to_string());
     }
+    // A copy that stays for one group is never moved for another.
+    let staying: BTreeSet<&Path> = kept.iter().copied().collect();
     if proposals
         .iter()
-        .any(|proposal| proposal.source_path == survivor_path)
+        .any(|proposal| staying.contains(proposal.source_path.as_path()))
     {
         return Err("the survivor must never be a quarantine move source".to_string());
     }
@@ -469,7 +535,7 @@ pub fn build_quarantine_transaction(
 
     let quarantine_root = trusted_root.join(QUARANTINE_DIRECTORY_NAME);
     let mut entries = Vec::with_capacity(proposals.len());
-    for proposal in proposals {
+    for (proposal, survivor_path) in proposals.iter().zip(kept) {
         let RepairAction::MovePath { destination } = &proposal.action else {
             return Err(format!("proposal '{}' is not a MovePath", proposal.id));
         };
@@ -518,7 +584,15 @@ pub fn build_quarantine_transaction(
             failure_reason: None,
             applied_at_unix: None,
             rolled_back_at_unix: None,
-            unknown: Default::default(),
+            unknown: [(
+                KEPT_COPY_KEY.to_owned(),
+                serde_json::Value::from(
+                    survivor_path
+                        .to_str()
+                        .ok_or("the name of the copy that stays cannot be recorded")?,
+                ),
+            )]
+            .into(),
         });
     }
 
@@ -642,7 +716,36 @@ pub fn apply_quarantine_transaction(
     .map_err(crate::dat::rename_apply::ApplyError::Journal)?;
     apply_quarantine_transaction_checkpointed(
         transaction,
-        survivor_path,
+        Some(survivor_path),
+        trusted_root,
+        dat_generation,
+        trusted,
+        journal_dir,
+        cancel,
+        cache,
+        &mut |_| {},
+    )
+}
+
+/// [`apply_quarantine_transaction`] for a [`build_quarantine_batch`]: each
+/// entry is proven again against the copy recorded on it.
+pub fn apply_quarantine_batch(
+    transaction: &mut RenameTransaction,
+    trusted_root: &Path,
+    dat_generation: u64,
+    trusted: TrustedRoots,
+    journal_dir: &Path,
+    cancel: &AtomicBool,
+    cache: &mut DuplicateHashCache,
+) -> Result<ApplyOutcome, ApplyError> {
+    let _live = crate::dat::rename_apply::journal::mark_transaction_live(
+        journal_dir,
+        &transaction.transaction_id,
+    )
+    .map_err(crate::dat::rename_apply::ApplyError::Journal)?;
+    apply_quarantine_transaction_checkpointed(
+        transaction,
+        None,
         trusted_root,
         dat_generation,
         trusted,
@@ -675,7 +778,7 @@ enum ApplyCheckpoint {
 #[allow(clippy::too_many_arguments)]
 fn apply_quarantine_transaction_checkpointed(
     transaction: &mut RenameTransaction,
-    survivor_path: &Path,
+    survivor_path: Option<&Path>,
     trusted_root: &Path,
     dat_generation: u64,
     trusted: TrustedRoots,
@@ -916,11 +1019,15 @@ fn apply_quarantine_transaction_checkpointed(
 /// shared by both re-proof layers in [`apply_quarantine_transaction`].
 fn reprove_entry_against_survivor(
     entry: &TransactionEntry,
-    survivor_path: &Path,
+    survivor_path: Option<&Path>,
     cache: &mut DuplicateHashCache,
     trusted: &TrustedRoots,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
+    let recorded = kept_copy_of(entry);
+    let survivor_path = survivor_path
+        .or(recorded.as_deref())
+        .ok_or("names no copy that stays")?;
     super::duplicate_storage::check_keeper_before_move(
         &super::duplicate_storage::StorageMap::load(),
         survivor_path,

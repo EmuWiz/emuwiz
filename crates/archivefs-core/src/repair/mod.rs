@@ -78,10 +78,11 @@ pub use exact_duplicate::{
     CanonicalRecommendation, EXACT_DUPLICATE_SCAN_VERSION, ExactDuplicateGroup,
     ExactDuplicateMember, ExactDuplicateScanReport, ExcludedCandidate, FullFileIdentity,
     FullHashRefusal, GroupQuarantineReadiness, MultiFileProtection, ScanCancelled,
-    ScanStorageSummary, apply_user_choice, build_exact_duplicate_group_proposals,
-    build_exact_duplicate_group_proposals_in, exact_bytes_match, hash_full_file_sha256,
-    members_share_one_name, protect_group, recommend_keeper, scan_exact_duplicates,
-    scan_exact_duplicates_reporting, select_canonical_copy,
+    ScanStorageSummary, Surroundings, apply_user_choice, build_exact_duplicate_group_proposals,
+    build_exact_duplicate_group_proposals_among, build_exact_duplicate_group_proposals_in,
+    exact_bytes_match, hash_full_file_sha256, members_share_one_name, protect_group,
+    recommend_keeper, scan_exact_duplicates, scan_exact_duplicates_reporting,
+    select_canonical_copy,
 };
 pub use execute::{
     RepairApplyExecution, RepairExecutionError, RepairExecutionOptions, RepairRecoveryReport,
@@ -125,8 +126,9 @@ pub use proposal::{
     RepairProposal, RepairProposalId, SafetyState,
 };
 pub use quarantine::{
-    KeeperEvidence, QUARANTINE_DIRECTORY_NAME, QuarantineGroupPlan, QuarantinePlanRefusal,
-    QuarantineRollbackOutcome, SurvivorSelection, apply_quarantine_transaction,
-    build_quarantine_transaction, keeper_evidence_from_rename_proposal, plan_duplicate_quarantine,
+    KEPT_COPY_KEY, KeeperEvidence, QUARANTINE_DIRECTORY_NAME, QuarantineGroupPlan,
+    QuarantinePlanRefusal, QuarantineRollbackOutcome, SurvivorSelection, apply_quarantine_batch,
+    apply_quarantine_transaction, build_quarantine_batch, build_quarantine_transaction,
+    keeper_evidence_from_rename_proposal, kept_copy_of, plan_duplicate_quarantine,
     quarantine_destination, rollback_quarantine_transaction, select_survivor,
 };

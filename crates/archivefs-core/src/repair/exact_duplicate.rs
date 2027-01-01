@@ -1437,6 +1437,52 @@ pub fn build_exact_duplicate_group_proposals_in(
     )
 }
 
+/// What the files of a library depend on, read once for many groups: its disc
+/// sheets, playlists and links, and those in the folders around the files the
+/// scan matched. Reading it looks at every file of the library, so a run of a
+/// thousand groups shares one and reads it again as it ages.
+pub struct Surroundings {
+    map: StorageMap,
+    now: Dependencies,
+}
+
+impl Surroundings {
+    /// `nearby` names the files whose folders are listed: those the scan
+    /// matched and every copy of the groups to be moved. `None` when stopped.
+    pub fn read(
+        library: &[PathBuf],
+        nearby: &[PathBuf],
+        cancel: Option<&AtomicBool>,
+    ) -> Option<Self> {
+        let map = StorageMap::load();
+        let stop = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
+        let now = Dependencies::read(nearby.iter().map(PathBuf::as_path), library, &map, &stop)?;
+        Some(Self { map, now })
+    }
+}
+
+/// [`build_exact_duplicate_group_proposals_in`] with the surroundings already
+/// read. The copies themselves are read in full now, as always.
+pub fn build_exact_duplicate_group_proposals_among(
+    group: &ExactDuplicateGroup,
+    trusted_root: &Path,
+    surroundings: &Surroundings,
+    cache: &mut DuplicateHashCache,
+    trusted: &TrustedRoots,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<RepairProposal>, String> {
+    let proposals = proven_proposals(
+        &surroundings.map,
+        group,
+        trusted_root,
+        cache,
+        trusted,
+        cancel,
+    )?;
+    needed_where_it_is(&surroundings.now, group)?;
+    Ok(proposals)
+}
+
 fn refuse_if_needed_where_it_is(
     map: &StorageMap,
     group: &ExactDuplicateGroup,
@@ -1455,6 +1501,10 @@ fn refuse_if_needed_where_it_is(
         &stop,
     )
     .ok_or_else(|| "stopped before anything was moved".to_string())?;
+    needed_where_it_is(&now, group)
+}
+
+fn needed_where_it_is(now: &Dependencies, group: &ExactDuplicateGroup) -> Result<(), String> {
     // Only a whole-release decision made by the scan itself may move part of a
     // set; a person's or an evidence choice never does.
     let whole_release = group.multi_file == MultiFileProtection::WholeReleaseDuplicate
@@ -1489,6 +1539,21 @@ fn proposals_on(
     group: &ExactDuplicateGroup,
     trusted_root: &Path,
     surroundings: (&[PathBuf], &[PathBuf]),
+    cache: &mut DuplicateHashCache,
+    trusted: &TrustedRoots,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<RepairProposal>, String> {
+    let proposals = proven_proposals(map, group, trusted_root, cache, trusted, cancel)?;
+    // Last, so nothing that appeared while the files were read is missed.
+    refuse_if_needed_where_it_is(map, group, surroundings, cancel)?;
+    Ok(proposals)
+}
+
+/// Every copy of the group read in full now, and the move of each redundant one.
+fn proven_proposals(
+    map: &StorageMap,
+    group: &ExactDuplicateGroup,
+    trusted_root: &Path,
     cache: &mut DuplicateHashCache,
     trusted: &TrustedRoots,
     cancel: Option<&AtomicBool>,
@@ -1560,8 +1625,6 @@ fn proposals_on(
             survivor_path: Some(retained.to_path_buf()),
         });
     }
-    // Last, so nothing that appeared while the files were read is missed.
-    refuse_if_needed_where_it_is(map, group, surroundings, cancel)?;
     Ok(proposals)
 }
 
