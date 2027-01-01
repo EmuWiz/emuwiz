@@ -2673,13 +2673,24 @@ pub fn checked_without_result(
 /// catalogue set, or the one catalogue's own, as [`ReauditPlan`] chooses. `None`
 /// when no catalogue can be chosen or it cannot be told.
 pub fn current_choice(catalogues: &ReauditCatalogues, platform: &str) -> Option<(String, String)> {
+    current_choice_in(catalogues, &catalogues.configured(), platform)
+}
+
+/// [`current_choice`] with the list from [`ReauditCatalogues::configured`]
+/// the caller already has: making that list validates and digests every
+/// installed catalogue, which a run over many games or systems must do once,
+/// never once per system in the middle of its games.
+pub fn current_choice_in(
+    catalogues: &ReauditCatalogues,
+    configured: &HashMap<String, ConfiguredCatalogue>,
+    platform: &str,
+) -> Option<(String, String)> {
     let platform = crate::canonical_platform_for_alias(platform)?;
-    let configured = catalogues.configured();
     let chosen = catalogues_for(
         platform,
-        &configured,
+        configured,
         &|p| catalogues.for_platform(p),
-        &|id| catalogues.resolve_in(&configured, id),
+        &|id| catalogues.resolve_in(configured, id),
         &mut Vec::new(),
         None,
         None,

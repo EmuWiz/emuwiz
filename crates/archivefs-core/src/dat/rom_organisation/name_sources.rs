@@ -1284,7 +1284,15 @@ fn preview_by_rule_streaming_inner(
         let present = present.as_ref()?;
         choices
             .entry(platform.to_string())
-            .or_insert_with(|| crate::dat::reaudit::current_choice(present, platform))
+            .or_insert_with(|| {
+                // The caller's list of installed catalogues is the one this
+                // would build again (validating and digesting each): reused.
+                if catalogues.is_empty() {
+                    crate::dat::reaudit::current_choice(present, platform)
+                } else {
+                    crate::dat::reaudit::current_choice_in(present, catalogues, platform)
+                }
+            })
             .clone()
     };
     let read_ahead = match wanted {
