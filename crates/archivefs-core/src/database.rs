@@ -12875,6 +12875,9 @@ pub(crate) fn scan_and_persist_folders_controlled(
         folders.iter().map(|folder| folder.path.as_path()),
     )
     .map_err(ArchiveFsError::Database)?;
+    // ScummVM is asked what the game folders hold before the library is
+    // written to, so that nothing else waits on those questions.
+    search_scummvm_folders_ahead(database, folders, skipped, control);
     // The scan's larger page cache, from before its transaction begins. The
     // guard puts the everyday one back on every way out of this function,
     // which is always after the commit or rollback below.
@@ -12940,6 +12943,98 @@ pub(crate) fn scan_and_persist_folders_controlled(
         Err(error) => {
             database.rollback_catalogue_refresh();
             Err(error)
+        }
+    }
+}
+
+thread_local! {
+    /// Game folders ScummVM was asked about ahead of this thread's scan
+    /// write: the scan's report counts them as asked, not as remembered.
+    static SCUMMVM_ASKED_AHEAD: std::cell::RefCell<std::collections::BTreeSet<String>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+/// Asks ScummVM what every game folder of these sources holds, before the
+/// scan begins writing to the library, and saves each answer as it arrives.
+///
+/// The scan's own ScummVM step then finds the answers saved and only reads
+/// them, so the library is not held for writing while ScummVM is started
+/// hundreds of times (renaming, Undo, saving identification results and
+/// closing the window all wait for that write). Nothing is written to the
+/// library here; a stop leaves the finished answers saved and the search on
+/// record as unfinished. Anything this could not do is simply left to the
+/// scan's own step, which has its time limit.
+fn search_scummvm_folders_ahead(
+    database: &Database,
+    folders: &[RegisteredSourceFolder],
+    skipped: &[PathBuf],
+    control: &mut crate::ScanControl<'_>,
+) {
+    use std::sync::atomic::Ordering;
+    SCUMMVM_ASKED_AHEAD.with(|asked| asked.borrow_mut().clear());
+    // A test's limit stands in for a stopped search: nothing is done ahead.
+    #[cfg(test)]
+    if crate::scummvm_detection::TEST_SOURCE_BUDGET
+        .with(std::cell::Cell::get)
+        .is_some()
+    {
+        return;
+    }
+    let Some(executable) = crate::scummvm_detection::resolve_scummvm_executable() else {
+        return;
+    };
+    let cache_path = scummvm_discovery_cache_path(database.path());
+    let mut cache = load_scummvm_discovery_cache(&cache_path);
+    for folder in folders {
+        if skipped.iter().any(|path| path == &folder.path)
+            || !folder
+                .path
+                .canonicalize()
+                .is_ok_and(|real| real == folder.path)
+        {
+            continue;
+        }
+        let catalogued = catalogued_scummvm_game_folders(database, &folder.path);
+        let (roots, _) =
+            crate::scummvm_detection::discovery_roots_reporting(&folder.path, &catalogued, None);
+        if roots.is_empty() {
+            continue;
+        }
+        note_scummvm_search(database.path(), &folder.path, true);
+        for (searched, root) in roots.iter().enumerate() {
+            if control.cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            (control.progress)(
+                crate::job_progress::JobProgress::new("Looking for ScummVM games", "folders")
+                    .with_total(roots.len() as u64)
+                    .at(searched as u64),
+            );
+            let key = root.display().to_string();
+            let Ok((_, entry)) = crate::scummvm_detection::discover_scummvm_game_directories_cached(
+                root,
+                &executable,
+                cache.get(&key),
+            ) else {
+                // Left to the scan's own step, which reports the failure.
+                continue;
+            };
+            if entry
+                .as_ref()
+                .is_some_and(|entry| cache.get(&key) == Some(entry))
+            {
+                continue;
+            }
+            match entry {
+                Some(entry) => {
+                    cache.insert(key.clone(), entry);
+                }
+                None => {
+                    cache.remove(&key);
+                }
+            }
+            save_scummvm_discovery_cache(&cache_path, &cache);
+            SCUMMVM_ASKED_AHEAD.with(|asked| asked.borrow_mut().insert(key));
         }
     }
 }
@@ -13545,7 +13640,11 @@ fn scan_and_persist_folders_transaction(
                         let hit = entry
                             .as_ref()
                             .is_some_and(|e| cache.get(&cache_key) == Some(e));
-                        if hit {
+                        // Asked a moment ago, ahead of this write: that
+                        // counts as asked, not as remembered from before.
+                        let asked_ahead =
+                            SCUMMVM_ASKED_AHEAD.with(|asked| asked.borrow_mut().remove(&cache_key));
+                        if hit && !asked_ahead {
                             scummvm_report.cache_hits += 1;
                         } else {
                             scummvm_report.detector_runs += 1;
@@ -21781,6 +21880,85 @@ echo "$out"
         assert_eq!(again.counts.archives_added, 0);
         assert_eq!(again.counts.archives_missing, 0);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// ScummVM is started for the game folders before the scan's write to
+    /// the library begins: the library is not held for writing while it is
+    /// asked. The stand-in notes, each time it is asked about a folder,
+    /// whether the library's write journal exists at that moment.
+    #[cfg(unix)]
+    #[test]
+    fn scummvm_is_asked_before_the_library_is_written_to() {
+        use std::os::unix::fs::PermissionsExt;
+        let scan = |name: &str, ahead: bool| -> (String, usize) {
+            let root = temp_dir(name);
+            let source = root.join("games");
+            let mount = root.join("mount");
+            for game in ["queen", "queen-again"] {
+                let game = source.join("scummvm").join(game);
+                fs::create_dir_all(&game).unwrap();
+                fs::write(game.join("queen.1c"), game.display().to_string()).unwrap();
+            }
+            let library = root.join("library.sqlite3");
+            let log = root.join("asked.log");
+            let exe = root.join("scummvm");
+            fs::write(
+                &exe,
+                format!(
+                    r#"#!/bin/sh
+for a in "$@"; do case "$a" in --path=*) p="${{a#--path=}}";; --version) echo "ScummVM 2.8.0 (test)"; exit 0;; esac; done
+if [ -e '{journal}' ]; then echo during >> '{log}'; else echo before >> '{log}'; fi
+out=$(find "$p" -type d | sort | while read -r d; do
+  [ -e "$d/queen.1c" ] && printf '%-30s %-58s %s\n' 'queen:queen' 'Flight of the Amazon Queen (CD/DOS/English)' "$d"
+done)
+if [ -z "$out" ]; then echo "WARNING: ScummVM could not find any game in $p"; exit 0; fi
+printf '%-30s %-58s %s\n' GameID Description 'Full Path'
+printf '%-30s %-58s %s\n' '------------------------------' '----------------------------------------------------------' '---------'
+echo "$out"
+"#,
+                    journal = format!("{}-journal", library.display()),
+                    log = log.display(),
+                ),
+            )
+            .unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+            crate::scummvm_detection::TEST_EXECUTABLE.with(|c| *c.borrow_mut() = Some(exe));
+            // A test's limit switches the search ahead off (see
+            // `search_scummvm_folders_ahead`): a long one leaves everything
+            // to the scan's own step, inside its write.
+            if !ahead {
+                crate::scummvm_detection::TEST_SOURCE_BUDGET
+                    .with(|budget| budget.set(Some(std::time::Duration::from_secs(600))));
+            }
+            let config = config_for(&source, &mount);
+            let mut database = Database::open_or_create(&library).unwrap();
+            let summary = scan_and_persist(&mut database, &config, "test");
+            crate::scummvm_detection::TEST_SOURCE_BUDGET.with(|budget| budget.set(None));
+            crate::scummvm_detection::TEST_EXECUTABLE.with(|c| *c.borrow_mut() = None);
+            let summary = summary.unwrap();
+            assert!(summary.scummvm.errors.is_empty(), "{:?}", summary.scummvm);
+            // Asked this scan, whichever step did the asking.
+            assert!(summary.scummvm.detector_runs >= 1, "{:?}", summary.scummvm);
+            assert_eq!(summary.scummvm.cache_hits, 0, "{:?}", summary.scummvm);
+            let games = database
+                .load_archives()
+                .unwrap()
+                .iter()
+                .filter(|archive| archive.archive_kind == "scummvm_directory")
+                .count();
+            let asked = fs::read_to_string(&log).unwrap_or_default();
+            let _ = fs::remove_dir_all(&root);
+            (asked, games)
+        };
+        // The stand-in does see the write when it is asked inside it.
+        let (inside, games_inside) = scan("scummvm-asked-inside", false);
+        assert!(inside.contains("during"), "{inside:?}");
+        // Asked ahead: never while the library is being written, same games.
+        let (ahead, games_ahead) = scan("scummvm-asked-ahead", true);
+        assert!(ahead.contains("before"), "{ahead:?}");
+        assert!(!ahead.contains("during"), "{ahead:?}");
+        assert!(games_ahead >= 1);
+        assert_eq!(games_ahead, games_inside);
     }
 
     /// A ScummVM search that is stopped before the end (a test's limit stands
