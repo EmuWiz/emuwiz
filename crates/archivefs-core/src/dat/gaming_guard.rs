@@ -37,7 +37,7 @@ const GAMING_PROGRAMS: &[(&str, &str)] = &[
     ("mednafen", "Mednafen"),
     ("fs-uae", "FS-UAE"),
     ("amiberry", "Amiberry"),
-    ("scummvm", "ScummVM"),
+    ("scummvm", SCUMMVM),
     ("dosbox", "DOSBox"),
     ("dosbox-x", "DOSBox-X"),
     ("x64sc", "VICE"),
@@ -57,6 +57,7 @@ const GAMING_PROGRAMS: &[(&str, &str)] = &[
     ("gamescope-wl", "a game in Gamescope"),
 ];
 
+const SCUMMVM: &str = "ScummVM";
 const STEAM_GAME: &str = "a Steam game";
 
 /// What a person calls the program with this process name, when it is a game
@@ -135,6 +136,11 @@ pub fn gaming_activity_in(proc_root: &Path) -> Option<String> {
             .split(|byte| *byte == 0)
             .map(|argument| String::from_utf8_lossy(argument).into_owned())
             .collect();
+        // EmuWiz asking ScummVM which game a folder holds is no game being
+        // played: a library scan starts hundreds of these, one after another.
+        if program == SCUMMVM && arguments.iter().any(|argument| argument == "--detect") {
+            continue;
+        }
         return Some(match game_in(&arguments) {
             Some(game) if program == STEAM_GAME => format!("{game} (Steam)"),
             Some(game) => format!("{game} ({program})"),
@@ -171,6 +177,25 @@ mod tests {
 
     fn playing(list: &[(&str, &[&str])]) -> Option<String> {
         gaming_activity_in(processes(list).path())
+    }
+
+    #[test]
+    fn scummvm_asked_what_a_folder_holds_is_not_somebody_playing() {
+        assert_eq!(
+            playing(&[(
+                "scummvm",
+                &["/usr/bin/scummvm", "--path=/games/scummvm/loom", "--detect"]
+            )]),
+            None
+        );
+        // A game started in ScummVM still is.
+        assert!(
+            playing(&[(
+                "scummvm",
+                &["/usr/bin/scummvm", "--path=/games/scummvm/loom", "loom"]
+            )])
+            .is_some_and(|what| what.contains("ScummVM"))
+        );
     }
 
     #[test]
