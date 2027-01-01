@@ -176,6 +176,11 @@ fn remembered_fingerprint(game: &Path) -> Result<String, String> {
     Ok(sha)
 }
 
+/// Counts every write EmuWiz makes to a RetroArch cheat file, by either route,
+/// so that a page showing what is on can tell its answer is out of date the
+/// moment one happens.
+pub static CHEAT_FILE_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn bindings_dir(data_dir: &Path) -> std::path::PathBuf {
     data_dir.join("retroarch-cheat-bindings")
 }
@@ -375,6 +380,7 @@ fn record_bindings(
         ) && is_cht(&below)
         {
             let _ = record_tie(data_dir, &game, &root.join(below));
+            CHEAT_FILE_WRITES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
     }
 }

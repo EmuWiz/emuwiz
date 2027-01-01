@@ -200,8 +200,8 @@ pub(crate) struct GameReadinessSummary {
     pub(crate) cheat_notes: Vec<crate::launch_readiness_page::CheatTrackingNote>,
     /// The cheats switched on in the cheat file Cheats & Mods keeps for this
     /// game, worked out from the file as it is now (never from the last
-    /// Play), with the button that goes with it.
-    pub(crate) cheats_line: Option<(String, ReadinessAction)>,
+    /// Play), with the button that goes with it, where there is one.
+    pub(crate) cheats_line: Option<(String, Option<ReadinessAction>)>,
     /// Play is ready and at least one other emulator could also be chosen
     /// for this game (the shared launch-choice gate, so a blocked or
     /// unavailable one never counts). The card then also offers "Choose
@@ -2747,7 +2747,9 @@ pub(crate) fn show(
         if let Some((words, button)) = &summary.cheats_line {
             ui.horizontal_wrapped(|ui| {
                 ui.label(words);
-                if ui.small_button(action_label(*button)).clicked() {
+                if let Some(button) = button
+                    && ui.small_button(action_label(*button)).clicked()
+                {
                     action = Some(*button);
                 }
             });

@@ -4575,7 +4575,11 @@ impl RetroArchLaunchState {
         choice: retroarch_cheats::Choice,
         note: String,
     ) {
-        if self.is_active() {
+        // Visibly refused while an earlier launch waits for its RetroArch
+        // to close: the page and the card say so (`waiting_for_close`).
+        if self.is_active() || self.waiting_for_close().is_some() {
+            // A refused start leaves no offered claim behind for a later one.
+            launch_choice::ClaimedStart::drop_offer(self);
             return;
         }
         let key = RetroArchLaunchKey::from_request(&request);

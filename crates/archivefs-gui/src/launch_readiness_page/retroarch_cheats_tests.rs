@@ -1549,7 +1549,7 @@ fn a_file_of_an_earlier_version_asks_on_the_game_page_and_is_not_used_by_this_pl
 
 #[test]
 fn a_game_in_a_zip_says_before_play_that_its_cheats_are_not_started_yet() {
-    use super::installed_cheats::{CardButton, card_words, state};
+    use super::installed_cheats::{CardButton, PlayUse, card_words, state};
     let dir = tempfile::tempdir().unwrap();
     let root = fs::canonicalize(dir.path()).unwrap();
     let game = root.join("Game.zip");
@@ -1565,9 +1565,25 @@ fn a_game_in_a_zip_says_before_play_that_its_cheats_are_not_started_yet() {
     let found = state(&game, &root.join("data"));
     let (words, button) = card_words(&found).expect("the card says something");
     assert!(
-        words.contains("1 cheat (Infinite Lives) are saved"),
+        words.contains("1 cheat (Infinite Lives) is saved"),
         "{words}"
     );
     assert!(words.contains("ZIP"), "{words}");
     assert_eq!(button, CardButton::None);
+    // A loose game whose Play would leave them out never reads "1 cheat on".
+    let game = root.join("Game.gb");
+    fs::write(&game, b"game").unwrap();
+    archivefs_core::patch_manager::record_tie(&root.join("data"), &game, &file).unwrap();
+    let mut found = state(&game, &root.join("data"));
+    let words = |found: &_| card_words(found);
+    let (on, button) = words(&found).unwrap();
+    assert!(on.starts_with("1 cheat on: Infinite Lives"), "{on}");
+    assert_eq!(button, CardButton::PlayWithoutCheats);
+    found.play = PlayUse::Ordinary("Play starts another emulator.".into());
+    assert_eq!(
+        words(&found),
+        Some(("Play starts another emulator.".into(), CardButton::None))
+    );
+    found.play = PlayUse::NotReady;
+    assert_eq!(words(&found), None);
 }

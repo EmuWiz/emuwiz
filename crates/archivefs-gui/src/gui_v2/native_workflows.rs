@@ -2200,7 +2200,17 @@ impl NativeWorkflows {
         }
         summary.attempt = self.launch_attempts.for_game(game_id).cloned();
         summary.cheat_notes = self.app.launch_retroarch.cheat_notes_for_content(path);
-        summary.cheats_line = self.cheats_line(context, path);
+        summary.cheats_line = self.cheats_line(context, path, &input);
+        if self.play_pending() == Some(game_id)
+            && self
+                .installed
+                .as_ref()
+                .is_some_and(|entry| entry.content == path && entry.pending.is_some())
+        {
+            summary
+                .warnings
+                .insert(0, "Checking the cheats that are on for this game…".into());
+        }
         (summary, input)
     }
 
@@ -2210,16 +2220,23 @@ impl NativeWorkflows {
         &mut self,
         context: &egui::Context,
         path: &Path,
-    ) -> Option<(String, ReadinessAction)> {
+        input: &launch_readiness_page::LaunchReadinessInput,
+    ) -> Option<(String, Option<ReadinessAction>)> {
         use launch_readiness_page::installed_cheats::{CardButton, card_words};
         let state = self
-            .installed_for(context, path, std::time::Duration::from_secs(5), true)?
+            .installed_for(
+                context,
+                path,
+                std::time::Duration::from_secs(5),
+                true,
+                Some(input),
+            )?
             .clone();
         let (words, button) = card_words(&state)?;
         let action = match button {
-            CardButton::PlayWithoutCheats => ReadinessAction::PlayWithoutCheats,
-            CardButton::UseForThisGame => ReadinessAction::UseSavedCheats,
-            CardButton::None => return None,
+            CardButton::PlayWithoutCheats => Some(ReadinessAction::PlayWithoutCheats),
+            CardButton::UseForThisGame => Some(ReadinessAction::UseSavedCheats),
+            CardButton::None => None,
         };
         Some((words, action))
     }
@@ -2631,20 +2648,21 @@ impl NativeWorkflows {
     /// thread). An answer no older than `fresh` is returned; an older one is
     /// read again, and is still returned meanwhile when `stale_ok` (the game's
     /// page keeps showing the last answer; Play never uses a stale one).
+    /// With `input`, also what Play does with them as the game is set up now;
+    /// an answer for another route is never shown.
     pub(super) fn installed_for(
         &mut self,
         context: &egui::Context,
         content: &Path,
         fresh: std::time::Duration,
         stale_ok: bool,
+        input: Option<&launch_readiness_page::LaunchReadinessInput>,
     ) -> Option<&launch_readiness_page::installed_cheats::InstalledState> {
         // A drive that does not answer must not hold Play for ever.
         const PATIENCE: std::time::Duration = std::time::Duration::from_secs(15);
-        if self
-            .installed
-            .as_ref()
-            .is_some_and(|entry| entry.content != content)
-        {
+        if self.installed.as_ref().is_some_and(|entry| {
+            entry.content != content || (input.is_some() && entry.route != route_of(input))
+        }) {
             self.installed = None;
         }
         if let Some(entry) = self.installed.as_mut() {
@@ -2667,14 +2685,7 @@ impl NativeWorkflows {
                     {
                         entry.pending = None;
                         entry.at = std::time::Instant::now();
-                        entry.state = Some(launch_readiness_page::installed_cheats::InstalledState {
-                            written: archivefs_core::patch_manager::WrittenCht::None,
-                            on: Vec::new(),
-                            note: Some(
-                                "The game's storage did not answer in time, so its cheats were not checked."
-                                    .into(),
-                            ),
-                        });
+                        entry.state = Some(storage_did_not_answer());
                     }
                 }
                 Some(Err(TryRecvError::Disconnected)) => entry.pending = None,
@@ -2697,7 +2708,7 @@ impl NativeWorkflows {
             }
         };
         if needs {
-            self.spawn_installed(context, content, false);
+            self.spawn_installed(context, content, false, input);
         }
         let entry = self.installed.as_ref()?;
         let current =
@@ -2709,29 +2720,59 @@ impl NativeWorkflows {
         }
     }
 
-    fn spawn_installed(&mut self, context: &egui::Context, content: &Path, tie: bool) {
+    fn spawn_installed(
+        &mut self,
+        context: &egui::Context,
+        content: &Path,
+        tie: bool,
+        input: Option<&launch_readiness_page::LaunchReadinessInput>,
+    ) {
         let Ok(data_dir) = archivefs_core::app_dirs::data_dir() else {
             return;
         };
         let writes = launch_readiness_page::installed_cheats::CHEAT_FILE_WRITES
             .load(std::sync::atomic::Ordering::SeqCst);
+        // Counted against the storage's reader budget. None is free while the
+        // storage does not answer: the page asks again at a later look, and
+        // Play (which waits for this) is told so.
+        let Some(permit) = crate::storage_gate::permit(content) else {
+            if input.is_none() {
+                self.installed = Some(InstalledEntry {
+                    content: content.to_path_buf(),
+                    route: None,
+                    at: std::time::Instant::now(),
+                    writes,
+                    state: Some(storage_did_not_answer()),
+                    took: std::time::Duration::ZERO,
+                    pending: None,
+                });
+            }
+            return;
+        };
         let (sender, receiver) = mpsc::channel();
         let game = content.to_path_buf();
         let repaint = context.clone();
+        let route = route_of(input);
+        let input = input.cloned();
         std::thread::spawn(move || {
+            let _permit = permit;
             if tie {
                 // The person said these cheats are for this game: tie them to
                 // the contents as they are now. A refusal shows in the state.
                 let _ = archivefs_core::patch_manager::tie_to_current_contents(&game, &data_dir);
             }
-            let _ = sender.send(launch_readiness_page::installed_cheats::state(
-                &game, &data_dir,
-            ));
+            let mut state = launch_readiness_page::installed_cheats::state(&game, &data_dir);
+            if let Some(input) = input.filter(|_| !state.on.is_empty()) {
+                state.play =
+                    launch_readiness_page::installed_cheats::play_use(&input, &state.written);
+            }
+            let _ = sender.send(state);
             repaint.request_repaint();
         });
         let old = self.installed.take().and_then(|entry| entry.state);
         self.installed = Some(InstalledEntry {
             content: content.to_path_buf(),
+            route,
             at: std::time::Instant::now(),
             writes,
             state: old,
@@ -2743,7 +2784,7 @@ impl NativeWorkflows {
     /// "Use them for this game": ties the cheat file to the game's contents as
     /// they are now, after which Play uses it.
     pub(super) fn use_earlier_cheats(&mut self, context: &egui::Context, content: &Path) {
-        self.spawn_installed(context, content, true);
+        self.spawn_installed(context, content, true, None);
     }
 
     /// Stage B: Play once without the cheats turned on in Game Details
@@ -2893,7 +2934,7 @@ impl NativeWorkflows {
                         // Never an old answer: a cheat may just have been written.
                         let fresh = std::time::Duration::from_secs(2);
                         match self
-                            .installed_for(&context, &r.selected_content_path, fresh, false)
+                            .installed_for(&context, &r.selected_content_path, fresh, false, None)
                             .cloned()
                         {
                             Some(found) => Some(found),
@@ -2950,10 +2991,22 @@ impl NativeWorkflows {
                                 choice,
                                 note,
                             } => {
+                                let claim = launch_readiness_page::use_claim(
+                                    &input,
+                                    self.app.emulator_readiness.launch_choices.once.as_ref(),
+                                );
+                                launch_readiness_page::launch_choice::ClaimedStart::offer_claim(
+                                    &mut self.app.launch_retroarch,
+                                    claim,
+                                );
                                 self.app.launch_retroarch.start_installed_cheats(
                                     r.clone(),
                                     *choice,
                                     note,
+                                );
+                                launch_readiness_page::launch_choice::ClaimedStart::offer_claim(
+                                    &mut self.app.launch_retroarch,
+                                    None,
                                 );
                                 self.app.launch_system_trial = None;
                                 return PlayOutcome::Started;
@@ -10557,9 +10610,32 @@ fn pending_play_is_live(pending: Option<(i64, u64)>, game: i64, pass: u64) -> bo
     pending.is_some_and(|(pending_game, seen)| pending_game == game && pass <= seen + 2)
 }
 
+/// The route Play takes as the game is set up now.
+fn route_of(
+    input: Option<&launch_readiness_page::LaunchReadinessInput>,
+) -> Option<archivefs_core::launch::planning::LaunchTarget> {
+    let launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } = input? else {
+        return None;
+    };
+    launch_readiness_summary::selected_candidate(plan).map(|candidate| candidate.target.clone())
+}
+
+fn storage_did_not_answer() -> launch_readiness_page::installed_cheats::InstalledState {
+    launch_readiness_page::installed_cheats::InstalledState {
+        written: archivefs_core::patch_manager::WrittenCht::None,
+        on: Vec::new(),
+        play: Default::default(),
+        note: Some(
+            "The game's storage did not answer in time, so its cheats were not checked.".into(),
+        ),
+    }
+}
+
 /// The record of one game's cheat file and when it was read.
 struct InstalledEntry {
     content: PathBuf,
+    /// The launch route the answer's `play` is about.
+    route: Option<archivefs_core::launch::planning::LaunchTarget>,
     at: std::time::Instant,
     /// The write count when the read started; a later write makes it old.
     writes: u64,

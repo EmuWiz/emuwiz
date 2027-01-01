@@ -39,12 +39,48 @@ pub(crate) struct InstalledState {
     pub(crate) on: Vec<String>,
     /// Why EmuWiz could not tell (a drive that did not answer in time).
     pub(crate) note: Option<String>,
+    /// What Play does with them as the game is set up now.
+    pub(crate) play: PlayUse,
 }
 
-/// Counts every write EmuWiz makes to a cheat file, so that a page showing
-/// what is on can tell its answer is out of date the moment one happens.
-pub(crate) static CHEAT_FILE_WRITES: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+/// What Play, as the game is set up now, does with the cheats that are on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum PlayUse {
+    /// Nobody asked (Play itself, which decides with its own request).
+    #[default]
+    NotAsked,
+    /// The game cannot be started now: nothing is promised.
+    NotReady,
+    Uses,
+    /// Play would start the game without them; the whole sentence.
+    Ordinary(String),
+}
+
+/// What Play does with the cheats in `written` when the game is set up as in
+/// `input`: the very request and the very decision Play uses. Worker only.
+pub(crate) fn play_use(input: &super::LaunchReadinessInput, written: &WrittenCht) -> PlayUse {
+    use super::{GamerPlayAction, TypedLaunchRequest, gamer_play_action};
+    match crate::storage_gate::waiting(|| gamer_play_action(input)) {
+        GamerPlayAction::BlockedTyped(_) => PlayUse::NotReady,
+        GamerPlayAction::Launch(request) => match *request {
+            TypedLaunchRequest::RetroArch(request, None) => {
+                match offer_from(&request, written.clone()) {
+                    Offer::Ordinary(why) => PlayUse::Ordinary(why),
+                    Offer::Use { .. } | Offer::Nothing => PlayUse::Uses,
+                }
+            }
+            TypedLaunchRequest::RetroArch(_, Some(_)) => PlayUse::Ordinary(not_used(
+                "a game with several discs is not started with these cheats yet",
+            )),
+            _ => PlayUse::Ordinary(
+                "A cheat is saved for this game in RetroArch, but Play starts another emulator, which does not use it."
+                    .into(),
+            ),
+        },
+    }
+}
+
+pub(crate) use archivefs_core::patch_manager::CHEAT_FILE_WRITES;
 
 /// An archive is played through its own staged route, never this one.
 fn is_archive(game: &Path) -> bool {
@@ -93,6 +129,7 @@ pub(crate) fn state(game: &Path, data_dir: &Path) -> InstalledState {
         written,
         on,
         note: None,
+        play: PlayUse::NotAsked,
     }
 }
 
@@ -111,8 +148,13 @@ fn switched_on_in(file: &Path) -> std::collections::BTreeSet<String> {
 
 /// What the game's page says before Play, and what the button there does.
 pub(crate) fn card_words(state: &InstalledState) -> Option<(String, CardButton)> {
-    if state.on.is_empty() {
+    if state.on.is_empty() || state.play == PlayUse::NotReady {
         return None;
+    }
+    // Never "on" before a Play that would leave them out. A file that only
+    // needs the person's word is asked about instead.
+    if let (PlayUse::Ordinary(why), WrittenCht::Ours(_)) = (&state.play, &state.written) {
+        return Some((why.clone(), CardButton::None));
     }
     let n = state.on.len();
     let many = if n == 1 { "cheat" } else { "cheats" };
