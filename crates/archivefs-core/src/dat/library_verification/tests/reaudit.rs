@@ -2812,6 +2812,73 @@ mod first_matching {
             );
             assert!(notes[&4].contains("more than once"), "{notes:?}");
             assert!(notes[&6].contains("definitive"), "{notes:?}");
+            // The names the lists gave game 3 are saved with their list and
+            // what was read, so a page can offer them without a read; no
+            // other game has any.
+            {
+                use crate::dat::name_preference::{NameCandidate, OwnerChoice};
+                let mut db = crate::database::Database::open_existing(&c.f.db).unwrap();
+                let all = db.all_name_candidates().unwrap();
+                assert_eq!(
+                    all.iter().map(|one| one.archive_id).collect::<Vec<_>>(),
+                    vec![3],
+                    "{all:#?}"
+                );
+                let saved = db.name_candidates(3).unwrap().expect("names saved");
+                let mut names: Vec<&str> = saved
+                    .candidates
+                    .iter()
+                    .map(|one| one.entry_name.as_str())
+                    .collect();
+                names.sort_unstable();
+                assert_eq!(names, ["Clash", "Clash (Misc name)"], "{saved:#?}");
+                assert!(
+                    saved
+                        .candidates
+                        .iter()
+                        .all(|one| !one.catalogue.is_empty() && one.size.is_some()),
+                    "{saved:#?}"
+                );
+                assert_eq!(
+                    Some(saved.file.clone()),
+                    crate::dat::name_candidates::file_key(&saved.path)
+                );
+                assert!(saved.standing_decision().is_none());
+                // The person's decision is remembered for these names...
+                assert!(db.set_name_decision(3, OwnerChoice::KeepCurrent).unwrap());
+                assert!(!db.set_name_decision(99, OwnerChoice::Deferred).unwrap());
+                let decided = db.name_candidates(3).unwrap().unwrap();
+                assert_eq!(
+                    decided.standing_decision().map(|d| &d.choice),
+                    Some(&OwnerChoice::KeepCurrent)
+                );
+                // ...also when the same names are found again...
+                let again = (
+                    3,
+                    saved.path.clone(),
+                    saved.file.clone(),
+                    saved.candidates.clone(),
+                );
+                db.save_name_candidates(&[again]).unwrap();
+                assert!(
+                    db.name_candidates(3)
+                        .unwrap()
+                        .unwrap()
+                        .standing_decision()
+                        .is_some()
+                );
+                // ...and a name the person never saw asks once more.
+                let mut more = saved.candidates.clone();
+                more.push(NameCandidate {
+                    entry_name: "Clash (Another)".into(),
+                    ..more[0].clone()
+                });
+                db.save_name_candidates(&[(3, saved.path.clone(), saved.file.clone(), more)])
+                    .unwrap();
+                let reopened = db.name_candidates(3).unwrap().unwrap();
+                assert!(reopened.decision.is_some() && reopened.standing_decision().is_none());
+                assert!(db.clear_name_decision(3).unwrap());
+            }
             // Listed in none: one record, not one per catalogue.
             assert_eq!(c.not_listed_rows(), vec![(5, C64.to_string(), 4)]);
             assert_eq!(c.sets(), 1);

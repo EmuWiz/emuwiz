@@ -2093,6 +2093,15 @@ struct SetOutcome {
     /// disagree, say). Recorded like the other reasons, so a limited run
     /// takes it last next time, but already counted in the totals.
     settled_notes: Vec<(i64, PathBuf, String)>,
+    /// The names the catalogues gave each game they disagree on (id, path,
+    /// which file, names): saved so the pages can offer them without
+    /// another read.
+    name_candidates: Vec<(
+        i64,
+        PathBuf,
+        String,
+        Vec<super::name_preference::NameCandidate>,
+    )>,
 }
 
 /// Runs one set to a single transaction. A file that changes while it is
@@ -2121,6 +2130,7 @@ fn run_set(
         failure: None,
         group_only: false,
         settled_notes: Vec::new(),
+        name_candidates: Vec::new(),
     };
     let remote: BTreeSet<i64> = set
         .iter()
@@ -3419,6 +3429,7 @@ fn run_pool_set(
         failure: None,
         group_only: false,
         settled_notes: Vec::new(),
+        name_candidates: Vec::new(),
     };
     let names: Vec<String> = group.pool.iter().map(|c| c.display_name.clone()).collect();
     let ranks: Vec<u8> = group.pool.iter().map(|c| c.rank).collect();
@@ -3557,6 +3568,31 @@ fn run_pool_set(
                     && why.starts_with(CATALOGUES_DISAGREE)
                 {
                     why.push_str(DIM_IMAGES_COMPARED);
+                }
+                if why.starts_with(CATALOGUES_DISAGREE) {
+                    let candidates: Vec<_> = seen
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, answer)| match answer {
+                            Seen::Verified(read) => super::name_candidates::candidate_of(read),
+                            Seen::Probable(Some(name)) => {
+                                Some(super::name_candidates::probable_candidate(
+                                    &group.pool[index].source_id,
+                                    &names[index],
+                                    name,
+                                ))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if let (false, Some(file)) = (
+                        candidates.is_empty(),
+                        super::name_candidates::file_key(&path),
+                    ) {
+                        outcome
+                            .name_candidates
+                            .push((*id, path.clone(), file, candidates));
+                    }
                 }
                 outcome.settled_notes.push((*id, path, why));
             }
@@ -3721,6 +3757,7 @@ fn run_pool_set(
     if stopped {
         // Settled-but-unsaved reasons are only kept for a finished set.
         outcome.settled_notes.clear();
+        outcome.name_candidates.clear();
         totals.ambiguous = 0;
         totals.unchecked.clear();
     }
@@ -3968,6 +4005,16 @@ fn run_locked(
             // The notes explain, after a restart, why a row is still not
             // current. Failing to write one never undoes a saved set, but
             // it is reported.
+            if !outcome.name_candidates.is_empty() {
+                let saved = Database::open_existing(database_path)
+                    .and_then(|mut db| db.save_name_candidates(&outcome.name_candidates));
+                if let Err(error) = saved {
+                    report.warnings.push(format!(
+                        "The names the catalogues give {} games could not be saved: {error}",
+                        outcome.name_candidates.len()
+                    ));
+                }
+            }
             if !notes.is_empty() || !outcome.settled_notes.is_empty() {
                 let all: Vec<_> = notes
                     .iter()

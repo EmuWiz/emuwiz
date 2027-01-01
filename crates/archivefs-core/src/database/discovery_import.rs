@@ -44,7 +44,10 @@ use std::sync::OnceLock;
 // are exactly as they were.
 // Schema 33 reviewed: one more plain index, on `archives(display_name COLLATE
 // NOCASE, id)`, and nothing else; the same holds as for schema 32.
-const REVIEWED_SCHEMA: i64 = 33;
+// Schema 34 reviewed: one more table, `dat_name_candidates`, keyed by the
+// game's id and never read or written by an import or its Undo; ids of
+// removed games are not handed out again while it names them.
+const REVIEWED_SCHEMA: i64 = 34;
 const MAX_RECEIPT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_BATCH: usize = crate::ingestion::saved_discovery::MAX_SELECTED;
 
