@@ -2811,7 +2811,12 @@ mod first_matching {
                 "{notes:?}"
             );
             assert!(notes[&4].contains("more than once"), "{notes:?}");
-            assert!(notes[&6].contains("definitive"), "{notes:?}");
+            // A disk image where every list names tapes only: said to be that.
+            assert_eq!(
+                notes[&6],
+                crate::dat::reaudit::NO_LIST_NAMES_FORMAT,
+                "{notes:?}"
+            );
             // Listed in none: one record, not one per catalogue.
             assert_eq!(c.not_listed_rows(), vec![(5, C64.to_string(), 4)]);
             assert_eq!(c.sets(), 1);
