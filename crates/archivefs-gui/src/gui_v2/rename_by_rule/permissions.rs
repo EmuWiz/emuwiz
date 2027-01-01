@@ -9,9 +9,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-use archivefs_core::dat::rom_organisation::follow_overview::{self, LeftInSystem, Overview};
+use archivefs_core::dat::rom_organisation::follow_overview::{self, Overview};
 use archivefs_core::dat::rom_organisation::follow_waiting;
 use archivefs_core::dat::rom_organisation::permission_preflight::{self, PreflightReport};
+use archivefs_core::dat::rom_organisation::picture_repair::{self, RepairSummary};
 use archivefs_core::dat::rom_organisation::playlist_follow as follow;
 use eframe::egui;
 
@@ -27,9 +28,9 @@ pub(super) struct PermissionCheck {
     looking: Option<Receiver<Overview>>,
     /// The artwork and game list updates still waiting, by system.
     pub waiting: Overview,
-    looking_left: Option<Receiver<Vec<LeftInSystem>>>,
-    /// What repairs put right, and left as it is, by system.
-    pub left: Vec<LeftInSystem>,
+    looking_repairs: Option<Receiver<Vec<RepairSummary>>>,
+    /// The repairs that did not finish.
+    pub unfinished: Vec<RepairSummary>,
     /// The systems a running "Finish pending" works on.
     finishing_places: std::sync::Arc<std::sync::Mutex<Overview>>,
     looked: Option<std::time::Instant>,
@@ -77,9 +78,20 @@ impl PermissionCheck {
         self.finishing.is_some()
     }
 
-    /// Whether anything waits, or was left as it is.
-    pub fn any_to_show(&self) -> bool {
-        !self.waiting.waiting.is_empty() || !self.left.is_empty()
+    /// Whether the system shown has anything waiting or unfinished.
+    pub fn any_to_show(&self, system: &str) -> bool {
+        !waiting_status::of_system(&self.waiting, system)
+            .waiting
+            .is_empty()
+            || self.unfinished_of(system).next().is_some()
+    }
+
+    fn unfinished_of<'a>(&'a self, system: &str) -> impl Iterator<Item = &'a RepairSummary> {
+        let name = (!system.is_empty())
+            .then(|| archivefs_core::platform::display_name_for(system).to_owned());
+        self.unfinished
+            .iter()
+            .filter(move |one| name.is_none() || one.system == name)
     }
 
     /// A "Finish pending" that never ends, working on `places`. The returned sender keeps it running.
@@ -111,20 +123,20 @@ impl PermissionCheck {
         places.meets(files.iter().map(PathBuf::as_path))
     }
 
-    /// Asks workers what still waits and what repairs left. The second lists
-    /// game folders, so it is not asked again and again while something waits,
-    /// and a drive that does not answer never holds back the first.
+    /// Asks workers what still waits and which repairs did not finish.
     pub fn refresh_pending(&mut self, journal: &std::path::Path, just_made: &[String]) {
         self.refresh_waiting(journal, just_made);
-        if self.looking_left.is_some() {
+        if self.looking_repairs.is_some() {
             return;
         }
         let journal = journal.to_path_buf();
         let (sender, receiver) = channel();
         std::thread::spawn(move || {
-            let _ = sender.send(follow_overview::read_left(&journal));
+            let mut all = picture_repair::summaries(&journal);
+            all.retain(|one| !one.finished);
+            let _ = sender.send(all);
         });
-        self.looking_left = Some(receiver);
+        self.looking_repairs = Some(receiver);
     }
 
     /// Asks a worker what still waits; the answer is taken by
@@ -197,14 +209,14 @@ impl RuleState {
                 Err(TryRecvError::Disconnected) => self.permissions.looking = None,
             }
         }
-        if let Some(receiver) = &self.permissions.looking_left {
+        if let Some(receiver) = &self.permissions.looking_repairs {
             match receiver.try_recv() {
-                Ok(left) => {
-                    self.permissions.left = left;
-                    self.permissions.looking_left = None;
+                Ok(unfinished) => {
+                    self.permissions.unfinished = unfinished;
+                    self.permissions.looking_repairs = None;
                 }
                 Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => self.permissions.looking_left = None,
+                Err(TryRecvError::Disconnected) => self.permissions.looking_repairs = None,
             }
         }
         // EmuWiz finishes them by itself too: say so when it has.
@@ -375,17 +387,18 @@ pub(super) fn show_pending(ui: &mut egui::Ui, state: &mut RuleState, busy: bool)
         ui.label("Finishing the waiting updates…");
         return false;
     }
-    if !state.permissions.any_to_show() {
+    if !state.permissions.any_to_show(&state.system) {
         return false;
     }
     if !state.permissions.waiting.waiting.is_empty() {
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_secs(6));
     }
+    let unfinished: Vec<_> = state.permissions.unfinished_of(&state.system).collect();
     waiting_status::show(
         ui,
-        &state.permissions.waiting,
-        &state.permissions.left,
+        &waiting_status::of_system(&state.permissions.waiting, &state.system),
+        &unfinished,
         busy,
     )
 }

@@ -260,6 +260,31 @@ fn an_identical_picture_at_a_later_destination_is_not_taken_for_progress() {
 }
 
 #[test]
+fn a_finished_repair_has_one_summary_and_a_notice_that_stays_put_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let covers = dir.path().join("zxs").join("covers");
+    std::fs::create_dir_all(&covers).unwrap();
+    let from = write(&covers, "a (swapping).png", "a");
+    let listing = PictureListing {
+        moves: vec![(from, covers.join("x.png"))],
+        ..PictureListing::default()
+    };
+    let journal = tempfile::tempdir().unwrap();
+    save(journal.path(), &steps_of("one", &listing)).unwrap();
+    assert!(!summaries(journal.path())[0].finished);
+    repair(journal.path(), "one", &Approved::none()).unwrap();
+    let all = summaries(journal.path());
+    assert_eq!(all.len(), 1);
+    assert!(all[0].finished && !all[0].seen);
+    assert_eq!((all[0].moved, all[0].copied, all[0].recovered), (1, 0, 0));
+    assert_eq!(all[0].system.as_deref(), Some("ZX Spectrum"));
+    mark_seen(journal.path(), &all[0]).unwrap();
+    assert!(summaries(journal.path())[0].seen);
+    undo(journal.path(), "one").unwrap();
+    assert!(summaries(journal.path()).is_empty());
+}
+
+#[test]
 fn undo_says_when_a_moved_picture_did_not_come_back() {
     let dir = tempfile::tempdir().unwrap();
     let from = write(dir.path(), "a (swapping).png", "a");

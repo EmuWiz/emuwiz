@@ -215,6 +215,7 @@ mod r2_rename;
 mod rename_by_rule;
 mod rename_games;
 mod rename_scope;
+mod repair_notes;
 mod research_centre;
 mod rosetta_hub;
 mod setup_for_game;
@@ -895,6 +896,7 @@ pub(super) struct App {
     retroarch_cheat_history: Box<history_retroarch_cheats::State>,
     /// Library title changes, listed on History with their own Undo.
     title_history: Box<rename_by_rule::titles::TitleHistory>,
+    repair_notes: Box<repair_notes::RepairNotes>,
     /// Link repairs (Library files check → Repair links), with Undo.
     link_repair_history: Box<history_link_repair::State>,
     /// Home's "Continue playing" row, from RetroArch's own history.
@@ -1147,6 +1149,7 @@ impl App {
             duckstation_history: Default::default(),
             retroarch_cheat_history: Default::default(),
             title_history: Default::default(),
+            repair_notes: Default::default(),
             link_repair_history: Default::default(),
             recently_played: Default::default(),
             play_history: Default::default(),
