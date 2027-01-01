@@ -1281,7 +1281,6 @@ fn the_scan_reports_real_phases_in_order_with_known_totals() {
         [
             "Comparing file sizes",
             "Hashing candidate files",
-            "Comparing matching files",
             "Building results"
         ]
     );
@@ -1294,12 +1293,6 @@ fn the_scan_reports_real_phases_in_order_with_known_totals() {
     assert_eq!((hashing.completed, hashing.total), (2, Some(2)));
     assert_eq!(report.files_examined, 3);
     assert_eq!(report.storage.hashed_files, 2);
-    let comparing = seen
-        .iter()
-        .filter(|p| p.phase.starts_with("Comparing"))
-        .next_back()
-        .unwrap();
-    assert_eq!((comparing.completed, comparing.total), (2, Some(2)));
     assert!(
         seen.iter()
             .all(|p| p.total.is_none_or(|t| p.completed <= t))
@@ -1844,6 +1837,7 @@ fn scan_mounted(map: &StorageMap, files: &[PathBuf], root: &Path) -> ExactDuplic
         &trusted_for(root),
         &[],
         &BTreeSet::new(),
+        &mut (),
         None,
         &mut crate::job_progress::ProgressReporter::new(&mut ignore),
     )

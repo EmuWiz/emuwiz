@@ -88,20 +88,32 @@ fn settle(transaction: &mut RenameTransaction) -> bool {
 }
 
 /// Settles what a cut-off removal left open, so that Undo is not held up by it.
-pub(super) fn settle_cut_off(
+/// How many files turned out to be gone, and how many are still in quarantine;
+/// `None` when nothing was open. Never call it while files are being removed.
+pub fn settle_cut_off(
     transaction: &mut RenameTransaction,
     journal_dir: &Path,
-) -> Result<(), String> {
+) -> Result<Option<(usize, usize)>, String> {
     let open = |entry: &TransactionEntry| {
         entry.unknown.contains_key(REMOVED_KEY) && removed_for_good(entry).is_none()
     };
-    if transaction.entries.iter().any(open) {
-        let mut journal = VerifiedJournal::open(transaction, journal_dir)?;
-        if settle(transaction) {
-            journal.save(transaction)?;
-        }
+    let begun: Vec<usize> = (0..transaction.entries.len())
+        .filter(|at| open(&transaction.entries[*at]))
+        .collect();
+    if begun.is_empty() {
+        return Ok(None);
     }
-    Ok(())
+    let mut journal = VerifiedJournal::open(transaction, journal_dir)?;
+    if !settle(transaction) {
+        return Ok(None);
+    }
+    journal.save(transaction)?;
+    let gone = |at: &&usize| removed_for_good(&transaction.entries[**at]).is_some();
+    let still = |at: &&usize| !transaction.entries[**at].unknown.contains_key(REMOVED_KEY);
+    Ok(Some((
+        begun.iter().filter(gone).count(),
+        begun.iter().filter(still).count(),
+    )))
 }
 
 /// Removes the files of this receipt lying at `only` for good.

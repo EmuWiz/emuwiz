@@ -196,7 +196,7 @@ fn saved_copies(db: &archivefs_core::Database) -> Result<Vec<SavedCopies>, Strin
         .filter_map(|file| Some((file.path, file.checked_sha1?)))
         .collect();
     let found = find_duplicate_files(db, &CopyEvidence::default()).map_err(text)?;
-    Ok(found
+    let checked: Vec<SavedCopies> = found
         .of(CopyKind::Identical)
         .filter(|group| group.by_checksum)
         .filter_map(|group| {
@@ -204,7 +204,33 @@ fn saved_copies(db: &archivefs_core::Database) -> Result<Vec<SavedCopies>, Strin
             let checksum = checksums.get(paths.first()?)?.clone();
             Some(SavedCopies { checksum, paths })
         })
-        .collect())
+        .collect();
+    Ok(joined(checked, db.compared_copies().map_err(text)?))
+}
+
+/// What the catalogue checks tell and what comparisons found, as one list: a
+/// file is in one group only.
+fn joined(checked: Vec<SavedCopies>, compared: Vec<SavedCopies>) -> Vec<SavedCopies> {
+    let mut all = checked;
+    for group in compared {
+        let paths: HashSet<PathBuf> = group.paths.iter().cloned().collect();
+        let (mut alike, rest): (Vec<_>, Vec<_>) = all
+            .into_iter()
+            .partition(|one| one.paths.iter().any(|path| paths.contains(path)));
+        all = rest;
+        let mut paths: Vec<PathBuf> = alike
+            .iter_mut()
+            .flat_map(|one| std::mem::take(&mut one.paths))
+            .chain(paths)
+            .collect();
+        paths.sort();
+        paths.dedup();
+        all.push(SavedCopies {
+            checksum: group.checksum,
+            paths,
+        });
+    }
+    all
 }
 
 // --- the page ----------------------------------------------------------------
@@ -409,6 +435,24 @@ mod tests {
     use super::*;
     use archivefs_core::job_progress::ProgressReporter;
     use archivefs_core::safe_read::TrustedRoots;
+
+    #[test]
+    fn a_file_known_from_a_check_and_from_a_comparison_is_in_one_group() {
+        let group = |checksum: &str, names: &[&str]| SavedCopies {
+            checksum: checksum.into(),
+            paths: names.iter().map(PathBuf::from).collect(),
+        };
+        let all = joined(
+            vec![
+                group("sha1:x", &["/a", "/b"]),
+                group("sha1:y", &["/p", "/q"]),
+            ],
+            vec![group("sha256:x", &["/b", "/c"])],
+        );
+        let paths: Vec<_> = all.iter().map(|one| one.paths.len()).collect();
+        assert_eq!(paths, [2, 3]);
+        assert_eq!(all[1].paths, ["/a", "/b", "/c"].map(PathBuf::from));
+    }
 
     fn compared(files: &[PathBuf], root: &Path) -> Vec<ExactDuplicateGroup> {
         let mut ignore = |_| {};

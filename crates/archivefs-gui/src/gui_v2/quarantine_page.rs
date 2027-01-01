@@ -12,7 +12,9 @@ use crate::ui::{
     components::{ActionStyle, action_button},
     theme,
 };
-use archivefs_core::repair::quarantine_removal::{remove_from_quarantine, removed_for_good};
+use archivefs_core::repair::quarantine_removal::{
+    remove_from_quarantine, removed_for_good, settle_cut_off,
+};
 use archivefs_core::repair::{QUARANTINE_DIRECTORY_NAME, kept_copy_of};
 use archivefs_core::safe_read::TrustedRoots;
 use eframe::egui::{self, RichText};
@@ -38,6 +40,46 @@ pub(super) struct State {
     query: String,
     chosen: BTreeSet<PathBuf>,
     removing: Option<Removing>,
+}
+
+/// A deletion that was cut off (the power went, EmuWiz was ended) is brought
+/// to a close from what is on the disk, and said.
+pub(super) fn settle_cut_off_deletions(records: &mut [DuplicateRepairRecord]) -> Option<String> {
+    let (mut gone, mut still) = (0, 0);
+    for record in records {
+        match settle_cut_off(&mut record.transaction, &record.journal_dir) {
+            Ok(Some((deleted, kept))) => {
+                gone += deleted;
+                still += kept;
+            }
+            Ok(None) => {}
+            Err(why) => log::warn!("a cut-off deletion stays open: {why}"),
+        }
+    }
+    cut_off_words(gone, still)
+}
+
+fn cut_off_words(gone: usize, still: usize) -> Option<String> {
+    let files = |n: usize| match n {
+        1 => "1 file".to_string(),
+        n => format!("{n} files"),
+    };
+    let what = match (gone, still) {
+        (0, 0) => return None,
+        (0, still) => format!(
+            "{} had not been deleted and can still be put back.",
+            files(still)
+        ),
+        (gone, 0) => format!("{} had already been deleted.", files(gone)),
+        (gone, still) => format!(
+            "{} had already been deleted; {} had not and can still be put back.",
+            files(gone),
+            files(still)
+        ),
+    };
+    Some(format!(
+        "Deleting from quarantine was cut off last time. Of the files it was on, {what} The other files in quarantine were not touched."
+    ))
 }
 
 /// The question before files are removed for good.
@@ -483,4 +525,21 @@ fn show(ui: &mut egui::Ui, state: &mut State, all: &[Aside], busy: bool) -> Opti
             }
         });
     wanted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cut_off_words;
+
+    #[test]
+    fn a_cut_off_deletion_says_what_is_gone_and_what_is_not() {
+        assert_eq!(cut_off_words(0, 0), None);
+        let both = cut_off_words(1, 2).unwrap();
+        assert!(both.contains("1 file had already been deleted; 2 files had not"));
+        assert!(
+            cut_off_words(0, 1)
+                .unwrap()
+                .contains("can still be put back")
+        );
+    }
 }

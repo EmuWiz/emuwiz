@@ -12934,6 +12934,7 @@ mod history_page {
                     mame_reconstructions: vec![],
                     evidence: vec![],
                     interrupted_renames: vec![],
+                    cut_off: None,
                 }),
             })
             .unwrap();

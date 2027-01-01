@@ -239,6 +239,7 @@ pub mod wizzy_emulator;
 pub mod wizzy_saves;
 /// Mr Wizzy's friendly lines around an answer.
 pub mod wizzy_voice;
+pub use database::ComparedFiles;
 #[cfg(any(test, feature = "test-support"))]
 pub use database::database_restore_fault_injection;
 pub use database::library_titles;

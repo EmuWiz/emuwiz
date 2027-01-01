@@ -11,22 +11,10 @@
 //! for whether a group forms; nothing else in this module may substitute
 //! for it.
 //!
-//! This crate's existing full-file CRC32/MD5/SHA-1 primitive
-//! ([`crate::identity_source::hashing::hash_file`]) is still used, but
-//! only for **candidate narrowing**: two files that already disagree on
-//! size, CRC32, MD5, or SHA-1 can never be exact duplicates either, so
-//! checking those first (cheap, and already computed elsewhere in this
-//! codebase) avoids paying for a full SHA-256 pass over files that were
-//! never going to match. That triple is retained for this narrowing role,
-//! for cache lookups, and for the pairwise live re-proof
-//! ([`super::duplicate::prove_duplicate_content`]) every quarantine
-//! build/apply below still goes through unchanged - **not** because three
-//! weaker algorithms agreeing is described as cryptographically stronger
-//! than one SHA-256 match. It is not: this module never claims that, and
-//! a group is never authorized by the legacy triple alone (see
-//! [`exact_bytes_match`], the one pure predicate that decides whether two
-//! members belong in the same group, and which reads only `size_bytes`
-//! and `sha256`).
+//! The pairwise live re-proof ([`super::duplicate::prove_duplicate_content`])
+//! still runs before every quarantine; see [`exact_bytes_match`], the one pure
+//! predicate that decides whether two members belong in the same group, and
+//! which reads only `size_bytes` and `sha256`.
 //!
 //! This is inherently, structurally unable to call the excluded cases
 //! "exact": a ZIP's own bytes are never equal to one of its members' bytes;
@@ -58,13 +46,12 @@
 //!
 //! # Reuse, not a second engine
 //!
-//! - Full-file identity: [`crate::identity_source::hashing::hash_file`]
-//!   (legacy triple, narrowing only) plus this module's own
-//!   [`hash_full_file_sha256`], which reuses the same safe-open primitive
+//! - Full-file identity: this module's own [`hash_full_file_sha256`], which
+//!   reuses the same safe-open primitive
 //!   ([`crate::safe_read::open_bounded_read`]) and the same
 //!   changed-while-reading guard
-//!   ([`crate::identity_source::hashing::FileFingerprint`]) `hash_file`
-//!   itself is built on - not a new, separately-reviewed file-opening path.
+//!   ([`crate::identity_source::hashing::FileFingerprint`]) as the crate's
+//!   other checksums - not a new, separately-reviewed file-opening path.
 //! - Content proof: [`super::duplicate::{prove_duplicate_content,
 //!   DuplicateHashCache}`] - unchanged, called exactly as
 //!   [`super::quarantine`] already calls it.
@@ -99,7 +86,7 @@ use std::sync::atomic::AtomicBool;
 use sha2::{Digest, Sha256};
 
 use crate::identity_source::hashing::{
-    Crc32, FileFingerprint, MAX_AUTOMATIC_HASH_BYTES, hash_file,
+    Crc32, FileFingerprint, MAX_AUTOMATIC_HASH_BYTES, drop_cached_pages,
 };
 use crate::ingestion::cue_bin::resolve_cue_all_files;
 use crate::ingestion::gdi::resolve_gdi_all_tracks;
@@ -277,6 +264,7 @@ fn hash_full_file_sha256_inner(
         total = total.saturating_add(read as u64);
     }
 
+    drop_cached_pages(&reader, total);
     let after = observe(path).ok_or(FullHashRefusal::ChangedWhileReading)?;
     if after != before || after.size_bytes != total {
         return Err(FullHashRefusal::ChangedWhileReading);
@@ -946,15 +934,9 @@ fn multi_file_protection_for(
 ///    another are read at all; large ones first have one small middle sample
 ///    compared, which can only rule a match out. Remote and virtual files are
 ///    refused by name, without touching them.
-/// 1. **Narrowing** - every remaining candidate is hashed at most once through the existing [`hash_file`] primitive (full-file
-///    CRC32/MD5/SHA-1), bucketed by `(size, crc32, md5, sha1)`. A bucket of
-///    fewer than two files can never be an exact-duplicate group and costs
-///    nothing further.
-/// 2. **Authorization** - every candidate in a narrowed bucket of two or
-///    more is hashed again with [`hash_full_file_sha256`], and only
-///    members whose `(size_bytes, sha256)` genuinely agree
-///    ([`exact_bytes_match`]) form a reported group. The legacy triple
-///    from step 1 narrows the search; it never itself authorizes a group.
+/// 1. **Authorization** - every remaining candidate is read once with
+///    [`hash_full_file_sha256`], and only members whose `(size_bytes, sha256)`
+///    agree ([`exact_bytes_match`]) form a reported group.
 ///
 /// A candidate that is not a regular file, cannot be read, or is refused
 /// by `trusted` at either step is recorded in
@@ -987,6 +969,43 @@ pub fn scan_exact_duplicates(
     .unwrap_or_default()
 }
 
+/// The checksums of files an earlier comparison read.
+pub trait ChecksumMemory {
+    /// What was saved for this file, when the file is still as it was then.
+    fn known(&self, path: &Path) -> Option<FullFileIdentity>;
+    fn learned(&mut self, path: &Path, found: &FullFileIdentity);
+}
+
+/// Every file is read.
+impl ChecksumMemory for () {
+    fn known(&self, _: &Path) -> Option<FullFileIdentity> {
+        None
+    }
+    fn learned(&mut self, _: &Path, _: &FullFileIdentity) {}
+}
+
+/// [`scan_exact_duplicates_reporting`] that reads only the files `memory`
+/// does not know, and tells it what it read.
+pub fn scan_exact_duplicates_remembering(
+    candidates: &[PathBuf],
+    trusted: &TrustedRoots,
+    memory: &mut dyn ChecksumMemory,
+    cancel: Option<&AtomicBool>,
+    progress: &mut crate::job_progress::ProgressReporter<'_>,
+) -> Result<ExactDuplicateScanReport, ScanCancelled> {
+    scan_on(
+        &StorageMap::load(),
+        candidates,
+        candidates,
+        trusted,
+        &[],
+        &BTreeSet::new(),
+        memory,
+        cancel,
+        progress,
+    )
+}
+
 /// The scan was stopped by its cancel flag. Nothing had been changed: the scan
 /// only reads, so stopping it at any checkpoint is always safe.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1009,6 +1028,7 @@ pub fn scan_exact_duplicates_reporting(
         trusted,
         trusted_roots,
         elected_paths,
+        &mut (),
         cancel,
         progress,
     )
@@ -1030,6 +1050,7 @@ pub fn scan_exact_duplicates_among(
         trusted,
         &[],
         &BTreeSet::new(),
+        &mut (),
         cancel,
         progress,
     )
@@ -1155,6 +1176,7 @@ fn scan_on(
     trusted: &TrustedRoots,
     trusted_roots: &[PathBuf],
     elected_paths: &BTreeSet<PathBuf>,
+    memory: &mut dyn ChecksumMemory,
     cancel: Option<&AtomicBool>,
     progress: &mut crate::job_progress::ProgressReporter<'_>,
 ) -> Result<ExactDuplicateScanReport, ScanCancelled> {
@@ -1197,7 +1219,7 @@ fn scan_on(
     }
     let mut sampled = 0_u64;
     for (size, paths) in by_size {
-        if size <= SAMPLE_THRESHOLD {
+        if size <= SAMPLE_THRESHOLD || paths.iter().all(|path| memory.known(path).is_some()) {
             to_hash.extend(paths);
             continue;
         }
@@ -1230,87 +1252,47 @@ fn scan_on(
         "files",
         Some(to_hash.len() as u64),
     );
-    // Step 1 narrowing key: (size, crc32, md5, sha1). Never itself the
-    // authority for a group - see the function doc comment.
-    let mut narrow_buckets: BTreeMap<(u64, String, String, String), Vec<PathBuf>> = BTreeMap::new();
-    for (position, candidate) in to_hash.iter().enumerate() {
+    // (size, SHA-256) is the only key that may ever form a group.
+    let mut sha256_buckets: BTreeMap<(u64, String), Sha256Bucket> = BTreeMap::new();
+    for (position, path) in to_hash.iter().enumerate() {
         if stop() {
             return Err(ScanCancelled);
         }
         progress.tick(position as u64);
-        match hash_file(candidate, trusted, cancel) {
-            Ok(hashes) => {
-                summary.hashed_files += 1;
-                summary.hashed_bytes += hashes.fingerprint.size_bytes;
-                narrow_buckets
-                    .entry((
-                        hashes.fingerprint.size_bytes,
-                        hashes.crc32.clone(),
-                        hashes.md5.clone(),
-                        hashes.sha1.clone(),
-                    ))
-                    .or_default()
-                    .push(candidate.clone());
-            }
-            Err(refusal) => excluded.push(ExcludedCandidate {
-                path: candidate.clone(),
-                reason: format!("{refusal:?}"),
-            }),
-        }
+        let identity = match memory.known(path) {
+            Some(known) => known,
+            None => match hash_full_file_sha256(path, trusted, cancel) {
+                Ok(identity) => {
+                    summary.hashed_files += 1;
+                    summary.hashed_bytes += identity.size_bytes;
+                    memory.learned(path, &identity);
+                    identity
+                }
+                Err(refusal) => {
+                    excluded.push(ExcludedCandidate {
+                        path: path.clone(),
+                        reason: refusal.to_string(),
+                    });
+                    continue;
+                }
+            },
+        };
+        sha256_buckets
+            .entry((identity.size_bytes, identity.sha256.clone()))
+            .or_insert_with(|| Sha256Bucket {
+                size_bytes: identity.size_bytes,
+                sha256: identity.sha256,
+                ..Sha256Bucket::default()
+            })
+            .paths
+            .push(path.clone());
     }
+    sha256_buckets.retain(|_, bucket| bucket.paths.len() > 1);
 
     if stop() {
         return Err(ScanCancelled);
     }
     progress.tick(to_hash.len() as u64);
-
-    // Step 2 authorization key: (size_bytes, sha256) - the only key that
-    // may ever form a group. Populated only from members of a step-1
-    // bucket that already held two or more candidates.
-    let mut sha256_buckets: BTreeMap<(u64, String), Sha256Bucket> = BTreeMap::new();
-    let to_confirm: u64 = narrow_buckets
-        .values()
-        .filter(|paths| paths.len() >= 2)
-        .map(|paths| paths.len() as u64)
-        .sum();
-    progress.phase("Comparing matching files", "files", Some(to_confirm));
-    let mut confirmed = 0u64;
-    for ((_narrowed_size, crc32, md5, sha1), paths) in narrow_buckets {
-        if paths.len() < 2 {
-            continue;
-        }
-        for path in paths {
-            if stop() {
-                return Err(ScanCancelled);
-            }
-            progress.tick(confirmed);
-            confirmed += 1;
-            match hash_full_file_sha256(&path, trusted, cancel) {
-                Ok(identity) => {
-                    let bucket = sha256_buckets
-                        .entry((identity.size_bytes, identity.sha256.clone()))
-                        .or_insert_with(|| Sha256Bucket {
-                            size_bytes: identity.size_bytes,
-                            sha256: identity.sha256.clone(),
-                            legacy_crc32: crc32.clone(),
-                            legacy_md5: md5.clone(),
-                            legacy_sha1: sha1.clone(),
-                            paths: Vec::new(),
-                        });
-                    bucket.paths.push(path);
-                }
-                Err(refusal) => excluded.push(ExcludedCandidate {
-                    path,
-                    reason: format!("SHA-256 revalidation failed: {refusal}"),
-                }),
-            }
-        }
-    }
-
-    if stop() {
-        return Err(ScanCancelled);
-    }
-    progress.tick(to_confirm);
     progress.phase("Building results", "groups", None);
     build_groups(
         map,
