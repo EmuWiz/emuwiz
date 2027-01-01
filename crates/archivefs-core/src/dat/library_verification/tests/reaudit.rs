@@ -2692,6 +2692,13 @@ mod first_matching {
                 )
                 .unwrap();
             assert_eq!(moved, 0, "the system stays the folder's");
+            // The saved match counts as one, and says where the game is from
+            // for its pictures; it is no evidence of the package's system.
+            let evidence = f.evidence();
+            assert!(evidence.exact.contains_key(&1));
+            assert_eq!(evidence.made_for.get(&1), Some(&"PSP"));
+            assert_eq!(evidence.made_for.get(&4), None);
+            assert!(!evidence.verified_systems.contains_key(&1));
         }
 
         #[test]

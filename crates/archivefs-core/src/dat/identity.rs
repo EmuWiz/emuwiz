@@ -515,6 +515,27 @@ pub fn confirms_x68000_by_dim_contents(
         && one_game_matched_by(persisted, |algorithm| algorithm == ALGORITHM)
 }
 
+/// Whether a saved result names a package kept under one PlayStation by the
+/// list of another's packages: a Classic or a converted game is listed where
+/// it was made, and kept where it is played. It gives the game its title,
+/// needs the same exact match as [`identifies_system`], and is never a reason
+/// to change the game's system.
+pub fn names_package_of_another_playstation(
+    persisted: &super::library_identity_summary::PersistedLibraryDatIdentity,
+    item_platform: Option<&str>,
+) -> bool {
+    use super::catalogue_recognition::{is_package, package_made_for, playstation_package_list};
+    let lists = &persisted.source.catalogue_names;
+    package_made_for(item_platform, lists.iter().map(String::as_str)).is_some()
+        && lists
+            .iter()
+            .all(|list| playstation_package_list(list).is_some())
+        && persisted.matched_entries.iter().all(|entry| {
+            (entry.rom_name.as_deref()).is_some_and(|name| is_package(std::path::Path::new(name)))
+        })
+        && identifies_system(persisted)
+}
+
 /// One verified catalogue game, matched in a way `strong_enough` accepts,
 /// with no other candidate, from a complete run.
 fn one_game_matched_by(
@@ -624,6 +645,8 @@ pub fn catalogue_systems(
 ///   refused, match or not. An unassigned MAME arcade or FBNeo catalogue
 ///   speaks only for the arcade systems; a MAME software list needs its
 ///   system assigned;
+/// * a PlayStation package named by another PlayStation's list of packages
+///   ([`names_package_of_another_playstation`]): saved, as its title only;
 /// * no known system: refused. A game's system is identified only by the
 ///   identity-and-platform save, which assigns it from this same result
 ///   ([`identifies_system`]) in the same transaction just before the row is
@@ -644,6 +667,9 @@ pub fn dat_result_platform_refusal(
             CatalogueSystems::One(_) => PlatformRefusal::NoSystem,
         });
     };
+    if names_package_of_another_playstation(persisted, item_platform) {
+        return None;
+    }
     let speaks_for =
         |platform: &str| platform == item || equivalent_platform_ids(platform).contains(&item);
     match catalogue_systems(&persisted.source) {
