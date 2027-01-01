@@ -156,18 +156,22 @@ class RunnerTest(unittest.TestCase):
                 with open(f'{self.root}/research/{name}-{side}{i}.ram', 'wb') as f: f.write(bytes(0xFF10) + bytes([v]) + bytes(0xEF))
         for name in ('e1', 'e1-again', 'e2', 'e2-again'): ram(name, 'control', [3, 2]); ram(name, 'test', [3, 3] if name.startswith('e1') else [3, 2])
         watch = {'watch': {'addr': 0xFFFF10, 'size': 1}}
-        self.found = [{'title': 'Infinite lives', 'status': 'unverified lead', 'recipe': watch, 'verify_runs': ['research/e1', 'research/e1-again'], 'verify_alive': [True, True]},
-                      {'title': 'Lives that still fall', 'status': 'unverified lead', 'recipe': watch, 'verify_runs': ['research/e2', 'research/e2-again'], 'verify_alive': [True, True]},
+        self.found = [{'title': 'Infinite lives', 'status': 'unverified lead', 'recipe': watch, 'verify_runs': ['research/e1', 'research/e1-again'], 'verify_alive': [True, True], 'verify_same_start': [True, True]},
+                      {'title': 'Lives that still fall', 'status': 'unverified lead', 'recipe': watch, 'verify_runs': ['research/e2', 'research/e2-again'], 'verify_alive': [True, True], 'verify_same_start': [True, True]},
+                      {'title': 'Writes elsewhere too', 'status': 'unverified lead', 'recipe': dict(watch, ram_writes=[{'addr': 0xFFFF10, 'value': 3}, {'addr': 0xFFFE10, 'value': 3}]),
+                       'verify_runs': ['research/e1', 'research/e1-again'], 'verify_alive': [True, True], 'verify_same_start': [True, True]},
+                      {'title': 'No screen comparison', 'status': 'unverified lead', 'recipe': watch, 'verify_runs': ['research/e1', 'research/e1-again']},
                       {'title': 'Tried once', 'status': 'unverified lead', 'recipe': watch, 'verify_runs': ['research/e1']},
                       {'title': 'A screen change', 'status': 'screen change reproduced (meaning needs a human look at the picture)', 'recipe': {}}]
         self.seconds = 12 * 60   # the whole budget was used, and a verified result still ends as done
         self.run_job(objective={'kind': 'goal', 'goal_id': 'lives'})
         d = self.record({'kind': 'goal', 'goal_id': 'lives'})
-        self.assertEqual([f['proof'] for f in d['findings']], ['verified', 'experimental', 'experimental', 'experimental'])
-        self.assertEqual((d['state'], d['reason']), ('done', '1 verified, 3 experimental'))
+        self.assertEqual([f['proof'] for f in d['findings']], ['verified'] + ['experimental'] * 5)
+        self.assertEqual((d['state'], d['reason']), ('done', '1 verified, 5 experimental'))
         kept = json.load(open(f"{self.root}/research/jobs/{d['job_key']}/{d['findings'][0]['evidence']}"))
         self.assertEqual((kept['passed'], kept['runs'][0]), (True, {'control': [3, 2], 'test': [3, 3]}))
         self.assertIn('still fell', d['findings'][1]['verification'])
+        self.assertIn('writes somewhere other', d['findings'][2]['verification'])
 
     def test_a_used_up_budget_stops_the_look_for_good(self):
         self.seconds = 5 * 60

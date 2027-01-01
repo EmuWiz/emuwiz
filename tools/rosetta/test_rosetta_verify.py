@@ -29,7 +29,8 @@ class JudgeTest(unittest.TestCase):
         self.assertIn('different numbers', V.judge([run(), run(c=[3, 2, 1])])['why'])
 
     def test_runs_that_start_apart_or_lack_checkpoints_or_addresses_fail(self):
-        self.assertFalse(V.judge([run(t=[9, 9, 9]), run(t=[9, 9, 9])])['passed'])
+        self.assertTrue(V.judge([run(t=[9, 9, 9]), run(t=[9, 9, 9])])['passed'])   # a code that sets a higher value and keeps it
+        self.assertIn('lower than the game starts', V.judge([run(t=[1, 1, 1]), run(t=[1, 1, 1])])['why'])
         self.assertFalse(V.judge([run(c=[3], t=[3]), run(c=[3], t=[3])])['passed'])
         self.assertFalse(V.judge([run(c=[3, None, 2]), run(c=[3, None, 2])])['passed'])
         self.assertFalse(V.judge([run(t=[3, 3]), run(t=[3, 3])])['passed'])
@@ -37,6 +38,10 @@ class JudgeTest(unittest.TestCase):
     def test_a_game_that_died_with_the_code_on_fails(self):
         self.assertIn('did not keep running', V.judge([run(), run()], alive=[True, False])['why'])
         self.assertFalse(V.judge([run(), run()], alive=[True])['passed'])
+
+    def test_a_code_that_changes_the_game_before_the_test_fails(self):
+        self.assertIn('already looked different', V.judge([run(), run()], alive=[True, True], same_start=[True, False])['why'])
+        self.assertTrue(V.judge([run(), run()], alive=[True, True], same_start=[True, True])['passed'])
 
 class FilesTest(unittest.TestCase):
     def setUp(self):

@@ -92,9 +92,14 @@ def close_record(rec, r, minutes):
         twice (`verify_runs`: the experiments' file prefixes). Everything else stays experimental."""
         src = source.get(f['id']) or {}; watch = (src.get('recipe') or {}).get('watch') or {}; runs = src.get('verify_runs') or []
         if 'addr' not in watch or len(runs) < V.MIN_RUNS: return None
+        if not isinstance(src.get('verify_alive'), list) or not isinstance(src.get('verify_same_start'), list): return None   # no screen comparison, no verdict
+        size, mask = int(watch.get('size') or 1), 0x1ffff if r.get('system') == 'snes' else 0xffff
+        at = int(watch['addr']) & mask
+        if any(not at <= (int(w['addr']) & mask) < at + size for w in (src.get('recipe') or {}).get('ram_writes') or []):
+            f['verification'] = 'the code also writes somewhere other than the watched value, so holding it proves nothing'; return None
         kept = f"verification-{f['id'].rsplit('#', 1)[-1]}.json"
-        v = V.check([os.path.join(R.ROOT, p) for p in runs], int(watch['addr']), int(watch.get('size') or 1), 0x1ffff if r.get('system') == 'snes' else 0xffff,
-                    alive=src.get('verify_alive'), save_to=os.path.join(rec.dir, kept))
+        v = V.check([os.path.join(R.ROOT, p) for p in runs], int(watch['addr']), size, mask,
+                    alive=src.get('verify_alive'), same_start=src.get('verify_same_start'), save_to=os.path.join(rec.dir, kept))
         f['evidence'] = kept; f['verification'] = v['why']
         return v['passed'] is True
     rec.finish(r.get('seconds') or 0, minutes, rec.verify(check))
