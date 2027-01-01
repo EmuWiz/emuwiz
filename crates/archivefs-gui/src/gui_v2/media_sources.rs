@@ -1398,6 +1398,35 @@ impl MediaIndex {
 /// It is refused whenever the association is not one-to-one: a record with
 /// several possible wrapper folders, or a wrapper row that several records
 /// (or a record that several rows) could claim.
+/// Everything the index reads from the library's own rows, as one number.
+/// Two libraries with the same number give the same index, as far as the
+/// library goes; what the providers hold is not part of it.
+pub(super) fn inputs_of(library: &Library) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    library.games.len().hash(&mut hasher);
+    for game in &library.games {
+        game.archive.id.hash(&mut hasher);
+        game.archive.absolute_path.hash(&mut hasher);
+        game.archive.size_bytes.hash(&mut hasher);
+        game.title.hash(&mut hasher);
+        game.platform.hash(&mut hasher);
+        game.dat_exact.is_some().hash(&mut hasher);
+        if let Some(hashes) = &game.dat_exact_hashes {
+            hashes.sha1.hash(&mut hasher);
+        }
+        if let Some(content) = game.verified_content.as_deref() {
+            content.names.hash(&mut hasher);
+            content.sha1.hash(&mut hasher);
+            content.sha256.hash(&mut hasher);
+        }
+        if let Some(found) = &game.screenscraper {
+            format!("{found:?}").hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
 pub(super) fn wrapper_record_matches(
     library: &Library,
     records: &HashMap<PathBuf, Arc<ExternalIdentityRecord>>,

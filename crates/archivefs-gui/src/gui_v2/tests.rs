@@ -148,6 +148,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         artwork_job: None,
         artwork_totals: super::activity::ArtworkTotals::default(),
         index_job: None,
+        artwork_built_from: None,
         catch_up_done: Default::default(),
         catch_up_context: context.clone(),
         browse_play: Default::default(),
