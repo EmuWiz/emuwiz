@@ -241,7 +241,6 @@ pub mod wizzy_saves;
 /// Mr Wizzy's friendly lines around an answer.
 pub mod wizzy_voice;
 pub use database::ComparedFiles;
-pub use database::{SavedInsideTitle, inside_titles_path};
 #[cfg(any(test, feature = "test-support"))]
 pub use database::database_restore_fault_injection;
 pub use database::library_titles;
@@ -320,6 +319,7 @@ pub use database::{MAX_SCAN_HISTORY_RUNS, RecordedScanCounts, ScanRunCoverage, S
 pub use database::{MemberKeyEvidence, MemberKeyScope, StoredMemberKey, member_key_from_saved};
 pub use database::{PackagesPutBack, PutBackPackage};
 pub use database::{SameContentsGroup, VerifiedContents, group_same_game_contents};
+pub use database::{SavedInsideTitle, inside_titles_path};
 pub use database::{
     VerifiedLibraryBackup, create_verified_library_backup,
     create_verified_library_backup_unless_stopped,
