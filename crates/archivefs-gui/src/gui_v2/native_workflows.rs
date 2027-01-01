@@ -77,6 +77,8 @@ pub(super) struct NativeWorkflows {
     pub(super) app: ArchiveFsApp,
     /// Set by the readiness card's Hasheous shortcut; Game Details takes it.
     lookup_online_requested: bool,
+    /// The Cheats Centre's list of the cheats RetroArch has for its game.
+    centre_cheats: crate::cheats_mods::add_to_retroarch::GameCheats,
     /// Set by an explicit "Check again": the library is read again too.
     library_reload_requested: bool,
     /// The last scan run seen here (None: not looked yet), so a scan started
@@ -910,6 +912,7 @@ impl NativeWorkflows {
         Self {
             app,
             lookup_online_requested: false,
+            centre_cheats: Default::default(),
             library_reload_requested: false,
             scan_run_seen: None,
             folder_confirm_requested: None,
@@ -6351,6 +6354,64 @@ impl NativeWorkflows {
             .and_then(|workflow| workflow.transaction_notice.clone())
             .filter(|notice| notice.to_ascii_lowercase().contains("failed"));
         observe_cheat_activity_state(activity, &mut self.cheat_job, state, error);
+    }
+
+    /// The cheats RetroArch has for `game`, each with its switch, for the
+    /// Cheats Centre: the same list as in Mods & Patches, for the RetroArch
+    /// and core Play starts the game in.
+    pub(super) fn show_retroarch_cheats(
+        &mut self,
+        ui: &mut egui::Ui,
+        game: &crate::gui_v2::library::Game,
+    ) {
+        use crate::cheats_mods::play_pick::PlayPick;
+        if game.checks_pending {
+            super::browse_play::pending_answer(ui);
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
+            return;
+        }
+        let input = self.readiness_for_cheats(ui.ctx(), game);
+        let path = game.archive.absolute_path.as_path();
+        self.app.take_play_pick(path, Some(&*input));
+        if let Some(why) = self.readiness_error() {
+            self.app.note_play_check_failed(path, &why);
+        }
+        let say = match self.app.cheat_play_pick(path) {
+            PlayPick::NotChecked => {
+                super::browse_play::pending_answer(ui);
+                return;
+            }
+            PlayPick::OtherEmulator => {
+                "Play starts this game in another emulator. Its cheats are under Find cheat codes."
+                    .to_owned()
+            }
+            PlayPick::Tie => "More than one emulator fits this game. Open Game details and choose \
+                              one to see its cheats here."
+                .to_owned(),
+            PlayPick::CannotStart(why) => why,
+            pick @ PlayPick::RetroArch(_) => {
+                let target = match &self.app.emulator_readiness.retroarch_profiles {
+                    RetroArchProfilesState::Ready(found) => {
+                        crate::cheats_mods::add_to_retroarch::Target::for_play(
+                            path,
+                            game.archive.platform.clone(),
+                            &game.title,
+                            &pick,
+                            found,
+                        )
+                    }
+                    _ => None,
+                };
+                if target.is_some() {
+                    self.centre_cheats.show(ui, target);
+                    return;
+                }
+                "EmuWiz could not find the cheat folder of the RetroArch that plays this game."
+                    .to_owned()
+            }
+        };
+        ui.label(say);
     }
 
     /// Makes `game` the game the readiness checks belong to and starts them,

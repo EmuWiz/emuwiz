@@ -3725,10 +3725,14 @@ impl App {
             .as_ref()
             .and_then(|workflows| workflows.live_cheats(path));
         match self.game_cheats.show(ui, path, running) {
-            Some(super::game_cheats::CardAction::FindCheat) => self.go(Route::Task {
-                section: Section::Mods,
-                game: id,
-            }),
+            Some(super::game_cheats::CardAction::FindCheat) => {
+                // The Cheats tab, not the mods.
+                self.mods.select_cheats();
+                self.go(Route::Task {
+                    section: Section::Mods,
+                    game: id,
+                });
+            }
             Some(super::game_cheats::CardAction::PlayWithoutCheats) => {
                 let route = self
                     .native_workflows
@@ -3745,7 +3749,7 @@ impl App {
     /// Shortcut to the Cheats Centre with this game already picked.
     fn detail_cheats_link(&mut self, ui: &mut egui::Ui, game: &Game) {
         if ui.button("Open Cheats Centre").clicked() {
-            self.cheats_centre.pick(game.archive.id);
+            self.select_game(game.archive.id);
             self.go(Route::Section(Section::CheatsMods));
         }
     }

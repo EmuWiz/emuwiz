@@ -50,10 +50,10 @@ struct SavedGame {
     last_saved: u64,
 }
 
-/// The page's own memory: which game is picked and the search typed.
+/// The page's own memory. The game is the one every page shares
+/// ([`super::selected_game`]), never one of its own.
 #[derive(Debug, Default)]
 pub(super) struct CheatsCentre {
-    game: Option<i64>,
     search: String,
     /// The games found for a search, for the library they were found in.
     found: Option<(String, usize, Vec<i64>)>,
@@ -63,9 +63,8 @@ pub(super) struct CheatsCentre {
     saved_unavailable: Option<String>,
     counting: Option<Receiver<Result<Vec<SavedGame>, String>>>,
     counted: Option<Instant>,
-    /// Bring the game picker, or the saved cheats, into view once.
+    /// Bring the game picker into view once.
     to_picker: bool,
-    to_saved: bool,
     pub(super) known: super::known_discoveries_view::KnownView,
 }
 
@@ -91,12 +90,11 @@ pub(super) fn game_route(game: Option<i64>, section: Section) -> Route {
 }
 
 /// The first [`MAIN_ACTIONS`] are the large cards; the rest follow below.
-const MAIN_ACTIONS: usize = 3;
+const MAIN_ACTIONS: usize = 2;
 const FIND_CODES: usize = 0;
-const MANAGE: usize = 2;
 const CHOOSE: &str = "Choose a game";
 
-const ACTIONS: [Action; 6] = [
+const ACTIONS: [Action; 5] = [
     Action {
         icon: NavIcon::Magnifier,
         accent: blue::CYAN,
@@ -118,16 +116,6 @@ const ACTIONS: [Action; 6] = [
         ),
         needs_game: true,
         route: |game| game.map_or(Route::Section(Section::Mods), Route::CheatFinder),
-    },
-    Action {
-        icon: NavIcon::Sparkle,
-        accent: neon::GOLD,
-        title: "Manage cheats",
-        say: "Turn on, edit, back up and restore the cheats you keep for this game.",
-        button: "Show my cheats",
-        warning: None,
-        needs_game: true,
-        route: |game| game.map_or(Route::Section(Section::Games), Route::Game),
     },
     Action {
         icon: NavIcon::Controller,
@@ -164,11 +152,6 @@ const ACTIONS: [Action; 6] = [
 ];
 
 impl CheatsCentre {
-    /// Opens the page with this game already chosen.
-    pub(super) fn pick(&mut self, game: i64) {
-        self.game = Some(game);
-    }
-
     /// The games with saved cheats as last counted, for the Museum's "Your own
     /// discoveries"; an unreadable store is an error, never an empty list.
     pub(super) fn own_discoveries(&self) -> Result<Vec<super::museum_own::Own>, String> {
@@ -476,8 +459,7 @@ impl App {
         let library = self.library.clone();
         self.cheats_centre.count_saved(ui.ctx(), &library);
         let picked = self
-            .cheats_centre
-            .game
+            .selected_game()
             .and_then(|id| library.game(id).cloned());
         egui::ScrollArea::vertical()
             .min_scrolled_height(200.0)
@@ -489,16 +471,24 @@ impl App {
                     .show(ui, |ui| {
                         self.cheats_hero(ui);
                         ui.add_space(kit::GAP);
+                        // The game first, then what is on for it, then how
+                        // to get more.
                         if let Some(game) = &picked {
                             self.cheats_picked(ui, game);
                             ui.add_space(kit::GAP);
-                        }
-                        self.cheats_actions(ui, 0..MAIN_ACTIONS);
-                        if picked.is_none() {
+                            self.cheats_of_game(ui, game);
+                            neon::section_heading(
+                                ui,
+                                Some(&|p, r, c| paint_icon(p, NavIcon::Magnifier, r, c)),
+                                "Get more cheats",
+                                false,
+                            );
+                            ui.add_space(6.0);
+                            self.cheats_actions(ui, 0..MAIN_ACTIONS);
+                        } else {
                             self.cheats_continue(ui, &library);
                             self.cheats_game_picker(ui, &library);
                         }
-                        self.cheats_saved(ui, picked.as_ref());
                         neon::section_heading(
                             ui,
                             Some(&|p, r, c| paint_icon(p, NavIcon::Tools, r, c)),
@@ -552,7 +542,7 @@ impl App {
     /// The picked game with its cover.
     fn cheats_picked(&mut self, ui: &mut egui::Ui, game: &Game) {
         match self.selected_game_header(ui, game, &["Choose another game", "Game details"]) {
-            Some(0) => self.cheats_centre.game = None,
+            Some(0) => self.clear_selected_game(),
             Some(_) => self.go(Route::Game(game.archive.id)),
             None => {}
         }
@@ -624,8 +614,8 @@ impl App {
                 chosen = Some(game.archive.id);
             }
         });
-        if chosen.is_some() {
-            self.cheats_centre.game = chosen;
+        if let Some(game) = chosen {
+            self.select_game(game);
         }
     }
 
@@ -750,14 +740,14 @@ impl App {
             });
             ui.add_space(kit::GAP);
         }
-        if chosen.is_some() {
-            self.cheats_centre.game = chosen;
+        if let Some(game) = chosen {
+            self.select_game(game);
         }
     }
 
     /// The large actions, each with the warning that belongs to it.
     fn cheats_actions(&mut self, ui: &mut egui::Ui, which: std::ops::Range<usize>) {
-        let game = self.cheats_centre.game;
+        let game = self.selected_game();
         let id = egui::Id::new(("cheats-actions-height", which.start));
         let width = ui.available_width();
         // Cards of one row end level: each is at least as tall as the tallest
@@ -823,8 +813,6 @@ impl App {
         }
         match pressed {
             Some((_, false)) => self.cheats_centre.to_picker = true,
-            // The list is on this page.
-            Some((MANAGE, true)) => self.cheats_centre.to_saved = true,
             Some((index, true)) => {
                 // "Find cheat codes" lands on the Cheats tab, not the Mods tab.
                 if index == FIND_CODES {
@@ -836,12 +824,9 @@ impl App {
         }
     }
 
-    /// The picked game's saved cheats: Game Details' own card, unchanged.
-    fn cheats_saved(&mut self, ui: &mut egui::Ui, game: Option<&Game>) {
-        let Some(game) = game else {
-            return;
-        };
-        let top = ui.cursor().min;
+    /// The picked game's cheats: the ones EmuWiz saved (Game Details' own
+    /// card) and the ones RetroArch has, each with its switch.
+    fn cheats_of_game(&mut self, ui: &mut egui::Ui, game: &Game) {
         neon::section_heading(
             ui,
             Some(&|p, r, _| paint_icon(p, NavIcon::Sparkle, r, neon::GOLD)),
@@ -851,10 +836,14 @@ impl App {
         ui.add_space(6.0);
         self.detail_cheats(ui, game);
         ui.add_space(kit::GAP);
-        if std::mem::take(&mut self.cheats_centre.to_saved) {
-            let end = egui::pos2(ui.max_rect().right(), ui.cursor().top());
-            ui.scroll_to_rect(Rect::from_min_max(top, end), Some(egui::Align::Min));
-        }
+        self.native_workflows
+            .get_or_insert_with(|| {
+                Box::new(super::native_workflows::NativeWorkflows::new(
+                    ui.ctx().clone(),
+                ))
+            })
+            .show_retroarch_cheats(ui, game);
+        ui.add_space(kit::GAP);
     }
 
     fn cheats_wizzy(&mut self, ui: &mut egui::Ui, game: Option<&Game>) {
@@ -977,23 +966,22 @@ mod tests {
             }
         );
         assert_eq!(routes[1], Route::CheatFinder(7));
-        assert_eq!(routes[2], Route::Game(7));
         assert_eq!(
-            routes[3],
+            routes[2],
             Route::Task {
                 section: Section::Launch,
                 game: 7
             }
         );
         // Save pages are the single existing implementations.
-        assert_eq!(routes[4], Route::Tool(ToolPage::SaveManager));
-        assert_eq!(routes[5], Route::Tool(ToolPage::SaveEditor));
+        assert_eq!(routes[3], Route::Tool(ToolPage::SaveManager));
+        assert_eq!(routes[4], Route::Tool(ToolPage::SaveEditor));
     }
 
     #[test]
     fn only_game_actions_need_a_game_and_none_opens_without_one_by_accident() {
         let needs: Vec<bool> = ACTIONS.iter().map(|a| a.needs_game).collect();
-        assert_eq!(needs, [true, true, true, true, false, false]);
+        assert_eq!(needs, [true, true, true, false, false]);
         for action in ACTIONS.iter().filter(|a| a.needs_game) {
             // Without a game the button is disabled; the fallback is a page, never a launch.
             assert!(!matches!(
@@ -1013,9 +1001,9 @@ mod tests {
                 .warning
                 .is_some_and(|w| w.contains("Keep Progress"))
         );
-        assert!(ACTIONS[4].warning.is_some_and(|w| w.contains("Undo")));
+        assert!(ACTIONS[3].warning.is_some_and(|w| w.contains("Undo")));
         assert!(
-            ACTIONS[5]
+            ACTIONS[4]
                 .warning
                 .is_some_and(|w| w.contains("proposed values"))
         );

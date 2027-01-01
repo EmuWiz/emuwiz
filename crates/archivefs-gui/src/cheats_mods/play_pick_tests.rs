@@ -320,3 +320,35 @@ fn a_change_of_copy_after_the_preview_writes_nothing() {
     );
     assert_eq!(std::fs::read_to_string(&file).unwrap(), mine);
 }
+
+/// The Cheats Centre's list is for the RetroArch and core Play uses, and for
+/// no other emulator.
+#[test]
+fn the_cheats_centre_lists_the_cheats_of_the_retroarch_play_uses() {
+    let found = crate::tests::cheat_discovery(vec![crate::tests::cheat_profile("native", true)]);
+    let game = std::path::Path::new("/roms/gamegear/Moss Kingdom (World).gg");
+    let for_play =
+        |plays: &PlayPick| Target::for_play(game, Some("Game Gear".into()), "Moss", plays, &found);
+    let plays = PlayPick::of(Some(&pick(ProfileKind::Native, "genesis_plus_gx")));
+    let target = for_play(&plays).expect("RetroArch plays it");
+    assert_eq!(
+        target.request.retroarch_core.as_deref(),
+        Some("genesis_plus_gx")
+    );
+    assert_eq!(
+        target.request.content_basename.as_deref(),
+        Some("Moss Kingdom (World)")
+    );
+    assert_eq!(
+        target.request.profile_cheat_root,
+        PathBuf::from("/isolated/cheats")
+    );
+    assert_eq!(target.game_file.as_deref(), Some(game));
+    assert_eq!(target.plays, plays);
+    for other in [PlayPick::NotChecked, PlayPick::Tie, PlayPick::OtherEmulator] {
+        assert_eq!(for_play(&other), None, "{other:?}");
+    }
+    // Play uses a copy that was not found: nothing is guessed.
+    let flatpak = PlayPick::of(Some(&pick(ProfileKind::Flatpak, "genesis_plus_gx")));
+    assert_eq!(for_play(&flatpak), None);
+}

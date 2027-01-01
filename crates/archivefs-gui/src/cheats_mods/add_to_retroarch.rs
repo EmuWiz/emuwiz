@@ -30,6 +30,42 @@ pub(crate) struct Target {
 }
 
 impl Target {
+    /// The RetroArch and core Play starts `game` in, among the ones found.
+    /// `None` when Play does not use RetroArch or that copy has no cheat
+    /// folder EmuWiz can name.
+    pub(crate) fn for_play(
+        game: &Path,
+        platform: Option<String>,
+        title: &str,
+        plays: &super::play_pick::PlayPick,
+        found: &archivefs_core::patch_manager::RetroArchCheatSetupDiscovery,
+    ) -> Option<Self> {
+        let core = plays.core()?.to_owned();
+        let id = plays.profile_id(found)?;
+        let profile = found.profiles.iter().find(|p| p.profile_id == id)?;
+        let root = profile.cheat_destination_root.as_ref()?;
+        if root.lossy {
+            return None;
+        }
+        Some(Self {
+            game_file: Some(game.to_path_buf()),
+            core_file: found.core_file(&id, &core),
+            settings_folder: found.settings_folder(&id),
+            configuration: (!profile.configuration_path.lossy)
+                .then(|| PathBuf::from(&profile.configuration_path.display)),
+            plays: plays.clone(),
+            request: CheatDestinationRequest {
+                profile_cheat_root: PathBuf::from(&root.display),
+                retroarch_core: Some(core),
+                retroarch_core_required: true,
+                platform,
+                content_basename: game.file_stem()?.to_str().map(str::to_owned),
+                playlist_name: None,
+                catalogue_name: title.to_owned(),
+            },
+        })
+    }
+
     /// The same cheat file, whatever Play has settled on meanwhile.
     fn same_file(&self, other: &Self) -> bool {
         self.request == other.request

@@ -14571,6 +14571,40 @@ fn the_cheats_centre_renders_at_every_size_and_scale_without_clipping_panics() {
     }
 }
 
+/// The page is about the game every page shares; choosing and leaving it
+/// there is the same selection, and its cheats come before the ways to get more.
+#[test]
+fn the_cheats_centre_works_on_the_game_selected_elsewhere() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.library = Arc::new(Library::new(vec![archive(7, "Moss Kingdom", Some("SNES"))]));
+    app.router.current = Route::Section(Section::CheatsMods);
+    let size = [1280.0, 2400.0];
+    frame(&context, &mut app, size);
+    let output = frame(&context, &mut app, size);
+    assert!(!text_bounds(&output, "Choose a game").is_empty());
+    assert!(text_bounds(&output, "Your cheats for this game").is_empty());
+
+    app.select_game(7);
+    frame(&context, &mut app, size);
+    let output = frame(&context, &mut app, size);
+    let top = |text: &str| {
+        text_bounds(&output, text)
+            .first()
+            .unwrap_or_else(|| panic!("{text} is not shown"))
+            .min
+            .y
+    };
+    assert!(top("Choose another game") < top("Your cheats for this game"));
+    assert!(top("Your cheats for this game") < top("Get more cheats"));
+    assert!(text_bounds(&output, "Choose a game").is_empty());
+
+    app.clear_selected_game();
+    frame(&context, &mut app, size);
+    let output = frame(&context, &mut app, size);
+    assert!(!text_bounds(&output, "Choose a game").is_empty());
+}
+
 /// The Save Centre follows the window's library number: a replacement
 /// (a scan, a rename: the same games) is checked again and its member names
 /// read again; the same load completing its first rows is not, so the save

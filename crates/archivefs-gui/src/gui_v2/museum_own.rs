@@ -170,7 +170,7 @@ impl App {
         ui.add_space(kit::GAP);
         if let Some(game) = open {
             if let Some(game) = game {
-                self.cheats_centre.pick(game);
+                self.select_game(game);
             }
             self.go(Route::Section(Section::CheatsMods));
         }

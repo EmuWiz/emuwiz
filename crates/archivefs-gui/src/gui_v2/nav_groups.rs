@@ -1254,6 +1254,7 @@ mod tests {
             ("history", "History & Undo"),
             ("save-centre", "Save Centre"),
             ("memory-cards", "Memory Cards"),
+            ("cheats", "Cheats Centre"),
         ] {
             let route = entry(id).unwrap().route().unwrap();
             assert_eq!(super::super::routes::sidebar_name(&route), Some(name));
