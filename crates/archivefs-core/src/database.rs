@@ -13789,7 +13789,9 @@ fn scan_and_persist_folders_transaction(
         // of the pack and is never catalogued as a game of its own.
         if scummvm_report.detector_available {
             archives.retain(|archive| {
-                archive.identity.platform.as_deref() == Some("ScummVM")
+                // By kind, not platform: a file under a ScummVM folder is
+                // given that platform by its folder's name.
+                archive.kind == ArchiveKind::ScummVmDirectory
                     || !crate::scummvm_detection::is_inside_mounted_pack_on_disk(&archive.path)
             });
         }
