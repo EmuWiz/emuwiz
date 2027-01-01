@@ -132,15 +132,15 @@ pub(super) fn cannot_repair_because(entries: usize, running: bool) -> Option<&'s
 /// One line of History for a repair.
 pub(super) fn record_line(record: &Record) -> String {
     use archivefs_core::playlist_repair::apply::State;
-    let written = record
-        .lists
-        .iter()
-        .filter(|list| list.state == State::Written)
-        .count();
+    // What the repair did, also after it was taken back: its line stays.
+    let done = |list: &&archivefs_core::playlist_repair::apply::ListRecord| {
+        matches!(list.state, State::Written | State::Undone)
+    };
+    let written = record.lists.iter().filter(done).count();
     let entries: usize = record
         .lists
         .iter()
-        .filter(|list| list.state == State::Written)
+        .filter(done)
         .map(|list| list.entries)
         .sum();
     format!(
@@ -248,6 +248,26 @@ fn load_history(card: &mut Card, ctx: &egui::Context) {
         ctx.request_repaint();
     });
     card.job = Some(rx);
+}
+
+/// The repairs made so far, with their Undo, as a section of the History
+/// page: one entry for each repair, the same list as under the Clean Up card.
+pub(super) fn history_section(ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    with_card(|card| {
+        poll(card);
+        load_history(card, &ctx);
+        if let Some(said) = &card.said {
+            if card
+                .history
+                .as_ref()
+                .is_some_and(|records| !records.is_empty())
+            {
+                ui.label(said);
+            }
+        }
+        history(ui, card, &ctx);
+    });
 }
 
 /// The card, in the Clean Up window.
@@ -500,5 +520,7 @@ mod tests {
         assert!(can_undo(&record));
         record.lists[0].state = State::Undone;
         assert!(!can_undo(&record));
+        // Taken back, its line still says what it did.
+        assert!(record_line(&record).contains("4 playlist entries re-pointed in 1 playlist"));
     }
 }

@@ -2373,6 +2373,8 @@ impl super::App {
             // System choices: the library's own assignment history, undone
             // by the Review identity page's own actions.
             super::history_system_choices::show(ui, self);
+            // Playlist repairs: one entry for each, with its own Undo.
+            super::playlist_repair_card::history_section(ui);
             if let Some(route) = super::history_emulator_versions::show(ui, self) {
                 go = Some(route);
             }
