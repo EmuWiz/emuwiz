@@ -436,10 +436,9 @@ fn gather(
         .all_name_candidates()
         .unwrap_or_default()
         .into_iter()
-        .filter(|one| {
-            one.standing_decision().is_some()
-                && super::name_candidates::file_key(&one.path).as_deref() == Some(one.file.as_str())
-        })
+        // (Whether a row is about the very file the library has now is the
+        // reader's to say: it follows a rename and drops another game's.)
+        .filter(|one| one.standing_decision().is_some())
         .map(|one| one.archive_id)
         .collect();
     // Unreadable confirmations change only what is said about a folder.
