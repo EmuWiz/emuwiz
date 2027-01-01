@@ -37,11 +37,14 @@ pub struct RelinkReport {
 }
 
 /// The playlist folders of the native and Flatpak installs under `home`.
+/// Newer versions of RetroArch keep favourites and history in `builtin`.
 pub fn playlist_dirs(home: &Path) -> Vec<PathBuf> {
     [
         ".config/retroarch/playlists",
+        ".config/retroarch/playlists/builtin",
         ".config/retroarch",
         ".var/app/org.libretro.RetroArch/config/retroarch/playlists",
+        ".var/app/org.libretro.RetroArch/config/retroarch/playlists/builtin",
         ".var/app/org.libretro.RetroArch/config/retroarch",
     ]
     .iter()
@@ -691,6 +694,24 @@ mod tests {
     /// encoding, as RetroArch writes what the file system holds): left byte for
     /// byte, no backup made, said briefly and only when they name a moved game;
     /// the readable lists beside them are still followed.
+    #[test]
+    fn favourites_and_history_in_their_own_folder_follow_a_game_too() {
+        let home = tempfile::tempdir().unwrap();
+        let folder = home.path().join(".config/retroarch/playlists/builtin");
+        std::fs::create_dir_all(&folder).unwrap();
+        let entry = r#"{"items":[{"path":"/games/snes/Game (USA).zip","label":"Mine"}]}"#;
+        for name in ["content_favorites.lpl", "content_history.lpl"] {
+            std::fs::write(folder.join(name), entry).unwrap();
+        }
+        let report = relink_playlists_with(&playlist_dirs(home.path()), &moves(), false);
+        assert_eq!(report.rewritten.len(), 2);
+        for name in ["content_favorites.lpl", "content_history.lpl"] {
+            let text = std::fs::read_to_string(folder.join(name)).unwrap();
+            assert!(text.contains("/games/nes/Game (USA).zip"), "{text}");
+            assert!(text.contains("\"Mine\""), "{text}");
+        }
+    }
+
     #[test]
     fn a_playlist_that_is_not_valid_utf8_is_left_untouched_and_said_briefly() {
         let dir = tempfile::tempdir().unwrap();
