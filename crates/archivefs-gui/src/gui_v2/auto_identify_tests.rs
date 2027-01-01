@@ -1866,3 +1866,47 @@ fn a_drive_that_does_not_answer_is_asked_again_later_each_time() {
     run(&mut state, t0, |_, _, _| Ok(report(5, 5, 40)));
     assert!(state.tick(t0 + NEXT_PASS, ready()));
 }
+
+/// r14 (owner: "Yield to gaming ... Resume automatically when resources
+/// become available"): a game started while a pass runs stops that pass at
+/// its next check, the finished set is kept, nothing starts while the game
+/// runs, and it carries on by itself once the game has closed, no click.
+#[test]
+fn a_game_started_during_a_pass_stops_it_and_it_carries_on_after_the_game() {
+    let mut state = State::default();
+    let t0 = Instant::now();
+    state.tick(t0, ready());
+    let (go, wait) = mpsc::channel::<()>();
+    state.start_with(move |cancel, _, _| {
+        wait.recv().unwrap();
+        assert!(cancel.load(Ordering::Relaxed), "the pass was asked to stop");
+        Ok(AutoPassReport {
+            held: Some(AutoPassHeld::Cancelled),
+            ..report(2, 2, 40)
+        })
+    });
+    state.gaming = Some("retroarch".into());
+    let playing = Frame {
+        gaming: true,
+        ..ready()
+    };
+    let now = t0 + FIRST_DELAY;
+    assert!(!state.tick(now, playing));
+    go.send(()).unwrap();
+    while state.busy() {
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll(now);
+    }
+    assert!(
+        state.take_saved(),
+        "the set finished before the game is kept"
+    );
+    assert_eq!(state.totals.verified, 2);
+    assert!(!state.tick(now + AFTER_OTHER_WORK, playing));
+    assert!(state.status_line().contains("retroarch"));
+    state.gaming = None;
+    assert!(
+        state.tick(now + AFTER_OTHER_WORK, ready()),
+        "no click needed"
+    );
+}

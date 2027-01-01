@@ -17,7 +17,7 @@ use super::picture_listing::{
 use crate::dat::rename_apply::noclobber::rename_noreplace;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -49,6 +49,9 @@ pub struct Step {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepairPlan {
     pub operation: String,
+    /// Each step it starts and finishes is written down (see `carry_out`).
+    #[serde(default)]
+    pub recorded: bool,
     pub steps: Vec<Step>,
     /// Files left exactly as they are because their place holds something
     /// different; told to the person, never hidden.
@@ -108,6 +111,7 @@ fn kept_at(from: &Path, sha256: &str) -> Option<PathBuf> {
 pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
     let mut plan = RepairPlan {
         operation: operation.to_string(),
+        recorded: true,
         ..RepairPlan::default()
     };
     let step = |kind, from: &Path, to: PathBuf| {
@@ -247,6 +251,7 @@ pub fn steps_of(operation: &str, listing: &PictureListing) -> RepairPlan {
             );
         }
     }
+    plan.steps = in_doable_order(plan.steps);
     plan.left = left_by(listing, &plan);
     plan.same_size_there = same_size_there(listing, &plan);
     plan.alternatives.clone_from(&listing.alternatives);
@@ -350,6 +355,9 @@ fn save(journal_dir: &Path, plan: &RepairPlan) -> Result<(), String> {
     let mut all = rounds(journal_dir, &plan.operation)?;
     if all.last().is_some_and(|last| !last.finished) {
         all.pop();
+    } else {
+        // A new round starts with an empty record of its own.
+        clear_record(journal_dir, &plan.operation)?;
     }
     all.push(plan.clone());
     write_rounds(journal_dir, &plan.operation, &all)
@@ -444,18 +452,21 @@ pub struct RepairReport {
     pub needed_nothing: usize,
 }
 
-fn carry_out(plan: &RepairPlan) -> RepairReport {
+/// `record` is the file that says which steps this repair itself started and
+/// finished: a picture that merely looks like a step's result proves nothing.
+fn carry_out(plan: &RepairPlan, record: &Path) -> RepairReport {
     let mut report = RepairReport {
         conflicts: plan.conflicts.clone(),
         ..RepairReport::default()
     };
-    // A later step may move a file on again; it then no longer shows at `to`.
-    let moved_on = |number: usize, path: &Path| {
-        plan.steps[number + 1..]
-            .iter()
-            .any(|later| later.kind == StepKind::Move && later.from == path)
+    let text = std::fs::read_to_string(record).unwrap_or_default();
+    let numbers = |mark: char| -> BTreeSet<usize> {
+        text.lines()
+            .filter_map(|line| line.strip_prefix(mark)?.parse().ok())
+            .collect()
     };
-    let done = |number: usize| {
+    let (began, ended) = (numbers('b'), numbers('d'));
+    let shows = |number: usize| {
         let step = &plan.steps[number];
         let has = |path: &Path| checksum(path).as_deref() == Some(step.sha256.as_str());
         match step.kind {
@@ -463,13 +474,29 @@ fn carry_out(plan: &RepairPlan) -> RepairReport {
             _ => has(&step.to),
         }
     };
-    // Everything up to the last step found done was done, also where a later
-    // one has since moved the file on.
-    let reached = (0..plan.steps.len())
-        .rev()
-        .find(|&n| done(n) && !moved_on(n, &plan.steps[n].to));
+    // A plan saved before there was a record is still read by what is there.
+    let moved_on = |number: usize, path: &Path| {
+        plan.steps[number + 1..]
+            .iter()
+            .any(|later| later.kind == StepKind::Move && later.from == path)
+    };
+    let reached = (!plan.recorded)
+        .then(|| {
+            (0..plan.steps.len())
+                .rev()
+                .find(|&n| shows(n) && !moved_on(n, &plan.steps[n].to))
+        })
+        .flatten();
     for (number, step) in plan.steps.iter().enumerate() {
-        if done(number) || reached.is_some_and(|last| number < last && moved_on(number, &step.to)) {
+        let done = if plan.recorded {
+            ended.contains(&number)
+                || (began.contains(&number)
+                    && shows(number)
+                    && (step.kind == StepKind::Copy || !there(&step.from)))
+        } else {
+            shows(number) || reached.is_some_and(|last| number < last && moved_on(number, &step.to))
+        };
+        if done {
             report.already += 1;
             continue;
         }
@@ -478,25 +505,107 @@ fn carry_out(plan: &RepairPlan) -> RepairReport {
             report.failed.push((step.from.clone(), why.to_string()));
             continue;
         }
-        let result = match step.kind {
-            StepKind::GiveWay if checksum(&step.to).as_deref() == Some(step.sha256.as_str()) => {
-                quarantine(step)
+        let ready = match step.kind {
+            StepKind::GiveWay if checksum(&step.to).as_deref() != Some(step.sha256.as_str()) => {
+                Err("its copy is not in place; it stays")
             }
-            StepKind::GiveWay => Err("its copy is not in place; it stays".to_string()),
-            StepKind::Copy if !there(&step.to) => {
-                copy_new(&step.from, &step.to).map_err(|error| error.to_string())
+            StepKind::Copy | StepKind::Move if there(&step.to) => {
+                Err("a different file is in its place; both are kept")
             }
-            StepKind::Move if !there(&step.to) => {
-                rename_noreplace(&step.from, &step.to).map_err(|error| error.to_string())
-            }
-            _ => Err("a different file is in its place; both are kept".to_string()),
+            _ => Ok(()),
         };
+        let result = ready
+            .map_err(str::to_string)
+            .and_then(|()| note(record, 'b', number))
+            .and_then(|()| match step.kind {
+                StepKind::GiveWay => quarantine(step),
+                StepKind::Copy => copy_new(&step.from, &step.to).map_err(|error| error.to_string()),
+                StepKind::Move => {
+                    rename_noreplace(&step.from, &step.to).map_err(|error| error.to_string())
+                }
+            })
+            .and_then(|()| note(record, 'd', number));
         match result {
             Ok(()) => report.made += 1,
             Err(why) => report.failed.push((step.from.clone(), why)),
         }
     }
     report
+}
+
+/// Adds one line to the record, on disk before anything else happens.
+fn note(record: &Path, mark: char, number: usize) -> Result<(), String> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(record)
+        .and_then(|mut file| {
+            file.write_all(format!("{mark}{number}\n").as_bytes())?;
+            file.sync_data()
+        })
+        .map_err(|error| format!("The repair could not be recorded: {error}"))
+}
+
+fn record_of(journal_dir: &Path, operation: &str) -> Result<PathBuf, String> {
+    Ok(saved_at(journal_dir, operation)?.with_extension("picture-repair-ran"))
+}
+
+fn clear_record(journal_dir: &Path, operation: &str) -> Result<(), String> {
+    match std::fs::remove_file(record_of(journal_dir, operation)?) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("The repair's record could not be cleared: {error}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The steps in an order in which each can be done: a file gives way only
+/// once its copy is in place, also where a later move puts it there.
+fn in_doable_order(steps: Vec<Step>) -> Vec<Step> {
+    let mut at: BTreeMap<PathBuf, Option<String>> = BTreeMap::new();
+    for step in &steps {
+        for path in [&step.from, &step.to] {
+            at.entry(path.clone()).or_insert_with(|| digest_of(path));
+        }
+    }
+    let mut waiting: Vec<Option<Step>> = steps.into_iter().map(Some).collect();
+    let mut order = Vec::with_capacity(waiting.len());
+    let mut first = 0;
+    loop {
+        while waiting.get(first).is_some_and(Option::is_none) {
+            first += 1;
+        }
+        let next = (first..waiting.len()).find(|&n| {
+            let Some(step) = &waiting[n] else {
+                return false;
+            };
+            let holds = |path: &Path| at.get(path).and_then(Option::as_ref) == Some(&step.sha256);
+            let empty = |path: &Path| at.get(path).is_none_or(Option::is_none);
+            holds(&step.from)
+                && match step.kind {
+                    StepKind::GiveWay => {
+                        holds(&step.to)
+                            && !waiting.iter().flatten().any(|other| {
+                                other.kind == StepKind::Copy && other.from == step.from
+                            })
+                    }
+                    StepKind::Copy | StepKind::Move => empty(&step.to),
+                }
+        });
+        let Some(step) = next.and_then(|n| waiting[n].take()) else {
+            break;
+        };
+        if step.kind != StepKind::Copy {
+            at.insert(step.from.clone(), None);
+        }
+        if step.kind != StepKind::GiveWay {
+            at.insert(step.to.clone(), Some(step.sha256.clone()));
+        }
+        order.push(step);
+    }
+    // What cannot be done in any order stays last and is reported.
+    order.extend(waiting.into_iter().flatten());
+    order
 }
 
 /// Moves a redundant original into its quarantine place, never over a file
@@ -576,7 +685,7 @@ pub fn repair(
         });
     }
     save(journal_dir, &plan)?;
-    let mut report = carry_out(&plan);
+    let mut report = carry_out(&plan, &record_of(journal_dir, operation)?);
     if report.failed.is_empty() {
         // Settled first: cut short here, the next run resumes this repair and
         // settles again.
@@ -750,7 +859,9 @@ pub fn undo(journal_dir: &Path, operation: &str) -> Result<RepairReport, String>
     // A repair cut short is finished first: which of its steps ran cannot be
     // told from the files once two of them hold the same bytes.
     if !plan.finished
-        && let Some((file, why)) = carry_out(&plan).failed.first()
+        && let Some((file, why)) = carry_out(&plan, &record_of(journal_dir, operation)?)
+            .failed
+            .first()
     {
         return Err(format!(
             "The interrupted repair could not be finished ({}: {why}), so nothing was \
@@ -808,8 +919,103 @@ pub fn undo(journal_dir: &Path, operation: &str) -> Result<RepairReport, String>
         } else {
             write_rounds(journal_dir, operation, &all)?;
         }
+        clear_record(journal_dir, operation)?;
     }
     Ok(report)
+}
+
+/// Everything the repairs of one rename did, for one History entry and one
+/// notice.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepairSummary {
+    pub operation: String,
+    /// Whether the latest repair got to its end.
+    pub finished: bool,
+    pub when: Option<u64>,
+    /// The system's name, from the folders its files are in.
+    pub system: Option<String>,
+    pub moved: usize,
+    pub copied: usize,
+    /// Originals kept in recovery storage.
+    pub recovered: usize,
+    /// (why, files) of what the latest repair left where it is.
+    pub left: Vec<(String, usize)>,
+    pub conflicts: usize,
+    /// Whether its notice has been put away.
+    pub seen: bool,
+    /// How many repairs it covers.
+    pub rounds: usize,
+}
+
+/// One summary for each rename that has a saved repair, the newest first.
+/// Reads only the records, never a game's drive.
+#[must_use]
+pub fn summaries(journal_dir: &Path) -> Vec<RepairSummary> {
+    let folder = super::playlist_follow::record_folder(journal_dir);
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(operation) = name.strip_suffix(".picture-repair") else {
+            continue;
+        };
+        let Ok(all) = rounds(journal_dir, operation) else {
+            continue;
+        };
+        let Some(latest) = all.last() else {
+            continue;
+        };
+        let count = |kind| {
+            all.iter()
+                .flat_map(|plan| &plan.steps)
+                .filter(|step| step.kind == kind)
+                .count()
+        };
+        let mut left: BTreeMap<String, usize> = BTreeMap::new();
+        for (_, why) in &latest.left {
+            *left.entry(why.clone()).or_default() += 1;
+        }
+        let system = latest.steps.first().and_then(|step| {
+            let names: Vec<String> = step
+                .from
+                .ancestors()
+                .skip(1)
+                .filter_map(|above| above.file_name())
+                .map(|name| name.to_string_lossy().into_owned())
+                .collect();
+            crate::platform::detect::nearest_platform_folder(&names)
+                .map(|(platform, _)| crate::platform::display_name_for(platform.id).to_owned())
+        });
+        let seen = std::fs::read_to_string(entry.path().with_extension("picture-repair-seen"))
+            .is_ok_and(|text| text == all.len().to_string());
+        found.push(RepairSummary {
+            operation: operation.to_string(),
+            finished: latest.finished,
+            when: entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|age| age.as_secs()),
+            system,
+            moved: count(StepKind::Move),
+            copied: count(StepKind::Copy),
+            recovered: count(StepKind::GiveWay),
+            left: left.into_iter().collect(),
+            conflicts: latest.conflicts.len(),
+            seen,
+            rounds: all.len(),
+        });
+    }
+    found.sort_by(|a, b| (b.when, &b.operation).cmp(&(a.when, &a.operation)));
+    found
+}
+
+/// Puts the notice of this repair away for good; a further repair of the same
+/// rename has a notice of its own.
+pub fn mark_seen(journal_dir: &Path, summary: &RepairSummary) -> Result<(), String> {
+    let path = saved_at(journal_dir, &summary.operation)?.with_extension("picture-repair-seen");
+    std::fs::write(path, summary.rounds.to_string())
+        .map_err(|error| format!("The notice could not be put away: {error}"))
 }
 
 mod settle;

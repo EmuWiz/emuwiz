@@ -2198,6 +2198,7 @@ impl super::App {
         let everything = self.router.current.game().is_none();
         self.refresh_history_model();
         if everything {
+            self.repair_notes.show_history(ui);
             self.newest_changes(ui);
         }
         super::library_cleanup_ui::history_section(ui);
@@ -2362,6 +2363,7 @@ impl super::App {
                 if has_cheat_history
                     || has_undo_activity
                     || has_database_recovery
+                    || self.repair_notes.has_entries()
                     || has_bezel_history
                     || has_trainer_history
                     || self.duckstation_history.is_loading()

@@ -1189,6 +1189,42 @@ impl Database {
             .map_err(|error| db_error("failed to take back a DAT re-check note", error))
     }
 
+    /// What the library's own results say about each system, for ordering
+    /// the automatic identification by what it is likely to name: per
+    /// system, `(games with a verified catalogue result, games checked)`.
+    /// A game counts as checked when it has any saved catalogue result, or a
+    /// re-check note that is not a read failure (a read that took too long
+    /// or could not open the file says nothing about the catalogue).
+    pub fn identification_yield_by_system(&self) -> Result<Vec<(String, u64, u64)>> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "WITH per AS ( \
+                   SELECT archive_id, MAX(verification_state = 'verified_single_match') AS v \
+                     FROM library_dat_identities GROUP BY archive_id \
+                   UNION ALL \
+                   SELECT archive_id, 0 FROM dat_recheck_attempts \
+                    WHERE reason NOT LIKE 'Could not read content%' \
+                    GROUP BY archive_id \
+                 ), games AS (SELECT archive_id, MAX(v) AS v FROM per GROUP BY archive_id) \
+                 SELECT p.platform, SUM(g.v), COUNT(*) FROM games g \
+                   JOIN platform_assignments p ON p.archive_id = g.archive_id AND p.is_current = 1 \
+                  GROUP BY p.platform",
+            )
+            .map_err(|error| db_error("failed to prepare the identification yield", error))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?.max(0) as u64,
+                    row.get::<_, i64>(2)?.max(0) as u64,
+                ))
+            })
+            .map_err(|error| db_error("failed to read the identification yield", error))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|error| db_error("failed to read the identification yield", error))
+    }
+
     /// Every recorded reason a re-check saved nothing. A note is returned only
     /// while the library row it names still has the path it had then.
     pub fn dat_recheck_attempts(&self) -> Result<Vec<DatRecheckAttempt>> {

@@ -1592,6 +1592,17 @@ impl App {
                 self.dismiss_notice();
             }
         }
+        // Never on the pages where renaming is done, nor on History, which
+        // holds the entry itself.
+        if !matches!(
+            self.router.current,
+            Route::RenameGames
+                | Route::QuickRename
+                | Route::Section(Section::Build | Section::History)
+        ) && self.repair_notes.show_notice(ui)
+        {
+            self.go(Route::Section(Section::History));
+        }
         if let Some(status) = self.handoff_status.clone() {
             let mut dismiss = false;
             egui::Frame::group(ui.style()).show(ui, |ui| {

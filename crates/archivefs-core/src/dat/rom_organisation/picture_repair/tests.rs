@@ -73,6 +73,20 @@ fn a_parked_picture_takes_the_name_a_shared_one_gives_up_and_undo_returns_it_all
     assert_eq!(files(&covers), before);
 }
 
+/// What a repair stopped after `cut` steps leaves: they are made, and the
+/// record lacks only the word that the last one finished.
+fn cut_after(journal: &Path, plan: &RepairPlan, cut: usize) {
+    let record = record_of(journal, &plan.operation).unwrap();
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    for (number, step) in plan.steps[..cut].iter().enumerate() {
+        note(&record, 'b', number).unwrap();
+        rename_noreplace(&step.from, &step.to).unwrap();
+        if number + 1 < cut {
+            note(&record, 'd', number).unwrap();
+        }
+    }
+}
+
 /// Cut short after any step, the next run finishes the same plan.
 #[test]
 fn a_repair_cut_short_anywhere_finishes_and_a_ring_of_names_is_followed() {
@@ -88,9 +102,7 @@ fn a_repair_cut_short_anywhere_finishes_and_a_ring_of_names_is_followed() {
         let plan = steps_of("ring", &listing);
         assert_eq!(plan.steps.len(), 3);
         save(&journal, &plan).unwrap();
-        for step in &plan.steps[..cut] {
-            rename_noreplace(&step.from, &step.to).unwrap();
-        }
+        cut_after(&journal, &plan, cut);
         let report = repair(&journal, "ring", &Approved::none()).unwrap();
         assert_eq!((report.made, report.failed.len()), (3 - cut, 0), "{cut}");
         assert_eq!(
@@ -166,14 +178,110 @@ fn undo_of_a_repair_cut_short_takes_no_unrun_step_for_a_run_one() {
         let plan = steps_of("chain", &listing);
         assert_eq!(plan.steps.len(), 2);
         save(journal.path(), &plan).unwrap();
-        for step in &plan.steps[..cut] {
-            rename_noreplace(&step.from, &step.to).unwrap();
-        }
+        cut_after(journal.path(), &plan, cut);
         let back = undo(journal.path(), "chain").unwrap();
         assert_eq!(back.failed, [], "{cut}");
         assert_eq!(files(dir.path()), before, "{cut}");
         assert!(saved_plan(journal.path(), "chain").unwrap().is_none());
     }
+}
+
+/// Two identical shared pictures each count the other as their copy, and one
+/// of the names is filled again by a later move: one run does it all.
+#[test]
+fn a_file_gives_way_only_after_the_move_that_puts_its_copy_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let covers = dir.path().join("covers");
+    std::fs::create_dir(&covers).unwrap();
+    let a = write(&covers, "a.png", "same");
+    let b = write(&covers, "b.png", "same");
+    let parked = write(&covers, "c (swapping).png", "same");
+    let before = files(&covers);
+    let listing = PictureListing {
+        lines: vec![
+            line(Action::GiveWay, &a, None),
+            line(Action::Reuse, &a, Some(b.clone())),
+            line(Action::GiveWay, &b, None),
+            line(Action::Reuse, &b, Some(a.clone())),
+        ],
+        moves: vec![(parked, a.clone())],
+        ..PictureListing::default()
+    };
+    let journal = tempfile::tempdir().unwrap();
+    save(journal.path(), &steps_of("shared", &listing)).unwrap();
+    let report = repair(journal.path(), "shared", &Approved::none()).unwrap();
+    assert_eq!(report.failed, []);
+    assert_eq!(report.made, 3);
+    assert_eq!(files(&covers), [("a.png".to_string(), "same".to_string())]);
+    assert!(!b.exists());
+    let back = undo(journal.path(), "shared").unwrap();
+    assert_eq!(back.failed, []);
+    assert_eq!(files(&covers), before);
+}
+
+/// A destination that holds the same bytes from the start is not a step of
+/// this repair: no earlier step may be taken as made because of it.
+#[test]
+fn an_identical_picture_at_a_later_destination_is_not_taken_for_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let covers = dir.path().join("covers");
+    std::fs::create_dir(&covers).unwrap();
+    let one = write(&covers, "one.png", "1");
+    let two = write(&covers, "two.png", "2");
+    let old = write(&covers, "old.png", "same");
+    let parked = write(&covers, "new (swapping).png", "same");
+    let listing = PictureListing {
+        lines: vec![
+            line(Action::GiveWay, &old, None),
+            line(Action::Reuse, &old, Some(parked.clone())),
+        ],
+        moves: vec![
+            (parked.clone(), old.clone()),
+            (one.clone(), two.clone()),
+            (two.clone(), one.clone()),
+        ],
+        ..PictureListing::default()
+    };
+    let journal = tempfile::tempdir().unwrap();
+    let mut plan = steps_of("later", &listing);
+    // The live order: the move onto the identical name comes after the ring.
+    let at = plan
+        .steps
+        .iter()
+        .position(|step| step.from == parked)
+        .unwrap();
+    let last = plan.steps.remove(at);
+    plan.steps.push(last);
+    save(journal.path(), &plan).unwrap();
+    let report = repair(journal.path(), "later", &Approved::none()).unwrap();
+    assert_eq!((report.already, report.failed.len()), (0, 0), "{report:?}");
+    assert_eq!(std::fs::read_to_string(one).unwrap(), "2");
+    assert_eq!(std::fs::read_to_string(two).unwrap(), "1");
+}
+
+#[test]
+fn a_finished_repair_has_one_summary_and_a_notice_that_stays_put_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let covers = dir.path().join("zxs").join("covers");
+    std::fs::create_dir_all(&covers).unwrap();
+    let from = write(&covers, "a (swapping).png", "a");
+    let listing = PictureListing {
+        moves: vec![(from, covers.join("x.png"))],
+        ..PictureListing::default()
+    };
+    let journal = tempfile::tempdir().unwrap();
+    save(journal.path(), &steps_of("one", &listing)).unwrap();
+    assert!(!summaries(journal.path())[0].finished);
+    repair(journal.path(), "one", &Approved::none()).unwrap();
+    let all = summaries(journal.path());
+    assert_eq!(all.len(), 1);
+    assert!(all[0].finished && !all[0].seen);
+    assert_eq!((all[0].moved, all[0].copied, all[0].recovered), (1, 0, 0));
+    assert_eq!(all[0].system.as_deref(), Some("ZX Spectrum"));
+    mark_seen(journal.path(), &all[0]).unwrap();
+    assert!(summaries(journal.path())[0].seen);
+    undo(journal.path(), "one").unwrap();
+    assert!(summaries(journal.path()).is_empty());
 }
 
 #[test]
