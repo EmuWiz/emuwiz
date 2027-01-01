@@ -723,6 +723,9 @@ pub(super) enum PreviewMsg {
     /// read lists every installed catalogue: 4.7 s on the drawing thread the
     /// first time after a start).
     Needs(catalogue_route::Needs),
+    /// The names saved for games their catalogues name differently, with
+    /// what the person decided, read on the worker in one query.
+    Names(name_choice::Saved),
     Done,
 }
 
@@ -1030,6 +1033,9 @@ pub(super) struct RuleState {
     /// Systems of these games with no catalogue installed, known before any
     /// check from what is installed (empty when that cannot be proven).
     no_catalogue_for: std::collections::BTreeSet<String>,
+    /// The saved names and decisions for games their catalogues name
+    /// differently, by the game's path.
+    pub(super) saved_names: name_choice::Saved,
     /// The main list each system of these games still needs, read with
     /// `no_catalogue_for` (a disc system's Redump list for CHD images while
     /// only its TOSEC list is there, say).
@@ -1391,6 +1397,7 @@ impl RuleState {
             }
             match archivefs_core::Database::open_read_only(&database) {
                 Ok(db) => {
+                    let _ = sender.send(PreviewMsg::Names(name_choice::read(&db)));
                     // Read from the person's settings, on the worker.
                     let catalogues = if cfg!(test) {
                         Default::default()
@@ -1542,6 +1549,7 @@ impl RuleState {
                         by_system::know_systems_of(&mut self.platforms, &self.last_games, &chunk);
                         self.rows.extend(chunk);
                     }
+                    Ok(PreviewMsg::Names(names)) => self.saved_names = names,
                     Ok(PreviewMsg::Needs(needs)) => {
                         self.no_catalogue_for = needs.none_for;
                         self.no_list_known = needs.unknown;
@@ -2907,6 +2915,15 @@ pub(super) fn not_ready(state: &RuleState, row: &RuleRow) -> Option<NotReady> {
     // Counted on its own line, never as "not ready".
     if row.preview.is_err() && needs_no_catalogue_check(row) {
         return None;
+    }
+    // The person already answered for this unchanged game: it keeps its
+    // name and is not asked about again.
+    if row.preview.is_err()
+        && row.refusal.is_none()
+        && name_choice::standing(&state.saved_names, &row.source)
+            == Some(&archivefs_core::dat::name_preference::OwnerChoice::KeepCurrent)
+    {
+        return Some(NotReady::TitleOnly);
     }
     let group = row_group(row);
     // A row the rename itself refused (a real conflict) stays what the

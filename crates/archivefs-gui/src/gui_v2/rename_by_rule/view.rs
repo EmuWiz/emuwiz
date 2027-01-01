@@ -40,6 +40,12 @@ struct RowAsks {
     system: Option<super::other_system::SystemAsk>,
     /// A button under the reason a game was not renamed.
     reason: Option<(std::path::PathBuf, ReasonAction)>,
+    /// The person's answer for a game its catalogues name differently, or
+    /// `None` to be asked again.
+    name_decision: Option<(
+        std::path::PathBuf,
+        Option<archivefs_core::dat::name_preference::OwnerChoice>,
+    )>,
 }
 
 fn setup_id() -> egui::Id {
@@ -1454,6 +1460,14 @@ fn table(
         state.overrides.insert(path, source);
         actions.rechoose = true;
     }
+    if let Some((path, choice)) = asks.name_decision {
+        // Nothing is saved where the library cannot be found; the page
+        // then asks again next time, which is the safe side.
+        if let Ok((database, _, _)) = state.locations() {
+            super::name_choice::decide(&mut state.saved_names, database, &path, choice);
+            state.rows_made_again();
+        }
+    }
 }
 
 const PAGE_SIZES: [usize; 3] = [50, 100, 250];
@@ -1878,34 +1892,59 @@ fn row(
                     // One offer per line: a long catalogue name wraps inside its
                     // button instead of widening the page past the window (the
                     // Rename button and the status column were cut off).
-                    let later_id = egui::Id::new(("rename-decide-later", &row.source));
-                    let later = ui
-                        .ctx()
-                        .data(|data| data.get_temp::<bool>(later_id))
-                        .unwrap_or(false);
-                    if needs_review(row) && super::name_choice::applies(row) {
-                        // Names its catalogues disagree about: side by side,
-                        // with the three answers (owner 2027-01-01).
-                        if later {
-                            if ui.button("Choose a name now").clicked() {
-                                ui.ctx().data_mut(|data| data.insert_temp(later_id, false));
+                    let saved = state.saved_names.get(&row.source);
+                    let standing = super::name_choice::standing(&state.saved_names, &row.source);
+                    let choosing =
+                        needs_review(row) && (saved.is_some() || super::name_choice::applies(row));
+                    if let (true, Some(choice)) = (choosing, standing) {
+                        // Answered before and nothing changed since: said in
+                        // one line, and not asked again (owner 2027-01-01).
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(super::name_choice::answered_words(choice))
+                                    .size(page_kit::SMALL)
+                                    .color(blue::SECONDARY_TEXT),
+                            );
+                            if ui.small_button(super::name_choice::ASK_AGAIN).clicked() {
+                                asks.name_decision = Some((row.source.clone(), None));
                             }
-                        } else {
-                            match super::name_choice::show(ui, row) {
-                                Some(super::name_choice::Answer::Use(candidate)) => {
+                        });
+                    } else if choosing {
+                        // Names its catalogues disagree about: side by side,
+                        // with the three answers.
+                        let names = match saved {
+                            Some(game) => super::name_choice::shown_saved(game),
+                            None => super::name_choice::shown_row(row),
+                        };
+                        use archivefs_core::dat::name_preference::OwnerChoice;
+                        let answer = super::name_choice::show(ui, &names);
+                        let choice = match answer {
+                            Some(super::name_choice::Answer::Use(at)) => {
+                                // The preview's own name of the same words is
+                                // the one the rename can apply.
+                                if let Some(candidate) =
+                                    row.candidates.iter().find(|c| c.stem == names[at].name)
+                                {
                                     asks.chosen = Some((
                                         row.source.clone(),
-                                        NameSource::Candidate(*candidate),
+                                        NameSource::Candidate(candidate.clone()),
                                     ));
                                 }
-                                Some(super::name_choice::Answer::KeepCurrent) => {
+                                saved
+                                    .and_then(|game| game.candidates.get(at))
+                                    .map(|candidate| OwnerChoice::Use(candidate.key()))
+                            }
+                            Some(super::name_choice::Answer::KeepCurrent) => {
+                                if saved.is_none() {
                                     asks.include = Some((row.source.clone(), false));
                                 }
-                                Some(super::name_choice::Answer::Later) => {
-                                    ui.ctx().data_mut(|data| data.insert_temp(later_id, true));
-                                }
-                                None => {}
+                                Some(OwnerChoice::KeepCurrent)
                             }
+                            Some(super::name_choice::Answer::Later) => Some(OwnerChoice::Deferred),
+                            None => None,
+                        };
+                        if let (Some(choice), true) = (choice, saved.is_some()) {
+                            asks.name_decision = Some((row.source.clone(), Some(choice)));
                         }
                     } else {
                         ui.vertical(|ui| {

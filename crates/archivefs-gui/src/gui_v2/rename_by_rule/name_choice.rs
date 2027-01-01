@@ -9,6 +9,10 @@
 
 use eframe::egui;
 
+use std::path::{Path, PathBuf};
+
+use archivefs_core::SavedNameCandidates;
+use archivefs_core::dat::name_preference::{OwnerChoice, OwnerDecision};
 use archivefs_core::dat::rom_organisation::name_sources::{CandidateName, CandidateStatus};
 
 use crate::ui::page_kit;
@@ -16,13 +20,113 @@ use crate::ui::theme::blue;
 
 use super::RuleRow;
 
-/// What the person answered for one game.
+/// The saved names and decisions, by the game's path.
+pub(super) type Saved = std::collections::HashMap<PathBuf, SavedNameCandidates>;
+
+/// Reads them all in one query. A library that cannot answer has none: the
+/// page keeps its plain text.
+pub(super) fn read(db: &archivefs_core::Database) -> Saved {
+    db.all_name_candidates()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|saved| (saved.path.clone(), saved))
+        .collect()
+}
+
+/// The person's decision for this game, while it still holds.
+pub(super) fn standing<'a>(saved: &'a Saved, path: &Path) -> Option<&'a OwnerChoice> {
+    saved
+        .get(path)
+        .and_then(SavedNameCandidates::standing_decision)
+        .map(|decision| &decision.choice)
+}
+
+/// Saves a decision (or takes it back with `None`) off the window thread and
+/// keeps the page's copy in step, so the answer shows at once.
+pub(super) fn decide(
+    saved: &mut Saved,
+    database: PathBuf,
+    path: &Path,
+    choice: Option<OwnerChoice>,
+) {
+    let Some(game) = saved.get_mut(path) else {
+        return;
+    };
+    game.decision = choice
+        .clone()
+        .map(|choice| OwnerDecision::new(choice, &game.file, &game.candidates));
+    let id = game.archive_id;
+    crate::gui_v2::backend::spawn_worker(move || {
+        let saved =
+            archivefs_core::Database::open_existing(&database).and_then(|mut db| match choice {
+                Some(choice) => db.set_name_decision(id, choice),
+                None => db.clear_name_decision(id),
+            });
+        if let Err(error) = saved {
+            log::warn!("the name decision was not saved: {error}");
+        }
+    });
+}
+
+/// One proposed name as the person sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Shown {
+    pub name: String,
+    pub region: String,
+    pub revision: String,
+    pub source: String,
+}
+
+/// The saved names of a game as shown.
+pub(super) fn shown_saved(game: &SavedNameCandidates) -> Vec<Shown> {
+    game.candidates
+        .iter()
+        .map(|candidate| {
+            let (region, revision) = candidate.region_and_revision();
+            Shown {
+                name: candidate.entry_name.clone(),
+                region: region.unwrap_or_else(|| NOT_STATED.to_owned()),
+                revision: revision.unwrap_or_else(|| NOT_STATED.to_owned()),
+                source: candidate.catalogue.clone(),
+            }
+        })
+        .collect()
+}
+
+/// The preview's own names of a row as shown.
+pub(super) fn shown_row(row: &RuleRow) -> Vec<Shown> {
+    row.candidates
+        .iter()
+        .map(|candidate| {
+            let (region, revision) = region_and_revision(candidate);
+            Shown {
+                name: candidate.stem.clone(),
+                region,
+                revision,
+                source: candidate.label.clone(),
+            }
+        })
+        .collect()
+}
+
+/// What the person answered for one game: the name by its place in the row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Answer {
-    Use(Box<CandidateName>),
+    Use(usize),
     KeepCurrent,
     Later,
 }
+
+/// The line for a game the person already answered for.
+pub(super) fn answered_words(choice: &OwnerChoice) -> String {
+    match choice {
+        OwnerChoice::Use(key) => format!("You chose the name \"{}\".", key.entry_name),
+        OwnerChoice::KeepCurrent => "You chose to keep the current name.".to_owned(),
+        OwnerChoice::Deferred => "You chose to decide later.".to_owned(),
+    }
+}
+
+pub(super) const ASK_AGAIN: &str = "Ask me again";
 
 pub(super) const USE: &str = "Use this name";
 pub(super) const KEEP: &str = "Keep the current name";
@@ -71,27 +175,26 @@ fn fact(ui: &mut egui::Ui, what: &str, value: &str) {
 }
 
 /// Draws the names side by side and the two other answers under them.
-pub(super) fn show(ui: &mut egui::Ui, row: &RuleRow) -> Option<Answer> {
+pub(super) fn show(ui: &mut egui::Ui, names: &[Shown]) -> Option<Answer> {
     let mut answer = None;
     ui.horizontal_wrapped(|ui| {
-        for candidate in &row.candidates {
-            let (region, revision) = region_and_revision(candidate);
+        for (at, shown) in names.iter().enumerate() {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.set_max_width(360.0);
                 ui.vertical(|ui| {
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(&candidate.stem)
+                            egui::RichText::new(&shown.name)
                                 .size(page_kit::BODY)
                                 .color(blue::PRIMARY_TEXT),
                         )
                         .wrap(),
                     );
-                    fact(ui, "Region", &region);
-                    fact(ui, "Revision", &revision);
-                    fact(ui, "Source", &candidate.label);
+                    fact(ui, "Region", &shown.region);
+                    fact(ui, "Revision", &shown.revision);
+                    fact(ui, "Source", &shown.source);
                     if ui.button(USE).clicked() {
-                        answer = Some(Answer::Use(Box::new(candidate.clone())));
+                        answer = Some(Answer::Use(at));
                     }
                 });
             });
@@ -143,5 +246,75 @@ mod tests {
         assert!(applies(&row));
         row.candidates[1].status = CandidateStatus::RecheckRequired;
         assert!(!applies(&row));
+    }
+
+    fn saved_game(decision: Option<OwnerChoice>) -> SavedNameCandidates {
+        use archivefs_core::dat::name_preference::NameCandidate;
+        let candidate = |source: &str, name: &str| NameCandidate {
+            source_id: source.into(),
+            catalogue: format!("Test list {source}"),
+            entry_name: name.into(),
+            size: None,
+            sha1: None,
+            md5: None,
+            crc: None,
+        };
+        let candidates = vec![
+            candidate("1", "Made Up Game (World)"),
+            candidate("2", "Made Up Game (Europe)"),
+        ];
+        SavedNameCandidates {
+            archive_id: 1,
+            path: "/library/game 1.nes".into(),
+            file: "file-a".into(),
+            decision: decision.map(|choice| OwnerDecision::new(choice, "file-a", &candidates)),
+            candidates,
+            noted_at: "2027-01-01".into(),
+            decided_at: None,
+        }
+    }
+
+    /// A game the person chose to keep as it is named is not a decision any
+    /// more; one they deferred still is; a changed file asks again.
+    #[test]
+    fn a_remembered_answer_is_not_asked_again_while_the_game_is_unchanged() {
+        use super::super::{NotReady, RuleState, not_ready};
+        let mut row = super::super::tests::synthetic_row(1, Vec::new());
+        row.preview = Err(
+            archivefs_core::dat::rom_organisation::name_sources::checked_needs_choice("2027-01-01"),
+        );
+        let mut state = RuleState::default();
+        state
+            .saved_names
+            .insert(row.source.clone(), saved_game(None));
+        assert_eq!(not_ready(&state, &row), Some(NotReady::NeedsDecision));
+        assert_eq!(standing(&state.saved_names, &row.source), None);
+        let shown = shown_saved(&state.saved_names[&row.source]);
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[1].source, "Test list 2");
+        assert_eq!(shown[1].region, "Europe");
+
+        state.saved_names.insert(
+            row.source.clone(),
+            saved_game(Some(OwnerChoice::KeepCurrent)),
+        );
+        assert_eq!(not_ready(&state, &row), Some(NotReady::TitleOnly));
+        assert!(!super::super::needs_decision(&state, &row));
+
+        state
+            .saved_names
+            .insert(row.source.clone(), saved_game(Some(OwnerChoice::Deferred)));
+        assert_eq!(not_ready(&state, &row), Some(NotReady::NeedsDecision));
+        assert_eq!(
+            standing(&state.saved_names, &row.source),
+            Some(&OwnerChoice::Deferred)
+        );
+
+        // The file changed since: the answer no longer stands.
+        let mut changed = saved_game(Some(OwnerChoice::KeepCurrent));
+        changed.file = "file-b".into();
+        state.saved_names.insert(row.source.clone(), changed);
+        assert_eq!(standing(&state.saved_names, &row.source), None);
+        assert_eq!(not_ready(&state, &row), Some(NotReady::NeedsDecision));
     }
 }
