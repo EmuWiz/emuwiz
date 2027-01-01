@@ -6,8 +6,8 @@
 //! others save one decision in the file of names beside the library; the
 //! library itself and the games are never changed by this command.
 
-use archivefs_core::dat::name_preference::OwnerChoice;
 use archivefs_core::Database;
+use archivefs_core::dat::name_preference::OwnerChoice;
 
 const USAGE: &str = "usage: dat names [--database <path>] [list | use <game> <n> | keep <game> | \
                      later <game> | ask-again <game>]\n\
