@@ -355,6 +355,9 @@ fn save(journal_dir: &Path, plan: &RepairPlan) -> Result<(), String> {
     let mut all = rounds(journal_dir, &plan.operation)?;
     if all.last().is_some_and(|last| !last.finished) {
         all.pop();
+    } else {
+        // A new round starts with an empty record of its own.
+        clear_record(journal_dir, &plan.operation)?;
     }
     all.push(plan.clone());
     write_rounds(journal_dir, &plan.operation, &all)
@@ -680,10 +683,6 @@ pub fn repair(
             conflicts: plan.conflicts,
             ..RepairReport::default()
         });
-    }
-    // A new repair starts with an empty record; a resumed one keeps its own.
-    if saved_plan(journal_dir, operation)?.is_none_or(|last| last.finished) {
-        clear_record(journal_dir, operation)?;
     }
     save(journal_dir, &plan)?;
     let mut report = carry_out(&plan, &record_of(journal_dir, operation)?);
