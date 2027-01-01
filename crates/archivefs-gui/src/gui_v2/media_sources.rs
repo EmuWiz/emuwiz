@@ -89,6 +89,8 @@ pub(super) struct ProviderStats {
     pub launchbox_matched_games: usize,
     /// Games given pictures from RetroArch's own thumbnail folders.
     pub retroarch_thumbnail_games: usize,
+    /// Games with a picture in a folder beside them, found by file name.
+    pub beside_games: usize,
     /// Catalogue rows associated with a RomM record only through the
     /// game-folder wrapper rule (no exact path record).
     pub romm_wrapper_matches: usize,
@@ -739,6 +741,9 @@ impl MediaIndex {
         // person is at the window it works at a quarter of its pace, in the
         // gaps between small steps, and at full pace by itself otherwise.
         let mut since = Instant::now();
+        // Pictures the collection keeps in folders beside its games, used
+        // where they are and found by the game's file name.
+        let mut beside_games = archivefs_core::metadata_engine::beside_games::BesideGames::open();
         for (position, game) in library.games.iter().enumerate() {
             if position % PACE_EVERY == 0 {
                 archivefs_core::dat::auto_identify::pace_for_a_person(&mut since, stop);
@@ -771,6 +776,7 @@ impl MediaIndex {
                 }
                 _ => Vec::new(),
             };
+            let beside_found = beside_games.for_game(path);
             // No provider can contribute to this row. Its neutral local-only
             // projection and generic diagnostic are generated for selection,
             // rather than retaining identical scaffolding for every game.
@@ -779,6 +785,7 @@ impl MediaIndex {
                 && !esde_by_platform.contains_key(game.platform.as_str())
                 && launchbox.is_empty()
                 && thumbnails_found.is_empty()
+                && beside_found.is_empty()
                 && game.screenscraper.is_none()
                 && engine_input.is_none()
             {
@@ -981,6 +988,28 @@ impl MediaIndex {
                 sources.push_str(" RetroArch's thumbnail folder has pictures for this game.");
                 index.stats.retroarch_thumbnail_games += 1;
                 artwork_candidates.extend(local_thumbnail_candidates(thumbnails_found));
+            }
+            if !beside_found.is_empty() {
+                external_match = true;
+                sources.push_str(" A folder beside the game has pictures named after it.");
+                index.stats.beside_games += 1;
+                artwork_candidates.extend(beside_found.into_iter().map(|picture| {
+                    (
+                        ArtworkCandidate {
+                            kind: picture.kind,
+                            path: picture.path.clone(),
+                            cached: true,
+                            provenance: Provenance {
+                                provider: Provider::Local,
+                                source_class: SourceClass::LocalEvidence,
+                                retrieved_at_unix_seconds: 0,
+                                detail: picture.detail,
+                                cache_path: Some(picture.path.clone()),
+                            },
+                        },
+                        Source::Local(picture.path),
+                    )
+                }));
             }
             if let Some(record) = matched_record {
                 index.stats.romm_matched_games += 1;
