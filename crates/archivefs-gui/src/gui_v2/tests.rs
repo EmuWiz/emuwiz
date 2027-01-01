@@ -14598,11 +14598,18 @@ fn set_up_on_a_tile_opens_emulator_setup_at_that_emulator() {
         assert_eq!(app.router.current, Route::Section(Section::EmulatorsFamily));
         frame(&context, &mut app, tall);
         // Opened without naming one, the page lists every emulator as before.
+        // A card with two copies and no choice is open: sixteen of them need a
+        // taller window, as text below its edge isn't drawn.
+        let whole_list = [1280.0, 30_000.0];
         app.go(Route::Section(Section::Emulators));
-        frame(&context, &mut app, tall);
-        let output = frame(&context, &mut app, tall);
+        frame(&context, &mut app, whole_list);
+        let output = frame(&context, &mut app, whole_list);
         for listed in ["Testemu01", "Testemu16"] {
-            assert!(!text_bounds(&output, listed).is_empty(), "{listed} is gone");
+            assert!(
+                !text_bounds(&output, listed).is_empty(),
+                "{listed} is gone; the first card is at {:?}",
+                text_bounds(&output, "Testemu01")
+            );
         }
     }
 }
