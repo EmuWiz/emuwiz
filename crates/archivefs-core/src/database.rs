@@ -5965,12 +5965,15 @@ fn library_dat_identity_for_item_conn(
     archive_id: i64,
     dat_source_id: &str,
 ) -> Result<Option<crate::dat::library_identity_summary::PersistedLibraryDatIdentity>> {
-    conn.query_row(
+    conn.prepare_cached(
         "SELECT facts_json FROM library_dat_identities \
          WHERE archive_id = ?1 AND dat_source_id = ?2",
-        params![archive_id, dat_source_id],
-        |row| row.get::<_, Vec<u8>>(0),
     )
+    .and_then(|mut statement| {
+        statement.query_row(params![archive_id, dat_source_id], |row| {
+            row.get::<_, Vec<u8>>(0)
+        })
+    })
     .optional()
     .map_err(|error| db_error("failed to read library DAT identity", error))?
     .map(|bytes| {
@@ -10941,9 +10944,11 @@ impl Database {
         &self,
         archive_id: i64,
     ) -> Result<Vec<crate::dat::library_identity_summary::PersistedLibraryDatIdentity>> {
+        // Asked once per game by lists of thousands of games: the prepared
+        // statement is kept by the connection instead of made again each time.
         let mut statement = self
             .connection
-            .prepare(
+            .prepare_cached(
                 "SELECT facts_json FROM library_dat_identities \
                  WHERE archive_id = ?1 ORDER BY audited_at DESC, dat_source_id ASC",
             )
@@ -11065,12 +11070,13 @@ impl Database {
     ) -> Result<Option<crate::dat::library_identity_summary::LibraryDatIdentitySummary>> {
         let revision_marked_stale: Option<i64> = self
             .connection
-            .query_row(
+            .prepare_cached(
                 "SELECT revision_marked_stale FROM library_dat_identities \
                  WHERE archive_id = ?1 AND dat_source_id = ?2",
-                params![archive_id, dat_source_id],
-                |row| row.get(0),
             )
+            .and_then(|mut statement| {
+                statement.query_row(params![archive_id, dat_source_id], |row| row.get(0))
+            })
             .optional()
             .map_err(|error| db_error("failed to read library DAT identity stale mark", error))?;
         let Some(persisted) = self.library_dat_identity_for_item(archive_id, dat_source_id)? else {
@@ -11088,11 +11094,12 @@ impl Database {
         if has_proof {
             let item: Option<(Option<Vec<u8>>, Option<i64>)> = self
                 .connection
-                .query_row(
+                .prepare_cached(
                     "SELECT absolute_path_cached, size_bytes FROM archives WHERE id = ?1",
-                    [archive_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
+                .and_then(|mut statement| {
+                    statement.query_row([archive_id], |row| Ok((row.get(0)?, row.get(1)?)))
+                })
                 .optional()
                 .map_err(|error| db_error("failed to read DAT file proof path", error))?;
             if let Some((Some(path), size)) = item {

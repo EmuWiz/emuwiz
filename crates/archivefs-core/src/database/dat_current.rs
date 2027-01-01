@@ -1802,7 +1802,7 @@ impl Database {
         archive_id: i64,
         catalogues: &HashMap<String, ConfiguredCatalogue>,
     ) -> Result<Option<Vec<SavedDatNameRow>>> {
-        let mut statement = self.connection.prepare(
+        let mut statement = self.connection.prepare_cached(
             "SELECT d.dat_source_id, d.facts_json, a.size_bytes, p.platform, a.absolute_path_cached, \
                     d.revision_marked_stale, a.last_verified_missing_at IS NOT NULL, d.verification_state \
              FROM library_dat_identities d JOIN archives a ON a.id = d.archive_id \

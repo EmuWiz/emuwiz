@@ -236,12 +236,22 @@ pub fn catalogue_candidates(
     path: &Path,
     configured: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
 ) -> Vec<CandidateName> {
+    catalogue_candidates_read(database, archive_id, path, configured).unwrap_or_default()
+}
+
+/// [`catalogue_candidates`], telling a read that failed (a library another
+/// job was saving to for too long, an unreadable saved row) from a game that
+/// has no candidate: a busy library must never look like a missing name.
+pub fn catalogue_candidates_read(
+    database: &crate::Database,
+    archive_id: i64,
+    path: &Path,
+    configured: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
+) -> Result<Vec<CandidateName>, String> {
     use crate::dat::current_dat_identity::{CandidateNameStatus, current_dat_names_for_items};
-    let Ok(mut found) =
+    let mut found =
         current_dat_names_for_items(database, &[(archive_id, path.to_path_buf())], configured)
-    else {
-        return Vec::new();
-    };
+            .map_err(|error| error.to_string())?;
     let mut out: Vec<CandidateName> = Vec::new();
     for core in found.remove(&archive_id).unwrap_or_default() {
         if check_stem(&core.name).is_err() {
@@ -268,7 +278,7 @@ pub fn catalogue_candidates(
             out.push(candidate);
         }
     }
-    out
+    Ok(out)
 }
 
 /// The offered candidate that carries the catalogues' one name, by the same
@@ -1334,14 +1344,22 @@ fn preview_by_rule_streaming_inner(
         {
             marks.insert(game.path.clone(), mark);
         }
-        let mut candidates = id
-            .map(|id| catalogue_candidates(database, id, &game.path, catalogues))
-            .unwrap_or_default();
+        // A read that failed is said as that, never as "no candidate".
+        let (mut candidates, unread) =
+            match id.map(|id| catalogue_candidates_read(database, id, &game.path, catalogues)) {
+                Some(Ok(candidates)) => (candidates, None),
+                Some(Err(error)) => (Vec::new(), Some(error)),
+                None => (Vec::new(), None),
+            };
         clock.mark(Step::SavedChecks);
         // Asked without a candidate too, for the reason: only a software list
         // may have verified the game, and checking it again changes nothing.
         let asked = !candidates.is_empty() || matches!(source, NameSource::Catalogue);
         let agreed = match id.filter(|_| asked) {
+            _ if unread.is_some() => Err(format!(
+                "The saved check could not be read ({})",
+                unread.unwrap_or_default()
+            )),
             None => Err(NO_VERIFIED_NAME.to_string()),
             Some(id) => match database.dat_name_decision(id, catalogues) {
                 Ok(decision) => agreed_candidate(decision, &candidates),
