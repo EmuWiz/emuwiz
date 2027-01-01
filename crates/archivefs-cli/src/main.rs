@@ -95,6 +95,7 @@ mod continuity;
 mod dat;
 mod diagnose_launch;
 mod discovery;
+mod gaming_mode;
 mod inspect;
 mod journal_recovery;
 mod launch_history;
@@ -224,6 +225,7 @@ fn is_read_only_invocation(cli: &CliArgs) -> bool {
             | "diagnose-launch"
             | "launch-history"
             | "play-history"
+            | "gaming-mode"
             | "saves"
             | "memory-cards"
             | "metadata"
@@ -422,6 +424,7 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         "diagnose-launch" => diagnose_launch::run(args.collect())?,
         "launch-history" => launch_history::run(args.collect())?,
         "play-history" => play_history::run(args.collect())?,
+        "gaming-mode" => gaming_mode::run(args.collect())?,
         "discovery" => discovery::run(args)?,
         "saves" => saves::run(args.collect())?,
         "memory-cards" => memory_cards::run(args.collect())?,
@@ -6695,6 +6698,7 @@ fn print_help() {
     println!("{}", diagnose_launch::HELP);
     println!("{}", launch_history::HELP);
     println!("{}", play_history::HELP);
+    println!("{}", gaming_mode::HELP);
     println!(
         "  recovery <capabilities|diagnose|prepare|list|verify|remove|clean>  Why a game cannot start, and verified preparation of a playable copy (new files only; the game file is only read). See `emuwiz-cli recovery help`."
     );
@@ -8149,6 +8153,7 @@ mod tests {
             &["play-history"],
             &["play-history", "clear", "--yes"],
             &["play-history", "off"],
+            &["gaming-mode", "on"],
             &[
                 "rename-picture-preview",
                 "--journal",

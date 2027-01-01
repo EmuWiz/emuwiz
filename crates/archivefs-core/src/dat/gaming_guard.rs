@@ -11,6 +11,7 @@
 //! It is a courtesy check, not a security one: a name it does not know is
 //! simply not noticed, and then the low priority is what protects the game.
 use std::path::Path;
+use std::time::{Duration, SystemTime};
 
 /// Emulators and game wrappers: the process name (what `/proc/<pid>/comm`
 /// shows, at most 15 characters) and what a person calls it.
@@ -213,13 +214,98 @@ pub fn gaming_activity_with(proc_root: &Path, logs: &[std::path::PathBuf]) -> Op
     (host && logs.iter().any(|log| stream_is_open(log))).then(|| OPEN_STREAM.to_string())
 }
 
-/// Whether a game or an emulator is running now, and which.
+/// The file in EmuWiz's data folder that says gaming mode is on: one line,
+/// the time it ends (seconds since 1970). Anything can write it, also from
+/// another computer; without it, or past that time, the mode is off.
+pub const GAMING_MODE_FILE: &str = "gaming-mode";
+
+/// How long gaming mode stays on when nobody says.
+pub const GAMING_MODE_DEFAULT: Duration = Duration::from_secs(4 * 3600);
+
+/// The longest gaming mode can be on. A file that names a later time is
+/// not believed (the mode is off): a switch somebody forgot, or a wrong
+/// number, never holds the background work for good.
+pub const GAMING_MODE_LONGEST: Duration = Duration::from_secs(12 * 3600);
+
+const GAMING_MODE: &str = "gaming mode is on";
+
+/// How much longer gaming mode is on, when it is. One small read.
+pub fn gaming_mode_left(data_dir: &Path, now: SystemTime) -> Option<Duration> {
+    let text = std::fs::read_to_string(data_dir.join(GAMING_MODE_FILE)).ok()?;
+    let until: u64 = text.trim().parse().ok()?;
+    let now = now.duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs();
+    let left = until
+        .checked_sub(now)
+        .filter(|left| (1..=GAMING_MODE_LONGEST.as_secs()).contains(left))?;
+    Some(Duration::from_secs(left))
+}
+
+/// Switches gaming mode on for `on_for` (at most [`GAMING_MODE_LONGEST`]),
+/// or off. Touches only [`GAMING_MODE_FILE`].
+pub fn set_gaming_mode(
+    data_dir: &Path,
+    on_for: Option<Duration>,
+    now: SystemTime,
+) -> std::io::Result<()> {
+    let file = data_dir.join(GAMING_MODE_FILE);
+    let Some(on_for) = on_for else {
+        return match std::fs::remove_file(&file) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        };
+    };
+    let until = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        + on_for.min(GAMING_MODE_LONGEST);
+    std::fs::create_dir_all(data_dir)?;
+    let new = data_dir.join(format!("{GAMING_MODE_FILE}.new"));
+    std::fs::write(&new, format!("{}\n", until.as_secs()))?;
+    std::fs::rename(new, file)
+}
+
+/// Gaming mode in words, as the activity it is: "gaming mode is on (you
+/// switched it on; it ends by itself in 3 h 58 min)".
+pub fn gaming_mode_words(left: Duration) -> String {
+    let minutes = left.as_secs().div_ceil(60);
+    let time = match (minutes / 60, minutes % 60) {
+        (0, minutes) => format!("{minutes} min"),
+        (hours, 0) => format!("{hours} h"),
+        (hours, minutes) => format!("{hours} h {minutes} min"),
+    };
+    format!("{GAMING_MODE} (you switched it on; it ends by itself in {time})")
+}
+
+/// Whether these words of [`gaming_activity`] are gaming mode, not a game
+/// that was found.
+pub fn is_gaming_mode(activity: &str) -> bool {
+    activity.starts_with(GAMING_MODE)
+}
+
+/// The rest of a sentence that begins "… is paused" for this activity: a
+/// game that is running, or gaming mode.
+pub fn paused_because(activity: &str) -> String {
+    if is_gaming_mode(activity) {
+        format!("because {activity}. It carries on by itself afterwards.")
+    } else {
+        format!(
+            "while {activity} is running, so nothing slows your game. It carries on by itself when it stops."
+        )
+    }
+}
+
+/// Whether a game or an emulator is running now, and which; or gaming mode,
+/// switched on by hand.
 pub fn gaming_activity() -> Option<String> {
     let logs = std::env::var_os("HOME").map(|home| stream_logs(Path::new(&home)));
     gaming_activity_with(
         Path::new("/proc"),
         logs.as_ref().map_or(&[][..], |logs| &logs[..]),
     )
+    .or_else(|| {
+        let data = crate::app_dirs::data_dir().ok()?;
+        gaming_mode_left(&data, SystemTime::now()).map(gaming_mode_words)
+    })
 }
 
 #[cfg(test)]
@@ -240,6 +326,53 @@ mod tests {
         std::fs::create_dir(&own).unwrap();
         std::fs::write(own.join("comm"), "rpcs3\n").unwrap();
         dir
+    }
+
+    /// r15 (owner: "Support a manual gaming mode where automatic detection
+    /// is unavailable"): on by one small file, plainly worded, off by the
+    /// same switch, and off by itself after its time, which is never more
+    /// than twelve hours away.
+    #[test]
+    fn gaming_mode_is_on_until_switched_off_or_its_time_is_over() {
+        let data = tempfile::tempdir().unwrap();
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let after = |seconds: u64| start + Duration::from_secs(seconds);
+        assert_eq!(gaming_mode_left(data.path(), start), None);
+        set_gaming_mode(data.path(), Some(GAMING_MODE_DEFAULT), start).unwrap();
+        let left = gaming_mode_left(data.path(), after(120)).unwrap();
+        assert_eq!(left, Duration::from_secs(4 * 3600 - 120));
+        let words = gaming_mode_words(left);
+        assert_eq!(
+            words,
+            "gaming mode is on (you switched it on; it ends by itself in 3 h 58 min)"
+        );
+        assert_eq!(
+            paused_because(&words),
+            "because gaming mode is on (you switched it on; it ends by itself in 3 h 58 min). It carries on by itself afterwards."
+        );
+        assert!(paused_because("Ico (PCSX2)").starts_with("while Ico (PCSX2) is running"));
+        assert!(is_gaming_mode(&words));
+        assert!(!is_gaming_mode("Ico (PCSX2)"));
+        // Over by itself.
+        assert_eq!(gaming_mode_left(data.path(), after(4 * 3600)), None);
+        // Off by the same switch; switching off twice is fine.
+        set_gaming_mode(data.path(), None, after(120)).unwrap();
+        assert_eq!(gaming_mode_left(data.path(), after(121)), None);
+        set_gaming_mode(data.path(), None, after(122)).unwrap();
+        // A file written by something else: a time further off than twelve
+        // hours is not believed, and nonsense is "off".
+        let file = data.path().join(GAMING_MODE_FILE);
+        std::fs::write(&file, "9999999999\n").unwrap();
+        assert_eq!(gaming_mode_left(data.path(), start), None);
+        std::fs::write(&file, "1800003600\n").unwrap();
+        assert_eq!(
+            gaming_mode_left(data.path(), start),
+            Some(Duration::from_secs(3600))
+        );
+        std::fs::write(&file, "tonight").unwrap();
+        assert_eq!(gaming_mode_left(data.path(), start), None);
+        assert!(gaming_mode_words(Duration::from_secs(60)).ends_with("in 1 min)"));
+        assert!(gaming_mode_words(Duration::from_secs(7200)).ends_with("in 2 h)"));
     }
 
     fn playing(list: &[(&str, &[&str])]) -> Option<String> {

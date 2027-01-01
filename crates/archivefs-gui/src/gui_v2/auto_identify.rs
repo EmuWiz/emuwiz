@@ -57,6 +57,10 @@ pub(super) const GAMING_LOOK: Duration = Duration::from_secs(5);
 
 pub(super) const ANYWAY: &str = "Identify now anyway";
 
+/// The switch for a game EmuWiz cannot see, off and on.
+pub(super) const GAMING_MODE_ON: &str = "Gaming mode";
+pub(super) const GAMING_MODE_OFF: &str = "End gaming mode";
+
 pub(super) const REMOTE_TOGGLE: &str =
     "Identify games on archive-mounted and network storage automatically in the background";
 pub(super) const TOGGLE: &str = "Identify games automatically in the background";
@@ -629,6 +633,9 @@ impl State {
     pub(super) fn waiting_line(&self) -> Option<String> {
         (self.enabled && !self.stopped_for_session && self.waiting_for_other_work).then(|| {
             match (self.held_by_game(), self.other_work) {
+                (Some(game), _) if archivefs_core::dat::gaming_guard::is_gaming_mode(game) => {
+                    format!("Identifying games waits: {game}")
+                }
                 (Some(game), _) => {
                     format!("Identifying games waits while {game} is running")
                 }
@@ -778,8 +785,46 @@ impl State {
         self.gaming.as_deref()
     }
 
+    /// Whether what holds the background work is gaming mode, switched on by
+    /// hand, and not a game that was found.
+    pub(super) fn in_gaming_mode(&self) -> bool {
+        self.gaming
+            .as_deref()
+            .is_some_and(archivefs_core::dat::gaming_guard::is_gaming_mode)
+    }
+
+    /// The gaming mode switch. Shown at once; the small file that other
+    /// programs (and the next look) read is written off this thread.
+    pub(super) fn set_gaming_mode(&mut self, on: bool, now: Instant) {
+        use archivefs_core::dat::gaming_guard::{
+            GAMING_MODE_DEFAULT, gaming_mode_words, set_gaming_mode,
+        };
+        let long = on.then_some(GAMING_MODE_DEFAULT);
+        self.note_gaming(long.map(gaming_mode_words));
+        // The next look reads the file; not before it is written.
+        self.gaming_checked = Some(now);
+        // A test never writes into a data folder.
+        if cfg!(test) {
+            return;
+        }
+        crate::gui_v2::backend::spawn_worker(move || {
+            let written = archivefs_core::app_dirs::data_dir()
+                .map_err(|error| error.to_string())
+                .and_then(|data| {
+                    set_gaming_mode(&data, long, std::time::SystemTime::now())
+                        .map_err(|error| error.to_string())
+                });
+            if let Err(why) = written {
+                log::warn!("gaming mode could not be switched: {why}");
+            }
+        });
+    }
+
     /// "Identify now anyway": goes on beside the game that is running now.
     pub(super) fn identify_anyway(&mut self, now: Instant) {
+        if self.in_gaming_mode() {
+            return;
+        }
         self.beside = self.gaming.clone();
         self.due = Some(now);
     }
@@ -1361,7 +1406,8 @@ impl State {
         if self.waiting_for_other_work {
             if let Some(game) = self.held_by_game() {
                 return format!(
-                    "Paused while {game} is running, so nothing slows your game. It carries on by itself when it stops."
+                    "Paused {}",
+                    archivefs_core::dat::gaming_guard::paused_because(game)
                 );
             }
             if let Some(what) = self.other_work {
@@ -1423,6 +1469,8 @@ impl State {
                     }
                 } else if self.stopped_for_session && ui.small_button("Resume").clicked() {
                     self.resume(now);
+                } else if self.in_gaming_mode() {
+                    // Never "Identify now anyway" here: the person said so.
                 } else if self.held_by_game().is_some()
                     && ui
                         .small_button(ANYWAY)
@@ -1433,6 +1481,24 @@ impl State {
                 {
                     self.identify_anyway(now);
                 }
+            }
+            if self.in_gaming_mode() {
+                if ui
+                    .small_button(GAMING_MODE_OFF)
+                    .on_hover_text("Background work goes on where it stopped.")
+                    .clicked()
+                {
+                    self.set_gaming_mode(false, now);
+                }
+            } else if self.gaming.is_none()
+                && ui
+                    .small_button(GAMING_MODE_ON)
+                    .on_hover_text(
+                        "For a game EmuWiz cannot see, such as one on another computer that uses these drives. Identification and other heavy background work wait for 4 hours or until you end it, then go on where they stopped.",
+                    )
+                    .clicked()
+            {
+                self.set_gaming_mode(true, now);
             }
             ui.weak(self.status_line());
         });
