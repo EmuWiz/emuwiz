@@ -630,6 +630,7 @@ pub(super) struct State {
     pub(super) kind: Option<archivefs_core::library_cleanup::duplicates::CopyKind>,
     /// Several groups at once.
     pub(super) bulk: super::duplicates_bulk::State,
+    pub(super) quarantine: super::quarantine_page::State,
     /// What saved checksums tell was asked for since the page was opened.
     pub(super) asked_known: bool,
     /// The ticked groups being compared now: each copy, and the one to keep.
@@ -889,6 +890,9 @@ impl App {
 
     pub(super) fn duplicates_page(&mut self, ui: &mut egui::Ui) {
         // The page header already names the page; the notes sit under Advanced.
+        if self.quarantine_view(ui) {
+            return;
+        }
         // Before anything was compared, comparing comes first.
         let first = self.duplicate_report.is_some() || self.duplicate_review.kind.is_some();
         if first {
@@ -985,7 +989,7 @@ impl App {
     }
 
     /// The preview, its result and its Undo, on the page that started it.
-    fn duplicate_repair_status(&mut self, ui: &mut egui::Ui) {
+    pub(super) fn duplicate_repair_status(&mut self, ui: &mut egui::Ui) {
         if let Some(message) = self.repair_result.clone() {
             egui::Frame::group(ui.style()).show(ui, |ui| {
                 ui.strong("Last quarantine or Undo");

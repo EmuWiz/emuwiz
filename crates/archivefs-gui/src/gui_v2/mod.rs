@@ -212,6 +212,7 @@ mod ps1_pbp_export;
 mod psp_iso_analyser;
 mod quarantine_confirm;
 mod quarantine_outcome;
+mod quarantine_page;
 mod r2_rename;
 mod rename_by_rule;
 mod rename_games;

@@ -300,6 +300,8 @@ pub(super) enum Command {
     UndoDuplicateRepair {
         generation: u64,
         record: Box<DuplicateRepairRecord>,
+        /// Only the files lying here; all of them when `None`.
+        only: Option<std::collections::BTreeSet<PathBuf>>,
         cancel: Arc<AtomicBool>,
     },
     LoadRepairHistory,
@@ -2062,10 +2064,11 @@ pub(super) fn execute(
         }
         Command::UndoDuplicateRepair {
             record,
+            only,
             cancel,
             generation,
         } => Ok(Payload::DuplicateUndone(Box::new(
-            super::duplicate_undo::undo(*record, &cancel, generation),
+            super::duplicate_undo::undo_only(*record, only, &cancel, generation),
         ))),
         Command::LoadRepairHistory => {
             // Always answers: History must learn the read ended, also when

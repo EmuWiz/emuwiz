@@ -132,5 +132,5 @@ pub use quarantine::{
     apply_quarantine_transaction, build_quarantine_batch, build_quarantine_transaction,
     keeper_evidence_from_rename_proposal, kept_copy_of, mark_quarantine_run,
     plan_duplicate_quarantine, quarantine_destination, quarantine_run_of,
-    rollback_quarantine_transaction, select_survivor,
+    rollback_quarantine_entries, rollback_quarantine_transaction, select_survivor,
 };

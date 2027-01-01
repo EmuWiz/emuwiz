@@ -67,7 +67,7 @@ use crate::dat::rename_apply::model::{
 use crate::dat::rename_apply::preflight::{
     DirectoryPolicy, PreflightOptions, batch_destinations, is_safe_basename, run_preflight,
 };
-use crate::dat::rename_apply::rollback::{RollbackOutcome, rollback_transaction};
+use crate::dat::rename_apply::rollback::{RollbackOutcome, rollback_transaction_keeping};
 use crate::dat::rename_plan::{ProposalState, RenameProposal};
 use crate::dat::sources::now_unix;
 use crate::identity_source::hashing::Crc32;
@@ -477,13 +477,10 @@ pub fn mark_quarantine_run(transaction: &mut RenameTransaction, run: &str) {
 /// The selection every entry of this receipt is marked with.
 #[must_use]
 pub fn quarantine_run_of(transaction: &RenameTransaction) -> Option<&str> {
-    let run = |entry: &TransactionEntry| entry.unknown.get(QUARANTINE_RUN_KEY)?.as_str();
-    let first = transaction
-        .entries
-        .first()?
-        .unknown
-        .get(QUARANTINE_RUN_KEY)?
-        .as_str()?;
+    fn run(entry: &TransactionEntry) -> Option<&str> {
+        entry.unknown.get(QUARANTINE_RUN_KEY)?.as_str()
+    }
+    let first = run(transaction.entries.first()?)?;
     transaction
         .entries
         .iter()
@@ -1149,11 +1146,30 @@ pub fn rollback_quarantine_transaction(
     cancel: &AtomicBool,
     trusted_root: &Path,
 ) -> Result<QuarantineRollbackOutcome, String> {
+    rollback_quarantine_entries(transaction, journal_dir, cancel, trusted_root, None)
+}
+
+/// [`rollback_quarantine_transaction`] for the files lying at `only`: every
+/// other one stays in quarantine, and the receipt stays applied for them.
+pub fn rollback_quarantine_entries(
+    transaction: &mut RenameTransaction,
+    journal_dir: &Path,
+    cancel: &AtomicBool,
+    trusted_root: &Path,
+    only: Option<&std::collections::BTreeSet<PathBuf>>,
+) -> Result<QuarantineRollbackOutcome, String> {
     let _live = crate::dat::rename_apply::journal::mark_transaction_live(
         journal_dir,
         &transaction.transaction_id,
     )?;
-    let rollback = rollback_transaction(transaction, journal_dir, cancel)?;
+    let keep = transaction
+        .entries
+        .iter()
+        .map(|entry| &entry.destination_path)
+        .filter(|path| only.is_some_and(|only| !only.contains(*path)))
+        .cloned()
+        .collect();
+    let rollback = rollback_transaction_keeping(transaction, journal_dir, cancel, &keep)?;
     let quarantine_root = trusted_root.join(QUARANTINE_DIRECTORY_NAME);
 
     let mut directories_removed = Vec::new();

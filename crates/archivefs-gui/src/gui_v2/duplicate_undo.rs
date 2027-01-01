@@ -1,11 +1,13 @@
 //! Duplicate-quarantine Undo presentation. The core remains the sole rollback engine.
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 
 use archivefs_core::dat::rename_apply::{
     journal,
     model::{EntryState, RollbackResult, TransactionEntry, TransactionState},
 };
-use archivefs_core::repair::{QuarantineRollbackOutcome, rollback_quarantine_transaction};
+use archivefs_core::repair::{QuarantineRollbackOutcome, rollback_quarantine_entries};
 
 use super::{App, activity, backend::DuplicateRepairRecord};
 
@@ -22,8 +24,19 @@ pub(super) fn needs_restore(entry: &TransactionEntry) -> bool {
     )
 }
 
+#[cfg(test)]
 pub(super) fn undo(
+    record: DuplicateRepairRecord,
+    cancel: &AtomicBool,
+    generation: u64,
+) -> DuplicateUndoResult {
+    undo_only(record, None, cancel, generation)
+}
+
+/// Puts back the files of `record` lying at `only`, or all of them.
+pub(super) fn undo_only(
     mut record: DuplicateRepairRecord,
+    only: Option<BTreeSet<PathBuf>>,
     cancel: &AtomicBool,
     generation: u64,
 ) -> DuplicateUndoResult {
@@ -47,11 +60,12 @@ pub(super) fn undo(
         &record.journal_dir,
     )
     .and_then(|()| {
-        rollback_quarantine_transaction(
+        rollback_quarantine_entries(
             &mut record.transaction,
             &record.journal_dir,
             cancel,
             &record.trusted_root,
+            only.as_ref(),
         )
     });
     // A changed journal is never adopted as this record, nor overwritten.
@@ -88,6 +102,8 @@ pub(super) struct DuplicateUndoJob {
     pub id: u64,
     pub generation: u64,
     pub before: DuplicateRepairRecord,
+    /// The files asked for, when it was not the whole receipt.
+    pub only: Option<BTreeSet<PathBuf>>,
 }
 
 fn same_receipt(a: &DuplicateRepairRecord, b: &DuplicateRepairRecord) -> bool {
@@ -98,6 +114,11 @@ fn same_receipt(a: &DuplicateRepairRecord, b: &DuplicateRepairRecord) -> bool {
 
 impl App {
     pub(super) fn undo_history_entry(&mut self, transaction_id: &str) {
+        self.undo_receipt(transaction_id, None);
+    }
+
+    /// Undo of one receipt, or of its files lying at `only`.
+    pub(super) fn undo_receipt(&mut self, transaction_id: &str, only: Option<BTreeSet<PathBuf>>) {
         // Every refusal is said out loud: a confirmed Undo that silently did
         // nothing read as "done" (Night Watch II B-06).
         if self.undo_job.is_some() {
@@ -144,6 +165,7 @@ impl App {
             id,
             generation,
             before: record.clone(),
+            only: only.clone(),
         });
         self.undo_confirm = None;
         if !self.send(
@@ -151,6 +173,7 @@ impl App {
             super::backend::Command::UndoDuplicateRepair {
                 generation,
                 record: Box::new(record),
+                only,
                 cancel: std::sync::Arc::new(AtomicBool::new(false)),
             },
         ) {
@@ -200,7 +223,7 @@ impl App {
             );
             return;
         }
-        self.undo_job = None;
+        let only = self.undo_job.take().and_then(|job| job.only);
         // The refusal that pointed at this Undo no longer applies.
         self.history_view.notice = None;
         if result.outcome.is_err() && result.record.transaction.is_fully_rolled_back() {
@@ -213,6 +236,13 @@ impl App {
             Ok(outcome) => match &outcome.rollback.result {
                 RollbackResult::FullyRolledBack if result.record.transaction.is_fully_rolled_back() => (
                     "The quarantined file was restored safely.".to_string(), activity::Settled::Done,
+                ),
+                RollbackResult::FullyRolledBack if only.as_ref().is_some_and(|only| {
+                    result.record.transaction.entries.iter().all(|entry| {
+                        entry.state == EntryState::RolledBack || !only.contains(&entry.destination_path)
+                    })
+                }) => (
+                    "The chosen files are back where they were.".to_string(), activity::Settled::Done,
                 ),
                 RollbackResult::FullyRolledBack => (
                     "Undo could not confirm restoration; the recovery receipt is inconsistent. Review History.".into(),

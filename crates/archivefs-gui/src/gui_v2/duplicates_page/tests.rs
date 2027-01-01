@@ -543,6 +543,7 @@ fn consecutive_moves_use_previous_results_marked_as_such_and_undo_drops_them_all
         id,
         generation: 1,
         before: moved.clone(),
+        only: None,
     });
     let result = super::super::duplicate_undo::undo(moved, &AtomicBool::new(false), 1);
     answers
@@ -1003,6 +1004,7 @@ fn late_answers_and_failed_undo_leave_no_stale_result() {
                     id,
                     generation: 1,
                     before: record.clone(),
+                    only: None,
                 });
                 finish(&mut app, id, Err(error));
             }
@@ -1446,4 +1448,56 @@ fn the_receipts_of_one_selection_are_one_history_row_and_one_undo() {
     );
     // Read from the receipts, so also after a restart.
     assert!(duplicates_bulk::last_selection(&history).is_some());
+}
+
+#[test]
+fn one_file_of_a_receipt_is_put_back_and_the_rest_stays_in_quarantine() {
+    use super::super::{duplicate_undo, duplicates_bulk, quarantine_page};
+    let mut bench = Bench::new();
+    bench.pair("Alpha", b"first body");
+    bench.pair("Beta", b"second body..");
+    let report = bench.report();
+    let library = bench.library();
+    let sources = [bench.temp.path().to_path_buf()];
+    let none = || Ok(Default::default());
+    let ground = duplicates_bulk::Ground {
+        library: &library,
+        matched: &report.matched,
+        sources: &sources,
+        run: "one",
+        journal_dir: &bench.temp.path().join("journals"),
+        published: &none,
+    };
+    let groups = report
+        .exact_groups
+        .iter()
+        .map(|group| apply_user_choice(group, &group.members[0].path).unwrap())
+        .collect();
+    let (answers, _rx) = std::sync::mpsc::channel();
+    let mut history = duplicates_bulk::apply(1, groups, &ground, &Default::default(), &answers)
+        .unwrap()
+        .records;
+    assert_eq!(history.len(), 1);
+    let all = quarantine_page::aside(&history);
+    assert_eq!(all.len(), 2);
+    assert!(all.iter().all(|one| one.kept.is_some() && one.now.exists()));
+
+    let wanted = quarantine_page::by_receipt(&all, &[all[0].now.clone()].into());
+    assert_eq!(wanted.len(), 1);
+    let (_, only) = wanted[0].clone();
+    assert_eq!(only.as_ref().map(BTreeSet::len), Some(1));
+    let undone = duplicate_undo::undo_only(history.remove(0), only, &Default::default(), 1);
+    assert!(undone.outcome.is_ok(), "{:?}", undone.outcome);
+    assert!(all[0].from.exists() && !all[0].now.exists());
+    assert!(!all[1].from.exists() && all[1].now.exists());
+
+    // The other one is still offered, and goes back the same way.
+    let history = vec![undone.record];
+    let left = quarantine_page::aside(&history);
+    assert_eq!(left, [all[1].clone()]);
+    let wanted = quarantine_page::by_receipt(&left, &[left[0].now.clone()].into());
+    assert_eq!(wanted[0].1, None);
+    let undone = duplicate_undo::undo_only(history[0].clone(), None, &Default::default(), 2);
+    assert!(undone.record.transaction.is_fully_rolled_back());
+    assert!(all[1].from.exists());
 }

@@ -96,6 +96,7 @@ fn deliver(record: DuplicateRepairRecord, cancel: bool) -> super::super::App {
         Command::UndoDuplicateRepair {
             generation: 1,
             record: Box::new(record.clone()),
+            only: None,
             cancel: Arc::new(AtomicBool::new(cancel)),
         },
         &answers,
@@ -123,6 +124,7 @@ fn deliver_payload(
         id,
         generation: 1,
         before: record,
+        only: None,
     });
     answers.send(Event::Finished { id, outcome }).unwrap();
     app.poll(&context);
@@ -353,6 +355,7 @@ fn cancelled_after_partial_progress_survives_restart_and_retry() {
             Command::UndoDuplicateRepair {
                 generation: 1,
                 record: Box::new(record),
+                only: None,
                 cancel: worker_cancel,
             },
             &answers,
@@ -595,6 +598,7 @@ fn pending(app: &mut super::super::App, record: &DuplicateRepairRecord, generati
         id,
         generation,
         before: record.clone(),
+        only: None,
     });
     id
 }

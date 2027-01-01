@@ -125,6 +125,20 @@ pub(super) fn still_aside<'a>(
     receipts
 }
 
+/// How many of the files asked for are still in quarantine.
+fn still_to_put_back(history: &[DuplicateRepairRecord], (receipt, only): &PutBack) -> usize {
+    history
+        .iter()
+        .filter(|record| record.transaction.transaction_id == *receipt)
+        .flat_map(|record| &record.transaction.entries)
+        .filter(|entry| needs_restore(entry))
+        .filter(|entry| {
+            only.as_ref()
+                .is_none_or(|only| only.contains(&entry.destination_path))
+        })
+        .count()
+}
+
 /// The newest selection that has files in quarantine; also after a restart.
 pub(super) fn last_selection(history: &[DuplicateRepairRecord]) -> Option<&str> {
     history
@@ -410,14 +424,17 @@ struct Review {
     bytes: u64,
 }
 
+/// A receipt, and the files of it to put back when not all of them.
+pub(super) type PutBack = (String, Option<BTreeSet<PathBuf>>);
+
 #[derive(Debug, Default)]
 pub(super) struct State {
     ticked: BTreeSet<String>,
     review: Option<Review>,
     /// The receipts of a selection being put back, and its files in all.
-    putting_back: VecDeque<String>,
+    putting_back: VecDeque<PutBack>,
     putting_back_files: usize,
-    trying: Option<String>,
+    trying: Option<PutBack>,
     refused: Vec<(PathBuf, String)>,
 }
 
@@ -537,25 +554,32 @@ impl App {
         }
     }
 
+    /// Puts files back, one receipt after another.
+    pub(super) fn put_back(&mut self, wanted: Vec<PutBack>) {
+        if self.undo_job.is_some() {
+            return;
+        }
+        let files = wanted
+            .iter()
+            .map(|one| still_to_put_back(&self.repair_history, one))
+            .sum();
+        let bulk = &mut self.duplicate_review.bulk;
+        bulk.trying = None;
+        bulk.putting_back = wanted.into();
+        bulk.putting_back_files = files;
+        self.put_back_next();
+    }
+
     fn put_selection_back(&mut self, run: &str) {
         if self.undo_job.is_some() {
             return;
         }
         let receipts = still_aside(&self.repair_history, run);
-        let files = receipts
+        let all = receipts
             .iter()
-            .flat_map(|receipt| &receipt.entries)
-            .filter(|entry| needs_restore(entry))
-            .count();
-        let ids = receipts
-            .iter()
-            .map(|receipt| receipt.transaction_id.clone())
+            .map(|receipt| (receipt.transaction_id.clone(), None))
             .collect();
-        let bulk = &mut self.duplicate_review.bulk;
-        bulk.trying = None;
-        bulk.putting_back = ids;
-        bulk.putting_back_files = files;
-        self.put_back_next();
+        self.put_back(all);
     }
 
     fn start_duplicate_groups(&mut self, review: Review) {
@@ -654,28 +678,24 @@ impl App {
         if self.undo_job.is_some() {
             return;
         }
-        let still_aside = |app: &Self, id: &str| {
-            app.repair_history.iter().any(|record| {
-                record.transaction.transaction_id == id
-                    && record.transaction.entries.iter().any(needs_restore)
-            })
-        };
+        let still_aside =
+            |app: &Self, one: &PutBack| still_to_put_back(&app.repair_history, one) > 0;
         let tried = self.duplicate_review.bulk.trying.take();
         let trying = tried.is_some();
-        if tried.is_some_and(|id| still_aside(self, &id)) {
+        if tried.is_some_and(|one| still_aside(self, &one)) {
             self.duplicate_review.bulk.putting_back.clear();
             return;
         }
         while let Some(next) = self.duplicate_review.bulk.putting_back.pop_front() {
             if still_aside(self, &next) {
-                self.undo_history_entry(&next);
+                self.undo_receipt(&next.0, next.1.clone());
                 self.duplicate_review.bulk.trying = Some(next);
                 return;
             }
         }
         if trying {
             self.repair_result = Some(format!(
-                "All {} files of that selection are back where they were.",
+                "{} files are back where they were.",
                 self.duplicate_review.bulk.putting_back_files
             ));
         }
