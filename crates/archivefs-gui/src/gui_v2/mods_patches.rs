@@ -55,7 +55,7 @@ pub(super) fn cards() -> Vec<Card> {
         Card {
             title: "Picture styles and shaders",
             icon: NavIcon::Palette,
-            line: "Sharp pixels or a CRT look live in Graphics. PlayStation 2 widescreen and frame-rate patches appear on this page once you pick a PlayStation 2 game above.",
+            line: "Sharp pixels or a CRT look live in Graphics. PlayStation 2 widescreen and frame-rate patches are shown with the game once you pick a PlayStation 2 game above.",
             button: "Open Graphics",
             route: Route::Tool(ToolPage::Graphics),
             limit: "",
@@ -205,7 +205,7 @@ impl super::App {
             ui.heading(format!("{} · {}", game.shown_title(), game.platform));
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .button("Patches, fixes and texture packs for this game")
+                    .button("Everything for this game: installed, available and enhancements")
                     .clicked()
                 {
                     go = Some(Route::Task {
@@ -228,17 +228,6 @@ impl super::App {
                     go = Some(Route::Tool(ToolPage::HexWorkshop));
                 }
             });
-            if super::enhancements_panel::applies_to_platform(&game.platform) {
-                ui.add_space(8.0);
-                ui.strong("Widescreen and frame-rate patches");
-                super::enhancements_panel::show(
-                    ui,
-                    &mut self.enhancements,
-                    id,
-                    &game.archive.absolute_path,
-                    &game.title,
-                );
-            }
             ui.add_space(12.0);
         }
         let platform = picked.as_ref().map(|game| game.platform.as_str());

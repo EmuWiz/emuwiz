@@ -4351,6 +4351,26 @@ impl App {
             }
             ui.add_space(theme::SPACE_MD);
         }
+        // The game's enhancements belong with its patches: shown here, in
+        // place, instead of only on the game's page in Game Library.
+        if self.mods.on_game_view()
+            && let Some(game) = game_id.and_then(|id| self.library.game(id)).cloned()
+            && super::enhancements_panel::applies_to_platform(&game.platform)
+        {
+            egui::CollapsingHeader::new("Widescreen, frame rate and other enhancements")
+                .id_salt(("mods_enhancements", game.archive.id))
+                .default_open(true)
+                .show(ui, |ui| {
+                    super::enhancements_panel::show(
+                        ui,
+                        &mut self.enhancements,
+                        game.archive.id,
+                        &game.archive.absolute_path,
+                        &game.title,
+                    );
+                });
+            ui.add_space(theme::SPACE_MD);
+        }
         let selected = game_id.and_then(|id| self.library.game(id));
         let workflows = self.native_workflows.get_or_insert_with(|| {
             Box::new(super::native_workflows::NativeWorkflows::new(
