@@ -5185,9 +5185,6 @@ fn reserve_new_archive_id(tx: &Connection) -> Result<i64> {
         "dat_recheck_attempts",
         "game_collection_items",
         "dat_catalogue_set_no_matches",
-        // Made on first use (no schema number): a removed game's id is not
-        // handed out again while a decision about its names is kept.
-        "dat_name_candidates",
     ] {
         let exists: bool = tx
             .query_row(
