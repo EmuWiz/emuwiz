@@ -214,84 +214,202 @@ impl Database {
             .map_err(|error| db_error("failed to read the lists saved results name", error))?;
         let mut out = Vec::new();
         for old_id in in_use.iter().filter(|id| !known.contains(id.as_str())) {
-            let mut statement = self
-                .connection
-                .prepare(
-                    "SELECT id, archive_id, \
-                       json_extract(f, '$.source.ecosystem'), \
-                       json_extract(f, '$.source.catalogue_names[0]'), \
-                       json_extract(f, '$.matched_entries[0].game_name'), \
-                       json_extract(f, '$.matched_entries[0].rom_name'), \
-                       json_extract(f, '$.audited_hashes.size_bytes'), \
-                       json_extract(f, '$.hash_evidence.matched_algorithm'), \
-                       json_extract(f, '$.hash_evidence.matched_value'), \
-                       json_array_length(f, '$.matched_entries') \
-                     FROM (SELECT id, archive_id, CAST(facts_json AS TEXT) AS f \
-                           FROM library_dat_identities \
-                           WHERE dat_source_id = ?1 \
-                             AND verification_state = 'verified_single_match')",
-                )
-                .map_err(|error| {
-                    db_error(
-                        "failed to read results of a list no longer installed",
-                        error,
-                    )
-                })?;
-            let rows = statement
-                .query_map([old_id], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, Option<String>>(3)?,
-                        row.get::<_, Option<String>>(4)?,
-                        row.get::<_, Option<String>>(5)?,
-                        row.get::<_, Option<i64>>(6)?,
-                        row.get::<_, Option<String>>(7)?,
-                        row.get::<_, Option<String>>(8)?,
-                        row.get::<_, Option<i64>>(9)?,
-                    ))
-                })
-                .map_err(|error| {
-                    db_error(
-                        "failed to read results of a list no longer installed",
-                        error,
-                    )
-                })?;
-            for row in rows {
-                let (id, archive_id, ecosystem, list, game, rom, size, algorithm, value, entries) =
-                    row.map_err(|error| db_error("failed to read a result", error))?;
-                // Exactly one matched entry, with everything that names it.
-                let (
-                    Some(ecosystem),
-                    Some(list),
-                    Some(game),
-                    Some(rom),
-                    Some(size),
-                    Some(algorithm),
-                    Some(value),
-                    Some(1),
-                ) = (ecosystem, list, game, rom, size, algorithm, value, entries)
-                else {
-                    continue;
-                };
-                out.push(GoneResult {
-                    id,
-                    archive_id,
-                    old_id: old_id.clone(),
-                    ecosystem,
-                    list,
-                    entry: ListedEntry {
-                        game,
-                        rom,
-                        size: u64::try_from(size).unwrap_or(u64::MAX),
-                        algorithm: algorithm.to_ascii_lowercase(),
-                        value: value.to_ascii_lowercase(),
-                    },
-                });
-            }
+            self.verified_entries_of(old_id, "", rusqlite::params![old_id], &mut out)?;
         }
         Ok(out)
+    }
+
+    /// Verified results of lists that are installed under the same id with
+    /// other content than the result was saved against (a managed list
+    /// updated in place): the entry each matched. Nothing is read from a game.
+    ///
+    /// Saved facts are looked into only where a cheap sign says the list
+    /// changed: the result is marked stale, its revision is not the list's
+    /// (`revision_of`), or the list's newest verified result names another
+    /// digest. A result none of these point at stays as it is.
+    pub fn verified_results_of_updated_lists(
+        &self,
+        installed: &[InstalledList],
+        revision_of: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Vec<GoneResult>> {
+        const SHA: &str = "json_extract(CAST(facts_json AS TEXT), '$.source.catalogue_sha256')";
+        let failed = |error| db_error("failed to read results of an updated list", error);
+        let mut out = Vec::new();
+        for list in installed {
+            let newest: Option<Option<String>> = self
+                .connection
+                .query_row(
+                    &format!(
+                        "SELECT {SHA} FROM library_dat_identities \
+                         WHERE dat_source_id = ?1 \
+                           AND verification_state = 'verified_single_match' \
+                         ORDER BY updated_at DESC LIMIT 1"
+                    ),
+                    params![list.source_id],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(failed)?;
+            let Some(newest) = newest else { continue };
+            let revision = revision_of(&list.source_id);
+            let pointed_at = if newest.as_deref() == Some(list.sha256.as_str()) {
+                "AND (revision_marked_stale = 1 \
+                      OR (?3 IS NOT NULL AND source_revision IS NOT NULL AND source_revision <> ?3))"
+            } else {
+                "AND (?3 IS NULL OR 1)"
+            };
+            let only = format!("{pointed_at} AND {SHA} IS NOT NULL AND {SHA} <> ?2");
+            self.verified_entries_of(
+                &list.source_id,
+                &only,
+                params![list.source_id, list.sha256, revision],
+                &mut out,
+            )?;
+        }
+        Ok(out)
+    }
+
+    /// The verified results of list `old_id` (narrowed by `only`, SQL after
+    /// the list and state) that matched exactly one entry, with it.
+    fn verified_entries_of(
+        &self,
+        old_id: &str,
+        only: &str,
+        parameters: &[&dyn rusqlite::ToSql],
+        out: &mut Vec<GoneResult>,
+    ) -> Result<()> {
+        let mut statement = self
+            .connection
+            .prepare(&format!(
+                "SELECT id, archive_id, \
+                   json_extract(f, '$.source.ecosystem'), \
+                   json_extract(f, '$.source.catalogue_names[0]'), \
+                   json_extract(f, '$.matched_entries[0].game_name'), \
+                   json_extract(f, '$.matched_entries[0].rom_name'), \
+                   json_extract(f, '$.audited_hashes.size_bytes'), \
+                   json_extract(f, '$.hash_evidence.matched_algorithm'), \
+                   json_extract(f, '$.hash_evidence.matched_value'), \
+                   json_array_length(f, '$.matched_entries') \
+                 FROM (SELECT id, archive_id, CAST(facts_json AS TEXT) AS f \
+                       FROM library_dat_identities \
+                       WHERE dat_source_id = ?1 \
+                         AND verification_state = 'verified_single_match' {only})"
+            ))
+            .map_err(|error| {
+                db_error(
+                    "failed to read results of a list no longer installed",
+                    error,
+                )
+            })?;
+        let rows = statement
+            .query_map(parameters, |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<i64>>(9)?,
+                ))
+            })
+            .map_err(|error| {
+                db_error(
+                    "failed to read results of a list no longer installed",
+                    error,
+                )
+            })?;
+        for row in rows {
+            let (id, archive_id, ecosystem, list, game, rom, size, algorithm, value, entries) =
+                row.map_err(|error| db_error("failed to read a result", error))?;
+            // Exactly one matched entry, with everything that names it.
+            let (
+                Some(ecosystem),
+                Some(list),
+                Some(game),
+                Some(rom),
+                Some(size),
+                Some(algorithm),
+                Some(value),
+                Some(1),
+            ) = (ecosystem, list, game, rom, size, algorithm, value, entries)
+            else {
+                continue;
+            };
+            out.push(GoneResult {
+                id,
+                archive_id,
+                old_id: old_id.to_string(),
+                ecosystem,
+                list,
+                entry: ListedEntry {
+                    game,
+                    rom,
+                    size: u64::try_from(size).unwrap_or(u64::MAX),
+                    algorithm: algorithm.to_ascii_lowercase(),
+                    value: value.to_ascii_lowercase(),
+                },
+            });
+        }
+        Ok(())
+    }
+
+    /// Keeps each result in `keeps` with its list, which has new content, in
+    /// one transaction: the earlier row goes to the history (`replaced_by_state
+    /// = 'relinked_by_entry'`), and the result then names the list's digest
+    /// and revision and is no longer marked stale. Only for results whose
+    /// matched entry is in the new content unchanged.
+    pub fn keep_results_in_updated_lists(
+        &mut self,
+        keeps: &[(i64, &InstalledList, Option<String>)],
+    ) -> Result<RelinkReport> {
+        let mut report = RelinkReport::default();
+        if keeps.is_empty() {
+            return Ok(report);
+        }
+        let now = now_utc_string();
+        let transaction = self.connection.transaction().map_err(|error| {
+            db_error("failed to start keeping results of an updated list", error)
+        })?;
+        for (id, list, revision) in keeps {
+            transaction
+                .execute(
+                    "INSERT INTO library_dat_identity_history \
+                     (archive_id, archive_path, dat_source_id, verification_state, completeness, \
+                      audited_at, revision_marked_stale, facts_json, row_created_at, \
+                      row_updated_at, replaced_at, replaced_by_state) \
+                     SELECT d.archive_id, (SELECT absolute_path_cached FROM archives \
+                            WHERE id = d.archive_id), \
+                            d.dat_source_id, d.verification_state, d.completeness, d.audited_at, \
+                            d.revision_marked_stale, d.facts_json, d.created_at, d.updated_at, \
+                            ?2, 'relinked_by_entry' \
+                     FROM library_dat_identities d WHERE d.id = ?1 AND d.dat_source_id = ?3",
+                    params![id, now, list.source_id],
+                )
+                .map_err(|error| db_error("failed to keep a result before an update", error))?;
+            report.relinked += transaction
+                .execute(
+                    "UPDATE library_dat_identities SET updated_at = ?3, revision_marked_stale = 0, \
+                       source_revision = COALESCE(?5, source_revision), \
+                       facts_json = CAST(CASE WHEN ?5 IS NULL \
+                         THEN json_set(CAST(facts_json AS TEXT), '$.source.catalogue_sha256', ?4) \
+                         ELSE json_set(CAST(facts_json AS TEXT), '$.source.catalogue_sha256', ?4, \
+                                       '$.source.source_revision', ?5) END AS BLOB) \
+                     WHERE id = ?1 AND dat_source_id = ?2 \
+                       AND verification_state = 'verified_single_match'",
+                    params![id, list.source_id, now, list.sha256, revision],
+                )
+                .map_err(|error| {
+                    db_error("failed to keep a result with its updated list", error)
+                })?;
+        }
+        transaction
+            .commit()
+            .map_err(|error| db_error("failed to save results kept with an updated list", error))?;
+        Ok(report)
     }
 
     /// Moves each result in `moves` to its list, in one transaction, keeping
