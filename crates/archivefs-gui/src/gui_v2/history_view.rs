@@ -2075,6 +2075,7 @@ impl super::App {
         let everything = self.router.current.game().is_none();
         self.refresh_history_model();
         if everything {
+            self.repair_notes.show_history(ui);
             self.newest_changes(ui);
         }
         super::library_cleanup_ui::history_section(ui);
@@ -2171,9 +2172,6 @@ impl super::App {
         self.link_repair_history.ensure_fresh(ui.ctx(), false);
 
         // Above the operations list, which can be many screens long.
-        if scoped_game.is_none() {
-            self.repair_notes.show_history(ui);
-        }
         if scoped_game.is_none() && self.title_history.show(ui, None) {
             self.game_rename.reload_pending = true;
         }
