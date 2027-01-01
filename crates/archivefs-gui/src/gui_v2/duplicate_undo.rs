@@ -137,6 +137,40 @@ pub(super) fn keep_saved_checks(
     }
 }
 
+/// Said before copies are moved.
+pub(super) const HANDOVER_SAID: &str = "Favourites, collections, game details and play history of a moved copy are shown with the copy that stays, and go back with Undo.";
+
+/// Notes, before the first file moves, that the favourites, collections and
+/// details of these copies pass to the copies that stay.
+pub(super) fn note_handover(journal_dir: &std::path::Path, transaction: &RenameTransaction) {
+    // Tests never reach the person's own library.
+    if cfg!(test) {
+        return;
+    }
+    let noted = archivefs_core::default_database_path()
+        .map_err(|error| error.to_string())
+        .and_then(|library| {
+            archivefs_core::repair::quarantine_handover::note_before_moving(
+                &library,
+                journal_dir,
+                transaction,
+            )
+        });
+    if let Err(why) = noted {
+        log::warn!("favourites of the quarantined copies stay with them: {why}");
+    }
+}
+
+/// Brings favourites, collections and details in line with a quarantine
+/// receipt, after a move or an Undo. Never fails either: what is cut short is
+/// finished at the next start.
+pub(super) fn settle_handover(journal_dir: &std::path::Path, transaction: &RenameTransaction) {
+    if let Err(why) = archivefs_core::repair::quarantine_handover::settle(journal_dir, transaction)
+    {
+        log::warn!("favourites and collections are brought in line at the next start: {why}");
+    }
+}
+
 /// Where the files of a receipt that are still in quarantine lie.
 pub(super) type TransactionSnapshot = BTreeSet<PathBuf>;
 
@@ -164,6 +198,7 @@ pub(crate) fn undo_quarantine_journal(
     let before = still_aside(transaction);
     let outcome = rollback_quarantine_entries(transaction, journal_dir, cancel, &root, None);
     keep_saved_checks(&before, transaction, cancel);
+    settle_handover(journal_dir, transaction);
     Some(outcome.map(|done| done.rollback))
 }
 

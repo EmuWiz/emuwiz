@@ -757,6 +757,7 @@ fn confirm(context: &egui::Context, review: &Review) -> Option<bool> {
             }
             ui.label(super::duplicates_page::SAVES_CHECKED);
             ui.label("Nothing is deleted. Every file is checked again just before it moves. A group that no longer passes is left alone; the others still move. The quarantine is on the same disk, so no space is freed yet.");
+            ui.label(super::duplicate_undo::HANDOVER_SAID);
             ui.label(UNDO_WHEN);
             ui.horizontal(|ui| {
                 let cancel = ui.button("Cancel");

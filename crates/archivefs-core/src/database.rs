@@ -72,7 +72,7 @@ mod backup_ownership;
 #[path = "database/backup_ownership_tests.rs"]
 mod backup_ownership_tests;
 mod bounded_import;
-mod collections;
+pub(crate) mod collections;
 #[cfg(test)]
 #[path = "database/collections_tests.rs"]
 mod collections_tests;

@@ -412,6 +412,9 @@ fn finish_waiting_follows_when_possible() {
             if let Ok(journal) =
                 archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
             {
+                if starting {
+                    archivefs_core::repair::quarantine_handover::catch_up(&journal);
+                }
                 // Games left trading names by a program that stopped.
                 for settled in
                     archivefs_core::dat::rom_organisation::swap_groups::settle_unfinished(&journal)

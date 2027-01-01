@@ -2095,10 +2095,13 @@ pub(super) fn execute(
             cancel,
             generation,
         } => {
-            use super::duplicate_undo::{keep_saved_checks, still_aside, undo_only};
+            use super::duplicate_undo::{
+                keep_saved_checks, settle_handover, still_aside, undo_only,
+            };
             let before = still_aside(&record.transaction);
             let result = undo_only(*record, only, &cancel, generation);
             keep_saved_checks(&before, &result.record.transaction, &cancel);
+            settle_handover(&result.record.journal_dir, &result.record.transaction);
             Ok(Payload::DuplicateUndone(Box::new(result)))
         }
         Command::RemoveQuarantined { wanted, cancel } => {
@@ -3001,6 +3004,7 @@ pub(super) fn move_proven_group(
         progress: super::activity::JobProgress::new("Validating the approved files", "files")
             .with_total(transaction.entries.len() as u64),
     });
+    super::duplicate_undo::note_handover(journal_dir, &transaction);
     let outcome = archivefs_core::repair::apply_quarantine_transaction(
         &mut transaction,
         retained,
@@ -3010,8 +3014,9 @@ pub(super) fn move_proven_group(
         journal_dir,
         cancel_moving,
         &mut cache,
-    )
-    .map_err(|error| NotMoved::Uncertain(error.to_string()))?;
+    );
+    super::duplicate_undo::settle_handover(journal_dir, &transaction);
+    let outcome = outcome.map_err(|error| NotMoved::Uncertain(error.to_string()))?;
     let _ = answers.send(Event::Progress {
         id,
         progress: super::activity::JobProgress::new("Writing the repair receipt", "files")
@@ -3058,6 +3063,7 @@ pub(super) fn move_proven_batch(
                 .at(done as u64),
         });
     };
+    super::duplicate_undo::note_handover(journal_dir, &transaction);
     let outcome = archivefs_core::repair::apply_quarantine_batch(
         &mut transaction,
         trusted_root,
@@ -3067,8 +3073,9 @@ pub(super) fn move_proven_batch(
         &AtomicBool::new(false),
         &mut cache,
         &mut moving,
-    )
-    .map_err(|error| NotMoved::Uncertain(error.to_string()))?;
+    );
+    super::duplicate_undo::settle_handover(journal_dir, &transaction);
+    let outcome = outcome.map_err(|error| NotMoved::Uncertain(error.to_string()))?;
     Ok(DuplicateRepairRecord {
         transaction: outcome.transaction,
         trusted_root: trusted_root.to_path_buf(),

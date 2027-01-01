@@ -99,6 +99,7 @@ pub(super) fn show(context: &egui::Context, id: egui::Id, plan: &QuarantinePlan)
                     }
                     ui.label(NOTHING_DELETED);
                     ui.label(UNDO_WHEN);
+                    ui.label(super::duplicate_undo::HANDOVER_SAID);
                 });
             ui.add_space(8.0);
             ui.horizontal(|ui| {
