@@ -48,12 +48,7 @@ pub(super) struct KnownView {
     query: String,
     /// Search results, recomputed only when the query or the list changes.
     found: Vec<KnownDiscovery>,
-    found_for: Option<(
-        String,
-        Option<MuseumKind>,
-        Option<String>,
-        Option<KnownProof>,
-    )>,
+    found_for: Option<Searched>,
     /// Only verified or only experimental entries are searched.
     proof: Option<KnownProof>,
     /// The verified cheats for the player's own games are listed.
@@ -1530,6 +1525,14 @@ struct Thumbs {
     map: HashMap<String, Thumb>,
     enlarged: Option<String>,
 }
+
+/// What a search was made for: the words, the group, the system and the proof.
+type Searched = (
+    String,
+    Option<MuseumKind>,
+    Option<String>,
+    Option<KnownProof>,
+);
 
 /// The lists one game's discoveries are shown in, in this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
