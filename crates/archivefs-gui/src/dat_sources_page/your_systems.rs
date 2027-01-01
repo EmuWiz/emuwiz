@@ -149,10 +149,14 @@ pub(super) fn rows(
                     .to_owned(),
             )
         } else if let Some(needed) = &system.needed {
-            let how = if needed.automatic {
-                "Main list not there yet"
-            } else {
-                ADD_YOURSELF
+            let how = match (
+                state == CatalogueSupport::InstalledWorking,
+                needed.automatic,
+            ) {
+                (true, true) => "Installed; main list not there",
+                (true, false) => "Installed; add the main list yourself",
+                (false, true) => "Main list not there yet",
+                (false, false) => ADD_YOURSELF,
             };
             (how.to_owned(), format!("{}. {}", needed.name, needed.why))
         } else {
@@ -392,6 +396,22 @@ mod tests {
     fn nothing_is_shown_as_zero_before_the_count_arrives() {
         let rows = rows(&[covered("NES")], None);
         assert_eq!(rows[0].standing, None);
+    }
+
+    #[test]
+    fn an_installed_list_is_not_hidden_by_a_missing_main_list() {
+        let mut row = covered("NES");
+        row.support.state = CatalogueSupport::InstalledWorking;
+        row.needed =
+            archivefs_core::dat::catalogue_support::needed_catalogue("NES", &Default::default());
+        assert!(row.needed.is_some());
+        let rows = rows(&[row], None);
+        assert!(
+            rows[0].catalogue.starts_with("Installed;"),
+            "{}",
+            rows[0].catalogue
+        );
+        assert!(matches(&rows[0], "", Filter::NeedsCatalogue));
     }
 
     #[test]
