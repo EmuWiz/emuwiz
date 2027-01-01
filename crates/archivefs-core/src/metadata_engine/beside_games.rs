@@ -14,16 +14,14 @@
 //! again. Network, FUSE and archive-mounted folders are not listed here.
 
 use crate::metadata_aggregation::AssetKind;
-use crate::rom_folder_media::media_folders;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Names kept from one media folder, at most. A larger folder is read only up
 /// to it, and says so.
 const MAX_NAMES: usize = 400_000;
-
-/// A listing shorter than this is not worth a file of its own.
-const KEPT_FROM: usize = 64;
 
 /// One picture found beside a game.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,7 +45,16 @@ pub struct BesideGames {
     store: Option<PathBuf>,
     /// Whether network, FUSE and archive-mounted folders are left unlisted.
     local_only: bool,
+    /// Whether a folder with no kept listing that is still right is listed
+    /// now. Otherwise it is left for a later pass and counted in `waiting`.
+    list_now: bool,
+    /// Ends a listing under way.
+    stop: Option<Arc<AtomicBool>>,
+    known: BTreeMap<PathBuf, Vec<PathBuf>>,
+    own: HashMap<PathBuf, Vec<OwnRename>>,
     systems: HashMap<PathBuf, Vec<Listing>>,
+    /// Media folders left unlisted because listing was not asked for.
+    pub waiting: usize,
     /// Media folders listed from the disk in this run.
     pub listed: usize,
     /// Media folders whose kept listing was still right.
@@ -69,6 +76,64 @@ fn kind_of(folder: &Path) -> Option<AssetKind> {
         "fanart" => AssetKind::HeroBackground,
         _ => return None,
     })
+}
+
+/// The folders `kind_of` knows, in the order they are asked for.
+const PICTURE_FOLDERS: [&str; 14] = [
+    "covers",
+    "boxart",
+    "boxfront",
+    "images",
+    "thumbnails",
+    "backcovers",
+    "boxback",
+    "screenshots",
+    "snap",
+    "titles",
+    "titlescreens",
+    "marquees",
+    "wheel",
+    "fanart",
+];
+
+/// The picture folders beside the games in `folder`, or one level down under
+/// `assets` or `media`. Asked for by name: the folder of the games itself,
+/// which can hold tens of thousands of files, is never listed.
+fn picture_folders(folder: &Path) -> Vec<PathBuf> {
+    let is_dir =
+        |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir());
+    let mut found = Vec::new();
+    for base in [
+        folder.to_path_buf(),
+        folder.join("assets"),
+        folder.join("media"),
+    ] {
+        if base != folder && !is_dir(&base) {
+            continue;
+        }
+        for name in PICTURE_FOLDERS {
+            let capital = format!("{}{}", name[..1].to_ascii_uppercase(), &name[1..]);
+            for spelled in [name, capital.as_str()] {
+                let path = base.join(spelled);
+                if is_dir(&path) {
+                    found.push(path);
+                    break;
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Which folders of games have which picture folders, as the last full pass
+/// found them: the quick pass asks this instead of the drive.
+const KNOWN_FOLDERS: &str = "folders.json";
+
+fn read_known(store: &Path) -> BTreeMap<PathBuf, Vec<PathBuf>> {
+    std::fs::read_to_string(store.join(KNOWN_FOLDERS))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
 }
 
 fn is_picture_name(name: &str) -> bool {
@@ -98,23 +163,165 @@ fn kept_file(store: &Path, folder: &Path) -> PathBuf {
     store.join(format!("{name}.json"))
 }
 
-fn read_kept(store: &Path, folder: &Path, changed: (u64, u32)) -> Option<Vec<String>> {
+/// Renames EmuWiz made itself in picture folders, one line per folder and
+/// call, so that a kept listing follows them instead of being made again.
+const OWN_RENAMES: &str = "own-renames.jsonl";
+
+/// A record larger than this is not added to: the folders are listed again.
+const MAX_OWN_RENAMES: u64 = 16 * 1024 * 1024;
+
+/// What EmuWiz's own renames did to one folder in one call: its change time
+/// before and after, the names that left and the names that came.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct OwnRename {
+    folder: PathBuf,
+    before: (u64, u32),
+    after: (u64, u32),
+    left: Vec<String>,
+    came: Vec<String>,
+}
+
+/// The folders of renames about to be made, with their change times.
+pub(crate) struct BeforeRenames {
+    store: PathBuf,
+    times: BTreeMap<PathBuf, (u64, u32)>,
+}
+
+fn default_store() -> Option<PathBuf> {
+    let database = crate::default_database_path().ok()?;
+    Some(database.parent()?.join("cache/artwork-beside-games"))
+}
+
+impl BeforeRenames {
+    /// Called before EmuWiz renames pictures. `None` when no listing is kept,
+    /// so there is nothing to follow. Tests never touch the real data folder.
+    pub(crate) fn note(renames: &[(PathBuf, PathBuf)]) -> Option<Self> {
+        if cfg!(test) || renames.is_empty() {
+            return None;
+        }
+        Self::note_in(default_store()?, renames)
+    }
+
+    fn note_in(store: PathBuf, renames: &[(PathBuf, PathBuf)]) -> Option<Self> {
+        if !store.is_dir() {
+            return None;
+        }
+        let mut times = BTreeMap::new();
+        for folder in renames
+            .iter()
+            .flat_map(|(from, to)| [from.parent(), to.parent()])
+            .flatten()
+        {
+            if !times.contains_key(folder)
+                && let Some(changed) = changed_at(folder)
+            {
+                times.insert(folder.to_path_buf(), changed);
+            }
+        }
+        Some(Self { store, times })
+    }
+
+    /// Called with the renames that were really made. Failing to write this
+    /// record only means the folder is listed again.
+    pub(crate) fn made(self, renames: &[(PathBuf, PathBuf)]) {
+        use std::io::Write;
+        let name = |path: &Path| Some(path.file_name()?.to_str()?.to_owned());
+        let mut changes: BTreeMap<&Path, (Vec<String>, Vec<String>)> = BTreeMap::new();
+        for (from, to) in renames {
+            if let (Some(folder), Some(name)) = (from.parent(), name(from)) {
+                changes.entry(folder).or_default().0.push(name);
+            }
+            if let (Some(folder), Some(name)) = (to.parent(), name(to)) {
+                changes.entry(folder).or_default().1.push(name);
+            }
+        }
+        let mut lines = String::new();
+        for (folder, (left, came)) in changes {
+            let (Some(before), Some(after)) = (self.times.get(folder), changed_at(folder)) else {
+                continue;
+            };
+            let change = OwnRename {
+                folder: folder.to_path_buf(),
+                before: *before,
+                after,
+                left,
+                came,
+            };
+            if let Ok(line) = serde_json::to_string(&change) {
+                lines.push_str(&line);
+                lines.push('\n');
+            }
+        }
+        let record = self.store.join(OWN_RENAMES);
+        if std::fs::metadata(&record).is_ok_and(|meta| meta.len() > MAX_OWN_RENAMES) {
+            return;
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&record)
+        {
+            let _ = file.write_all(lines.as_bytes());
+        }
+    }
+}
+
+fn read_own_renames(store: &Path) -> HashMap<PathBuf, Vec<OwnRename>> {
+    let mut out: HashMap<PathBuf, Vec<OwnRename>> = HashMap::new();
+    let text = std::fs::read_to_string(store.join(OWN_RENAMES)).unwrap_or_default();
+    for change in text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<OwnRename>(line).ok())
+    {
+        out.entry(change.folder.clone()).or_default().push(change);
+    }
+    out
+}
+
+/// The kept names of `folder`, brought up to `changed` by EmuWiz's own
+/// renames. `None` unless the renames lead, without a gap, from the time the
+/// listing was made to the folder's time now: anything else changed it too.
+fn read_kept(
+    store: &Path,
+    folder: &Path,
+    changed: (u64, u32),
+    own: &[OwnRename],
+) -> Option<Vec<String>> {
     let text = std::fs::read_to_string(kept_file(store, folder)).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     let same_folder = value.get("folder")?.as_str()? == folder.to_str()?;
-    let same_time = value.get("seconds")?.as_u64()? == changed.0
-        && value.get("nanos")?.as_u64()? == u64::from(changed.1);
-    if !(same_folder && same_time) {
+    let mut at = (
+        value.get("seconds")?.as_u64()?,
+        u32::try_from(value.get("nanos")?.as_u64()?).ok()?,
+    );
+    if !same_folder {
         return None;
     }
-    Some(
-        value
-            .get("names")?
-            .as_array()?
-            .iter()
-            .filter_map(|name| name.as_str().map(str::to_owned))
-            .collect(),
-    )
+    let names = value.get("names")?.as_array()?;
+    let mut names: BTreeSet<String> = names
+        .iter()
+        .filter_map(|name| name.as_str().map(str::to_owned))
+        .collect();
+    for change in own {
+        if at == changed {
+            break;
+        }
+        if change.before != at {
+            continue;
+        }
+        for name in &change.left {
+            names.remove(name);
+        }
+        names.extend(
+            change
+                .came
+                .iter()
+                .filter(|name| is_picture_name(name))
+                .cloned(),
+        );
+        at = change.after;
+    }
+    (at == changed).then(|| names.into_iter().collect())
 }
 
 fn keep(store: &Path, folder: &Path, changed: (u64, u32), names: &[String]) {
@@ -137,12 +344,16 @@ fn keep(store: &Path, folder: &Path, changed: (u64, u32), names: &[String]) {
 
 /// The picture files directly in `folder`, by name. Links and folders are not
 /// followed or offered. The flag says the folder held more than were read.
-fn list(folder: &Path) -> (Vec<String>, bool) {
+fn list(folder: &Path, stop: Option<&AtomicBool>) -> (Vec<String>, bool) {
     let Ok(read) = std::fs::read_dir(folder) else {
         return (Vec::new(), false);
     };
     let mut names = Vec::new();
     for entry in read.flatten() {
+        // Given up halfway: said to be incomplete, so it is never kept.
+        if stop.is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            return (names, true);
+        }
         if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
             continue;
         }
@@ -165,13 +376,57 @@ impl BesideGames {
     /// Listings are kept in EmuWiz's own data folder.
     #[must_use]
     pub fn open() -> Self {
-        let store = crate::default_database_path()
-            .ok()
-            .and_then(|database| database.parent().map(Path::to_path_buf))
-            .map(|data| data.join("cache/artwork-beside-games"));
         Self {
             local_only: true,
-            ..Self::with_store(store)
+            ..Self::with_store(default_store())
+        }
+    }
+
+    /// Like [`Self::open`], but a folder is never listed: only listings kept
+    /// from before that are still right are used. For the pass that must not
+    /// wait for a slow drive.
+    #[must_use]
+    pub fn open_kept_only() -> Self {
+        Self::open().kept_only()
+    }
+
+    fn kept_only(mut self) -> Self {
+        self.list_now = false;
+        self.known = self.store.as_deref().map(read_known).unwrap_or_default();
+        self
+    }
+
+    /// Ends a listing under way when `stop` is set.
+    #[must_use]
+    pub fn stopped_by(mut self, stop: Arc<AtomicBool>) -> Self {
+        self.stop = Some(stop);
+        self
+    }
+
+    /// Remembers which folders have pictures, for the next quick pass. Called
+    /// at the end of a full pass over the library.
+    pub fn remember_folders(&self) {
+        let Some(store) = self.store.as_deref().filter(|_| self.list_now) else {
+            return;
+        };
+        let known: BTreeMap<&Path, Vec<&Path>> = self
+            .systems
+            .iter()
+            .filter(|(_, listings)| !listings.is_empty())
+            .map(|(folder, listings)| {
+                let folders = listings.iter().map(|one| one.folder.as_path()).collect();
+                (folder.as_path(), folders)
+            })
+            .collect();
+        if std::fs::create_dir_all(store).is_ok()
+            && let Ok(bytes) = serde_json::to_vec(&known)
+        {
+            let _ = crate::homebrew_library::write_atomic(&store.join(KNOWN_FOLDERS), &bytes);
+            // A rename recorded while this pass ran is lost with it: its
+            // folder is then listed again, nothing worse.
+            if !self.own.is_empty() {
+                let _ = std::fs::remove_file(store.join(OWN_RENAMES));
+            }
         }
     }
 
@@ -180,9 +435,14 @@ impl BesideGames {
     #[must_use]
     pub fn with_store(store: Option<PathBuf>) -> Self {
         Self {
+            own: store.as_deref().map(read_own_renames).unwrap_or_default(),
             store,
             local_only: false,
+            list_now: true,
+            stop: None,
+            known: BTreeMap::new(),
             systems: HashMap::new(),
+            waiting: 0,
             listed: 0,
             reused: 0,
             truncated: false,
@@ -198,29 +458,49 @@ impl BesideGames {
     }
 
     fn read_system(&mut self, folder: &Path) -> Vec<Listing> {
+        let media_folders = if self.list_now {
+            None
+        } else if let Some(known) = self.known.get(folder) {
+            Some(known.clone())
+        } else {
+            return Vec::new();
+        };
         if self.local_only && crate::identity_source::hashing::is_remote(folder) {
             return Vec::new();
         }
         let mut out = Vec::new();
-        for media in media_folders(folder) {
+        for media in media_folders.unwrap_or_else(|| picture_folders(folder)) {
             let Some(kind) = kind_of(&media) else {
                 continue;
             };
             let changed = changed_at(&media);
             let kept = match (&self.store, changed) {
-                (Some(store), Some(changed)) => read_kept(store, &media, changed),
+                (Some(store), Some(changed)) => {
+                    let own = self.own.get(&media).map(Vec::as_slice).unwrap_or(&[]);
+                    read_kept(store, &media, changed, own)
+                }
                 _ => None,
             };
             let names = if let Some(names) = kept {
                 self.reused += 1;
+                // Folded into the kept listing, so the record of renames can
+                // be emptied at the end of this pass.
+                if self.list_now
+                    && self.own.contains_key(&media)
+                    && let (Some(store), Some(changed)) = (&self.store, changed)
+                {
+                    keep(store, &media, changed, &names);
+                }
                 names
+            } else if !self.list_now {
+                self.waiting += 1;
+                continue;
             } else {
-                let (names, truncated) = list(&media);
+                let (names, truncated) = list(&media, self.stop.as_deref());
                 self.listed += 1;
                 self.truncated |= truncated;
                 // Kept only when the folder did not change while it was read.
                 if let (Some(store), Some(before)) = (&self.store, changed)
-                    && names.len() >= KEPT_FROM
                     && !truncated
                     && changed_at(&media) == Some(before)
                 {
@@ -281,10 +561,8 @@ impl BesideGames {
                 continue;
             };
             let path = listing.folder.join(name);
-            // A picture that went away since the listing is simply not offered.
-            if !std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_file()) {
-                continue;
-            }
+            // Not looked at here: one look per picture is minutes on a slow
+            // drive. Whoever opens the picture finds out if it went away.
             found.push(BesidePicture {
                 kind: listing.kind,
                 path,
@@ -344,6 +622,27 @@ mod tests {
         assert_eq!(found[0].path, system.join("covers/Big Game.png"));
     }
 
+    #[test]
+    fn a_pass_that_must_not_wait_uses_only_what_was_kept() {
+        let folder = tempfile::tempdir().unwrap();
+        let system = folder.path().join("zxs");
+        let store = folder.path().join("store");
+        touch(&system.join("Game.tap"));
+        touch(&system.join("covers/Game.png"));
+        let game = system.join("Game.tap");
+        let quick = |store: &Path| BesideGames::with_store(Some(store.to_path_buf())).kept_only();
+        let mut first = quick(&store);
+        assert!(first.for_game(&game).is_empty());
+        assert_eq!((first.reused, first.listed), (0, 0));
+        // The later pass lists it and keeps the listing.
+        let mut later = BesideGames::with_store(Some(store.clone()));
+        assert_eq!(later.for_game(&game).len(), 1);
+        later.remember_folders();
+        let mut second = quick(&store);
+        assert_eq!(second.for_game(&game).len(), 1);
+        assert_eq!((second.waiting, second.reused), (0, 1));
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_link_is_never_offered_as_a_picture() {
@@ -366,7 +665,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let system = folder.path().join("zxs");
         let store = folder.path().join("store");
-        for number in 0..KEPT_FROM + 6 {
+        for number in 0..70 {
             touch(&system.join(format!("covers/Game {number}.png")));
         }
         touch(&system.join("Game 3.tap"));
@@ -390,5 +689,44 @@ mod tests {
         let mut third = BesideGames::with_store(Some(store));
         assert_eq!(third.for_game(&system.join("New Game.tap")).len(), 1);
         assert_eq!((third.listed, third.reused), (1, 0));
+    }
+
+    #[test]
+    fn a_rename_emuwiz_made_is_followed_and_any_other_change_is_listed_again() {
+        let folder = tempfile::tempdir().unwrap();
+        let system = folder.path().join("zxs");
+        let store = folder.path().join("store");
+        let covers = system.join("covers");
+        touch(&covers.join("Old.png"));
+        touch(&covers.join("Other.png"));
+        let count = |names: &[&str]| {
+            let mut beside = BesideGames::with_store(Some(store.clone()));
+            let found: Vec<usize> = names
+                .iter()
+                .map(|name| beside.for_game(&system.join(name)).len())
+                .collect();
+            (found, beside.listed, beside.reused)
+        };
+        assert_eq!(count(&["Old.tap"]), (vec![1], 1, 0));
+
+        let at = |seconds: u64| {
+            let time = std::time::SystemTime::now() + std::time::Duration::from_secs(seconds);
+            std::fs::File::open(&covers)
+                .unwrap()
+                .set_modified(time)
+                .unwrap();
+        };
+        let renames = vec![(covers.join("Old.png"), covers.join("New.png"))];
+        let before = BeforeRenames::note_in(store.clone(), &renames).unwrap();
+        std::fs::rename(&renames[0].0, &renames[0].1).unwrap();
+        at(5);
+        before.made(&renames);
+        let all = ["Old.tap", "New.tap", "Other.tap"];
+        assert_eq!(count(&all), (vec![0, 1, 1], 0, 1));
+
+        // Somebody else changed the folder: the record no longer leads here.
+        touch(&covers.join("Added.png"));
+        at(10);
+        assert_eq!(count(&["New.tap", "Added.tap"]), (vec![1, 1], 1, 0));
     }
 }

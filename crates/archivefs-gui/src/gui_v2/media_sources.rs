@@ -199,6 +199,68 @@ pub(super) struct MediaIndex {
     /// picture was used, or why none was.
     pub esde_title_notes: HashMap<i64, &'static str>,
     pub(super) fallback_sources: String,
+    /// Pictures from folders beside the games that had to be listed first:
+    /// filled in once, after the index is in use, for games with none.
+    pub(super) late: std::sync::OnceLock<Late>,
+}
+
+/// See [`MediaIndex::late`].
+#[derive(Default)]
+pub(super) struct Late {
+    pub covers: HashMap<i64, Source>,
+    pub screenshots: HashMap<i64, Vec<Source>>,
+}
+
+impl Late {
+    pub fn is_empty(&self) -> bool {
+        self.covers.is_empty() && self.screenshots.is_empty()
+    }
+}
+
+/// The second pass: folders beside the games are listed (or their kept
+/// listing reused) and games the index has no cover or screenshot for get the
+/// picture named after them. Slow drives are waited for here, never by the
+/// index itself; a person at the window comes first.
+pub(super) fn late_beside_games(
+    index: &MediaIndex,
+    library: &Library,
+    stop: &Arc<AtomicBool>,
+) -> Late {
+    use archivefs_core::metadata_aggregation::AssetKind;
+    let mut late = Late::default();
+    let mut beside =
+        archivefs_core::metadata_engine::beside_games::BesideGames::open().stopped_by(stop.clone());
+    let mut since = Instant::now();
+    for (position, game) in library.games.iter().enumerate() {
+        if position % PACE_EVERY == 0 {
+            archivefs_core::dat::auto_identify::pace_for_a_person(&mut since, stop);
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return Late::default();
+            }
+        }
+        let id = game.archive.id;
+        let (cover, screenshot) = (
+            index.covers.contains_key(&id),
+            index.screenshots.contains_key(&id),
+        );
+        for picture in beside.for_game(&game.archive.absolute_path) {
+            match picture.kind {
+                AssetKind::CoverFront if !cover => {
+                    late.covers.insert(id, Source::Local(picture.path));
+                }
+                AssetKind::Screenshot if !screenshot => {
+                    late.screenshots
+                        .insert(id, vec![Source::Local(picture.path)]);
+                }
+                _ => {}
+            }
+        }
+    }
+    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+        return Late::default();
+    }
+    beside.remember_folders();
+    late
 }
 
 /// Games between two looks at whether a person is waiting on the window.
@@ -485,8 +547,14 @@ impl MediaIndex {
 
     pub fn source(&self, game: i64, kind: Kind) -> Option<&Source> {
         match kind {
-            Kind::Cover => self.covers.get(&game),
-            Kind::Screenshot(index) => self.screenshots.get(&game)?.get(index),
+            Kind::Cover => self
+                .covers
+                .get(&game)
+                .or_else(|| self.late.get()?.covers.get(&game)),
+            Kind::Screenshot(index) => match self.screenshots.get(&game) {
+                Some(found) => found.get(index),
+                None => self.late.get()?.screenshots.get(&game)?.get(index),
+            },
         }
     }
     pub fn discover(library: &Library) -> Self {
@@ -743,7 +811,10 @@ impl MediaIndex {
         let mut since = Instant::now();
         // Pictures the collection keeps in folders beside its games, used
         // where they are and found by the game's file name.
-        let mut beside_games = archivefs_core::metadata_engine::beside_games::BesideGames::open();
+        // Only listings kept from before are used here: a folder that has to
+        // be listed is left to [`late_beside_games`], after the index is shown.
+        let mut beside_games =
+            archivefs_core::metadata_engine::beside_games::BesideGames::open_kept_only();
         for (position, game) in library.games.iter().enumerate() {
             if position % PACE_EVERY == 0 {
                 archivefs_core::dat::auto_identify::pace_for_a_person(&mut since, stop);
