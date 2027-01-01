@@ -48,7 +48,18 @@ pub(super) struct KnownView {
     query: String,
     /// Search results, recomputed only when the query or the list changes.
     found: Vec<KnownDiscovery>,
-    found_for: Option<(String, Option<MuseumKind>, Option<String>)>,
+    found_for: Option<(
+        String,
+        Option<MuseumKind>,
+        Option<String>,
+        Option<KnownProof>,
+    )>,
+    /// Only verified or only experimental entries are searched.
+    proof: Option<KnownProof>,
+    /// The verified cheats for the player's own games are listed.
+    mine_shown: bool,
+    /// Those cheats, for the list and the library look they were counted from.
+    mine: Option<((usize, usize), Mine)>,
     /// One exact system being browsed (`None` = every system).
     system: Option<String>,
     /// Playable discoveries shown first when nothing is searched.
@@ -89,6 +100,9 @@ impl Default for KnownView {
             query: String::new(),
             found: Vec::new(),
             found_for: None,
+            proof: None,
+            mine_shown: false,
+            mine: None,
             system: None,
             featured: None,
             refresh: Refresh::default(),
@@ -661,6 +675,27 @@ impl KnownView {
             self.leads.show(ui, game);
         }
         kit::section_title(ui, "Search all discoveries");
+        self.proof_summary(ui, list, copies.as_deref());
+        if self.mine_shown
+            && let Some((_, mine)) = &self.mine
+        {
+            let entries = mine.entries.clone();
+            let mut want = None;
+            let mut env = RowEnv {
+                thumbs: &mut self.thumbs,
+                folder: self.list_folder.as_deref(),
+                explore: &mut self.explore,
+                copies: copies.as_deref(),
+                want: &mut want,
+                code: &mut self.code,
+                page_game: None,
+            };
+            for entry in &entries {
+                row(ui, entry, None, None, &mut env);
+            }
+            self.start_wanted(ui.ctx(), want);
+            ui.add_space(kit::GAP);
+        }
         let counts = list.kind_counts();
         ui.horizontal_wrapped(|ui| {
             if ui.selectable_label(self.kind.is_none(), "All").clicked() {
@@ -726,7 +761,8 @@ impl KnownView {
         );
         ui.add_space(kit::GAP);
         let query = self.query.trim().to_string();
-        if query.is_empty() && self.kind.is_none() && self.system.is_none() {
+        if query.is_empty() && self.kind.is_none() && self.system.is_none() && self.proof.is_none()
+        {
             self.found.clear();
             self.found_for = None;
             let featured = self
@@ -752,10 +788,16 @@ impl KnownView {
             }
             return;
         }
-        let key = (query.clone(), self.kind, self.system.clone());
+        let key = (query.clone(), self.kind, self.system.clone(), self.proof);
         if self.found_for.as_ref() != Some(&key) {
             self.found = list
-                .browse_in(&query, self.kind, self.system.as_deref(), MAX_ROWS)
+                .browse_proved(
+                    &query,
+                    self.kind,
+                    self.system.as_deref(),
+                    self.proof,
+                    MAX_ROWS,
+                )
                 .into_iter()
                 .cloned()
                 .collect();
@@ -778,6 +820,85 @@ impl KnownView {
             row(ui, entry, None, None, &mut env);
         }
         self.start_wanted(ui.ctx(), want);
+    }
+
+    /// How much of the whole list is verified, how many verified cheats can be
+    /// added, and how many of those are for games the player has. Counted from
+    /// the list and the library's saved records: nothing is read or hashed.
+    fn proof_summary(
+        &mut self,
+        ui: &mut egui::Ui,
+        list: &Arc<KnownDiscoveries>,
+        copies: Option<&Copies>,
+    ) {
+        let (verified, experimental) = list.proof_counts();
+        let about = (
+            Arc::as_ptr(list) as usize,
+            copies.map_or(0, |copies| std::ptr::from_ref(copies) as usize),
+        );
+        if self.mine.as_ref().map(|(was, _)| *was) != Some(about) {
+            self.mine = Some((about, Mine::count(list, copies)));
+        }
+        let Some((_, mine)) = &self.mine else {
+            return;
+        };
+        ui.label(
+            egui::RichText::new(format!(
+                "{verified} verified and {experimental} experimental (not verified) discoveries. \
+                 {} of the verified ones have a cheat that EmuWiz can add to RetroArch for you.",
+                mine.ready
+            ))
+            .size(kit::BODY),
+        );
+        match copies {
+            None => {
+                ui.label(
+                    egui::RichText::new("Looking through your library for the games they fit…")
+                        .size(kit::SMALL)
+                        .color(blue::SECONDARY_TEXT),
+                );
+            }
+            Some(_) => {
+                ui.label(egui::RichText::new(mine.words()).size(kit::BODY));
+                if !mine.entries.is_empty() {
+                    let label = if self.mine_shown {
+                        "Hide the cheats for my games"
+                    } else {
+                        "Show the cheats for my games"
+                    };
+                    if kit::secondary_button(ui, label).clicked() {
+                        self.mine_shown = !self.mine_shown;
+                    }
+                    if self.mine_shown && mine.exact + mine.possible > mine.entries.len() {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "The first {} are shown, exact files first. Pick a game in \
+                                 Cheats Centre, or search below, for the rest.",
+                                mine.entries.len()
+                            ))
+                            .size(kit::SMALL),
+                        );
+                    }
+                }
+            }
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (proof, label) in [
+                (None, "Verified and experimental".to_string()),
+                (
+                    Some(KnownProof::Verified),
+                    format!("{} ({verified})", KnownProof::Verified.heading()),
+                ),
+                (
+                    Some(KnownProof::Experimental),
+                    format!("{} ({experimental})", KnownProof::Experimental.heading()),
+                ),
+            ] {
+                if ui.selectable_label(self.proof == proof, label).clicked() {
+                    self.proof = proof;
+                }
+            }
+        });
     }
 
     /// Starts the exhibit whose button was pressed, with the copy it named.
@@ -1462,6 +1583,72 @@ impl ForGame {
     }
 }
 
+/// The verified cheats that can be added, and the player's games they are for.
+#[derive(Debug, Default)]
+struct Mine {
+    /// Verified discoveries with a cheat the "Add cheat" route takes.
+    ready: usize,
+    /// Of those, for a game in the library whose checksum is the entry's.
+    exact: usize,
+    /// For a game of the same title whose checksum is not known yet.
+    possible: usize,
+    /// The first of both, exact ones first.
+    entries: Vec<KnownDiscovery>,
+}
+
+impl Mine {
+    fn count(list: &KnownDiscoveries, copies: Option<&Copies>) -> Self {
+        let mut mine = Self::default();
+        let mut possible = Vec::new();
+        for entry in list.iter().filter(|entry| addable(entry)) {
+            mine.ready += 1;
+            let own = copies.map_or(&[][..], |copies| copies.own(entry));
+            if own.iter().any(|game| game.exact) {
+                mine.exact += 1;
+                if mine.entries.len() < MAX_ROWS {
+                    mine.entries.push(entry.clone());
+                }
+            } else if !own.is_empty() {
+                mine.possible += 1;
+                if possible.len() < MAX_ROWS {
+                    possible.push(entry.clone());
+                }
+            }
+        }
+        let room = MAX_ROWS - mine.entries.len();
+        mine.entries.extend(possible.into_iter().take(room));
+        mine
+    }
+
+    fn words(&self) -> String {
+        let cheats = |n: usize| {
+            if n == 1 {
+                "1 cheat".to_string()
+            } else {
+                format!("{n} cheats")
+            }
+        };
+        match (self.exact, self.possible) {
+            (0, 0) => "None of them is for a game in your library yet.".into(),
+            (exact, 0) => format!(
+                "{} can be added to games you have: your file is exactly the one it was made for.",
+                cheats(exact)
+            ),
+            (0, possible) => format!(
+                "{} may fit games you have. EmuWiz checks your file first and adds nothing \
+                 unless it is the right version.",
+                cheats(possible)
+            ),
+            (exact, possible) => format!(
+                "{} can be added to games you have: your file is exactly the one it was made \
+                 for. {possible} more may fit; EmuWiz checks your file first and adds nothing \
+                 unless it is the right version.",
+                cheats(exact)
+            ),
+        }
+    }
+}
+
 /// A verified discovery whose code the existing "Add cheat" route takes.
 fn addable(entry: &KnownDiscovery) -> bool {
     entry.code().is_some()
@@ -1838,6 +2025,67 @@ mod tests {
             "{texts:?}"
         );
         assert!(!says(&texts, "Add cheat"), "{texts:?}");
+    }
+
+    #[test]
+    fn the_cheats_that_can_be_added_are_counted_for_the_whole_list_and_for_the_players_games() {
+        let system = "Sega - Mega Drive - Genesis";
+        let entry = |id: &str, game: &str, tier: &str, code: bool| {
+            let mut entry = serde_json::json!({
+                "id": id, "system": system, "game": game, "title": format!("Title {id}"),
+                "tier": tier, "sha1": SHA, "kind": "code",
+                "launch": {"core": "genesis_plus_gx_libretro", "rom_sha1": SHA,
+                           "verified_with": "RetroArch 1.22.2"},
+            });
+            if code {
+                entry["native"] = serde_json::json!({"format": "retroarch_cht", "code": "AB-12"});
+            }
+            entry
+        };
+        let text = serde_json::json!({"version": 2, "entries": [
+            entry("mine", "Zed (USA)", "verified", true),
+            entry("maybe", "Yod (USA)", "verified", true),
+            entry("absent", "Xi (USA)", "verified", true),
+            entry("steps", "Zed (USA)", "verified", false),
+            entry("untested", "Zed (USA)", "known_untested", true),
+        ]});
+        let list = parse_known_discoveries(text.to_string().as_bytes()).unwrap();
+        let all: Vec<_> = list.iter().collect();
+        assert_eq!(all.iter().filter(|entry| addable(entry)).count(), 3);
+        // Before the library has been looked through, nothing is claimed.
+        let before = Mine::count(&list, None);
+        assert_eq!((before.ready, before.exact, before.possible), (3, 0, 0));
+        assert!(before.entries.is_empty());
+        let mut copies = Copies::default();
+        let by = |id: &str| *all.iter().find(|entry| entry.id == id).unwrap();
+        let zed = game("Zed (USA)", "MegaDrive");
+        for id in ["mine", "steps", "untested"] {
+            copies.add(by(id), &zed, KnownFit::Exact, None);
+        }
+        copies.add(
+            by("maybe"),
+            &game("Yod (USA)", "MegaDrive"),
+            KnownFit::Unchecked,
+            None,
+        );
+        // A copy known to be another version is never counted.
+        copies.add(
+            by("absent"),
+            &game("Xi (USA)", "MegaDrive"),
+            KnownFit::Other,
+            None,
+        );
+        let mine = Mine::count(&list, Some(&copies));
+        assert_eq!((mine.ready, mine.exact, mine.possible), (3, 1, 1));
+        let ids: Vec<_> = mine.entries.iter().map(|entry| entry.id.as_str()).collect();
+        assert_eq!(ids, ["mine", "maybe"]);
+        let words = mine.words();
+        assert!(
+            words.starts_with("1 cheat can be added to games you have"),
+            "{words}"
+        );
+        assert!(words.contains("1 more may fit"), "{words}");
+        assert!(Mine::default().words().contains("None of them"));
     }
 
     #[test]

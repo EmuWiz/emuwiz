@@ -1341,6 +1341,20 @@ impl KnownDiscoveries {
         self.browse_in(query, kind, None, limit)
     }
 
+    /// Every entry, in the list's own order.
+    pub fn iter(&self) -> impl Iterator<Item = &KnownDiscovery> {
+        self.entries.iter()
+    }
+
+    /// How many entries are verified and how many experimental: together,
+    /// every entry of the list.
+    pub fn proof_counts(&self) -> (usize, usize) {
+        let verified = (self.entries.iter())
+            .filter(|entry| entry.proof() == Proof::Verified)
+            .count();
+        (verified, self.entries.len() - verified)
+    }
+
     /// Like [`Self::browse`], also only entries of one exact `system` name.
     pub fn browse_in(
         &self,
@@ -1349,11 +1363,25 @@ impl KnownDiscoveries {
         system: Option<&str>,
         limit: usize,
     ) -> Vec<&KnownDiscovery> {
+        self.browse_proved(query, kind, system, None, limit)
+    }
+
+    /// Like [`Self::browse_in`], also only verified or only experimental
+    /// entries.
+    pub fn browse_proved(
+        &self,
+        query: &str,
+        kind: Option<MuseumKind>,
+        system: Option<&str>,
+        proof: Option<Proof>,
+        limit: usize,
+    ) -> Vec<&KnownDiscovery> {
         let words: Vec<String> = query.split_whitespace().map(normalise).collect();
         let mut found: Vec<&KnownDiscovery> = self
             .entries
             .iter()
             .filter(|entry| kind.is_none_or(|k| entry.has_kind(k)))
+            .filter(|entry| proof.is_none_or(|p| entry.proof() == p))
             .filter(|entry| system.is_none_or(|name| entry.system == name))
             .filter(|entry| {
                 let hay = normalise(&format!(
@@ -1445,6 +1473,23 @@ mod tests {
         }
         assert_eq!(Proof::Experimental.heading(), "Experimental (not verified)");
         assert!(Proof::Verified < Proof::Experimental);
+    }
+
+    #[test]
+    fn every_entry_is_counted_once_and_can_be_browsed_by_its_proof() {
+        let list = parse_known_discoveries(V2.as_bytes()).unwrap();
+        let (verified, experimental) = list.proof_counts();
+        assert_eq!((verified, experimental), (1, list.len() - 1));
+        let ids = |proof| -> Vec<&str> {
+            (list.browse_proved("", None, None, proof, 99).into_iter())
+                .map(|entry| entry.id.as_str())
+                .collect()
+        };
+        assert_eq!(ids(Some(Proof::Verified)), ["v"]);
+        assert_eq!(ids(Some(Proof::Experimental)).len(), experimental);
+        assert!(!ids(Some(Proof::Experimental)).contains(&"v"));
+        assert_eq!(ids(None).len(), list.len());
+        assert_eq!(list.iter().count(), list.len());
     }
 
     #[test]
