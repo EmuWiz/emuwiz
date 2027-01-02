@@ -191,6 +191,7 @@ pub mod operation;
 /// Bounded Oric media structure and read-only source bindings.
 pub mod oric_media;
 pub mod oric_tape;
+pub mod ratarmount_runtime;
 /// Pure per-game launch-readiness projection over existing gathered evidence.
 pub mod ready_to_play;
 /// Bounded, read-only availability probes for local and remote-backed paths.
@@ -2587,6 +2588,12 @@ fn run_config_check_with_mount_root_creation(
     } else {
         report.error("ratarmount binary", ratarmount_not_found(ratarmount_bin));
     }
+    if let Some(corrected) = fields.ratarmount_corrected_bin.as_deref() {
+        match ratarmount_runtime::about_corrected(corrected) {
+            Ok(said) => report.pass("corrected ratarmount", said),
+            Err(why) => report.warn("corrected ratarmount", why),
+        }
+    }
 
     if command_available("fusermount3") || command_available("umount") {
         report.pass("unmount tool", "fusermount3 or umount is available");
@@ -2606,6 +2613,8 @@ struct ConfigFields {
     source_folders: Option<Vec<String>>,
     mount_root: Option<PathBuf>,
     ratarmount_bin: Option<String>,
+    /// See [`ratarmount_runtime`].
+    ratarmount_corrected_bin: Option<String>,
     master_rom_root: Option<PathBuf>,
     /// Populated only when the config uses the newer `[[source]]` block
     /// format (see `parse_config_fields`) - empty for every legacy
@@ -2775,6 +2784,9 @@ fn parse_config_fields(contents: &str) -> Result<ConfigFields> {
             "ratarmount_bin" | "ratarmount" => {
                 fields.ratarmount_bin = Some(parse_string(value.trim(), line_number)?);
             }
+            ratarmount_runtime::SETTING => {
+                fields.ratarmount_corrected_bin = Some(parse_string(value.trim(), line_number)?);
+            }
             "master_rom_root" => {
                 fields.master_rom_root =
                     Some(PathBuf::from(parse_string(value.trim(), line_number)?));
@@ -2888,9 +2900,25 @@ pub fn save_source_folder_configs_to(
             source.path.display()
         )));
     }
-    let contents =
-        render_source_folder_configs(sources, mount_root, ratarmount_bin, master_rom_root);
+    let corrected = corrected_ratarmount_from(path.as_ref());
+    let contents = render_source_folder_configs(
+        sources,
+        mount_root,
+        ratarmount_bin,
+        corrected.as_deref(),
+        master_rom_root,
+    );
     atomic_write_text(path.as_ref(), &contents)
+}
+
+/// The `ratarmount_corrected_bin` of the configuration at `path`, if it has
+/// one (see [`ratarmount_runtime`]).
+pub(crate) fn corrected_ratarmount_from(path: &Path) -> Option<String> {
+    let text = fs::read_to_string(path).ok()?;
+    parse_config_fields(&text)
+        .ok()?
+        .ratarmount_corrected_bin
+        .filter(|program| !program.trim().is_empty())
 }
 
 /// Sets the canonical master ROM root that organised games are moved into.
@@ -3277,6 +3305,7 @@ fn render_source_folder_configs(
     sources: &[SourceFolderConfig],
     mount_root: &Path,
     ratarmount_bin: &str,
+    ratarmount_corrected_bin: Option<&str>,
     master_rom_root: Option<&Path>,
 ) -> String {
     let mut out = String::from("# EmuWiz configuration\n\n");
@@ -3288,6 +3317,13 @@ fn render_source_folder_configs(
         "ratarmount_bin = {}\n",
         quote_config_string(ratarmount_bin)
     ));
+    if let Some(corrected) = ratarmount_corrected_bin {
+        out.push_str(&format!(
+            "{} = {}\n",
+            ratarmount_runtime::SETTING,
+            quote_config_string(corrected)
+        ));
+    }
     if let Some(master_rom_root) = master_rom_root {
         out.push_str(&format!(
             "master_rom_root = {}\n",
@@ -6968,6 +7004,8 @@ impl LazyUnmountBackend for SystemLazyUnmountBackend {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RatarmountBackend {
     ratarmount_bin: String,
+    /// The corrected program the configuration names, used first.
+    corrected: Option<String>,
 }
 
 impl RatarmountBackend {
@@ -6978,14 +7016,40 @@ impl RatarmountBackend {
             ratarmount_bin: emulator_download::ratarmount::resolved_ratarmount(
                 &ratarmount_bin.into(),
             ),
+            corrected: ratarmount_runtime::corrected_in_config(),
         }
+    }
+
+    /// The program that may mount `archive` (see [`ratarmount_runtime`]).
+    fn program_for(&self, archive: &Path) -> Result<String> {
+        self.choose(archive).map_err(ArchiveFsError::Mount)
+    }
+
+    fn choose(&self, archive: &Path) -> std::result::Result<String, String> {
+        ratarmount_runtime::choose(
+            &self.ratarmount_bin,
+            self.corrected.as_deref(),
+            emulator_download::ratarmount::own_program().as_deref(),
+            archive,
+        )
+    }
+
+    /// Why `archive` may not be mounted with any Ratarmount that is set up.
+    pub(crate) fn refusal(&self, archive: &Path) -> Option<String> {
+        self.choose(archive).err()
+    }
+
+    /// Whether any of them can be run.
+    pub(crate) fn available(&self) -> bool {
+        command_available(&self.ratarmount_bin)
+            || self.corrected.as_deref().is_some_and(command_available)
     }
 
     /// Mounts `archive` for one launch. The index stays in memory, so nothing
     /// is ever written beside the archive.
     pub(crate) fn mount_for_play(&self, archive: &Path, mount_path: &Path) -> Result<()> {
         run_command_os(
-            &self.ratarmount_bin,
+            &self.program_for(archive)?,
             &[
                 "--index-file".as_ref(),
                 ":memory:".as_ref(),
@@ -7122,7 +7186,7 @@ impl ArchiveMountSession {
 impl MountBackend for RatarmountBackend {
     fn mount(&self, plan: &MountPlan) -> Result<()> {
         run_command(
-            &self.ratarmount_bin,
+            &self.program_for(&plan.archive.path)?,
             &[plan.archive.path.as_path(), plan.mount_path.as_path()],
         )
     }
@@ -18057,6 +18121,28 @@ mod tests {
         );
     }
 
+    /// The optional corrected Ratarmount stays in the file when the game
+    /// folders or another setting are saved.
+    #[test]
+    fn the_corrected_ratarmount_setting_survives_saving_the_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "mount_root = \"/m\"\nratarmount_bin = \"ratarmount\"\nratarmount_corrected_bin = \"/any/where/ratarmount\"\n",
+        )
+        .unwrap();
+        save_source_folder_configs_to(&path, &[], Path::new("/m"), "ratarmount", None).unwrap();
+        assert_eq!(
+            corrected_ratarmount_from(&path).as_deref(),
+            Some("/any/where/ratarmount")
+        );
+        let plain = dir.path().join("plain.toml");
+        save_source_folder_configs_to(&plain, &[], Path::new("/m"), "ratarmount", None).unwrap();
+        assert_eq!(corrected_ratarmount_from(&plain), None);
+        assert!(!fs::read_to_string(&plain).unwrap().contains("corrected"));
+    }
+
     #[test]
     fn structured_source_blocks_round_trip_through_parse_and_render() {
         let root = test_root("structured_source_round_trip");
@@ -18090,7 +18176,8 @@ mod tests {
         let config = parse_config(&contents).unwrap();
         assert_eq!(config.source_folders, vec![PathBuf::from("/data/archives")]);
 
-        let rendered = render_source_folder_configs(&sources, &mount_root, "ratarmount", None);
+        let rendered =
+            render_source_folder_configs(&sources, &mount_root, "ratarmount", None, None);
         let round_tripped = parse_source_folder_configs(&rendered).unwrap();
         assert_eq!(
             round_tripped, sources,

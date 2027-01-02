@@ -216,7 +216,8 @@ pub fn mounted_member_fits(path: &Path, platform_id: &str) -> Option<bool> {
     {
         return Some(fits);
     }
-    let fits = mounted_member(path, platform_id).is_ok();
+    let fits =
+        mounted_member(path, platform_id).is_ok() && (unpackable || faulty_reader(path).is_none());
     if let Ok(mut map) = cache.lock() {
         if map.len() >= CACHE_LIMIT {
             map.clear();
@@ -297,6 +298,8 @@ pub enum MountRefusal {
     ToolMissing,
     /// A complete disc, with a track over [`MAX_ZIPPED_TRACK_BYTES`].
     TooLarge,
+    /// The Ratarmount in use can read this ZIP wrongly; why and what helps.
+    FaultyReader(String),
     /// A readable ZIP on a disc system this route does not serve.
     NotFromZip,
     /// What the archive itself holds stops it, in [`mounted_member`]'s words.
@@ -337,8 +340,15 @@ pub fn mount_refusal(path: &Path, platform_id: &str) -> Option<MountRefusal> {
     match mounted_member(path, platform_id) {
         Err(why) if why == TRACK_TOO_LARGE => Some(MountRefusal::TooLarge),
         Err(why) => Some(MountRefusal::Contents(why)),
-        Ok(_) => (!ratarmount_installed()).then_some(MountRefusal::ToolMissing),
+        Ok(_) if !ratarmount_installed() => Some(MountRefusal::ToolMissing),
+        Ok(_) => faulty_reader(path).map(MountRefusal::FaultyReader),
     }
+}
+
+/// Why no Ratarmount that is set up may mount `path` (see
+/// [`crate::ratarmount_runtime`]).
+fn faulty_reader(path: &Path) -> Option<String> {
+    RatarmountBackend::new(ratarmount_program()).refusal(path)
 }
 
 static RATARMOUNT: Mutex<Option<(bool, Instant)>> = Mutex::new(None);
@@ -361,7 +371,7 @@ pub(crate) fn ratarmount_installed() -> bool {
     {
         return installed;
     }
-    let installed = crate::command_available(&ratarmount_program());
+    let installed = RatarmountBackend::new(ratarmount_program()).available();
     *answer = Some((installed, Instant::now()));
     installed
 }

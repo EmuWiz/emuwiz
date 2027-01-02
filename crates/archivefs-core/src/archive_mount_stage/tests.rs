@@ -497,3 +497,45 @@ fn a_disc_zip_that_cannot_be_opened_says_why() {
     // Another route's file, and a file that is not there.
     assert_eq!(mount_refusal(&path, "NES"), None);
 }
+
+/// A zipped disc with uncompressed tracks is never mounted with a Ratarmount
+/// whose Python can read those wrongly: it is refused with the reason, and the
+/// program is not started for it.
+#[test]
+fn a_zip_the_ratarmount_in_use_can_read_wrongly_is_not_mounted() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let base = tempfile::tempdir().unwrap();
+    let program = base.path().join("ratarmount-of-3.12");
+    let mounted = base.path().join("mounted");
+    let script = format!(
+        "#!/bin/sh\n[ \"$1\" = --version ] && echo 'cpython 3.12.3' || echo x >> '{}'\n",
+        mounted.display()
+    );
+    fs::write(&program, script).unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let disc = base.path().join("d.zip");
+    let mut writer = zip::ZipWriter::new(fs::File::create(&disc).unwrap());
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for name in ["d.cue", "d.bin"] {
+        use std::io::Write as _;
+        writer.start_file(name, stored).unwrap();
+        writer
+            .write_all(b"FILE \"d.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n")
+            .unwrap();
+    }
+    writer.finish().unwrap();
+    let backend = RatarmountBackend::new(program.to_str().unwrap());
+    let why = backend.refusal(&disc).unwrap();
+    assert!(
+        why.contains("3.12.3") && why.contains(crate::ratarmount_runtime::SETTING),
+        "{why}"
+    );
+    let told = backend.mount_for_play(&disc, base.path()).unwrap_err();
+    assert!(told.to_string().contains("3.12.3"), "{told}");
+    assert!(!mounted.exists(), "never asked to mount it");
+    // Every other archive goes to it as before.
+    let other = base.path().join("one.zip");
+    write_zip(&other, &[("a.bin", b"x")]);
+    assert_eq!(backend.refusal(&other), None);
+}

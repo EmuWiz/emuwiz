@@ -77,7 +77,10 @@ fn note_unread_disc(summary: &mut GameReadinessSummary, path: &Path, filed: Opti
     if matches!(
         refusal,
         Checked::Known(Some(
-            MountRefusal::ToolMissing | MountRefusal::TooLarge | MountRefusal::NotFromZip
+            MountRefusal::ToolMissing
+                | MountRefusal::TooLarge
+                | MountRefusal::FaultyReader(_)
+                | MountRefusal::NotFromZip
         ))
     ) {
         stopped_by(summary, not_opened(path, system, refusal));
@@ -147,6 +150,16 @@ pub(super) fn disc_problem(reason: &str) -> Finding {
     told
 }
 
+fn play_a_copy(told: &mut Finding, path: &Path, system: &str) {
+    if archivefs_core::recovery::preparation_may_apply(path, Some(system)) {
+        told.why = "Your game file was found. EmuWiz can make a checked copy that it can play, as new files. Your ZIP stays as it is.";
+        told.fix = Some(ReadinessAction::PrepareCopy);
+    } else {
+        told.why = UNPACK;
+        told.fix = Some(ReadinessAction::CheckGamesFolder);
+    }
+}
+
 fn not_opened(path: &Path, system: &str, refusal: Checked<Option<MountRefusal>>) -> Finding {
     let archive = path
         .extension()
@@ -172,13 +185,12 @@ fn not_opened(path: &Path, system: &str, refusal: Checked<Option<MountRefusal>>)
         }
         Checked::Known(Some(MountRefusal::TooLarge)) => {
             told.title = "This disc is too big to play smoothly from inside its ZIP";
-            if archivefs_core::recovery::preparation_may_apply(path, Some(system)) {
-                told.why = "Your game file was found. EmuWiz can make a checked copy that it can play, as new files. Your ZIP stays as it is.";
-                told.fix = Some(ReadinessAction::PrepareCopy);
-            } else {
-                told.why = UNPACK;
-                told.fix = Some(ReadinessAction::CheckGamesFolder);
-            }
+            play_a_copy(&mut told, path, system);
+        }
+        Checked::Known(Some(MountRefusal::FaultyReader(why))) => {
+            told.title = "Your Ratarmount can't be trusted to read this ZIP correctly";
+            play_a_copy(&mut told, path, system);
+            told.technical.push(format!("Ratarmount: {why}"));
         }
         Checked::Known(Some(MountRefusal::NotFromZip)) => {
             told.title = "EmuWiz can't play this disc from inside a ZIP yet";
