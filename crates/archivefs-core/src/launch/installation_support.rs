@@ -146,7 +146,23 @@ impl LaunchAssessment {
                     } => &resolved.executable == executable_path,
                 }
         };
-        if let Some(found) = self.resolved.iter().find(matches) {
+        // The chosen copy may be a link; what is bound is its real program.
+        let behind_chosen_link = |resolved: &&ResolvedBinding| {
+            resolved.emulator_id.eq_ignore_ascii_case(emulator_id)
+                && !matches!(resolved.installation, LaunchInstallation::Flatpak { .. })
+                && crate::emulator_install_choice::Choice::for_binding(binding)
+                    .and_then(|choice| choice.path().map(std::path::Path::to_path_buf))
+                    .is_some_and(|path| {
+                        chosen == Some(path.as_path())
+                            && crate::emulator_install_choice::starts_chosen(
+                                &path,
+                                &resolved.executable,
+                            )
+                    })
+        };
+        if let Some(found) = (self.resolved.iter().find(matches))
+            .or_else(|| self.resolved.iter().find(behind_chosen_link))
+        {
             return LaunchSupport::Launchable {
                 kind: found.installation.kind(),
             };

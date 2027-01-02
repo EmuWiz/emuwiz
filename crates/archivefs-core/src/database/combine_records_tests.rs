@@ -280,6 +280,95 @@ fn undo_finds_the_copies_even_if_the_receipt_was_never_updated_after_the_commit(
     assert_eq!(meta_of(&db, pairs[0].old).as_deref(), Some("old"));
 }
 
+/// Owner: "Filename and size matches alone must not be treated as
+/// independently verified identities". A catalogue result, and a system that
+/// counts as verified, go to the other record only when the move is proven;
+/// the person's own choice of system goes either way. Undo restores all.
+#[test]
+fn a_probable_match_never_passes_on_a_verified_result() {
+    for (proven, source) in [
+        (false, "verified_dat"),
+        (false, "header_identity"),
+        (false, "manual"),
+        (true, "verified_dat"),
+    ] {
+        let (_dir, mut db, mut pairs, _path) = moved_library();
+        if proven {
+            // Every game has been read, each with its own checksum: only then
+            // is the twin known to be the one copy.
+            for (n, pair) in pairs.iter().enumerate() {
+                db.connection
+                    .execute(
+                        "UPDATE archives SET archive_hash=?3 WHERE id IN (?1, ?2)",
+                        rusqlite::params![pair.old, pair.twin, (n + 1).to_string().repeat(64)],
+                    )
+                    .unwrap();
+            }
+            pairs[0].basis = Basis::SameChecksum;
+        }
+        pairs.truncate(1);
+        let pair = pairs[0];
+        db.connection
+            .execute(
+                "INSERT INTO library_dat_identities \
+                 (archive_id, dat_source_id, verification_state, completeness, audited_at, \
+                  facts_json, created_at, updated_at) \
+                 VALUES (?1, 'list', 'verified_single_match', 'exhaustive', 't', X'7B7D', 't', 't')",
+                [pair.old],
+            )
+            .unwrap();
+        db.connection
+            .execute(
+                "DELETE FROM platform_assignments WHERE archive_id IN (?1, ?2)",
+                [pair.old, pair.twin],
+            )
+            .unwrap();
+        db.connection
+            .execute(
+                "INSERT INTO platform_assignments \
+                 (archive_id, platform, source, confidence, is_current, assigned_at) \
+                 VALUES (?1, 'Xbox', ?2, 'x', 1, 't')",
+                rusqlite::params![pair.old, source],
+            )
+            .unwrap();
+        let systems = |db: &Database, id: i64| {
+            count(
+                db,
+                &format!("SELECT count(*) FROM platform_assignments WHERE archive_id={id}"),
+            )
+        };
+        let results = |db: &Database, id: i64| {
+            count(
+                db,
+                &format!("SELECT count(*) FROM library_dat_identities WHERE archive_id={id}"),
+            )
+        };
+        let cancel = AtomicBool::new(false);
+        let done = db
+            .combine_records(&pairs, Path::new("b"), &mut |_, _| {}, &cancel)
+            .unwrap();
+        assert_eq!(done.combined, 1, "proven: {proven}");
+        assert_eq!(results(&db, pair.twin), i64::from(proven));
+        assert_eq!(
+            systems(&db, pair.twin),
+            i64::from(proven || source == "manual"),
+            "proven: {proven}, {source}"
+        );
+        db.undo_combine_records(&done.receipt_path, &cancel)
+            .unwrap();
+        assert_eq!(
+            (results(&db, pair.old), results(&db, pair.twin)),
+            (1, 0),
+            "proven: {proven}"
+        );
+        assert_eq!(
+            (systems(&db, pair.old), systems(&db, pair.twin)),
+            (1, 0),
+            "proven: {proven}, {source}"
+        );
+    }
+}
+
 /// The look before the backup found one present copy. A scan during the backup
 /// adds a second one: the game did not simply move, so that pair is left and
 /// counted, the others go on, and Undo puts back exactly what was combined.

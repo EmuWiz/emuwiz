@@ -298,6 +298,7 @@ pub use database::{
     restore_archived, verify_backup,
 };
 pub use database::{Arrived, list_arrivals_at, list_arrivals_at_start};
+pub use database::{CHOICES_DAMAGED, SavedNameCandidates};
 pub use database::{
     CollectionItemKey, CollectionReanchor, DiscoveryImportExclusion, DiscoveryImportItem,
     DiscoveryImportOperation, DiscoveryImportUndoPreview, DiscoveryImportUndoResult,
@@ -564,6 +565,7 @@ pub mod fmtowns_container_evidence;
 pub mod optical_fingerprint;
 pub mod optical_layout_inspection;
 pub mod optical_layout_integrity;
+pub mod optical_track_fingerprint;
 
 /// Shared preservation admission and output verification for CD conversion.
 pub(crate) mod optical_preservation;

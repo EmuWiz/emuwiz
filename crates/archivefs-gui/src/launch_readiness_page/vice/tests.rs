@@ -172,6 +172,77 @@ fn exact_dat_through_real_planner_offers_explicit_play_and_tracks_process_exit()
     );
 }
 
+/// The owner's machine: VICE comes without the C64's ROMs, and a start script
+/// of their own, found as a link named x64sc, names them. Play starts that
+/// script, which hands the game to the verified VICE; once the VICE behind it
+/// changes, nothing is started.
+#[test]
+fn play_starts_the_persons_own_start_script_and_checks_the_vice_behind_it() {
+    let f = fixture(0);
+    let vice = f.context.roots.explicit_executables[0].clone();
+    let digest = f.context.profiles[0].1.executable_sha256.clone();
+    let own = f.lab.path.with_file_name("own-bin");
+    fs::create_dir(&own).unwrap();
+    let script = own.join("x64sc-own");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nexec '{}' \\\n  -kernal '/r/kernal.bin' \\\n  \"$@\"\n",
+            vice.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&script, own.join("x64sc")).unwrap();
+    let roots = ViceProfileDiscoveryRoots {
+        path_env: Some(std::env::join_paths([own.as_path(), vice.parent().unwrap()]).unwrap()),
+        ..Default::default()
+    };
+    let context = Context::inspect_with(
+        f.lab.path.clone(),
+        f.lab.evidence().unwrap(),
+        roots,
+        &digest,
+    )
+    .unwrap();
+    assert_eq!(context.profiles.len(), 1, "one VICE, not two");
+    let req = request(&Fixture {
+        lab: Lab::new(),
+        context,
+    });
+    assert_eq!(
+        req.launch.expected_executable,
+        fs::canonicalize(&script).unwrap()
+    );
+
+    let mut process = req.clone().execute_checked(|_| f.lab.evidence()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while process.poll().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let marker = f.lab.path.with_file_name("spawned");
+    let spawned = fs::read_to_string(&marker).unwrap();
+    assert!(
+        spawned.starts_with("-kernal\n/r/kernal.bin\n+saveres\n"),
+        "{spawned}"
+    );
+    private_copy_in(&spawned, &f.lab.path);
+
+    fs::remove_file(&marker).unwrap();
+    let mut changed = fs::read(&vice).unwrap();
+    changed.extend_from_slice(b"# another build\n");
+    fs::write(&vice, changed).unwrap();
+    let why = req
+        .execute_checked(|_| f.lab.evidence())
+        .err()
+        .expect("refused");
+    assert!(
+        why.contains("the VICE your start script runs changed"),
+        "{why}"
+    );
+    assert!(!marker.exists());
+}
+
 /// VICE saves into the cartridge it is given: the last argument is the
 /// private copy of `game`, as it came.
 pub(super) fn private_copy_in(arguments: &str, game: &std::path::Path) -> std::path::PathBuf {

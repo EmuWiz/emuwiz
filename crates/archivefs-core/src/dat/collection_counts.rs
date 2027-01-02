@@ -83,6 +83,10 @@ pub struct Buckets {
     /// for a person's choice. Only games where choosing settles it: entries
     /// that merely resemble the file, or disagree, are `checked_unsettled`.
     pub needs_choice: usize,
+    /// The catalogues give it different names and the person decided (use
+    /// one, keep the current name, or later): not asked about again while the
+    /// file and the names stay as they were. Never verified by that.
+    pub name_decided: usize,
     /// A scan found the file gone from this place (`last_verified_missing_at`)
     /// while the folder's own storage is there: an old location the file left,
     /// often with the same game now verified at its new place. Decided before
@@ -133,6 +137,7 @@ impl Buckets {
             + self.checked_no_match
             + self.checked_unsettled
             + self.needs_choice
+            + self.name_decided
             + self.file_moved
             + self.needs_checking_again
             + self.ready_to_check
@@ -376,6 +381,9 @@ struct Gathered {
     installed_games: usize,
     arcade_sets: HashMap<i64, bool>,
     named: NamedEntries,
+    /// Games whose differing names the person has decided about, while that
+    /// decision stands (same file, same names).
+    name_decided: HashSet<i64>,
     confirmed_folders: Vec<crate::confirmed_folders::Rule>,
     plan: super::reaudit::FirstMatchPlan,
 }
@@ -422,6 +430,19 @@ fn gather(
     let named =
         named_entries(&db, &archives, &historical, &rows_by_game).map_err(|e| e.to_string())?;
     crate::phase_log::mark("count: names of the games");
+    // A decision stands for the file and the names it was made on. Nothing
+    // ever saved is no decisions; decisions that cannot be read now are not:
+    // the count fails like for any other read, and no game is asked about
+    // again because of it.
+    let name_decided: HashSet<i64> = db
+        .all_name_candidates()
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        // (Whether a row is about the very file the library has now is the
+        // reader's to say: it follows a rename and drops another game's.)
+        .filter(|one| one.standing_decision().is_some())
+        .map(|one| one.archive_id)
+        .collect();
     // Unreadable confirmations change only what is said about a folder.
     let confirmed_folders =
         crate::confirmed_folders::load(&crate::confirmed_folders::store_path(database_path))
@@ -451,6 +472,7 @@ fn gather(
         installed_games,
         arcade_sets,
         named,
+        name_decided,
         confirmed_folders,
         plan,
     })
@@ -473,6 +495,7 @@ fn count_gathered(
         installed_games,
         arcade_sets,
         named,
+        name_decided,
         confirmed_folders,
         plan,
     } = gathered;
@@ -524,6 +547,7 @@ fn count_gathered(
             marked_gone,
             no_system: !platforms.contains_key(&archive.id),
             can_choose: named.titles.contains_key(&archive.id),
+            name_decided: name_decided.contains(&archive.id),
             reason: reasons.get(&archive.id).map(String::as_str),
             later: later.contains(&archive.id),
             ext: archive
@@ -602,6 +626,8 @@ struct Facts<'a> {
     no_system: bool,
     /// Several titles fit its exact contents: a person can settle it.
     can_choose: bool,
+    /// The person decided about the different names its catalogues give it.
+    name_decided: bool,
     reason: Option<&'a str>,
     /// The next try to check it again waits.
     later: bool,
@@ -796,6 +822,8 @@ pub enum Placed {
     ArcadeSet { complete: bool },
     /// Several titles fit its exact contents: a person can choose.
     NeedsChoice,
+    /// Its catalogues name it differently, and the person decided.
+    NameDecided,
     /// Cannot be checked until something else is done.
     Waiting(WaitingFor),
     /// Several entries share its contents, so choosing would prove nothing.
@@ -832,7 +860,8 @@ impl Placed {
             | Self::IdentifiedByScummVm
             | Self::VerifiedUnconfirmed
             | Self::ArcadeSet { .. } => return None,
-            Self::Unplaced => return None,
+            // Decided by the person: nothing is asked or waited for.
+            Self::Unplaced | Self::NameDecided => return None,
             Self::NoMatch => CheckWhy::NoMatch,
             Self::Unsettled(reason) => CheckWhy::Unsettled(reason.clone()),
             Self::UnsettledNoExactEntry => CheckWhy::Unsettled(REASON_NO_EXACT_ENTRY.to_string()),
@@ -860,6 +889,7 @@ fn placed(facts: &Facts<'_>) -> Placed {
         marked_gone,
         no_system,
         can_choose,
+        name_decided,
         reason,
         later,
         ext,
@@ -932,6 +962,11 @@ fn placed(facts: &Facts<'_>) -> Placed {
         Placed::Waiting(WaitingFor::FileAccess)
     } else if rows.iter().any(|row| row.status == S::CatalogueUnavailable) {
         Placed::Waiting(WaitingFor::Catalogue)
+    } else if plan.settled_before.contains(&id)
+        && *name_decided
+        && plain_unsettled_reason(reason.unwrap_or("")) == REASON_DIFFERENT_NAMES
+    {
+        Placed::NameDecided
     } else if plan.settled_before.contains(&id) {
         Placed::Unsettled(match chd_cause {
             Some(cause) => cause.clone(),
@@ -1010,6 +1045,7 @@ pub(crate) fn add_placed(buckets: &mut Buckets, placed: Placed) {
             buckets.arcade_sets_complete += usize::from(complete);
         }
         Placed::NeedsChoice => buckets.needs_choice += 1,
+        Placed::NameDecided => buckets.name_decided += 1,
         Placed::Waiting(wait) => *buckets.waiting.entry(wait).or_insert(0) += 1,
         Placed::UnsettledNoExactEntry => {
             buckets.checked_unsettled += 1;
@@ -1049,6 +1085,7 @@ mod placed_tests {
             Placed::ArcadeSet { complete: true },
             Placed::ArcadeSet { complete: false },
             Placed::NeedsChoice,
+            Placed::NameDecided,
             Placed::Waiting(WaitingFor::SystemKnown),
             Placed::Waiting(WaitingFor::Catalogue),
             Placed::Waiting(WaitingFor::FileAccess),
@@ -1130,6 +1167,35 @@ mod placed_tests {
         add_placed(&mut one, Placed::IdentifiedByScummVm);
         assert_eq!((one.verified, one.identified_by_scummvm), (0, 1));
         assert_eq!(Placed::IdentifiedByScummVm.why(), None);
+    }
+
+    /// Owner, 2027-01-01: "Never count one game in multiple mutually
+    /// exclusive identification categories." Whatever the mix of games, the
+    /// parts add up to the games: no game is in two, none in none.
+    #[test]
+    fn the_parts_add_up_to_the_games_for_any_mix() {
+        let every = every_placement();
+        // Each game takes a placement by a different stride through the
+        // list, so the mixes differ in what they hold and how often.
+        for stride in 1..=every.len() {
+            let mut mix = Buckets::default();
+            for game in 0..(3 * every.len() + stride) {
+                mix.current_games += 1;
+                add_placed(&mut mix, every[(game * stride) % every.len()].clone());
+            }
+            assert_eq!(mix.parts(), mix.current_games, "stride {stride}: {mix:?}");
+        }
+        // A game whose names the person decided about is in that part only.
+        let mut one = Buckets {
+            current_games: 1,
+            ..Default::default()
+        };
+        add_placed(&mut one, Placed::NameDecided);
+        assert_eq!(
+            (one.name_decided, one.needs_choice, one.checked_unsettled),
+            (1, 0, 0)
+        );
+        assert_eq!(check_of(&one), None, "nothing is asked");
     }
 
     #[test]

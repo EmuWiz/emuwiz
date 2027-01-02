@@ -1329,6 +1329,14 @@ impl MediaIndex {
                 .map(|game| (game.archive.id, super::library::copy_key(game))),
             &mut index.covers,
         );
+        // A copy in quarantine may have no current match left to go by: what
+        // is known of it is shown with the copy that stayed.
+        let stands_for = super::duplicate_undo::shown_with_the_copy_that_stayed(
+            archivefs_core::default_database_path().ok().as_deref(),
+        );
+        lend_to_the_copy_that_stayed(&stands_for, &mut index.covers);
+        lend_to_the_copy_that_stayed(&stands_for, &mut index.screenshots);
+        lend_to_the_copy_that_stayed(&stands_for, &mut index.descriptions);
         let mut counted_entries = HashSet::<String>::new();
         for provider in esde_collections.iter().filter(|_| collect_stats) {
             for provider_index in &provider.indexes {
@@ -2479,9 +2487,38 @@ pub(super) fn share_covers_between_identical_files(
     shared
 }
 
+/// Gives each copy that stayed what it lacks and its quarantined copy has.
+fn lend_to_the_copy_that_stayed<T: Clone>(
+    stands_for: &HashMap<i64, i64>,
+    known: &mut HashMap<i64, T>,
+) {
+    let mut pairs: Vec<_> = stands_for.iter().collect();
+    pairs.sort_unstable();
+    for (from, _) in pairs {
+        let to = archivefs_core::repair::quarantine_handover::shown_as(stands_for, *from);
+        if let Some(value) = known.get(from).cloned() {
+            known.entry(to).or_insert(value);
+        }
+    }
+}
+
 #[cfg(test)]
 mod same_file_cover_tests {
     use super::*;
+
+    #[test]
+    fn the_copy_that_stayed_shows_the_quarantined_copys_picture_only_without_its_own() {
+        // 2 and 3 are in quarantine for 1, and 5 for 4, which has its own.
+        let stands_for = HashMap::from([(2, 1), (3, 1), (5, 4)]);
+        let mut covers = HashMap::from([(2, "two"), (3, "three"), (4, "four"), (5, "five")]);
+        lend_to_the_copy_that_stayed(&stands_for, &mut covers);
+        assert_eq!(covers.get(&1), Some(&"two"));
+        assert_eq!(covers.get(&4), Some(&"four"));
+        // Put back: nothing is lent.
+        let mut covers = HashMap::from([(2, "two")]);
+        lend_to_the_copy_that_stayed(&HashMap::new(), &mut covers);
+        assert_eq!(covers.get(&1), None);
+    }
 
     fn key(sha: &str, size: u64) -> Option<(String, u64)> {
         Some((sha.repeat(40)[..40].to_string(), size))

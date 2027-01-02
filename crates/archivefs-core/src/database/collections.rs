@@ -154,6 +154,13 @@ fn archive_anchor(
 }
 
 impl Database {
+    /// A transaction that holds the library for writing from its start.
+    pub(crate) fn writing(&mut self) -> Result<rusqlite::Transaction<'_>> {
+        self.connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| db_error("failed to start a library change", error))
+    }
+
     /// Every collection, Favourites first, then by name. Read-only.
     pub fn load_game_collections(&self) -> Result<Vec<GameCollection>> {
         let mut statement = self
@@ -664,6 +671,184 @@ fn journalled_moves(
 
 /// Moves each item onto its target row inside `tx`; see
 /// [`Database::reanchor_collection_items`].
+/// One collection membership passed from a quarantined copy to the identical
+/// one that stays: the old row, whole, and the row made for it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct HandedMembership {
+    pub collection_id: i64,
+    archive_id: i64,
+    archive_created_at: String,
+    source_folder_id: i64,
+    relative_path: Vec<u8>,
+    absolute_path: Vec<u8>,
+    size_bytes: Option<i64>,
+    title: String,
+    platform: Option<String>,
+    added_at: String,
+    /// The staying record, as the new row names it.
+    to_archive_id: i64,
+    to_created_at: String,
+    /// When the staying copy's row was added, where a handover made that row
+    /// (this one, or one before it that still stands). `None`: the staying
+    /// copy was in that collection by itself.
+    made: Option<String>,
+}
+
+/// Passes every membership of record `from` to record `to`, and says how to
+/// take it back. The date a game was added stays.
+pub(crate) fn hand_over_memberships(
+    tx: &rusqlite::Transaction<'_>,
+    from: i64,
+    to: i64,
+    standing: &[HandedMembership],
+) -> Result<Vec<HandedMembership>> {
+    let error = |error| db_error("failed to pass on saved games", error);
+    let (Some(old), Some(new)) = (archive_anchor(tx, from)?, archive_anchor(tx, to)?) else {
+        return Ok(Vec::new());
+    };
+    let mut handed: Vec<HandedMembership> = tx
+        .prepare(
+            "SELECT collection_id, source_folder_id, relative_path, absolute_path, size_bytes, \
+                    title, platform, added_at FROM game_collection_items \
+             WHERE archive_id = ?1 AND archive_created_at = ?2 ORDER BY collection_id",
+        )
+        .and_then(|mut statement| {
+            statement
+                .query_map(params![from, old.created_at], |row| {
+                    Ok(HandedMembership {
+                        collection_id: row.get(0)?,
+                        archive_id: from,
+                        archive_created_at: old.created_at.clone(),
+                        source_folder_id: row.get(1)?,
+                        relative_path: row.get(2)?,
+                        absolute_path: row.get(3)?,
+                        size_bytes: row.get(4)?,
+                        title: row.get(5)?,
+                        platform: row.get(6)?,
+                        added_at: row.get(7)?,
+                        to_archive_id: to,
+                        to_created_at: new.created_at.clone(),
+                        made: None,
+                    })
+                })?
+                .collect()
+        })
+        .map_err(error)?;
+    for one in &mut handed {
+        let inserted = tx
+            .execute(
+                "INSERT OR IGNORE INTO game_collection_items \
+                 (collection_id, archive_id, archive_created_at, source_folder_id, relative_path, \
+                  absolute_path, size_bytes, title, platform, added_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    one.collection_id,
+                    to,
+                    new.created_at,
+                    new.source_folder_id,
+                    new.relative_path,
+                    new.absolute_path,
+                    new.size_bytes,
+                    new.title,
+                    new.platform,
+                    one.added_at,
+                ],
+            )
+            .map_err(error)?
+            > 0;
+        one.made = if inserted {
+            Some(one.added_at.clone())
+        } else {
+            standing
+                .iter()
+                .filter(|other| {
+                    other.collection_id == one.collection_id && other.to_archive_id == to
+                })
+                .find_map(|other| other.made.clone())
+        };
+        tx.execute(
+            "DELETE FROM game_collection_items \
+             WHERE collection_id = ?1 AND archive_id = ?2 AND archive_created_at = ?3",
+            params![one.collection_id, from, old.created_at],
+        )
+        .map_err(error)?;
+    }
+    Ok(handed)
+}
+
+/// Whether any row of `handed` is still with the quarantined record: a step
+/// that wrote its record down and then stopped changed nothing.
+pub(crate) fn still_with_the_old_record(
+    tx: &rusqlite::Transaction<'_>,
+    handed: &[HandedMembership],
+) -> Result<bool> {
+    for one in handed {
+        let there = tx
+            .query_row(
+                "SELECT 1 FROM game_collection_items \
+                 WHERE collection_id = ?1 AND archive_id = ?2 AND archive_created_at = ?3",
+                params![one.collection_id, one.archive_id, one.archive_created_at],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|error| db_error("failed to read saved games", error))?;
+        if there.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Gives the memberships back. A row made for the staying copy goes again,
+/// unless the person has added that game themselves since (it then has
+/// another date) or `still_wanted` says another quarantined copy passed on
+/// the same one. A collection deleted meanwhile is not made again.
+pub(crate) fn return_memberships(
+    tx: &rusqlite::Transaction<'_>,
+    handed: &[HandedMembership],
+    still_wanted: &dyn Fn(i64) -> bool,
+) -> Result<()> {
+    let error = |error| db_error("failed to give back saved games", error);
+    for one in handed {
+        if let Some(made) = &one.made
+            && !still_wanted(one.collection_id)
+        {
+            tx.execute(
+                "DELETE FROM game_collection_items WHERE collection_id = ?1 AND archive_id = ?2 \
+                 AND archive_created_at = ?3 AND added_at = ?4",
+                params![
+                    one.collection_id,
+                    one.to_archive_id,
+                    one.to_created_at,
+                    made
+                ],
+            )
+            .map_err(error)?;
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO game_collection_items \
+             (collection_id, archive_id, archive_created_at, source_folder_id, relative_path, \
+              absolute_path, size_bytes, title, platform, added_at) \
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 \
+             WHERE EXISTS (SELECT 1 FROM game_collections WHERE id = ?1)",
+            params![
+                one.collection_id,
+                one.archive_id,
+                one.archive_created_at,
+                one.source_folder_id,
+                one.relative_path,
+                one.absolute_path,
+                one.size_bytes,
+                one.title,
+                one.platform,
+                one.added_at,
+            ],
+        )
+        .map_err(error)?;
+    }
+    Ok(())
+}
+
 fn reanchor_in(tx: &rusqlite::Transaction<'_>, moves: &[CollectionReanchor]) -> Result<()> {
     let error = |error| db_error("failed to update saved games", error);
     {

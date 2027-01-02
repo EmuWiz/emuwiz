@@ -72,7 +72,7 @@ mod backup_ownership;
 #[path = "database/backup_ownership_tests.rs"]
 mod backup_ownership_tests;
 mod bounded_import;
-mod collections;
+pub(crate) mod collections;
 #[cfg(test)]
 #[path = "database/collections_tests.rs"]
 mod collections_tests;
@@ -130,6 +130,7 @@ pub use nested_scan::{NestedMountOutcome, NestedMountState};
 pub use new_folder::{list_new_folder_at, unlist_removed_folder_at};
 mod cue_revalidation;
 pub(crate) mod organisation_paths;
+pub(crate) mod quarantined_copies;
 pub use cue_revalidation::{CueDiscCatalogue, CueDiscRevalidation};
 mod amiga_adf_identity;
 #[cfg(test)]
@@ -143,6 +144,8 @@ mod chd_redump_tests;
 mod cue_bin_tests;
 mod dat_current;
 pub(crate) use dat_current::{FileStamp, file_stamp};
+pub(crate) mod name_candidates;
+pub use name_candidates::{CHOICES_DAMAGED, SavedNameCandidates};
 mod dat_relink;
 #[cfg(test)]
 pub(crate) use dat_relink::ListedEntry;
@@ -2750,6 +2753,9 @@ fn upgrade_library_database_with_migrations(
     {
         log::warn!("pre-upgrade backup {}: {reason}", backup_path.display());
     }
+    if let Err(reason) = name_candidates::back_up(path, &backup_path) {
+        log::warn!("pre-upgrade backup {}: {reason}", backup_path.display());
+    }
     if let Err(reason) = crate::confirmed_playback::back_up(path, &backup_path) {
         log::warn!("pre-upgrade backup {}: {reason}", backup_path.display());
     }
@@ -3026,6 +3032,9 @@ pub fn create_verified_library_backup_unless_stopped(
     if let Err(reason) =
         crate::media_set::player_confirmed::back_up_confirmations(path, &final_path)
     {
+        log::warn!("library backup {}: {reason}", final_path.display());
+    }
+    if let Err(reason) = name_candidates::back_up(path, &final_path) {
         log::warn!("library backup {}: {reason}", final_path.display());
     }
     if let Err(reason) = crate::confirmed_playback::back_up(path, &final_path) {

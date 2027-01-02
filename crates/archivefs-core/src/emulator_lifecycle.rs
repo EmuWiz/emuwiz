@@ -446,7 +446,7 @@ pub(crate) fn flatpak_emulator_id(app_id: &str) -> Option<&'static str> {
         "org.duckstation.DuckStation" => Some("DuckStation"),
         "net.rpcs3.RPCS3" => Some("RPCS3"),
         "info.cemu.Cemu" => Some("Cemu"),
-        "io.github.ryubing.Ryujinx" => Some("Ryujinx"),
+        "io.github.ryubing.Ryujinx" | "app.ryujinx.Ryujinx" => Some("Ryujinx"),
         "com.xenia_project.Xenia" => Some("Xenia"),
         "org.azahar_emu.Azahar" => Some("Azahar"),
         "io.mgba.mGBA" => Some("mGBA"),

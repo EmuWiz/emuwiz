@@ -46,6 +46,7 @@ mod doctor_storage;
 mod documents;
 mod dreamcast_ipbin;
 mod duplicate_undo;
+mod folder_names_look;
 pub(crate) use duplicate_undo::undo_quarantine_journal;
 mod duplicates_bulk;
 mod duplicates_known;
@@ -87,6 +88,7 @@ mod hex_workshop_large;
 mod history_discovery_import;
 mod history_duckstation;
 mod history_emulator_versions;
+mod history_follow;
 mod history_link_repair;
 mod history_newest;
 mod history_removed_catalogues;
@@ -149,6 +151,7 @@ mod museum_copies;
 mod museum_explore;
 mod museum_library;
 mod museum_own;
+mod museum_research;
 mod museum_starts;
 mod page_reads;
 mod playlist_repair_card;
@@ -216,6 +219,7 @@ mod profile_settings_preview;
 mod ps1_pbp_export;
 mod psp_iso_analyser;
 mod quarantine_confirm;
+mod quarantine_earlier;
 mod quarantine_outcome;
 mod quarantine_page;
 mod r2_rename;
@@ -411,10 +415,14 @@ fn finish_waiting_follows_when_possible() {
             std::thread::sleep(Duration::from_millis(500));
         }
         let mut starting = true;
+        let mut handed_over = false;
         loop {
             if let Ok(journal) =
                 archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
             {
+                if !handed_over {
+                    handed_over = duplicate_undo::finish_handovers(&journal);
+                }
                 // Games left trading names by a program that stopped.
                 for settled in
                     archivefs_core::dat::rom_organisation::swap_groups::settle_unfinished(&journal)
@@ -895,6 +903,8 @@ pub(super) struct App {
     canonical_organisation: crate::rom_organisation_page::RomOrganisationPageState,
     canonical_organisation_job: Option<CanonicalOrganisationJob>,
     history_view: history_view::HistoryViewState,
+    /// What followed each rename, read away from the window.
+    history_follow: history_follow::HistoryFollow,
     /// Background Undo checks by job, for clearing "Checking…" on failure.
     undo_checks: std::collections::BTreeMap<u64, String>,
     discovery_import_history: history_discovery_import::State,
@@ -1156,6 +1166,7 @@ impl App {
                 crate::rom_organisation_page::RomOrganisationPageState::load_deferred(),
             canonical_organisation_job: None,
             history_view: Default::default(),
+            history_follow: Default::default(),
             undo_checks: Default::default(),
             discovery_import_history: Default::default(),
             database_recovery: Default::default(),
@@ -1589,6 +1600,7 @@ impl App {
             || self.load_job.is_some()
             || self.catalogue_being_changed()
             || self.library_upgrade.running()
+            || self.library_repair.holds_automatic_changes()
             || self.library_repair.working()
         {
             return;
@@ -2683,6 +2695,7 @@ impl App {
             self.parked_museum_game = None;
             // Entered from another page: the selected game's exhibits open.
             self.cheats_centre.known.in_library.entered();
+            self.rosetta.museum.entered();
         }
         // A held "Close the game window?" belongs to the page just left.
         self.finder_leave = None;
@@ -4373,6 +4386,15 @@ impl App {
                                     self.quarantined_removed(id, *result);
                                     continue;
                                 }
+                                Payload::EarlierQuarantined(found) => {
+                                    self.earlier_quarantined_read(id, found);
+                                    continue;
+                                }
+                                Payload::QuarantinedPassedOn(done) => {
+                                    let (work, done) = *done;
+                                    self.quarantined_passed_on(id, &work, done, context);
+                                    continue;
+                                }
                                 Payload::DuplicateUndone(result) => {
                                     self.duplicate_undo_done(id, *result);
                                     self.put_back_next();
@@ -4524,11 +4546,15 @@ impl App {
                                     self.activity.settle(id, note, settled);
                                     self.finish_folder_systems(Ok(found));
                                 }
-                                Payload::FolderNamesLooked { note, packages } => {
+                                Payload::FolderNamesLooked {
+                                    note,
+                                    packages,
+                                    read_again,
+                                } => {
+                                    self.folder_names_reload |= read_again;
                                     if packages > 0 {
                                         self.packages_notice = Some(packages);
                                         self.review.history_choices.read_again();
-                                        self.folder_names_reload = true;
                                     }
                                     match note {
                                         Some(summary) => {
@@ -4540,9 +4566,6 @@ impl App {
                                                 activity::Settled::Done,
                                             );
                                             self.folder_systems.loaded = false;
-                                            // Shown at once: the library is read
-                                            // again quietly.
-                                            self.folder_names_reload = true;
                                         }
                                         None => {
                                             self.folder_names_running = false;
@@ -5170,6 +5193,7 @@ impl eframe::App for App {
             self.vmu_window.set_fallback_icon(&ctx, &key, &icon);
         }
         self.vmu_window.show(ui.ctx());
+        frame_watch::checkpoint("loop: mods, museum and VMU window");
         // Every frame, whatever page is open, so a session's end is always
         // read and its slot emptied.
         self.poll_finder_and_report();
@@ -5181,6 +5205,7 @@ impl eframe::App for App {
         self.waiting_settings.poll_start(ui.ctx());
         self.waiting_settings
             .poll(&mut self.notice, &mut self.activity);
+        frame_watch::checkpoint("loop: cheat finder, repair and settings");
         let mut reasons: Vec<&'static str> = Vec::new();
         let mut reload_artwork = false;
         if let Some(workflows) = &mut self.native_workflows {
@@ -5198,19 +5223,23 @@ impl eframe::App for App {
                 reload_artwork = workflows.take_artwork_reload();
             }
         }
+        frame_watch::checkpoint("loop: workflows");
         saves_states::poll_completed_sessions(self);
         // A finished one-game check saves new evidence even when its page is
         // no longer showing; reload so Game Details reads it.
         self.game_dat_check.poll();
         self.poll_get_catalogue(ui.ctx());
         self.poll_session_checks(ui.ctx());
+        frame_watch::checkpoint("loop: game checks");
         self.poll_rename_rule(ui.ctx());
         self.poll_rename_recheck();
         self.poll_romm_title();
         self.saved_recheck.poll();
+        frame_watch::checkpoint("loop: rename page");
         // On every page: "Resume" is pressed where no picture is shown.
         self.catch_up_refresh_if_found();
         self.poll_auto_identify(ui.ctx());
+        frame_watch::checkpoint("loop: catch-up and identification");
         self.note_quiet(ui.ctx());
         self.sync_organise_lockout();
         self.folder_check.poll();
@@ -5232,6 +5261,7 @@ impl eframe::App for App {
             self.folder_check.picked_files.clear();
             self.folder_check.picked_folders.clear();
         }
+        frame_watch::checkpoint("loop: folder check and organising");
         self.hasheous_check.poll();
         if self.load_job.is_none() && self.game_dat_check.take_saved() {
             reasons.push("one-game catalogue check saved");
@@ -5252,6 +5282,10 @@ impl eframe::App for App {
             self.send(0, Command::LoadRepairHistory);
             reasons.push("an interrupted swap of names was settled");
             self.swap_reload = 1;
+        }
+        if duplicate_undo::take_handed_over() {
+            self.collections.library_changed(&self.library);
+            self.tools.save_continuity.reload(ui.ctx());
         }
         if self.load_job.is_none() && std::mem::take(&mut self.game_rename.reload_pending) {
             reasons.push("games renamed");
@@ -5285,6 +5319,7 @@ impl eframe::App for App {
         ) {
             self.quiet_reload = true;
             self.new_arrivals.folders_changed();
+            self.auto_identify.storage_came_back();
             reasons.push("storage came back");
         }
         if self.poll_new_arrivals(ui.ctx(), reviewing) {
@@ -5294,6 +5329,7 @@ impl eframe::App for App {
         if optical_patch_apply::take_reload_request(ui.ctx()) {
             reasons.push("disc patch applied");
         }
+        frame_watch::checkpoint("loop: library changes");
         // Why the library is read again (r4 could not tell; a log line only).
         if !reasons.is_empty() {
             log::info!("gui_v2 library: reload asked by {}", reasons.join(", "));
@@ -5338,6 +5374,7 @@ impl eframe::App for App {
         if reload_artwork {
             self.refresh_artwork_index();
         }
+        frame_watch::checkpoint("loop: library and artwork reload");
         frame_watch::timed("app poll", || self.poll(ui.ctx()));
         self.note_window_resize(ui.ctx());
         frame_watch::timed("pages and shell", || self.show_with_shortcuts(ui.ctx()));

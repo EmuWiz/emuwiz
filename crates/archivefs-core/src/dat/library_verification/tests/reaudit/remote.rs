@@ -598,11 +598,32 @@ fn identifying_many_games_lists_remote_ones_without_reading_them() {
         // Not unknown, not unreadable: there is simply no result for them.
         assert_eq!((out.unreadable, out.missing, out.skipped), (0, 0, 0));
         assert!(out.unknown.iter().all(|u| u.archive_id == 1));
-        let out =
-            check_candidates_with(&candidates, 0, 9, &[], &trusted, &cancel, true, &mut |_| {});
+        let with = |remote: bool, local_archives: bool| {
+            check_candidates_with(
+                &candidates,
+                0,
+                9,
+                &[],
+                &trusted,
+                &cancel,
+                remote,
+                local_archives,
+                &mut |_| {},
+            )
+        };
+        let out = with(true, false);
         assert!(out.remote.is_empty());
         assert_eq!(out.remote_read, [2, 3]);
         assert_eq!(out.unknown.len(), 3);
+        // The setting for local archive collections lets nothing else in.
+        assert_eq!(with(false, true).remote.len(), 2);
+        // In a collection whose archives are on this computer's own disk the
+        // games are read with the others, unless that is switched off.
+        w.as_local_archive();
+        let out = with(false, true);
+        assert!(out.remote.is_empty() && out.remote_read.is_empty());
+        assert_eq!(out.unknown.len(), 3);
+        assert_eq!(with(false, false).remote.len(), 2);
     });
 }
 

@@ -471,7 +471,8 @@ pub(super) fn gather() -> EnvironmentSnapshot {
 
 /// Core names (`puae` for `puae_libretro.so`) in the folders each RetroArch
 /// reads: the system or user RetroArch, and the Flatpak in its own sandbox.
-/// Names only; nothing is opened or run.
+/// Names only; nothing is run, and only blueMSX is opened, since some packages
+/// ship another emulator under its name.
 fn installed_retroarch_cores() -> archivefs_core::emulator_candidates::RetroArchCores {
     let mut native = vec![
         PathBuf::from("/usr/lib/x86_64-linux-gnu/libretro"),
@@ -482,10 +483,11 @@ fn installed_retroarch_cores() -> archivefs_core::emulator_candidates::RetroArch
         native.push(home.join(".config/retroarch/cores"));
         flatpak.push(home.join(".var/app/org.libretro.RetroArch/config/retroarch/cores"));
     }
-    archivefs_core::emulator_candidates::RetroArchCores {
-        native: core_names(native),
-        flatpak: core_names(flatpak),
-    }
+    let (mut native, flatpak) = (core_names(native), core_names(flatpak));
+    // The system RetroArch plays the turbo R with the Flatpak's core too.
+    let shown = archivefs_core::launch::msx_turbo_r::CORE_SHOWN;
+    native.extend(flatpak.get(shown).cloned());
+    archivefs_core::emulator_candidates::RetroArchCores { native, flatpak }
 }
 
 fn core_names(folders: Vec<PathBuf>) -> std::collections::BTreeSet<String> {
@@ -497,6 +499,10 @@ fn core_names(folders: Vec<PathBuf>) -> std::collections::BTreeSet<String> {
         for entry in entries.flatten().take(2048) {
             let name = entry.file_name().to_string_lossy().into_owned();
             if let Some(core) = name.strip_suffix("_libretro.so") {
+                use archivefs_core::launch::msx_turbo_r;
+                if core == msx_turbo_r::CORE_STEM && msx_turbo_r::core_has_turbo_r(&entry.path()) {
+                    cores.insert(msx_turbo_r::CORE_SHOWN.to_string());
+                }
                 cores.insert(core.to_string());
             }
         }
