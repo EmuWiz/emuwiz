@@ -467,6 +467,11 @@ fn a_list_with_the_name_of_another_is_said_to_be_used() {
     // And a second one of the person's with that name.
     let mut twin = bench.registry.get(&id).unwrap().clone();
     twin.id = "twin".into();
+    let file = bench.folder.path().join("twin.dat");
+    fs::write(&file, &text).unwrap();
+    twin.path = file;
+    let (report, _) = validate_dat_source(&twin, DatLimits::default());
+    twin.set_health(report.to_health(&twin.path, DatSourceKind::File));
     bench.registry.add(twin).unwrap();
 
     let inputs = CatalogueInventoryInputs {
