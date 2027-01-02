@@ -4908,8 +4908,7 @@ mod first_matching {
             c.write();
         }
 
-        /// (ready to check, checked and not listed, checked and not settled)
-        fn ready_not_listed_unsettled(c: &C64Library) -> (usize, usize, usize) {
+        fn counts_of(c: &C64Library) -> crate::dat::collection_counts::Buckets {
             c.f.sized();
             let registry = c.registry();
             let counts = crate::dat::collection_counts::collection_counts(
@@ -4918,6 +4917,12 @@ mod first_matching {
             )
             .unwrap();
             assert!(counts.is_consistent(), "{counts:?}");
+            counts.all
+        }
+
+        /// (ready to check, checked and not listed, checked and not settled)
+        fn ready_not_listed_unsettled(c: &C64Library) -> (usize, usize, usize) {
+            let counts = counts_of(c);
             (
                 counts.ready_to_check,
                 counts.checked_no_match,
@@ -4925,9 +4930,11 @@ mod first_matching {
             )
         }
 
-        /// A "not found" game shows as ready while a list added since has
-        /// not been asked, and as not found again once it has answered. So does
-        /// the disk image that the first list could not settle.
+        /// A "not found" game is checked again while a list added since has
+        /// not been asked, counted as checked before and not as awaiting its
+        /// first check, and is not found again once that list has answered. So
+        /// is the disk image that the first list could not settle. None of the
+        /// four is lost, and all four are offered a check.
         #[test]
         fn a_not_found_game_counts_as_ready_while_another_list_waits() {
             let mut c = c64_checked_against_one_list();
@@ -4940,13 +4947,68 @@ mod first_matching {
                 "Arcade",
                 ("Arcade Only", tape("Arcade Only")),
             );
+            let counts = counts_of(&c);
+            let again = counts.needs_checking_again;
             assert_eq!(
-                ready_not_listed_unsettled(&c),
-                (ready + not_listed + unsettled, 0, 0),
+                (
+                    counts.ready_to_check + again,
+                    counts.checked_no_match,
+                    counts.checked_unsettled
+                ),
+                (4, 0, 0),
                 "before: {before:?}"
             );
-            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            assert_eq!(ready + not_listed + unsettled, 4);
+            assert!(again >= not_listed, "{counts:?}");
+            let plan = c.plan();
+            let offered = plan.plan.groups.iter().flat_map(|group| &group.items);
+            let offered: BTreeSet<i64> = offered.map(|item| item.archive_id).collect();
+            assert_eq!(offered.len(), 4);
+            c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
             assert_eq!(ready_not_listed_unsettled(&c), before);
+            assert_eq!(counts_of(&c).needs_checking_again, 0);
+        }
+
+        /// A list gets a newer revision: its verified games stay verified by
+        /// the one before, and neither the count nor the rename list says of
+        /// them "checked before, to be checked again".
+        #[test]
+        fn a_game_verified_by_an_older_revision_is_never_called_checked_before() {
+            use crate::dat::rom_organisation::name_sources as names;
+            let mut c = c64_checked_against_one_list();
+            let verified = counts_of(&c).verified;
+            assert!(verified >= 1);
+            c.dats[0].2.push(("Newly Listed".into(), tape("Newly")));
+            c.write();
+            let counts = counts_of(&c);
+            assert_eq!(
+                (counts.verified, counts.verified_by_older),
+                (verified, verified),
+                "{counts:?}"
+            );
+            let registry = c.registry();
+            let configured = crate::dat::configured_catalogues::configured_catalogues(inputs_for(
+                &registry, &c.f,
+            ));
+            let reason = names::preview_by_rule(
+                &Database::open_or_create(&c.f.db).unwrap(),
+                &[names::RuleGame {
+                    path: c.f.root.join("only.tap"),
+                    title: "title".into(),
+                    platform: C64.into(),
+                }],
+                &names::NameSource::Catalogue,
+                &Default::default(),
+                &configured,
+                1,
+                &Default::default(),
+                false,
+            )
+            .remove(0)
+            .preview
+            .unwrap_err();
+            assert!(names::is_verified_by_older(&reason), "{reason}");
+            assert!(!names::is_checked_before(&reason), "{reason}");
         }
 
         /// The common set-up: one catalogue first, a second added later. The

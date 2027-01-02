@@ -376,6 +376,35 @@ mod tests {
         state
     }
 
+    /// A check that was stopped, or could not be saved, leaves a game that an
+    /// older revision verified as it was: no line counts it as checked before.
+    #[test]
+    fn a_game_verified_by_an_older_revision_is_in_no_line_after_a_check_without_an_answer() {
+        use archivefs_core::dat::rom_organisation::name_sources::{
+            CHECKED_BEFORE, NAME_UNCHANGED, VERIFIED_BY_OLDER,
+        };
+        let mut state = RuleState::default();
+        for (path, why) in [
+            (
+                "/g/other-name.nes",
+                format!("{VERIFIED_BY_OLDER}, checked."),
+            ),
+            ("/g/named.nes", NAME_UNCHANGED.to_owned()),
+            ("/g/not-verified.nes", format!("{CHECKED_BEFORE}: why.")),
+        ] {
+            let mut row = row(path);
+            row.preview = Err(why);
+            state.rows.push(row);
+            state.platforms.insert(path.into(), NES.into());
+            let outdated = GameOutcome::Outdated("an earlier revision".into());
+            state.check_games.set_outcome(path.into(), outdated);
+        }
+        let lines = lines(&state);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].cause, Cause::CheckedBefore);
+        assert_eq!(lines[0].paths, [PathBuf::from("/g/not-verified.nes")]);
+    }
+
     /// A game that was checked and is in no list is counted apart from one
     /// still waiting for its check, in the line, the review list and the
     /// pills alike; neither is a decision for the person.

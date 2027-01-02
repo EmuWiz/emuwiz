@@ -24,7 +24,8 @@ use archivefs_core::dat::catalogue_support::{
 use archivefs_core::dat::game_check::{CatalogueSupply, CheckState, NextStep};
 use archivefs_core::dat::model::DatEcosystem;
 use archivefs_core::dat::rom_organisation::name_sources::{
-    CHECKED_NO_ANSWER, NO_VERIFIED_NAME, RuleRow, is_checked_before,
+    CHECKED_NO_ANSWER, NAME_UNCHANGED, NO_VERIFIED_NAME, RuleRow, is_checked_before,
+    is_verified_by_older,
 };
 use archivefs_core::identity_attention::ReferenceInventory;
 use eframe::egui;
@@ -128,7 +129,15 @@ pub(super) fn state_of(state: &RuleState, row: &RuleRow) -> Option<CheckState> {
     } else {
         CatalogueSupply::InstalledUnassigned
     };
+    let why = row.preview.as_ref().err();
     Some(match state.check_games.outcome_of(&row.source) {
+        // Verified by an older revision, also when it already has its name: a
+        // check that came to no answer takes nothing away.
+        Some(GameOutcome::Waiting(_) | GameOutcome::Outdated(_))
+            if why.is_some_and(|why| why == NAME_UNCHANGED || is_verified_by_older(why)) =>
+        {
+            CheckState::Verified
+        }
         // The one count's answer for the whole program. A check made here
         // since then did read the file, so its own answer goes first.
         None if state.out_of_reach.contains(&row.source) => CheckState::StorageUnavailable,
