@@ -180,9 +180,11 @@ impl DatSourcesPageState {
 
     /// The pack was read: use it, or say why not.
     pub(super) fn no_intro_pack_read(&mut self) {
-        if !std::mem::take(&mut self.no_intro_one_press) {
+        // What is in use now must be known first; the poll comes back for it.
+        if !self.no_intro_one_press || self.no_intro_check.is_some() {
             return;
         }
+        self.no_intro_one_press = false;
         if self.no_intro_action_error.is_some() {
             self.remember_found_pack();
             self.check_imported_lists();

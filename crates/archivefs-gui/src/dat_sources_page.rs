@@ -5155,6 +5155,10 @@ impl DatSourcesPageState {
         changed |= self.poll_marking_stale();
         changed |= self.poll_status_counts();
         changed |= self.poll_no_intro_check();
+        if self.no_intro_one_press && self.no_intro_check.is_none() && self.tosec_job.is_none() {
+            self.no_intro_pack_read();
+            changed = true;
+        }
         changed |= self.poll_health_checks();
         changed |= self.poll_update_all();
         changed |= self.poll_mame_replacement_job();

@@ -34,6 +34,8 @@ impl DatSourcesPageState {
             || self.pack_detect.is_some()
             || self.pack_reconcile.is_some()
             || self.catalogue_check.is_some()
+            || self.no_intro_check.is_some()
+            || self.no_intro_one_press
         {
             return;
         }
@@ -224,6 +226,7 @@ impl DatSourcesPageState {
         };
         if self.is_busy()
             || self.is_dirty()
+            || self.no_intro_one_press
             || self.pack_reconcile.is_some()
             || self.pack_detect.is_some()
             || self.pack_reconcile_seen != self.identity_enrichment_generation
