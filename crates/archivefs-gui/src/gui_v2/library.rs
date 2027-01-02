@@ -601,7 +601,9 @@ impl Game {
         if !self.titled_by_its_file() {
             return Some(&self.title);
         }
-        self.counted_title().map(|known| known.title.as_str())
+        self.counted_title()
+            .filter(|_| self.title_doubt.is_none())
+            .map(|known| known.title.as_str())
     }
 
     /// The title the game's own file gives from inside, while it counts: saved

@@ -22,6 +22,8 @@ pub struct ArcadeTitles {
     /// The list's name, for the words beside a title.
     pub list: String,
     by_set: HashMap<String, String>,
+    /// Each set the list calls a version of another, and that other.
+    original_of: std::collections::BTreeMap<String, String>,
 }
 
 impl ArcadeTitles {
@@ -35,10 +37,24 @@ impl ArcadeTitles {
                     .then(|| (game.name.clone(), title.to_owned()))
             })
             .collect();
+        let original_of = games
+            .iter()
+            .filter_map(|game| {
+                let original = game.clone_of.as_deref()?.trim();
+                (!original.is_empty() && original != game.name)
+                    .then(|| (game.name.clone(), original.to_owned()))
+            })
+            .collect();
         Self {
             list: list.to_owned(),
             by_set,
+            original_of,
         }
+    }
+
+    /// The list's own word on which sets are versions of which other.
+    pub fn original_of(&self) -> &std::collections::BTreeMap<String, String> {
+        &self.original_of
     }
 
     pub fn title_of(&self, set: &str) -> Option<&str> {

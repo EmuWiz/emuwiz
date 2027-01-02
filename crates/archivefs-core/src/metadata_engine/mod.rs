@@ -33,6 +33,7 @@
 //! - [`provider`] and [`providers`]: the provider interface and its clients.
 //! - [`engine`]: single-game and bulk scraping.
 
+pub mod arcade_versions;
 pub mod assets;
 pub mod beside_games;
 pub mod cache_index;

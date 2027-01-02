@@ -1,6 +1,7 @@
 //! Read-only discovery over existing providers. No title/filename matching.
 use super::library::Library;
 use archivefs_core::emulator_environment::es_de_title_match::{TitleIndex, TitleMatch};
+use archivefs_core::metadata_engine::arcade_versions::ArcadeVersions;
 mod engine;
 mod sparse;
 use archivefs_core::identity_source::{
@@ -353,6 +354,7 @@ pub(super) fn late_beside_games(
     let mut beside = archivefs_core::metadata_engine::beside_games::BesideGames::open()
         .stopped_by(stop.clone())
         .among((library.games.iter()).map(|game| game.archive.absolute_path.as_path()));
+    let versions = arcade_versions_now(library);
     let mut since = Instant::now();
     for (position, game) in library.games.iter().enumerate() {
         if position % PACE_EVERY == 0 {
@@ -380,9 +382,7 @@ pub(super) fn late_beside_games(
         }
         if !cover
             && !late.covers.contains_key(&id)
-            && let Some(title) = game.title_for_matching()
-            && let Some(picture) = beside
-                .for_title(&game.archive.absolute_path, title)
+            && let Some(picture) = beside_by_more_than_its_name(&mut beside, &versions, game)
                 .into_iter()
                 .find(|picture| picture.kind == AssetKind::CoverFront)
         {
@@ -400,6 +400,54 @@ pub(super) fn late_beside_games(
     }
     beside.remember_folders();
     late
+}
+
+/// Which arcade sets are versions of one game. The arcade list is read again
+/// only when the lists in use changed since this was kept.
+fn arcade_versions_now(library: &Library) -> ArcadeVersions {
+    use archivefs_core::dat::{arcade_titles, reaudit::ReauditCatalogues, rename_policy};
+    let kept = ArcadeVersions::kept();
+    let Some(sources) = library.edition_sources.as_ref() else {
+        return kept;
+    };
+    let systems: std::collections::BTreeSet<&str> = (library.games.iter())
+        .map(|game| game.platform.as_str())
+        .filter(|system| rename_policy::system_keeps_file_names(Some(system)))
+        .collect();
+    let lists = arcade_titles::lists_key(&sources.catalogues);
+    if systems.is_empty() || !kept.is_older_than(&lists) {
+        return kept;
+    }
+    let Ok(catalogues) = ReauditCatalogues::load_default() else {
+        return kept;
+    };
+    let by_system = systems.into_iter().map(|system| {
+        let list = arcade_titles::titles_for(system, &catalogues, &sources.catalogues);
+        (system.to_owned(), list.original_of().clone())
+    });
+    let made = ArcadeVersions::new(lists, by_system.collect());
+    made.keep();
+    made
+}
+
+/// Pictures beside a game that has none under its own name. An arcade game
+/// gets those of another version of it, by the arcade list's own word: there
+/// a title proves nothing, unrelated machines share it. Any other game gets
+/// those named with its known title.
+fn beside_by_more_than_its_name(
+    beside: &mut archivefs_core::metadata_engine::beside_games::BesideGames,
+    versions: &ArcadeVersions,
+    game: &super::library::Game,
+) -> Vec<archivefs_core::metadata_engine::beside_games::BesidePicture> {
+    let path = &game.archive.absolute_path;
+    if archivefs_core::dat::rename_policy::system_keeps_file_names(Some(&game.platform)) {
+        let set = path.file_stem().and_then(|stem| stem.to_str());
+        let others = set.map(|set| versions.others(&game.platform, set));
+        return beside.for_other_version(path, &others.unwrap_or_default());
+    }
+    (game.title_for_matching())
+        .map(|title| beside.for_title(path, title))
+        .unwrap_or_default()
 }
 
 /// Where a RomM on this computer usually keeps its pictures.
@@ -1697,6 +1745,7 @@ impl MediaIndex {
         // Last of all, and only for a game that still has no cover: a picture
         // named with its known title, see `titled`. So a title that came or
         // changed never takes away or replaces a cover.
+        let versions = ArcadeVersions::kept();
         for (position, game) in library.games.iter().enumerate() {
             if position % PACE_EVERY == 0 {
                 archivefs_core::dat::auto_identify::pace_for_a_person(&mut since, stop);
@@ -1708,14 +1757,24 @@ impl MediaIndex {
             if index.covers.contains_key(&id) {
                 continue;
             }
-            let Some(title) = game.title_for_matching() else {
+            let arcade =
+                archivefs_core::dat::rename_policy::system_keeps_file_names(Some(&game.platform));
+            // Never by title for an arcade game, see `beside_by_more_than_its_name`.
+            let Some(title) = (if arcade {
+                Some("")
+            } else {
+                game.title_for_matching()
+            }) else {
                 continue;
             };
             let found = cover_by_title(
                 title,
-                esde_titles.get(game.platform.as_str()),
-                || beside_games.for_title(&game.archive.absolute_path, title),
+                (esde_titles.get(game.platform.as_str())).filter(|_| !arcade),
+                || beside_by_more_than_its_name(&mut beside_games, &versions, game),
                 || {
+                    if arcade {
+                        return Vec::new();
+                    }
                     local_thumbnails.find(
                         game.made_for.unwrap_or(&game.platform),
                         std::slice::from_ref(&title.to_string()),
@@ -3013,6 +3072,37 @@ fn lend_then_fill<T: Clone>(
 #[cfg(test)]
 mod same_file_cover_tests {
     use super::*;
+
+    #[test]
+    fn an_arcade_game_never_gets_the_picture_of_a_machine_that_shares_its_title() {
+        use std::collections::BTreeMap;
+        let folder = tempfile::tempdir().unwrap();
+        let system = folder.path().join("arcade");
+        std::fs::create_dir_all(system.join("covers")).unwrap();
+        for file in ["m4madeup.zip", "covers/madeup.png"] {
+            std::fs::write(system.join(file), b"x").unwrap();
+        }
+        let mut archive = crate::gui_v2::tests::archive(1, "m4madeup", Some("Arcade"));
+        archive.absolute_path = system.join("m4madeup.zip");
+        let game = &mut crate::gui_v2::library::Game::from_archive(archive);
+        game.title = "Made Up (Another Maker) (set 1)".into();
+        let found = |game: &crate::gui_v2::library::Game, sets: &[(&str, &str)]| {
+            let sets = (sets.iter())
+                .map(|(set, original)| (set.to_string(), original.to_string()))
+                .collect();
+            let versions =
+                ArcadeVersions::new("one".into(), BTreeMap::from([("Arcade".into(), sets)]));
+            let mut beside =
+                archivefs_core::metadata_engine::beside_games::BesideGames::with_store(None);
+            beside_by_more_than_its_name(&mut beside, &versions, game).len()
+        };
+        assert_eq!(found(game, &[]), 0);
+        // The arcade list's own word is what joins two sets.
+        assert_eq!(found(game, &[("m4madeup", "madeup")]), 1);
+        // On any other system the title finds it.
+        game.platform = "Super Nintendo".into();
+        assert_eq!(found(game, &[]), 1);
+    }
 
     #[test]
     fn a_title_finds_a_cover_beside_first_then_in_the_thumbnails() {

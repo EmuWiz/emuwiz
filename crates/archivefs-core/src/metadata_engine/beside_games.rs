@@ -398,7 +398,7 @@ fn read_kept(
     folder: &Path,
     changed: (u64, u32),
     own: &[OwnRename],
-) -> Option<Vec<String>> {
+) -> Option<(Vec<String>, bool)> {
     let text = std::fs::read_to_string(kept_file(store, folder)).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     let same_folder = value.get("folder")?.as_str()? == folder.to_str()?;
@@ -428,12 +428,52 @@ fn read_kept(
             change
                 .came
                 .iter()
-                .filter(|name| is_picture_name(name))
+                .filter(|name| is_picture_name(name) && !says_no_picture(&folder.join(name)))
                 .cloned(),
         );
         at = change.after;
     }
-    (at == changed).then(|| names.into_iter().collect())
+    let looked = value.get("no_pictures_left_out").is_some();
+    (at == changed).then(|| (names.into_iter().collect(), looked))
+}
+
+/// Pictures that only say there is no picture, which scrapers save under the
+/// games' names: length and SHA-256.
+const NO_PICTURES: [(u64, &str); 1] = [(
+    15_041,
+    "9472fd768d7482054b692e1199ee9d176d677a66bd976a8930cb5f37aef5cec4",
+)];
+
+/// Whether the file is one of [`NO_PICTURES`]. Only a file of exactly that
+/// length is read.
+fn says_no_picture(file: &Path) -> bool {
+    use sha2::{Digest, Sha256};
+    let Ok(length) = std::fs::symlink_metadata(file).map(|data| data.len()) else {
+        return false;
+    };
+    NO_PICTURES.iter().any(|(size, sha256)| {
+        *size == length
+            && std::fs::read(file).is_ok_and(|bytes| {
+                let digest = Sha256::digest(&bytes);
+                digest
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+                    == *sha256
+            })
+    })
+}
+
+/// Takes the files that only say there is no picture out of `names`. False
+/// when told to stop before the end.
+fn leave_out_no_pictures(
+    folder: &Path,
+    names: &mut Vec<String>,
+    stop: Option<&AtomicBool>,
+) -> bool {
+    let stopped = || stop.is_some_and(|stop| stop.load(Ordering::Relaxed));
+    names.retain(|name| stopped() || !says_no_picture(&folder.join(name)));
+    !stopped()
 }
 
 fn keep(store: &Path, folder: &Path, changed: (u64, u32), names: &[String]) {
@@ -445,6 +485,7 @@ fn keep(store: &Path, folder: &Path, changed: (u64, u32), names: &[String]) {
         "seconds": changed.0,
         "nanos": changed.1,
         "names": names,
+        "no_pictures_left_out": true,
     });
     if std::fs::create_dir_all(store).is_ok()
         && let Ok(bytes) = serde_json::to_vec(&value)
@@ -683,12 +724,16 @@ impl BesideGames {
                 }
                 _ => None,
             };
-            let names = if let Some(names) = kept {
+            let names = if let Some((mut names, looked)) = kept {
                 self.reused += 1;
+                // A listing an older version kept: looked through once.
+                let looked_now = !looked
+                    && self.list_now
+                    && leave_out_no_pictures(&media, &mut names, self.stop.as_deref());
                 // Folded into the kept listing, so the record of renames can
                 // be emptied at the end of this pass.
                 if self.list_now
-                    && self.own.contains_key(&media)
+                    && (looked_now || looked && self.own.contains_key(&media))
                     && let (Some(store), Some(changed)) = (&self.store, changed)
                 {
                     keep(store, &media, changed, &names);
@@ -698,7 +743,9 @@ impl BesideGames {
                 self.waiting += 1;
                 continue;
             } else {
-                let (names, truncated) = list(&media, self.stop.as_deref());
+                let (mut names, truncated) = list(&media, self.stop.as_deref());
+                let truncated =
+                    !leave_out_no_pictures(&media, &mut names, self.stop.as_deref()) || truncated;
                 self.listed += 1;
                 self.truncated |= truncated;
                 // Kept only when the folder did not change while it was read.
@@ -800,6 +847,21 @@ impl BesideGames {
         found
     }
 
+    /// The pictures of another set of the same game, in the same folders as
+    /// [`Self::for_game`]: `others` are the sets to look for, best first.
+    pub fn for_other_version(&mut self, game: &Path, others: &[&str]) -> Vec<BesidePicture> {
+        for other in others {
+            let mut found = self.for_game(&game.with_file_name(format!("{other}.zip")));
+            if !found.is_empty() {
+                for picture in &mut found {
+                    picture.detail = format!("{}, of the version {other}", picture.detail);
+                }
+                return found;
+            }
+        }
+        Vec::new()
+    }
+
     /// The pictures named with the known `title` of the game at `game`, in the
     /// same folders as [`Self::for_game`]. For a game that has none there
     /// under its own name; a likely match, like those.
@@ -875,6 +937,56 @@ mod tests {
     fn touch(path: &Path) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, b"x").unwrap();
+    }
+
+    #[test]
+    fn another_version_of_an_arcade_game_lends_its_picture() {
+        let folder = tempfile::tempdir().unwrap();
+        let system = folder.path().join("arcade");
+        let game = system.join("madeupj.zip");
+        touch(&game);
+        touch(&system.join("covers/madeup.png"));
+        touch(&system.join("covers/madeupa.png"));
+        let mut beside = BesideGames::with_store(None);
+        assert!(beside.for_game(&game).is_empty());
+        let found = beside.for_other_version(&game, &["madeup", "madeupa"]);
+        assert!(found[0].path.ends_with("madeup.png"));
+        assert!(beside.for_other_version(&game, &["nothing"]).is_empty());
+    }
+
+    #[test]
+    fn a_picture_that_only_says_there_is_none_is_no_picture() {
+        let folder = tempfile::tempdir().unwrap();
+        let system = folder.path().join("arcade");
+        let names = ["one.png", "two.png"].map(str::to_owned);
+        for name in &names {
+            touch(&system.join("covers").join(name));
+        }
+        // Of another length or with other contents a file is a picture.
+        let same_length = vec![0u8; NO_PICTURES[0].0 as usize];
+        std::fs::write(system.join("covers/two.png"), same_length).unwrap();
+        let mut left = names.to_vec();
+        assert!(leave_out_no_pictures(
+            &system.join("covers"),
+            &mut left,
+            None
+        ));
+        assert_eq!(left, names);
+        // A listing kept by a version that did not look is looked through once.
+        let store = folder.path().join("store");
+        let covers = system.join("covers");
+        let changed = changed_at(&covers).unwrap();
+        let old = serde_json::json!({
+            "folder": covers.to_str().unwrap(),
+            "seconds": changed.0, "nanos": changed.1, "names": names,
+        });
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(kept_file(&store, &covers), old.to_string()).unwrap();
+        assert!(!read_kept(&store, &covers, changed, &[]).unwrap().1);
+        let mut beside = BesideGames::with_store(Some(store.clone()));
+        assert_eq!(beside.for_game(&system.join("one.zip")).len(), 1);
+        let (kept, looked) = read_kept(&store, &covers, changed, &[]).unwrap();
+        assert!(looked && kept == names);
     }
 
     #[test]
