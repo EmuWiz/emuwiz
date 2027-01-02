@@ -1123,7 +1123,7 @@ fn history_page_text(app: &mut super::super::App) -> String {
 fn history_shows_one_kind_when_it_is_chosen() {
     use crate::gui_v2::history_kinds::Kind;
     use crate::gui_v2::history_view::Family;
-    use crate::gui_v2::history_view::tests::tx;
+    let mut app = super::super::tests::fixture(&egui::Context::default());
     let mut app = super::super::App::new(None);
     app.repair_history_read = true;
     app.canonical_organisation_history = vec![tx(
