@@ -11,6 +11,7 @@ use archivefs_core::game_identity_view::GameIdentityView;
 use archivefs_core::identity_source::screenscraper::ScreenScraperCredentials;
 use archivefs_core::metadata_aggregation::{AssetKind, Provider};
 use archivefs_core::metadata_engine::{
+    EngineLock,
     catch_up::CatchUpSettings,
     engine::{KnownFacts, ProviderStep, ScrapeReport, ScrapeRequest, needs_another_look},
     evidence::{GameEvidence, evidence_from_view},
@@ -25,15 +26,16 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::{Mutex, mpsc};
+use std::time::Duration;
 
 fn evidence_of(archive: &PersistedArchive) -> Result<GameEvidence, String> {
     evidence_with(archive, &mut HashMap::new())
 }
 
 /// The catalogues already read, by the sources that were asked for.
-type Catalogues = HashMap<BTreeSet<String>, Rc<HashMap<String, ConfiguredCatalogue>>>;
+pub(super) type Catalogues = HashMap<BTreeSet<String>, Rc<HashMap<String, ConfiguredCatalogue>>>;
 
-fn evidence_with(
+pub(super) fn evidence_with(
     archive: &PersistedArchive,
     loaded: &mut Catalogues,
 ) -> Result<GameEvidence, String> {
@@ -144,6 +146,8 @@ fn fetch(asked: Asked) -> Result<(ScrapeReport, Vec<String>), String> {
     let root = engine_root()?;
     let mut evidence = evidence_of(&archive)?;
     evidence.send_unverified_name = by_file_name;
+    // The search for missing covers steps aside for a person.
+    let _wanted = EngineLock::wait_for_job(&root, Duration::from_secs(30));
     // The engine's one runner: consent, limits, keys and the one-run lock.
     let mut notes = Vec::new();
     let (report, mut lines) = with_engine(
@@ -233,6 +237,7 @@ pub(super) fn catch_up(games: Vec<(PersistedArchive, KnownFacts)>) -> Result<usi
     let _progress = Progress::start(due.len());
     // A few at a time: "Get artwork" is not locked out until all are done.
     for group in due.chunks(5) {
+        let _wanted = EngineLock::wait_for_job(&root, Duration::from_secs(60));
         with_engine(
             RunSettings {
                 engine_root: &root,
@@ -343,7 +348,7 @@ struct Pending {
 }
 
 /// One hour, then two, four and so on, never more than a day.
-fn back_off_seconds(failures: u32) -> u64 {
+pub(super) fn back_off_seconds(failures: u32) -> u64 {
     (3600 << failures.saturating_sub(1).min(5)).min(86_400)
 }
 
@@ -362,14 +367,14 @@ fn paused(limiter: &RequestLimiter, provider: Provider) -> bool {
 
 /// Watches for a refusal (401, 403) or a slow-down (429) that happens from
 /// now on. A pause that was already running is not a new one.
-struct Refusals<'a> {
+pub(super) struct Refusals<'a> {
     limiter: &'a RequestLimiter,
     started: u64,
     paused_before: Vec<Provider>,
 }
 
 impl<'a> Refusals<'a> {
-    fn watch(limiter: &'a RequestLimiter, started: u64) -> Self {
+    pub(super) fn watch(limiter: &'a RequestLimiter, started: u64) -> Self {
         Self {
             limiter,
             started,
@@ -377,7 +382,7 @@ impl<'a> Refusals<'a> {
         }
     }
 
-    fn any(&self) -> bool {
+    pub(super) fn any(&self) -> bool {
         ASKED.into_iter().any(|provider| {
             self.limiter
                 .status(provider)
@@ -425,7 +430,7 @@ fn has_something_held(record: &GameRecord) -> bool {
 
 /// Nothing was put off: no pause, no provider out of reach, no picture left
 /// for later.
-fn finished(report: &ScrapeReport) -> bool {
+pub(super) fn finished(report: &ScrapeReport) -> bool {
     !report.cancelled
         && report.deferred == 0
         && !report.steps.iter().any(|(_, step)| {

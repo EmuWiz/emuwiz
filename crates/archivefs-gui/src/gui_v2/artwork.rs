@@ -400,7 +400,12 @@ impl Artwork {
                         }
                     };
                     add_late(&index);
-                    if !index.left_for_later || request.stop.load(Ordering::Relaxed) {
+                    if request.stop.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    if !index.left_for_later {
+                        index.complete.store(true, Ordering::Release);
+                        context.request_repaint();
                         continue;
                     }
                     // Last, the folders on a network share or the like: the
@@ -426,6 +431,10 @@ impl Artwork {
                     }
                     context.request_repaint();
                     add_late(&full);
+                    if !request.stop.load(Ordering::Relaxed) {
+                        full.complete.store(true, Ordering::Release);
+                        context.request_repaint();
+                    }
                 }
             });
         }
@@ -520,6 +529,13 @@ impl Artwork {
             paused: false,
             health,
         }
+    }
+
+    /// Covers were added to the index in use: a game answered "no picture"
+    /// before is asked again.
+    pub(super) fn ask_missing_again(&mut self) {
+        self.pictures
+            .retain(|_, picture| !matches!(picture, Picture::Missing));
     }
 
     pub fn reload(&mut self, library: SharedLibrary) {

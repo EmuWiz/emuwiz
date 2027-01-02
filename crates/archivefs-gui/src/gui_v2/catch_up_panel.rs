@@ -67,7 +67,9 @@ impl State {
         }
         ui.label(
             "When a game becomes verified, EmuWiz looks again at the pictures it held \
-             back for it. Your own pictures and details are never replaced.",
+             back for it. Verified games with no cover are looked up with the providers you \
+             allow, slowly and a few at a time. Your own pictures and details are never \
+             replaced.",
         );
         let before = loaded.settings.clone();
         ui.checkbox(&mut loaded.settings.enabled, "Do this automatically");
@@ -89,6 +91,10 @@ impl State {
             loaded.left,
             now_unix(),
         ));
+        let covers = super::artwork_fill::line();
+        if loaded.settings.may_run() && !covers.is_empty() {
+            ui.label(covers);
+        }
         ui.add_space(4.0);
         ui.strong("Most requests in a day");
         ui.label("Counts all of today's requests. Only the automatic work stops at the limit.");

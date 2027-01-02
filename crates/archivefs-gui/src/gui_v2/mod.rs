@@ -10,6 +10,7 @@ mod archive_inspector;
 mod archive_unsupported;
 mod artwork;
 mod artwork_fallback;
+mod artwork_fill;
 mod ask_wizzy;
 mod ask_wizzy_state;
 mod auto_identify;
@@ -782,6 +783,7 @@ pub(super) struct App {
     artwork_built_from: Option<u64>,
     /// Set by the worker that looked at held matches again when it found something.
     catch_up_done: Arc<std::sync::atomic::AtomicBool>,
+    artwork_fill: artwork_fill::State,
     /// Wakes the window when that worker is done.
     catch_up_context: egui::Context,
     /// How many shelf cards Browse & Play draws, and the scope it was chosen for.
@@ -1069,6 +1071,7 @@ impl App {
             index_job: None,
             artwork_built_from: None,
             catch_up_done: Default::default(),
+            artwork_fill: Default::default(),
             browse_play: Default::default(),
             library_selection: Default::default(),
             rename_games: Default::default(),
@@ -5207,6 +5210,7 @@ impl eframe::App for App {
         self.saved_recheck.poll();
         // On every page: "Resume" is pressed where no picture is shown.
         self.catch_up_refresh_if_found();
+        self.poll_artwork_fill();
         self.poll_auto_identify(ui.ctx());
         self.note_quiet(ui.ctx());
         self.sync_organise_lockout();

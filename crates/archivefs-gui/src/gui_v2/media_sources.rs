@@ -205,6 +205,16 @@ pub(super) struct MediaIndex {
     /// A picture folder on a network share or the like was left out, so that
     /// the index did not wait for it. A build that takes everything follows.
     pub(super) left_for_later: bool,
+    /// Every picture folder, beside the games and on slow storage too, has
+    /// been looked through: a game without a cover now has none on hand.
+    pub(super) complete: AtomicBool,
+    /// Covers found since, a link for each batch.
+    found: std::sync::OnceLock<Box<FoundCovers>>,
+}
+
+struct FoundCovers {
+    covers: HashMap<i64, Source>,
+    next: std::sync::OnceLock<Box<FoundCovers>>,
 }
 
 /// Whether reading `path` means waiting for something other than this
@@ -216,6 +226,7 @@ fn waits_on(
     path: &Path,
 ) -> bool {
     use archivefs_core::dat::archive_mounts::StorageKind;
+    use archivefs_core::scan_links::BrokenLinkCause;
     let far = |path: &Path| {
         let kind = mounts.kind(path);
         kind != StorageKind::NotKnown && !kind.is_local()
@@ -244,7 +255,6 @@ fn waits_on(
 /// See [`MediaIndex::late`].
 #[derive(Default)]
 pub(super) struct Late {
-    use archivefs_core::scan_links::BrokenLinkCause;
     pub covers: HashMap<i64, Source>,
     pub screenshots: HashMap<i64, Vec<Source>>,
 }
@@ -588,13 +598,40 @@ impl MediaIndex {
             Kind::Cover => self
                 .covers
                 .get(&game)
-                .or_else(|| self.late.get()?.covers.get(&game)),
+                .or_else(|| self.late.get()?.covers.get(&game))
+                .or_else(|| self.found_cover(game)),
             Kind::Screenshot(index) => match self.screenshots.get(&game) {
                 Some(found) => found.get(index),
                 None => self.late.get()?.screenshots.get(&game)?.get(index),
             },
         }
     }
+    /// Adds covers to an index in use, without making it again.
+    pub(super) fn add_found_covers(&self, covers: HashMap<i64, PathBuf>) {
+        let mut end = &self.found;
+        while let Some(batch) = end.get() {
+            end = &batch.next;
+        }
+        let _ = end.set(Box::new(FoundCovers {
+            covers: covers
+                .into_iter()
+                .map(|(game, path)| (game, Source::Local(path)))
+                .collect(),
+            next: std::sync::OnceLock::new(),
+        }));
+    }
+
+    fn found_cover(&self, game: i64) -> Option<&Source> {
+        let mut batch = self.found.get();
+        while let Some(found) = batch {
+            if let Some(cover) = found.covers.get(&game) {
+                return Some(cover);
+            }
+            batch = found.next.get();
+        }
+        None
+    }
+
     pub fn discover(library: &Library) -> Self {
         Self::discover_everything_until(library, &AtomicBool::new(false))
     }
@@ -642,6 +679,8 @@ impl MediaIndex {
         // EmuWiz's own ES-DE export is relative to). A gamelist entry is only
         // ever matched by an exact platform + full-path key under one of them.
         let mounts = archivefs_core::dat::archive_mounts::ArchiveMounts::load();
+        let links = std::cell::RefCell::new(archivefs_core::scan_links::LinkResolver::live(None));
+        let waits = |path: &Path| waits_on(&mounts, &mut links.borrow_mut(), path);
         let left_for_later = std::cell::Cell::new(false);
         let take = |root: &Path| {
             let now = !(only_near
@@ -679,8 +718,6 @@ impl MediaIndex {
                 archivefs_core::emulator_environment::es_de_metadata::configured_rom_directory(
                     root,
                 ),
-        let links = std::cell::RefCell::new(archivefs_core::scan_links::LinkResolver::live(None));
-        let waits = |path: &Path| waits_on(&mounts, &mut links.borrow_mut(), path);
                 config
                     .as_ref()
                     .and_then(|config| config.master_rom_root.clone()),
