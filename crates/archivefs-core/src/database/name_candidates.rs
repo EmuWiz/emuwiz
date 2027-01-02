@@ -116,6 +116,19 @@ pub fn same_file(one: &str, other: &str) -> bool {
     }
 }
 
+/// Whether two file keys differ in nothing but the number the system gave
+/// the drive, which can change each time it is connected.
+fn same_but_for_the_drive(one: &str, other: &str) -> bool {
+    let without_drive = |key: &str| -> Option<String> {
+        let fields: Vec<&str> = key.split(':').collect();
+        let [size, written, _changed, _device, inode] = fields.as_slice() else {
+            return None;
+        };
+        Some(format!("{size}:{written}:{inode}"))
+    };
+    without_drive(one).is_some_and(|one| Some(one) == without_drive(other))
+}
+
 /// What was read of the file the names are for: its size and strongest
 /// checksum. The same for every name of one file; `None` when no checksum
 /// was kept.
@@ -138,7 +151,7 @@ fn content_of(candidates: &[NameCandidate]) -> Option<(Option<u64>, String)> {
 /// small file of its own beside it.
 pub fn name_decisions_path(library: &Path) -> PathBuf {
     let mut name = library.as_os_str().to_os_string();
-    name.push(".name-decisions");
+    name.push(BACKUP_SIDECAR_SUFFIX);
     PathBuf::from(name)
 }
 
@@ -252,6 +265,192 @@ fn carried_decision(
     Ok(None)
 }
 
+/// The saved row as it applies to the library's game of that number now, or
+/// `None` when it is about another game.
+///
+/// A row is about the game only while the file the library has under that
+/// number is the very file the names were noted for ([`same_file`]). So a
+/// game renamed since, by this version or an earlier one, keeps its names
+/// and decision (and is returned with the path it has now); a number given
+/// to another game, another file put at the old path, or a library restored
+/// from a backup never shows a decision made for something else. At the
+/// unchanged path a drive that only got another number from the system (after
+/// a restart, or in another port) changes nothing. While the file cannot be
+/// looked at (its drive is away) the row stands only at the unchanged path.
+fn about_the_game(
+    library: &Connection,
+    mut saved: SavedNameCandidates,
+) -> rusqlite::Result<Option<SavedNameCandidates>> {
+    let now: Option<Vec<u8>> = library
+        .query_row(
+            "SELECT absolute_path_cached FROM archives WHERE id = ?1",
+            params![saved.archive_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(now) = now.map(|bytes| PathBuf::from(OsString::from_vec(bytes))) else {
+        return Ok(None);
+    };
+    let same = match crate::dat::name_candidates::file_key(&now) {
+        Some(key) => {
+            same_file(&key, &saved.file)
+                || (now == saved.path && same_but_for_the_drive(&key, &saved.file))
+        }
+        None => now == saved.path,
+    };
+    if !same {
+        return Ok(None);
+    }
+    saved.path = now;
+    Ok(Some(saved))
+}
+
+/// What the file of names is called after the library, or the backup, it is
+/// beside.
+pub const BACKUP_SIDECAR_SUFFIX: &str = ".name-decisions";
+
+/// Copies the names and decisions of `library` beside its finished backup,
+/// for its owner only and never over anything. `false` when there are none.
+/// The backup is complete without them.
+pub(crate) fn back_up(library: &Path, backup: &Path) -> std::result::Result<bool, String> {
+    let failed = |error: &dyn std::fmt::Display| {
+        format!("your name decisions could not be copied beside the backup ({error})")
+    };
+    let Some(names) = for_reading(library).map_err(|error| failed(&error))? else {
+        return Ok(false);
+    };
+    let copy = name_decisions_path(backup);
+    let Some(copy_name) = copy.to_str() else {
+        return Err(failed(&"its folder has a name that is not plain text"));
+    };
+    let claimed = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&copy)
+        .map_err(|error| failed(&error))?;
+    // One consistent copy, also while another connection is writing.
+    names
+        .execute("VACUUM INTO ?1", params![copy_name])
+        .map_err(|error| error.to_string())
+        .and_then(|_| claimed.sync_all().map_err(|error| error.to_string()))
+        .map_err(|error| {
+            let _ = fs::remove_file(&copy);
+            failed(&error)
+        })?;
+    Ok(true)
+}
+
+/// What a restore made of the decisions kept with the backup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RestoredDecisions {
+    /// Put back with their game.
+    pub put_back: usize,
+    /// Left out: the restored library has no such game, or another file is
+    /// there now.
+    pub not_applied: usize,
+}
+
+impl RestoredDecisions {
+    /// For the person; empty when there is nothing to say.
+    pub fn sentence(self) -> String {
+        let games = |count: usize| if count == 1 { "game" } else { "games" };
+        let mut said = Vec::new();
+        if self.put_back > 0 {
+            said.push(format!(
+                "Your choice of name was put back for {} {}.",
+                self.put_back,
+                games(self.put_back)
+            ));
+        }
+        if self.not_applied > 0 {
+            said.push(format!(
+                "Your choice of name was not applied for {} {}, because the file it was made for is not there now.",
+                self.not_applied,
+                games(self.not_applied)
+            ));
+        }
+        said.join(" ")
+    }
+}
+
+/// After `backup` was put in place of `library`: puts back the names and
+/// decisions kept with it, each only when the library as it is now has that
+/// very file under that number. A row that is there and is about its game
+/// always wins, so a decision made or taken back since is not changed.
+pub(crate) fn restore(
+    library: &Path,
+    backup: &Path,
+) -> std::result::Result<RestoredDecisions, String> {
+    let read = || -> rusqlite::Result<Vec<SavedNameCandidates>> {
+        let Some(kept) = for_reading(backup)? else {
+            return Ok(Vec::new());
+        };
+        let mut statement = kept.prepare(&format!("SELECT {COLUMNS} FROM dat_name_candidates"))?;
+        statement
+            .query_map([], from_row)?
+            .filter_map(std::result::Result::transpose)
+            .collect()
+    };
+    let kept = read().map_err(|error| error.to_string())?;
+    let mut done = RestoredDecisions::default();
+    if kept.is_empty() {
+        return Ok(done);
+    }
+    let games = open_read_only_connection(library).map_err(|error| error.to_string())?;
+    let put = || -> rusqlite::Result<()> {
+        let mut names = for_writing(library)?;
+        let tx = names.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        for saved in kept {
+            let decided = usize::from(saved.decision.is_some());
+            let Some(saved) = about_the_game(&games, saved)? else {
+                done.not_applied += decided;
+                continue;
+            };
+            let there = tx
+                .query_row(
+                    &format!("SELECT {COLUMNS} FROM dat_name_candidates WHERE archive_id = ?1"),
+                    params![saved.archive_id],
+                    from_row,
+                )
+                .optional()?
+                .flatten();
+            if let Some(there) = there
+                && about_the_game(&games, there)?.is_some()
+            {
+                continue;
+            }
+            let (Ok(candidates), Ok(decision)) = (
+                serde_json::to_vec(&saved.candidates),
+                saved.decision.as_ref().map(serde_json::to_vec).transpose(),
+            ) else {
+                done.not_applied += decided;
+                continue;
+            };
+            tx.execute(
+                &format!(
+                    "INSERT OR REPLACE INTO dat_name_candidates ({COLUMNS}) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
+                ),
+                params![
+                    saved.archive_id,
+                    saved.path.as_os_str().as_bytes(),
+                    saved.file,
+                    candidates,
+                    saved.noted_at,
+                    decision,
+                    saved.decided_at
+                ],
+            )?;
+            done.put_back += decided;
+        }
+        tx.commit()
+    };
+    put().map_err(|error| error.to_string())?;
+    Ok(done)
+}
+
 impl Database {
     /// Whether the library has the game `archive_id` at `path` now.
     fn is_the_game_at(&self, archive_id: i64, path: &Path) -> rusqlite::Result<bool> {
@@ -263,41 +462,12 @@ impl Database {
         )
     }
 
-    /// The saved row as it applies to the library's game of that number
-    /// now, or `None` when it is about another game.
-    ///
-    /// A row is about the game only while the file the library has under
-    /// that number is the very file the names were noted for
-    /// ([`same_file`]). So a game renamed since, by this version or an
-    /// earlier one, keeps its names and decision (and is returned with the
-    /// path it has now); a number given to another game, another file put
-    /// at the old path, or a library restored from a backup never shows a
-    /// decision made for something else. While the file cannot be looked at
-    /// (its drive is away) the row stands only at the unchanged path.
+    /// [`about_the_game`] for this library.
     fn about_the_game_now(
         &self,
-        mut saved: SavedNameCandidates,
+        saved: SavedNameCandidates,
     ) -> rusqlite::Result<Option<SavedNameCandidates>> {
-        let now: Option<Vec<u8>> = self
-            .connection
-            .query_row(
-                "SELECT absolute_path_cached FROM archives WHERE id = ?1",
-                params![saved.archive_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(now) = now.map(|bytes| PathBuf::from(OsString::from_vec(bytes))) else {
-            return Ok(None);
-        };
-        let same = match crate::dat::name_candidates::file_key(&now) {
-            Some(key) => same_file(&key, &saved.file),
-            None => now == saved.path,
-        };
-        if !same {
-            return Ok(None);
-        }
-        saved.path = now;
-        Ok(Some(saved))
+        about_the_game(&self.connection, saved)
     }
 
     /// Saves the names found for each game (id, path, file, names). The
@@ -712,6 +882,109 @@ mod tests {
         assert_eq!(copy.standing_decision(), None);
         std::fs::rename(root.join("away"), root.join("two.zip")).unwrap();
         assert!(db.name_candidates(2).unwrap().unwrap().chosen().is_some());
+    }
+
+    /// A library backup takes the decisions along. After a restore each one
+    /// is put back with its very file only; what is there for its game wins.
+    #[test]
+    fn a_library_backup_takes_the_decisions_along_and_a_restore_applies_only_matching_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut db = library(
+            root,
+            &[
+                (1, "one.zip"),
+                (2, "two.zip"),
+                (3, "three.zip"),
+                (4, "four.zip"),
+            ],
+        );
+        for (id, name) in [
+            (1, "one.zip"),
+            (2, "two.zip"),
+            (3, "three.zip"),
+            (4, "four.zip"),
+        ] {
+            note(&mut db, root, id, name, &format!("a{id}"));
+        }
+        use_first(&mut db, 1);
+        use_first(&mut db, 2);
+        use_first(&mut db, 3);
+        let path = root.join("library.sqlite3");
+        let backup = create_verified_library_backup(&path, "test")
+            .unwrap()
+            .backup_path;
+        let copy = name_decisions_path(&backup);
+        assert!(copy.is_file());
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&copy).unwrap().permissions())
+                & 0o777,
+            0o600
+        );
+
+        // Since the backup: the file of names is lost, game 1 is decided
+        // otherwise, game 3's file is replaced by a different one.
+        fs::remove_file(name_decisions_path(&path)).unwrap();
+        note(&mut db, root, 1, "one.zip", "a1");
+        assert!(db.set_name_decision(1, OwnerChoice::KeepCurrent).unwrap());
+        fs::remove_file(root.join("three.zip")).unwrap();
+        fs::write(root.join("three.zip"), b"another game altogether").unwrap();
+
+        let done = restore(&path, &backup).unwrap();
+        assert_eq!(
+            done,
+            RestoredDecisions {
+                put_back: 1,
+                not_applied: 1
+            }
+        );
+        assert!(done.sentence().contains("not applied for 1 game,"));
+        let decision = |db: &Database, id| {
+            db.name_candidates(id)
+                .unwrap()
+                .and_then(|saved| saved.standing_decision().map(|one| one.choice.clone()))
+        };
+        assert_eq!(
+            decision(&db, 1),
+            Some(OwnerChoice::KeepCurrent),
+            "the later one"
+        );
+        assert!(matches!(decision(&db, 2), Some(OwnerChoice::Use(_))));
+        assert_eq!(db.name_candidates(3).unwrap(), None, "another file");
+        assert_eq!(decision(&db, 4), None);
+        assert!(
+            db.name_candidates(4).unwrap().is_some(),
+            "names, no decision"
+        );
+        // Once more changes nothing.
+        assert_eq!(restore(&path, &backup).unwrap().put_back, 0);
+    }
+
+    /// The system can give a drive another number each time. At the same
+    /// path the same file is still the same file; anywhere else it is not
+    /// taken for it on that evidence.
+    #[test]
+    fn a_drive_with_another_number_keeps_its_decisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut db = library(root, &[(1, "one.zip")]);
+        note(&mut db, root, 1, "one.zip", "aa");
+        use_first(&mut db, 1);
+        let key = crate::dat::name_candidates::file_key(&root.join("one.zip")).unwrap();
+        let mut fields: Vec<&str> = key.split(':').collect();
+        fields[3] = "99999";
+        let other_drive = fields.join(":");
+        for_writing(&root.join("library.sqlite3"))
+            .unwrap()
+            .execute(
+                "UPDATE dat_name_candidates SET file_key = ?1, \
+                 decision_json = CAST(replace(CAST(decision_json AS TEXT), ?2, ?1) AS BLOB)",
+                params![other_drive, key],
+            )
+            .unwrap();
+        assert!(db.name_candidates(1).unwrap().unwrap().chosen().is_some());
+        renamed_by_an_earlier_version(&mut db, root, 1, "one.zip", "moved.zip");
+        assert_eq!(db.name_candidates(1).unwrap(), None);
     }
 
     #[test]
