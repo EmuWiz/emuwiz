@@ -1999,12 +1999,14 @@ impl VerificationPreview {
                 } else {
                     MEMBERS_WITHOUT_RESULT.into()
                 }
-            } else if super::rvz_disc::is_rvz(path)
-                && super::chd_track_audit::known_unreadable(path)
-            {
-                super::rvz_disc::NOT_READ.into()
             } else if rvz_without_answer.contains(path) {
-                "Could not read content: the file could not be read now".into()
+                use super::chd_track_audit::{NoDisc, known_unreadable};
+                match known_unreadable(path) {
+                    Some(NoDisc::Unreadable) => super::rvz_disc::NOT_READ,
+                    Some(NoDisc::NotSupported) => super::rvz_disc::NOT_SUPPORTED,
+                    None => "Could not read content: the file could not be read now",
+                }
+                .into()
             } else {
                 NO_DEFINITIVE_RESULT.into()
             };

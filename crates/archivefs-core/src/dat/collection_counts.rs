@@ -775,6 +775,8 @@ pub fn plain_unsettled_reason(raw: &str) -> String {
     let raw = raw.trim();
     if raw.ends_with(super::rvz_disc::NOT_READ) {
         super::rvz_disc::NOT_READ_CAUSE.into()
+    } else if raw.ends_with(super::rvz_disc::NOT_SUPPORTED) {
+        super::rvz_disc::NOT_SUPPORTED_CAUSE.into()
     } else if raw.starts_with("No catalogue of the system could give a definitive result") {
         REASON_NOT_MATCHABLE.into()
     } else if raw.starts_with("Archive member evidence") {

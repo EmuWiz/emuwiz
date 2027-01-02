@@ -39,6 +39,14 @@ pub const NOT_READ: &str = "Could not be read: this .rvz file is damaged, cut sh
 /// The same, as the rest of a sentence.
 pub const NOT_READ_CAUSE: &str = "this .rvz file could not be read: it is damaged, cut short or does not hold a GameCube disc EmuWiz can read";
 
+/// The saved reason when nothing is wrong with the file, but EmuWiz does not
+/// read its kind. Never said to be damage.
+pub const NOT_SUPPORTED: &str = "Not compared: EmuWiz does not read this kind of .rvz file yet (a Wii disc, or packed by another method)";
+
+/// The same, as the rest of a sentence.
+pub const NOT_SUPPORTED_CAUSE: &str =
+    "EmuWiz does not read this kind of .rvz file yet (a Wii disc, or packed by another method)";
+
 /// A GameCube disc is never larger.
 const LARGEST_DISC: u64 = 1_459_978_240;
 /// Filler starts anew, and raw data is laid out, in blocks of this size.
@@ -84,6 +92,11 @@ pub fn lists_discs(games: &[DatGameEntry]) -> bool {
 pub enum RvzRefusal {
     /// Stopped; nothing about the file is concluded.
     Cancelled,
+    /// The storage failed during the read. It says nothing about the file,
+    /// which is read again later.
+    Storage(String),
+    /// A kind of `.rvz` this does not read, and which; no fault of the file.
+    NotSupported(&'static str),
     /// It could not be put together, and why (for the log and the tests).
     NotRead(String),
 }
@@ -92,8 +105,10 @@ fn bad<T>(why: impl Into<String>) -> Result<T, RvzRefusal> {
     Err(RvzRefusal::NotRead(why.into()))
 }
 
-fn io(what: &'static str) -> impl Fn(std::io::Error) -> RvzRefusal {
-    move |error| RvzRefusal::NotRead(format!("{what}: {}", error.kind()))
+/// A failed read or seek. Every read stays within the length the file
+/// was seen to have, so an early end is the storage's doing too.
+fn storage(what: &'static str) -> impl Fn(std::io::Error) -> RvzRefusal {
+    move |error| RvzRefusal::Storage(format!("{what}: {error}"))
 }
 
 fn be32(bytes: &[u8], at: usize) -> u32 {
@@ -153,10 +168,15 @@ fn each_piece(
     cancel: &AtomicBool,
     give: &mut dyn FnMut(&[u8]),
 ) -> Result<u64, RvzRefusal> {
-    let length = file.seek(SeekFrom::End(0)).map_err(io("its size"))?;
+    let length = file.seek(SeekFrom::End(0)).map_err(storage("its size"))?;
+    if length < (FILE_HEADER + DISC_HEADER) as u64 {
+        return bad("shorter than its own header");
+    }
     let mut header = [0_u8; FILE_HEADER + DISC_HEADER];
-    file.seek(SeekFrom::Start(0)).map_err(io("its start"))?;
-    file.read_exact(&mut header).map_err(io("its header"))?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(storage("its start"))?;
+    file.read_exact(&mut header)
+        .map_err(storage("its header"))?;
     let (head, disc) = header.split_at(FILE_HEADER);
     if head[..4] != *b"RVZ\x01" {
         return bad("not an RVZ file");
@@ -164,8 +184,17 @@ fn each_piece(
     if Sha1::digest(&head[..0x34])[..] != head[0x34..0x48] {
         return bad("its header is damaged");
     }
-    if be32(head, 0x0c) as usize != DISC_HEADER || Sha1::digest(disc)[..] != head[0x10..0x24] {
-        return bad("its disc header is damaged or of another version");
+    if be32(head, 0x0c) as usize != DISC_HEADER {
+        return Err(RvzRefusal::NotSupported("another version"));
+    }
+    if Sha1::digest(disc)[..] != head[0x10..0x24] {
+        return bad("its disc header is damaged");
+    }
+    // The kind first: a Wii disc has another size, and no fault.
+    match be32(disc, 0) {
+        1 => {}
+        2 => return Err(RvzRefusal::NotSupported("a Wii disc")),
+        _ => return bad("neither a GameCube nor a Wii disc"),
     }
     let size = be64(head, 0x24);
     if !(SECTOR..=LARGEST_DISC).contains(&size) {
@@ -174,15 +203,19 @@ fn each_piece(
     if be64(head, 0x2c) != length {
         return bad("the file is not as long as it says");
     }
-    if be32(disc, 0) != 1 || be32(disc, 0x90) != 0 {
-        return bad("not a GameCube disc");
+    if be32(disc, 0x90) != 0 {
+        return bad("a GameCube disc with Wii parts");
     }
     let zstd = match be32(disc, 4) {
         0 => false,
         5 => true,
-        _ => return bad("packed in a way EmuWiz does not read"),
+        2..=4 => return Err(RvzRefusal::NotSupported("bzip2, LZMA or LZMA2")),
+        _ => return bad("packed by a method that does not exist"),
     };
     let piece_size = u64::from(be32(disc, 0x0c));
+    if piece_size > LARGEST_PIECE && piece_size.is_multiple_of(LARGEST_PIECE) {
+        return Err(RvzRefusal::NotSupported("pieces larger than 2 MiB"));
+    }
     if !(SMALLEST_PIECE..=LARGEST_PIECE).contains(&piece_size) || !piece_size.is_power_of_two() {
         return bad("its pieces have a size that is not allowed");
     }
@@ -319,20 +352,21 @@ fn stored_part(
         return bad("a part lies outside the file");
     }
     let mut bytes = vec![0; stored as usize];
-    file.seek(SeekFrom::Start(at)).map_err(io("a part"))?;
-    file.read_exact(&mut bytes).map_err(io("a part"))?;
+    file.seek(SeekFrom::Start(at)).map_err(storage("a part"))?;
+    file.read_exact(&mut bytes).map_err(storage("a part"))?;
     Ok(bytes)
 }
 
-/// The contents of one Zstandard stream, of which at most `wanted` bytes are
-/// ever held (one more is read, to see that there is no more).
+/// The contents of one Zstandard stream: at most `wanted` bytes are taken (one
+/// more is read, to see that there is no more). The decoder itself keeps what
+/// the stream asks it to remember, which it limits to 128 MiB.
 fn unpacked(stored: &[u8], wanted: usize) -> Result<Vec<u8>, RvzRefusal> {
     let mut out = Vec::with_capacity(wanted + 1);
     ruzstd::decoding::StreamingDecoder::new(stored)
         .map_err(|error| RvzRefusal::NotRead(format!("a piece: {error}")))?
         .take(wanted as u64 + 1)
         .read_to_end(&mut out)
-        .map_err(io("a piece"))?;
+        .map_err(|error| RvzRefusal::NotRead(format!("a piece: {error}")))?;
     if out.len() > wanted {
         return bad("a piece holds more than it says");
     }

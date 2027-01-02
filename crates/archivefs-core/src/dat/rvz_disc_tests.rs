@@ -19,6 +19,7 @@ pub(crate) struct Lies {
     pub piece_size: Option<u32>,
     pub pieces: Option<u32>,
     pub kind: Option<u32>,
+    pub method: Option<u32>,
     pub packed: Option<u32>,
     pub stored: Option<u32>,
 }
@@ -129,7 +130,7 @@ pub(crate) fn rvz(pieces: &[Option<Vec<Part>>], lies: &Lies) -> Vec<u8> {
 
     let mut disc = [0; DISC_HEADER];
     put32(&mut disc, 0, lies.kind.unwrap_or(1));
-    put32(&mut disc, 4, 5);
+    put32(&mut disc, 4, lies.method.unwrap_or(5));
     put32(&mut disc, 0x0c, lies.piece_size.unwrap_or(PIECE as u32));
     disc[0x10..0x90].copy_from_slice(&first(0x100)[..DISC_START]);
     put32(&mut disc, 0x94, 48);
@@ -214,7 +215,7 @@ fn what_a_file_says_about_its_sizes_is_never_believed() {
         disc_size: Some(LARGEST_DISC),
         ..Lies::default()
     });
-    for piece_size in [0, 1, 0x4000, 0x2_0001, 0x40_0000, u32::MAX] {
+    for piece_size in [0, 1, 0x4000, 0x2_0001, u32::MAX] {
         let why = lie(Lies {
             piece_size: Some(piece_size),
             ..Lies::default()
@@ -237,11 +238,93 @@ fn what_a_file_says_about_its_sizes_is_never_believed() {
         ..Lies::default()
     });
     assert!(why.contains("outside the file"), "{why}");
-    let why = lie(Lies {
+}
+
+/// A kind EmuWiz does not read is a limit of EmuWiz, never damage.
+#[test]
+fn a_wii_disc_or_another_packing_is_not_supported_and_not_damaged() {
+    let file = |lies| read(&rvz(&disc(3), &lies));
+    let mut kinds = vec![file(Lies {
         kind: Some(2),
         ..Lies::default()
-    });
-    assert!(why.contains("not a GameCube disc"), "{why}");
+    })];
+    for method in 2..=4 {
+        kinds.push(file(Lies {
+            method: Some(method),
+            ..Lies::default()
+        }));
+    }
+    kinds.push(file(Lies {
+        piece_size: Some(0x40_0000),
+        ..Lies::default()
+    }));
+    for refused in kinds {
+        assert!(
+            matches!(refused, Err(RvzRefusal::NotSupported(_))),
+            "{:?}",
+            refused.map(|bytes| bytes.len())
+        );
+    }
+    assert!(!NOT_SUPPORTED.contains("damaged"));
+    let unknown = refused(
+        &disc(3),
+        Lies {
+            method: Some(9),
+            ..Lies::default()
+        },
+    );
+    assert!(unknown.contains("does not exist"), "{unknown}");
+}
+
+/// Storage that fails once, at any read, is never taken for damage.
+#[test]
+fn a_drive_that_fails_during_the_read_says_nothing_about_the_file() {
+    struct Failing<'a> {
+        file: Cursor<&'a [u8]>,
+        /// Reads that still work, and what the next one does.
+        works: usize,
+        ends: bool,
+    }
+    impl Read for Failing<'_> {
+        fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+            if self.works == 0 {
+                return match self.ends {
+                    true => Ok(0),
+                    false => Err(std::io::Error::from_raw_os_error(5)),
+                };
+            }
+            self.works -= 1;
+            // Half at a time, so that a failure falls within a piece too.
+            let half = into.len().div_ceil(2);
+            self.file.read(&mut into[..half])
+        }
+    }
+    impl Seek for Failing<'_> {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            self.file.seek(to)
+        }
+    }
+    let file = rvz(&disc(3), &Lies::default());
+    for ends in [false, true] {
+        let mut works = 0;
+        loop {
+            let mut failing = Failing {
+                file: Cursor::new(&file[..]),
+                works,
+                ends,
+            };
+            let found = each_piece(&mut failing, &AtomicBool::new(false), &mut |_| {});
+            if found.is_ok() {
+                break;
+            }
+            assert!(
+                matches!(found, Err(RvzRefusal::Storage(_))),
+                "after {works} reads: {found:?}"
+            );
+            works += 1;
+        }
+        assert!(works > 15, "failed within the pieces too: {works}");
+    }
 }
 
 /// The place the library reader trusts: a part's size inside the packed data.

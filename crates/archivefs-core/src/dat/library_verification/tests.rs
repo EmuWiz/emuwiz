@@ -3435,10 +3435,16 @@ fn a_gamecube_rvz_is_compared_by_the_disc_inside_it() {
             .execute(&TrustedRoots::none(), &AtomicBool::new(false), &|_| {})
             .unwrap()
     };
+    let wii = made_up::Lies {
+        kind: Some(2),
+        ..Default::default()
+    };
+    let wii = made_up::rvz(&made_up::disc(5), &wii);
+    f.add(5, "Wii inside.rvz", Some(&wii), Some("GameCube"));
     let totals = run();
     assert_eq!(
         (totals.verified, totals.no_match, totals.not_checked),
-        (1, 1, 1),
+        (1, 1, 2),
         "{totals:?}"
     );
     let why = |totals: &VerificationTotals, name: &str| {
@@ -3449,9 +3455,13 @@ fn a_gamecube_rvz_is_compared_by_the_disc_inside_it() {
         why(&totals, "Cut short.rvz").as_deref(),
         Some(rvz_disc::NOT_READ)
     );
-    assert!(crate::dat::reaudit::reason_is_definitive(
-        rvz_disc::NOT_READ
-    ));
+    assert_eq!(
+        why(&totals, "Wii inside.rvz").as_deref(),
+        Some(rvz_disc::NOT_SUPPORTED)
+    );
+    for reason in [rvz_disc::NOT_READ, rvz_disc::NOT_SUPPORTED] {
+        assert!(crate::dat::reaudit::reason_is_definitive(reason));
+    }
     assert_eq!(
         crate::dat::collection_counts::plain_unsettled_reason(&format!(
             "Not settled by Redump: {}",
