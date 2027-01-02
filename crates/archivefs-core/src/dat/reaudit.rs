@@ -5002,7 +5002,7 @@ fn run_locked(
                 && !passes_by_itself(reason)
                 // Never a second network read the person did not confirm.
                 && !set.iter().any(|item| item.remote)
-                && set.iter().all(|item| its_folder_is_there(&item.path))
+                && set.iter().any(|item| its_folder_is_there(&item.path))
             {
                 crate::phase_log::mark(&format!(
                     "{} {} games one by one now: {reason}",
