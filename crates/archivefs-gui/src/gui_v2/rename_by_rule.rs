@@ -4668,7 +4668,8 @@ mod tests {
         let (before, offered) = menus(&mut state);
         assert!(!offered);
         assert_eq!(before.len(), 2, "{before:?}");
-        let sources: Vec<PathBuf> = state.rows.iter().map(|row| row.source.clone()).collect();
+        let sources: Vec<std::path::PathBuf> =
+            state.rows.iter().map(|row| row.source.clone()).collect();
         for source in sources {
             state
                 .check_games
