@@ -794,19 +794,47 @@ fn log_end(report: &mut AutoPassReport, when: &str, began: &PassStart) {
 /// The `purpose` of the backup taken before the first automatic pass.
 pub const FIRST_RUN_BACKUP_PURPOSE: &str = "before-auto-identify";
 
-fn backup_record_path(database_path: &Path) -> std::path::PathBuf {
+/// What the record of that backup is called, beside the library.
+const FIRST_RUN_RECORD: &str = "auto-identify-backup";
+
+fn backup_record_path(database_path: &Path, record: &str, ending: &str) -> std::path::PathBuf {
     let mut name = database_path.as_os_str().to_os_string();
-    name.push(".auto-identify-backup.json");
+    name.push(format!(".{record}.{ending}"));
     std::path::PathBuf::from(name)
 }
 
 /// The recorded first-run backup, when its file is still there at its
 /// recorded size. `None` means a pass that would save takes one first.
 pub fn recorded_first_run_backup(database_path: &Path) -> Option<crate::VerifiedLibraryBackup> {
-    let text = std::fs::read(backup_record_path(database_path)).ok()?;
+    recorded_backup(database_path, FIRST_RUN_RECORD)
+}
+
+fn recorded_backup(database_path: &Path, record: &str) -> Option<crate::VerifiedLibraryBackup> {
+    let text = std::fs::read(backup_record_path(database_path, record, "json")).ok()?;
     let backup: crate::VerifiedLibraryBackup = serde_json::from_slice(&text).ok()?;
     let on_disk = std::fs::symlink_metadata(&backup.backup_path).ok()?;
     (on_disk.is_file() && on_disk.len() == backup.size_bytes).then_some(backup)
+}
+
+/// The same one backup for other work that saves by itself, recorded under
+/// its own name: taken once, however often that work is put off or begun
+/// again. The error says why there is none; nothing may be saved then.
+pub fn ensure_one_backup(
+    database_path: &Path,
+    record: &str,
+    make: &dyn Fn(&Path) -> crate::Result<crate::VerifiedLibraryBackup>,
+) -> Result<Option<crate::VerifiedLibraryBackup>, String> {
+    ensure_recorded_backup(database_path, record, make).map_err(|held| match held {
+        AutoPassHeld::Backup(why) => why,
+        _ => "another EmuWiz is making the library backup".to_string(),
+    })
+}
+
+fn ensure_first_run_backup(
+    database_path: &Path,
+    make: &dyn Fn(&Path) -> crate::Result<crate::VerifiedLibraryBackup>,
+) -> Result<Option<crate::VerifiedLibraryBackup>, AutoPassHeld> {
+    ensure_recorded_backup(database_path, FIRST_RUN_RECORD, make)
 }
 
 /// Makes sure one verified backup exists before anything is saved; takes it
@@ -820,16 +848,16 @@ pub fn recorded_first_run_backup(database_path: &Path) -> Option<crate::Verified
 /// record's file is claimed before the copy is made, so a record that cannot
 /// be written never leaves a new copy behind on every retry, and an exclusive
 /// lock stops two EmuWiz processes each taking one at the same time.
-fn ensure_first_run_backup(
+fn ensure_recorded_backup(
     database_path: &Path,
+    record: &str,
     make: &dyn Fn(&Path) -> crate::Result<crate::VerifiedLibraryBackup>,
 ) -> Result<Option<crate::VerifiedLibraryBackup>, AutoPassHeld> {
     use std::io::Write as _;
     use std::os::unix::fs::OpenOptionsExt as _;
     use std::os::unix::io::AsRawFd as _;
     let refuse = |why: String| AutoPassHeld::Backup(why);
-    let mut lock_path = database_path.as_os_str().to_os_string();
-    lock_path.push(".auto-identify-backup.lock");
+    let lock_path = backup_record_path(database_path, record, "lock");
     let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -837,17 +865,17 @@ fn ensure_first_run_backup(
         .truncate(false)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
-        .open(std::path::PathBuf::from(lock_path))
+        .open(lock_path)
         .map_err(|error| refuse(format!("could not open the backup lock: {error}")))?;
     // SAFETY: flock on a descriptor this function owns; released on close.
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
         // Another EmuWiz is taking (or checking) the backup right now.
         return Err(AutoPassHeld::Busy);
     }
-    if recorded_first_run_backup(database_path).is_some() {
+    if recorded_backup(database_path, record).is_some() {
         return Ok(None);
     }
-    let record = backup_record_path(database_path);
+    let record = backup_record_path(database_path, record, "json");
     let mut temporary = record.as_os_str().to_os_string();
     temporary.push(".new");
     let temporary = std::path::PathBuf::from(temporary);

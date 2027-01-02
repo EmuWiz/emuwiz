@@ -47,9 +47,9 @@ impl MarkedZip {
     /// It reads the file, so never with the database held.
     pub fn reads_well_now(&self) -> bool {
         self.is_unchanged()
-            && !matches!(
+            && matches!(
                 observe_zip_platform(&self.path),
-                MemberPlatformObservation::Incomplete(_)
+                MemberPlatformObservation::Complete(_) | MemberPlatformObservation::OverLimit(_)
             )
             && self.is_unchanged()
     }

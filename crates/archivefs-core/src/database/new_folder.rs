@@ -230,9 +230,19 @@ pub(super) fn save_row(
     }
     crate::revalidate_archive_within(archive, None)?;
     let row = database.upsert_archive(source.id, &source.path, archive)?;
-    database.set_inspection_retry_mark(row.archive_id, false)?;
+    // A ZIP's mark is decided by the look inside it, just below.
+    if archive.kind != crate::ArchiveKind::Zip {
+        database.set_inspection_retry_mark(row.archive_id, false)?;
+    }
     database.persist_scan_fingerprint(source.id, &source.path, archive)?;
-    assign_platform_for_scanned_archive(database, source, archive, row.archive_id, true)?;
+    assign_platform_for_scanned_archive(
+        database,
+        source,
+        archive,
+        row.archive_id,
+        true,
+        row.change != super::ArchiveChangeKind::Unchanged,
+    )?;
     if links && row.change == super::ArchiveChangeKind::Changed {
         // What was read from the file before no longer stands.
         database.persist_identity_report(row.archive_id, archive, None)?;

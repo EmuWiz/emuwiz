@@ -286,3 +286,30 @@ fn a_friendly_title_on_a_laserdisc_arcade_game_changes_nothing_a_launch_keys_off
     );
     assert_eq!(fs::read(&game).unwrap(), b"set bytes");
 }
+
+/// An Undo that cannot be remembered is not done: the titles stay, and it
+/// says so.
+#[test]
+fn an_undo_that_cannot_be_noted_puts_nothing_back() {
+    let mut f = fixture();
+    let receipts = f.temp.path().join("receipts");
+    let done = f
+        .database
+        .apply_title_changes(&receipts, &[f.request(0, "Changed")])
+        .unwrap();
+    let mut receipt = title_receipts(&receipts).remove(0);
+    assert_eq!(done.receipt_id.as_deref(), Some(receipt.id.as_str()));
+    // Its own file cannot be written again: a file stands where a folder is
+    // needed.
+    fs::write(receipts.join("blocked"), b"").unwrap();
+    let file = receipt_path(&receipts, &receipt.id);
+    receipt.id = "blocked/titles".into();
+    fs::write(&file, serde_json::to_string(&receipt).unwrap()).unwrap();
+    let why = f
+        .database
+        .undo_title_changes(&receipts, "blocked/titles")
+        .unwrap_err();
+    assert!(why.starts_with("Nothing was put back."), "{why}");
+    assert_eq!(f.title(0), "Changed");
+    assert_eq!(title_receipts(&receipts)[0].state, TitleState::Applied);
+}

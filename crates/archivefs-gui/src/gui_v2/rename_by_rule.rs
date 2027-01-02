@@ -798,6 +798,8 @@ pub(super) enum RowFilter {
     /// A game that is read in place (a collection archive, a 7z or RAR) with a
     /// new library title ready: the file keeps its name.
     Titles,
+    /// Also has a title on offer that EmuWiz does not use by itself.
+    TitlesToCheck,
     /// Already named as the rule would name them.
     Unchanged,
     /// The file name stays: a verified game whose catalogue names no files, a
@@ -2245,6 +2247,11 @@ impl RuleState {
     }
 
     /// The rows the two filters leave on show.
+    /// Whether the row is of the system chosen beside the list, if one is.
+    fn in_chosen_system(&self, row: &RuleRow) -> bool {
+        self.system.is_empty() || self.platform_of(&row.source) == self.system
+    }
+
     fn listed(&self) -> Vec<usize> {
         let name = format!("listed:{:?}:{}", self.filter, self.system);
         self.memoised(name, || self.listed_now())
@@ -2258,7 +2265,7 @@ impl RuleState {
             .iter()
             .enumerate()
             .filter(|(_, row)| {
-                (self.system.is_empty() || self.platform_of(&row.source) == self.system)
+                self.in_chosen_system(row)
                     && match self.filter {
                         RowFilter::All => true,
                         RowFilter::Catalogue => row.preview.is_ok() && from_catalogue(row),
@@ -2266,6 +2273,7 @@ impl RuleState {
                         RowFilter::Suggested => !row.candidates.is_empty(),
                         RowFilter::Guessed => self.suggestions.any(&row.source),
                         RowFilter::Titles => self.title_ready(row),
+                        RowFilter::TitlesToCheck => titles::open_offer(self, row).is_some(),
                         part => unchanged_rows
                             .as_ref()
                             .is_some_and(|index| part_of(self, row, index) == part),
@@ -2398,6 +2406,21 @@ impl App {
             .collect()
     }
 
+    fn rule_games_doubts(
+        &self,
+    ) -> (
+        std::collections::HashMap<std::path::PathBuf, &'static str>,
+        std::sync::Arc<archivefs_core::automatic_titles::TitleFacts>,
+    ) {
+        let doubts = (self.library.games.iter())
+            .filter_map(|game| {
+                let why = game.title_doubt?.words();
+                Some((game.archive.absolute_path.clone(), why))
+            })
+            .collect();
+        (doubts, std::sync::Arc::clone(&self.library.title_facts))
+    }
+
     fn rule_games_gone(&self) -> std::collections::HashSet<std::path::PathBuf> {
         split_gone(
             self.rule_game_ids()
@@ -2429,6 +2452,7 @@ impl App {
             self.rename_rule.gone = self.rule_games_gone();
             titles::set_scummvm(self.rule_games_scummvm());
             titles::set_detected(self.rule_games_detected());
+            titles::set_doubts(self.rule_games_doubts());
             self.rename_rule.titles.detected_unread = self.library.checks_pending();
             self.rename_rule.start_preview(games);
         }
@@ -2442,6 +2466,7 @@ impl App {
         if self.rename_rule.titles.detected_unread && !self.library.checks_pending() {
             self.rename_rule.titles.detected_unread = false;
             titles::set_detected(self.rule_games_detected());
+            titles::set_doubts(self.rule_games_doubts());
         }
         let finished = self.rename_rule.poll();
         self.note_games_out_of_reach();

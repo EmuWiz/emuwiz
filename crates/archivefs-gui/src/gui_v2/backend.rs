@@ -3532,6 +3532,10 @@ pub(super) fn library_add_the_rest(
     // Titles only, and the last thing added: the rest never waits for them.
     let known = known_titles(&database, sources, &gate, None);
     show_known_titles(library, known);
+    super::automatic_titles::judge(
+        library,
+        archivefs_core::automatic_titles::TitleFacts::beside(path),
+    );
     for enrichment in enrichments {
         if let Some(index) = library.by_id.get(&enrichment.archive_id).copied() {
             library.games[index].screenscraper = Some(enrichment);
