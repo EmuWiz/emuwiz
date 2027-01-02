@@ -728,10 +728,6 @@ pub struct FrozenCatalogue {
 }
 
 impl FrozenCatalogue {
-    pub(crate) fn sha256(&self) -> &str {
-        &self.sha256
-    }
-
     /// Reads `resolved`'s file once, refusing one that changed meanwhile.
     pub fn freeze(resolved: &ResolvedCatalogue) -> Result<Self, String> {
         let limits = DatLimits::default();
