@@ -17,7 +17,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use archivefs_core::automatic_titles::{
-    self as rules, InsideOffer, Sorted, TitleDoubt, TitleFacts, Untitled,
+    self as rules, InsideOffer, Listed, Sorted, TitleDoubt, TitleFacts, Untitled,
 };
 use archivefs_core::dat::arcade_titles::ArcadeTitles;
 use archivefs_core::dat::rename_policy::system_keeps_file_names;
@@ -114,14 +114,6 @@ fn untitled(game: &Game) -> Untitled {
     }
 }
 
-/// Its title, which is its file's name, is already one of its listed names.
-fn named_as_listed(game: &Game, names: &[String]) -> bool {
-    let stem = game.archive.absolute_path.file_stem();
-    names
-        .iter()
-        .any(|name| *name == game.title || stem.is_some_and(|stem| stem == name.as_str()))
-}
-
 /// The set a check found in this file, when it is not the one it is named for.
 fn another_set(game: &Game, set: &str) -> bool {
     game.verified_content
@@ -178,12 +170,24 @@ pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left>
         .collect();
     // What a check proved, by the whole contents of the file. An arcade set's
     // listed name is its file name, so its title comes from the list below.
-    let verified: Vec<(&Game, &[String])> = open
+    // A checksum saved without its date names a game the same way, unproved.
+    let listed: Vec<(&Game, Vec<String>, TitleOrigin)> = open
         .iter()
-        .filter(|game| game.dat_exact.is_some() && !game.dat_proof_invalidated)
         .filter(|game| !system_keeps_file_names(Some(&game.platform)))
-        .filter_map(|game| Some((*game, game.verified_content.as_ref()?.names.as_slice())))
-        .filter(|(game, names)| !names.is_empty() && !named_as_listed(game, names))
+        .filter_map(|game| {
+            if let Some((title, list)) = game.title_from_saved_checksum() {
+                let from = format!("a saved checksum in {list}");
+                let from = TitleOrigin::SuggestedCatalogue(from);
+                return Some((*game, vec![title.to_owned()], from));
+            }
+            let list = game.dat_exact.filter(|_| !game.dat_proof_invalidated)?;
+            let names = game.verified_content.as_ref()?.names.clone();
+            let from = format!(
+                "its verified match in {}",
+                list.unwrap_or("the lists in use")
+            );
+            Some((*game, names, TitleOrigin::VerifiedCatalogue(from)))
+        })
         .collect();
     let mut arcade: Vec<&Game> = open
         .iter()
@@ -201,11 +205,11 @@ pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left>
     {
         arcade.clear();
     }
-    if inside.is_empty() && verified.is_empty() && arcade.is_empty() {
+    if inside.is_empty() && listed.is_empty() && arcade.is_empty() {
         return Ok(Done::default());
     }
     let paths: HashSet<PathBuf> = (inside.iter().map(|(game, _)| *game))
-        .chain(verified.iter().map(|(game, _)| *game))
+        .chain(listed.iter().map(|(game, _, _)| *game))
         .chain(arcade.iter().copied())
         .map(|game| game.archive.absolute_path.clone())
         .collect();
@@ -227,19 +231,16 @@ pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left>
         let decided = decided.contains(&game.archive.absolute_path);
         sorted.take(untitled(game), offer, game.title_doubt, &facts, decided);
     }
-    for (game, names) in verified {
-        let title = rules::one_listed_title(names);
-        let doubt = title.is_none().then_some(TitleDoubt::Several);
-        // With several names there is still something to offer: the first.
-        let offer = title
-            .or(names.first().map(String::as_str))
-            .and_then(|title| clean_new_title(title).ok())
-            .map(|title| {
-                let list = game.dat_exact.flatten().unwrap_or("the lists in use");
-                let from = format!("its verified match in {list}");
-                (title, TitleOrigin::VerifiedCatalogue(from))
-            });
-        let decided = decided.contains(&game.archive.absolute_path);
+    for (game, names, from) in listed {
+        let path = &game.archive.absolute_path;
+        let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+        let (title, doubt) = match rules::listed_title(&stem, &names) {
+            Listed::Same => continue,
+            Listed::Set(title) => (title, None),
+            Listed::Review(title, doubt) => (title, Some(doubt)),
+        };
+        let offer = clean_new_title(title).ok().map(|title| (title, from));
+        let decided = decided.contains(path);
         sorted.take(untitled(game), offer, doubt, &facts, decided);
     }
     if !arcade.is_empty() {

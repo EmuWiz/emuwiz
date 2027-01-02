@@ -603,6 +603,14 @@ impl Game {
             .map(|known| known.title.as_str())
     }
 
+    /// The title a saved checksum finds in a list, while it counts, and the
+    /// list. No check has verified it.
+    pub(super) fn title_from_saved_checksum(&self) -> Option<(&str, &str)> {
+        self.counted_title()
+            .filter(|known| !known.stands_beside_no_match())
+            .map(|known| (known.title.as_str(), known.list.as_str()))
+    }
+
     pub(super) fn titled_by_its_file(&self) -> bool {
         let path = &self.archive.absolute_path;
         [path.file_stem(), path.file_name()]

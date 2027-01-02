@@ -319,7 +319,7 @@ fn nothing_is_set_while_a_record_of_earlier_changes_cannot_be_read() {
 #[test]
 fn a_verified_game_gets_the_title_its_list_gives() {
     let f = fixture(&[
-        "Stunt Racer (Europe).lha",
+        "Stunt Racer (EU).lha",
         "numbered.lha",
         "stnt.lha",
         "two names.lha",

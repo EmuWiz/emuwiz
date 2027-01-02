@@ -837,6 +837,19 @@ fn ensure_first_run_backup(
     ensure_recorded_backup(database_path, FIRST_RUN_RECORD, make)
 }
 
+/// An exclusive lock, given back when this goes. Closing the file alone does
+/// not give it back while a program being started still holds a copy of the
+/// descriptor: the next look would find the lock taken by nobody.
+struct BackupLock(std::fs::File);
+
+impl Drop for BackupLock {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd as _;
+        // SAFETY: flock on a descriptor this value owns.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 /// Makes sure one verified backup exists before anything is saved; takes it
 /// (and records it beside the library) only when none is recorded.
 ///
@@ -872,6 +885,7 @@ fn ensure_recorded_backup(
         // Another EmuWiz is taking (or checking) the backup right now.
         return Err(AutoPassHeld::Busy);
     }
+    let lock = BackupLock(lock);
     if recorded_backup(database_path, record).is_some() {
         return Ok(None);
     }
