@@ -293,17 +293,21 @@ fn a_probable_match_never_passes_on_a_verified_result() {
         (true, "verified_dat"),
     ] {
         let (_dir, mut db, mut pairs, _path) = moved_library();
+        if proven {
+            // Every game has been read, each with its own checksum: only then
+            // is the twin known to be the one copy.
+            for (n, pair) in pairs.iter().enumerate() {
+                db.connection
+                    .execute(
+                        "UPDATE archives SET archive_hash=?3 WHERE id IN (?1, ?2)",
+                        rusqlite::params![pair.old, pair.twin, (n + 1).to_string().repeat(64)],
+                    )
+                    .unwrap();
+            }
+            pairs[0].basis = Basis::SameChecksum;
+        }
         pairs.truncate(1);
         let pair = pairs[0];
-        if proven {
-            pairs[0].basis = Basis::SameChecksum;
-            db.connection
-                .execute(
-                    "UPDATE archives SET archive_hash=?3 WHERE id IN (?1, ?2)",
-                    rusqlite::params![pair.old, pair.twin, "a".repeat(64)],
-                )
-                .unwrap();
-        }
         db.connection
             .execute(
                 "INSERT INTO library_dat_identities \
