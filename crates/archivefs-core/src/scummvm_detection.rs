@@ -929,6 +929,9 @@ fn run_detector_with_messages(
     let mut command = Command::new(executable);
     command
         .args(args)
+        // It only reads folders: no window, so it also works where there is no
+        // display (a scheduled or remote scan).
+        .env("SDL_VIDEODRIVER", "dummy")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -1893,6 +1896,15 @@ mod tests {
         assert_eq!(inside, LAUNCH_DETECTION_TIMEOUT);
         assert!(LAUNCH_DETECTION_TIMEOUT > Duration::from_secs(16));
         assert_eq!(detection_timeout(), DETECTION_TIMEOUT);
+    }
+
+    #[test]
+    fn the_detector_is_started_without_a_display() {
+        let said = run_detector(
+            Path::new("/bin/sh"),
+            &["-c".into(), "printf %s \"$SDL_VIDEODRIVER\"".into()],
+        );
+        assert_eq!(said.unwrap(), b"dummy");
     }
 
     #[test]
