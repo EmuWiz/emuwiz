@@ -341,12 +341,7 @@ fn read_own_renames(store: &Path) -> HashMap<PathBuf, Vec<OwnRename>> {
 /// The kept names of `folder`, brought up to `changed` by EmuWiz's own
 /// renames. `None` unless the renames lead, without a gap, from the time the
 /// listing was made to the folder's time now: anything else changed it too.
-fn read_kept(
-    store: &Path,
-    folder: &Path,
-    changed: (u64, u32),
-    own: &[OwnRename],
-) -> Option<(Vec<String>, bool)> {
+fn read_kept(store: &Path, folder: &Path, changed: (u64, u32), own: &[OwnRename]) -> Option<Kept> {
     let text = std::fs::read_to_string(kept_file(store, folder)).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
     let same_folder = value.get("folder")?.as_str()? == folder.to_str()?;
@@ -362,6 +357,7 @@ fn read_kept(
         .iter()
         .filter_map(|name| name.as_str().map(str::to_owned))
         .collect();
+    let mut followed = false;
     for change in own {
         if at == changed {
             break;
@@ -380,9 +376,175 @@ fn read_kept(
                 .cloned(),
         );
         at = change.after;
+        followed = true;
     }
     let looked = value.get("no_pictures_left_out").is_some();
-    (at == changed).then(|| (names.into_iter().collect(), looked))
+    // After a rename the names no longer fit: looked for again.
+    let of_other_games = (value.get(OF_OTHER_GAMES).and_then(|kept| kept.as_array()))
+        .filter(|_| !followed)
+        .map(|kept| {
+            kept.iter()
+                .filter_map(|name| name.as_str().map(str::to_owned))
+                .collect()
+        });
+    (at == changed).then(|| Kept {
+        names: names.into_iter().collect(),
+        looked,
+        of_other_games,
+    })
+}
+
+/// What was kept of a picture folder.
+struct Kept {
+    names: Vec<String>,
+    /// Whether the files that only say there is no picture are left out.
+    looked: bool,
+    /// See [`pictures_of_other_games`]; `None` when that was not looked for.
+    of_other_games: Option<BTreeSet<String>>,
+}
+
+/// In a kept listing: the names found by [`pictures_of_other_games`].
+const OF_OTHER_GAMES: &str = "of_other_games";
+
+/// A picture that stands for this many games with nothing in common in their
+/// titles says nothing about any of them. Three is too few: a game can be
+/// known under three names.
+const UNRELATED_TITLES: usize = 4;
+
+/// Words that say nothing about which game a title is.
+const PLAIN_WORDS: &[&str] = &[
+    "the",
+    "an",
+    "of",
+    "and",
+    "in",
+    "to",
+    "for",
+    "at",
+    "on",
+    "vs",
+    "de",
+    "la",
+    "le",
+    "demo",
+    "disk",
+    "side",
+    "part",
+    "vol",
+    "volume",
+    "game",
+    "games",
+    "world",
+    "collection",
+    "edition",
+    "version",
+    "no",
+    "ii",
+    "iii",
+    "iv",
+    "vi",
+];
+
+/// The beginnings of the words in the title of the picture file `name`, and
+/// of the other titles its "(AKA ...)" gives. Empty for a short name such as
+/// an arcade set's, which is no title.
+fn title_beginnings(name: &str) -> BTreeSet<String> {
+    let stem = Path::new(name)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(name);
+    let written_out =
+        stem.contains(' ') || (stem.contains('_') && stem.chars().any(char::is_uppercase));
+    if !written_out {
+        return BTreeSet::new();
+    }
+    let mut title = stem.split(['(', '[']).next().unwrap_or("").to_owned();
+    for other in stem.split("(AKA ").skip(1) {
+        title.push(' ');
+        title.push_str(other.split(')').next().unwrap_or(""));
+    }
+    // "GameOfHarmony" is three words.
+    let mut spaced = String::with_capacity(title.len() + 8);
+    let mut small = false;
+    for letter in title.chars() {
+        if small && (letter.is_uppercase() || letter.is_ascii_digit()) {
+            spaced.push(' ');
+        }
+        small = letter.is_lowercase();
+        spaced.push(letter);
+    }
+    spaced
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| word.chars().count() > 1 && !PLAIN_WORDS.contains(word))
+        .map(|word| word.chars().take(4).collect())
+        .collect()
+}
+
+/// Whether the picture files `names` belong to [`UNRELATED_TITLES`] or more
+/// games. Titles are related when a word of one begins like a word of the
+/// other, also by way of a third title.
+fn titles_are_unrelated(names: &[&str]) -> bool {
+    let mut groups: Vec<BTreeSet<String>> = Vec::new();
+    for name in names {
+        let mut title = title_beginnings(name);
+        if title.is_empty() {
+            continue;
+        }
+        groups.retain(|group| {
+            let related = !group.is_disjoint(&title);
+            if related {
+                title.extend(group.iter().cloned());
+            }
+            !related
+        });
+        groups.push(title);
+    }
+    groups.len() >= UNRELATED_TITLES
+}
+
+/// The files of `names` that are one and the same picture under the titles of
+/// unrelated games, as scrapers leave behind when they guess. At most one of
+/// those games can be the right one, and nothing here says which. Only files
+/// of equal length with unrelated titles are read. `None` when told to stop.
+fn pictures_of_other_games(
+    folder: &Path,
+    names: &[String],
+    stop: Option<&AtomicBool>,
+) -> Option<BTreeSet<String>> {
+    use sha2::{Digest, Sha256};
+    let stopped = || stop.is_some_and(|stop| stop.load(Ordering::Relaxed));
+    let mut by_length: HashMap<u64, Vec<&str>> = HashMap::new();
+    for name in names {
+        if stopped() {
+            return None;
+        }
+        if let Ok(data) = std::fs::symlink_metadata(folder.join(name)) {
+            by_length.entry(data.len()).or_default().push(name);
+        }
+    }
+    let mut found = BTreeSet::new();
+    for alike in by_length.into_values() {
+        if alike.len() < UNRELATED_TITLES || !titles_are_unrelated(&alike) {
+            continue;
+        }
+        let mut by_content: HashMap<[u8; 32], Vec<&str>> = HashMap::new();
+        for name in alike {
+            if stopped() {
+                return None;
+            }
+            if let Ok(bytes) = std::fs::read(folder.join(name)) {
+                let digest: [u8; 32] = Sha256::digest(&bytes).into();
+                by_content.entry(digest).or_default().push(name);
+            }
+        }
+        for same in by_content.into_values() {
+            if titles_are_unrelated(&same) {
+                found.extend(same.into_iter().map(str::to_owned));
+            }
+        }
+    }
+    Some(found)
 }
 
 /// Pictures that only say there is no picture, which scrapers save under the
@@ -457,8 +619,7 @@ fn looked_through(store: &Path, folder: &Path) -> BTreeSet<String> {
     read().unwrap_or_default()
 }
 
-/// `looked`: the files that only say there is no picture are left out.
-fn keep(store: &Path, folder: &Path, changed: (u64, u32), names: &[String], looked: bool) {
+fn keep(store: &Path, folder: &Path, changed: (u64, u32), kept: &Kept) {
     let Some(folder_text) = folder.to_str() else {
         return;
     };
@@ -466,10 +627,13 @@ fn keep(store: &Path, folder: &Path, changed: (u64, u32), names: &[String], look
         "folder": folder_text,
         "seconds": changed.0,
         "nanos": changed.1,
-        "names": names,
+        "names": kept.names,
     });
-    if looked {
+    if kept.looked {
         value["no_pictures_left_out"] = true.into();
+    }
+    if let Some(names) = &kept.of_other_games {
+        value[OF_OTHER_GAMES] = serde_json::json!(names);
     }
     if std::fs::create_dir_all(store).is_ok()
         && let Ok(bytes) = serde_json::to_vec(&value)
@@ -711,41 +875,58 @@ impl BesideGames {
                 }
                 _ => None,
             };
-            let names = if let Some((mut names, looked)) = kept {
+            let kept = if let Some(mut kept) = kept {
                 self.reused += 1;
                 // A listing an older version kept: looked through once.
                 let looked_now = covers
-                    && !looked
+                    && !kept.looked
                     && self.list_now
                     && leave_out_no_pictures(
                         &media,
-                        &mut names,
+                        &mut kept.names,
                         &BTreeSet::new(),
                         self.stop.as_deref(),
                     );
+                let was_looked = kept.looked;
+                kept.looked |= looked_now;
+                let compared_now = covers && kept.of_other_games.is_none() && self.list_now;
+                if compared_now {
+                    kept.of_other_games =
+                        pictures_of_other_games(&media, &kept.names, self.stop.as_deref());
+                }
                 // Folded into the kept listing, so the record of renames can
                 // be emptied at the end of this pass.
                 if self.list_now
-                    && (looked_now || looked && self.own.contains_key(&media))
+                    && (looked_now
+                        || compared_now && kept.of_other_games.is_some()
+                        || was_looked && self.own.contains_key(&media))
                     && let (Some(store), Some(changed)) = (&self.store, changed)
                 {
-                    keep(store, &media, changed, &names, looked || looked_now);
+                    keep(store, &media, changed, &kept);
                 }
-                names
+                kept
             } else if !self.list_now {
                 self.waiting += 1;
                 continue;
             } else {
                 let (mut names, mut truncated) = list(&media, self.stop.as_deref());
+                let mut of_other_games = None;
                 if covers {
                     let pictures = (self.store.as_deref())
                         .map(|store| looked_through(store, &media))
                         .unwrap_or_default();
                     truncated |=
                         !leave_out_no_pictures(&media, &mut names, &pictures, self.stop.as_deref());
+                    of_other_games = pictures_of_other_games(&media, &names, self.stop.as_deref());
+                    truncated |= of_other_games.is_none();
                 }
                 self.listed += 1;
                 self.truncated |= truncated;
+                let kept = Kept {
+                    names,
+                    looked: covers,
+                    of_other_games,
+                };
                 // Kept only when the folder did not change while it was read.
                 if let (Some(store), Some(before)) = (&self.store, changed)
                     && !truncated
@@ -754,10 +935,20 @@ impl BesideGames {
                     && crate::identity_source::hashing::storage_shows_every_change(&media)
                     && changed_at(&media) == Some(before)
                 {
-                    keep(store, &media, before, &names, covers);
+                    keep(store, &media, before, &kept);
                 }
-                names
+                kept
             };
+            // A picture of some other game is not shown by itself. The file
+            // stays where it is.
+            let Kept {
+                mut names,
+                of_other_games,
+                ..
+            } = kept;
+            if let Some(others) = of_other_games {
+                names.retain(|name| !others.contains(name));
+            }
             let mut files = HashMap::with_capacity(names.len());
             for name in names {
                 if let Some(stem) = Path::new(&name).file_stem().and_then(|stem| stem.to_str()) {
@@ -908,11 +1099,11 @@ mod tests {
         });
         std::fs::create_dir_all(&store).unwrap();
         std::fs::write(kept_file(&store, &covers), old.to_string()).unwrap();
-        assert!(!read_kept(&store, &covers, changed, &[]).unwrap().1);
+        assert!(!read_kept(&store, &covers, changed, &[]).unwrap().looked);
         let mut beside = BesideGames::with_store(Some(store.clone()));
         assert_eq!(beside.for_game(&system.join("one.zip")).len(), 1);
-        let (kept, looked) = read_kept(&store, &covers, changed, &[]).unwrap();
-        assert!(looked && kept == names);
+        let kept = read_kept(&store, &covers, changed, &[]).unwrap();
+        assert!(kept.looked && kept.names == names);
         // Known for the next listing, also after the folder changed.
         assert_eq!(looked_through(&store, &covers), names.into_iter().collect());
     }
@@ -938,6 +1129,75 @@ mod tests {
         assert_eq!(cover("three.zip"), Some(system.join("covers/three.png")));
         // The files themselves are left alone.
         assert!(system.join("covers/two.png").is_file());
+    }
+
+    #[test]
+    fn one_picture_under_unrelated_titles_is_shown_for_none_of_them() {
+        let folder = tempfile::tempdir().unwrap();
+        let system = folder.path().join("nes");
+        let covers = system.join("covers");
+        let save = |name: &str, bytes: &[u8]| {
+            touch(&covers.join(name));
+            std::fs::write(covers.join(name), bytes).unwrap();
+        };
+        // One picture for four games; one of them also has a real picture.
+        for name in ["Diveman (Asia).png", "Five Kids.png", "Gardman (China).png"] {
+            save(name, b"same");
+        }
+        save("Wonder Rabbit.png", b"same");
+        touch(&system.join("media/covers/Wonder Rabbit.png"));
+        // As long, but another picture.
+        save("Monster Brother.png", b"mine");
+        // One game under three names, versions, and arcade sets.
+        for name in [
+            "Catrap (USA).png",
+            "Pitman (Japan).png",
+            "Cat Walk (World).png",
+        ] {
+            save(name, b"three");
+        }
+        for name in ["puckman.png", "pacman.png", "hangly.png", "piranha.png"] {
+            save(name, b"arcade");
+        }
+        for number in 1..6 {
+            save(&format!("Big Race {number} (Europe).png"), b"series");
+        }
+        let store = folder.path().join("store");
+        let check = |reused: bool| {
+            let mut beside = BesideGames::with_store(Some(store.clone()));
+            let mut cover = |game: &str| {
+                let found = beside.for_game(&system.join(format!("{game}.nes")));
+                found.first().map(|picture| picture.path.clone())
+            };
+            for game in ["Diveman (Asia)", "Five Kids", "Gardman (China)"] {
+                assert_eq!(cover(game), None, "{game}");
+            }
+            let real = system.join("media/covers/Wonder Rabbit.png");
+            assert_eq!(cover("Wonder Rabbit"), Some(real));
+            for game in [
+                "Monster Brother",
+                "Catrap (USA)",
+                "Pitman (Japan)",
+                "puckman",
+                "piranha",
+                "Big Race 3 (Europe)",
+            ] {
+                assert!(cover(game).is_some(), "{game}");
+            }
+            assert_eq!(beside.reused > 0, reused);
+        };
+        check(false);
+        // The same from the kept listing, and the files are left alone.
+        check(true);
+        assert!(covers.join("Five Kids.png").is_file());
+        // A listing that an older version kept is compared once.
+        let changed = changed_at(&covers).unwrap();
+        let mut kept = read_kept(&store, &covers, changed, &[]).unwrap();
+        assert_eq!(kept.of_other_games.take().unwrap().len(), 4);
+        keep(&store, &covers, changed, &kept);
+        check(true);
+        let kept = read_kept(&store, &covers, changed, &[]).unwrap();
+        assert_eq!(kept.of_other_games.unwrap().len(), 4);
     }
 
     #[test]
