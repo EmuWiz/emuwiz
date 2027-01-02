@@ -49,6 +49,16 @@ const COPIED_WHEN_TWIN_LACKS: [&str; 7] = [
     "platform_assignments",
     "dat_set_audit_results",
 ];
+/// Of those, what EmuWiz found in the old file's contents. Carried only when
+/// the move is proven: a game of the same name and size may be another dump,
+/// and must not show as verified on the word of the old one (owner,
+/// 2027-01-02). The rows stay in the receipt, so Undo restores them.
+const ABOUT_THE_CONTENTS: [&str; 4] = [
+    "library_dat_identities",
+    "library_dat_identity_history",
+    "verified_identity_facts",
+    "dat_set_audit_results",
+];
 /// Membership is a union: each collection the old record is in that the twin
 /// is not in is added.
 const UNION: &str = "game_collection_items";
@@ -766,6 +776,9 @@ impl Database {
                 }
                 for pair in chunk {
                     for table in COPIED_WHEN_TWIN_LACKS {
+                        if !pair.basis.is_proof() && ABOUT_THE_CONTENTS.contains(&table) {
+                            continue;
+                        }
                         for rowid in copy_rows(&tx, table, *pair, false, &mut has)? {
                             copied.push((table.to_string(), rowid));
                         }
