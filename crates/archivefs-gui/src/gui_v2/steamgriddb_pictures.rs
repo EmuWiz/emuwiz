@@ -65,6 +65,8 @@ enum Ask {
     Pictures(String, AssetKind),
     Keep(Target, AssetKind, Choice),
     Automatic(Target, AssetKind),
+    /// A cover on this computer, used where it is.
+    Here(Target, PathBuf),
 }
 
 enum Answer {
@@ -172,6 +174,23 @@ fn answer(places: &Places, ask: Ask) -> Answer {
                 let now = now_unix();
                 store.update(&key, |record| {
                     record.set_manual_asset(kind, &file, now);
+                    Ok(())
+                })?;
+                store.link_path(&target.path, &key)
+            });
+            match kept {
+                Ok(()) => Answer::Stored("Saved as your choice."),
+                Err(why) => Answer::Failed(why),
+            }
+        }
+        Ask::Here(target, picture) => {
+            let kept = record_key(&store, &target).and_then(|key| {
+                if !picture.is_file() {
+                    return Err("That picture is not there any more.".to_string());
+                }
+                let now = now_unix();
+                store.update(&key, |record| {
+                    record.set_manual_asset(AssetKind::CoverFront, &picture, now);
                     Ok(())
                 })?;
                 store.link_path(&target.path, &key)
@@ -452,6 +471,29 @@ impl State {
             .id_salt(("steamgriddb-choose", game.archive.id))
             .show(ui, |ui| {
                 changed |= self.fetch.show(ui, game, index, screenscraper);
+                match index.and_then(|index| index.cover_set_aside(game.archive.id)) {
+                    Some((picture, false)) => {
+                        ui.label(
+                            "The cover beside this game is not shown, because the same picture \
+                             is saved for several unrelated games.",
+                        );
+                        if ui
+                            .add_enabled(idle, egui::Button::new("Use it anyway"))
+                            .clicked()
+                        {
+                            ask = Some(Ask::Here(target(game), picture.to_path_buf()));
+                        }
+                    }
+                    Some((_, true)) => {
+                        if ui
+                            .add_enabled(idle, egui::Button::new("Stop using this cover"))
+                            .clicked()
+                        {
+                            ask = Some(Ask::Automatic(target(game), AssetKind::CoverFront));
+                        }
+                    }
+                    None => {}
+                }
                 ui.separator();
                 ui.label(
                     "Searches SteamGridDB for this game. Only the words in the box are sent. \
@@ -465,7 +507,7 @@ impl State {
                     }
                     if !idle {
                         ui.spinner();
-                        ui.label("Asking SteamGridDB…");
+                        ui.label("Working…");
                     }
                 });
                 if !self.games.is_empty() {
@@ -607,6 +649,38 @@ mod tests {
         let record = store.find(None, &target.path).unwrap().unwrap();
         assert!(!record.manual_assets.contains_key(&kind));
         assert!(file.is_file(), "the picture itself is kept");
+    }
+
+    #[test]
+    fn a_cover_beside_the_game_can_be_chosen_where_it_is_and_given_up_again() {
+        let root = tempfile::tempdir().unwrap();
+        let engine = root.path().join("engine");
+        std::fs::create_dir_all(&engine).unwrap();
+        let places = Places {
+            engine: engine.clone(),
+            config: root.path().join("config"),
+            // Nothing is asked of a provider, and no permission is needed.
+            transport: |_| Box::new(Fake),
+        };
+        let picture = root.path().join("covers/game.png");
+        let target = Target {
+            path: root.path().join("game.rom"),
+            sha1: None,
+        };
+        let choose = || answer(&places, Ask::Here(target.clone(), picture.clone()));
+        assert!(matches!(choose(), Answer::Failed(_)), "no such file");
+        std::fs::create_dir_all(picture.parent().unwrap()).unwrap();
+        std::fs::write(&picture, PNG).unwrap();
+        assert!(matches!(choose(), Answer::Stored(_)));
+        let kind = AssetKind::CoverFront;
+        let store = MetadataStore::new(&engine);
+        let record = store.find(None, &target.path).unwrap().unwrap();
+        assert_eq!(record.manual_assets[&kind].path, picture);
+        let given_up = answer(&places, Ask::Automatic(target.clone(), kind));
+        assert!(matches!(given_up, Answer::Stored(_)));
+        let record = store.find(None, &target.path).unwrap().unwrap();
+        assert!(!record.manual_assets.contains_key(&kind));
+        assert_eq!(std::fs::read(&picture).unwrap(), PNG);
     }
 
     #[test]

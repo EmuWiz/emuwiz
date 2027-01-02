@@ -276,11 +276,17 @@ pub(super) struct Late {
     pub screenshots: HashMap<i64, Vec<Source>>,
     /// Games without a cover whose own folders could not be looked into now.
     pub not_looked: HashSet<i64>,
+    /// Covers beside the games that are not shown by themselves, because the
+    /// same picture is there for games with unrelated titles.
+    pub set_aside: HashMap<i64, PathBuf>,
 }
 
 impl Late {
     pub fn is_empty(&self) -> bool {
-        self.covers.is_empty() && self.screenshots.is_empty() && self.not_looked.is_empty()
+        self.covers.is_empty()
+            && self.screenshots.is_empty()
+            && self.not_looked.is_empty()
+            && self.set_aside.is_empty()
     }
 
     /// Developer report: what the folders beside the games added to `index`.
@@ -373,6 +379,9 @@ pub(super) fn late_beside_games(
                 }
                 _ => {}
             }
+        }
+        if let Some(picture) = beside.set_aside.take() {
+            late.set_aside.insert(id, picture);
         }
         if !cover
             && !late.covers.contains_key(&id)
@@ -775,6 +784,17 @@ impl MediaIndex {
             },
         }
     }
+    /// The cover beside the game that is not shown by itself, and whether the
+    /// person chose it. `None` also when another cover is shown.
+    pub(super) fn cover_set_aside(&self, game: i64) -> Option<(&Path, bool)> {
+        let picture = self.late.get()?.set_aside.get(&game)?.as_path();
+        match self.source(game, Kind::Cover) {
+            None => Some((picture, false)),
+            Some(Source::Local(shown)) if shown == picture => Some((picture, true)),
+            Some(_) => None,
+        }
+    }
+
     /// The game's cover was matched by a file name or a title alone: likely,
     /// but nothing about the game itself was checked.
     pub(super) fn cover_by_name(&self, game: i64) -> bool {
@@ -3040,6 +3060,24 @@ mod same_file_cover_tests {
             paths,
             ["/shown/cover.png", "/beside/screenshot.png"].map(PathBuf::from)
         );
+    }
+
+    #[test]
+    fn a_cover_set_aside_is_offered_only_while_no_other_is_shown() {
+        let aside = PathBuf::from("/covers/aside.png");
+        let mut index = MediaIndex::default();
+        (index.covers).insert(2, Source::Local("/media/own.png".into()));
+        index.covers.insert(3, Source::Local(aside.clone()));
+        let mut late = Late::default();
+        for game in [1, 2, 3] {
+            late.set_aside.insert(game, aside.clone());
+        }
+        assert!(!late.is_empty());
+        assert!(index.late.set(late).is_ok());
+        assert_eq!(index.cover_set_aside(1), Some((aside.as_path(), false)));
+        assert_eq!(index.cover_set_aside(2), None);
+        assert_eq!(index.cover_set_aside(3), Some((aside.as_path(), true)));
+        assert_eq!(index.cover_set_aside(4), None);
     }
 
     #[test]

@@ -49,6 +49,8 @@ struct Listing {
     kind: AssetKind,
     label: String,
     files: HashMap<String, String>,
+    /// Left out of `files`: see [`pictures_of_other_games`].
+    of_other_games: HashMap<String, String>,
 }
 
 /// The pictures beside the games, listed folder by folder as they are asked for.
@@ -84,6 +86,9 @@ pub struct BesideGames {
     pub reused: usize,
     /// Whether a folder held more names than were read.
     pub truncated: bool,
+    /// The cover named after the game last asked about that was not offered,
+    /// because the same picture is there for games with unrelated titles.
+    pub set_aside: Option<PathBuf>,
 }
 
 fn stem_of(game: &Path) -> Option<&str> {
@@ -776,6 +781,7 @@ impl BesideGames {
             listed: 0,
             reused: 0,
             truncated: false,
+            set_aside: None,
         }
     }
 
@@ -948,16 +954,19 @@ impl BesideGames {
                 of_other_games,
                 ..
             } = kept;
-            if let Some(others) = of_other_games {
-                names.retain(|name| !others.contains(name));
-            }
-            let mut files = HashMap::with_capacity(names.len());
-            for name in names {
-                if let Some(stem) = Path::new(&name).file_stem().and_then(|stem| stem.to_str()) {
-                    // The first of "Game.jpg" and "Game.png" in name order.
-                    files.entry(stem.to_owned()).or_insert(name);
+            let others = of_other_games.unwrap_or_default();
+            names.retain(|name| !others.contains(name));
+            let by_stem = |names: Vec<String>| {
+                let mut files = HashMap::with_capacity(names.len());
+                for name in names {
+                    if let Some(stem) = Path::new(&name).file_stem().and_then(|stem| stem.to_str())
+                    {
+                        // The first of "Game.jpg" and "Game.png" in name order.
+                        files.entry(stem.to_owned()).or_insert(name);
+                    }
                 }
-            }
+                files
+            };
             let label = media
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -966,7 +975,8 @@ impl BesideGames {
                 folder: media,
                 kind,
                 label,
-                files,
+                files: by_stem(names),
+                of_other_games: by_stem(others.into_iter().collect()),
             });
         }
         out
@@ -1008,6 +1018,7 @@ impl BesideGames {
     /// folders beside it, and for a game in a folder of its own also in the
     /// system folder above, under the game's or its folder's name.
     pub fn for_game(&mut self, game: &Path) -> Vec<BesidePicture> {
+        self.set_aside = None;
         let (Some(parent), Some(stem)) = (game.parent(), stem_of(game)) else {
             return Vec::new();
         };
@@ -1039,7 +1050,13 @@ impl BesideGames {
 
     fn find_in(&mut self, system: &Path, stems: &[&str]) -> Vec<BesidePicture> {
         let mut found: Vec<BesidePicture> = Vec::new();
+        let mut set_aside = None;
         for listing in self.system(system) {
+            if set_aside.is_none() {
+                set_aside = (stems.iter())
+                    .find_map(|stem| listing.of_other_games.get(*stem))
+                    .map(|name| listing.folder.join(name));
+            }
             if found.iter().any(|picture| picture.kind == listing.kind) {
                 continue;
             }
@@ -1057,6 +1074,9 @@ impl BesideGames {
                     listing.label
                 ),
             });
+        }
+        if self.set_aside.is_none() {
+            self.set_aside = set_aside;
         }
         found
     }
@@ -1176,6 +1196,11 @@ mod tests {
             for game in ["Diveman (Asia)", "Five Kids", "Gardman (China)"] {
                 assert_eq!(cover(game), None, "{game}");
             }
+            let mut asked = BesideGames::with_store(Some(store.clone()));
+            asked.for_game(&system.join("Five Kids.nes"));
+            assert_eq!(asked.set_aside, Some(covers.join("Five Kids.png")));
+            asked.for_game(&system.join("Monster Brother.nes"));
+            assert_eq!(asked.set_aside, None);
             let real = system.join("media/covers/Wonder Rabbit.png");
             assert_eq!(cover("Wonder Rabbit"), Some(real));
             for game in [
