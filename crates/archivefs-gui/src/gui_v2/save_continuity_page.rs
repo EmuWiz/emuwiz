@@ -403,19 +403,24 @@ fn load_with(root: &Path, library: Option<&Path>) -> Loaded {
     let store = SnapshotStore::open_existing(root).ok();
     let held = held_snapshots(store.as_ref());
     let sessions = read_recorded_sessions(root, SESSIONS_COUNTED);
+    // A copy in quarantine is shown as the identical copy that stayed.
+    let stands_for = super::duplicate_undo::shown_with_the_copy_that_stayed(library);
+    let shown_as = |id: i64| archivefs_core::repair::quarantine_handover::shown_as(&stands_for, id);
     let shown = PlayHistory::at(root)
         .title_visibility()
         .games_shown(&sessions);
     let mut plays: HashMap<i64, Plays> = HashMap::new();
     for (record, _) in sessions.iter().zip(&shown).filter(|(_, shown)| **shown) {
-        if let Some(game) = record.game.library_id
+        if let Some(own) = record.game.library_id
             && !did_not_start(record)
         {
-            let game = plays.entry(game).or_default();
+            let game = plays.entry(shown_as(own)).or_default();
             // Newest first.
             game.last = game.last.max(played_at(record));
             game.count += 1;
-            if game.finished.is_none() && may_be_confirmed(record) {
+            // An answer is kept with the copy that was played, so it is not
+            // asked about one that is in quarantine now.
+            if shown_as(own) == own && game.finished.is_none() && may_be_confirmed(record) {
                 game.finished = Some(record.session_id.clone());
                 game.finished_with = Some(Setup::from(&record.launch));
             }
@@ -434,13 +439,17 @@ fn load_with(root: &Path, library: Option<&Path>) -> Loaded {
             .into_iter()
             .zip(shown)
             .take(SESSIONS_SHOWN)
-            .map(|(record, game_shown)| ShownSession {
-                game_shown,
-                recovery_available: recovery_available(&record, &held),
-                confirmed: record
-                    .confirmed_working_unix
-                    .map(|_| Setup::from(&record.launch).standing()),
-                record,
+            .map(|(mut record, game_shown)| {
+                let recovery_available = recovery_available(&record, &held);
+                record.game.library_id = record.game.library_id.map(shown_as);
+                ShownSession {
+                    game_shown,
+                    recovery_available,
+                    confirmed: record
+                        .confirmed_working_unix
+                        .map(|_| Setup::from(&record.launch).standing()),
+                    record,
+                }
             })
             .collect(),
         saves: store.as_ref().map(timelines).unwrap_or_default(),

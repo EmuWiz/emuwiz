@@ -72,7 +72,7 @@ mod backup_ownership;
 #[path = "database/backup_ownership_tests.rs"]
 mod backup_ownership_tests;
 mod bounded_import;
-mod collections;
+pub(crate) mod collections;
 #[cfg(test)]
 #[path = "database/collections_tests.rs"]
 mod collections_tests;
@@ -130,6 +130,7 @@ pub use nested_scan::{NestedMountOutcome, NestedMountState};
 pub use new_folder::{list_new_folder_at, unlist_removed_folder_at};
 mod cue_revalidation;
 pub(crate) mod organisation_paths;
+pub(crate) mod quarantined_copies;
 pub use cue_revalidation::{CueDiscCatalogue, CueDiscRevalidation};
 mod amiga_adf_identity;
 #[cfg(test)]

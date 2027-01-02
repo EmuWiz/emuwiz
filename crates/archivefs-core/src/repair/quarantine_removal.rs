@@ -152,7 +152,10 @@ pub fn remove_from_quarantine(
             outcome.stopped = true;
             break;
         }
-        let proven = match still_a_spare(entry, trusted_root, trusted, cancel) {
+        let proven = match kept_copy_of(entry)
+            .ok_or_else(|| "its receipt does not say which copy was kept".to_string())
+            .and_then(|kept| still_a_spare(entry, &kept, trusted_root, trusted, cancel))
+        {
             Ok(proven) => proven,
             Err(_) if cancel.load(Ordering::Relaxed) => {
                 outcome.stopped = true;
@@ -182,16 +185,17 @@ pub fn remove_from_quarantine(
     Ok(outcome)
 }
 
-struct Proven {
+pub(super) struct Proven {
     /// Device and inode of the file that was compared.
     object: (u64, u64),
     freed: u64,
 }
 
-/// Proof, now, that this is the file EmuWiz set aside and that the copy that
-/// was kept is there with the same contents.
-fn still_a_spare(
+/// Proof, now, that this is the file EmuWiz set aside and that `kept` is there
+/// with the same contents.
+pub(super) fn still_a_spare(
     entry: &TransactionEntry,
+    kept: &Path,
     trusted_root: &Path,
     trusted: &TrustedRoots,
     cancel: &AtomicBool,
@@ -209,7 +213,6 @@ fn still_a_spare(
     {
         return Err("its receipt does not say EmuWiz moved it into quarantine".into());
     }
-    let kept = kept_copy_of(entry).ok_or("its receipt does not say which copy was kept")?;
     let in_quarantine = kept
         .components()
         .any(|part| part.as_os_str() == QUARANTINE_DIRECTORY_NAME);
@@ -226,7 +229,7 @@ fn still_a_spare(
         return Err("its quarantine folder is not where it was".into());
     }
     let proof = prove_duplicate_content(
-        &kept,
+        kept,
         path,
         &mut DuplicateHashCache::new(),
         trusted,

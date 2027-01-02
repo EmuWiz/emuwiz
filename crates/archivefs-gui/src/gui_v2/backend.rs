@@ -309,6 +309,13 @@ pub(super) enum Command {
         wanted: Vec<(DuplicateRepairRecord, std::collections::BTreeSet<PathBuf>)>,
         cancel: Arc<AtomicBool>,
     },
+    /// What copies an older EmuWiz moved aside still have. Changes nothing.
+    EarlierQuarantined(Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>),
+    /// Passes that on to the copies that stayed, or takes it back.
+    PassOnQuarantined {
+        work: super::quarantine_earlier::Work,
+        cancel: Arc<AtomicBool>,
+    },
     LoadRepairHistory,
     LooseChecksums {
         files: Vec<PathBuf>,
@@ -522,6 +529,8 @@ impl Command {
             Command::ApplyDuplicateGroups { .. } => "ApplyDuplicateGroups",
             Command::UndoDuplicateRepair { .. } => "UndoDuplicateRepair",
             Command::RemoveQuarantined { .. } => "RemoveQuarantined",
+            Command::EarlierQuarantined(_) => "EarlierQuarantined",
+            Command::PassOnQuarantined { .. } => "PassOnQuarantined",
             Command::LoadRepairHistory => "LoadRepairHistory",
             Command::LooseChecksums { .. } => "LooseChecksums",
             Command::ZipLooseScan { .. } => "ZipLooseScan",
@@ -805,6 +814,13 @@ pub(super) enum Payload {
     DuplicateGroupsApplied(Box<super::duplicates_bulk::Outcome>),
     DuplicateUndone(Box<super::duplicate_undo::DuplicateUndoResult>),
     QuarantinedRemoved(Box<super::quarantine_page::Removed>),
+    EarlierQuarantined(Result<Vec<archivefs_core::repair::quarantine_handover::Earlier>, String>),
+    QuarantinedPassedOn(
+        Box<(
+            super::quarantine_earlier::Work,
+            Result<archivefs_core::repair::quarantine_handover::Passed, String>,
+        )>,
+    ),
     RepairHistory {
         duplicates: Vec<DuplicateRepairRecord>,
         playing_libraries: Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
@@ -2095,10 +2111,13 @@ pub(super) fn execute(
             cancel,
             generation,
         } => {
-            use super::duplicate_undo::{keep_saved_checks, still_aside, undo_only};
+            use super::duplicate_undo::{
+                keep_saved_checks, settle_handover, still_aside, undo_only,
+            };
             let before = still_aside(&record.transaction);
             let result = undo_only(*record, only, &cancel, generation);
             keep_saved_checks(&before, &result.record.transaction, &cancel);
+            settle_handover(&result.record.journal_dir, &result.record.transaction);
             Ok(Payload::DuplicateUndone(Box::new(result)))
         }
         Command::RemoveQuarantined { wanted, cancel } => {
@@ -2108,6 +2127,16 @@ pub(super) fn execute(
             Ok(Payload::QuarantinedRemoved(Box::new(
                 super::quarantine_page::remove(id, wanted, &sources, &cancel, answers),
             )))
+        }
+        Command::EarlierQuarantined(receipts) => Ok(Payload::EarlierQuarantined(
+            super::quarantine_earlier::read(&receipts),
+        )),
+        Command::PassOnQuarantined { work, cancel } => {
+            let sources = archivefs_core::Config::load_default()
+                .map_err(|error| error.to_string())?
+                .source_folders;
+            let done = super::quarantine_earlier::run(id, &work, &sources, &cancel, answers);
+            Ok(Payload::QuarantinedPassedOn(Box::new((work, done))))
         }
         Command::LoadRepairHistory => {
             // Always answers: History must learn the read ended, also when
@@ -3001,6 +3030,7 @@ pub(super) fn move_proven_group(
         progress: super::activity::JobProgress::new("Validating the approved files", "files")
             .with_total(transaction.entries.len() as u64),
     });
+    super::duplicate_undo::note_handover(journal_dir, &transaction);
     let outcome = archivefs_core::repair::apply_quarantine_transaction(
         &mut transaction,
         retained,
@@ -3010,8 +3040,9 @@ pub(super) fn move_proven_group(
         journal_dir,
         cancel_moving,
         &mut cache,
-    )
-    .map_err(|error| NotMoved::Uncertain(error.to_string()))?;
+    );
+    super::duplicate_undo::settle_handover(journal_dir, &transaction);
+    let outcome = outcome.map_err(|error| NotMoved::Uncertain(error.to_string()))?;
     let _ = answers.send(Event::Progress {
         id,
         progress: super::activity::JobProgress::new("Writing the repair receipt", "files")
@@ -3058,6 +3089,7 @@ pub(super) fn move_proven_batch(
                 .at(done as u64),
         });
     };
+    super::duplicate_undo::note_handover(journal_dir, &transaction);
     let outcome = archivefs_core::repair::apply_quarantine_batch(
         &mut transaction,
         trusted_root,
@@ -3067,8 +3099,9 @@ pub(super) fn move_proven_batch(
         &AtomicBool::new(false),
         &mut cache,
         &mut moving,
-    )
-    .map_err(|error| NotMoved::Uncertain(error.to_string()))?;
+    );
+    super::duplicate_undo::settle_handover(journal_dir, &transaction);
+    let outcome = outcome.map_err(|error| NotMoved::Uncertain(error.to_string()))?;
     Ok(DuplicateRepairRecord {
         transaction: outcome.transaction,
         trusted_root: trusted_root.to_path_buf(),

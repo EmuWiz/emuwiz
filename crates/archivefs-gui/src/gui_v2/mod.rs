@@ -214,6 +214,7 @@ mod profile_settings_preview;
 mod ps1_pbp_export;
 mod psp_iso_analyser;
 mod quarantine_confirm;
+mod quarantine_earlier;
 mod quarantine_outcome;
 mod quarantine_page;
 mod r2_rename;
@@ -409,10 +410,14 @@ fn finish_waiting_follows_when_possible() {
             std::thread::sleep(Duration::from_millis(500));
         }
         let mut starting = true;
+        let mut handed_over = false;
         loop {
             if let Ok(journal) =
                 archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
             {
+                if !handed_over {
+                    handed_over = duplicate_undo::finish_handovers(&journal);
+                }
                 // Games left trading names by a program that stopped.
                 for settled in
                     archivefs_core::dat::rom_organisation::swap_groups::settle_unfinished(&journal)
@@ -4371,6 +4376,15 @@ impl App {
                                     self.quarantined_removed(id, *result);
                                     continue;
                                 }
+                                Payload::EarlierQuarantined(found) => {
+                                    self.earlier_quarantined_read(id, found);
+                                    continue;
+                                }
+                                Payload::QuarantinedPassedOn(done) => {
+                                    let (work, done) = *done;
+                                    self.quarantined_passed_on(id, &work, done, context);
+                                    continue;
+                                }
                                 Payload::DuplicateUndone(result) => {
                                     self.duplicate_undo_done(id, *result);
                                     self.put_back_next();
@@ -5250,6 +5264,10 @@ impl eframe::App for App {
             self.send(0, Command::LoadRepairHistory);
             reasons.push("an interrupted swap of names was settled");
             self.swap_reload = 1;
+        }
+        if duplicate_undo::take_handed_over() {
+            self.collections.library_changed(&self.library);
+            self.tools.save_continuity.reload(ui.ctx());
         }
         if self.load_job.is_none() && std::mem::take(&mut self.game_rename.reload_pending) {
             reasons.push("games renamed");
