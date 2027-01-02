@@ -572,14 +572,32 @@ struct Place {
     /// The records the game standing here brought along, the first counts.
     #[serde(default)]
     records: Vec<GameKey>,
-    /// The renames and Undos that made this so: doing one of them again, as
-    /// a catch-up may, changes nothing.
+    /// The renames and Undos that made this so ([`Places::done`]): doing one
+    /// of them again, as a catch-up may, changes nothing.
     #[serde(default)]
-    by: BTreeSet<String>,
+    by: BTreeSet<usize>,
 }
 
-/// By the key of the place's path.
-type Places = BTreeMap<GameKey, Place>;
+/// What is known of renamed games.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct Places {
+    /// By the key of the place's path.
+    games: BTreeMap<GameKey, Place>,
+    /// The renames and Undos done together, each group written once: a bulk
+    /// rename has thousands of games and many History ids.
+    #[serde(default)]
+    done: Vec<BTreeSet<String>>,
+}
+
+impl Places {
+    fn get(&self, key: &GameKey) -> Option<&Place> {
+        self.games.get(key)
+    }
+
+    fn contains_key(&self, key: &GameKey) -> bool {
+        self.games.contains_key(key)
+    }
+}
 
 /// A file's time and length.
 type Mark = Option<(std::time::SystemTime, u64)>;
@@ -713,7 +731,11 @@ impl MetadataStore {
                     .filter(|(from, to)| {
                         ![from, to].iter().any(|path| {
                             before.get(&GameKey::from_path(path)).is_some_and(|place| {
-                                ids.iter().any(|id| place.by.contains(&word(id)))
+                                ids.iter().any(|id| {
+                                    let id = word(id);
+                                    (place.by.iter().filter_map(|group| before.done.get(*group)))
+                                        .any(|group| group.contains(&id))
+                                })
                             })
                         })
                     })
@@ -748,7 +770,7 @@ impl MetadataStore {
                 .partition(|key| key.is_by_path() && self.chosen_since(key, from, when));
             let leaves_something = stored.contains(own.as_str()) && !stay.contains(&own);
             if leaves_something || before.contains_key(&old) {
-                let place = after.entry(old).or_default();
+                let place = after.games.entry(old).or_default();
                 place.left += u32::from(leaves_something);
                 place.records = stay.iter().filter(|key| **key != own).cloned().collect();
             }
@@ -758,22 +780,28 @@ impl MetadataStore {
             // Names that were traded are always noted: a picture stored later
             // is then known to be of the game that stands there now.
             let traded = arriving.contains(from) || leaving.contains(to);
-            brought.push((new, records, traded));
+            brought.push((from, new, records, traded));
         }
-        for (new, records, traded) in brought {
+        for (from, new, records, traded) in brought {
             // Something stored here that did not leave just now is another
             // game's. Not where nothing was noted yet and it may be this
             // game's: after an Undo, when the game brings nothing, or when it
-            // was chosen by hand (perhaps since the rename).
+            // was chosen by hand since the rename (or that is not known).
             let left = after.get(&new).map_or(0, |place| place.left);
             let here = new.after(left);
-            let may_be_its_own = !traded
+            let may_be_its_own = stored.contains(here.as_str())
+                && !traded
                 && !after.contains_key(&new)
-                && (undo || records.is_empty() || self.has_choices(&here));
+                && (undo
+                    || records.is_empty()
+                    || match when(from) {
+                        Some(_) => self.chosen_since(&here, from, when),
+                        None => self.has_choices(&here),
+                    });
             let stay = staying.remove(&new).unwrap_or_default();
             let taken = stored.contains(here.as_str()) && !may_be_its_own && !stay.contains(&here);
             if !records.is_empty() || taken || traded || after.contains_key(&new) {
-                let place = after.entry(new).or_default();
+                let place = after.games.entry(new).or_default();
                 place.left += u32::from(taken);
                 place.records = stay
                     .into_iter()
@@ -785,16 +813,26 @@ impl MetadataStore {
         if after == *before {
             return Ok(());
         }
+        let group: BTreeSet<String> = steps
+            .iter()
+            .flat_map(|(ids, _)| ids.iter().map(|id| word(id)))
+            .collect();
+        let known = after.done.iter().position(|one| *one == group);
+        let group = known.unwrap_or_else(|| {
+            after.done.push(group);
+            after.done.len() - 1
+        });
         for (from, to) in &moves {
             for path in [from, to] {
-                if let Some(place) = after.get_mut(&GameKey::from_path(path)) {
-                    place.by.extend(
-                        steps
-                            .iter()
-                            .flat_map(|(ids, _)| ids.iter().map(|id| word(id))),
-                    );
+                if let Some(place) = after.games.get_mut(&GameKey::from_path(path)) {
+                    place.by.insert(group);
                 }
             }
+        }
+        // Never more than can be read again: what is there stays then.
+        let size = serde_json::to_vec_pretty(&after).map_err(|error| error.to_string())?;
+        if size.len() as u64 > MAX_RENAMED_BYTES {
+            return Err("too many renamed games to note".to_string());
         }
         for name in [RENAMED_TOO, RENAMED] {
             let file = self.root.join(name);
@@ -958,7 +996,7 @@ impl MetadataStore {
         if !names.is_empty() {
             // A renamed game is asked for by its place.
             let places = self.places_or_none();
-            names.extend(places.keys().map(|place| place.as_str().to_owned()));
+            names.extend(places.games.keys().map(|place| place.as_str().to_owned()));
         }
         names
     }
@@ -1584,6 +1622,48 @@ mod tests {
             assert_eq!(shown(&store, None, "/g/a"), "/g/a.png");
             assert_eq!(shown(&store, None, "/g/b"), "");
         }
+    }
+
+    /// A bulk rename has a History id for every few hundred games and hands
+    /// all of them over at once.
+    #[test]
+    fn the_note_of_a_bulk_rename_grows_with_its_games_only() {
+        let size = |games: usize| {
+            let root = tempfile::tempdir().unwrap();
+            let store = MetadataStore::new(root.path());
+            let old = |n: usize| format!("/g/old {n}");
+            let moves: BTreeMap<PathBuf, PathBuf> = (0..games)
+                .map(|n| (old(n).into(), format!("/g/new {n}").into()))
+                .collect();
+            for n in 0..games {
+                chosen(&store, &old(n));
+            }
+            let ids: Vec<String> = (0..games / 2).map(|n| format!("rename-{n:020}")).collect();
+            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+            for _ in 0..2 {
+                store
+                    .note_renames(&[(&ids, &moves)], false, &|_| None)
+                    .unwrap();
+            }
+            assert_eq!(shown(&store, None, "/g/new 3"), "/g/old 3.png");
+            std::fs::metadata(store.root.join(RENAMED)).unwrap().len()
+        };
+        let (some, more) = (size(50), size(400));
+        assert!(more < some * 9, "{some} {more}");
+    }
+
+    /// The old picture at the new name was there before the rename.
+    #[test]
+    fn a_picture_left_by_a_game_long_gone_is_not_shown_for_the_renamed_one() {
+        let root = tempfile::tempdir().unwrap();
+        let store = MetadataStore::new(root.path());
+        chosen(&store, "/g/a");
+        chosen(&store, "/g/b");
+        let moves = BTreeMap::from([(PathBuf::from("/g/a"), PathBuf::from("/g/b"))]);
+        store
+            .note_renames(&[(&["1"], &moves)], false, &|_| Some(2))
+            .unwrap();
+        assert_eq!(shown(&store, None, "/g/b"), "/g/a.png");
     }
 
     #[test]

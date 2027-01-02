@@ -2367,6 +2367,18 @@ fn follow_in_home_locked(
                 record_romm_predictions(&cache, journal_dir, recorded_under, kind, moves)
             })
         }));
+        // EmuWiz's own pictures of the games. Before the marks are cleared,
+        // so that one cut short here is caught up; when it cannot be written
+        // the marks are set again below. Nothing waits for it or fails with
+        // it. Tests never write the person's own store.
+        let pictures = match home {
+            Some(_) if !cfg!(test) => {
+                crate::metadata_engine::default_engine_root().and_then(|root| {
+                    note_stored_pictures(&root, journal_dir, history_ids, own, kind, moves)
+                })
+            }
+            _ => Ok(()),
+        };
         // Many renames judged together (the lists of a catch-up) are still
         // each judged on their own moves: one rename's left-over file is
         // never written into another's mark, whatever system it is of. When
@@ -2394,17 +2406,7 @@ fn follow_in_home_locked(
                 None => clear_follow_pending(journal_dir, id),
             }
         }
-        // EmuWiz's own pictures of the games, after the marks above: when it
-        // cannot be written the marks are set again, and a later catch-up
-        // does it. Nothing else waits for it or fails with it.
-        if home.is_some()
-            && !cfg!(test)
-            && let Err(error) = crate::metadata_engine::default_engine_root()
-                .map_err(|error| error.to_string())
-                .and_then(|root| {
-                    note_stored_pictures(&root, journal_dir, history_ids, own, kind, moves)
-                })
-        {
+        if let Err(error) = pictures {
             log::warn!("the stored pictures of renamed games do not follow yet: {error}");
             for id in history_ids {
                 mark_follow_pending(journal_dir, id);
