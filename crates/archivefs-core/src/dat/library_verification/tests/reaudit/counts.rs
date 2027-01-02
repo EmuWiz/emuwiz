@@ -672,26 +672,32 @@ fn games_of_a_changed_catalogue_stay_counted_and_are_planned() {
     let plan = super::first_matching::plan_with(&f.db, inputs_for(&registry, &f)).plan;
     assert_eq!(plan.by_status().get(&Status::OlderRevision), Some(&2));
 
+    let arcade = std::fs::read_to_string(&other)
+        .unwrap()
+        .replace("Games - [TAP]", "Games - Arcade - [TAP]");
+    std::fs::write(&other, arcade).unwrap();
     let mut both = f.registry();
     let mut entry = DatSourceEntry::new("other".into(), "Other".into(), other, DatSourceKind::File);
     entry.set_platform_by_person(Some("ZX Spectrum".into()));
+    super::first_matching::validated(&mut entry);
     both.add(entry).unwrap();
     // Stopped between the two lists: nobody has answered yet, also after a
     // restart (every count here opens the library anew).
     let stop = AtomicBool::new(false);
     let plan = super::first_matching::plan_with(&f.db, inputs_for(&both, &f)).plan;
-    let asked = std::cell::Cell::new(0);
-    f.reaudit_with(&plan, 10, &stop, &|event| {
+    super::first_matching::run_with(&f.db, inputs_for(&both, &f), &plan, 10, &stop, &|event| {
         if matches!(
             event,
-            ReauditProgress::Audit(DatAuditProgress::Hashing { .. })
+            ReauditProgress::CatalogueOfSet {
+                index: 2,
+                of: 2,
+                ..
+            }
         ) {
-            asked.set(asked.get() + 1);
             stop.store(true, Ordering::Relaxed);
         }
-    })
-    .unwrap();
-    assert!(asked.get() > 0);
+    });
+    assert!(stop.load(Ordering::Relaxed), "the first list was asked");
     let still = collection_counts(&f.db, inputs_for(&both, &f)).unwrap();
     assert_eq!(
         (still.verified, still.verified_by_older),

@@ -893,7 +893,10 @@ fn disabled_removed_and_changed_catalogues_withhold_verified_order_and_recheck()
             let database = archivefs_core::Database::open_read_only(&database_path).unwrap();
             // With other contents of its list a disc stays verified, by the
             // earlier revision only.
-            let changed = matches!(change, "version" | "same-version");
+            // A damaged file of the person's own list says nothing against the
+            // disc either; a managed one is not in use then.
+            let changed = matches!(change, "version" | "same-version")
+                || (!managed && change == "corrupt-object");
             let evidence = database.current_library_dat_evidence(&rows).unwrap();
             assert_eq!(evidence.exact.is_empty(), !changed, "{managed} {change}");
             let statuses = database.saved_dat_evidence_status(&rows).unwrap();

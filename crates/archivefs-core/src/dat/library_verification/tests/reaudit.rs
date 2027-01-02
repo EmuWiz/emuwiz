@@ -4936,6 +4936,24 @@ mod first_matching {
             )
         }
 
+        /// The new revision of its list still has the dump once, another list
+        /// has it twice: whatever that settles, the game stays verified.
+        #[test]
+        fn a_list_that_is_unsure_takes_no_older_verification_away() {
+            let mut c = c64_checked_against_one_list();
+            let content = c.dats[0].2[0].1.clone();
+            (c.dats[0].2).push(("Newly Listed".into(), tape("Newly Listed")));
+            add_list(&mut c, "c64-beside", "Arcade", ("Twice", content.clone()));
+            c.dats[1].2.push(("Twice (Alt)".into(), content));
+            c.write();
+            let before = counts_of(&c);
+            // With "Shared", which only its list has.
+            assert_eq!(before.verified_by_older, 2);
+            assert!(is_planned(&c.plan(), 1));
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            assert_eq!(counts_of(&c).verified, before.verified);
+        }
+
         /// A title the person chose among two entries of a list stays theirs
         /// when that list gets new contents, also when a better list has the
         /// dump once, under another name.
@@ -4963,7 +4981,8 @@ mod first_matching {
                 // A list beside it, so that the system has several.
                 let other = if better { content } else { tape("Nobody") };
                 add_list(&mut c, "c64-better", "Arcade", ("Another Name", other));
-                assert_eq!(counts_of(&c).verified_by_older, 1);
+                // With "Shared", which nobody chose a title for.
+                assert_eq!(counts_of(&c).verified_by_older, 2);
 
                 let registry = c.registry();
                 let lists = crate::dat::configured_catalogues::configured_catalogues(inputs_for(
