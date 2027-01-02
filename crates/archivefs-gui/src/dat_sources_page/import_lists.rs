@@ -6,6 +6,7 @@ use super::*;
 use archivefs_core::dat::catalogue_import::{
     self, ImportReport, ListsRead, Use, how_used, read_lists, why_not_supported,
 };
+use archivefs_core::identity_source::no_intro::OLDER_ENTRIES;
 
 /// What the last import brought, for the page.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -340,6 +341,16 @@ impl DatSourcesPageState {
         import.no_intro = true;
         import.used = None;
         self.update_all.import_use = None;
+        for list in &staged.accepted {
+            if list.member.starts_with(OLDER_ENTRIES) {
+                let why = format!(
+                    "{}, kept for {} entries the newer list no longer has",
+                    list.upstream_version.as_deref().unwrap_or("no date"),
+                    list.entry_count
+                );
+                report.older.push((list.system_name.clone(), why));
+            }
+        }
         // The lists of yours that are not in the pack stay, and were not in
         // what was chosen; they come last.
         for list in staged.accepted.iter().take(left) {
@@ -431,6 +442,7 @@ pub(super) fn show(ui: &mut egui::Ui, import: &ListsImport) {
                         ("Invalid", &report.invalid),
                         ("Not supported", &report.not_supported),
                         ("Left as you have them", &report.kept),
+                        ("Older revision also in use", &report.older),
                     ] {
                         if !names.is_empty() {
                             ui.strong(heading);

@@ -12034,7 +12034,7 @@ fn a_folder_of_lists_is_added_in_one_press_and_accounted_for() {
         format!(
             "<?xml version=\"1.0\"?><datafile><header><name>{name}</name>\
              <version>2026-12-01 01-02-03</version><author>redump.info</author></header>\
-             <game name=\"One\"><rom name=\"one.bin\" size=\"4\" crc=\"0c7e7fd8\"/></game></datafile>"
+             <game name=\"One\"><rom name=\"one.bin\" size=\"4\" crc=\"0c7e7fd8\" sha1=\"0102030405060708090a0b0c0d0e0f1011121314\"/></game></datafile>"
         )
     };
     std::fs::write(folder.join("a.dat"), list("Sony - PlayStation")).unwrap();
@@ -12070,7 +12070,7 @@ fn a_folder_added_as_one_entry_is_taken_in_once_by_itself() {
         format!(
             "<?xml version=\"1.0\"?><datafile><header><name>{name}</name>\
              <version>{version}</version><author>redump.info</author></header>\
-             <game name=\"One\"><rom name=\"one.bin\" size=\"4\" crc=\"0c7e7fd8\"/></game></datafile>"
+             <game name=\"One\"><rom name=\"one.bin\" size=\"4\" crc=\"0c7e7fd8\" sha1=\"0102030405060708090a0b0c0d0e0f1011121314\"/></game></datafile>"
         )
     };
     std::fs::write(
@@ -12163,7 +12163,7 @@ fn an_open_question_does_not_keep_a_folder_from_being_taken_in() {
         folder.join("a.dat"),
         "<?xml version=\"1.0\"?><datafile><header><name>Sony - PlayStation</name>\
          <version>2026-12-01</version><author>redump.info</author></header><game name=\"One\">\
-         <rom name=\"one.bin\" size=\"4\" crc=\"0c7e7fd8\"/></game></datafile>",
+         <rom name=\"one.bin\" size=\"4\" crc=\"0c7e7fd8\" sha1=\"0102030405060708090a0b0c0d0e0f1011121314\"/></game></datafile>",
     )
     .unwrap();
     let mut page = fixture.page();

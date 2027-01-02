@@ -754,6 +754,8 @@ fn a_mixed_pack_brings_what_is_newer_and_loses_nothing() {
             ("Nintendo - Virtual Boy", "20250101"),
             ("Nintendo - Game Boy Advance", "20250102"),
             ("Nintendo - Love Pack (Aftermarket)", "20260827"),
+            // What the newer one no longer has.
+            ("Nintendo - Game Boy", "20250101"),
         ]
     );
     assert_eq!(report.rejected.len(), 1);
@@ -774,6 +776,124 @@ fn a_mixed_pack_brings_what_is_newer_and_loses_nothing() {
         ],
     );
     stage_no_intro_pack_at(&again, &storage).unwrap();
+    assert_eq!(
+        compare_staged_no_intro_pack_at(&storage).unwrap(),
+        Some(NoIntroPackComparison::SameSnapshot)
+    );
+}
+
+fn gb(version: &str, games: &[(&str, &str)]) -> String {
+    let games: String = games
+        .iter()
+        .map(|(name, crc)| {
+            format!(
+                "<game name=\"{name}\"><rom name=\"{name}.gb\" size=\"1\" crc=\"{crc}\"/></game>\n"
+            )
+        })
+        .collect();
+    format!(
+        "<?xml version=\"1.0\"?>\n<datafile><header><name>Nintendo - Game Boy</name>\
+         <version>{version}</version><author>No-Intro</author></header>\n{games}</datafile>"
+    )
+}
+
+fn in_use(storage: &Path) -> Vec<(String, Vec<String>)> {
+    let lists = load_current_no_intro_pack_at(storage).unwrap().unwrap();
+    lists
+        .iter()
+        .map(|list| {
+            let parsed = crate::dat::parsers::parse_dat_file(
+                &list.artifact_path,
+                crate::dat::limits::DatLimits::default(),
+            )
+            .unwrap();
+            let games = parsed.dat.games.into_iter().map(|game| game.name).collect();
+            (list.upstream_version.clone().unwrap(), games)
+        })
+        .collect()
+}
+
+/// A game verified by an entry the newer list dropped keeps its evidence, by
+/// the older revision's date; what both have is the newer list's alone.
+#[test]
+fn entries_a_newer_list_dropped_stay_as_its_older_revision() {
+    let dir = tempdir().unwrap();
+    let storage = dir.path().join("store");
+    let use_pack = |name: &str, lists: &[String]| {
+        let named: Vec<_> = lists
+            .iter()
+            .enumerate()
+            .map(|(n, list)| (format!("{n}.dat"), list.as_bytes()))
+            .collect();
+        let named: Vec<_> = named.iter().map(|(n, list)| (&**n, *list)).collect();
+        let pack = write_zip(&dir.path().join(name), &named);
+        stage_no_intro_pack_at(&pack, &storage).unwrap();
+        activate_staged_no_intro_pack_at(&storage).unwrap();
+    };
+    let list = |version: &str, games: &[&str]| {
+        (
+            version.to_string(),
+            games.iter().map(|g| g.to_string()).collect::<Vec<_>>(),
+        )
+    };
+
+    let first = [
+        ("Alpha", "0000000A"),
+        ("Beta", "0000000B"),
+        ("Gamma", "0000000C"),
+    ];
+    use_pack("1.zip", &[gb("20260101", &first), gb("#12", &first)]);
+    // Beta is gone, and Gamma has a new name.
+    let second = [("Alpha", "0000000A"), ("Gamma (Europe)", "0000000C")];
+    use_pack("2.zip", &[gb("20260201", &second)]);
+    let after_second = [
+        list("20260201", &["Alpha", "Gamma (Europe)"]),
+        list("20260101", &["Beta"]),
+    ];
+    assert_eq!(in_use(&storage), after_second);
+
+    // A still newer one drops another, and the first stays as well.
+    use_pack("3.zip", &[gb("20260301", &second[1..])]);
+    assert_eq!(
+        in_use(&storage),
+        [
+            list("20260301", &["Gamma (Europe)"]),
+            list("20260201", &["Alpha"]),
+            list("20260101", &["Beta"]),
+        ]
+    );
+    rollback_no_intro_pack_at(&storage).unwrap();
+    assert_eq!(in_use(&storage), after_second);
+
+    // Once a list has them all again, no older revision is needed.
+    use_pack("4.zip", &[gb("20260401", &first)]);
+    assert_eq!(
+        in_use(&storage),
+        [list("20260401", &["Alpha", "Beta", "Gamma"])]
+    );
+}
+
+/// Some packs hold a list twice, by its numbers and by its date. When yours
+/// stays, both stay.
+#[test]
+fn a_list_in_use_twice_stays_twice() {
+    let dir = tempdir().unwrap();
+    let storage = dir.path().join("store");
+    let (one, two) = (
+        gb("#408 + x002", &[("Alpha", "0000000A")]),
+        gb("20260201", &[("Alpha", "0000000A"), ("Beta", "0000000B")]),
+    );
+    let mine = write_zip(
+        &dir.path().join("mine.zip"),
+        &[("1.dat", one.as_bytes()), ("2.dat", two.as_bytes())],
+    );
+    import_no_intro_pack_at(&mine, &storage).unwrap();
+    let older = write_zip(
+        &dir.path().join("older.zip"),
+        &[("1.dat", gb("20260101", &[("Alpha", "0000000A")]).as_bytes())],
+    );
+    let report = stage_no_intro_pack_at(&older, &storage).unwrap();
+    assert_eq!(report.accepted.len(), 2);
     assert_eq!(
         compare_staged_no_intro_pack_at(&storage).unwrap(),
         Some(NoIntroPackComparison::SameSnapshot)

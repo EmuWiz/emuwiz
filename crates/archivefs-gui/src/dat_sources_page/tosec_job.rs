@@ -853,6 +853,7 @@ impl DatSourcesPageState {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.tosec_job = None;
                 self.update_all.importing_download = None;
+                self.no_intro_one_press = false;
                 let stopped = "The catalogue import stopped before it finished.";
                 self.end_import(Some((AttemptState::Stopped, stopped.to_string())));
                 self.tosec_action_error = Some(stopped.to_string());

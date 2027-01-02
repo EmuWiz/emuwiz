@@ -69,6 +69,11 @@ fn run(list_text: String) -> Run {
 
 /// The same, with the newer list installed under `installed_id`.
 fn run_installed_as(list_text: String, installed_id: &str) -> Run {
+    run_beside(list_text, installed_id, None)
+}
+
+/// The same, with an older revision of the list in use beside the newer one.
+fn run_beside(list_text: String, installed_id: &str, older: Option<String>) -> Run {
     let root = tempfile::tempdir().unwrap();
     let games = root.path().join("games").join("zx");
     fs::create_dir_all(&games).unwrap();
@@ -123,7 +128,7 @@ fn run_installed_as(list_text: String, installed_id: &str) -> Run {
     save(&db, ids[2], &ecosystem, "no_match", "Gamma", ALPHA);
     drop(db);
     let digest = crate::save_continuity::sha256_hex(&fs::read(&list_path).unwrap());
-    let configured: HashMap<String, ConfiguredCatalogue> = [(
+    let mut configured: HashMap<String, ConfiguredCatalogue> = [(
         installed_id.to_string(),
         ConfiguredCatalogue {
             reference: CatalogueRef::local(installed_id),
@@ -139,6 +144,16 @@ fn run_installed_as(list_text: String, installed_id: &str) -> Run {
     )]
     .into_iter()
     .collect();
+    if let Some(older) = older {
+        let path = root.path().join("older.dat");
+        fs::write(&path, &older).unwrap();
+        let mut list = configured[installed_id].clone();
+        list.reference = CatalogueRef::local("older");
+        list.source_id = "older".into();
+        list.path = path;
+        list.sha256 = Some(crate::save_continuity::sha256_hex(older.as_bytes()));
+        configured.insert("older".into(), list);
+    }
     let report = relink_saved_results(&db_path, &configured).unwrap();
     Run {
         _root: root,
@@ -172,6 +187,22 @@ fn a_verified_result_is_kept_when_its_entry_is_in_the_newer_list_unchanged() {
         "tosec-pack-old",
         "no match is never carried"
     );
+}
+
+/// The newer list dropped Beta's dump, and the older revision stays in use for
+/// it: both games stay verified, each by the list that has its entry.
+#[test]
+fn a_dropped_entry_keeps_its_result_by_the_older_revision() {
+    let older: String = dat(BETA_THEN)
+        .replace("2026-12-29", "2026-01-01")
+        .lines()
+        .filter(|line| !line.contains("Alpha"))
+        .collect();
+    let run = run_beside(dat(BETA_NOW), "tosec-pack-new", Some(older));
+    assert_eq!(run.report.relinked, 2, "{:?}", run.report);
+    assert_eq!(source_of(&run.db, run.ids[0]), "tosec-pack-new");
+    assert_eq!(source_of(&run.db, run.ids[1]), "older");
+    assert_eq!(source_of(&run.db, run.ids[2]), "tosec-pack-old");
 }
 
 /// A newer list that gives the same dump to a second game too: a new check

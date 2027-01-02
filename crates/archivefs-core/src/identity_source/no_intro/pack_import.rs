@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 
+mod older_entries;
+pub use older_entries::OLDER_ENTRIES;
+
 use super::import::{ImportedNoIntroSource, NoIntroImportError, import_no_intro_dat};
 use crate::identity_source::managed_snapshot::{
     ManagedSourceDescriptor, ManagedSourceKind, ManagedSourceMetadata, ManagedSourceReference,
@@ -455,11 +458,13 @@ fn publish_no_intro_pack_at(
                 let _ = fs::remove_dir_all(&staging);
                 return Err(error);
             }
+            // Taken before yours are added: a list you have twice, by its date
+            // and by its numbers, stays twice.
+            let in_pack: BTreeSet<_> = accepted_members.iter().map(list_key).collect();
+            let mut replaced = Vec::new();
             for (index, member) in old_members.iter().enumerate() {
-                if accepted_members.iter().any(|candidate| {
-                    candidate.system_name == member.system_name
-                        && candidate.variant == member.variant
-                }) {
+                if in_pack.contains(&list_key(member)) {
+                    replaced.push(index);
                     continue;
                 }
                 let source = previous_snapshot.join("dats").join(format!("{index}.dat"));
@@ -470,6 +475,17 @@ fn publish_no_intro_pack_at(
                 )
                 .map_err(|error| io_error(&source, error))?;
                 accepted_members.push(member.clone());
+            }
+            let kept = older_entries::keep_what_is_only_there(
+                &mut accepted_members,
+                &staging,
+                old_members,
+                &previous_snapshot,
+                &replaced,
+            );
+            if let Err(error) = kept {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(error);
             }
             pack_sha256s.extend(previous.pack_sha256s.clone());
             pack_sha256s.push(previous.pack_sha256.clone());
@@ -532,6 +548,10 @@ fn publish_no_intro_pack_at(
     Ok(report)
 }
 
+fn list_key(member: &NoIntroPackStateMember) -> (String, String) {
+    (member.system_name.clone(), format!("{:?}", member.variant))
+}
+
 /// Takes out of a new pack the lists that are not newer than the ones in use,
 /// so that using the pack never replaces a list by an older one. Those in use
 /// are added again with the ones the pack does not have.
@@ -584,8 +604,7 @@ fn settle_list_by_list(
                 }
             }
         };
-        let key = (new.system_name.clone(), format!("{:?}", new.variant));
-        stays.insert(key, why);
+        stays.insert(list_key(new), why);
     }
     if stays.is_empty() {
         return Ok(());
@@ -593,8 +612,7 @@ fn settle_list_by_list(
     let mut kept = Vec::new();
     for (index, member) in std::mem::take(members).into_iter().enumerate() {
         let path = file(staging, index);
-        let key = (member.system_name.clone(), format!("{:?}", member.variant));
-        if let Some(why) = stays.get(&key) {
+        if let Some(why) = stays.get(&list_key(&member)) {
             fs::remove_file(&path).map_err(|error| io_error(&path, error))?;
             rejected.push(RejectedNoIntroPackMember {
                 member: member.system_name,
@@ -858,6 +876,7 @@ pub fn compare_staged_no_intro_pack_at(
     let comparable = staged
         .accepted_members
         .iter()
+        .filter(|candidate| !candidate.member.starts_with(OLDER_ENTRIES))
         .filter(|candidate| {
             !numbered(candidate)
                 || !staged

@@ -49,6 +49,8 @@ pub struct ImportReport {
     pub invalid: Vec<(String, String)>,
     /// Lists that stay as they were, with why.
     pub kept: Vec<(String, String)>,
+    /// Older revisions that stay beside a newer list, for what it lacks.
+    pub older: Vec<(String, String)>,
 }
 
 /// One list to enter in the catalogue list.

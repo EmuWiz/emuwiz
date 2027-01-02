@@ -1760,14 +1760,16 @@ fn relink_by_matched_entry(
             let entries = dumps_of(&parsed);
             same.push((list, entries));
         }
-        // Exactly one newer form of the list, or none is chosen.
-        let [(list, entries)] = same.as_slice() else {
-            continue;
-        };
         for result in results {
-            let only = still_the_only_entry(entries, result);
-            if only {
-                moves.push((result.id, result.archive_id, list));
+            // Exactly one form of the list has the dump, or none is chosen. An
+            // older revision kept for what the newer list lacks is one, too.
+            let key = dump_key(result);
+            let mut having = same.iter().filter(|(_, all)| all.contains_key(&key));
+            let (Some((list, entries)), None) = (having.next(), having.next()) else {
+                continue;
+            };
+            if still_the_only_entry(entries, result) {
+                moves.push((result.id, result.archive_id, *list));
             }
         }
     }
@@ -1809,17 +1811,22 @@ fn dumps_of(parsed: &super::model::ParsedDat) -> Dumps {
     entries
 }
 
+/// How [`Dumps`] names the dump a result matched.
+fn dump_key(result: &crate::database::GoneResult) -> (u64, String, String) {
+    let entry = &result.entry;
+    (
+        entry.size,
+        algorithm_key(&entry.algorithm),
+        entry.value.clone(),
+    )
+}
+
 /// Whether `entries` still gives the dump of `entry` exactly the entry the
 /// result matched, and no other: a second game with the same dump would make
 /// a new check say "several matches", never one.
 fn still_the_only_entry(entries: &Dumps, result: &crate::database::GoneResult) -> bool {
     let entry = &result.entry;
-    let key = (
-        entry.size,
-        algorithm_key(&entry.algorithm),
-        entry.value.clone(),
-    );
-    entries.get(&key).is_some_and(|named| {
+    entries.get(&dump_key(result)).is_some_and(|named| {
         named.len() == 1 && named.contains(&(entry.game.clone(), entry.rom.clone()))
     })
 }
