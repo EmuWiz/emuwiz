@@ -1804,6 +1804,9 @@ pub struct ReauditReport {
     /// (catalogue, game) of every set whose results were saved: what a
     /// stopped run need not read again.
     pub finished: Vec<(String, i64)>,
+    /// Every game of a set that saved results, also of a set the run was
+    /// stopped in: what a list of games has to show again.
+    pub saved_games: Vec<i64>,
     pub stopped: Option<ReauditStop>,
     /// The one disc-order refresh after the last saved set.
     pub disc_order: Option<Result<crate::DatDiscOrderOutcome, String>>,
@@ -3982,6 +3985,9 @@ fn run_locked(
                 report.ambiguous += totals.ambiguous;
                 report.saved += totals.saved;
                 report.sets_saved += 1;
+                report
+                    .saved_games
+                    .extend(set.iter().map(|item| item.archive_id));
                 // A set stopped during its saves is not finished: its games
                 // stay in a kept plan.
                 if !cancel.load(Ordering::Relaxed) {

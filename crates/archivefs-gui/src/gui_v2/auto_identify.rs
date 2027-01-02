@@ -157,6 +157,29 @@ pub(super) struct Running {
     pub at: Option<String>,
 }
 
+/// What background passes saved that the library on screen does not show yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Saved {
+    Nothing,
+    /// Results of these games only.
+    Games(Vec<i64>),
+    /// More than single games: the library is read as a whole.
+    Anything,
+}
+
+impl Saved {
+    fn add(&mut self, games: Option<Vec<i64>>) {
+        *self = match (std::mem::replace(self, Self::Nothing), games) {
+            (Self::Nothing, Some(new)) if !new.is_empty() => Self::Games(new),
+            (Self::Games(mut all), Some(new)) if !new.is_empty() => {
+                all.extend(new);
+                Self::Games(all)
+            }
+            _ => Self::Anything,
+        };
+    }
+}
+
 pub(super) struct State {
     /// The person's setting (saved with the Blue preferences; on by default).
     pub enabled: bool,
@@ -209,8 +232,8 @@ pub(super) struct State {
     /// passes plans once. Dropped whenever the library is read again for any
     /// other reason than this run's own results.
     plans: Arc<Mutex<KeptPlans>>,
-    /// Rows were saved: the library must be read again.
-    saved: bool,
+    /// Rows were saved: the library must show them.
+    saved: Saved,
     /// The next library load is the reload this asked for; it is not a new
     /// reason to look again.
     own_reload: bool,
@@ -269,6 +292,8 @@ pub(super) struct State {
     /// A count carried saved results to the ids of the installed lists: the
     /// pages that read results (Rename Games) read them again.
     results_moved: Arc<AtomicBool>,
+    /// Results moved to other lists since the library was last read for a check.
+    moved_unshown: bool,
     /// The start's count has reported on carrying saved results over (done or
     /// nothing to do), or ended without doing so.
     relink_reported: Arc<AtomicBool>,
@@ -336,11 +361,12 @@ impl Default for State {
             plans: Arc::default(),
             set_saved: false,
             results_moved: Arc::new(AtomicBool::new(false)),
+            moved_unshown: false,
             // A test has no start to wait for.
             relink_reported: Arc::new(AtomicBool::new(cfg!(test))),
             relink_started: false,
             born: Instant::now(),
-            saved: false,
+            saved: Saved::Nothing,
             own_reload: false,
             was_loading: false,
             seen_first_load: false,
@@ -403,10 +429,36 @@ impl State {
 
     /// Whether new evidence was saved since this was last asked. The reload
     /// that follows is not a new reason to look again.
+    #[cfg(test)]
     pub(super) fn take_saved(&mut self) -> bool {
-        let saved = std::mem::take(&mut self.saved);
-        self.own_reload |= saved;
+        match self.take_what_was_saved() {
+            Saved::Nothing => false,
+            Saved::Games(_) => {
+                self.library_is_read_for_it();
+                true
+            }
+            Saved::Anything => true,
+        }
+    }
+
+    /// What was saved since this was last asked.
+    pub(super) fn take_what_was_saved(&mut self) -> Saved {
+        let mut saved = std::mem::replace(&mut self.saved, Saved::Nothing);
+        // Results moved to other lists are about games no check named.
+        self.moved_unshown |= self.results_moved.load(Ordering::Relaxed);
+        if saved != Saved::Nothing && std::mem::take(&mut self.moved_unshown) {
+            saved = Saved::Anything;
+        }
+        if saved == Saved::Anything {
+            self.library_is_read_for_it();
+        }
         saved
+    }
+
+    /// The whole library is read for what was saved here: that read is not a
+    /// new reason to look again.
+    pub(super) fn library_is_read_for_it(&mut self) {
+        self.own_reload = true;
     }
 
     /// Whether a running pass saved some games since this was last asked: a
@@ -424,7 +476,9 @@ impl State {
     }
 
     pub(super) fn take_results_moved(&mut self) -> bool {
-        self.results_moved.swap(false, Ordering::Relaxed)
+        let moved = self.results_moved.swap(false, Ordering::Relaxed);
+        self.moved_unshown |= moved;
+        moved
     }
 
     /// Whether the early step that carries saved results over should start
@@ -1323,7 +1377,7 @@ impl State {
                 Some(Err(TryRecvError::Empty)) | None => return,
                 Some(Err(TryRecvError::Disconnected)) => {
                     // Finished sets are in the library whatever happened.
-                    self.saved = true;
+                    self.saved = Saved::Anything;
                     self.finish(
                         now,
                         Err("the background worker stopped unexpectedly".into()),
@@ -1384,7 +1438,9 @@ impl State {
                 if let Some(backup) = &report.backup_taken {
                     self.backup_taken = Some(backup.backup_path.clone());
                 }
-                self.saved |= report.saved() > 0;
+                if report.saved() > 0 {
+                    self.saved.add(report.games_saved());
+                }
                 if report.saved() > 0 || report.catalogues_changed {
                     self.make_stale();
                 }

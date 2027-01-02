@@ -283,6 +283,15 @@ impl AutoPassReport {
     pub fn saved(&self) -> usize {
         self.reports().map(|r| r.saved).sum()
     }
+    /// The games those rows are about; `None` when more than single games
+    /// can read differently now (the catalogues themselves changed).
+    pub fn games_saved(&self) -> Option<Vec<i64>> {
+        (!self.catalogues_changed).then(|| {
+            self.reports()
+                .flat_map(|r| r.saved_games.iter().copied())
+                .collect()
+        })
+    }
     /// Whether another pass straight away would find more to read. Only
     /// after a pass that saved something, or that kept the rest of its plan:
     /// a pass that saved nothing and planned afresh would only be followed by

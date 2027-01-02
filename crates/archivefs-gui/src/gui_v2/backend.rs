@@ -220,6 +220,12 @@ pub(super) enum Command {
         filter: Filter,
         generation: u64,
     },
+    /// The games a background check saved results for, judged again in this
+    /// library; the rest of it stays as it was read.
+    RenewGames {
+        library: SharedLibrary,
+        games: Vec<i64>,
+    },
     BuildProblemSummary {
         library: SharedLibrary,
         duplicates: Option<DuplicateReport>,
@@ -504,6 +510,7 @@ impl Command {
             Command::NativeRomm(..) => "NativeRomm",
             Command::RommOperation { .. } => "RommOperation",
             Command::Filter { .. } => "Filter",
+            Command::RenewGames { .. } => "RenewGames",
             Command::BuildProblemSummary { .. } => "BuildProblemSummary",
             Command::Detail { .. } => "Detail",
             Command::Verify { .. } => "Verify",
@@ -793,6 +800,9 @@ pub(super) enum Payload {
         indices: Vec<usize>,
         generation: u64,
     },
+    /// The library with those games renewed; `None` when it has to be read
+    /// as a whole.
+    GamesRenewed(Option<SharedLibrary>),
     ProblemSummary(Arc<ProblemSummary>),
     Detail {
         detail: Detail,
@@ -1834,6 +1844,9 @@ pub(super) fn execute(
             indices: library.filter(&filter),
             generation,
         }),
+        Command::RenewGames { library, games } => Ok(Payload::GamesRenewed(
+            super::library_renewal::renewed_now(&library, &games).map(Arc::new),
+        )),
         Command::BuildProblemSummary {
             library,
             duplicates,
@@ -3402,39 +3415,7 @@ pub(super) fn library_add_the_rest(
         "gui_v2 library: storage looked at after the first rows, {} ms",
         looked.elapsed().as_millis()
     );
-    // Every row the first part read (shown, older location, retired).
-    let archives: Vec<archivefs_core::PersistedArchive> = library
-        .games
-        .iter()
-        .chain(&library.historical)
-        .chain(&library.retired)
-        .map(|game| game.archive.clone())
-        .collect();
-    // Saved sets are shown only while they still count. Reading them is
-    // never a reason for the library not to load.
-    let (mut saved_media_sets, saved_disc_files) =
-        crate::multidisc_launch_view::saved_sets_and_disc_files_within(
-            &database, &archives, sources, &gate,
-        )
-        .unwrap_or_else(|error| {
-            log::debug!("gui_v2 library: saved multi-disc sets not read: {error}");
-            Default::default()
-        });
-    // The player's own confirmed orders follow; a verified set always wins.
-    let (confirmed, confirmed_orders_problem) = crate::multidisc_launch_view::player_confirmed_sets(
-        path,
-        &archives,
-        &saved_media_sets,
-        &gate,
-    );
-    drop(archives);
-    saved_media_sets.extend(confirmed);
-    library.disc_lines = std::sync::Arc::new(crate::multidisc_launch_view::disc_lines_of(
-        &saved_media_sets,
-    ));
-    library.saved_media_sets = std::sync::Arc::new(saved_media_sets);
-    library.saved_disc_files = std::sync::Arc::new(saved_disc_files);
-    library.confirmed_orders_problem = confirmed_orders_problem;
+    read_disc_sets(library, &database, path, sources, &gate);
     let dat_evidence = gate
         .asked_again(until, PathGate::new, |gate| {
             database.current_library_dat_evidence_within(sources, gate)
@@ -3450,6 +3431,81 @@ pub(super) fn library_add_the_rest(
             Vec::new()
         }
     };
+    let verified = show_dat_evidence(library, dat_evidence);
+    library.edition_sources = Some(std::sync::Arc::new(super::one_per_game::Sources {
+        database: path.to_path_buf(),
+        catalogues: sources.clone(),
+        verified,
+    }));
+    for enrichment in enrichments {
+        if let Some(index) = library.by_id.get(&enrichment.archive_id).copied() {
+            library.games[index].screenscraper = Some(enrichment);
+        }
+    }
+    library.checks_done();
+    library.verification = super::library::VerificationCounts::of(&library.games);
+    library.load_ms = start.elapsed().as_millis();
+    log::debug!(
+        "gui_v2 library: {} games, {} ms",
+        library.games.len(),
+        library.load_ms
+    );
+    Ok(())
+}
+
+/// The multi-disc sets the library shows, from every row it holds.
+pub(super) fn read_disc_sets(
+    library: &mut Library,
+    database: &Database,
+    path: &Path,
+    sources: &std::collections::HashMap<
+        String,
+        archivefs_core::dat::configured_catalogues::ConfiguredCatalogue,
+    >,
+    gate: &archivefs_core::bounded_paths::PathGate,
+) {
+    // Every row the first part read (shown, older location, retired).
+    let archives: Vec<archivefs_core::PersistedArchive> = library
+        .games
+        .iter()
+        .chain(&library.historical)
+        .chain(&library.retired)
+        .map(|game| game.archive.clone())
+        .collect();
+    // Saved sets are shown only while they still count. Reading them is
+    // never a reason for the library not to load.
+    let (mut saved_media_sets, saved_disc_files) =
+        crate::multidisc_launch_view::saved_sets_and_disc_files_within(
+            database, &archives, sources, gate,
+        )
+        .unwrap_or_else(|error| {
+            log::debug!("gui_v2 library: saved multi-disc sets not read: {error}");
+            Default::default()
+        });
+    // The player's own confirmed orders follow; a verified set always wins.
+    let (confirmed, confirmed_orders_problem) = crate::multidisc_launch_view::player_confirmed_sets(
+        path,
+        &archives,
+        &saved_media_sets,
+        gate,
+    );
+    drop(archives);
+    saved_media_sets.extend(confirmed);
+    library.disc_lines = std::sync::Arc::new(crate::multidisc_launch_view::disc_lines_of(
+        &saved_media_sets,
+    ));
+    library.saved_media_sets = std::sync::Arc::new(saved_media_sets);
+    library.saved_disc_files = std::sync::Arc::new(saved_disc_files);
+    library.confirmed_orders_problem = confirmed_orders_problem;
+}
+
+/// What the saved catalogue results say, onto the games they are about: the
+/// whole library, or the few games a check has just saved. Gives back the
+/// entries each verified game matched.
+pub(super) fn show_dat_evidence(
+    library: &mut Library,
+    dat_evidence: archivefs_core::CurrentLibraryDatEvidence,
+) -> std::collections::HashMap<i64, Vec<archivefs_core::editions::VerifiedEntry>> {
     // Current source and content evidence is shared with Game Details.
     for (archive_id, ecosystem) in dat_evidence.exact {
         if let Some(index) = library.by_id.get(&archive_id).copied() {
@@ -3486,31 +3542,13 @@ pub(super) fn library_add_the_rest(
             library.games[index].saved_hashes = Some(hashes);
         }
     }
-    library.edition_sources = Some(std::sync::Arc::new(super::one_per_game::Sources {
-        database: path.to_path_buf(),
-        catalogues: sources.clone(),
-        verified: dat_evidence.exact_entries,
-    }));
     // Other saved DAT evidence, shown as such; never a verification.
     for (archive_id, state) in dat_evidence.states {
         if let Some(index) = library.by_id.get(&archive_id).copied() {
             library.games[index].dat_state = Some(state);
         }
     }
-    for enrichment in enrichments {
-        if let Some(index) = library.by_id.get(&enrichment.archive_id).copied() {
-            library.games[index].screenscraper = Some(enrichment);
-        }
-    }
-    library.checks_done();
-    library.verification = super::library::VerificationCounts::of(&library.games);
-    library.load_ms = start.elapsed().as_millis();
-    log::debug!(
-        "gui_v2 library: {} games, {} ms",
-        library.games.len(),
-        library.load_ms
-    );
-    Ok(())
+    dat_evidence.exact_entries
 }
 
 /// A picture taken from a game's own file, made small. Bounded: a file that

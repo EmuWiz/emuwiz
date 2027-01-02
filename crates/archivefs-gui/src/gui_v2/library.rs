@@ -576,17 +576,37 @@ impl Game {
         self.marked(without_leading_3ds_title_id(&self.title, &self.platform).to_owned())
     }
 
+    /// Whether its own saved identity report names it, no catalogue asked.
+    fn identified_by_its_report(archive: &PersistedArchive) -> bool {
+        let freshness = EvidenceFreshness::from_stored_health(&archive.last_known_health);
+        archive.identity_report.as_ref().is_some_and(|report| {
+            matches!(
+                canonical_identity_for_saved_report(report, freshness).0,
+                CanonicalIdentityStatus::Resolved(_)
+            )
+        })
+    }
+
+    /// Takes off everything the saved catalogue results said about it, as a
+    /// library read starts out, before they are judged again.
+    pub(super) fn forget_dat_evidence(&mut self) {
+        self.identified = Self::identified_by_its_report(&self.archive);
+        self.dat_exact = None;
+        self.verified_system = None;
+        self.dat_exact_hashes = None;
+        self.verified_content = None;
+        self.saved_hashes = None;
+        self.dat_state = None;
+        self.dat_proof_invalidated = false;
+        self.weak_storage = None;
+    }
+
     pub fn from_archive(archive: PersistedArchive) -> Self {
         let title =
             crate::media_sets_page::title_without_cue_suffix(&archive.display_name).to_string();
         let platform = canonical_platform_name(archive.platform.as_deref());
         let freshness = EvidenceFreshness::from_stored_health(&archive.last_known_health);
-        let identified = archive.identity_report.as_ref().is_some_and(|report| {
-            matches!(
-                canonical_identity_for_saved_report(report, freshness).0,
-                CanonicalIdentityStatus::Resolved(_)
-            )
-        });
+        let identified = Self::identified_by_its_report(&archive);
         let attention = archive.last_verified_missing_at.is_some()
             || matches!(
                 archive.last_known_health.as_str(),

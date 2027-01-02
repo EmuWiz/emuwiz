@@ -174,6 +174,39 @@ fn a_pass_that_leaves_games_for_later_is_followed_by_another_then_it_rests() {
 }
 
 #[test]
+fn a_pass_names_the_games_it_saved_and_asks_for_everything_only_when_more_changed() {
+    let named = |games: &[i64]| {
+        let mut made = report(games.len(), games.len(), 0);
+        made.recheck.as_mut().unwrap().saved_games = games.to_vec();
+        made
+    };
+    let mut state = State::default();
+    let now = Instant::now();
+    state.tick(now, ready());
+    let first = named(&[4, 7]);
+    run(&mut state, now, |_, _, _| Ok(first));
+    let second = named(&[9]);
+    run(&mut state, now, |_, _, _| Ok(second));
+    assert_eq!(state.take_what_was_saved(), Saved::Games(vec![4, 7, 9]));
+    assert_eq!(state.take_what_was_saved(), Saved::Nothing);
+    // Updated lists can say something else about every game.
+    let mut updated = named(&[4]);
+    updated.catalogues_changed = true;
+    run(&mut state, now, |_, _, _| Ok(updated));
+    assert_eq!(state.take_what_was_saved(), Saved::Anything);
+    // So can results that moved to other lists, also when a page has already
+    // been told of them; once shown, the next check names its games again.
+    state.results_moved_flag().store(true, Ordering::Relaxed);
+    assert!(state.take_results_moved());
+    let third = named(&[4]);
+    run(&mut state, now, |_, _, _| Ok(third));
+    assert_eq!(state.take_what_was_saved(), Saved::Anything);
+    let fourth = named(&[5]);
+    run(&mut state, now, |_, _, _| Ok(fourth));
+    assert_eq!(state.take_what_was_saved(), Saved::Games(vec![5]));
+}
+
+#[test]
 fn its_own_reload_is_not_a_reason_to_look_again_but_another_reload_is() {
     let mut state = State::default();
     let t0 = Instant::now();
