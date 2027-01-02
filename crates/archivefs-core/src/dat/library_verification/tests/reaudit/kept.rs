@@ -150,3 +150,22 @@ fn a_catalogue_is_read_once_for_all_the_blocks_of_a_check() {
     let report = f.reaudit(3);
     assert_eq!(report.verified, 6);
 }
+
+/// Lists too large to keep are read again for each block, so the blocks must
+/// not become small because of them.
+#[test]
+fn lists_that_cannot_be_kept_are_read_for_few_blocks() {
+    crate::dat::sources::audit_run::KEPT_ROMS_FOR_TEST.set(0);
+    let f = Fixture::legacy_library(120);
+    let read = Cell::new(0);
+    let report = run(&f, &f.plan(), &AtomicBool::new(false), &|p| {
+        if matches!(
+            p,
+            ReauditProgress::Audit(DatAuditProgress::ReadingCatalogue { .. })
+        ) {
+            read.set(read.get() + 1);
+        }
+    });
+    assert_eq!(report.verified, 120);
+    assert!((1..=3).contains(&read.get()), "read {} times", read.get());
+}

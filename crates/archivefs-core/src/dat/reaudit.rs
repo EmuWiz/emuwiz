@@ -2279,11 +2279,23 @@ impl Pace {
         }
     }
 
-    fn learn(&mut self, took: std::time::Duration) {
-        if took < SET_TIME / 2 {
+    /// From one set: how long it took, how much of that went to preparing its
+    /// catalogues, and how much of that the next set costs again (catalogues
+    /// too large to keep). Preparing says nothing about the games, so it
+    /// never makes a set smaller; what it costs again is shared by enough
+    /// games to stay a small part of the whole. Such a set may take longer
+    /// than [`FINISH_SET_WITHIN`], and a stop can then still lose it.
+    fn learn(
+        &mut self,
+        took: std::time::Duration,
+        (preparing, again): (std::time::Duration, std::time::Duration),
+    ) {
+        let games = took.saturating_sub(preparing);
+        let aim = SET_TIME.max(again * 4);
+        if games < aim / 2 {
             self.games = (self.games * 2).min(1_000);
             self.bytes = (self.bytes * 2).min(8 * 1024 * 1024 * 1024);
-        } else if took > SET_TIME {
+        } else if games > aim {
             self.games = (self.games / 2).max(1);
             self.bytes = (self.bytes / 2).max(8 * 1024 * 1024);
         }
@@ -2469,6 +2481,7 @@ impl RunReuse {
     /// After a failed attempt: nothing kept is trusted for the next one.
     fn forget(&self, source_id: &str) {
         self.catalogues.borrow_mut().remove(source_id);
+        self.prepared.forget();
         // A set that failed may have failed because the library changed.
         *self.library.borrow_mut() = None;
     }
@@ -4762,7 +4775,7 @@ fn run_locked(
                         &reuse,
                     ),
                 });
-            pace.learn(began.elapsed());
+            pace.learn(began.elapsed(), reuse.prepared.take_preparing());
             let by_path: HashMap<&Path, &ReauditItem> =
                 set.iter().map(|item| (item.path.as_path(), item)).collect();
             let mut notes: Vec<(i64, PathBuf, String)> = outcome.dropped;
@@ -5105,3 +5118,63 @@ mod relink_entry_tests;
 #[cfg(test)]
 #[path = "reaudit_settle_tests.rs"]
 mod settle_tests;
+
+#[cfg(test)]
+mod pace_tests {
+    use super::{Pace, ReauditLimits, SET_TIME};
+    use std::time::Duration;
+
+    const NONE: (Duration, Duration) = (Duration::ZERO, Duration::ZERO);
+    const MOST: ReauditLimits = ReauditLimits {
+        max_games_per_set: 250,
+        max_bytes_per_set: u64::MAX,
+    };
+
+    /// 1,000 games of `each`, with lists that take `lists` for every set.
+    fn sets_for(each: Duration, lists: Duration) -> Vec<usize> {
+        let (mut pace, mut left, mut sets) = (Pace::new(), 1_000, Vec::new());
+        while left > 0 {
+            let games = pace.limits(MOST).max_games_per_set.min(left);
+            left -= games;
+            sets.push(games);
+            pace.learn(each * games as u32 + lists, (lists, lists));
+        }
+        sets
+    }
+
+    #[test]
+    fn lists_read_again_for_every_set_do_not_make_the_sets_smaller() {
+        // Ten seconds of lists for each set, games of a hundredth of a second.
+        let sets = sets_for(Duration::from_millis(10), Duration::from_secs(10));
+        assert!(sets.len() <= 7, "{sets:?}");
+        assert!(
+            sets.iter().rev().skip(1).all(|games| *games >= 25),
+            "{sets:?}"
+        );
+    }
+
+    #[test]
+    fn slow_games_make_the_sets_smaller_and_quick_ones_larger() {
+        let slow = sets_for(Duration::from_secs(1), Duration::ZERO);
+        assert!(
+            slow[5..].iter().all(|games| (1..=6).contains(games)),
+            "{slow:?}"
+        );
+        let quick = sets_for(Duration::from_millis(1), Duration::ZERO);
+        assert_eq!(quick[..4], [25, 50, 100, 200]);
+    }
+
+    /// The first set reads the lists and keeps them: that time is not the
+    /// games', and no later set has it.
+    #[test]
+    fn preparing_the_lists_once_does_not_count() {
+        let mut pace = Pace::new();
+        pace.learn(
+            Duration::from_secs(61),
+            (Duration::from_secs(60), Duration::ZERO),
+        );
+        assert_eq!(pace.games, 50);
+        pace.learn(SET_TIME * 2, NONE);
+        assert_eq!(pace.games, 25);
+    }
+}

@@ -638,6 +638,27 @@ const KEPT_CATALOGUE_ROMS: usize = 400_000;
 struct KeptCatalogues {
     by_path: std::collections::HashMap<PathBuf, std::rc::Rc<PreparedCatalogue>>,
     roms: usize,
+    /// Time spent preparing catalogues since this was last asked, and how
+    /// much of it went to ones that are not kept and cost it again each time.
+    preparing: Duration,
+    preparing_again: Duration,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own [`KEPT_CATALOGUE_ROMS`].
+    pub(crate) static KEPT_ROMS_FOR_TEST: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(KEPT_CATALOGUE_ROMS) };
+}
+
+#[cfg(test)]
+fn kept_catalogue_roms() -> usize {
+    KEPT_ROMS_FOR_TEST.get()
+}
+
+#[cfg(not(test))]
+fn kept_catalogue_roms() -> usize {
+    KEPT_CATALOGUE_ROMS
 }
 
 thread_local! {
@@ -657,7 +678,25 @@ impl KeepingCatalogues {
 
     /// Nothing prepared so far is used again.
     pub(crate) fn forget(&self) {
-        KEPT.with_borrow_mut(|kept| *kept = Some(KeptCatalogues::default()));
+        KEPT.with_borrow_mut(|kept| {
+            if let Some(kept) = kept {
+                kept.by_path.clear();
+                kept.roms = 0;
+            }
+        });
+    }
+
+    /// How long catalogues were prepared since this was last asked: all of
+    /// it, and the part that the next files will cost again.
+    pub(crate) fn take_preparing(&self) -> (Duration, Duration) {
+        KEPT.with_borrow_mut(|kept| {
+            kept.as_mut().map_or_else(Default::default, |kept| {
+                (
+                    std::mem::take(&mut kept.preparing),
+                    std::mem::take(&mut kept.preparing_again),
+                )
+            })
+        })
     }
 }
 
@@ -682,18 +721,20 @@ fn prepared_catalogue(
     {
         return Ok(kept);
     }
+    let began = std::time::Instant::now();
     let prepared = std::rc::Rc::new(prepare_catalogue(request, cancel, on_progress)?);
-    if may_keep {
-        KEPT.with_borrow_mut(|kept| {
-            if let Some(kept) = kept
-                && kept.roms.saturating_add(prepared.roms) <= KEPT_CATALOGUE_ROMS
-            {
-                kept.roms += prepared.roms;
-                kept.by_path
-                    .insert(request.dat_path.clone(), prepared.clone());
-            }
-        });
-    }
+    let took = began.elapsed();
+    KEPT.with_borrow_mut(|kept| {
+        let Some(kept) = kept else { return };
+        kept.preparing += took;
+        if may_keep && kept.roms.saturating_add(prepared.roms) <= kept_catalogue_roms() {
+            kept.roms += prepared.roms;
+            kept.by_path
+                .insert(request.dat_path.clone(), prepared.clone());
+        } else {
+            kept.preparing_again += took;
+        }
+    });
     Ok(prepared)
 }
 
