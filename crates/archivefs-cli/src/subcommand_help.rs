@@ -72,6 +72,11 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
         "List, clear and switch EmuWiz's local record of the games it started.",
         crate::play_history::HELP,
     ),
+    detailed(
+        "gaming-mode",
+        "Say by hand that somebody is playing: background work waits, and it ends by itself.",
+        crate::gaming_mode::HELP,
+    ),
     brief(
         "discovery",
         "Read-only native Discovery preparation: discovery preview-paths --request FILE --sha256 PIN [--database FILE] [--config FILE] --save FILE",

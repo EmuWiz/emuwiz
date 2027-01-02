@@ -1509,6 +1509,57 @@ fn the_person_can_identify_beside_a_running_game_until_it_ends() {
     assert!(state.tick(later, ready()));
 }
 
+/// r15 (owner: "Support a manual gaming mode where automatic detection is
+/// unavailable"): the switch holds identification exactly like a game that
+/// was found, says plainly that it is on, offers no "identify anyway", and
+/// identification carries on by itself when it is switched off.
+#[test]
+fn gaming_mode_holds_identification_like_a_game_until_it_is_switched_off() {
+    let now = Instant::now();
+    let mut state = State::default();
+    state.tick(now, ready());
+    let later = now + FIRST_DELAY + Duration::from_secs(1);
+    assert!(!state.in_gaming_mode());
+
+    let four_hours = gaming_mode_choices()[2].1;
+    state.set_gaming_mode(Some(four_hours), later);
+    assert!(state.in_gaming_mode());
+    assert!(!state.free_of_games(), "the catalogue update waits too");
+    let playing = Frame {
+        gaming: true,
+        ..ready()
+    };
+    assert!(!state.tick(later, playing));
+    let line = state.status_line();
+    assert!(
+        line.starts_with(
+            "Paused because gaming mode is on (you switched it on; it ends by itself in 4 h)"
+        ),
+        "{line}"
+    );
+    let hold = state.status_part().hold.expect("held");
+    assert_eq!(hold.step(), None, "ended by its own switch only");
+    state.identify_anyway(later);
+    assert!(!state.tick(later, playing), "not beside gaming mode");
+
+    state.set_gaming_mode(None, later);
+    assert!(!state.in_gaming_mode());
+    // With no end, when that is what was chosen.
+    let until_off = gaming_mode_choices()[3];
+    assert_eq!(until_off.0, "Until I switch it off");
+    state.set_gaming_mode(Some(until_off.1), later);
+    assert!(
+        state
+            .status_line()
+            .contains("it stays on until you switch it off"),
+        "{}",
+        state.status_line()
+    );
+    state.set_gaming_mode(None, later);
+    assert!(state.free_of_games());
+    assert!(state.tick(later, ready()), "carries on by itself");
+}
+
 #[test]
 fn the_shared_status_says_why_identification_waits() {
     let now = Instant::now();

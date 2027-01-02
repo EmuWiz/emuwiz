@@ -10,6 +10,11 @@ import local_researcher as R
 import rosetta_research as RR
 import rosetta_providers as P
 import rosetta_systems as RS
+import rosetta_lease as L
+import rosetta_record as JR
+import rosetta_verify as V
+
+MODEL_WAIT = 1800   # seconds a job waits for Big Brain's model (a cold start may take 25 minutes); a running game ends the wait with its reason
 
 SUPPORTED = {k: v['name'] for k, v in RS.PROFILES.items()}
 def event(**k): print('EVENT ' + json.dumps(k), flush=True)
@@ -59,6 +64,53 @@ def add_to_discoveries(r):
     tmp = path + '.tmp'; json.dump(doc, open(tmp, 'w'), indent=1); os.replace(tmp, path)
     return added
 
+def big_brain(lease, prov, minutes, game, pname):
+    """Holds Big Brain's model for the rest of the job when this provider is Big Brain's own address; any other provider is left alone.
+    Returns (lease, None) to go on, or (lease, reason) when the model cannot be had now. The controller decides; the job never starts,
+    stops or switches the model, and a lease is released when the job ends, however it ends."""
+    if lease is not None and lease.held: return lease, None
+    if not L.is_big_brain(prov.get('base_url')): return lease, None
+    lease = L.Lease(f'research-centre-{os.getpid()}', int(minutes) + 10)
+    say = lambda a: event(ev='resources', game=game, profile=pname, state=(a or {}).get('state'), gaming=bool((a or {}).get('gaming')),
+                          waiting=bool((a or {}).get('waiting_for_resources')), text=L.why_not(a))
+    event(ev='resources', game=game, profile=pname, state='requested', gaming=False, waiting=True, text='Asking Big Brain for its model.')
+    ok, why = lease.wait(MODEL_WAIT, stopped=lambda: os.path.exists(RR.STOP), say=say)
+    if ok:
+        R.gpu_decision = L.decision   # while Big Brain's model is used, its controller alone says when a game has priority
+        event(ev='resources', game=game, profile=pname, state='ready', gaming=False, waiting=False, text='Big Brain\'s model is ready.')
+    return lease, (None if ok else why)
+
+def close_record(rec, r, minutes):
+    """After a run: its findings go into the record as experimental, then the targeted check, then the final state. A screen that
+    merely changed stays experimental; only a value seen to fall without the code and hold with it, twice, is marked verified."""
+    try: found = json.load(open(os.path.join(R.ROOT, r['out'], 'recipes.json')))
+    except Exception: found = []
+    run = r.get('out') or ''
+    rec.add_findings(run, found)
+    rec.set('verifying')
+    source = {f'{run}#{n}': f for n, f in enumerate(found, 1)}
+    def check(f):
+        """A finding is checked only when the engine named the value it is about (`recipe.watch`) and ran its experiment at least
+        twice (`verify_runs`: the experiments' file prefixes). Everything else stays experimental."""
+        src = source.get(f['id']) or {}; watch = (src.get('recipe') or {}).get('watch') or {}; runs = src.get('verify_runs') or []
+        kind = (src.get('recipe') or {}).get('verify_kind') or (V.VALUE_HOLDS if 'addr' in watch else None)
+        if kind is None: return None
+        f['kind'] = kind
+        if V.not_yet(kind): f['verification'] = V.not_yet(kind); return None
+        if 'addr' not in watch or len(runs) < V.MIN_RUNS: return None
+        if not isinstance(src.get('verify_alive'), list) or not isinstance(src.get('verify_same_start'), list): return None   # no screen comparison, no verdict
+        size, mask = int(watch.get('size') or 1), 0x1ffff if r.get('system') == 'snes' else 0xffff
+        at = int(watch['addr']) & mask
+        if any(not at <= (int(w['addr']) & mask) < at + size for w in (src.get('recipe') or {}).get('ram_writes') or []):
+            f['verification'] = 'the code also writes somewhere other than the watched value, so holding it proves nothing'; return None
+        kept = f"verification-{f['id'].rsplit('#', 1)[-1]}.json"
+        v = V.check([os.path.join(R.ROOT, p) for p in runs], int(watch['addr']), size, mask,
+                    alive=src.get('verify_alive'), same_start=src.get('verify_same_start'), save_to=os.path.join(rec.dir, kept))
+        f['evidence'] = kept; f['verification'] = v['why']
+        return v['passed'] is True
+    rec.finish(r.get('seconds') or 0, minutes, rec.verify(check))
+    event(ev='record', game=os.path.basename(r.get('file') or ''), job_key=rec.key, state=rec.doc['state'], text=rec.doc['reason'])
+
 def main(jobfile):
     job = json.load(open(jobfile)); mode = job['mode']
     if job['system'] not in SUPPORTED: sys.exit(f"{job['system']}: not supported yet. Only {', '.join(SUPPORTED.values())} has the disassembler and emulator tools.")
@@ -74,11 +126,21 @@ def main(jobfile):
     except OSError: sys.exit('research is already running (the `rosetta` loop or another job holds the lock)')
     open(RR.PIDF, 'w').write(str(os.getpid()))
     if mode == 'documented': R.set_provider({'name': 'documented', 'model': '-', 'base_url': 'http://127.0.0.1'})   # emulator only: no model, nothing to unload
-    total, n, results = len(games) * len(profs), 0, []
+    total, n, results, lease, current = len(games) * len(profs), 0, [], None, None
+    budget = job.get('budget') or {}; total_minutes = budget.get('total_minutes'); began = time.time()
     event(ev='start', total=total, mode=mode, games=len(games), profiles=[p for p in profs if p])
     try:
         for fname in games:
             sha = R.hashlib.sha1(open(RS.game_path(gdir, fname), 'rb').read()).hexdigest()   # an absolute path works with no games folder set
+            rec = None
+            if mode != 'documented':   # a look with a model gets one permanent record per exact game and objective
+                rec = JR.Record(RR.DIR, sha, {k: job.get(k) for k in ('system', 'mode', 'profiles', 'minutes', 'max_turns', 'objective', 'preset', 'budget')} | {'game': os.path.basename(fname)})
+                before = rec.earlier(); blocked = None if job.get('again') else rec.blocked_by(before)
+                if blocked:
+                    n += len(profs); event(ev='skipped', game=os.path.basename(fname), job_key=rec.key, text=blocked); continue
+                if total_minutes and time.time() - began >= total_minutes * 60:
+                    n += len(profs); event(ev='skipped', game=os.path.basename(fname), job_key=rec.key, text='not started: the time set for the whole job is used up'); continue
+                rec.begin(before); current = rec
             for pname in profs:
                 n += 1
                 if RR.os.path.exists(RR.STOP): raise RR.Stop()
@@ -94,9 +156,18 @@ def main(jobfile):
                          'tokens_in': 0, 'tokens_out': 0, 'documented_entries': len(documented_for(fname))}
                 else:
                     prov = P.get(pname); R.set_provider(prov)
+                    minutes = budget.get('minutes_per_game') or job.get('minutes') or prov['minutes_per_game']
+                    if budget.get('local_only', True) and not JR.is_local(prov.get('base_url')):   # a paid or remote service is never used by a job that did not switch this off on purpose
+                        rec.set('failed', 'this provider is not a local model and the job allows local models only'); event(ev='error', game=fname, profile=pname, text=rec.doc['reason']); continue
+                    rec.set('waiting_for_resources')
+                    lease, why = big_brain(lease, prov, minutes, fname, pname)
+                    if why == 'stopped': raise RR.Stop()
+                    if why: rec.set('failed', why); event(ev='error', game=fname, profile=pname, text=why); continue
                     try: R.start_model()    # only checks the endpoint answers
-                    except SystemExit as e: event(ev='error', game=fname, profile=pname, text=str(e)); continue
-                    if prov.get('tools_ok') is not True: event(ev='error', game=fname, profile=pname, text='this model has not passed the tool-calling capability check'); continue
+                    except SystemExit as e: rec.set('failed', str(e)[:300]); event(ev='error', game=fname, profile=pname, text=str(e)); continue
+                    if prov.get('tools_ok') is not True:
+                        rec.set('failed', 'this model has not passed the tool-calling capability check'); event(ev='error', game=fname, profile=pname, text=rec.doc['reason']); continue
+                    rec.set('running', lease=(lease.name if lease is not None and lease.held else None))
                     known = ''
                     if mode == 'combined':
                         notes = documented_for(fname)
@@ -105,17 +176,23 @@ def main(jobfile):
                     obj = job.get('objective') or {}
                     if obj.get('instruction'):   # what the person asked to look for, in addition to the usual search; the emulator still decides what counts
                         known += "\n\nTHE PERSON'S OBJECTIVE FOR THIS GAME (" + str(obj.get('kind', ''))[:20] + "): " + str(obj['instruction'])[:700]
-                    try: r = R.investigate(fname, minutes=job.get('minutes') or prov['minutes_per_game'], max_turns=job.get('max_turns') or prov['max_turns'], known=known, system=job['system'])
+                    try: r = R.investigate(fname, minutes=minutes, max_turns=job.get('max_turns') or prov['max_turns'], known=known, system=job['system'])
                     except RR.Stop: raise   # the person pressed Stop: that is not an error
-                    except Exception as ex: event(ev='error', game=fname, profile=pname, text=f'{type(ex).__name__}: {P.redact(ex, prov)}'[:300]); continue
+                    except Exception as ex:
+                        text = f'{type(ex).__name__}: {P.redact(ex, prov)}'[:300]; rec.set('failed', text); event(ev='error', game=fname, profile=pname, text=text); continue
+                    close_record(rec, r, minutes)
                 try: r['catalogued'] = add_to_discoveries(r) if mode != 'documented' else 0
                 except Exception as ex: r['catalogued'] = 0; print('   catalogue note not written:', ex, flush=True)
                 r.update(profile=pname, mode=mode); results.append(r)
                 RR.mark(f"centre:{pname}:{mode}:{sha}", **{k: v for k, v in r.items() if k != 'profile'})
                 event(ev='result', **r)
         RR.now('job finished')
-    except RR.Stop: RR.now('job stopped by you'); event(ev='stopped')
+    except RR.Stop:
+        RR.now('job stopped by you'); event(ev='stopped')
+        if current is not None and current.doc['state'] not in ('done', 'stopped', 'failed'): current.set('stopped', 'stopped by you')
     finally:
+        if current is not None and current.doc['state'] not in ('done', 'stopped', 'failed'): current.set('failed', 'the job ended before this game was finished')
+        if lease is not None: lease.release()
         if len(profs) > 1 and results:
             os.makedirs(RR.DIR + '/centre', exist_ok=True)
             path = RR.DIR + f"/centre/compare-{datetime.datetime.now().strftime('%Y%m%dT%H%M%S')}.json"
