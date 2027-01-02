@@ -456,7 +456,22 @@ impl BesideGames {
             && let Ok(bytes) = serde_json::to_vec(&known)
         {
             let _ = crate::homebrew_library::write_atomic(&store.join(KNOWN_FOLDERS), &bytes);
-            if let Ok(bytes) = serde_json::to_vec(&self.mounts) {
+            // A place that is an ordinary folder with files in it now is no
+            // mount any more. An empty one may only be waiting for its mount.
+            let live: BTreeSet<PathBuf> = crate::external_collections::external_collections(&[])
+                .into_iter()
+                .map(|collection| collection.mount_point)
+                .collect();
+            let mounts: BTreeSet<&PathBuf> = self
+                .mounts
+                .iter()
+                .filter(|place| {
+                    live.contains(*place)
+                        || !std::fs::read_dir(place)
+                            .is_ok_and(|mut entries| entries.next().is_some())
+                })
+                .collect();
+            if let Ok(bytes) = serde_json::to_vec(&mounts) {
                 let _ = crate::homebrew_library::write_atomic(&store.join(KNOWN_MOUNTS), &bytes);
             }
             // A rename recorded while this pass ran is lost with it: its
@@ -511,6 +526,13 @@ impl BesideGames {
             let Some(kind) = kind_of(&media) else {
                 continue;
             };
+            // A mount can itself be called "media" or "covers": nothing in
+            // one is ever listed, whatever its name.
+            if media.ancestors().any(|folder| self.mounts.contains(folder))
+                || (self.local_only && crate::identity_source::hashing::is_remote(&media))
+            {
+                continue;
+            }
             let changed = changed_at(&media);
             let kept = match (&self.store, changed) {
                 (Some(store), Some(changed)) => {
@@ -816,5 +838,32 @@ mod tests {
             assert!(kind_of(Path::new(name)).is_some(), "{name}");
         }
         assert!(PICTURE_FOLDERS.contains(&"wheels"));
+    }
+
+    #[test]
+    fn a_mount_named_like_a_picture_folder_is_never_listed() {
+        let folder = tempfile::tempdir().unwrap();
+        let system = folder.path().join("psx");
+        let mount = system.join("media");
+        touch(&mount.join("covers/Game.png"));
+        let mut beside = BesideGames::with_store(None);
+        beside.mounts.insert(mount);
+        assert!(beside.for_game(&system.join("Game.cue")).is_empty());
+        assert_eq!(beside.listed, 0);
+    }
+
+    #[test]
+    fn a_remembered_mount_that_is_an_ordinary_folder_now_is_forgotten() {
+        let folder = tempfile::tempdir().unwrap();
+        let store = folder.path().join("store");
+        let used = folder.path().join("gb/was-a-mount");
+        let waiting = folder.path().join("gba/ratarmount");
+        touch(&used.join("Game.gb"));
+        std::fs::create_dir_all(&waiting).unwrap();
+        let gone = folder.path().join("psx/ratarmount");
+        let mut beside = BesideGames::with_store(Some(store.clone()));
+        beside.mounts.extend([used, waiting.clone(), gone.clone()]);
+        beside.remember_folders();
+        assert_eq!(read_mounts(&store), BTreeSet::from([waiting, gone]));
     }
 }
