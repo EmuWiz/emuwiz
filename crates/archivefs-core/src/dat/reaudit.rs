@@ -2838,12 +2838,13 @@ pub fn checked_without_result(
 /// `configured` is the list from [`ReauditCatalogues::configured`]: making it
 /// validates and digests every installed catalogue, which a run over many
 /// games or systems must do once, never once per system in the middle of its
-/// games.
+/// games. `None` also when `stop` was set before the last catalogue was read.
 pub fn current_choice_in(
     catalogues: &ReauditCatalogues,
     configured: &HashMap<String, ConfiguredCatalogue>,
     platform: &str,
     path: &Path,
+    stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> Option<(String, String)> {
     let platform = crate::canonical_platform_for_alias(platform)?;
     let resolve = |id: &str| catalogues.resolve_in(configured, id);
@@ -2853,11 +2854,11 @@ pub fn current_choice_in(
         &|p| catalogues.for_platform(p),
         &resolve,
         &mut Vec::new(),
-        None,
+        stop,
         None,
     );
     if asks_package_lists(platform, path) {
-        chosen = with_package_lists(platform, chosen, configured, &resolve, None, None);
+        chosen = with_package_lists(platform, chosen, configured, &resolve, stop, None);
     }
     let chosen = chosen.ok()?;
     Some((chosen.source_id, chosen.sha256))
@@ -2883,6 +2884,13 @@ impl CheckedWithoutResultIndex {
             }
         }
         Ok(Self { latest })
+    }
+
+    /// The files these notes are about.
+    pub fn paths(&self) -> std::collections::HashSet<&Path> {
+        (self.latest.values())
+            .map(|note| note.path.as_path())
+            .collect()
     }
 
     /// [`Self::get`], but a note made against catalogues other than the ones

@@ -1327,6 +1327,17 @@ impl Database {
         evidence_mark(&mut self.evidence_mark_query()?, archive_id)
     }
 
+    /// [`Self::dat_evidence_mark`] and [`Self::dat_name_decision`] for a run
+    /// over many games: the same answers, each read when it is asked for, with
+    /// the two queries prepared once. Preparing them took longer than running
+    /// them.
+    pub(crate) fn saved_check_queries(&self) -> Result<SavedCheckQueries<'_>> {
+        Ok(SavedCheckQueries {
+            mark: self.evidence_mark_query()?,
+            names: self.name_rows_query()?,
+        })
+    }
+
     /// Every saved row about one game's checks, in a fixed order.
     fn evidence_mark_query(&self) -> Result<rusqlite::Statement<'_>> {
         self.connection
@@ -1856,11 +1867,7 @@ impl Database {
         archive_id: i64,
         catalogues: &HashMap<String, ConfiguredCatalogue>,
     ) -> Result<DatNameDecision> {
-        let rows = self.judged_name_rows(archive_id, catalogues)?;
-        Ok(rows.map_or_else(
-            || DatNameDecision::NotUsable(UNREADABLE_SAVED_CHECK.into()),
-            |rows| decide_dat_name(&rows),
-        ))
+        name_decision(&mut self.name_rows_query()?, archive_id, catalogues)
     }
 
     /// The item's saved rows judged now. `None`: one of them is unreadable.
@@ -1869,29 +1876,74 @@ impl Database {
         archive_id: i64,
         catalogues: &HashMap<String, ConfiguredCatalogue>,
     ) -> Result<Option<Vec<SavedDatNameRow>>> {
-        let mut statement = self.connection.prepare(
+        judged_name_rows(&mut self.name_rows_query()?, archive_id, catalogues)
+    }
+
+    fn name_rows_query(&self) -> Result<rusqlite::Statement<'_>> {
+        self.connection.prepare(
             "SELECT d.dat_source_id, d.facts_json, a.size_bytes, p.platform, a.absolute_path_cached, \
                     d.revision_marked_stale, a.last_verified_missing_at IS NOT NULL, d.verification_state \
              FROM library_dat_identities d JOIN archives a ON a.id = d.archive_id \
              LEFT JOIN platform_assignments p ON p.archive_id = a.id AND p.is_current = 1 \
              WHERE d.archive_id = ?1 ORDER BY d.dat_source_id",
-        ).map_err(|error| db_error("failed to prepare verified DAT name query", error))?;
-        let mut rows = statement
-            .query(params![archive_id])
-            .map_err(|error| db_error("failed to query verified DAT name", error))?;
-        let mut judged = Vec::new();
-        while let Some(row) = rows
-            .next()
-            .map_err(|error| db_error("failed to read verified DAT name", error))?
-        {
-            // Unreadable saved evidence is never a name; it is reported.
-            let Some((name_row, _)) = judge_name_row(row, catalogues)? else {
-                return Ok(None);
-            };
-            judged.push(name_row);
-        }
-        Ok(Some(judged))
+        ).map_err(|error| db_error("failed to prepare verified DAT name query", error))
     }
+}
+
+/// See [`Database::saved_check_queries`].
+pub(crate) struct SavedCheckQueries<'db> {
+    mark: rusqlite::Statement<'db>,
+    names: rusqlite::Statement<'db>,
+}
+
+impl SavedCheckQueries<'_> {
+    /// [`Database::dat_evidence_mark`].
+    pub(crate) fn mark(&mut self, archive_id: i64) -> Result<u64> {
+        evidence_mark(&mut self.mark, archive_id)
+    }
+
+    /// [`Database::dat_name_decision`].
+    pub(crate) fn name_decision(
+        &mut self,
+        archive_id: i64,
+        catalogues: &HashMap<String, ConfiguredCatalogue>,
+    ) -> Result<DatNameDecision> {
+        name_decision(&mut self.names, archive_id, catalogues)
+    }
+}
+
+fn name_decision(
+    query: &mut rusqlite::Statement<'_>,
+    archive_id: i64,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+) -> Result<DatNameDecision> {
+    let rows = judged_name_rows(query, archive_id, catalogues)?;
+    Ok(rows.map_or_else(
+        || DatNameDecision::NotUsable(UNREADABLE_SAVED_CHECK.into()),
+        |rows| decide_dat_name(&rows),
+    ))
+}
+
+fn judged_name_rows(
+    query: &mut rusqlite::Statement<'_>,
+    archive_id: i64,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+) -> Result<Option<Vec<SavedDatNameRow>>> {
+    let mut rows = query
+        .query(params![archive_id])
+        .map_err(|error| db_error("failed to query verified DAT name", error))?;
+    let mut judged = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|error| db_error("failed to read verified DAT name", error))?
+    {
+        // Unreadable saved evidence is never a name; it is reported.
+        let Some((name_row, _)) = judge_name_row(row, catalogues)? else {
+            return Ok(None);
+        };
+        judged.push(name_row);
+    }
+    Ok(Some(judged))
 }
 
 fn evidence_mark(query: &mut rusqlite::Statement<'_>, archive_id: i64) -> Result<u64> {
