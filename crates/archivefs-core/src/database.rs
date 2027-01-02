@@ -96,7 +96,7 @@ pub mod automatic_titles;
 mod cd32_installs;
 mod disc_layout;
 pub use disc_layout::system_is_only_from_a_folder;
-mod library_platforms;
+pub mod library_platforms;
 pub mod library_titles;
 mod new_folder;
 #[cfg(test)]
@@ -30346,6 +30346,46 @@ echo "$out"
                 let mut gba = counts["Game Boy Advance"].clone();
                 gba.sort();
                 assert_eq!(gba, [(DatEcosystem::NoIntro, 2), (DatEcosystem::Tosec, 1)]);
+
+                database.close().unwrap();
+                let _ = fs::remove_dir_all(&root);
+            }
+
+            /// Arcade games are saved as sets: a complete one counts for MAME
+            /// beside files matched by themselves, and never twice.
+            #[test]
+            fn a_complete_arcade_set_counts_for_its_provider() {
+                let (root, mut database) = open("cov-sets-by-provider");
+                let whole = "\"complete\"";
+                let fine = "\"satisfied\"";
+                let mame = Some("\"m_a_m_e_arcade\"");
+                for (name, state, needs, list, stale) in [
+                    ("whole.zip", whole, fine, mame, false),
+                    ("alone.zip", whole, "\"not_applicable\"", None, false),
+                    ("part.zip", "\"incomplete\"", fine, mame, false),
+                    ("no-parent.zip", whole, "\"missing\"", mame, false),
+                    ("earlier.zip", whole, fine, mame, true),
+                ] {
+                    let id = on_platform(&mut database, name, "Arcade");
+                    // The same set by two lists is one file.
+                    for source in ["mame-a", "mame-b"] {
+                        database
+                            .connection
+                            .execute(
+                                "INSERT INTO dat_set_audit_results \
+                                 (archive_id, archive_path, source_id, game_name, platform, \
+                                  set_state_json, dependency_state_json, ecosystem, \
+                                  audited_at, stale) \
+                                 VALUES (?1, ?2, ?3, 'set', 'arcade', ?4, ?5, ?6, '1', ?7)",
+                                params![id, name.as_bytes(), source, state, needs, list, stale],
+                            )
+                            .unwrap();
+                    }
+                }
+                let counts = database.verified_files_by_ecosystem().unwrap();
+                assert_eq!(counts["Arcade"], [(DatEcosystem::MAMESoftwareList, 2)]);
+                let lacking = database.incomplete_sets_by_ecosystem().unwrap();
+                assert_eq!(lacking["Arcade"], [(DatEcosystem::MAMESoftwareList, 2)]);
 
                 database.close().unwrap();
                 let _ = fs::remove_dir_all(&root);
