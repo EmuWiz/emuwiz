@@ -3000,6 +3000,28 @@ pub(super) fn several_entries(row: &RuleRow) -> bool {
     })
 }
 
+/// How far a preview is: how many games were chosen, how many are listed with
+/// their result, how many have one that is not listed yet (it comes with the
+/// next part, or at the end when two games trade names), and how many are
+/// still to come. The four always add up.
+pub(super) fn progress_words(done: usize, total: usize, listed: usize) -> String {
+    use super::browse_play::thousands;
+    let listed = listed.min(total);
+    let done = done.clamp(listed, total);
+    let waiting = done - listed;
+    let held = if waiting == 0 {
+        String::new()
+    } else {
+        format!("{} worked out and listed soon, ", thousands(waiting))
+    };
+    format!(
+        "{} games chosen: {} listed below, {held}{} still to come.",
+        thousands(total),
+        thousands(listed),
+        thousands(total - done)
+    )
+}
+
 /// What the page and Mr Wizzy say about arcade sets: how many keep their
 /// file names, and apart from that how many shown titles can be improved.
 pub(super) fn arcade_sets_words(sets: usize, titles: usize) -> Option<String> {
@@ -3373,6 +3395,31 @@ mod tests {
     /// "Use it and check these games" was the first thing to want the
     /// catalogue page in a new window: it found no workflows and said the
     /// list was "not available now".
+    /// The owner's own figures of 2 January 2027: every game is in one part.
+    #[test]
+    fn a_running_preview_says_chosen_listed_waiting_and_to_come() {
+        assert_eq!(
+            progress_words(35_427, 142_874, 35_400),
+            "142,874 games chosen: 35,400 listed below, 27 worked out and listed soon, 107,447 still to come."
+        );
+        assert_eq!(
+            progress_words(0, 9, 0),
+            "9 games chosen: 0 listed below, 9 still to come."
+        );
+        // The list can be read a moment after the counter: never a minus.
+        assert_eq!(
+            progress_words(100, 300, 200),
+            "300 games chosen: 200 listed below, 100 still to come."
+        );
+        let running = RuleState {
+            control: Some(Default::default()),
+            total: 300,
+            ..Default::default()
+        };
+        assert_eq!(running.counts_line(), Some(frame_memo::COUNTS_SO_FAR));
+        assert_eq!(RuleState::default().counts_line(), None);
+    }
+
     #[test]
     fn choosing_a_list_in_a_new_window_makes_the_catalogue_workflows() {
         let context = egui::Context::default();

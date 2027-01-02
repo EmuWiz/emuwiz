@@ -375,7 +375,8 @@ fn progress_and_result(
     }
     if let Some((done, total)) = state.progress() {
         ui.label(
-            egui::RichText::new(format!("Checked {done} of {total} games")).size(page_kit::BODY),
+            egui::RichText::new(super::progress_words(done, total, state.rows.len()))
+                .size(page_kit::BODY),
         );
         if let Some(words) = state.slow_game_words() {
             ui.label(
@@ -534,28 +535,6 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
                 set_filter(state, filter);
             }
         }
-        // Check Again for what is shown that a check can still help; games
-        // settled against the current lists are not offered (owner 2027-01-01).
-        let name = format!(
-            "check-again:{:?}:{}:{}",
-            state.filter,
-            state.system,
-            state.no_catalogue_for.len()
-        );
-        let again = state.memoised(name, || super::check_again_paths(state).len());
-        if again > 0
-            && page_kit::secondary_button(ui, &format!("Check again ({again})"))
-                .on_hover_text(
-                    "Checks the games shown here that still wait for a check. Games already \
-                     checked against the current lists are left out: add or update a list to \
-                     try those again. Nothing is renamed.",
-                )
-                .clicked()
-        {
-            state.why_asked = Some(super::why_not_ready::WhyAction::Check(
-                super::check_again_paths(state),
-            ));
-        }
         let systems = systems(state);
         if !wide && systems.len() > 1 {
             wrap_before(ui, 220.0);
@@ -581,6 +560,29 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
             }
         }
     });
+    // An action, not a category: it stands apart from the pills. It takes what
+    // is shown that a check can still help; games settled against the current
+    // lists are not offered (owner 2027-01-01 and 2027-01-02).
+    let name = format!(
+        "check-again:{:?}:{}:{}",
+        state.filter,
+        state.system,
+        state.no_catalogue_for.len()
+    );
+    let again = state.memoised(name, || super::check_again_paths(state).len());
+    if again > 0
+        && page_kit::secondary_button(ui, &format!("Check again ({again})"))
+            .on_hover_text(
+                "Checks the games shown here that still wait for a check. Games already \
+                 checked against the current lists are left out: add or update a list to \
+                 try those again. Nothing is renamed.",
+            )
+            .clicked()
+    {
+        state.why_asked = Some(super::why_not_ready::WhyAction::Check(
+            super::check_again_paths(state),
+        ));
+    }
     if let Some(line) = state.counts_line() {
         ui.label(
             egui::RichText::new(line)
