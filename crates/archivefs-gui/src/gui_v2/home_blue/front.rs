@@ -581,6 +581,12 @@ impl App {
             checking,
             note.clone(),
         );
+        // Beside the verified games, never among them.
+        let titles = self.library.verification.title_known;
+        let verified_note = verified_note.or_else(|| {
+            (!checking && titles > 0)
+                .then(|| format!("{} more known by title only", grouped(titles)))
+        });
         let extra = self.library.updates_and_dlc(None, false);
         // A drive that is away is said first; it matters more.
         let total_note = match note {

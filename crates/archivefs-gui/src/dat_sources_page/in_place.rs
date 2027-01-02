@@ -31,6 +31,9 @@ pub(crate) struct InPlace {
     marked: Option<egui::Id>,
     /// How much further down than before the held part is in this picture.
     moved_down: f32,
+    window_height: f32,
+    /// The window became higher or lower in this picture.
+    resized: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -75,12 +78,19 @@ pub(crate) fn keep_page_long(ui: &mut egui::Ui) {
 
 impl InPlace {
     /// Starts a picture. `jumps`: the page goes somewhere else on purpose.
+    /// Nothing is held in a window of another height either: the page would
+    /// stay scrolled, and hide its beginning, when all of it has room.
     pub(super) fn begin(&mut self, ui: &egui::Ui, jumps: bool) {
+        let height = ui.ctx().content_rect().height();
+        let before = std::mem::replace(&mut self.window_height, height);
+        self.resized = before > 0.0 && (before - height).abs() > 0.5;
+        let jumps = jumps || self.resized;
         let noted: Option<(u64, f32)> = ui.data(|data| data.get_temp(page_top_id()));
         let known = noted.filter(|(pass, _)| *pass == ui.ctx().cumulative_pass_nr());
         self.page_top = known.map_or(ui.max_rect().top(), |(_, top)| top);
         self.before = self.now.take().filter(|_| !jumps);
         self.keep = std::mem::take(&mut self.aim) == Aim::Pressed
+            && !self.resized
             && ui.input(|input| {
                 input.pointer.delta() == egui::Vec2::ZERO
                     && !input.pointer.any_pressed()
@@ -104,7 +114,7 @@ impl InPlace {
 
     /// Ends a picture, once all parts are drawn; see [`keep_page_long`].
     pub(super) fn end(&self, ui: &egui::Ui) {
-        if self.now.is_some() {
+        if self.now.is_some() && !self.resized {
             let room = (ui.ctx().cumulative_pass_nr(), self.moved_down);
             ui.data_mut(|data| data.insert_temp(room_id(), room));
         }
@@ -146,7 +156,13 @@ impl InPlace {
         let answer = draw(ui);
         let end = egui::pos2(ui.max_rect().right(), ui.cursor().min.y);
         let part = egui::Rect::from_min_max(start, end);
-        let aim = if pressed(&answer) || still_held {
+        // Whatever was pressed in it, also what only opens or folds: else the
+        // part that comes under the pointer next would be held instead, and
+        // would push what was opened out of the window. Not the release: the
+        // page may have moved since, and the pointer be on another part.
+        let touched =
+            ui.input(|input| input.pointer.any_pressed()) && ui.rect_contains_pointer(part);
+        let aim = if pressed(&answer) || touched || still_held {
             Some(Aim::Pressed)
         } else if self.by_keys && self.has_marked(ui, part) {
             Some(Aim::Marked)
@@ -185,6 +201,7 @@ mod tests {
         time: f64,
         rows: Vec<Rect>,
         count: usize,
+        window: f32,
     }
 
     impl Page {
@@ -195,13 +212,14 @@ mod tests {
                 time: 0.0,
                 rows: Vec::new(),
                 count: 40,
+                window: 300.0,
             }
         }
 
         fn draw(&mut self, above: f32, events: Vec<Event>) {
             self.time += 0.1;
             let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, self.window))),
                 time: Some(self.time),
                 events,
                 ..Default::default()
@@ -299,6 +317,30 @@ mod tests {
         page.draw(0.0, vec![Event::PointerMoved(Pos2::new(100.0, 250.0))]);
         page.settle(0.0);
         assert!((page.rows[aimed].bottom() - 300.0).abs() < 12.0);
+    }
+
+    /// Also when a row was pressed: with room for the whole page, its beginning
+    /// is not hidden above the window.
+    #[test]
+    fn a_window_with_room_for_the_whole_page_shows_its_beginning() {
+        let pointer = Pos2::new(100.0, 150.0);
+        let mut page = Page::new();
+        page.settle(0.0);
+        let top = page.rows[0].top();
+        page.scroll_down(400.0, pointer);
+        let button = |pressed| Event::PointerButton {
+            pos: pointer,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        page.draw(0.0, vec![button(true)]);
+        page.draw(0.0, vec![button(false)]);
+        page.settle(0.0);
+        assert!(page.rows[0].top() < top - 300.0, "scrolled down");
+        page.window = 3000.0;
+        page.settle(0.0);
+        assert!((page.rows[0].top() - top).abs() < 1.0);
     }
 
     /// Pressed, the row goes further down than the page is long and leaves the

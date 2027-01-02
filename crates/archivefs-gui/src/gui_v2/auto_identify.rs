@@ -261,6 +261,8 @@ pub(super) struct State {
     pub counts: Option<CollectionCounts>,
     /// Its parts by system, shared with the page that shows them.
     by_system: Option<Arc<BTreeMap<String, Buckets>>>,
+    /// Every system as Identify Games counts it, for DAT Catalogues.
+    pub(super) tallies: Option<Arc<BTreeMap<String, super::Tally>>>,
     /// Goes up with each new count, for what is worked out from one.
     pub counts_made: u64,
     /// The count already told to the pages that follow it.
@@ -387,6 +389,7 @@ impl Default for State {
             gaming_look: None,
             counts: None,
             by_system: None,
+            tallies: None,
             counts_made: 0,
             counts_told: 0,
             status_counts: None,
@@ -1136,6 +1139,7 @@ impl State {
                 });
                 let own_lists_only = own_lists_only.map(|(one, part)| (one.clone(), part.clone()));
                 self.by_system = Some(Arc::new(own_lists_only.collect()));
+                self.tallies = Some(Arc::new(super::identify_games_page::every_tally(&counts)));
                 // An update of the catalogues arrived meanwhile: nobody has to ask.
                 if counts.catalogues_changed {
                     self.make_stale();
@@ -1299,6 +1303,7 @@ impl State {
                 .map(|last| last.systems_without_catalogue)
                 .unwrap_or_default(),
             by_system: self.by_system.clone(),
+            tallies: self.tallies.clone(),
             unreadable: self.counts_error.is_some(),
             library: self.library_numbers,
         }

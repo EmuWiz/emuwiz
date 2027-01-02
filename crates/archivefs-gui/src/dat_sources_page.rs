@@ -1004,12 +1004,9 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) update_all_running: bool,
     pub(crate) catalogue_coverage: Vec<update_all::CoverageRow>,
     pub(crate) coverage_loading: bool,
-    /// The shared count by system, as the identification line holds it.
-    pub(crate) system_parts: Option<
-        std::sync::Arc<
-            std::collections::BTreeMap<String, archivefs_core::dat::collection_counts::Buckets>,
-        >,
-    >,
+    /// Every system as Identify Games counts it.
+    pub(crate) system_tallies:
+        Option<std::sync::Arc<std::collections::BTreeMap<String, crate::gui_v2::Tally>>>,
     pub(crate) coverage_unreadable: bool,
     pub(crate) pack_notice: Option<String>,
     pub(crate) unfinished_imports:
@@ -3964,11 +3961,8 @@ pub(crate) struct DatSourcesPageState {
     platform_assignment: Option<Result<String, String>>,
     /// The systems last set for many catalogues at once, with their Undo.
     suggested: suggested::Suggested,
-    system_parts: Option<
-        std::sync::Arc<
-            std::collections::BTreeMap<String, archivefs_core::dat::collection_counts::Buckets>,
-        >,
-    >,
+    system_tallies:
+        Option<std::sync::Arc<std::collections::BTreeMap<String, crate::gui_v2::Tally>>>,
     /// Results of catalogues taken back, being marked for another check.
     marking_stale: Vec<MarkingStale>,
     /// Whether EmuWiz was told not to set a system by itself, for each
@@ -4377,7 +4371,7 @@ impl DatSourcesPageState {
             platform_assignment: None,
             declined_before_choice: BTreeMap::new(),
             suggested,
-            system_parts: None,
+            system_tallies: None,
             marking_stale: Vec::new(),
             save_results: BTreeMap::new(),
             validated_awaiting_audit: Default::default(),
@@ -9119,7 +9113,7 @@ impl DatSourcesPageState {
             update_all_running: self.update_all.job.is_some(),
             catalogue_coverage: self.update_all.coverage.clone(),
             coverage_loading: self.coverage_loading(),
-            system_parts: self.system_parts.clone(),
+            system_tallies: self.system_tallies.clone(),
             coverage_unreadable: self.update_all.coverage_unreadable,
             pack_notice: self.update_all.pack_notice.clone(),
             unfinished_imports: self.unfinished_imports(),
@@ -10959,6 +10953,8 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 pub(crate) struct DatSourcesPageUi {
     pub(crate) system_search: String,
     pub(crate) system_filter: your_systems::Filter,
+    /// The system whose lists are shown under the table.
+    pub(crate) system_lists: Option<String>,
     /// `None`: the Advanced catalogue section starts closed (open in tests).
     pub(crate) advanced_open: Option<bool>,
     /// "Details" on the one-line outcome of the last folder check asked for

@@ -38,6 +38,8 @@ pub(crate) struct Identification {
     /// The parts of each system in the count of this run, once made. Without
     /// the systems that a list EmuWiz keeps up to date is used for.
     pub(crate) by_system: Option<Arc<BTreeMap<String, Buckets>>>,
+    /// Every system of that count, as Identify Games shows it.
+    pub(crate) tallies: Option<Arc<BTreeMap<String, crate::gui_v2::Tally>>>,
     pub(crate) unreadable: bool,
     pub(crate) change: Option<ChangeTally>,
     /// What the loaded library says about its verified games, as on Home.
