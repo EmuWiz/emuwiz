@@ -16,6 +16,23 @@ const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 pub(crate) enum MemberPlatformObservation {
     Complete(Option<&'static str>),
     Incomplete(String),
+    /// Over one of the limits above: what is inside was not looked at, and the
+    /// next scan would not either. Says nothing against the file, and takes no
+    /// earlier platform back.
+    OverLimit(&'static str),
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ARCHIVE_LIMIT: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(MAX_ARCHIVE_BYTES) };
+}
+
+fn max_archive_bytes() -> u64 {
+    #[cfg(test)]
+    return ARCHIVE_LIMIT.get();
+    #[cfg(not(test))]
+    MAX_ARCHIVE_BYTES
 }
 
 /// The system a NES or SNES game is really for when its folder says the other
@@ -74,11 +91,7 @@ fn observe_zip_platform_in_temp_dir(path: &Path, temp_dir: &Path) -> MemberPlatf
                 ));
             }
         };
-    if safe.len() > MAX_ARCHIVE_BYTES {
-        return MemberPlatformObservation::Incomplete(
-            "ZIP container exceeds inspection limit".into(),
-        );
-    }
+    let over_limit = safe.len() > max_archive_bytes();
     let file = safe.into_file();
     let opened = match file.metadata() {
         Ok(metadata) => metadata,
@@ -96,10 +109,12 @@ fn observe_zip_platform_in_temp_dir(path: &Path, temp_dir: &Path) -> MemberPlatf
             ));
         }
     };
+    // Only now: a cut-off or damaged file has no readable directory.
+    if over_limit {
+        return MemberPlatformObservation::OverLimit("the ZIP is larger than is looked into");
+    }
     if archive.len() > MAX_MEMBERS {
-        return MemberPlatformObservation::Incomplete(
-            "ZIP member count exceeds inspection limit".into(),
-        );
+        return MemberPlatformObservation::OverLimit("the ZIP holds more files than are looked at");
     }
     let mut platform = None;
     let mut total = 0_u64;
@@ -146,9 +161,12 @@ fn observe_zip_platform_in_temp_dir(path: &Path, temp_dir: &Path) -> MemberPlatf
         ) {
             continue;
         }
-        if encrypted || size > MAX_MEMBER_BYTES || total.saturating_add(size) > MAX_TOTAL_BYTES {
-            return MemberPlatformObservation::Incomplete(
-                "ZIP candidate exceeds bounded inspection or is encrypted".into(),
+        if encrypted {
+            return MemberPlatformObservation::Incomplete("ZIP candidate is encrypted".into());
+        }
+        if size > MAX_MEMBER_BYTES || total.saturating_add(size) > MAX_TOTAL_BYTES {
+            return MemberPlatformObservation::OverLimit(
+                "the ZIP holds tape or disk images larger than are looked into",
             );
         }
         let mut member = match archive.by_index(index) {

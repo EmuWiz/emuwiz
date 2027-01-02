@@ -15284,6 +15284,13 @@ fn assign_platform_for_scanned_archive(
             );
             None
         }
+        Some(crate::archive_platform_members::MemberPlatformObservation::OverLimit(limit)) => {
+            log::debug!(
+                "not looked inside {} for its platform: {limit}",
+                archive.path.display()
+            );
+            None
+        }
         None => None,
     };
     // An Xbox folder can hold Xbox 360 discs: the image in the ZIP says so.
@@ -21445,6 +21452,66 @@ echo "$out"
             current_assignment(&database, disc),
             Some(("PSX".into(), VERIFIED_DAT_PLATFORM_SOURCE.into()))
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A ZIP over the size that is looked into was called unreadable, and no
+    /// scan took that back: every game in a ZIP over 1 GiB could not be played.
+    #[test]
+    fn a_zip_over_the_inspection_limit_is_no_failed_inspection() {
+        use crate::archive_platform_members::ARCHIVE_LIMIT;
+        use crate::launch::EvidenceFreshness;
+        let root = temp_dir("zip-over-inspection-limit");
+        let source = root.join("source");
+        fs::create_dir_all(source.join("ngc")).unwrap();
+        let path = source.join("ngc/Made Up Game.zip");
+        let mut zip = zip::ZipWriter::new(fs::File::create(&path).unwrap());
+        zip.start_file(
+            "Made Up Game.iso",
+            zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored),
+        )
+        .unwrap();
+        std::io::Write::write_all(&mut zip, &[7; 4096]).unwrap();
+        zip.finish().unwrap();
+        let whole = fs::read(&path).unwrap();
+        let config = config_for(&source, &root.join("mount"));
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        let saved = |database: &Database| {
+            let row = database.load_archives().unwrap().remove(0);
+            (row.id, row.last_known_health)
+        };
+        let usable = |health: &str| !EvidenceFreshness::from_stored_health(health).is_incomplete();
+        ARCHIVE_LIMIT.set(1024);
+        scan_and_persist(&mut database, &config, "test").unwrap();
+        let (id, health) = saved(&database);
+        assert!(usable(&health), "{health}");
+        let system = current_assignment(&database, id);
+        assert_eq!(
+            system.as_ref().map(|(name, _)| name.as_str()),
+            Some("GameCube")
+        );
+
+        // The mark an earlier version saved goes with the next scan of the
+        // unchanged file, which keeps its system.
+        database.set_inspection_retry_mark(id, true).unwrap();
+        assert!(!usable(&saved(&database).1));
+        let again = scan_and_persist(&mut database, &config, "test").unwrap();
+        assert_eq!(again.archives_changed, 0);
+        assert!(usable(&saved(&database).1));
+        assert_eq!(current_assignment(&database, id), system);
+
+        // A cut-off file over the limit is a failure, however often it is
+        // scanned; the whole file again is not.
+        rewrite_in_place(&path, &whole[..3000]);
+        for _ in 0..2 {
+            scan_and_persist(&mut database, &config, "test").unwrap();
+            assert!(!usable(&saved(&database).1));
+        }
+        rewrite_in_place(&path, &whole);
+        scan_and_persist(&mut database, &config, "test").unwrap();
+        assert!(usable(&saved(&database).1));
+        ARCHIVE_LIMIT.set(u64::MAX);
         let _ = fs::remove_dir_all(&root);
     }
 
