@@ -169,6 +169,16 @@ fn interrupted_member_inspection_does_not_withdraw_old_assignment() {
         row(&db, "changing.zip").platform_source.as_deref(),
         Some("archive_member_structure")
     );
+    // Above the limit it was not looked at, and would not be next time either:
+    // that says nothing against the file, so nothing asks for another try.
+    assert_eq!(row(&db, "changing.zip").last_known_health, "Pending");
+    // A look that really broke off keeps the system too, and is tried again.
+    std::fs::write(&path, b"PK\x03\x04cut off").unwrap();
+    scan(&mut db, &source);
+    assert_eq!(
+        row(&db, "changing.zip").platform_source.as_deref(),
+        Some("archive_member_structure")
+    );
     assert_eq!(row(&db, "changing.zip").last_known_health, "RetryAvailable");
 }
 
