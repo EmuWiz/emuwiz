@@ -983,8 +983,8 @@ pub fn revalidate_organisation_plan(
     // and each destination folder listed once while every entry is still
     // planned on its own, exactly as before. Disc sets are re-planned as a
     // whole, as before. Nothing is reused from the preview.
-    let resolutions = super::rename_guard::LiveResolutions::read(&database);
     let single: Vec<_> = plan.suggested().filter(|e| e.disc_set.is_none()).collect();
+    let resolutions = super::rename_guard::LiveResolutions::read_for(&database, single.len());
     let candidates: Vec<OrganisationCandidate> = single
         .iter()
         .map(|entry| OrganisationCandidate {

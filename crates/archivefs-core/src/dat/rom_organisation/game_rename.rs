@@ -3773,10 +3773,9 @@ fn apply_batch_inner(
         }
         Ok(())
     };
-    match database.with_path_lookup(|| super::run_cache::scoped(|| rechecks(previews))) {
-        Ok(done) => done?,
-        Err(_) => super::run_cache::scoped(|| rechecks(previews))?,
-    }
+    let began = std::time::Instant::now();
+    super::run_cache::scoped_for(database, previews.len(), || rechecks(previews))?;
+    let checked = began.elapsed();
     confirm_single_archives(previews, &mut plan, database, cancel)?;
     let name_for = move |path: &Path| wanted.get(path).cloned();
     // The live re-check plans a rename in place; a game that also moves into
@@ -3878,6 +3877,7 @@ fn apply_batch_inner(
     std::fs::create_dir_all(journal_dir)
         .map_err(|error| format!("could not create the History folder: {error}"))?;
     super::playlist_follow::mark_follow_pending(journal_dir, &transaction.transaction_id);
+    let ready = began.elapsed();
     let result = apply_organisation_transaction(
         &mut transaction,
         &approved,
@@ -3888,6 +3888,18 @@ fn apply_batch_inner(
         OrganisationMode::RenameInPlace,
         &first.source_root,
         database,
+    );
+    super::rename_timings::note(
+        journal_dir,
+        &format!(
+            "rename part {} of {}: {} games, checked again in {:.1} s, read and planned in {:.1} s, renamed in {:.1} s",
+            group.map_or(1, |group| group.step),
+            group.map_or(1, |group| group.of),
+            previews.len(),
+            checked.as_secs_f64(),
+            (ready - checked).as_secs_f64(),
+            (began.elapsed() - ready).as_secs_f64()
+        ),
     );
     let complete =
         matches!(&result, Ok(outcome) if outcome.transaction.state == TransactionState::Applied);
@@ -5565,6 +5577,73 @@ pub fn rename_lock(transaction: &RenameTransaction) -> Option<(Vec<PathBuf>, Way
     Some((paths, way))
 }
 
+/// For an Apply of several parts: while the answer lives, a folder that has
+/// not changed since it was listed is not listed again, nor a settled History
+/// record read again. Every part still asks each folder whether it changed.
+pub use super::run_cache::{KeptFolders, keep_operation_folders};
+
+/// The files an unfinished record of History still holds ([`rename_lock`]).
+#[derive(Debug, Clone)]
+pub(super) struct HeldByRecord {
+    history: String,
+    paths: std::collections::HashSet<PathBuf>,
+    way: WayOut,
+}
+
+/// What one History record holds back; nothing for one that is settled.
+#[derive(Debug, Clone, Default)]
+pub(super) struct RecordHolds {
+    lock: Option<HeldByRecord>,
+    reserved: Vec<Reserved>,
+    /// A disc sheet of this record is read to tell whether it is finished, so
+    /// the record's own file alone does not say.
+    reads_a_sheet: bool,
+}
+
+impl RecordHolds {
+    pub(super) fn of(transaction: &RenameTransaction) -> Self {
+        Self {
+            lock: rename_lock(transaction).map(|(paths, way)| HeldByRecord {
+                history: transaction.transaction_id.clone(),
+                paths: paths.into_iter().collect(),
+                way,
+            }),
+            reserved: reserved_in(transaction),
+            reads_a_sheet: transaction.entries.iter().any(|entry| {
+                (entry.unknown)
+                    .contains_key(crate::dat::rename_apply::sheet_text::SHEET_REWRITE_KEY)
+            }),
+        }
+    }
+
+    /// Nothing held back, and only a change of the record could alter that.
+    pub(super) fn is_settled(&self) -> bool {
+        self.lock.is_none() && self.reserved.is_empty() && !self.reads_a_sheet
+    }
+}
+
+/// What all of History holds back, in the order of its records.
+#[derive(Debug, Clone, Default)]
+pub(super) struct HistoryHolds {
+    locks: Vec<HeldByRecord>,
+    reserved: ReservedNames,
+    problems: Vec<String>,
+}
+
+impl HistoryHolds {
+    pub(super) fn of(records: Vec<RecordHolds>, problems: Vec<String>) -> Self {
+        let mut all = Self {
+            problems,
+            ..Self::default()
+        };
+        for record in records {
+            all.locks.extend(record.lock);
+            all.reserved.reserve(record.reserved);
+        }
+        all
+    }
+}
+
 /// Refuses while an earlier rename of this game (or of one of its saves)
 /// is unfinished: renaming again on top of it could split the game from its
 /// saves for good. The message names the History entry whose Undo fixes it.
@@ -5579,18 +5658,14 @@ pub fn refuse_if_unfinished_rename(
         paths.push(&save.source);
         paths.push(&save.destination);
     }
-    let listed = super::run_cache::journals(journal_dir);
-    let (journals, problems) = (&listed.0, &listed.1);
+    // What History holds back, worked out once for all games of a check.
+    let history = super::run_cache::history_holds(journal_dir);
     // Only the game that is unfinished refuses, not every game of its batch.
-    if let Some((transaction, way)) = journals.iter().find_map(|transaction| {
-        let (unfinished, way) = rename_lock(transaction)?;
-        unfinished
-            .iter()
-            .any(|path| paths.contains(&path.as_path()))
-            .then_some((transaction, way))
-    }) {
+    if let Some(held) =
+        (history.locks.iter()).find(|held| paths.iter().any(|path| held.paths.contains(*path)))
+    {
         // Sent to where the button really is (rename_lock decides both).
-        let way = match way {
+        let way = match held.way {
             WayOut::HistoryTryAgain => "Open History and press Try Undo again on it",
             WayOut::Card => "Press Undo on the card at the top of Rename Games",
             WayOut::History => "Open History: that record says how to finish it",
@@ -5598,22 +5673,21 @@ pub fn refuse_if_unfinished_rename(
         };
         return Err(format!(
             "An earlier rename of this game did not finish (History: {}). {way}: the game and its saves get their old names back. Nothing was changed.",
-            transaction.transaction_id
+            held.history
         ));
     }
     // A name an unfinished Undo still needs is never taken by another file;
     // a file going back to its own old name is that Undo's own wish.
-    let reserved = ReservedNames::from_journals(journals);
     let mut moves = vec![(preview.source.as_path(), preview.destination.as_path())];
     for save in &preview.saves {
         moves.push((save.source.as_path(), save.destination.as_path()));
     }
     for (from, to) in moves {
-        if let Some(why) = reserved.conflict(from, to) {
+        if let Some(why) = history.reserved.conflict(from, to) {
             return Err(format!("{why} Nothing was changed."));
         }
     }
-    if let Some(problem) = problems.first() {
+    if let Some(problem) = history.problems.first() {
         return Err(format!(
             "History could not be read completely ({problem}), so an unfinished rename of this game cannot be ruled out. Nothing was changed."
         ));
@@ -6091,10 +6165,19 @@ pub(crate) struct Subfolders {
 
 /// One folder as read once: its entries sorted by name, plus each entry's
 /// kind as `read_dir` reported it (or the error reading that entry).
-struct FolderListing {
+pub(super) struct FolderEntries {
     names: Vec<(String, PathBuf)>,
     kinds: Vec<(PathBuf, Result<std::fs::FileType, String>)>,
 }
+
+impl FolderEntries {
+    pub(super) fn file_names(&self) -> impl Iterator<Item = String> + '_ {
+        self.names.iter().map(|(name, _)| name.clone())
+    }
+}
+
+/// A folder as listed; `Ok(None)` when it does not exist.
+type ListedFolder = Result<Option<std::rc::Rc<FolderEntries>>, String>;
 
 /// Read-only cache of the folders a save search lists. Every folder is read
 /// at most once per index, and so is its sub-folder check; an error is kept
@@ -6102,7 +6185,7 @@ struct FolderListing {
 /// holds no state between checks: a preview and an Apply each build their own.
 #[derive(Default)]
 pub struct SaveSearchIndex {
-    listings: std::collections::HashMap<PathBuf, Result<Option<FolderListing>, String>>,
+    listings: std::collections::HashMap<PathBuf, ListedFolder>,
     subfolders: std::collections::HashMap<PathBuf, Result<Subfolders, String>>,
     /// Mount points from `/proc/self/mountinfo`, read once when first needed
     /// (catches bind mounts that share the parent's device number).
@@ -6191,18 +6274,26 @@ impl SaveSearchIndex {
     }
 
     /// `Ok(None)`: the folder does not exist (no saves there).
-    fn listing(&mut self, folder: &Path) -> Result<Option<&FolderListing>, String> {
+    fn listing(&mut self, folder: &Path) -> Result<Option<&FolderEntries>, String> {
         if !self.listings.contains_key(folder) {
-            let read = Self::read(folder, &mut self.stats);
+            let stats = &mut self.stats;
+            let read = super::run_cache::folder_entries(folder, || Self::read(folder, stats));
             self.listings.insert(folder.to_path_buf(), read);
         }
         match &self.listings[folder] {
-            Ok(listing) => Ok(listing.as_ref()),
+            Ok(listing) => Ok(listing.as_deref()),
             Err(error) => Err(error.clone()),
         }
     }
 
-    fn read(folder: &Path, stats: &mut SaveSearchStats) -> Result<Option<FolderListing>, String> {
+    /// The whole listing of `folder`; `None` when it is not there or could
+    /// not be read to its end.
+    pub(super) fn entries_of(&mut self, folder: &Path) -> Option<std::rc::Rc<FolderEntries>> {
+        self.listing(folder).ok()??;
+        self.listings.get(folder)?.as_ref().ok()?.clone()
+    }
+
+    fn read(folder: &Path, stats: &mut SaveSearchStats) -> Result<Option<FolderEntries>, String> {
         stats.folder_reads += 1;
         let entries = match std::fs::read_dir(folder) {
             Ok(entries) => entries,
@@ -6223,7 +6314,7 @@ impl SaveSearchIndex {
             kinds.push((path, kind));
         }
         names.sort();
-        Ok(Some(FolderListing { names, kinds }))
+        Ok(Some(FolderEntries { names, kinds }))
     }
 
     /// Real sub-folders of `folder`. A linked sub-folder, a sub-folder on
@@ -6557,17 +6648,37 @@ pub(crate) fn folder_sidecars(folder: &Path) -> Result<Vec<(PathBuf, String)>, S
 pub(super) fn read_folder_sidecars(folder: &Path) -> Result<Vec<(PathBuf, String)>, String> {
     let entries = std::fs::read_dir(folder)
         .map_err(|error| format!("could not read {}: {error}", folder.display()))?;
+    sidecars_among(
+        entries
+            .flatten()
+            .map(|entry| (entry.path(), entry.file_type().ok())),
+    )
+}
+
+/// [`read_folder_sidecars`] from a folder already listed: each sheet's text is
+/// still read now.
+pub(super) fn sidecars_listed(listing: &FolderEntries) -> Result<Vec<(PathBuf, String)>, String> {
+    sidecars_among(
+        listing
+            .kinds
+            .iter()
+            .map(|(path, kind)| (path.clone(), kind.as_ref().ok().copied())),
+    )
+}
+
+fn sidecars_among(
+    entries: impl Iterator<Item = (PathBuf, Option<std::fs::FileType>)>,
+) -> Result<Vec<(PathBuf, String)>, String> {
     let mut found = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
+    for (path, kind) in entries {
         let referencing = path
             .extension()
             .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
             .is_some_and(|ext| REFERENCING_EXTENSIONS.contains(&ext.as_str()));
-        if !referencing || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+        if !referencing || !kind.is_some_and(|kind| kind.is_file()) {
             continue;
         }
-        if entry.metadata().is_ok_and(|meta| meta.len() > 1 << 20) {
+        if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.len() > 1 << 20) {
             continue;
         }
         let bytes = std::fs::read(&path).map_err(|error| {

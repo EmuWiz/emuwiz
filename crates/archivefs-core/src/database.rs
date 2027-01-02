@@ -6604,16 +6604,29 @@ impl Database {
     /// is stable across renders instead of depending on SQLite's
     /// unspecified row order.
     pub fn list_source_folders(&self) -> Result<Vec<SourceFolderRecord>> {
+        self.read_source_folders(
+            "(SELECT COUNT(*) FROM archives a LEFT JOIN platform_assignments pa ON pa.archive_id = a.id \
+              WHERE a.source_folder_id = sf.id AND a.last_verified_missing_at IS NULL AND pa.platform IS NULL)",
+        )
+    }
+
+    /// [`Self::list_source_folders`] without counting the games that have no
+    /// system (`unknown_archive_count` is 0): that count reads every game of
+    /// the library, and a rename only asks which folder a game is in.
+    pub(crate) fn source_folders_uncounted(&self) -> Result<Vec<SourceFolderRecord>> {
+        self.read_source_folders("0")
+    }
+
+    fn read_source_folders(&self, unknown_count: &str) -> Result<Vec<SourceFolderRecord>> {
         let mut statement = self
             .connection
-            .prepare(
+            .prepare(&format!(
                 "SELECT sf.id, sf.path, sf.first_seen_at, sf.last_scan_status, sf.last_scan_error, \
                  sf.last_scan_at, sf.last_successful_scan_at, sf.last_archive_count, sf.assigned_platform, sf.source_role, \
-                 (SELECT COUNT(*) FROM archives a LEFT JOIN platform_assignments pa ON pa.archive_id = a.id \
-                  WHERE a.source_folder_id = sf.id AND a.last_verified_missing_at IS NULL AND pa.platform IS NULL) \
+                 {unknown_count} \
                  FROM source_folders sf WHERE sf.removed_from_config_at IS NULL \
                  ORDER BY sf.first_seen_at ASC, sf.id ASC",
-            )
+            ))
             .map_err(|error| db_error("failed to prepare source folder listing", error))?;
 
         let rows = statement

@@ -372,7 +372,16 @@ fn apply_swaps(
                 control.step.store(now.step, Relaxed);
                 control.block_end.store(now.block_end, Relaxed);
                 control.renamed_now.store(now.games_done, Relaxed);
-                control.set_at_work(now.games);
+                control.step_moves.store(now.moves, Relaxed);
+                control.step_checked.store(now.checked, Relaxed);
+                if let Ok(mut moved) = control.step_moved.lock() {
+                    *moved = now.moved.clone();
+                }
+                // Told once per game while they are checked: their list is the
+                // same then.
+                if now.checked == 0 || now.stage != Stage::Preparing {
+                    control.set_at_work(now.games);
+                }
                 control.phase.store(
                     match now.stage {
                         Stage::Preparing => 1,
@@ -477,6 +486,8 @@ fn apply_parts(
     use archivefs_core::dat::rom_organisation::game_rename::{ApprovalSurface, approve_preview};
     use archivefs_core::dat::rom_organisation::playlist_follow as follow;
 
+    // A folder that stays as it is between two parts is listed once.
+    let _listings = archivefs_core::dat::rom_organisation::game_rename::keep_operation_folders();
     let mut earlier = earlier;
     let mut done = std::mem::take(&mut earlier.done);
     done.reserve(previews.len());
@@ -492,10 +503,15 @@ fn apply_parts(
     let mut stopped_part_way = false;
     // Games renamed by the parts that finished; the part under way adds its
     // own as each record checkpoint is written.
-    let mut renamed_before = 0usize;
+    // Those that traded names in this same Apply stay counted.
+    let mut renamed_before = if earlier.swap_ids.is_empty() {
+        0
+    } else {
+        done.iter().filter(|(_, result)| result.is_ok()).count()
+    };
     control
         .renamed_now
-        .store(0, std::sync::atomic::Ordering::Relaxed);
+        .store(renamed_before, std::sync::atomic::Ordering::Relaxed);
     for (step, batch) in previews.chunks(chunk).enumerate() {
         control
             .step
@@ -2051,12 +2067,15 @@ impl RuleState {
     /// parts (MORPHEUS/ORACLE 2026-12-25).
     pub fn apply_progress(&self) -> Option<(usize, usize)> {
         self.apply_control.as_ref().map(|control| {
-            (
+            let swapping = control.snapshot(self.apply_total);
+            let done = if swapping.active {
+                swapping.games_done
+            } else {
                 control
                     .renamed_now
-                    .load(std::sync::atomic::Ordering::Relaxed),
-                self.apply_total,
-            )
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            };
+            (done, self.apply_total)
         })
     }
 
