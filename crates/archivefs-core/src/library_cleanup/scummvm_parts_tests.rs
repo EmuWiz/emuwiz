@@ -180,3 +180,203 @@ fn files_listed_on_their_own_join_their_game_and_undo_puts_them_back() {
     assert!(lab.join().is_none(), "what was put back stays");
     assert_eq!(lab.names().len(), 4);
 }
+
+/// A Game Boy Advance game: a header with the fixed value and its own check.
+fn gba_game() -> Vec<u8> {
+    let mut rom = vec![0u8; 0x8000];
+    rom[0xA0..0xAC].copy_from_slice(b"OWN GAME\0\0\0\0");
+    rom[0xAC..0xB2].copy_from_slice(b"AOGE01");
+    rom[0xB2] = 0x96;
+    rom[0xBD] = crate::gba_header_evidence::compute_complement_check(&rom).unwrap();
+    rom
+}
+
+/// [`lab`] with the library knowing the game, and these files written over or
+/// beside its two data files before the first scan.
+fn lab_with(files: &[(&str, Vec<u8>)]) -> Lab {
+    let (mut lab, knows) = lab();
+    for (name, bytes) in files {
+        fs::write(lab.places.library_roots[0].join(name), bytes).unwrap();
+    }
+    let none = lab.dir.path().join("scummvm-none");
+    lab.scan(&none);
+    lab.scan(&knows);
+    lab
+}
+
+fn id_of(lab: &Lab, name: &str) -> i64 {
+    let listed = lab.listed();
+    let found = listed.iter().find(|(listed, _)| listed == name);
+    found.unwrap_or_else(|| panic!("{name}: {listed:?}")).1
+}
+
+/// `known` tells the library something about `bonus.gba`. That entry then
+/// stays, the ordinary data file beside it still joins the game.
+fn stays_when(known: impl FnOnce(&mut Lab, i64)) -> Lab {
+    let mut lab = lab_with(&[]);
+    let own = id_of(&lab, "scummvm/Queen/bonus.gba");
+    known(&mut lab, own);
+    let done = lab.join().expect("the data file joins");
+    assert_eq!(done.combined, 1);
+    assert_eq!(
+        lab.names(),
+        [
+            "scummvm/Queen",
+            "scummvm/Queen/bonus.gba",
+            "scummvm/Queen2.gba"
+        ]
+    );
+    assert_eq!(id_of(&lab, "scummvm/Queen/bonus.gba"), own);
+    assert!(lab.join().is_none(), "and it stays");
+    lab
+}
+
+fn dat_row(lab: &Lab, id: i64, state: &str) {
+    lab.db
+        .connection_for_tests()
+        .execute(
+            "INSERT INTO library_dat_identities (archive_id, dat_source_id, verification_state, \
+             completeness, audited_at, facts_json, created_at, updated_at) \
+             VALUES (?1, 'a-dat', ?2, 'complete', 't', x'7b7d', 't', 't')",
+            rusqlite::params![id, state],
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_game_a_catalogue_names_stays_a_game_of_its_own() {
+    stays_when(|lab, id| dat_row(lab, id, "verified_single_match"));
+}
+
+#[test]
+fn a_file_no_catalogue_knows_still_joins_its_game() {
+    let mut lab = lab_with(&[]);
+    let id = id_of(&lab, "scummvm/Queen/bonus.gba");
+    dat_row(&lab, id, "no_match");
+    assert_eq!(lab.join().unwrap().combined, 2);
+}
+
+#[test]
+fn a_game_of_another_system_stays_a_game_of_its_own() {
+    stays_when(|lab, id| {
+        lab.db
+            .assign_platform(id, Some("Game Boy Advance"), "manual")
+            .unwrap();
+    });
+}
+
+#[test]
+fn a_game_the_person_named_stays_a_game_of_its_own() {
+    use crate::database::library_titles::{TitleOrigin, TitleRequest};
+    let lab = stays_when(|lab, id| {
+        let receipts = lab.db.path().parent().unwrap().join("title-changes");
+        let row = lab.db.load_archives().unwrap();
+        let row = row.into_iter().find(|row| row.id == id).unwrap();
+        let done = lab
+            .db
+            .apply_title_changes(
+                &receipts,
+                &[TitleRequest {
+                    path: row.absolute_path,
+                    seen_title: row.display_name,
+                    new_title: "My Own Game".into(),
+                    origin: TitleOrigin::Manual,
+                }],
+            )
+            .unwrap();
+        assert_eq!(done.changed, 1, "{:?}", done.skipped);
+    });
+    let own = id_of(&lab, "scummvm/Queen/bonus.gba");
+    let rows = lab.db.load_archives().unwrap();
+    let titled = |id: i64| &rows.iter().find(|row| row.id == id).unwrap().display_name;
+    assert_eq!(titled(own), "My Own Game");
+    assert_ne!(titled(id_of(&lab, "scummvm/Queen")), "My Own Game");
+}
+
+/// ScreenScraper's details of the one file never become the game's, and are
+/// not lost: the entry they belong to keeps them.
+#[test]
+fn screenscraper_details_stay_with_their_entry_and_never_reach_the_game() {
+    let details = |lab: &Lab| -> Vec<(i64, Vec<u8>)> {
+        lab.db
+            .connection_for_tests()
+            .prepare(
+                "SELECT archive_id, CAST(values_json AS BLOB) FROM screenscraper_enrichments \
+                 ORDER BY archive_id",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap()
+    };
+    for the_game_has_its_own in [false, true] {
+        let mut before = Vec::new();
+        let lab = stays_when(|lab, id| {
+            let mut add = vec![(id, "the file's")];
+            if the_game_has_its_own {
+                add.push((id_of(lab, "scummvm/Queen"), "the game's own"));
+            }
+            for (id, values) in add {
+                lab.db
+                    .connection_for_tests()
+                    .execute(
+                        "INSERT INTO screenscraper_enrichments \
+                         (archive_id, values_json, receipt_json, updated_at) \
+                         VALUES (?1, ?2, x'00', 't')",
+                        rusqlite::params![id, values.as_bytes()],
+                    )
+                    .unwrap();
+            }
+            before = details(lab);
+        });
+        assert_eq!(details(&lab), before);
+        assert_eq!(before.len(), 1 + usize::from(the_game_has_its_own));
+    }
+}
+
+/// The folder name makes the system ScummVM, so only the contents tell.
+#[test]
+fn a_cartridge_with_its_own_header_stays_loose_zipped_or_linked() {
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    zip.start_file("own.gba", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    std::io::Write::write_all(&mut zip, &gba_game()).unwrap();
+    let zipped = zip.finish().unwrap().into_inner();
+    let mut lab = lab_with(&[
+        ("scummvm/Queen/bonus.gba", gba_game()),
+        ("scummvm/Queen/own.zip", zipped),
+        // Endings of other systems' games, as real ScummVM games have them.
+        ("scummvm/Queen/palette.col", vec![0, 30, 30, 0]),
+        ("scummvm/Queen/a.st", vec![0xe4, 0, 0, 0, 0x92, 0x39]),
+    ]);
+    for name in ["bonus.gba", "own.zip"] {
+        let id = id_of(&lab, &format!("scummvm/Queen/{name}"));
+        let rows = lab.db.load_archives().unwrap();
+        let row = rows.iter().find(|row| row.id == id).unwrap();
+        assert_eq!(row.platform.as_deref(), Some("ScummVM"), "{name}");
+    }
+    lab.join().expect("the data files join");
+    assert_eq!(
+        lab.names(),
+        [
+            "scummvm/Queen",
+            "scummvm/Queen/bonus.gba",
+            "scummvm/Queen/own.zip",
+            "scummvm/Queen2.gba"
+        ]
+    );
+
+    let link = lab.dir.path().join("link.gba");
+    let own = lab.places.library_roots[0].join("scummvm/Queen/bonus.gba");
+    std::os::unix::fs::symlink(own, &link).unwrap();
+    let gate = PathGate::new();
+    let judged = |path: &Path| {
+        let path = path.to_path_buf();
+        gate.ask_while_progressing(&path.clone(), move |progress| {
+            is_a_data_file(&path, progress)
+        })
+    };
+    assert_eq!(judged(&link), Some(false), "judged by what it leads to");
+    assert_eq!(judged(&lab.dir.path().join("gone.gba")), Some(false));
+}

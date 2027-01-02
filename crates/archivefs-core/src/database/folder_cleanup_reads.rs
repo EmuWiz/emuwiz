@@ -13,7 +13,24 @@ pub(crate) struct EntryBesideGames {
     pub(crate) path: PathBuf,
     /// A folder listed as a ScummVM game, not a file.
     pub(crate) scummvm_game: bool,
+    pub(crate) title: String,
+    /// The library knows it as a game of its own ([`KNOWN_ON_ITS_OWN`]).
+    pub(crate) known_on_its_own: bool,
 }
+
+/// What shows that the entry `o` of `archives` is a game of its own, although
+/// it lies in the folder of a ScummVM game: a catalogue, its contents, an
+/// import or ScreenScraper named it, or its system is another one. That its
+/// folder is a ScummVM folder says nothing.
+pub(crate) const KNOWN_ON_ITS_OWN: &str = "(\
+    EXISTS (SELECT 1 FROM library_dat_identities d WHERE d.archive_id = o.id \
+            AND d.verification_state NOT IN ('no_match', 'no_usable_evidence')) \
+    OR EXISTS (SELECT 1 FROM dat_set_audit_results d WHERE d.archive_id = o.id) \
+    OR EXISTS (SELECT 1 FROM verified_identity_facts d WHERE d.archive_id = o.id) \
+    OR EXISTS (SELECT 1 FROM screenscraper_enrichments d WHERE d.archive_id = o.id) \
+    OR EXISTS (SELECT 1 FROM discovery_import_records d WHERE d.archive_id = o.id) \
+    OR EXISTS (SELECT 1 FROM platform_assignments d WHERE d.archive_id = o.id \
+            AND d.is_current = 1 AND d.platform <> 'ScummVM'))";
 
 impl Database {
     /// Every record id in the library.
@@ -163,18 +180,19 @@ impl Database {
     pub(crate) fn entries_beside_scummvm_games(&self) -> Result<Vec<EntryBesideGames>> {
         let mut statement = self
             .connection
-            .prepare(
-                "SELECT a.id, a.source_folder_id, a.absolute_path_cached, \
-                        a.archive_kind = 'scummvm_directory' \
-                 FROM archives a JOIN source_folders s ON s.id = a.source_folder_id \
+            .prepare(&format!(
+                "SELECT o.id, o.source_folder_id, o.absolute_path_cached, \
+                        o.archive_kind = 'scummvm_directory', o.display_name, \
+                        o.archive_kind <> 'scummvm_directory' AND {KNOWN_ON_ITS_OWN} \
+                 FROM archives o JOIN source_folders s ON s.id = o.source_folder_id \
                  WHERE s.removed_from_config_at IS NULL \
-                   AND a.archive_kind <> 'installed_game' \
-                   AND (a.archive_kind <> 'scummvm_directory' \
-                        OR a.last_verified_missing_at IS NULL) \
-                   AND a.source_folder_id IN (SELECT source_folder_id FROM archives \
+                   AND o.archive_kind <> 'installed_game' \
+                   AND (o.archive_kind <> 'scummvm_directory' \
+                        OR o.last_verified_missing_at IS NULL) \
+                   AND o.source_folder_id IN (SELECT source_folder_id FROM archives \
                         WHERE archive_kind = 'scummvm_directory' \
                           AND last_verified_missing_at IS NULL)",
-            )
+            ))
             .map_err(|error| db_error("list files of ScummVM games", error))?;
         statement
             .query_map([], |row| {
@@ -187,6 +205,8 @@ impl Database {
                         ),
                     ),
                     scummvm_game: row.get(3)?,
+                    title: row.get(4)?,
+                    known_on_its_own: row.get(5)?,
                 })
             })
             .and_then(|rows| rows.collect::<rusqlite::Result<_>>())

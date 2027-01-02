@@ -1654,7 +1654,7 @@ fn draw_list(ui: &mut egui::Ui, list: &FolderList, chosen: &mut BTreeSet<String>
 }
 
 /// The parts that are not zero, as one line.
-fn parts_words(parts: [(usize, &str, &str); 3]) -> String {
+fn parts_words<const N: usize>(parts: [(usize, &str, &str); N]) -> String {
     let said: Vec<_> = parts
         .into_iter()
         .filter(|(count, ..)| *count > 0)

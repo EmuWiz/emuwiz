@@ -32,6 +32,7 @@ use crate::library_cleanup::one_copy;
 use crate::library_cleanup::relocation::Basis;
 use crate::library_cleanup::romm_checksums::RommChecksums;
 
+use super::folder_cleanup_reads::KNOWN_ON_ITS_OWN;
 use super::forget_missing::{ReceiptState, TableSnapshot, decode_blob, dump, to_sql};
 use super::{ArchiveFsError, Database, Result, db_error, now_utc_string};
 
@@ -309,24 +310,38 @@ fn still_a_pair(
     read: &RommChecksums,
 ) -> Result<Option<&'static str>> {
     if pair.basis == Basis::PartOfScummVmGame {
-        let inside = tx
+        let found = tx
             .query_row(
-                "SELECT o.absolute_path_cached, g.absolute_path_cached \
+                &format!(
+                    "SELECT o.absolute_path_cached, g.absolute_path_cached, {KNOWN_ON_ITS_OWN} \
                  FROM archives o JOIN archives g ON g.source_folder_id=o.source_folder_id \
                  JOIN source_folders s ON s.id=g.source_folder_id \
                  WHERE o.id=?1 AND g.id=?2 AND g.archive_kind='scummvm_directory' \
                  AND o.archive_kind NOT IN ('scummvm_directory','installed_game') \
-                 AND g.last_verified_missing_at IS NULL AND s.removed_from_config_at IS NULL",
+                 AND g.last_verified_missing_at IS NULL AND s.removed_from_config_at IS NULL"
+                ),
                 [pair.old, pair.twin],
-                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+                |r| {
+                    Ok((
+                        r.get::<_, Vec<u8>>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                },
             )
             .optional()
-            .map_err(|e| db_error("revalidate a file of a game", e))?
-            .is_some_and(|(file, game)| {
-                file.strip_prefix(game.as_slice())
-                    .is_some_and(|rest| rest.len() > 1 && rest[0] == b'/')
-            });
-        return Ok((!inside).then_some("the game it is part of is not listed any more"));
+            .map_err(|e| db_error("revalidate a file of a game", e))?;
+        return Ok(match found {
+            Some((_, _, true)) => Some("it is known as a game of its own now"),
+            Some((file, game, false))
+                if file
+                    .strip_prefix(game.as_slice())
+                    .is_some_and(|rest| rest.len() > 1 && rest[0] == b'/') =>
+            {
+                None
+            }
+            _ => Some("the game it is part of is not listed any more"),
+        });
     }
     // A stored checksum that differs shows two different files: never combine.
     let hashes = |id: i64| -> Result<(String, String)> {
