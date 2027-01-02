@@ -8,8 +8,10 @@
 //!
 //! So a program is judged by what its Python does with such a ZIP, tried once
 //! in memory, or else by the version it says it runs on; never by where it
-//! is. The person may name a corrected one ([`SETTING`]); it is used for every
-//! archive. A ZIP that is exposed to the fault is not mounted without a word
+//! is. What was tried and what only follows from a version are kept apart. The
+//! person may name a corrected one ([`SETTING`]); it is used for every archive
+//! it can open. Otherwise one that is found on this computer is used for the
+//! ZIPs the usual one could misread. A ZIP that is exposed to the fault is not mounted without a word
 //! by a program known to have it: then it is said why, and what helps.
 
 use std::collections::HashMap;
@@ -18,7 +20,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
 
 use crate::dat::archive::limits::ArchiveLimits;
 use crate::dat::archive::zip_preflight::preflight_zip;
@@ -35,9 +39,11 @@ const ANSWER_LIMIT: u64 = 64 * 1024;
 type Python = (u32, u32, u32);
 
 /// What is known about a program.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 struct Judged {
     faulty: bool,
+    /// Its Python read the trial ZIP here; else this follows from its version.
+    tried: bool,
     python: Option<Python>,
 }
 
@@ -46,10 +52,27 @@ impl Judged {
         self.python
             .map_or_else(String::new, |(a, b, c)| format!(" (Python {a}.{b}.{c})"))
     }
+
+    /// What may be said about it: only a trial confirms anything.
+    fn in_words(self) -> &'static str {
+        match (self.faulty, self.tried) {
+            (false, true) => "tried here: it reads ZIPs correctly",
+            (false, false) => {
+                "by its version it should read ZIPs correctly; that could not be tried here"
+            }
+            (true, true) => {
+                "tried here: it can read a ZIP wrongly that holds several files stored without compression"
+            }
+            (true, false) => {
+                "by its version it can read a ZIP wrongly that holds several files stored without compression"
+            }
+        }
+    }
 }
 
 /// The fault itself, on a small ZIP in memory: an uncompressed file, another
-/// one read in between, a step forward.
+/// one read in between, a step forward. Then the files the answer depends on:
+/// the Python, its ZIP reader and the Ratarmount packages.
 const TRIAL: &str = r#"
 import io, zipfile
 d = bytes(i % 251 for i in range(100000)); b = io.BytesIO()
@@ -58,6 +81,16 @@ with zipfile.ZipFile(b, "w") as z:
 z = zipfile.ZipFile(b); f = z.open("a"); g = z.open("b")
 f.read(10); g.read(9000); f.seek(50000)
 print("reads right" if f.read(99) == d[50000:50099] else "reads wrong")
+import sys
+print(sys.executable); print(zipfile.__file__)
+try:
+    import importlib.util as u, importlib.metadata as m
+    for n in ("ratarmount", "ratarmountcore"):
+        s = u.find_spec(n)
+        if s and s.origin: print(s.origin)
+        try: print(m.distribution(n)._path / "METADATA")
+        except Exception: pass
+except Exception: pass
 "#;
 
 fn has_the_fault(python: Python) -> bool {
@@ -65,53 +98,119 @@ fn has_the_fault(python: Python) -> bool {
 }
 
 /// Chooses the program for `archive`: the corrected one the person named,
-/// else the configured one, else (for an exposed ZIP) EmuWiz's own. An error
-/// says in plain words why none of them may mount it.
+/// else the configured one. For an exposed ZIP the first that was tried and
+/// reads right, EmuWiz's own and others on this computer included, before one
+/// that only should by its version. An error says in plain words why none of
+/// them may mount it.
 pub(crate) fn choose(
     configured: &str,
     corrected: Option<&str>,
     own: Option<&str>,
     archive: &Path,
 ) -> Result<String, String> {
-    choose_with(configured, corrected, own, &|| exposed(archive), &judge)
+    let others = || {
+        own.map(str::to_string)
+            .into_iter()
+            .chain(on_this_computer())
+            .collect()
+    };
+    choose_with(configured, corrected, &others, &|| exposed(archive), &judge)
 }
 
 fn choose_with(
     configured: &str,
     corrected: Option<&str>,
-    own: Option<&str>,
+    others: &dyn Fn() -> Vec<String>,
     exposed: &dyn Fn() -> bool,
     judge: &dyn Fn(&str) -> Option<Judged>,
 ) -> Result<String, String> {
-    let right = |program: &&str| judge(program).is_some_and(|judged| !judged.faulty);
-    if let Some(program) = corrected.filter(right) {
+    if let Some(program) = corrected
+        && judge(program).is_some_and(|judged| !judged.faulty && judged.tried)
+    {
         return Ok(program.to_string());
     }
     if !exposed() {
+        let usable =
+            corrected.filter(|program| judge(program).is_some_and(|judged| !judged.faulty));
+        return Ok(usable.unwrap_or(configured).to_string());
+    }
+    let usual = judge(configured);
+    if usual.is_some_and(|judged| !judged.faulty && judged.tried) {
         return Ok(configured.to_string());
     }
-    let Some(judged) = judge(configured).filter(|judged| judged.faulty) else {
-        return Ok(configured.to_string());
+    let others = others();
+    let reads_right = |tried: bool| {
+        corrected
+            .into_iter()
+            .chain([configured])
+            .chain(others.iter().map(String::as_str))
+            .find(|program| {
+                judge(program).is_some_and(|judged| !judged.faulty && judged.tried == tried)
+            })
     };
-    if let Some(program) = own.filter(right) {
+    if let Some(program) = reads_right(true).or_else(|| reads_right(false)) {
         return Ok(program.to_string());
     }
+    let Some(judged) = usual else {
+        return Ok(configured.to_string());
+    };
     let named = match corrected {
         Some(program) => {
-            format!(" {SETTING} names {program}, which was not found or has the same fault.")
+            format!(" The one chosen in Settings, {program}, was not found or has the same fault.")
         }
         None => String::new(),
     };
     Err(format!(
-        "this ZIP holds several files, some stored without compression, and the Ratarmount in use{} can give wrong data for those without saying so.{named} A Ratarmount that runs on Python 3.12.9, 3.13.2 or newer reads it correctly: update yours, or put the path of one in {SETTING}, in the folder of EmuWiz's config.toml",
+        "this ZIP holds several files, some stored without compression, and the Ratarmount in use{} can give wrong data for those without saying so.{named} A Ratarmount that runs on Python 3.12.9, 3.13.2 or newer reads it correctly: update yours, or choose one in Settings, under {SETTINGS_PLACE}",
         judged.named()
     ))
+}
+
+/// Every Ratarmount in the places programs are kept: the search path, the
+/// usual `bin` folders, and a folder of its own under `/opt`.
+fn on_this_computer() -> Vec<String> {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).collect())
+        .unwrap_or_default();
+    dirs.extend(["/usr/local/bin", "/usr/bin"].map(PathBuf::from));
+    if let Some(home) = std::env::var_os("HOME") {
+        dirs.push(Path::new(&home).join(".local/bin"));
+    }
+    ratarmounts_in(&dirs, Path::new("/opt"))
+}
+
+fn ratarmounts_in(dirs: &[PathBuf], opt: &Path) -> Vec<String> {
+    let mut own_folders: Vec<PathBuf> = std::fs::read_dir(opt)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            name.to_string_lossy()
+                .to_lowercase()
+                .starts_with("ratarmount")
+        })
+        .flat_map(|entry| [entry.path(), entry.path().join("bin")])
+        .collect();
+    own_folders.sort();
+    let mut programs: Vec<String> = Vec::new();
+    for dir in dirs.iter().chain(&own_folders) {
+        let program = dir.join("ratarmount");
+        if let Some(name) = program.to_str()
+            && program.is_absolute()
+            && program.is_file()
+            && !programs.iter().any(|known| known == name)
+        {
+            programs.push(name.to_string());
+        }
+    }
+    programs
 }
 
 /// Whether the fault can touch `archive`: a ZIP with a file stored
 /// uncompressed and at least one other file. Reads only its list of files.
 /// A ZIP whose list cannot be read is not mounted successfully either.
-fn exposed(archive: &Path) -> bool {
+pub(crate) fn exposed(archive: &Path) -> bool {
     const ENCRYPTED: u16 = 1;
     let Ok(mut file) = std::fs::File::open(archive) else {
         return false;
@@ -151,60 +250,163 @@ fn found(program: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// What `program` does; found out once for as long as it is the same file.
-/// `None` when neither its Python nor its version can be asked.
-fn judge(program: &str) -> Option<Judged> {
-    type Key = (PathBuf, u64, Option<SystemTime>);
-    static KNOWN: OnceLock<Mutex<HashMap<Key, Judged>>> = OnceLock::new();
-    let path = found(program)?;
-    let metadata = path.metadata().ok()?;
-    let key = (path.clone(), metadata.len(), metadata.modified().ok());
-    let known = KNOWN.get_or_init(Default::default);
-    if let Some(judged) = known.lock().ok().and_then(|known| known.get(&key).copied()) {
-        return Some(judged);
+/// Kept in EmuWiz's data folder, so that a program is tried again only once it
+/// changed. Lost or damaged, it is made anew.
+const FOUND_OUT: &str = "ratarmount_runtimes.json";
+
+/// What was found out about each program, by its path.
+type FoundOut = HashMap<String, Known>;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct Known {
+    /// The program, its Python, that Python's ZIP reader and the Ratarmount
+    /// packages, as they were when it was tried.
+    files: Vec<FileThen>,
+    judged: Judged,
+    /// When a version was all there was to go by. What lies behind such a
+    /// program is not known, so this is never saved and soon asked again.
+    #[serde(skip)]
+    by_version: Option<Instant>,
+}
+
+const VERSION_LASTS: Duration = Duration::from_secs(600);
+
+/// The path asked for, the file it led to, and that file's size and time of
+/// change in seconds and nanoseconds.
+type FileThen = (PathBuf, PathBuf, u64, i64, i64);
+
+fn as_it_is(asked: &Path) -> Option<FileThen> {
+    use std::os::unix::fs::MetadataExt as _;
+    let real = asked.canonicalize().ok()?;
+    let now = real.metadata().ok()?;
+    Some((
+        asked.to_path_buf(),
+        real,
+        now.len(),
+        now.mtime(),
+        now.mtime_nsec(),
+    ))
+}
+
+impl Known {
+    fn still_holds(&self) -> bool {
+        self.files
+            .iter()
+            .all(|then| as_it_is(&then.0).as_ref() == Some(then))
+            && self
+                .by_version
+                .is_none_or(|asked| asked.elapsed() < VERSION_LASTS)
     }
-    let python = answer(Command::new(&path).arg("--version"))
-        .as_deref()
-        .and_then(python_said);
-    let tried = its_python(&path)
-        .and_then(|mut python| answer(python.arg("-c").arg(TRIAL)))
-        .and_then(|said| match said.trim() {
-            "reads right" => Some(false),
-            "reads wrong" => Some(true),
-            _ => None,
-        });
-    // No answer may be a slow moment: not remembered.
-    let judged = Judged {
-        faulty: tried.or_else(|| python.map(has_the_fault))?,
-        python,
+}
+
+fn judge(program: &str) -> Option<Judged> {
+    static KNOWN: OnceLock<Mutex<FoundOut>> = OnceLock::new();
+    let store = if cfg!(test) {
+        None
+    } else {
+        crate::app_dirs::data_path(FOUND_OUT).ok()
     };
-    if let Ok(mut known) = known.lock() {
-        known.insert(key, judged);
+    let known = KNOWN.get_or_init(|| {
+        let saved = store
+            .as_deref()
+            .and_then(|store| std::fs::read(store).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        Mutex::new(saved.unwrap_or_default())
+    });
+    let mut known = known
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (judged, new) = judge_by(program, &mut known)?;
+    let tried: HashMap<&String, &Known> = known
+        .iter()
+        .filter(|(_, known)| known.judged.tried)
+        .collect();
+    if new
+        && judged.tried
+        && let Some(store) = store
+        && let Ok(text) = serde_json::to_string(&tried)
+        && let Err(error) = crate::atomic_write_text(&store, &text)
+    {
+        log::warn!("what is known about Ratarmount was not kept: {error}");
     }
     Some(judged)
 }
 
-/// The Python a script names in its first line. `None` for any other program
-/// (an AppImage, a wrapper).
+/// What `program` does, and whether that had to be found out now. `None` when
+/// neither its Python nor its version can be asked.
+fn judge_by(program: &str, known: &mut FoundOut) -> Option<(Judged, bool)> {
+    let path = found(program)?;
+    let key = path.display().to_string();
+    if let Some(known) = known.get(&key).filter(|known| known.still_holds()) {
+        return Some((known.judged, false));
+    }
+    let program_file = as_it_is(&path)?;
+    let python = answer(Command::new(&path).arg("--version"))
+        .as_deref()
+        .and_then(python_said);
+    let trial = its_python(&path)
+        .and_then(|mut python| answer(python.arg("-c").arg(TRIAL).current_dir("/")));
+    let mut said = trial.as_deref().unwrap_or_default().lines();
+    let tried = match said.next().map(str::trim) {
+        Some("reads right") => Some(false),
+        Some("reads wrong") => Some(true),
+        _ => None,
+    };
+    // No answer at all may be a slow moment: not kept.
+    let judged = Judged {
+        faulty: tried.or_else(|| python.map(has_the_fault))?,
+        tried: tried.is_some(),
+        python,
+    };
+    let files = std::iter::once(program_file)
+        .chain(said.filter_map(|file| as_it_is(Path::new(file))))
+        .collect();
+    let by_version = (!judged.tried).then(Instant::now);
+    known.insert(
+        key,
+        Known {
+            files,
+            judged,
+            by_version,
+        },
+    );
+    Some((judged, true))
+}
+
+/// The Python a script runs on: named in its first line, or started by a small
+/// shell wrapper (`exec /its/own/python -m ratarmount "$@"`). `None` for any
+/// other program, an AppImage for example.
 fn its_python(program: &Path) -> Option<Command> {
-    let mut start = [0_u8; 512];
-    let mut file = std::fs::File::open(program).ok()?;
-    let read = file.read(&mut start).ok()?;
-    let line = std::str::from_utf8(start[..read].split(|byte| *byte == b'\n').next()?).ok()?;
-    let mut words = line.strip_prefix("#!")?.split_whitespace();
+    const WRAPPER_LIMIT: u64 = 4096;
+    let mut text = Vec::new();
+    std::fs::File::open(program)
+        .ok()?
+        .take(WRAPPER_LIMIT)
+        .read_to_end(&mut text)
+        .ok()?;
+    let text = String::from_utf8_lossy(&text);
+    let mut lines = text.lines();
+    let mut words = lines.next()?.strip_prefix("#!")?.split_whitespace();
     let runs = words.next()?;
     let rest: Vec<&str> = words.collect();
-    let python = |path: &str| {
-        path.rsplit('/')
-            .next()
-            .unwrap_or_default()
-            .starts_with("python")
+    let is = |path: &str, name: &str| {
+        let last = path.rsplit('/').next().unwrap_or_default();
+        last.starts_with(name)
     };
-    if !python(runs) && !(runs.ends_with("/env") && rest.first().is_some_and(|name| python(name))) {
+    if is(runs, "python") || (is(runs, "env") && rest.first().is_some_and(|n| is(n, "python"))) {
+        let mut command = Command::new(runs);
+        command.args(rest);
+        return Some(command);
+    }
+    let started = lines.find_map(|line| line.trim().strip_prefix("exec "))?;
+    let mut words = started.split_whitespace();
+    let python = words.next()?.trim_matches(['"', '\'']);
+    if !python.starts_with('/') || python.contains('$') || !is(python, "python") {
         return None;
     }
-    let mut command = Command::new(runs);
-    command.args(rest);
+    let mut command = Command::new(python);
+    // Its own switches ("-I"), up to what it runs.
+    command.args(words.take_while(|word| word.starts_with('-') && !word.starts_with("-m")));
     Some(command)
 }
 
@@ -268,13 +470,104 @@ pub(crate) fn corrected_named() -> Option<String> {
 pub(crate) fn about_corrected(program: &str) -> Result<String, String> {
     match judge(program) {
         Some(judged) if judged.faulty => Err(format!(
-            "{SETTING} names {program}{}, which has the same ZIP fault; it is not used",
+            "{program}{} is not used: {}. Choose another in Settings, under {SETTINGS_PLACE}",
+            judged.named(),
+            judged.in_words()
+        )),
+        Some(judged) => Ok(format!(
+            "{program}{} is used for archives; {}",
+            judged.named(),
+            judged.in_words()
+        )),
+        None => Err(format!(
+            "{program} was not found or cannot be tried; it is not used. Choose another in Settings, under {SETTINGS_PLACE}"
+        )),
+    }
+}
+
+/// The part of Settings that holds the choice.
+pub const SETTINGS_PLACE: &str = "Play discs from a ZIP or a 7z or RAR";
+
+/// What Settings shows about the programs, in plain words. May start them:
+/// never on the window's thread.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct About {
+    /// The program used when nothing else is chosen, and what it does.
+    pub usual: String,
+    /// The one found on this computer that takes the ZIPs the usual one could
+    /// misread.
+    pub stands_in: Option<String>,
+    /// The chosen one, and whether it is used.
+    pub chosen: Option<(bool, String)>,
+}
+
+pub fn about() -> About {
+    let configured =
+        crate::Config::load_default().map_or_else(|_| "ratarmount".into(), |c| c.ratarmount_bin);
+    let program = crate::emulator_download::ratarmount::resolved_ratarmount(&configured);
+    let judged = judge(&program);
+    let own = crate::emulator_download::ratarmount::own_program();
+    let stands_in = judged
+        .filter(|judged| judged.faulty)
+        .and_then(|_| {
+            own.into_iter()
+                .chain(on_this_computer())
+                .filter_map(|other| judge(&other).map(|judged| (other, judged)))
+                .filter(|(_, judged)| !judged.faulty)
+                .max_by_key(|(_, judged)| judged.tried)
+        })
+        .map(|(other, judged)| {
+            format!(
+                "For those ZIPs EmuWiz uses {other}{}, found on this computer; {}.",
+                judged.named(),
+                judged.in_words()
+            )
+        });
+    let usual = match judged {
+        Some(judged) => format!("{program}{}, {}.", judged.named(), judged.in_words()),
+        None if crate::command_available(&program) => {
+            format!("{program} is there. How it reads ZIPs could not be tried.")
+        }
+        None => crate::ratarmount_not_found(&configured),
+    };
+    About {
+        usual,
+        stands_in,
+        chosen: corrected_named().map(|program| match about_corrected(&program) {
+            Ok(said) => (true, said),
+            Err(why) => (false, why),
+        }),
+    }
+}
+
+/// Chooses `program` for archives, or the usual one again with `None`. One that
+/// has the fault or cannot be tried is refused and nothing changes. May start
+/// it: never on the window's thread.
+pub fn choose_corrected(program: Option<&Path>) -> Result<(), String> {
+    let store = crate::app_dirs::config_path(SETTING).map_err(|error| error.to_string())?;
+    let Some(program) = program else {
+        return match std::fs::remove_file(&store) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("The choice could not be removed: {error}"))
+            }
+            _ => Ok(()),
+        };
+    };
+    let name = program
+        .to_str()
+        .filter(|name| !name.contains('\n') && program.is_absolute())
+        .ok_or("This path cannot be kept as a setting.")?;
+    match judge(name) {
+        Some(judged) if !judged.faulty => crate::atomic_write_text(&store, &format!("{name}\n"))
+            .map_err(|error| error.to_string()),
+        Some(judged) => Err(format!(
+            "This Ratarmount{} can read some ZIPs wrongly as well. Nothing was changed.",
             judged.named()
         )),
-        Some(judged) => Ok(format!("{program} is used for archives{}", judged.named())),
-        None => Err(format!(
-            "{SETTING} names {program}, which was not found or cannot be tried; it is not used"
-        )),
+        None => Err(
+            "This is no Ratarmount that could be tried: it did not start or say its version. Nothing was changed."
+                .into(),
+        ),
     }
 }
 
@@ -308,18 +601,21 @@ mod tests {
     #[test]
     fn an_exposed_zip_is_never_given_to_a_program_known_to_have_the_fault() {
         let judge = |program: &str| {
-            let (faulty, python) = match program {
-                "old" | "old-too" => (true, (3, 12, 3)),
-                "new" => (false, (3, 14, 8)),
+            let (faulty, tried, python) = match program {
+                "old" | "old-too" => (true, true, (3, 12, 3)),
+                "new" => (false, true, (3, 14, 8)),
+                "new-by-version" => (false, false, (3, 14, 8)),
                 _ => return None,
             };
             Some(Judged {
                 faulty,
+                tried,
                 python: Some(python),
             })
         };
         let choose = |configured: &str, corrected: Option<&str>, own: Option<&str>, exposed| {
-            choose_with(configured, corrected, own, &|| exposed, &judge)
+            let others = || own.map(str::to_string).into_iter().collect();
+            choose_with(configured, corrected, &others, &|| exposed, &judge)
         };
         let ok = |program: &str| Ok(program.to_string());
         // The corrected one is preferred for every archive.
@@ -328,10 +624,22 @@ mod tests {
         // Without one, everything goes on as before, but for the exposed ZIP.
         assert_eq!(choose("old", None, None, false), ok("old"));
         let why = choose("old", None, None, true).unwrap_err();
-        assert!(why.contains("3.12.3") && why.contains(SETTING), "{why}");
+        assert!(
+            why.contains("3.12.3") && why.contains(SETTINGS_PLACE),
+            "{why}"
+        );
         assert_eq!(choose("new", None, None, true), ok("new"));
         assert_eq!(choose("old", None, Some("new"), true), ok("new"));
         assert_eq!(choose("silent", None, None, true), ok("silent"));
+        // One that was tried comes before one that only should by its version.
+        let by_version = "new-by-version";
+        assert_eq!(choose(by_version, None, Some("new"), true), ok("new"));
+        assert_eq!(
+            choose("old", Some(by_version), Some("new"), true),
+            ok("new")
+        );
+        assert_eq!(choose("old", None, Some(by_version), true), ok(by_version));
+        assert_eq!(choose("silent", None, Some("new"), true), ok("new"));
         // A setting that helps nothing is said, never quietly passed over.
         for wrong in ["old-too", "gone"] {
             assert_eq!(choose("old", Some(wrong), None, false), ok("old"));
@@ -373,73 +681,148 @@ mod tests {
         assert!(!exposed(&other));
     }
 
-    /// A program is asked itself, and again when it was replaced.
-    #[test]
-    fn a_program_is_asked_once_and_again_after_it_was_replaced() {
+    fn program(path: &Path, text: &str) {
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::tempdir().unwrap();
-        let program = dir.path().join("any name");
-        let asked = dir.path().join("asked");
-        let write = |version: &str| {
-            let text = format!(
-                "#!/bin/sh\necho x >> '{}'\necho ratarmount\necho '  cpython {version}'\n",
-                asked.display()
-            );
-            std::fs::write(&program, text).unwrap();
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        };
-        let name = program.to_str().unwrap();
-        write("3.12.3");
-        let old = Judged {
-            faulty: true,
-            python: Some((3, 12, 3)),
-        };
-        assert_eq!(judge(name), Some(old));
-        assert_eq!(judge(name), Some(old));
-        assert_eq!(std::fs::read_to_string(&asked).unwrap().lines().count(), 1);
-        write("3.14.10");
-        assert!(!judge(name).unwrap().faulty);
-        assert!(about_corrected(name).unwrap().contains("3.14.10"));
-        assert!(about_corrected("/nowhere/ratarmount").is_err());
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
-    /// What its Python does decides, whatever number it gives: a distribution
-    /// may have corrected an old one.
+
+    /// Only a version to go by: never said to be confirmed, and never saved as
+    /// known, since what lies behind the program may change unseen.
     #[test]
-    fn what_a_program_does_counts_before_the_version_it_gives() {
-        use std::os::unix::fs::PermissionsExt as _;
+    fn a_version_alone_confirms_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("any name");
+        let name = path.to_str().unwrap();
+        let mut known = FoundOut::new();
+        for (version, faulty) in [("3.12.3", true), ("3.14.10", false)] {
+            program(
+                &path,
+                &format!("#!/bin/sh\necho ratarmount\necho '  cpython {version}'\n"),
+            );
+            let (judged, new) = judge_by(name, &mut known).unwrap();
+            assert!(new && !judged.tried);
+            assert_eq!(judged.faulty, faulty);
+            assert!(judged.in_words().starts_with("by its version"));
+            assert!(!judge_by(name, &mut known).unwrap().1);
+        }
+        let said = about_corrected(name).unwrap();
+        assert!(
+            said.contains("3.14.10") && said.contains("could not be tried"),
+            "{said}"
+        );
+        known.values_mut().for_each(|known| {
+            known.by_version = Instant::now().checked_sub(VERSION_LASTS);
+        });
+        assert!(judge_by(name, &mut known).unwrap().1, "soon asked again");
+        assert!(about_corrected("/nowhere/ratarmount").is_err());
+        assert!(choose_corrected(Some(Path::new("/nowhere/ratarmount"))).is_err());
+    }
+
+    /// What its Python does decides, whatever number it gives: a distribution
+    /// may have corrected an old one. It is tried once, also over a restart,
+    /// and again when the program, its Python or a package was replaced.
+    #[test]
+    fn a_program_is_tried_once_and_again_when_any_part_of_it_changed() {
         let dir = tempfile::tempdir().unwrap();
         let python = dir.path().join("python3-made-up");
-        let program = dir.path().join("ratarmount");
-        for (does, faulty) in [("right", false), ("wrong", true)] {
-            // Given "-c" it answers the trial, else its version.
-            let text = format!(
-                "#!/bin/sh\n[ \"$1\" = -c ] && echo 'reads {does}' || echo 'cpython 3.12.3'\n"
+        let package = dir.path().join("METADATA");
+        let tries = dir.path().join("tries");
+        let path = dir.path().join("ratarmount");
+        let name = path.to_str().unwrap();
+        // Given "-c" it answers the trial, else its version.
+        let python_that = |does: &str| {
+            program(
+                &python,
+                &format!(
+                    "#!/bin/sh\nfor a; do [ \"$a\" = -c ] && {{ echo x >> '{}'; echo 'reads {does}'; echo '{}'; echo '{}'; exit; }}; done\necho 'cpython 3.12.3'\n",
+                    tries.display(),
+                    python.display(),
+                    package.display()
+                ),
             );
-            std::fs::write(&python, text).unwrap();
-            std::fs::write(&program, format!("#!{}\n# {does}\n", python.display())).unwrap();
-            for file in [&python, &program] {
-                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
-            }
-            let Some(mut command) = its_python(&program) else {
-                panic!("a script names its Python");
-            };
-            let said = answer(command.arg("-c").arg(TRIAL)).unwrap();
-            assert_eq!(said.trim(), format!("reads {does}"));
-            assert_eq!(said.contains("wrong"), faulty);
-        }
-        let wrapper = dir.path().join("wrapper");
-        std::fs::write(&wrapper, "#!/bin/sh\nexec true\n").unwrap();
-        assert!(its_python(&wrapper).is_none());
-        // The trial itself, where there is a Python: its number says which.
+        };
+        let tried = || std::fs::read_to_string(&tries).unwrap().lines().count();
+        std::fs::write(&package, "Version: 1").unwrap();
+        python_that("wrong");
+        program(&path, &format!("#!{}\n", python.display()));
+        let mut known = FoundOut::new();
+        let (judged, _) = judge_by(name, &mut known).unwrap();
+        assert!(judged.faulty && judged.tried);
+        // Saved and read back: not tried again.
+        let saved = serde_json::to_string(&known).unwrap();
+        let mut known: FoundOut = serde_json::from_str(&saved).unwrap();
+        assert_eq!(judge_by(name, &mut known), Some((judged, false)));
+        assert_eq!(tried(), 1);
+        // Its Python replaced, the program itself untouched.
+        python_that("right ");
+        let (judged, new) = judge_by(name, &mut known).unwrap();
+        assert!(new && judged.tried && !judged.faulty);
+        assert!(judged.in_words().starts_with("tried here"));
+        // A package updated.
+        std::fs::write(&package, "Version: 1.10").unwrap();
+        assert!(judge_by(name, &mut known).unwrap().1);
+        assert_eq!(tried(), 3);
+        // The same Python behind a small shell wrapper is found as well.
+        program(
+            &path,
+            &format!(
+                "#!/bin/sh\nexec \"{}\" -I -m ratarmount \"$@\"\n",
+                python.display()
+            ),
+        );
+        let (judged, new) = judge_by(name, &mut known).unwrap();
+        assert!(new && judged.tried && !judged.faulty);
+        let command = its_python(&path).unwrap();
+        assert_eq!(command.get_program(), python.as_os_str());
+        assert_eq!(command.get_args().collect::<Vec<_>>(), ["-I"]);
+        program(&path, "#!/bin/sh\nexec true\n");
+        assert!(its_python(&path).is_none());
+    }
+
+    /// The trial itself, where there is a Python: its number says which.
+    #[test]
+    fn the_trial_agrees_with_a_python_that_has_no_fault() {
         let Some(number) = answer(Command::new("python3").args([
             "-c",
             "import sys; print('cpython %d.%d.%d' % sys.version_info[:3])",
         ])) else {
+            eprintln!("NOT RUN: there is no python3 here");
             return;
         };
         let said = answer(Command::new("python3").args(["-c", TRIAL])).unwrap();
+        let mut lines = said.lines();
+        let does = lines.next().unwrap();
+        assert!(["reads right", "reads wrong"].contains(&does), "{said}");
         if !has_the_fault(python_said(&number).unwrap()) {
-            assert_eq!(said.trim(), "reads right");
+            assert_eq!(does, "reads right");
         }
+        // Its Python and its ZIP reader at least.
+        assert!(lines.filter(|file| Path::new(file).is_file()).count() >= 2);
+    }
+
+    #[test]
+    fn a_ratarmount_in_a_folder_of_its_own_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let usual = dir.path().join("bin");
+        let opt = dir.path().join("opt");
+        for made in [
+            "bin/ratarmount",
+            "opt/Ratarmount-new/ratarmount",
+            "opt/ratarmount2/bin/ratarmount",
+            "opt/other/ratarmount",
+        ] {
+            let path = dir.path().join(made);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let found = ratarmounts_in(&[usual.clone(), usual.clone()], &opt);
+        let names = [
+            "bin/ratarmount",
+            "opt/Ratarmount-new/ratarmount",
+            "opt/ratarmount2/bin/ratarmount",
+        ]
+        .map(|name| dir.path().join(name).display().to_string());
+        assert_eq!(found, names);
     }
 }

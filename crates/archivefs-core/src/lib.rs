@@ -7018,6 +7018,19 @@ impl RatarmountBackend {
         )
     }
 
+    /// Runs the program chosen for `archive`. Should another than the usual one
+    /// not open it (a kind of archive it does not know), the usual one does as
+    /// before, unless it could misread this archive.
+    fn run_for(&self, archive: &Path, arguments: &[&std::ffi::OsStr]) -> Result<()> {
+        let program = self.program_for(archive)?;
+        let done = run_command_os(&program, arguments);
+        if done.is_err() && program != self.ratarmount_bin && !ratarmount_runtime::exposed(archive)
+        {
+            return run_command_os(&self.ratarmount_bin, arguments);
+        }
+        done
+    }
+
     /// Why `archive` may not be mounted with any Ratarmount that is set up.
     pub(crate) fn refusal(&self, archive: &Path) -> Option<String> {
         self.choose(archive).err()
@@ -7032,8 +7045,8 @@ impl RatarmountBackend {
     /// Mounts `archive` for one launch. The index stays in memory, so nothing
     /// is ever written beside the archive.
     pub(crate) fn mount_for_play(&self, archive: &Path, mount_path: &Path) -> Result<()> {
-        run_command_os(
-            &self.program_for(archive)?,
+        self.run_for(
+            archive,
             &[
                 "--index-file".as_ref(),
                 ":memory:".as_ref(),
@@ -7169,9 +7182,9 @@ impl ArchiveMountSession {
 
 impl MountBackend for RatarmountBackend {
     fn mount(&self, plan: &MountPlan) -> Result<()> {
-        run_command(
-            &self.program_for(&plan.archive.path)?,
-            &[plan.archive.path.as_path(), plan.mount_path.as_path()],
+        self.run_for(
+            &plan.archive.path,
+            &[plan.archive.path.as_os_str(), plan.mount_path.as_os_str()],
         )
     }
 
@@ -12258,11 +12271,6 @@ pub fn command_available(command: &str) -> bool {
     env::var_os("PATH")
         .map(|paths| env::split_paths(&paths).any(|dir| dir.join(command).is_file()))
         .unwrap_or(false)
-}
-
-fn run_command(program: &str, args: &[&Path]) -> Result<()> {
-    let args = args.iter().map(|path| path.as_os_str()).collect::<Vec<_>>();
-    run_command_os(program, &args)
 }
 
 fn run_command_os(program: &str, args: &[&std::ffi::OsStr]) -> Result<()> {

@@ -528,7 +528,7 @@ fn a_zip_the_ratarmount_in_use_can_read_wrongly_is_not_mounted() {
     let backend = RatarmountBackend::new(program.to_str().unwrap());
     let why = backend.refusal(&disc).unwrap();
     assert!(
-        why.contains("3.12.3") && why.contains(crate::ratarmount_runtime::SETTING),
+        why.contains("3.12.3") && why.contains(crate::ratarmount_runtime::SETTINGS_PLACE),
         "{why}"
     );
     let told = backend.mount_for_play(&disc, base.path()).unwrap_err();

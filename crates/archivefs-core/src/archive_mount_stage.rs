@@ -349,7 +349,7 @@ pub fn mount_refusal(path: &Path, platform_id: &str) -> Option<MountRefusal> {
 
 /// Why no Ratarmount that is set up may mount `path` (see
 /// [`crate::ratarmount_runtime`]).
-pub(crate) fn faulty_reader(path: &Path) -> Option<String> {
+pub fn faulty_reader(path: &Path) -> Option<String> {
     RatarmountBackend::new(ratarmount_program()).refusal(path)
 }
 

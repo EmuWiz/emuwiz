@@ -157,10 +157,7 @@ pub fn stage_disc_for_play(
         }
     }
     let mount = match mode {
-        // A Ratarmount that can read this ZIP wrongly: unpacked instead.
-        DiscPlayMode::Automatic => {
-            !disc.needs_copy() && crate::archive_mount_stage::faulty_reader(zip).is_none()
-        }
+        DiscPlayMode::Automatic => !disc.needs_copy(),
         DiscPlayMode::Mount if disc.needs_copy() => {
             return Err(format!(
                 "{} Choose Automatic or Temporary extraction for this disc.",
@@ -170,7 +167,8 @@ pub fn stage_disc_for_play(
         DiscPlayMode::Mount => true,
         DiscPlayMode::Temporary | DiscPlayMode::Keep => false,
     };
-    if mount {
+    // A Ratarmount that can read this ZIP wrongly: unpacked instead.
+    if mount && crate::archive_mount_stage::faulty_reader(zip).is_none() {
         let mount = crate::archive_mount_stage::mount_briefly(zip, &before)?;
         let path = mount.root().join(&disc.member);
         let shown = std::fs::symlink_metadata(&path)

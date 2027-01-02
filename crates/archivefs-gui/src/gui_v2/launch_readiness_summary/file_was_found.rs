@@ -121,6 +121,9 @@ fn put(summary: &mut GameReadinessSummary, at: usize, mut told: Finding) {
 
 const UNPACK: &str =
     "Your game file was found. Unpack a copy into your games folder, then search for games again.";
+/// Offers the checked copy first, then "Play once anyway".
+pub(super) const FAULTY_RATARMOUNT: &str =
+    "Your Ratarmount can't be trusted to read this ZIP correctly";
 const STILL_LOOKING: &str = "Still checking what is inside this archive";
 
 pub(super) fn disc_problem(reason: &str) -> Finding {
@@ -188,11 +191,13 @@ fn not_opened(path: &Path, system: &str, refusal: Checked<Option<MountRefusal>>)
             play_a_copy(&mut told, path, system);
         }
         Checked::Known(Some(MountRefusal::FaultyReader(why))) => {
-            told.title = "Your Ratarmount can't be trusted to read this ZIP correctly";
+            told.title = FAULTY_RATARMOUNT;
             play_a_copy(&mut told, path, system);
             told.technical.push(format!("Ratarmount: {why}"));
-            told.why = "Your game file was found. This Ratarmount can mix up data in a ZIP like this one. Playing one game alone usually works; a corrected Ratarmount always does (see Technical details).";
-            if told.fix != Some(ReadinessAction::PrepareCopy) {
+            if told.fix == Some(ReadinessAction::PrepareCopy) {
+                told.why = "Your game file was found. EmuWiz can make a checked copy that always plays right; your ZIP stays as it is. Play once anyway usually works too, but if another program reads this ZIP at the same time, the game can get wrong data.";
+            } else {
+                told.why = "Your game file was found. Play once anyway usually works, but if another program reads this ZIP at the same time, the game can get wrong data. A corrected Ratarmount always reads it right; you can choose one in Settings.";
                 told.fix = Some(ReadinessAction::PlayOnceAnyway);
             }
         }
