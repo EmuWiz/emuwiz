@@ -94,3 +94,22 @@ pub(crate) fn flat_whdload_hdf(slave: &[u8]) -> Vec<u8> {
     }
     image
 }
+
+/// Puts the checksum of one block right after a change to it.
+pub(crate) fn seal(image: &mut [u8], block: usize) {
+    let block = &mut image[block..block + 512];
+    block[20..24].fill(0);
+    let sum = block.chunks_exact(4).fold(0_u32, |sum, long| {
+        sum.wrapping_add(u32::from_be_bytes(long.try_into().unwrap()))
+    });
+    block[20..24].copy_from_slice(&sum.wrapping_neg().to_be_bytes());
+}
+
+/// The same image with no `.slave` file in it.
+pub(crate) fn flat_hdf_without_slave() -> Vec<u8> {
+    const HEADER: usize = 10 * 512;
+    let mut image = flat_whdload_hdf(&named_whdload_slave("Game", "", ""));
+    image[HEADER + 0x1B1..HEADER + 0x1BB].copy_from_slice(b"game.other");
+    seal(&mut image, HEADER);
+    image
+}

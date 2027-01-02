@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use super::{Config, Database, scan_and_persist};
 use crate::ingestion::InsideTitleSource;
-use crate::ingestion::whdload_hdf_fixture::{flat_whdload_hdf, named_whdload_slave};
+use crate::ingestion::whdload_hdf_fixture::{
+    flat_hdf_without_slave, flat_whdload_hdf, named_whdload_slave,
+};
 
 fn config(source: &Path, root: &Path) -> Config {
     Config {
@@ -279,7 +281,7 @@ fn a_failed_read_is_kept_apart_from_no_title_and_made_again() {
     damaged[10 * 512 + 100] ^= 0xff;
     let scanned = Scanned::with(&[
         ("Damaged.hdf", damaged),
-        ("Nothing.hdf", vec![7; 64 * 1024]),
+        ("Nothing.hdf", flat_hdf_without_slave()),
     ]);
     let (damaged, _, _) = id_of(&scanned.database, &scanned.image("Damaged.hdf"));
     let (nothing, _, _) = id_of(&scanned.database, &scanned.image("Nothing.hdf"));

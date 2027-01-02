@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use super::*;
-use crate::ingestion::whdload_hdf_fixture::{flat_whdload_hdf, named_whdload_slave};
+use crate::ingestion::whdload_hdf_fixture::{
+    flat_hdf_without_slave, flat_whdload_hdf, named_whdload_slave, seal,
+};
 
 /// Where a made-up image keeps its slave's bytes, its slave's file header and
 /// its top folder (see `flat_whdload_hdf`).
@@ -30,16 +32,6 @@ fn title(read: InsideRead) -> InsideTitle {
         InsideRead::Title(title) => *title,
         other => panic!("no title: {other:?}"),
     }
-}
-
-/// Puts the checksum of one block right after a change to it.
-fn seal(image: &mut [u8], block: usize) {
-    let block = &mut image[block..block + 512];
-    block[20..24].fill(0);
-    let sum = block.chunks_exact(4).fold(0_u32, |sum, long| {
-        sum.wrapping_add(u32::from_be_bytes(long.try_into().unwrap()))
-    });
-    block[20..24].copy_from_slice(&sum.wrapping_neg().to_be_bytes());
 }
 
 /// The owner's case: the install names its game, publisher and version. The
@@ -146,16 +138,12 @@ fn an_install_without_a_name_gives_the_disk_s_own_name() {
 #[test]
 fn a_failed_read_is_never_the_answer_no_title() {
     let good = flat_whdload_hdf(&named_whdload_slave("Game", "1993 Somebody", "V1.1"));
-    // No .slave file inside.
-    let mut none = good.clone();
-    none[SLAVE_HEADER + 0x1B1..SLAVE_HEADER + 0x1BB].copy_from_slice(b"game.other");
-    seal(&mut none, SLAVE_HEADER);
     // A file called .slave that is no WHDLoad slave.
     let mut other = good.clone();
     other[SLAVE + CODE + 4] = b'X';
     seal(&mut other, SLAVE_BLOCK);
     for (name, bytes) in [
-        ("none.hdf", none),
+        ("none.hdf", flat_hdf_without_slave()),
         ("other.hdf", other),
         ("other-computer.hdf", vec![7; 4096]),
     ] {
