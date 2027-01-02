@@ -3836,13 +3836,29 @@ fn carry_not_listed(
             }
         }
     }
-    if carried.is_empty() {
-        return Ok(Vec::new());
-    }
     drop(db);
-    Database::open_existing(database_path)
-        .and_then(|mut db| db.record_catalogue_set_no_matches(&now, &carried, &[]))
-        .map_err(|e| e.to_string())
+    // In steps: each is one transaction that asks about every list of the
+    // system for every game, and others wait for the library meanwhile. What
+    // an earlier step wrote counts, whatever becomes of a later one.
+    let mut written = Vec::new();
+    for step in carried.chunks(ReauditLimits::default().max_games_per_set.max(1)) {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        match Database::open_existing(database_path)
+            .and_then(|mut db| db.record_catalogue_set_no_matches(&now, step, &[]))
+        {
+            Ok(ids) => written.extend(ids),
+            Err(error) => {
+                log::info!(
+                    "{}: not every earlier answer was kept: {error}",
+                    group.platform
+                );
+                break;
+            }
+        }
+    }
+    Ok(written)
 }
 
 /// Reads `rows` against every catalogue of the group's set. Nothing is
