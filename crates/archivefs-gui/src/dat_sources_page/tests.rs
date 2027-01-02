@@ -11249,6 +11249,7 @@ fn an_unresolvable_data_folder_refuses_apply_and_undo_and_creates_no_journal() {
                 .config_path
                 .with_file_name("managed_dat_sources.toml"),
             fixture.config_path.with_file_name("managed-dats"),
+            RenameRecords::Now,
         )
     });
 }
