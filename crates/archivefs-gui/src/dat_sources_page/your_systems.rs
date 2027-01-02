@@ -81,7 +81,7 @@ const FIGURES: [&str; 11] = [
     "No catalogue match",
     "Not confirmed",
     "Other",
-    "Title known, not verified",
+    "Known by title only",
 ];
 
 /// The figures of a row, as [`FIGURES`] names them. All between the first and
