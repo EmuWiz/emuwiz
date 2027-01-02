@@ -80,20 +80,19 @@ fn membership(rows: &[PersistedArchive]) -> Vec<VerificationMember> {
 /// Every catalogue of a set is previewed against the same library, and this
 /// is the part of that work that is the size of the library, not of the set:
 /// a pass over every row for its path count, a sorted copy of every row for
-/// the membership guard, and a scan for the set's own rows. Built once per
-/// set, it takes a preview of a small set from about 0.8 s to the time its own
-/// games need.
-pub struct LibraryView<'a> {
-    rows: &'a [PersistedArchive],
+/// the membership guard, and a scan for the set's own rows: about 0.8 s for
+/// a large library. A run of many small sets keeps one view for all of them.
+pub struct LibraryView {
+    rows: Vec<PersistedArchive>,
     path_counts: BTreeMap<PathBuf, usize>,
     members: std::sync::Arc<Vec<VerificationMember>>,
     by_id: HashMap<i64, usize>,
 }
 
-impl<'a> LibraryView<'a> {
-    pub fn new(rows: &'a [PersistedArchive]) -> Self {
+impl LibraryView {
+    pub fn new(rows: Vec<PersistedArchive>) -> Self {
         let mut path_counts = BTreeMap::new();
-        for row in rows {
+        for row in &rows {
             *path_counts
                 .entry(row.absolute_path.clone())
                 .or_insert(0usize) += 1;
@@ -103,9 +102,9 @@ impl<'a> LibraryView<'a> {
             by_id.entry(row.id).or_insert(position);
         }
         Self {
+            members: std::sync::Arc::new(membership(&rows)),
             rows,
             path_counts,
-            members: std::sync::Arc::new(membership(rows)),
             by_id,
         }
     }
@@ -663,7 +662,7 @@ pub fn preview_rows_verification_in(
     platform: String,
     rows: BTreeMap<i64, PathBuf>,
     remote: BTreeSet<i64>,
-    library: &LibraryView<'_>,
+    library: &LibraryView,
 ) -> Result<VerificationPreview, String> {
     preview_verification(
         &resolved,
@@ -684,7 +683,7 @@ pub fn preview_rows_verification_frozen(
     platform: String,
     rows: BTreeMap<i64, PathBuf>,
     remote: BTreeSet<i64>,
-    library: &LibraryView<'_>,
+    library: &LibraryView,
 ) -> Result<VerificationPreview, String> {
     preview_verification(
         resolved,
@@ -783,7 +782,7 @@ fn preview_verification(
     database_path: PathBuf,
     platform: String,
     population: VerificationPopulation,
-    library: Option<&LibraryView<'_>>,
+    library: Option<&LibraryView>,
     frozen: Option<&FrozenCatalogue>,
 ) -> Result<VerificationPreview, String> {
     let collection = match &population {
@@ -877,20 +876,19 @@ fn preview_verification(
         formats.difference(&weak_formats).cloned().collect()
     };
     let header_kind = super::header_match::header_kind_for_platform(&platform);
-    let loaded;
     let built;
-    let view: &LibraryView<'_> = match library {
+    let view: &LibraryView = match library {
         Some(library) => library,
         None => {
             let db = Database::open_read_only(&database_path).map_err(|e| e.to_string())?;
-            loaded = db
-                .load_archives_without_reports()
-                .map_err(|e| e.to_string())?;
-            built = LibraryView::new(&loaded);
+            built = LibraryView::new(
+                db.load_archives_without_reports()
+                    .map_err(|e| e.to_string())?,
+            );
             &built
         }
     };
-    let rows = view.rows;
+    let rows = view.rows.as_slice();
     let path_counts = &view.path_counts;
     let mut preview = VerificationPreview {
         platform: platform.clone(),
