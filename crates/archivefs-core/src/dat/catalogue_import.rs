@@ -19,6 +19,7 @@ use super::catalogue_selection::CatalogueInventoryInputs;
 use super::consulted_lists::consulted_lists;
 use super::limits::DatLimits;
 use super::model::{DatEcosystem, DatSource};
+use super::older_entries::{Names, OLDER_ENTRIES, OnlyThere};
 use super::sources::{
     DatSourceEntry, DatSourceHealth, DatSourceKind, DatSourceRegistry, sniff_dat_format,
     validate_dat_source,
@@ -31,6 +32,9 @@ use crate::identity_source::no_intro::each_list;
 
 /// How the origin of an imported list begins; where it was follows.
 pub const IMPORT_ORIGIN: &str = "imported from ";
+/// How the origin of what stays of an older revision begins: which entry has
+/// the newer one follows, and which import it was.
+const OLDER_ORIGIN: &str = "older revision beside ";
 /// The folder of the managed store the lists are kept in.
 pub const STORE_FOLDER: &str = "lists";
 const MAX_LIST_BYTES: u64 = 256 * 1024 * 1024;
@@ -65,6 +69,28 @@ pub struct ListToEnter {
     pub wanted: bool,
     /// What the check of the kept file found.
     pub health: DatSourceHealth,
+    /// What it lacks of the revisions it replaces, each a list of its own.
+    pub older: Vec<OlderList>,
+    /// Entries of such lists that are not needed, or not like this, any more.
+    pub older_gone: Vec<String>,
+}
+
+/// The entries of an older revision that the newer list no longer has.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OlderList {
+    pub name: String,
+    pub path: PathBuf,
+    pub health: DatSourceHealth,
+}
+
+/// What is left of older revisions beside the entry `id`.
+fn beside(id: &str) -> String {
+    format!("{OLDER_ORIGIN}{id}: ")
+}
+
+/// The origin of what the import `batch` left beside the entry `id`.
+pub(crate) fn older_origin(id: &str, batch: &str) -> String {
+    format!("{}{batch}", beside(id))
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -257,6 +283,9 @@ fn same_list<'a>(
             return false;
         }
         let origin = entry.origin.as_deref().unwrap_or_default();
+        if origin.starts_with(OLDER_ORIGIN) {
+            return false;
+        }
         // A list just entered has not been checked: its name is all there is.
         // One that took a mirror's place keeps that entry's own name.
         if origin.starts_with(IMPORT_ORIGIN)
@@ -433,7 +462,143 @@ pub fn read_lists(
     for one in found.into_values() {
         enter_or_leave(one, source, root, registry, owned, &mut done);
     }
+    for at in 0..done.lists.len() {
+        if let Err(why) = keep_what_it_lacks(at, root, registry, &mut done) {
+            // Then the older one stays as it is, whole.
+            let list = &mut done.lists[at];
+            list.path = PathBuf::new();
+            done.there.extend(list.replaces.take());
+            let name = list.name.clone();
+            done.report
+                .updated
+                .retain(|updated| !name.ends_with(updated.as_str()));
+            let why = format!("yours stays, because the two could not be compared: {why}");
+            done.report.kept.push((name, why));
+        }
+    }
+    done.lists.retain(|list| !list.path.as_os_str().is_empty());
     Ok(done)
+}
+
+/// The system a list has games for, by its header.
+fn games_of(health: &DatSourceHealth) -> Option<&'static str> {
+    let header = health.current_header()?;
+    match recognise_catalogue(header.name.as_deref(), header.ecosystem) {
+        CatalogueRecognition::Games { platform } => Some(platform),
+        _ => None,
+    }
+}
+
+/// Keeps, for the newer list at `at`, the entries of the revisions in use that
+/// no list of its system has any more: a game verified by one of them stays
+/// verified, by that revision's name and date.
+fn keep_what_it_lacks(
+    at: usize,
+    root: &Path,
+    registry: &DatSourceRegistry,
+    done: &mut ListsRead,
+) -> Result<(), String> {
+    let list = &done.lists[at];
+    let Some(mine) = list.replaces.as_ref().and_then(|id| registry.get(id)) else {
+        return Ok(());
+    };
+    // One that cannot be read verifies nothing.
+    if read(&mine.path).is_err() {
+        return Ok(());
+    }
+    let left = beside(&mine.id);
+    let is_left = |entry: &&DatSourceEntry| {
+        let origin = entry.origin.as_deref().unwrap_or_default();
+        origin.starts_with(&left)
+    };
+    let mut names = Names::default();
+    names.add(&list.path)?;
+    let mut older = vec![(mine, OnlyThere::of(&mine.path, &mut names)?)];
+    for entry in registry.entries().iter().filter(is_left) {
+        if let Ok(only) = OnlyThere::of(&entry.path, &mut names) {
+            older.push((entry, only));
+        }
+    }
+    if older.iter().any(|(_, only)| only.any())
+        && let Some(system) = games_of(&list.health)
+    {
+        let replaced: BTreeSet<_> = done
+            .lists
+            .iter()
+            .filter_map(|l| l.replaces.as_ref())
+            .collect();
+        let others = registry
+            .entries()
+            .iter()
+            .filter(|entry| entry.enabled && !replaced.contains(&entry.id) && !is_left(entry))
+            .map(|entry| (&entry.health, &entry.path))
+            .chain(done.lists.iter().map(|one| (&one.health, &one.path)));
+        let mut there = Names::default();
+        for (health, path) in others {
+            if games_of(health) == Some(system) {
+                // One that cannot be read has nothing to offer.
+                let _ = there.add(path);
+            }
+        }
+        for (_, only) in &mut older {
+            only.leave(&there);
+        }
+    }
+
+    let (mut kept, mut gone, mut told) = (Vec::new(), Vec::new(), Vec::new());
+    for (entry, only) in older {
+        let is_mine = entry.id == mine.id;
+        if !is_mine {
+            if only.all() && only.any() {
+                continue;
+            }
+            gone.push(entry.id.clone());
+        }
+        if !only.any() {
+            continue;
+        }
+        let bytes = std::fs::read(&entry.path).map_err(|error| error.to_string())?;
+        let bytes = only.cut(bytes);
+        let file = in_a_file(&bytes)?;
+        let header = read(file.path())?;
+        let name = header.name.clone().unwrap_or_default().trim().to_string();
+        let version = header.version.clone().unwrap_or_else(|| "no date".into());
+        let found = Found {
+            member: String::new(),
+            name: format!("{OLDER_ENTRIES}{name} {version}"),
+            ecosystem: header.ecosystem,
+            version: header.version.clone(),
+            entries: header.entry_count,
+            sha256: crate::identity_source::managed_snapshot::sha256_bytes(&bytes),
+            file,
+        };
+        let path = keep(root, &found).map_err(|error| error.to_string())?;
+        let shown = format!("{} (older revision, {version})", list.name);
+        let entry = DatSourceEntry::new(
+            "older".into(),
+            shown.clone(),
+            path.clone(),
+            DatSourceKind::File,
+        );
+        let (checked, _) = validate_dat_source(&entry, DatLimits::default());
+        told.push((
+            name,
+            format!(
+                "{version}, kept for {} entries the newer list no longer has",
+                header.entry_count
+            ),
+        ));
+        kept.push(OlderList {
+            name: shown,
+            health: checked.to_health(&path, DatSourceKind::File),
+            path,
+        });
+    }
+    let list = &mut done.lists[at];
+    list.older = kept;
+    list.older_gone = gone;
+    done.report.older.extend(told);
+    Ok(())
 }
 
 fn newer(one: &Found, than: Option<&str>) -> Option<Ordering> {
@@ -556,6 +721,8 @@ fn enter_or_leave(
         origin: format!("{IMPORT_ORIGIN}{from}: {}", one.member),
         wanted: wanted(&one.name, one.ecosystem, owned),
         replaces: replaces.clone(),
+        older: Vec::new(),
+        older_gone: Vec::new(),
     });
     match replaces {
         Some(_) => report.updated.push(one.name),
@@ -586,6 +753,10 @@ pub fn enter(
         .iter()
         .filter_map(|list| Some((list.replaces.clone()?, list.path.clone(), &*list.origin)))
         .collect();
+    let before: BTreeMap<String, DatSourceEntry> = replaced
+        .iter()
+        .filter_map(|(id, ..)| Some((id.clone(), registry.get(id)?.clone())))
+        .collect();
     registry.replace_recorded(&replaced, batch, unix_seconds, source);
     let mut entered = Entered::default();
     for list in lists {
@@ -593,6 +764,22 @@ pub fn enter(
             if let Some(entry) = registry.get_mut(id) {
                 entry.set_health(list.health.clone());
                 entered.ids.push(id.clone());
+            }
+            registry.take_with_replacement(&list.older_gone, batch, unix_seconds, source);
+            for older in &list.older {
+                // On or off, and for the same system, as the list it is from.
+                let Some(was) = before.get(id).cloned() else {
+                    continue;
+                };
+                let mut entry = DatSourceEntry {
+                    id: registry.suggest_id(Path::new(&format!("{}.dat", older.name))),
+                    display_name: older.name.clone(),
+                    path: older.path.clone(),
+                    origin: Some(older_origin(id, batch)),
+                    ..was
+                };
+                entry.set_health(older.health.clone());
+                registry.add(entry).map_err(|error| error.to_string())?;
             }
             continue;
         }

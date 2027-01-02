@@ -128,6 +128,27 @@ impl DatSourceRegistry {
         self.removed.len() - before
     }
 
+    /// Takes entries off together with a replacement ([`Self::replace_recorded`])
+    /// of the same `batch`; its undo brings them back.
+    pub(crate) fn take_with_replacement(
+        &mut self,
+        ids: &[String],
+        batch: &str,
+        unix_seconds: u64,
+        from: &Path,
+    ) {
+        for id in ids {
+            if let Some(entry) = self.remove(id) {
+                self.removed.push(RemovedSource {
+                    batch: format!("{REPLACED}{batch}"),
+                    unix_seconds,
+                    folder: from.to_path_buf(),
+                    entry,
+                });
+            }
+        }
+    }
+
     /// The oldest removal, when the next one takes its place although it can
     /// still be undone. The person is told before or as it goes.
     pub fn removal_that_must_go(&self) -> Option<Removal> {
@@ -222,8 +243,15 @@ impl DatSourceRegistry {
                 && !self.entries.iter().any(|now| now.path == entry.path)
                 && let Some(now) = self.get_mut(&entry.id)
             {
+                let id = entry.id.clone();
                 *now = entry;
                 back += 1;
+                // The earlier revision is whole again: what was kept of it
+                // beside the newer one goes.
+                let import = batch.strip_prefix(REPLACED).unwrap_or(batch);
+                let origin = crate::dat::catalogue_import::older_origin(&id, import);
+                self.entries
+                    .retain(|entry| entry.origin.as_deref() != Some(origin.as_str()));
                 continue;
             }
             if self.get(&entry.id).is_some() {

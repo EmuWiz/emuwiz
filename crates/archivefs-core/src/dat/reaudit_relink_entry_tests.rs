@@ -304,7 +304,7 @@ fn results_find_their_list_when_its_id_is_another_lists_now() {
     };
     let first = put("first", dat(BETA_THEN));
     let other = put("other", dat(BETA_NOW).replace(NAME, "Another System"));
-    let newer = put("newer", dat(BETA_NOW));
+    let newer = put("newer", dat(BETA_NOW).replace("2026-12-29", "2026-12-30"));
     let older: String = dat(BETA_THEN)
         .lines()
         .filter(|line| !line.contains("Alpha"))
@@ -341,7 +341,16 @@ fn results_find_their_list_when_its_id_is_another_lists_now() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(revision, "2026-01-01");
+    assert_eq!(revision, "2026-01-01", "the older one's own date");
+    let revision: String = rusqlite::Connection::open(&run.db)
+        .unwrap()
+        .query_row(
+            "SELECT source_revision FROM library_dat_identities WHERE archive_id = ?1",
+            [run.ids[0]],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(revision, "2026-12-30", "the newer one's");
     // A list that has Beta by its CRC only cannot prove it; the older one can.
     let crc_only = put(
         "crc",

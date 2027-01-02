@@ -284,7 +284,10 @@ fn the_mirrors_list_is_replaced_and_returns_only_when_newer() {
     );
     let read = bench.import("1", &source);
     assert_eq!(read.report.updated.len(), 1, "{:?}", read.report);
-    assert_eq!(bench.registry.entries().len(), 1);
+    // Its one game is in none of the newer list, and stays by its own date.
+    assert_eq!(bench.registry.entries().len(), 2);
+    assert_eq!(read.report.older.len(), 1, "{:?}", read.report);
+    assert!(read.report.older[0].1.starts_with("2026.11.14"));
     assert!(has_it_as_new(&bench.registry, &old));
     assert!(!has_it_as_new(&bench.registry, &newer));
 }
@@ -544,4 +547,95 @@ fn a_list_that_cannot_be_read_just_now_is_not_replaced() {
     bench.registry.get_mut(&id).unwrap().path = here.with_file_name("gone");
     let report = bench.import("3", &older).report;
     assert_eq!(report.updated.len(), 1, "{report:?}");
+}
+
+/// What a newer list dropped stays in use by the older revision's date; the
+/// same again changes nothing, a still newer list leaves what was left
+/// before, and Undo puts the earlier list back alone.
+#[test]
+fn what_a_newer_list_dropped_stays_beside_it() {
+    let text = |version: &str, games: &[&str]| {
+        let games: String = games
+            .iter()
+            .map(|game| {
+                let sum = game.repeat(40);
+                format!("<game name=\"{game}\"><rom name=\"{game}.bin\" size=\"4\" sha1=\"{sum}\"/></game>\n")
+            })
+            .collect();
+        format!(
+            "<?xml version=\"1.0\"?><datafile><header><name>Sony - PlayStation</name>\
+             <version>{version}</version><author>redump.info</author></header>\n{games}</datafile>"
+        )
+    };
+    let mut bench = Bench::new();
+    let import = |bench: &mut Bench, batch: &str, list: String| {
+        let source = bench.folder_of(batch, &[("a.dat", list)]);
+        bench.import(batch, &source)
+    };
+    let in_use = |bench: &Bench| -> Vec<(String, Vec<String>)> {
+        bench
+            .registry
+            .entries()
+            .iter()
+            .map(|entry| {
+                assert!(entry.enabled);
+                assert_eq!(
+                    entry.platform.as_deref(),
+                    bench.registry.entries()[0].platform.as_deref()
+                );
+                let parsed = crate::dat::parsers::parse_dat_file(&entry.path, DatLimits::default());
+                let parsed = parsed.unwrap().dat;
+                let games = parsed.games.into_iter().map(|game| game.name).collect();
+                (parsed.source.version.unwrap(), games)
+            })
+            .collect()
+    };
+    let list = |version: &str, games: &[&str]| {
+        let games = games
+            .iter()
+            .map(|game| game.to_string())
+            .collect::<Vec<_>>();
+        (version.to_string(), games)
+    };
+    bench.owned.insert("PlayStation".into());
+    import(&mut bench, "1", text("2026-12-01", &["a", "b", "c"]));
+    for entry in ["PlayStation"] {
+        let id = bench.registry.entries()[0].id.clone();
+        let first = bench.registry.get_mut(&id).unwrap();
+        first.enabled = true;
+        first.set_platform_by_person(Some(entry.into()));
+    }
+    let first = in_use(&bench);
+
+    let read = import(&mut bench, "2", text("2026-12-02", &["a", "c"]));
+    assert_eq!(read.report.older.len(), 1, "{:?}", read.report);
+    let second = [list("2026-12-02", &["a", "c"]), list("2026-12-01", &["b"])];
+    assert_eq!(in_use(&bench), second);
+    let again = import(&mut bench, "3", text("2026-12-02", &["a", "c"]));
+    assert_eq!(again.report.unchanged.len(), 1, "{:?}", again.report);
+    assert_eq!(in_use(&bench), second);
+
+    import(&mut bench, "4", text("2026-12-04", &["c"]));
+    let mut fourth = in_use(&bench);
+    fourth.sort();
+    assert_eq!(
+        fourth,
+        [
+            list("2026-12-01", &["b"]),
+            list("2026-12-02", &["a"]),
+            list("2026-12-04", &["c"]),
+        ]
+    );
+    // One that has them all again needs no older one.
+    import(&mut bench, "5", text("2026-12-05", &["a", "b", "c"]));
+    assert_eq!(in_use(&bench), [list("2026-12-05", &["a", "b", "c"])]);
+
+    assert_eq!(bench.registry.undo_removal("replaced-5"), 3);
+    let mut undone = in_use(&bench);
+    undone.sort();
+    assert_eq!(undone, fourth);
+    bench.registry.undo_removal("replaced-4");
+    assert_eq!(in_use(&bench), second);
+    bench.registry.undo_removal("replaced-2");
+    assert_eq!(in_use(&bench), first);
 }

@@ -96,6 +96,7 @@ pub mod name_preference;
 /// evidence. See that module's own doc for the reuse contract.
 pub mod naming_preference;
 pub mod neogeo_set;
+pub mod older_entries;
 pub mod open_decisions;
 pub mod other_version;
 pub mod pack_detect;
