@@ -606,3 +606,32 @@ fn a_list_of_a_part_of_the_system_never_contests_a_game_list() {
         assert!(part < unofficial, "{list}");
     }
 }
+
+/// Found in review: a game only a MAME software list proves is not lost to
+/// the doubts of a list of a part of the system, or of unofficial releases.
+/// A game list's doubt, and another list's own match, still count.
+#[test]
+fn doubts_of_a_lesser_list_do_not_stand_against_a_software_list() {
+    use DatEcosystem::Tosec;
+    let names = ["software list".to_string(), "other".to_string()];
+    let good = || verified(Tosec, "shortname");
+    let rank = |list: &str| naming_rank(Tosec, list);
+    let part = rank("Synthetic System - Coverdisks - [ADF] (TOSEC-v1)");
+    let unofficial = rank("Synthetic System - Homebrew - Games (TOSEC-v1)");
+    let game_list = rank("Synthetic System - Games - [ADF] (TOSEC-v1)");
+    for lesser in [part, unofficial] {
+        for doubt in [Seen::Ambiguous, Seen::NotWhole] {
+            match settle(&[good(), doubt], &names, &[u8::MAX, lesser]) {
+                Settled::Match(indexes) => assert_eq!(indexes, vec![0]),
+                settled => panic!("{lesser}: {}", describe(&settled)),
+            }
+        }
+        let named = [good(), verified(Tosec, "Cover Disk 12 (1991)(Magazine)")];
+        match settle(&named, &names, &[u8::MAX, lesser]) {
+            Settled::Match(indexes) => assert!(indexes.contains(&1), "{lesser}"),
+            settled => panic!("{lesser}: {}", describe(&settled)),
+        }
+    }
+    let doubted = settle(&[good(), Seen::Ambiguous], &names, &[u8::MAX, game_list]);
+    assert!(matches!(doubted, Settled::Ambiguous(_)));
+}

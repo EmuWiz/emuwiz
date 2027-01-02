@@ -12,7 +12,7 @@
 //! after a stop, a crash or a restart, a new plan lists exactly the rows
 //! that still lack current evidence. No "in progress" marker is ever read
 //! as a result.
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
@@ -3364,10 +3364,29 @@ fn without_lesser_doubts(seen: &[Seen], ranks: &[u8]) -> Option<Vec<Seen>> {
         Seen::Verified(identity) => identity.canonical.canonical_dat_name.clone(),
         _ => None,
     };
-    let best = (0..seen.len())
-        .filter(|index| proves(&seen[*index]))
-        .filter_map(weight)
-        .min()?;
+    let proving = || (0..seen.len()).filter(|index| proves(&seen[*index]));
+    let Some(best) = proving().filter_map(weight).min() else {
+        // Only a MAME software list proves the file. It names nothing, so a
+        // list that names the file stays; the mere doubts of a list of a
+        // part, or of unofficial releases, do not stand against the match.
+        proving().next()?;
+        let doubts = |index: usize| {
+            weight(index).is_some_and(|own| own > 0) && !matches!(seen[index], Seen::Verified(_))
+        };
+        (0..seen.len()).find(|index| doubts(*index))?;
+        return Some(
+            seen.iter()
+                .enumerate()
+                .map(|(index, answer)| {
+                    if doubts(index) {
+                        Seen::NoEntry
+                    } else {
+                        answer.clone()
+                    }
+                })
+                .collect(),
+        );
+    };
     let lesser = |index: usize| weight(index).is_some_and(|own| own > best);
     if !(0..seen.len()).any(lesser) {
         return None;
@@ -3714,6 +3733,116 @@ fn reuse_saved_hashes(db: &Database, rows: &BTreeMap<i64, PathBuf>, hash_cache: 
     if reused {
         let _ = cache.save();
     }
+}
+
+/// Gives the games of `group` that were listed in none of the system's lists
+/// the same answer for the lists it has now, where that can be told without
+/// reading them, and returns those games. Owner, 2027-01-02: "Automatically
+/// reconsider affected games using saved identification evidence when
+/// catalogues are added or improved".
+///
+/// Only lists that are new or changed since the answer are asked
+/// ([`super::carried_answers`]); one that was removed changes nothing. The
+/// answer keeps the facts it had, the date of the read (or that none is
+/// known) included. A game one of those lists could have, one that changed,
+/// one on storage that cannot show a change, and one whose answer is from
+/// before a changed rule are not in the result: they are checked as always.
+fn carry_not_listed(
+    database_path: &Path,
+    group: &ReauditGroup,
+    resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
+    cancel: &AtomicBool,
+    reuse: &RunReuse,
+) -> Result<Vec<i64>, String> {
+    if group.pool.is_empty() || group.chosen_only {
+        return Ok(Vec::new());
+    }
+    let now = crate::database::CatalogueSet::new(
+        &group.platform,
+        group
+            .pool
+            .iter()
+            .map(|c| (c.source_id.clone(), c.sha256.clone()))
+            .collect(),
+    );
+    let now_sha = now.sha256();
+    let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
+    let rules = RuleDates::read(database_path);
+    let mut by_set: BTreeMap<String, Vec<crate::database::CatalogueSetNoMatch>> = BTreeMap::new();
+    for item in group.items.iter().filter(|item| !item.remote) {
+        unless_stopped(Some(cancel))?;
+        let Some(record) = db
+            .catalogue_set_no_match_for(item.archive_id)
+            .map_err(|e| e.to_string())?
+        else {
+            continue;
+        };
+        let earlier = Earlier {
+            platform: &group.platform,
+            path: &item.path,
+            answer: Answer::InNoList,
+        };
+        if record.set_sha256 != now_sha
+            && super::saved_checksum::storage_vouches_for(&item.path)
+            && record.holds(
+                &item.path,
+                item.size_bytes,
+                &group.platform,
+                &record.set_sha256,
+                false,
+            )
+            && !rules.outdated(&earlier, &record.checked_at)
+        {
+            by_set
+                .entry(record.set_sha256.clone())
+                .or_default()
+                .push(record);
+        }
+    }
+    let mut carried = Vec::new();
+    for (set_sha, records) in by_set {
+        let Some(before) = db.catalogue_set(&set_sha).map_err(|e| e.to_string())? else {
+            continue;
+        };
+        let known: HashSet<&str> = before
+            .catalogues
+            .iter()
+            .map(|(_, sha256)| sha256.as_str())
+            .collect();
+        let mut listed = super::carried_answers::ListedFiles::default();
+        let mut added = false;
+        for list in &group.pool {
+            if known.contains(list.sha256.as_str()) {
+                continue;
+            }
+            unless_stopped(Some(cancel))?;
+            added = true;
+            let kept = reuse.catalogue(&list.source_id, resolve)?;
+            if kept.1.sha256() != list.sha256 {
+                return Err(format!("{} changed meanwhile", list.display_name));
+            }
+            listed.add(kept.1.parsed());
+        }
+        if added && super::carried_answers::compared_in_another_form(&group.platform) {
+            continue;
+        }
+        for record in records {
+            unless_stopped(Some(cancel))?;
+            if !added
+                || (record.facts.disc_members.is_empty()
+                    && listed.rules_out(&record.path, &record.facts.audited_hashes))
+            {
+                carried.push((record.archive_id, record.path, record.facts));
+            }
+        }
+    }
+    if carried.is_empty() {
+        return Ok(Vec::new());
+    }
+    drop(db);
+    Database::open_existing(database_path)
+        .and_then(|mut db| db.record_catalogue_set_no_matches(&now, &carried, &[]))
+        .map_err(|e| e.to_string())
 }
 
 /// Reads `rows` against every catalogue of the group's set. Nothing is
@@ -4360,6 +4489,36 @@ fn run_locked(
                 max_bytes_per_set: limits.max_bytes_per_set.min(MAX_BYTES_PER_POOL_SET),
                 ..limits
             }
+        };
+        // What is already known needs no game read: only the lists that are
+        // new are asked. Should that fail, the games are checked as always.
+        let carried: HashSet<i64> =
+            match carry_not_listed(database_path, group, resolve, cancel, &reuse) {
+                Ok(carried) => carried.into_iter().collect(),
+                Err(why) => {
+                    log::info!("{}: earlier answers not reused: {why}", group.platform);
+                    reuse.forget_all();
+                    HashSet::new()
+                }
+            };
+        if !carried.is_empty() {
+            report.no_match += carried.len();
+            report.saved += carried.len();
+            report.sets_saved += 1;
+            done += carried.len();
+            for id in &carried {
+                report.saved_games.push(*id);
+                report.finished.push((group.source_id.clone(), *id));
+            }
+        }
+        let group = &ReauditGroup {
+            items: group
+                .items
+                .iter()
+                .filter(|item| !carried.contains(&item.archive_id))
+                .cloned()
+                .collect(),
+            ..group.clone()
         };
         for set in sets(&group.items, group_limits) {
             if cancel.load(Ordering::Relaxed) {
