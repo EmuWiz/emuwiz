@@ -86,7 +86,7 @@ pub(super) struct GroupView {
 }
 
 /// What a match of two discs rests on.
-const DISCS_COMPARED: &str = "Compares every track's contents and layout. Notes in the CUE sheet, such as catalogue numbers and copy flags, are not compared.";
+const DISCS_COMPARED: &str = "Compares the tracks: their number, order, length and contents. Error-correction data, sessions, the kind of disc (CD or GD-ROM) and notes in the CUE sheet are not always compared, so look at both before you remove one yourself.";
 
 fn name(path: &Path) -> String {
     path.file_name().map_or_else(
@@ -1335,7 +1335,7 @@ mod organisation_usability {
                 "Likely the same disc.",
                 "Disc.chd",
                 "Disc.cue",
-                "are not compared.",
+                "are not always compared",
                 DISC_MOVES_NOT_YET,
             ] {
                 assert!(text.contains(said), "{said} is not in {text}");
