@@ -259,6 +259,12 @@ fn images_beside_lha_files_are_read_too() {
 fn only_lha_installs_without_a_catalogue_match_are_read() {
     use crate::amiga_whdload_archive::tests::{provider, stored_lha};
     if provider().is_none() {
+        // GitLab's test job installs it: there, not running is a failure.
+        assert!(
+            std::env::var_os("GITLAB_CI").is_none(),
+            "no 7-Zip reads .lha here"
+        );
+        eprintln!("NOT RUN: no 7-Zip reads .lha here");
         return;
     }
     let lha = |title: &str| {
