@@ -2871,6 +2871,51 @@ mod first_matching {
                 );
                 let using = db.name_candidates(3).unwrap().unwrap();
                 assert_eq!(using.chosen(), Some(&first));
+                // The rename list proposes the chosen name, as the person's
+                // word and not as a verified one; any other answer, or
+                // another file in its place, proposes none.
+                {
+                    use crate::dat::rom_organisation::name_sources as names;
+                    let proposed = |db: &Database| {
+                        let game = names::RuleGame {
+                            path: saved.path.clone(),
+                            title: "Any".into(),
+                            platform: C64.to_string(),
+                        };
+                        let row = names::preview_by_rule(
+                            db,
+                            &[game],
+                            &names::NameSource::Catalogue,
+                            &Default::default(),
+                            &Default::default(),
+                            1,
+                            &Default::default(),
+                            false,
+                        )
+                        .remove(0);
+                        assert!(row.agreed.is_none(), "a choice is no proof: {row:#?}");
+                        row.proposed.map(|one| {
+                            assert!(one.audited.is_none());
+                            one.stem
+                        })
+                    };
+                    let wanted = saved
+                        .candidates
+                        .iter()
+                        .find(|one| {
+                            Some(one.entry_name.as_str())
+                                != saved.path.file_stem().and_then(|stem| stem.to_str())
+                        })
+                        .unwrap()
+                        .clone();
+                    db.set_name_decision(3, OwnerChoice::Use(wanted.key()))
+                        .unwrap();
+                    assert_eq!(proposed(&db), Some(wanted.entry_name.clone()));
+                    for other in [OwnerChoice::KeepCurrent, OwnerChoice::Deferred] {
+                        db.set_name_decision(3, other).unwrap();
+                        assert_eq!(proposed(&db), None);
+                    }
+                }
                 assert!(db.set_name_decision(3, OwnerChoice::KeepCurrent).unwrap());
                 // ...also when the same names are found again...
                 let again = (

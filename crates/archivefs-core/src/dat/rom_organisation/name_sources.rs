@@ -1275,6 +1275,27 @@ impl Drop for SavedChecksReadAhead {
     }
 }
 
+/// The name the person chose for this game, while the file is still the one
+/// they chose it for. It is used like a typed name: their word, never a
+/// verified identity, and under every check a typed name passes.
+fn chosen_name(path: &Path, chosen: Option<&(String, String)>) -> Option<String> {
+    let (name, file) = chosen?;
+    let now = crate::dat::name_candidates::file_key(path)?;
+    if !crate::database::same_file(&now, file) {
+        return None;
+    }
+    // A list that names the file itself: the rename keeps the extension.
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    let stem = extension
+        .and_then(|extension| {
+            let at = name.len().checked_sub(extension.len() + 1)?;
+            let (stem, end) = (name.get(..at)?, name.get(at..)?);
+            (end.starts_with('.') && end[1..].eq_ignore_ascii_case(extension)).then_some(stem)
+        })
+        .unwrap_or(name);
+    Some(stem.to_owned())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn preview_by_rule_streaming_inner(
     database: &crate::Database,
@@ -1311,6 +1332,22 @@ fn preview_by_rule_streaming_inner(
     } else {
         crate::dat::reaudit::ReauditCatalogues::load_default().ok()
     };
+    // The names the person chose for games their lists disagree about. One that
+    // cannot be read is not used: the game is then asked about as before.
+    let chosen_names: HashMap<std::path::PathBuf, (String, String)> =
+        if matches!(source, NameSource::Catalogue) {
+            database
+                .all_name_candidates()
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|saved| {
+                    let name = saved.chosen()?.entry_name.clone();
+                    Some((saved.path, (name, saved.file)))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
     let mut choices: HashMap<String, Option<(String, String)>> = HashMap::new();
     let mut choice_now = |platform: &str| -> Option<(String, String)> {
         let present = present.as_ref()?;
@@ -1441,6 +1478,20 @@ fn preview_by_rule_streaming_inner(
                 Ok(one) => {
                     resolved = NameSource::Candidate(one.clone());
                     &resolved
+                }
+                // Only here: the last check still holds for this very file,
+                // and all it left open is which of the names to use.
+                Err(why) if is_checked_needs_choice(why) => {
+                    match chosen_name(&game.path, chosen_names.get(&game.path)) {
+                        Some(name) => {
+                            resolved = NameSource::Typed(name);
+                            &resolved
+                        }
+                        None => {
+                            catalogue_problem = Some(why.clone());
+                            source
+                        }
+                    }
                 }
                 Err(why) => {
                     catalogue_problem = Some(why.clone());

@@ -42,20 +42,20 @@ pub(super) fn standing<'a>(saved: &'a Saved, path: &Path) -> Option<&'a OwnerCho
 }
 
 /// Saves a decision (or takes it back with `None`) off the window thread and
-/// keeps the page's copy in step, so the answer shows at once.
+/// keeps the page's copy in step, so the answer shows at once. What comes back
+/// says when the library has it: only then can the game's row be made again.
 pub(super) fn decide(
     saved: &mut Saved,
     database: PathBuf,
     path: &Path,
     choice: Option<OwnerChoice>,
-) {
-    let Some(game) = saved.get_mut(path) else {
-        return;
-    };
+) -> Option<std::sync::mpsc::Receiver<()>> {
+    let game = saved.get_mut(path)?;
     game.decision = choice
         .clone()
         .map(|choice| OwnerDecision::new(choice, &game.file, &game.candidates));
     let id = game.archive_id;
+    let (done, saved) = std::sync::mpsc::channel();
     crate::gui_v2::backend::spawn_worker(move || {
         let saved =
             archivefs_core::Database::open_existing(&database).and_then(|mut db| match choice {
@@ -65,7 +65,17 @@ pub(super) fn decide(
         if let Err(error) = saved {
             log::warn!("the name decision was not saved: {error}");
         }
+        let _ = done.send(());
     });
+    Some(saved)
+}
+
+/// Whether the row is ready under the name the person chose for it: it says
+/// so, and the choice can be taken back.
+pub(super) fn ready_as_chosen(saved: &Saved, row: &RuleRow) -> bool {
+    row.preview.is_ok()
+        && row.agreed.is_none()
+        && matches!(standing(saved, &row.source), Some(OwnerChoice::Use(_)))
 }
 
 /// One proposed name as the person sees it.

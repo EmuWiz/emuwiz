@@ -33,6 +33,9 @@ pub(super) struct Refresh {
     /// Rows to make again whatever their marks say, and whether the check on
     /// this page has just said what it found for that game.
     wanted: HashMap<PathBuf, bool>,
+    /// Games the person just answered for: their rows are made again once the
+    /// library has the answer.
+    being_saved: Vec<(PathBuf, Receiver<()>)>,
     /// Some check saved something: look which games of the list it touched.
     look: bool,
     /// A catalogue changed: what was said of the games without a name may no
@@ -81,7 +84,11 @@ impl Refresh {
 
     /// Something is under way or due, so the window must look again.
     pub fn pending(&self) -> bool {
-        self.asked() || self.look || self.running.is_some() || self.answers.is_some()
+        self.asked()
+            || !self.being_saved.is_empty()
+            || self.look
+            || self.running.is_some()
+            || self.answers.is_some()
     }
 
     pub(super) fn hold(&self, hold: bool) {
@@ -114,6 +121,12 @@ impl RuleState {
         for path in paths {
             self.refresh.wanted.entry(path).or_insert(false);
         }
+    }
+
+    /// [`Self::refresh_rows`] for one game, once `saved` has said that what
+    /// was answered for it is in the library.
+    pub(super) fn row_due_when_saved(&mut self, path: PathBuf, saved: Receiver<()>) {
+        self.refresh.being_saved.push((path, saved));
     }
 
     /// [`Self::refresh_rows`] after the check on this page: what it found for
@@ -201,6 +214,14 @@ impl RuleState {
         if self.check_games.settling() && !self.refresh.pending() {
             self.check_games.set_settling(false);
         }
+        let wanted = &mut self.refresh.wanted;
+        self.refresh.being_saved.retain(|(path, saved)| {
+            let waiting = matches!(saved.try_recv(), Err(TryRecvError::Empty));
+            if !waiting {
+                wanted.entry(path.clone()).or_insert(false);
+            }
+            waiting
+        });
         if !self.refresh.wanted.is_empty() && !self.busy_with_other_work() {
             // An open "Rename N games?" would count the old rows.
             self.confirming = false;

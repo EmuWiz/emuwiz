@@ -1474,7 +1474,11 @@ fn table(
         // Nothing is saved where the library cannot be found; the page
         // then asks again next time, which is the safe side.
         if let Ok((database, _, _)) = state.locations() {
-            super::name_choice::decide(&mut state.saved_names, database, &path, choice);
+            if let Some(saved) =
+                super::name_choice::decide(&mut state.saved_names, database, &path, choice)
+            {
+                state.row_due_when_saved(path, saved);
+            }
             state.rows_made_again();
         }
     }
@@ -1900,7 +1904,9 @@ fn row(
                 let titled = collection && keeps_name(row);
                 // Names saved by the check count too: the preview of a game
                 // its lists disagree about offers none itself.
-                let saved_names = needs_review(row) && state.saved_names.contains_key(&row.source);
+                let as_chosen = super::name_choice::ready_as_chosen(&state.saved_names, row);
+                let saved_names =
+                    as_chosen || (needs_review(row) && state.saved_names.contains_key(&row.source));
                 if saved_names
                     || (!row.candidates.is_empty() && (open || needs_review(row) || titled))
                 {
@@ -1909,8 +1915,9 @@ fn row(
                     // Rename button and the status column were cut off).
                     let saved = state.saved_names.get(&row.source);
                     let standing = super::name_choice::standing(&state.saved_names, &row.source);
-                    let choosing =
-                        needs_review(row) && (saved.is_some() || super::name_choice::applies(row));
+                    let choosing = as_chosen
+                        || (needs_review(row)
+                            && (saved.is_some() || super::name_choice::applies(row)));
                     if let (true, Some(choice)) = (choosing, standing) {
                         // Answered before and nothing changed since: said in
                         // one line, and not asked again (owner 2027-01-01).

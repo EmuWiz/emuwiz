@@ -145,6 +145,7 @@ mod dat_current;
 pub(crate) use dat_current::{FileStamp, file_stamp};
 mod name_candidates;
 pub use name_candidates::SavedNameCandidates;
+pub(crate) use name_candidates::same_file;
 mod dat_relink;
 #[cfg(test)]
 pub(crate) use dat_relink::ListedEntry;
