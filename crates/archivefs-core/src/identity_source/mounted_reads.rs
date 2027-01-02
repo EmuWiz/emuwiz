@@ -37,8 +37,7 @@ type Listed = (PathBuf, Stamp, Option<Arc<Index>>);
 static MOUNTS: Mutex<Option<MountsLoaded>> = Mutex::new(None);
 /// With `None` for an archive that could not be listed, so that it is not
 /// tried again for each of its games.
-<<<<<<< HEAD
-static INDEXES: Mutex<Vec<(PathBuf, Stamp, Option<Arc<Index>>)>> = Mutex::new(Vec::new());
+static INDEXES: Mutex<Vec<Listed>> = Mutex::new(Vec::new());
 /// The archives a file is being read from now ([`Member::wait_for_turn`]),
 /// with that file and how many hold it.
 static READING: Mutex<BTreeMap<PathBuf, (PathBuf, usize)>> = Mutex::new(BTreeMap::new());
@@ -55,11 +54,6 @@ const SHORT_READ_WAITS: Duration = Duration::from_secs(if cfg!(test) { 1 } else 
 static LOOKED_UP: Mutex<Option<LookedUp>> = Mutex::new(None);
 const LOOKED_UP_LASTS: Duration = Duration::from_secs(600);
 const LOOKED_UP_AT_MOST: usize = 4096;
-=======
-static INDEXES: Mutex<Vec<Listed>> = Mutex::new(Vec::new());
-/// The archives a file is being read from now ([`Member::wait_for_turn`]).
-static READING: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
->>>>>>> chronos/r16-mounted-reads
 
 #[cfg(test)]
 thread_local! {
