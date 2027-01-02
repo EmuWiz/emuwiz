@@ -5193,14 +5193,19 @@ game (
             dat_entries(&[("Game A", "Game/Game.Slave", slave)]),
         )
         .unwrap();
+        let latin = |name: &[u8]| {
+            let mut entry = Entry::amiga("x", b"unread").level(1);
+            entry.name = name.to_vec();
+            entry
+        };
+        let link = Entry::amiga_link("Game/Link.Slave", 0x61, "Game.Slave").level(1);
         for (unread, known) in [
-            (&b"Game/Espa\xf1ol"[..], true),
-            (b"Game/Espa\xf1ol.Slave", false),
+            (latin(b"Game/Espa\xf1ol"), true),
+            (latin(b"Game/Espa\xf1ol.Slave"), false),
+            (link, true),
         ] {
-            let mut latin = Entry::amiga("x", b"unread").level(1);
-            latin.name = unread.to_vec();
             let game = Entry::amiga("Game/Game.Slave", slave).level(1);
-            let bytes = archive(&[latin, game]);
+            let bytes = archive(&[unread, game]);
             let path = dir.path().join("package.lha");
             std::fs::write(&path, &bytes).unwrap();
             let outcome = run(vec![source(slaves.clone(), "slaves")], path.clone());
