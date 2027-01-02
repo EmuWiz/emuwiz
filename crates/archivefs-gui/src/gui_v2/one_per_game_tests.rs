@@ -1013,6 +1013,102 @@ fn a_game_on_two_systems_is_one_row_once_confirmed_and_both_stay_reachable() {
     assert_eq!(snes_lead(&app), Some(3), "the chosen version leads");
 }
 
+/// A game's details name the same verified title on another system with every
+/// option off and no RomM, each version in its full catalogue name. Grouping
+/// takes a click, and one more shows it as one row.
+#[test]
+fn game_details_name_the_same_verified_title_on_another_system() {
+    let context = egui::Context::default();
+    let folder = tempfile::tempdir().unwrap();
+    let settings = folder.path().join("p.json");
+    let mut app = fixture(&context);
+    app.simple.enabled = true;
+    let mut lib = library();
+    let mut games: Vec<_> = lib.games.iter().map(|game| game.archive.clone()).collect();
+    games.push(archive(7, "zed-md", Some("Mega Drive")));
+    let mut sources = Sources::clone(&lib.edition_sources.take().unwrap());
+    sources.verified.insert(
+        7,
+        vec![VerifiedEntry {
+            source_id: "c".into(),
+            game_name: "Zed (Brazil) (Rev 1)".into(),
+            rom_name: None,
+            sha1: Some(format!("{:040}", 7)),
+        }],
+    );
+    let mut lib = Library::new(games);
+    lib.edition_sources = Some(Arc::new(sources));
+    app.library = Arc::new(lib);
+    app.loaded = true;
+    app.router.current = Route::Game(1);
+    app.one_per_game.settings = Some(Ok(settings.clone()));
+    install(&mut app, ALL_GAMES);
+    let panel = |app: &mut App, press: Option<&str>| -> String {
+        let game = app.library.game(1).unwrap().clone();
+        let draw = |app: &mut App, events: Vec<egui::Event>| {
+            context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE.into())),
+                    events,
+                    ..Default::default()
+                },
+                |context| {
+                    #[allow(deprecated)]
+                    egui::CentralPanel::default().show(context, |ui| app.editions_panel(ui, &game));
+                },
+            )
+        };
+        let output = draw(app, Vec::new());
+        if let Some(label) = press {
+            let pos = text_bounds(&output, label)
+                .first()
+                .unwrap_or_else(|| panic!("{label} not shown: {:?}", text(&output)))
+                .center();
+            for pressed in [true, false] {
+                draw(
+                    app,
+                    vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        }
+        text(&output).join("\n")
+    };
+    let shown = panel(&mut app, Some("Group as one game"));
+    assert!(shown.contains("Also in your library on"), "{shown}");
+    assert!(shown.contains("Zed (Brazil) (Rev 1)"), "{shown}");
+    assert!(shown.contains(EUROPE), "this one's name too: {shown}");
+    assert!(shown.contains("Not the same game"), "{shown}");
+    settle(&mut app);
+    let saved = preferences::load_at(&settings).unwrap();
+    assert_eq!(saved.systems.groups.len(), 1, "only after the click");
+    assert!(
+        rows(&mut app, &context).contains(&7),
+        "All Games is unchanged"
+    );
+
+    let shown = panel(&mut app, Some("Show as one row in Game Library"));
+    assert!(shown.contains("On 2 systems"), "{shown}");
+    assert!(!shown.contains("matched by RomM"), "{shown}");
+    assert!(
+        !shown.contains("Also in your library on"),
+        "listed once: {shown}"
+    );
+    assert!(app.one_per_game.view.enabled && app.one_per_game.view.across_systems);
+    let ids = rows(&mut app, &context);
+    assert!(
+        ids.contains(&7) != ids.contains(&1),
+        "one row for the game: {ids:?}"
+    );
+}
+
 fn built_index(app: &App) -> EditionIndex {
     EditionIndex::clone(&app.one_per_game.built.as_ref().unwrap().index)
 }

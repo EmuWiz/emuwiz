@@ -84,7 +84,7 @@ struct Built {
     options: Options,
     saved: SavedResult,
     index: Arc<EditionIndex>,
-    /// Worked out with grouping across systems on.
+    /// The rows were last made with grouping across systems on.
     across: bool,
     systems: Option<systems::Systems>,
 }
@@ -173,6 +173,13 @@ impl State {
             return;
         };
         self.current = Some(sources.clone());
+        // Showing groups or not changes only the rows, not the groups.
+        if let Some(built) = &mut self.built
+            && built.across != self.view.across_systems
+        {
+            built.across = self.view.across_systems;
+            self.version += 1;
+        }
         // Work for a library that has been replaced is stopped, then redone.
         if self
             .job
@@ -189,9 +196,7 @@ impl State {
                 .as_ref()
                 .is_some_and(|(failed, _)| Arc::ptr_eq(failed, &sources))
             || self.built.as_ref().is_some_and(|built| {
-                Arc::ptr_eq(&built.sources, &sources)
-                    && built.options == options
-                    && built.across == self.view.across_systems
+                Arc::ptr_eq(&built.sources, &sources) && built.options == options
             })
         {
             return;
@@ -656,7 +661,8 @@ fn build(
     if stop.load(Ordering::Relaxed) {
         return Err("stopped".into());
     }
-    let systems = across.then(|| systems::load(library, &sources, &index, &saved));
+    // Always: a game's details name its other systems with the option off.
+    let systems = Some(systems::load(library, &sources, &index, &saved));
     Ok(Built {
         sources,
         evidence,
@@ -1168,7 +1174,7 @@ impl App {
                     &mut view.across_systems,
                     "Group the same game across systems",
                 );
-                ui.small("Off by default. One row for a game you have on several systems, opening on the system you prefer; every system stays one click away. Only games you confirm are grouped. Suggestions come from RomM's game ids, never from names alone.");
+                ui.small("Off by default. One row for a game you have on several systems, opening on the system you prefer; every system stays one click away. Only games you confirm are grouped. The suggestions here come from RomM's game ids; a game's own details also list other systems where your catalogues verified the same title.");
             });
         if view.across_systems && ui.button("Same game on several systems").clicked() {
             self.one_per_game.review_open = true;
