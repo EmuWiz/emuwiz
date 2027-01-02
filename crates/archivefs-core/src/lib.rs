@@ -191,6 +191,7 @@ pub mod operation;
 /// Bounded Oric media structure and read-only source bindings.
 pub mod oric_media;
 pub mod oric_tape;
+pub mod ratarmount_runtime;
 /// Pure per-game launch-readiness projection over existing gathered evidence.
 pub mod ready_to_play;
 /// Bounded, read-only availability probes for local and remote-backed paths.
@@ -2586,6 +2587,12 @@ fn run_config_check_with_mount_root_creation(
         report.pass("ratarmount binary", format!("{ratarmount} is available"));
     } else {
         report.error("ratarmount binary", ratarmount_not_found(ratarmount_bin));
+    }
+    if let Some(corrected) = ratarmount_runtime::corrected_named() {
+        match ratarmount_runtime::about_corrected(&corrected) {
+            Ok(said) => report.pass("corrected ratarmount", said),
+            Err(why) => report.warn("corrected ratarmount", why),
+        }
     }
 
     if command_available("fusermount3") || command_available("umount") {
@@ -7030,6 +7037,10 @@ impl LazyUnmountBackend for SystemLazyUnmountBackend {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RatarmountBackend {
     ratarmount_bin: String,
+    /// The corrected program the person named, used first.
+    corrected: Option<String>,
+    /// See [`Self::although_faulty`].
+    once: bool,
 }
 
 impl RatarmountBackend {
@@ -7040,14 +7051,64 @@ impl RatarmountBackend {
             ratarmount_bin: emulator_download::ratarmount::resolved_ratarmount(
                 &ratarmount_bin.into(),
             ),
+            corrected: ratarmount_runtime::corrected_named(),
+            once: false,
         }
+    }
+
+    /// For one game a person chose to play although the program may read its
+    /// ZIP wrongly. Never for a checksum or an identification.
+    pub(crate) fn although_faulty(mut self) -> Self {
+        self.once = true;
+        self
+    }
+
+    /// The program that may mount `archive` (see [`ratarmount_runtime`]).
+    fn program_for(&self, archive: &Path) -> Result<String> {
+        match self.choose(archive) {
+            Err(_) if self.once => Ok(self.ratarmount_bin.clone()),
+            chosen => chosen.map_err(ArchiveFsError::Mount),
+        }
+    }
+
+    fn choose(&self, archive: &Path) -> std::result::Result<String, String> {
+        ratarmount_runtime::choose(
+            &self.ratarmount_bin,
+            self.corrected.as_deref(),
+            emulator_download::ratarmount::own_program().as_deref(),
+            archive,
+        )
+    }
+
+    /// Runs the program chosen for `archive`. Should another than the usual one
+    /// not open it (a kind of archive it does not know), the usual one does as
+    /// before, unless it could misread this archive.
+    fn run_for(&self, archive: &Path, arguments: &[&std::ffi::OsStr]) -> Result<()> {
+        let program = self.program_for(archive)?;
+        let done = run_command_os(&program, arguments);
+        if done.is_err() && program != self.ratarmount_bin && !ratarmount_runtime::exposed(archive)
+        {
+            return run_command_os(&self.ratarmount_bin, arguments);
+        }
+        done
+    }
+
+    /// Why `archive` may not be mounted with any Ratarmount that is set up.
+    pub(crate) fn refusal(&self, archive: &Path) -> Option<String> {
+        self.choose(archive).err()
+    }
+
+    /// Whether any of them can be run.
+    pub(crate) fn available(&self) -> bool {
+        command_available(&self.ratarmount_bin)
+            || self.corrected.as_deref().is_some_and(command_available)
     }
 
     /// Mounts `archive` for one launch. The index stays in memory, so nothing
     /// is ever written beside the archive.
     pub(crate) fn mount_for_play(&self, archive: &Path, mount_path: &Path) -> Result<()> {
-        run_command_os(
-            &self.ratarmount_bin,
+        self.run_for(
+            archive,
             &[
                 "--index-file".as_ref(),
                 ":memory:".as_ref(),
@@ -7183,9 +7244,9 @@ impl ArchiveMountSession {
 
 impl MountBackend for RatarmountBackend {
     fn mount(&self, plan: &MountPlan) -> Result<()> {
-        run_command(
-            &self.ratarmount_bin,
-            &[plan.archive.path.as_path(), plan.mount_path.as_path()],
+        self.run_for(
+            &plan.archive.path,
+            &[plan.archive.path.as_os_str(), plan.mount_path.as_os_str()],
         )
     }
 
@@ -12309,11 +12370,6 @@ pub fn command_available(command: &str) -> bool {
     env::var_os("PATH")
         .map(|paths| env::split_paths(&paths).any(|dir| dir.join(command).is_file()))
         .unwrap_or(false)
-}
-
-fn run_command(program: &str, args: &[&Path]) -> Result<()> {
-    let args = args.iter().map(|path| path.as_os_str()).collect::<Vec<_>>();
-    run_command_os(program, &args)
 }
 
 fn run_command_os(program: &str, args: &[&std::ffi::OsStr]) -> Result<()> {

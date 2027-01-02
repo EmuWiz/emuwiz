@@ -276,6 +276,13 @@ pub fn resolved_ratarmount(configured: &str) -> String {
     }
 }
 
+/// The Ratarmount EmuWiz installed in this installation's data folder.
+#[must_use]
+pub(crate) fn own_program() -> Option<String> {
+    let data = crate::app_dirs::data_dir().ok()?;
+    managed_program(&install_root(&data)).map(|path| path.display().to_string())
+}
+
 /// Whether a FUSE mount made by a Ratarmount is active, from the text of
 /// `/proc/mounts`.
 #[must_use]

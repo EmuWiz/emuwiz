@@ -326,3 +326,29 @@ fn without_an_emulator_that_comes_first() {
     assert_eq!(summary.primary_action, Some(ReadinessAction::SetUpEmulator));
     assert!(!says_missing(&summary), "{summary:?}");
 }
+
+/// The checked copy comes first; playing anyway is a choice beside it, with
+/// what can go wrong.
+#[test]
+fn a_ratarmount_that_misreads_offers_the_copy_first_and_playing_once_by_choice() {
+    let refused = || Checked::Known(Some(MountRefusal::FaultyReader("Python 3.12.3".into())));
+    for system in ["Saturn", "Sega CD", "PC Engine CD"] {
+        let path = Path::new("Game.zip");
+        let told = not_opened(path, system, refused());
+        let fixes: Vec<_> = told.fixes().into_iter().map(|(fix, _)| fix).collect();
+        let copy = archivefs_core::recovery::preparation_may_apply(path, Some(system));
+        if copy {
+            assert_eq!(
+                fixes,
+                [
+                    ReadinessAction::PrepareCopy,
+                    ReadinessAction::PlayOnceAnyway
+                ]
+            );
+        } else {
+            assert_eq!(fixes, [ReadinessAction::PlayOnceAnyway], "{system}");
+        }
+        assert!(told.why.contains("another program"), "{}", told.why);
+        assert!(told.technical.iter().any(|line| line.contains("3.12.3")));
+    }
+}

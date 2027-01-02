@@ -124,8 +124,11 @@ fn check_room_for_iso(
     }
     let copies = match settings.mode {
         DiscPlayMode::Temporary => true,
-        DiscPlayMode::Automatic => disc.needs_copy(),
-        _ => false,
+        DiscPlayMode::Automatic | DiscPlayMode::Mount => {
+            (settings.mode == DiscPlayMode::Automatic && disc.needs_copy())
+                || archivefs_core::archive_mount_stage::faulty_reader(zip).is_some()
+        }
+        DiscPlayMode::Keep => false,
     };
     if !copies {
         return Ok(());

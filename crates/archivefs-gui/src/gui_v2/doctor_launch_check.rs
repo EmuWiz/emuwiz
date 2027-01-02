@@ -140,6 +140,7 @@ pub(super) fn doctor_action_label(action: ReadinessAction) -> &'static str {
         | ReadinessAction::LookUpOnline
         | ReadinessAction::PlayFromZip
         | ReadinessAction::PrepareCopy
+        | ReadinessAction::PlayOnceAnyway
         | ReadinessAction::PlayOnceInstead
         | ReadinessAction::InstallRatarmount
         | ReadinessAction::UseOtherCopy(_)
@@ -218,6 +219,7 @@ pub(super) fn route(action: ReadinessAction, game_id: i64) -> Option<super::rout
         | ReadinessAction::LookUpOnline
         | ReadinessAction::PlayFromZip
         | ReadinessAction::PrepareCopy
+        | ReadinessAction::PlayOnceAnyway
         | ReadinessAction::PlayOnceInstead
         | ReadinessAction::InstallRatarmount
         | ReadinessAction::UseOtherCopy(_)

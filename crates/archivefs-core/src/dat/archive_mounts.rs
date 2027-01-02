@@ -992,6 +992,11 @@ fn start_of(stat: &str, booted: i64, ticks: i64) -> Option<i64> {
 /// Command lines of the processes this user can read, as argument lists, each
 /// with its start.
 fn running_command_lines() -> Vec<(Vec<String>, Option<i64>)> {
+    command_lines_of(&|_| true)
+}
+
+/// The same, of the processes whose folder in `/proc` passes `wanted`.
+fn command_lines_of(wanted: &dyn Fn(&Path) -> bool) -> Vec<(Vec<String>, Option<i64>)> {
     let booted = std::fs::read_to_string("/proc/stat").ok().and_then(|text| {
         text.lines()
             .find_map(|line| line.strip_prefix("btime "))
@@ -1011,6 +1016,7 @@ fn running_command_lines() -> Vec<(Vec<String>, Option<i64>)> {
                 .bytes()
                 .all(|b| b.is_ascii_digit())
         })
+        .filter(|entry| wanted(&entry.path()))
         .filter_map(|entry| {
             let bytes = std::fs::read(entry.path().join("cmdline")).ok()?;
             let args: Vec<String> = bytes
@@ -1114,6 +1120,57 @@ fn archives_served(point: &Path, processes: &[Vec<String>]) -> Vec<PathBuf> {
         return sources;
     }
     Vec::new()
+}
+
+/// Whether the process with this folder in `/proc` is `user`'s own and sees the
+/// same files as the one whose mounts are `mounts`. What cannot be read is not.
+fn is_own_process(process: &Path, user: u32, mounts: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(process).is_ok_and(|now| now.uid() == user)
+        && std::fs::read_link(process.join("ns/mnt")).is_ok_and(|now| now == mounts)
+}
+
+/// The Ratarmount programs behind the archive mounts this user runs now. Only
+/// this user's own processes that see the same files count: such a program runs
+/// with this user's rights already, so starting it again gives nobody anything.
+/// A path named by another user or from inside a container is never started.
+pub(crate) fn running_ratarmounts() -> Vec<PathBuf> {
+    let Ok(mounts) = std::fs::read_link("/proc/self/ns/mnt") else {
+        return Vec::new();
+    };
+    // SAFETY: always succeeds and takes nothing.
+    let user = unsafe { libc::geteuid() };
+    let own: Vec<Vec<String>> = command_lines_of(&|process| is_own_process(process, user, &mounts))
+        .into_iter()
+        .map(|(args, _)| args)
+        .collect();
+    programs_of(&own, &|program| {
+        let program = program.canonicalize().ok()?;
+        program.is_file().then_some(program)
+    })
+}
+
+fn programs_of(
+    processes: &[Vec<String>],
+    resolved: &dyn Fn(&Path) -> Option<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut programs: Vec<PathBuf> = processes
+        .iter()
+        .filter_map(|args| {
+            let named = Path::new(&args[program_at(args)?]);
+            // Started as a module: the program is beside its Python.
+            let beside = || Some(Path::new(args.first()?).parent()?.join("ratarmount"));
+            if named.is_absolute() {
+                Some(named.to_path_buf())
+            } else {
+                beside().filter(|program| program.is_absolute())
+            }
+        })
+        .filter_map(|program| resolved(&program))
+        .collect();
+    programs.sort();
+    programs.dedup();
+    programs
 }
 
 /// The options `point` was mounted with (see `ArchiveMount::options`).
@@ -1232,6 +1289,56 @@ mod tests {
     const DISK: &str = "36 35 98:0 / / rw - ext4 /dev/sda1 rw\n";
     fn fuse(point: &str) -> String {
         format!("77 36 0:50 / {point} rw - fuse FuseMount rw\n")
+    }
+
+    #[test]
+    fn the_programs_behind_the_running_mounts_are_named_once() {
+        let processes = [
+            "/opt/x/env/bin/python -I /opt/x/env/bin/ratarmount -o ro /games/a.zip /view/a",
+            "/opt/x/env/bin/python -I -m ratarmount /games/b.zip /view/b",
+            "/home/other/ratarmount /games/c.zip /view/c",
+            "ratarmount /games/d.zip /view/d",
+            "/bin/cp /opt/y/ratarmount /view/e",
+        ]
+        .map(|line| line.split(' ').map(String::from).collect::<Vec<_>>());
+        let there = |program: &Path| program.starts_with("/opt").then(|| program.to_path_buf());
+        assert_eq!(
+            programs_of(&processes, &there),
+            [PathBuf::from("/opt/x/env/bin/ratarmount")]
+        );
+    }
+
+    /// A process of another user, or one that sees other files (a container),
+    /// names no program that EmuWiz would start.
+    #[test]
+    fn a_process_of_another_user_or_container_names_no_program() {
+        use std::os::unix::fs::{MetadataExt as _, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let user = dir.path().metadata().unwrap().uid();
+        let own = Path::new("mnt:[1]");
+        let process = |name: &str, mounts: Option<&str>| {
+            let at = dir.path().join(name);
+            std::fs::create_dir_all(at.join("ns")).unwrap();
+            if let Some(mounts) = mounts {
+                symlink(mounts, at.join("ns/mnt")).unwrap();
+            }
+            at
+        };
+        let same = process("same", Some("mnt:[1]"));
+        assert!(is_own_process(&same, user, own));
+        assert!(!is_own_process(&same, user + 1, own));
+        assert!(!is_own_process(
+            &process("other", Some("mnt:[2]")),
+            user,
+            own
+        ));
+        assert!(!is_own_process(&process("unreadable", None), user, own));
+        assert!(!is_own_process(&dir.path().join("gone"), user, own));
+        // This very process is its own.
+        let mounts = std::fs::read_link("/proc/self/ns/mnt").unwrap();
+        // SAFETY: always succeeds and takes nothing.
+        let me = unsafe { libc::geteuid() };
+        assert!(is_own_process(Path::new("/proc/self"), me, &mounts));
     }
 
     /// However its Python is started, the archives behind a mount are known;
