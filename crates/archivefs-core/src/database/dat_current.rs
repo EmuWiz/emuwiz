@@ -493,21 +493,31 @@ const JUDGE_IN_PARALLEL_FROM: usize = 4096;
 /// more than this, each at low priority, and one thread while a game runs.
 const JUDGE_THREADS_AT_MOST: usize = 4;
 
+/// How many rows are decoded and judged before they are taken into the result
+/// and let go of.
+const JUDGED_AT_ONCE: usize = if cfg!(test) { 2 } else { 8192 };
+
+/// On how many threads a library with this many rows is judged.
+fn judge_threads(rows: usize) -> usize {
+    let threads = (std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) / 2)
+        .min(JUDGE_THREADS_AT_MOST);
+    // Never beside a game that is starting or running.
+    if cfg!(test) || rows < JUDGE_IN_PARALLEL_FROM || crate::emulator_maintenance::game_running() {
+        1
+    } else {
+        threads.max(1)
+    }
+}
+
 /// Every row judged, in the stored order: on several threads for a large
 /// library, each taking one unbroken stretch of rows.
 fn judge_rows(
     raw: Vec<RawEvidenceRow>,
+    threads: usize,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
     gate: &crate::bounded_paths::PathGate,
 ) -> Vec<Result<JudgedRow>> {
-    let threads = (std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) / 2)
-        .min(JUDGE_THREADS_AT_MOST);
-    // Never beside a game that is starting or running.
-    if cfg!(test)
-        || raw.len() < JUDGE_IN_PARALLEL_FROM
-        || threads < 2
-        || crate::emulator_maintenance::game_running()
-    {
+    if threads < 2 {
         return raw
             .into_iter()
             .map(|row| judge_row(row, catalogues, gate))
@@ -940,8 +950,15 @@ impl Database {
         // Each row is judged on its own (decoded, its file looked at once
         // through the gate), on several threads for a large library; the
         // rows are then taken in the stored order, so the result is the
-        // same either way.
-        for judged in judge_rows(raw, catalogues, gate) {
+        // same either way. Part by part: every decoded result of a large
+        // library at once was the most memory the start ever took.
+        let threads = judge_threads(raw.len());
+        let mut raw = raw.into_iter();
+        let judged = std::iter::from_fn(|| {
+            let part: Vec<RawEvidenceRow> = raw.by_ref().take(JUDGED_AT_ONCE).collect();
+            (!part.is_empty()).then(|| judge_rows(part, threads, catalogues, gate))
+        });
+        for judged in judged.flatten() {
             let JudgedRow {
                 archive_id,
                 source_id,
