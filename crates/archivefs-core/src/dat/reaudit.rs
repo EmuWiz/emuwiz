@@ -2861,9 +2861,13 @@ fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
         }
     }
     if without_header
-        && all
-            .iter()
-            .any(|name| !super::name_preference::same_release(all[0], name))
+        // Each with each: a name that states no region agrees with two that
+        // state different ones.
+        && all.iter().enumerate().any(|(index, a)| {
+            all[index + 1..]
+                .iter()
+                .any(|b| !super::name_preference::same_release(a, b))
+        })
     {
         return None;
     }
