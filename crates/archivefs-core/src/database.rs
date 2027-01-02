@@ -13698,6 +13698,9 @@ fn scan_and_persist_folders_transaction(
         // reconciled.
         let mut scummvm_incomplete = false;
         let scummvm_executable = crate::scummvm_detection::resolve_scummvm_executable();
+        // Games of their own that are listed already stay listed, also inside
+        // the folder of a ScummVM game.
+        let own = database.files_known_on_their_own(&folder.path)?;
         if paused_here {
             // Not searched: its rows are kept as they were.
             scummvm_incomplete = true;
@@ -14057,6 +14060,7 @@ fn scan_and_persist_folders_transaction(
                             archives
                                 .iter()
                                 .filter(|candidate| candidate.path.starts_with(&game_path))
+                                .filter(|candidate| !own.contains(&candidate.path))
                                 .filter(|candidate| {
                                     crate::ingestion::support_material_kind(
                                         &candidate.path,
@@ -14067,7 +14071,9 @@ fn scan_and_persist_folders_transaction(
                                 })
                                 .map(|candidate| candidate.path.clone()),
                         );
-                        archives.retain(|candidate| !candidate.path.starts_with(&game_path));
+                        archives.retain(|candidate| {
+                            !candidate.path.starts_with(&game_path) || own.contains(&candidate.path)
+                        });
                         archives.push(archive);
                     }
                 }
@@ -14081,6 +14087,7 @@ fn scan_and_persist_folders_transaction(
                 // By kind, not platform: a file under a ScummVM folder is
                 // given that platform by its folder's name.
                 let left_out = archive.kind != ArchiveKind::ScummVmDirectory
+                    && !own.contains(&archive.path)
                     && crate::scummvm_detection::is_inside_mounted_pack_on_disk(
                         &archive.path,
                         &folder.path,
@@ -14101,6 +14108,7 @@ fn scan_and_persist_folders_transaction(
             if !games.is_empty() {
                 archives.retain(|archive| {
                     archive.kind == ArchiveKind::ScummVmDirectory
+                        || own.contains(&archive.path)
                         || !archive
                             .path
                             .ancestors()

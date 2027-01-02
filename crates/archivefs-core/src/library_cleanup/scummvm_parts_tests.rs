@@ -380,3 +380,61 @@ fn a_cartridge_with_its_own_header_stays_loose_zipped_or_linked() {
     assert_eq!(judged(&link), Some(false), "judged by what it leads to");
     assert_eq!(judged(&lab.dir.path().join("gone.gba")), Some(false));
 }
+
+/// Every later scan goes on listing what stays, whether ScummVM answers or
+/// not: with its own system, and never as missing.
+#[test]
+fn what_stays_is_still_listed_with_its_system_after_every_later_scan() {
+    let mut nes = b"NES\x1a\x01\x01\0\0\0\0\0\0\0\0\0\0".to_vec();
+    nes.resize(16 + 0x4000 + 0x2000, 0);
+    let mut lab = lab_with(&[
+        ("scummvm/Queen/bonus.gba", gba_game()),
+        ("scummvm/Queen/own.nes", nes),
+        ("scummvm/Queen/listed.gba", b"in a catalogue".to_vec()),
+    ]);
+    dat_row(
+        &lab,
+        id_of(&lab, "scummvm/Queen/listed.gba"),
+        "verified_single_match",
+    );
+    let kept = ["bonus.gba", "listed.gba", "own.nes"].map(|name| format!("scummvm/Queen/{name}"));
+    let ids: Vec<i64> = kept.iter().map(|name| id_of(&lab, name)).collect();
+    let system = |lab: &Lab, id: i64| {
+        let rows = lab.db.load_archives().unwrap();
+        rows.into_iter().find(|row| row.id == id).unwrap().platform
+    };
+    lab.join().expect("more.gba joins");
+
+    let broken = lab.dir.path().join("scummvm-broken");
+    fs::write(&broken, "#!/bin/sh\nexit 3\n").unwrap();
+    fs::set_permissions(&broken, fs::Permissions::from_mode(0o755)).unwrap();
+    for program in ["scummvm", "scummvm-broken", "scummvm"] {
+        let program = lab.dir.path().join(program);
+        lab.scan(&program);
+        assert!(lab.join().is_none(), "{program:?}");
+        // `listed` refuses an entry marked missing.
+        assert_eq!(
+            lab.names(),
+            [
+                "scummvm/Queen",
+                "scummvm/Queen/bonus.gba",
+                "scummvm/Queen/listed.gba",
+                "scummvm/Queen/own.nes",
+                "scummvm/Queen2.gba"
+            ]
+        );
+        for (name, id) in kept.iter().zip(&ids) {
+            assert_eq!(id_of(&lab, name), *id);
+        }
+        assert_eq!(system(&lab, ids[2]).as_deref(), Some("NES"), "{program:?}");
+    }
+    // A file that is new in the folder gets no entry of its own.
+    fs::write(
+        lab.places.library_roots[0].join("scummvm/Queen/new.gba"),
+        gba_game(),
+    )
+    .unwrap();
+    let knows = lab.dir.path().join("scummvm");
+    lab.scan(&knows);
+    assert_eq!(lab.names().len(), 5);
+}
