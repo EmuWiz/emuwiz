@@ -2576,6 +2576,41 @@ mod first_matching {
         }
     }
 
+    /// A change EmuWiz met for the first time after a game was checked brings
+    /// that game up again at once, in the usual order; one it does not affect
+    /// stays settled, and so does an answer given after the change.
+    #[test]
+    fn a_new_rule_brings_up_the_games_it_affects_once() {
+        let doubt = "Synthetic (Aftermarket) lists it more than once, or only in part";
+        let f = library();
+        let sha = f.spectrum_sha();
+        f.tried_before_because(1, &sha, doubt);
+        f.tried_before_because(2, &sha, "Only a CRC match; not verified");
+        let dates = f.db.with_extension("rule-dates.json");
+        let first_run = |at: &str| {
+            let known = format!(r#"{{"official-match-before-unofficial-doubts":"{at}"}}"#);
+            std::fs::write(&dates, known).unwrap();
+        };
+        first_run("2999-01-01T00:00:00Z");
+        let mut plan = f.first_plan();
+        assert!(plan.checked_before_catalogues_changed.contains(&1));
+        assert_eq!(
+            plan.settled_before.iter().copied().collect::<Vec<_>>(),
+            vec![2],
+            "not affected"
+        );
+        plan.for_automatic_run();
+        assert_eq!(ids(group(&plan, "synthetic"))[0], 1, "asked again");
+        assert!(!ids(group(&plan, "synthetic")).contains(&2));
+        // The change came before the check: its answer stands.
+        first_run("2020-01-01T00:00:00Z");
+        let plan = f.first_plan();
+        assert_eq!(
+            plan.settled_before.iter().copied().collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+    }
+
     /// A PlayStation package is matched with the lists of packages of every
     /// PlayStation: the list gives its title, its folder keeps the system.
     mod playstation_packages {

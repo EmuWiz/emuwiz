@@ -28,6 +28,7 @@ use super::library_verification::{
     FrozenCatalogue, LibraryView, VerificationExclusion, VerificationFindingKind,
     VerificationTotals, preview_rows_verification, preview_rows_verification_frozen,
 };
+use super::rule_changes::{Answer, Earlier, RuleDates, answered_under_an_earlier_rule};
 use super::sources::DatSourceKind;
 use super::sources::audit_run::DatAuditProgress;
 use super::sources::audit_targets::{RemoteCount, remote_cost};
@@ -351,6 +352,7 @@ impl ReauditPlan {
                 .map(|note| ((note.archive_id, note.dat_source_id.clone()), note))
                 .collect();
         let now_unix = planning_now();
+        let rules = RuleDates::read(database_path);
         let (mut settled, mut later) = (0, 0);
         let mut again = BTreeSet::new();
         for group in &mut self.groups {
@@ -360,7 +362,9 @@ impl ReauditPlan {
                 .map(|sha| super::dim_contents::answer_digest(&group.platform, sha));
             let source_id = group.source_id.clone();
             group.items.retain(|item| {
-                let note = notes.get(&(item.archive_id, source_id.clone()));
+                let note = notes
+                    .get(&(item.archive_id, source_id.clone()))
+                    .filter(|note| !rules.outdated_note(&group.platform, note));
                 match note
                     .and_then(|note| prior_attempt(note, sha.as_deref(), &item.path, now_unix))
                 {
@@ -931,6 +935,8 @@ pub fn plan_first_matching_in(
         .map(|note| ((note.archive_id, note.dat_source_id.clone()), note))
         .collect();
     let now_unix = planning_now();
+    // What EmuWiz learned since makes some of those answers say nothing now.
+    let rules = RuleDates::read_and_add(database_path);
     let not_listed = db.catalogue_set_no_matches().map_err(|e| e.to_string())?;
     spent.saved_rows = began.elapsed();
     let at = std::time::Instant::now();
@@ -1150,6 +1156,13 @@ pub fn plan_first_matching_in(
                     platform,
                     catalogue_sha,
                     archive.last_verified_missing_at.is_some(),
+                ) && !rules.outdated(
+                    &Earlier {
+                        platform,
+                        path: &archive.absolute_path,
+                        answer: Answer::InNoList,
+                    },
+                    &record.checked_at,
                 )
             })
         {
@@ -1193,6 +1206,13 @@ pub fn plan_first_matching_in(
             }
         }
         let note = tried.get(&(archive.id, source_id.clone()));
+        let note = if note.is_some_and(|note| rules.outdated_note(platform, note)) {
+            // Checked before, and asked again in the usual order.
+            first.checked_before_catalogues_changed.insert(archive.id);
+            None
+        } else {
+            note
+        };
         let digest = note.map(|_| {
             if pool.is_empty() {
                 super::dim_contents::answer_digest(platform, catalogue_sha)
@@ -2728,7 +2748,7 @@ const DIM_IMAGES_COMPARED: &str = " (disk images compared)";
 /// [`DIM_IMAGES_COMPARED`]): asked again, as a failure that can pass is
 /// (after the usual wait), then settled by the marked note it leaves. Only
 /// those notes: no other X68000 answer and no other system is touched.
-fn disagreement_before_dim_naming(note: &crate::database::DatRecheckAttempt) -> bool {
+pub(super) fn disagreement_before_dim_naming(note: &crate::database::DatRecheckAttempt) -> bool {
     note.dat_source_id == catalogue_set_key(super::dim_contents::PLATFORM)
         && note.reason.starts_with(CATALOGUES_DISAGREE)
         && !note.reason.ends_with(DIM_IMAGES_COMPARED)
@@ -2744,7 +2764,9 @@ const NAMES_NOTED: &str = " (names noted)";
 /// (the screen takes the checksums saved by the earlier read where the
 /// storage allows, so an unchanged file is not read), then settled by the
 /// marked note that leaves.
-fn disagreement_before_names_were_noted(note: &crate::database::DatRecheckAttempt) -> bool {
+pub(super) fn disagreement_before_names_were_noted(
+    note: &crate::database::DatRecheckAttempt,
+) -> bool {
     note.reason.starts_with(CATALOGUES_DISAGREE) && !note.reason.contains(NAMES_NOTED)
 }
 
@@ -2756,20 +2778,24 @@ const EARLIER_DISAGREEMENT_WORDINGS: [&str; 2] = [
     "The catalogues name it differently: ",
 ];
 
-/// Whether `note` is an answer that a later rule no longer takes as one. The
-/// one place that says so: a change of the rules that can settle games noted
-/// before it adds how to recognise those notes here. Such a game did not
-/// fail: an automatic run asks it again in the same order as the games never
-/// tried, not behind all of them, where its turn would hardly ever come.
-/// What that check notes is in today's words, so it is asked again once. (A
-/// change of the installed catalogues needs nothing here: a note made with
-/// other catalogues does not apply at all, see [`prior_attempt`].)
-pub(crate) fn answered_under_an_earlier_rule(note: &crate::database::DatRecheckAttempt) -> bool {
+/// See [`super::rule_changes`].
+pub(super) fn disagreement_in_earlier_words(note: &crate::database::DatRecheckAttempt) -> bool {
     EARLIER_DISAGREEMENT_WORDINGS
         .iter()
         .any(|wording| note.reason.starts_with(wording))
-        || disagreement_before_dim_naming(note)
-        || disagreement_before_names_were_noted(note)
+}
+
+/// Whether `reason` is the doubt of a list of unofficial releases: it has the
+/// game more than once, or names it differently. Before 2027-01-02 that kept
+/// an official match from counting (see [`without_unofficial_doubts`]).
+pub(super) fn an_unofficial_list_was_in_doubt(reason: &str) -> bool {
+    use super::release_names::lists_unofficial_releases;
+    reason
+        .strip_suffix(LISTED_MORE_THAN_ONCE)
+        .is_some_and(lists_unofficial_releases)
+        || reason
+            .strip_prefix(CATALOGUES_DISAGREE)
+            .is_some_and(lists_unofficial_releases)
 }
 
 /// Whether `note` gave a definitive answer for the file at `path` as it is
