@@ -3487,6 +3487,7 @@ pub(super) fn library_add_the_rest(
     for (archive_id, ecosystem) in dat_evidence.exact {
         if let Some(index) = library.by_id.get(&archive_id).copied() {
             library.games[index].mark_dat_exact(ecosystem);
+            library.games[index].made_for = dat_evidence.made_for.get(&archive_id).copied();
             library.games[index].dat_exact_hashes =
                 dat_evidence.exact_hashes.get(&archive_id).cloned();
             let entries = dat_evidence.exact_entries.get(&archive_id);
@@ -3529,6 +3530,21 @@ pub(super) fn library_add_the_rest(
         if let Some(index) = library.by_id.get(&archive_id).copied() {
             library.games[index].dat_state = Some(state);
         }
+    }
+    // Titles only, and the last thing added: the rest never waits for them.
+    match archivefs_core::dat::title_without_read::titles_without_read_here(
+        &database, sources, &gate,
+    ) {
+        Ok(known) => {
+            for (archive_id, known) in known {
+                if let Some(index) = library.by_id.get(&archive_id).copied()
+                    && library.games[index].dat_exact.is_none()
+                {
+                    library.games[index].know_title_without_read(known);
+                }
+            }
+        }
+        Err(error) => log::warn!("gui_v2 library: known titles were not read: {error}"),
     }
     for enrichment in enrichments {
         if let Some(index) = library.by_id.get(&enrichment.archive_id).copied() {
