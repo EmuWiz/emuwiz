@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 
@@ -287,6 +287,135 @@ impl Known {
 }
 
 fn judge(program: &str) -> Option<Judged> {
+    remembered(|known| {
+        let (judged, new) = judge_by(program, known)?;
+        Some((judged, new && judged.tried))
+    })
+}
+
+/// Whether the Ratarmount that is running as the process `command` reads every
+/// ZIP right: `Some(true)` only when that very Python (`running`, where
+/// `/proc/PID/exe` leads) was tried and reads right, and it, its ZIP reader and
+/// its Ratarmount are all older than `since`, when the process began: one that
+/// was started before an update still runs the old code. `Some(false)`: tried,
+/// and it reads wrong. `None`: not known. May start a program: never on the
+/// window's thread.
+pub(crate) fn running_one_reads_right(
+    command: &[String],
+    running: &Path,
+    since: SystemTime,
+) -> Option<bool> {
+    remembered(|known| running_by(command, running, since, known))
+}
+
+fn running_by(
+    command: &[String],
+    running: &Path,
+    since: SystemTime,
+    known: &mut FoundOut,
+) -> Option<(bool, bool)> {
+    let (python, rest) = command.split_first()?;
+    let python = Path::new(python);
+    let name = python.file_name()?.to_str()?;
+    // Not by its bare name: which installation that was is not known here.
+    if !python.is_absolute()
+        || !name.starts_with("python")
+        || python.canonicalize().ok()? != running
+    {
+        return None;
+    }
+    let switches: Vec<&String> = rest
+        .iter()
+        .take_while(|word| word.starts_with('-') && *word != "-m" && *word != "-c")
+        .collect();
+    let is_ratarmount = match &rest[switches.len()..] {
+        [module, name, ..] if module == "-m" => name == "ratarmount",
+        [script, ..] => Path::new(script).file_name()? == "ratarmount",
+        [] => false,
+    };
+    if !is_ratarmount {
+        return None;
+    }
+    let key = std::iter::once(&command[0])
+        .chain(switches.iter().copied())
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let new = !known.get(&key).is_some_and(Known::still_holds);
+    if new {
+        let python_file = as_it_is(python)?;
+        let said = answer(
+            Command::new(python)
+                .args(&switches)
+                .arg("-c")
+                .arg(TRIAL)
+                .current_dir("/"),
+        )?;
+        let mut said = said.lines();
+        let faulty = match said.next().map(str::trim) {
+            Some("reads right") => false,
+            Some("reads wrong") => true,
+            _ => return None,
+        };
+        let files = std::iter::once(python_file)
+            .chain(said.filter_map(|file| as_it_is(Path::new(file))))
+            .collect();
+        let judged = Judged {
+            faulty,
+            tried: true,
+            python: None,
+        };
+        known.insert(
+            key.clone(),
+            Known {
+                files,
+                judged,
+                by_version: None,
+            },
+        );
+    }
+    let tried = known.get(&key)?;
+    if tried.judged.faulty {
+        return Some((false, new));
+    }
+    let has = |part: &str| {
+        tried
+            .files
+            .iter()
+            .any(|file| file.0.to_string_lossy().contains(part))
+    };
+    // The folder the installation is in counts too: it may have been
+    // exchanged as a whole, with files that are older than that.
+    let installation = python.parent().and_then(Path::parent);
+    let as_it_began = has("zipfile")
+        && has("/ratarmount/")
+        && has("/ratarmountcore/")
+        && tried
+            .files
+            .iter()
+            .flat_map(|file| [file.0.as_path(), file.1.as_path()])
+            .chain(installation)
+            .all(|file| unchanged_since(file, since));
+    if as_it_began { Some((true, new)) } else { None }
+}
+
+/// Neither written, exchanged nor pointed elsewhere since `since`. The clock
+/// of a process's start is coarse, so a moment before it counts as after.
+fn unchanged_since(file: &Path, since: SystemTime) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    const COARSE: Duration = Duration::from_secs(2);
+    let Ok(now) = file.symlink_metadata() else {
+        return false;
+    };
+    let Ok(seconds) = u64::try_from(now.ctime()) else {
+        return false;
+    };
+    SystemTime::UNIX_EPOCH + Duration::from_secs(seconds) + COARSE < since
+}
+
+/// Asks with what was found out before; `ask` also says whether something new
+/// was tried, which is then kept.
+fn remembered<T>(ask: impl FnOnce(&mut FoundOut) -> Option<(T, bool)>) -> Option<T> {
     static KNOWN: OnceLock<Mutex<FoundOut>> = OnceLock::new();
     let store = if cfg!(test) {
         None
@@ -303,20 +432,19 @@ fn judge(program: &str) -> Option<Judged> {
     let mut known = known
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (judged, new) = judge_by(program, &mut known)?;
+    let (answer, new) = ask(&mut known)?;
     let tried: HashMap<&String, &Known> = known
         .iter()
         .filter(|(_, known)| known.judged.tried)
         .collect();
     if new
-        && judged.tried
         && let Some(store) = store
         && let Ok(text) = serde_json::to_string(&tried)
         && let Err(error) = crate::atomic_write_text(&store, &text)
     {
         log::warn!("what is known about Ratarmount was not kept: {error}");
     }
-    Some(judged)
+    Some(answer)
 }
 
 /// What `program` does, and whether that had to be found out now. `None` when
@@ -846,5 +974,55 @@ mod tests {
             assert_eq!(choose(&archive), Ok("usual".to_string()), "{archive:?}");
         }
         assert!(choose(&zip_of("tracks.zip", &[Stored, Stored])).is_err());
+    }
+
+    #[test]
+    fn a_running_one_is_trusted_only_as_it_was_when_it_began() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let file = |name: &str, text: &str| {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let parts = ["zipfile.py", "ratarmount/i.py", "ratarmountcore/i.py"]
+            .map(|name| file(name, "x").display().to_string());
+        let python = |name: &str, says: &str, parts: &[String]| {
+            let text = format!(
+                "#!/bin/sh\necho '{says}'\necho '{}'\n",
+                parts.join("'\necho '")
+            );
+            let path = file(name, &text);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let right = python("a/bin/python", "reads right", &parts);
+        let wrong = python("b/bin/python", "reads wrong", &parts);
+        let without = python("c/bin/python", "reads right", &parts[..1]);
+        let later = SystemTime::now() + Duration::from_secs(60);
+        let asked = |command: &[&str], running: &Path, since| {
+            let command: Vec<String> = command.iter().map(|word| word.to_string()).collect();
+            running_by(&command, running, since, &mut FoundOut::new()).map(|(right, _)| right)
+        };
+        let name = right.to_str().unwrap();
+        let module = [name, "-I", "-m", "ratarmount", "/games", "/mnt"];
+        assert_eq!(asked(&module, &right, later), Some(true));
+        let script = [name, "/usr/local/bin/ratarmount", "/games"];
+        assert_eq!(asked(&script, &right, later), Some(true));
+        let bad = [wrong.to_str().unwrap(), "-m", "ratarmount"];
+        assert_eq!(asked(&bad, &wrong, later), Some(false));
+        // Began before the files were as they are now.
+        let before = SystemTime::now() - Duration::from_secs(60);
+        assert_eq!(asked(&module, &right, before), None);
+        // Another program runs, or it is not known which one it was.
+        assert_eq!(asked(&module, &wrong, later), None);
+        assert_eq!(asked(&["python", "-m", "ratarmount"], &right, later), None);
+        assert_eq!(asked(&[name, "-c", "ratarmount"], &right, later), None);
+        assert_eq!(asked(&[name, "-m", "http.server"], &right, later), None);
+        assert_eq!(asked(&["/x/ratarmount.AppImage"], &right, later), None);
+        let bare = [without.to_str().unwrap(), "-m", "ratarmount"];
+        assert_eq!(asked(&bare, &without, later), None);
     }
 }
