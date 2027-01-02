@@ -23,6 +23,34 @@ const OTHER_MACHINES: &[&str] = &[
 /// The options a start script may add: where the computer's own ROMs are.
 const ROM_OPTIONS: &[&str] = &["-kernal", "-basic", "-chargen"];
 
+/// Whether the shell would run `script` as it is written: no second command,
+/// no redirection and nothing worked out, `$@` apart.
+fn is_one_plain_command(script: &str) -> bool {
+    let mut quote = None;
+    let mut between_words = true;
+    let mut chars = script.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => {
+                chars.next();
+            }
+            (_, '$') => {
+                if chars.next_if_eq(&'@').is_none() {
+                    return false;
+                }
+            }
+            (_, '`') | (None, ';' | '&' | '|' | '<' | '>' | '(' | ')') => return false,
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '#') if between_words => while chars.next_if(|c| *c != '\n').is_some() {},
+            _ => {}
+        }
+        between_words = quote.is_none() && c.is_whitespace();
+    }
+    quote.is_none()
+}
+
 /// The x64sc a person's own start script runs, when the script does nothing
 /// else than name the computer's ROMs: `exec /usr/bin/x64sc -kernal FILE
 /// -basic FILE -chargen FILE "$@"`. Distribution packages of VICE come without
@@ -41,6 +69,9 @@ pub fn start_script_target(path: &Path) -> Option<PathBuf> {
     ]
     .contains(&first.trim_end())
     {
+        return None;
+    }
+    if !is_one_plain_command(&script) {
         return None;
     }
     let words = words(&script);
@@ -497,6 +528,31 @@ mod tests {
         let one = one_per_install(discover_vice_profiles(&roots)).profiles;
         assert_eq!(one.len(), 1);
         assert_eq!(one[0].executable.as_ref().unwrap().path, script_real);
+    }
+
+    #[test]
+    fn a_start_script_that_does_anything_else_is_not_one_plain_command() {
+        for plain in [
+            "#!/bin/sh\n# the C64's ROMs; kept in /r & used here\nexec /usr/bin/x64sc \\\n  -kernal /r/k \"$@\"\n",
+            "#!/bin/sh\nexec /usr/bin/x64sc -kernal '/my roms; & (old)/k' \"$@\"\n",
+            "#!/bin/sh\nexec /usr/bin/x64sc -kernal \"/my roms & more/k\" \"$@\"\n",
+        ] {
+            assert!(is_one_plain_command(plain), "{plain}");
+        }
+        for other in [
+            "-kernal /x & other",
+            "-kernal /x; other",
+            "-kernal /x | other",
+            "-kernal /x > /y",
+            "-kernal /x < /y",
+            "-kernal /x$(other)",
+            "-kernal \"/x$(other)\"",
+            "-kernal /x`other`",
+            "-kernal /$HOME/k",
+        ] {
+            let script = format!("#!/bin/sh\nexec /usr/bin/x64sc {other} \"$@\"\n");
+            assert!(!is_one_plain_command(&script), "{script}");
+        }
     }
 
     #[test]

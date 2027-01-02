@@ -115,15 +115,33 @@ fn executable_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-/// The Ryujinx to use: the Flatpak first (the one EmuWiz installs and
-/// updates), then an AppImage in `~/Applications`, then a program on `PATH`.
-/// `Err` is a plain reason.
+/// The Ryujinx to use: the Flatpak EmuWiz installs and updates first, then an
+/// AppImage in `~/Applications`, then a program on `PATH`. A Flatpak under
+/// another name comes last: EmuWiz learned of it later, and it must not take
+/// the place of the Ryujinx a player already uses, which has other saves and
+/// (for now) cannot be chosen back. `Err` is a plain reason.
 pub fn discover(roots: &Roots) -> Result<Installation, String> {
-    if let Some(found) = discover_flatpaks(&RYUJINX, &roots.known).into_iter().next() {
+    if let Some(found) = flatpak(roots, |app_id| app_id == FLATPAK_APP_ID) {
+        return found;
+    }
+    if let Some(found) = program(roots) {
+        return Ok(found);
+    }
+    flatpak(roots, |_| true).unwrap_or_else(|| {
+        Err("Ryujinx is not installed. Install it from Emulators, then re-check this game.".into())
+    })
+}
+
+/// The first installed Flatpak whose name is `wanted`.
+fn flatpak(roots: &Roots, wanted: impl Fn(&str) -> bool) -> Option<Result<Installation, String>> {
+    let found = discover_flatpaks(&RYUJINX, &roots.known)
+        .into_iter()
+        .find(|found| wanted(&found.app_id))?;
+    let installation = || {
         let executable = flatpak_binary(&roots.known).ok_or_else(|| {
             "Ryujinx is installed as a Flatpak, but the flatpak program itself was not found. Install Flatpak, then re-check.".to_string()
         })?;
-        return Ok(Installation {
+        Ok(Installation {
             executable,
             installation: LaunchInstallation::Flatpak {
                 app_id: found.app_id.clone(),
@@ -134,14 +152,19 @@ pub fn discover(roots: &Roots) -> Result<Installation, String> {
                 .join(".var/app")
                 .join(&found.app_id)
                 .join("config/Ryujinx"),
-        });
-    }
+        })
+    };
+    Some(installation())
+}
+
+/// An AppImage in `~/Applications`, then a program on `PATH`.
+fn program(roots: &Roots) -> Option<Installation> {
     let profile = roots.config_home.join("Ryujinx");
     if let Some(appimage) = discover_appimages(&RYUJINX, &roots.known)
         .into_iter()
         .next()
     {
-        return Ok(Installation {
+        return Some(Installation {
             executable: appimage.path,
             installation: LaunchInstallation::AppImage {
                 extract_and_run: false,
@@ -160,9 +183,6 @@ pub fn discover(roots: &Roots) -> Result<Installation, String> {
             executable,
             installation: LaunchInstallation::Native,
             profile,
-        })
-        .ok_or_else(|| {
-            "Ryujinx is not installed. Install it from Emulators, then re-check this game.".into()
         })
 }
 
