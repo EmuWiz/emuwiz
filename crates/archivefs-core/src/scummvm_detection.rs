@@ -404,7 +404,7 @@ fn detect_output(
     let anchor = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let games = parse_detection_output_for(&output, Some(&anchor))?;
     Ok((
-        dedupe_candidates(games),
+        known_before_guessed(dedupe_candidates(games)),
         String::from_utf8_lossy(&messages).into_owned(),
     ))
 }
@@ -986,6 +986,39 @@ fn read_bounded(mut reader: impl Read, max: usize) -> Vec<u8> {
     bytes
 }
 
+/// `None`: ScummVM knows every game it names. Otherwise it says "unknown game
+/// variant" (its lines are wrapped, so the words may be on two), and these are
+/// the engines that only guess; none named, all do.
+fn guessed_engines(text: &str) -> Option<Vec<&str>> {
+    let mut words = text.split_whitespace();
+    let marker: Vec<&str> = UNKNOWN_VARIANT_MARKER.split(' ').collect();
+    let said = std::iter::from_fn(|| {
+        let here: Vec<&str> = words
+            .clone()
+            .take(marker.len())
+            .map(|word| word.trim_end_matches('.'))
+            .collect();
+        words.next()?;
+        Some(here)
+    })
+    .any(|here| here == marker);
+    said.then(|| {
+        text.lines()
+            .filter_map(|line| line.trim().strip_prefix("Matched game IDs for the "))
+            .filter_map(|rest| rest.split_once(" engine").map(|(engine, _)| engine))
+            .collect()
+    })
+}
+
+/// A game ScummVM knows goes before one that another engine only guesses from
+/// a file name or an empty file.
+fn known_before_guessed(mut games: Vec<ScummVmDetectedGame>) -> Vec<ScummVmDetectedGame> {
+    if games.iter().any(|game| !game.unknown_variant) {
+        games.retain(|game| !game.unknown_variant);
+    }
+    games
+}
+
 /// Parses the stable, documented `--detect` list shape emitted by ScummVM.
 /// Only explicit `Game: engine:gameid` records are accepted; arbitrary text,
 /// filenames, and descriptions never become identity.
@@ -1004,7 +1037,12 @@ fn parse_detection_output_for(
 ) -> Result<Vec<ScummVmDetectedGame>, ScummVmDetectionError> {
     let text = std::str::from_utf8(output)
         .map_err(|_| ScummVmDetectionError::MalformedOutput("output is not UTF-8".into()))?;
-    let unknown_variant = text.contains(UNKNOWN_VARIANT_MARKER);
+    let guessed = guessed_engines(text);
+    let unknown_variant = |game: &ScummVmDetectedGame| {
+        guessed
+            .as_ref()
+            .is_some_and(|engines| engines.is_empty() || engines.contains(&game.engine_id.as_str()))
+    };
     if let Some(table) = parse_detection_table(text, folder)? {
         if let Some(line) = table.unreadable.first() {
             return Err(ScummVmDetectionError::MalformedOutput(format!(
@@ -1015,7 +1053,7 @@ fn parse_detection_output_for(
             .rows
             .into_iter()
             .map(|(mut game, _)| {
-                game.unknown_variant = unknown_variant;
+                game.unknown_variant = unknown_variant(&game);
                 game
             })
             .collect());
@@ -1064,7 +1102,7 @@ fn parse_detection_output_for(
         games.push(game);
     }
     for game in &mut games {
-        game.unknown_variant = unknown_variant;
+        game.unknown_variant = unknown_variant(game);
     }
     if games.is_empty()
         && !text.contains("no game")
@@ -2109,13 +2147,35 @@ fn analyse_detection_output(
         by_path.entry(path).or_default().push(game);
     }
     let mut unique: Vec<(PathBuf, ScummVmDetectedGame)> = Vec::new();
+    let mut two_names = Vec::new();
     for (path, games) in by_path {
         let games = dedupe_candidates(games);
         match games.len() {
             1 => unique.push((path, games.into_iter().next().expect("one game"))),
+            _ => two_names.push((path, games)),
+        }
+    }
+    // Two names for one folder: settled where one is only a guess. Inside the
+    // folder of another game it stays as it was, reported only.
+    for (path, games) in two_names {
+        let in_a_game = unique
+            .iter()
+            .any(|(other, _)| other != &path && path.starts_with(other));
+        match (!in_a_game && guessed_engines(text).is_some()).then(|| confirm(&path)) {
+            Some(Ok(known))
+                if !known.unknown_variant
+                    && games.iter().any(|game| {
+                        game.engine_id == known.engine_id && game.game_id == known.game_id
+                    }) =>
+            {
+                discovery
+                    .games
+                    .push(DiscoveredScummVmGame { path, game: known });
+            }
             _ => discovery.ambiguous.push(path),
         }
     }
+    let settled = std::mem::take(&mut discovery.games);
     let candidates = unique.clone();
     // Innermost first: a folder inside is settled before the one around it.
     for (path, game) in unique.into_iter().rev() {
@@ -2177,7 +2237,8 @@ fn analyse_detection_output(
             _ => discovery.rejected.push(path),
         }
     }
-    discovery.games.reverse();
+    discovery.games.extend(settled);
+    discovery.games.sort_by(|a, b| a.path.cmp(&b.path));
     discovery.unknown_variants.reverse();
     discovery.rejected.reverse();
     discovery.same_game = same_game_folders(&discovery.games);
@@ -4021,6 +4082,62 @@ queen:queen                    Flight of the Amazon Queen (CD/DOS/English)      
                 "ScummVM detected no game in this folder".to_string()
             )
         );
+    }
+
+    /// What ScummVM 2.9 prints for these folders, wrapped lines included.
+    #[cfg(unix)]
+    #[test]
+    fn a_known_game_goes_before_another_engines_guess() {
+        let root = tempfile::tempdir().unwrap();
+        let games = root.path().join("games");
+        let detector = write_fixture(
+            root.path(),
+            "detector",
+            br#"#!/bin/sh
+for a in "$@"; do case "$a" in --path=*) p="${a#--path=}";; --recursive) rec=1;; esac; done
+if [ -n "$rec" ]; then list=$(find "$p" -mindepth 1 -type d | sort); else list="$p"; fi
+echo "$list" | while read -r d; do
+  [ -e "$d/guess" ] && printf "The game in '%s' seems to be an unknown game\nvariant.\n\nMatched game IDs for the director engine: iwave-mac\n\n  {\"!\", 0, \"\", 0},\n\n" "$(basename "$d")"
+done
+printf '%-30s %-58s %s\n' GameID Description 'Full Path'
+printf '%-30s %-58s %s\n' '------------------------------' '----------------------------------------------------------' '---------'
+echo "$list" | while read -r d; do
+  [ -e "$d/guess" ] && printf '%-30s %-58s %s\n' director:iwave 'Interactive Wave (Issue 1/Macintosh/English)' "$d"
+  [ -e "$d/known" ] && printf '%-30s %-58s %s\n' sci:astrochicken 'Astro Chicken (DOS/English)' "$d"
+  [ -e "$d/other" ] && printf '%-30s %-58s %s\n' sci:shield "Behind the Developer's Shield (DOS/English)" "$d"
+done
+exit 0
+"#,
+        );
+        let put = |name: &str, files: &[&str]| {
+            let folder = games.join(name);
+            fs::create_dir_all(&folder).unwrap();
+            for file in files {
+                fs::write(folder.join(file), name).unwrap();
+            }
+            folder
+        };
+        let astro = put("Astro Chicken", &["known", "guess"]);
+        let only_guess = put("Only a guess", &["guess"]);
+        let two = put("Two known", &["known", "other"]);
+        let found = discover_scummvm_game_directories(&games, &detector).unwrap();
+        let listed: Vec<_> = found
+            .games
+            .iter()
+            .map(|game| (game.path.clone(), game.game.game_id.clone()))
+            .collect();
+        assert_eq!(listed, [(astro.clone(), "astrochicken".to_string())]);
+        assert_eq!(found.ambiguous, [two.clone()], "two known: not guessed");
+        assert_eq!(found.unknown_variants.len(), 1);
+        assert_eq!(found.unknown_variants[0].path, only_guess);
+        // Play asks the same way.
+        let played = detect_scummvm_directory_with_executable(&astro, &detector).unwrap();
+        assert_eq!(played.game_id, "astrochicken");
+        assert!(!played.unknown_variant);
+        assert!(matches!(
+            detect_scummvm_directory_with_executable(&two, &detector),
+            Err(ScummVmDetectionError::Ambiguous(2))
+        ));
     }
 
     #[cfg(unix)]
