@@ -924,8 +924,28 @@ fn after_a_check_only_the_checked_rows_change_and_the_rename_undoes() {
     assert!(before.iter().all(refused), "{before:?}");
     let marks = db.dat_evidence_marks(&paths).unwrap();
     assert_eq!(marks.len(), 2);
+    // The queries a long preview keeps: they hold nobody up, and what a check
+    // saves meanwhile is seen by the next question.
+    let ids: Vec<i64> = (paths.iter())
+        .map(|path| db.find_archive_id_by_absolute_path(path).unwrap().unwrap())
+        .collect();
+    let mut kept = db.saved_check_queries().unwrap();
+    let mut as_asked_alone = || {
+        for (id, path) in ids.iter().zip(&paths) {
+            let mark = kept.mark(*id).unwrap();
+            assert_eq!(mark, db.dat_evidence_mark(*id).unwrap(), "{path:?}");
+            assert_eq!(
+                kept.name_decision(*id, &configured).unwrap(),
+                db.dat_name_decision(*id, &configured).unwrap(),
+                "{path:?}"
+            );
+        }
+        kept.mark(ids[0]).unwrap()
+    };
+    let unchecked = as_asked_alone();
 
     assert_eq!(f.run().verified, 1);
+    assert_ne!(as_asked_alone(), unchecked);
     let now = db.dat_evidence_marks(&paths).unwrap();
     let changed: std::collections::HashSet<_> = paths
         .iter()

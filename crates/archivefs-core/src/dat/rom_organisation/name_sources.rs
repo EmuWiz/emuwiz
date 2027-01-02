@@ -1439,6 +1439,7 @@ fn preview_by_rule_streaming_inner(
     let mut slowest = SlowestGames::default();
     super::game_rename::take_preview_times();
     super::game_rename::take_compared();
+    let mut queries = database.saved_check_queries().ok();
     for (index, game) in games.iter().enumerate() {
         if let Some(ahead) = &read_ahead {
             ahead.reached(index);
@@ -1468,7 +1469,10 @@ fn preview_by_rule_streaming_inner(
         let id = database.find_archive_id_by_absolute_path(&game.path);
         let id = id.ok().flatten();
         if let (Some(control), Some(id)) = (control, id)
-            && let Ok(mark) = database.dat_evidence_mark(id)
+            && let Ok(mark) = (queries.as_mut()).map_or_else(
+                || database.dat_evidence_mark(id),
+                |queries| queries.mark(id),
+            )
             && let Ok(mut marks) = control.marks.lock()
         {
             marks.insert(game.path.clone(), mark);
@@ -1490,7 +1494,10 @@ fn preview_by_rule_streaming_inner(
                 unread.unwrap_or_default()
             )),
             None => Err(NO_VERIFIED_NAME.to_string()),
-            Some(id) => match database.dat_name_decision(id, catalogues) {
+            Some(id) => match (queries.as_mut()).map_or_else(
+                || database.dat_name_decision(id, catalogues),
+                |queries| queries.name_decision(id, catalogues),
+            ) {
                 Ok(decision) => agreed_candidate(decision, &candidates),
                 Err(error) => Err(format!("The saved check could not be read ({error})")),
             },
