@@ -2961,6 +2961,9 @@ fn passes_by_itself(reason: &str) -> bool {
         .any(|sign| reason.contains(sign))
 }
 
+/// The checksums of loose files read for the set being checked.
+const LOOSE_HASHES: &str = "loose-hashes.json";
+
 /// This many games failing one after another are not about the games. The run
 /// ends and says why; the next one begins with the games after them.
 const FAILED_IN_A_ROW: usize = 200;
@@ -4861,6 +4864,12 @@ fn run_locked(
                 done,
                 planned,
             });
+            // The checksums are shared by the lists of this set only. Kept for
+            // the whole run, the file was read and written in full for every
+            // list of every set: the more games were done, the slower it got.
+            if let Some(cache) = &hash_cache {
+                let _ = std::fs::remove_file(cache.path().join(LOOSE_HASHES));
+            }
             let (outcome, given_up) =
                 finishing_the_set(cancel, progress, |cancel, progress| match &hash_cache {
                     Some(cache) if !group.pool.is_empty() => run_pool_set(
@@ -4871,7 +4880,7 @@ fn run_locked(
                         trusted,
                         cancel,
                         progress,
-                        &cache.path().join("loose-hashes.json"),
+                        &cache.path().join(LOOSE_HASHES),
                         &earlier,
                         &reuse,
                     ),
