@@ -15,7 +15,7 @@ use crate::game_identity::{
     IdentityPlatform, IdentityStatus, StableFileMetadata, open_read_only_regular, still_same_file,
     supported_loose_rom_format,
 };
-use crate::safe_read::TrustedRoots;
+use crate::scan_links::library_link_roots;
 use crate::zip_cartridge_select::{
     ZipCartridgeMember, is_loose_cartridge_platform, select_single_member_of_formats,
     select_zip_cartridge_member, validated_file_entries, within_member_limits,
@@ -282,7 +282,7 @@ fn member_fits(zip: &Path, platform_id: &str) -> Option<bool> {
     {
         return crate::floppy_set_stage::sevenz_fits(zip, platform_id);
     }
-    let Ok(file) = open_read_only_regular(zip, &TrustedRoots::none()) else {
+    let Ok(file) = open_read_only_regular(zip, &library_link_roots(zip)) else {
         return Some(false);
     };
     let mut archive = match crate::zip_open::open_zip(file) {
@@ -313,7 +313,7 @@ pub fn zip_cartridge_member_head(
     if !is_zipped_cartridge_request(zip, platform_id) {
         return None;
     }
-    let file = open_read_only_regular(zip, &TrustedRoots::none()).ok()?;
+    let file = open_read_only_regular(zip, &library_link_roots(zip)).ok()?;
     let mut archive = crate::zip_open::open_zip(file).ok()?;
     let member = select_member(&mut archive, zip, platform_id).ok()?;
     let mut entry = archive.by_index(member.index).ok()?;
@@ -498,7 +498,7 @@ pub fn stage_zip_cartridge_for_launch_checked(
         return Err(StageZipError::NotApplicable);
     }
     let refuse = |message: String| StageZipError::Refused(message);
-    let mut file = open_read_only_regular(zip, &TrustedRoots::none()).map_err(refuse)?;
+    let mut file = open_read_only_regular(zip, &library_link_roots(zip)).map_err(refuse)?;
     let before = StableFileMetadata::from_file(&file).map_err(|e| refuse(e.to_string()))?;
     if !accept(&mut file) {
         return Err(StageZipError::NotAccepted);
@@ -552,7 +552,7 @@ pub fn stage_zip_cartridge_for_launch_checked(
     } else {
         None
     };
-    if !still_same_file(zip, &TrustedRoots::none(), &before) {
+    if !still_same_file(zip, &library_link_roots(zip), &before) {
         return Err(refuse(
             "ZIP changed while the ROM was being extracted".into(),
         ));
@@ -592,7 +592,8 @@ fn stage_7z_floppies(
 ) -> Result<StagedCartridge, String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
-    let length = std::fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    // Of the archive itself, also when the game is a link to it.
+    let length = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if length.len() > crate::zip_floppy_set::MAX_FLOPPY_SET_BYTES {
         return Err("the archive is larger than one floppy game may be".into());
     }
@@ -627,7 +628,7 @@ fn stage_7z_floppies(
         staged.push(target);
     }
     drop(mount);
-    if !still_same_file(path, &TrustedRoots::none(), before) {
+    if !still_same_file(path, &library_link_roots(path), before) {
         return Err("the archive changed while it was being read".into());
     }
     let playlist = if staged.len() > 1 {
