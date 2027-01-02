@@ -176,6 +176,10 @@ pub struct SavedDatEvidenceRow {
     pub saved_verdict: String,
     pub audited_at: String,
     pub status: SavedDatEvidenceStatus,
+    /// Whether the result says something about a game of this system at all:
+    /// "not in this list" from another system's list does not, whether or not
+    /// that list is still there.
+    pub about_its_system: bool,
 }
 
 struct SavedRowInputs<'a> {
@@ -870,7 +874,14 @@ impl Database {
                 },
                 || Some(look_at(&saved, &path)),
             );
+            let about_its_system = saved.carries_identity()
+                || crate::dat::identity::negative_dat_result_applies(
+                    &saved.source.catalogue_names,
+                    saved.source.ecosystem,
+                    platform.as_deref(),
+                );
             result.push(SavedDatEvidenceRow {
+                about_its_system,
                 archive_id,
                 dat_source_id,
                 path,
@@ -2267,9 +2278,15 @@ impl CatalogueSetNoMatch {
         marked_missing: bool,
     ) -> bool {
         !marked_missing
-            && self.path == path
             && self.platform == platform
             && self.set_sha256 == set_sha256
+            && self.is_of_this_file(path, size_bytes)
+    }
+
+    /// Whether the file at `path` is still the one this record was made of,
+    /// whatever lists are installed now. Metadata only.
+    pub(crate) fn is_of_this_file(&self, path: &std::path::Path, size_bytes: Option<u64>) -> bool {
+        self.path == path
             && self.facts.verification_state == DatVerificationState::NoMatch
             && (self.facts.audit_file.is_some() || !self.facts.disc_members.is_empty())
             && match self.facts.file_state_for_path(path) {

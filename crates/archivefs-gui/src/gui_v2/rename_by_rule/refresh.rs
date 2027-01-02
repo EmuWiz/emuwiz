@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use archivefs_core::dat::bulk_verify::GameVerdict;
 use archivefs_core::dat::rom_organisation::name_sources::{
-    CHECKED_NO_ANSWER, NO_VERIFIED_NAME, NameSource, PreviewControl, RuleGame, RuleRow,
-    SAME_NAME_IN_LIST, preview_rows_again,
+    CHECKED_NO_ANSWER, NameSource, PreviewControl, RuleGame, RuleRow, SAME_NAME_IN_LIST,
+    preview_rows_again, waits_for_a_check,
 };
 
 use super::RuleState;
@@ -153,7 +153,7 @@ impl RuleState {
             row.preview
                 .as_ref()
                 .err()
-                .is_some_and(|why| why == NO_VERIFIED_NAME)
+                .is_some_and(|why| waits_for_a_check(why))
         }) {
             self.refresh.look_at_unnamed = true;
             self.refresh.look = true;
@@ -264,7 +264,7 @@ impl RuleState {
                 .filter(|row| {
                     let why = row.preview.as_ref().err();
                     why.is_some_and(|why| {
-                        why == NO_VERIFIED_NAME || why.starts_with(CHECKED_NO_ANSWER)
+                        waits_for_a_check(why) || why.starts_with(CHECKED_NO_ANSWER)
                     })
                 })
                 .map(|row| row.source.clone())
@@ -521,7 +521,7 @@ impl RuleState {
             .iter()
             .filter(|row| {
                 let why = row.preview.as_ref().err();
-                why.is_some_and(|why| why == NO_VERIFIED_NAME)
+                why.is_some_and(|why| waits_for_a_check(why))
                     && self.check_games.outcome_of(&row.source).is_none()
             })
             .map(|row| row.source.clone())

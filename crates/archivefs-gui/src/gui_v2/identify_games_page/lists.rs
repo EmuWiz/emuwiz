@@ -876,7 +876,9 @@ pub(super) fn row_label(check: &GameCheck, special_lists_only: bool) -> Option<(
         CheckWhy::Unsettled(_) => (2, "checked, not confirmed"),
         CheckWhy::Ready => (3, "awaiting first check"),
         CheckWhy::TriedAgainLater => (3, "awaiting first check; tried again by itself"),
-        CheckWhy::NeedsCheckingAgain | CheckWhy::CheckedAgainLater => (3, "to be checked again"),
+        CheckWhy::NeedsCheckingAgain | CheckWhy::CheckedAgainLater => {
+            (3, archivefs_core::dat::game_check::CHECKED_BEFORE)
+        }
         CheckWhy::Waiting(WaitingFor::Catalogue) => (4, "no suitable catalogue available"),
         CheckWhy::Waiting(WaitingFor::FileAccess) => (4, "file not reachable now"),
         CheckWhy::Waiting(WaitingFor::NetworkStorage) => {

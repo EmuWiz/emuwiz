@@ -853,6 +853,7 @@ fn group_name(
         RenameGroup::Ready => "ready",
         RenameGroup::LeftAsIs => "left as it is",
         RenameGroup::NotCheckedYet => "not checked yet",
+        RenameGroup::CheckedBefore => "checked before, to be checked again",
         RenameGroup::CannotRenameHere => "cannot be renamed on disk here",
         RenameGroup::TitleOnly => "title only",
         RenameGroup::CheckedNoMatch => "checked, no catalogue match",

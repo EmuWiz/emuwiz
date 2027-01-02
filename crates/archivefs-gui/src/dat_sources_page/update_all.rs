@@ -7,6 +7,7 @@
 //! a failing source never stops the others and never touches its installed
 //! copy, and no game file is read, renamed or moved.
 use super::*;
+use archivefs_core::SetLacks;
 use archivefs_core::dat::updates::update_all_managed_dats;
 
 type RunResult = Result<
@@ -38,8 +39,9 @@ pub(crate) struct CoverageRow {
     pub(crate) lists: archivefs_core::dat::consulted_lists::SystemLists,
     /// How many of its files each provider's lists verified, each file once.
     pub(crate) matched: BTreeMap<ListProvider, usize>,
-    /// Arcade sets each provider's lists recognised that lack something.
-    pub(crate) incomplete: BTreeMap<ListProvider, usize>,
+    /// Sets each provider's lists recognised and did not match, by what they
+    /// lack.
+    pub(crate) unmatched: BTreeMap<ListProvider, BTreeMap<SetLacks, usize>>,
 }
 
 #[derive(Default)]
@@ -95,15 +97,17 @@ fn read_coverage(database: &Path, failed_sources: &[String]) -> Option<Vec<Cover
     let library = archivefs_core::Database::open_read_only(database).ok()?;
     let counts = library.library_platform_counts().ok()?;
     let verified = library.verified_files_by_ecosystem().ok()?;
-    let lacking = library.incomplete_sets_by_ecosystem().ok()?;
-    let by_provider = |counts: &archivefs_core::FilesByProvider, platform: &str| {
-        counts
-            .get(platform)
-            .into_iter()
-            .flatten()
-            .map(|(ecosystem, files)| (ListProvider::of_ecosystem(*ecosystem), *files))
-            .collect()
-    };
+    let mut unmatched: BTreeMap<String, BTreeMap<ListProvider, BTreeMap<SetLacks, usize>>> =
+        BTreeMap::new();
+    for lacks in SetLacks::ALL {
+        for (platform, makers) in library.unmatched_sets_by_ecosystem(lacks).ok()? {
+            let of_system = unmatched.entry(platform).or_default();
+            for (ecosystem, files) in makers {
+                let provider = ListProvider::of_ecosystem(ecosystem);
+                of_system.entry(provider).or_default().insert(lacks, files);
+            }
+        }
+    }
     let inventory = crate::dat_catalogue_picker::reference_inventory().unwrap_or_default();
     let lists = archivefs_core::dat::reaudit::ReauditCatalogues::load_default()
         .map(|own| archivefs_core::dat::consulted_lists::consulted_lists(own.inputs()))
@@ -125,8 +129,13 @@ fn read_coverage(database: &Path, failed_sources: &[String]) -> Option<Vec<Cover
             support: platform_catalogue_support(&platform, &inventory, &failed),
             needed: needed_catalogue(&platform, &inventory),
             lists: lists.of(&platform),
-            matched: by_provider(&verified, &platform),
-            incomplete: by_provider(&lacking, &platform),
+            matched: verified
+                .get(&platform)
+                .into_iter()
+                .flatten()
+                .map(|(ecosystem, files)| (ListProvider::of_ecosystem(*ecosystem), *files))
+                .collect(),
+            unmatched: unmatched.remove(&platform).unwrap_or_default(),
         })
         .collect();
     rows.sort_by(|a, b| {

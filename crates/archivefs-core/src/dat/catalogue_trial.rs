@@ -1003,6 +1003,7 @@ mod tests {
             saved_verdict: verdict.into(),
             audited_at: format!("2026-12-30T00:00:0{game}Z"),
             status,
+            about_its_system: true,
         }
     }
 

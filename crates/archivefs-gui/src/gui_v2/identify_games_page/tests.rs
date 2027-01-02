@@ -730,7 +730,7 @@ fn the_cards_and_mr_wizzy_give_the_same_figures_in_the_same_words() {
     psx.tally.add(&part, false);
     assert_eq!(
         plain_result(&psx.tally),
-        "1 game content-verified, 4 awaiting first check, 3 to be checked again, 6 on storage \
+        "1 game content-verified, 4 awaiting first check, 3 checked before, to be checked again, 6 on storage \
          that cannot be reached, 5 without a suitable catalogue, 2 checked, no catalogue match."
     );
     let words = advice(&[psx], Some((0, 0, 0))).unwrap().words;

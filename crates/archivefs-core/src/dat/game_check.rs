@@ -34,6 +34,10 @@ pub enum CheckWhy {
     Waiting(WaitingFor),
 }
 
+/// What every page calls a game that was checked and has to be checked again,
+/// because its lists or its file changed since. Never "awaiting first check".
+pub const CHECKED_BEFORE: &str = "checked before, to be checked again";
+
 /// When a game whose last try did not finish is read again.
 const NEXT_TRY: &str = "EmuWiz tries it again by itself, a day after that try, or a week when it took too long several times. You can also check it now.";
 
@@ -81,8 +85,11 @@ pub enum CheckKind {
 /// names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckState {
-    /// Not read yet, or an earlier result no longer applies.
+    /// Never read.
     NotCheckedYet,
+    /// Read before, and its answer has to be confirmed again: its lists or
+    /// its file changed since.
+    CheckedBefore,
     /// The game's file is gone from where the library has it.
     FileMissingFromDisk,
     /// The drive or folder the file lives on cannot be reached now.
@@ -101,8 +108,8 @@ pub enum CheckState {
     Verified,
 }
 
-/// What a page offers for a [`CheckState`]. Only a game never checked is
-/// offered a check.
+/// What a page offers for a [`CheckState`]. Only a game never checked, or one
+/// whose answer no longer applies, is offered a check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NextStep {
     CheckNow,
@@ -122,7 +129,7 @@ pub enum NextStep {
 impl CheckState {
     pub fn next_step(self) -> NextStep {
         match self {
-            Self::NotCheckedYet => NextStep::CheckNow,
+            Self::NotCheckedYet | Self::CheckedBefore => NextStep::CheckNow,
             Self::Verified => NextStep::Nothing,
             Self::FileMissingFromDisk | Self::StorageUnavailable => NextStep::ReconnectStorage,
             Self::CatalogueNotInstalled => NextStep::GetCatalogue,
@@ -229,10 +236,9 @@ impl GameCheck {
         match &self.why {
             CheckWhy::Ready
             | CheckWhy::TriedAgainLater
-            | CheckWhy::NeedsCheckingAgain
-            | CheckWhy::CheckedAgainLater
             | CheckWhy::Waiting(WaitingFor::NetworkStorage)
             | CheckWhy::Waiting(WaitingFor::SystemKnown) => CheckState::NotCheckedYet,
+            CheckWhy::NeedsCheckingAgain | CheckWhy::CheckedAgainLater => CheckState::CheckedBefore,
             CheckWhy::FileMoved => CheckState::FileMissingFromDisk,
             CheckWhy::Waiting(WaitingFor::FileAccess) => CheckState::StorageUnavailable,
             CheckWhy::Waiting(WaitingFor::Catalogue) => match supply {
@@ -444,6 +450,7 @@ mod tests {
     fn only_a_game_never_checked_is_offered_a_check_and_each_state_is_told_apart() {
         for state in [
             CheckState::NotCheckedYet,
+            CheckState::CheckedBefore,
             CheckState::FileMissingFromDisk,
             CheckState::StorageUnavailable,
             CheckState::CatalogueNotInstalled,
@@ -455,10 +462,21 @@ mod tests {
         ] {
             assert_eq!(
                 state.next_step() == NextStep::CheckNow,
-                state == CheckState::NotCheckedYet
+                matches!(state, CheckState::NotCheckedYet | CheckState::CheckedBefore)
             );
         }
         let none = CatalogueSupply::NoneInstalled;
+        // Never read, and read before: two states, side by side.
+        let never = check_of(&one(|b| b.ready_to_check = 1)).unwrap();
+        assert_eq!(never.state(none), CheckState::NotCheckedYet);
+        for later in [0, 1] {
+            let before = check_of(&one(|b| {
+                b.needs_checking_again = 1;
+                b.checked_again_later = later;
+            }))
+            .unwrap();
+            assert_eq!(before.state(none), CheckState::CheckedBefore);
+        }
         let waiting = |wait| {
             check_of(&one(|b| {
                 b.waiting.insert(wait, 1);
