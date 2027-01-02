@@ -835,11 +835,15 @@ mod tests {
     fn a_short_read_goes_before_the_next_game_of_a_check() {
         let dir = tempfile::tempdir().unwrap();
         let (point, zip) = (dir.path().join("view"), dir.path().join("games.zip"));
-        stored_zip(&zip, &[("A.iso", &[7; 9000]), ("B.iso", b"b")]);
+        stored_zip(
+            &zip,
+            &[("A.iso", &[7; 9000]), ("B.iso", b"b"), ("C.iso", b"c")],
+        );
         pretend(&point, &zip);
         let (a, b) = (point.join("A.iso"), point.join("B.iso"));
-        let next = member_at(&a, None).unwrap();
-        let read = next.wait_for_turn(None).unwrap();
+        // Another game than the one being read: that one is never waited for.
+        let next = member_at(&point.join("C.iso"), None).unwrap();
+        let read = member_at(&a, None).unwrap().wait_for_turn(None).unwrap();
         let mounts = PRETENDED.with_borrow(Clone::clone);
         let order = Mutex::new(Vec::new());
         std::thread::scope(|scope| {
