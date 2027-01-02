@@ -633,7 +633,6 @@ impl ModsPageState {
         self.tab = Tab::Cheats;
     }
 
-    #[cfg(test)]
     pub(super) fn select_activation(&mut self) {
         self.tab = Tab::Activation;
     }
