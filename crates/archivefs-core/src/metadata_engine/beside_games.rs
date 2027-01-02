@@ -19,7 +19,9 @@
 //! were mounted is remembered, so one that is not there now keeps its
 //! pictures.
 
+use crate::dat::archive_mounts::{ArchiveMounts, StorageKind};
 use crate::metadata_aggregation::AssetKind;
+use crate::scan_links::LinkResolver;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,6 +30,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Names kept from one media folder, at most. A larger folder is read only up
 /// to it, and says so.
 const MAX_NAMES: usize = 400_000;
+
+/// In the detail of every picture found here.
+pub const BY_NAME: &str = "matched by the file name";
 
 /// One picture found beside a game.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,6 +65,14 @@ pub struct BesideGames {
     own: HashMap<PathBuf, Vec<OwnRename>>,
     /// Mounted archive collections, now or when last seen.
     mounts: BTreeSet<PathBuf>,
+    /// What storage a path is on.
+    storage: ArchiveMounts,
+    /// Follows a link without ever entering a mount that may not answer.
+    links: LinkResolver,
+    /// Folders with a picture folder that could not be looked into.
+    unlooked: BTreeSet<PathBuf>,
+    /// What [`Self::looked_beside`] found, by folder.
+    there: HashMap<PathBuf, bool>,
     systems: HashMap<PathBuf, Vec<Listing>>,
     /// Media folders left unlisted because listing was not asked for.
     pub waiting: usize,
@@ -108,7 +121,7 @@ const PICTURE_FOLDERS: [&str; 15] = [
 /// The picture folders beside the games in `folder`, or one level down under
 /// `assets` or `media`. Asked for by name: the folder of the games itself,
 /// which can hold tens of thousands of files, is never listed.
-fn picture_folders(folder: &Path) -> Vec<PathBuf> {
+fn picture_folders(folder: &Path, mounts: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
     let is_dir =
         |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir());
     let mut found = Vec::new();
@@ -117,7 +130,7 @@ fn picture_folders(folder: &Path) -> Vec<PathBuf> {
         folder.join("assets"),
         folder.join("media"),
     ] {
-        if base != folder && !is_dir(&base) {
+        if base != folder && (mounts.contains(&base) || !is_dir(&base)) {
             continue;
         }
         for name in PICTURE_FOLDERS {
@@ -458,15 +471,11 @@ impl BesideGames {
             let _ = crate::homebrew_library::write_atomic(&store.join(KNOWN_FOLDERS), &bytes);
             // A place that is an ordinary folder with files in it now is no
             // mount any more. An empty one may only be waiting for its mount.
-            let live: BTreeSet<PathBuf> = crate::external_collections::external_collections(&[])
-                .into_iter()
-                .map(|collection| collection.mount_point)
-                .collect();
             let mounts: BTreeSet<&PathBuf> = self
                 .mounts
                 .iter()
                 .filter(|place| {
-                    live.contains(*place)
+                    self.storage.kind(place) != StorageKind::LocalDisk
                         || !std::fs::read_dir(place)
                             .is_ok_and(|mut entries| entries.next().is_some())
                 })
@@ -489,6 +498,10 @@ impl BesideGames {
         Self {
             own: store.as_deref().map(read_own_renames).unwrap_or_default(),
             mounts: store.as_deref().map(read_mounts).unwrap_or_default(),
+            storage: ArchiveMounts::load(),
+            links: LinkResolver::live(None),
+            unlooked: BTreeSet::new(),
+            there: HashMap::new(),
             store,
             local_only: false,
             list_now: true,
@@ -510,6 +523,17 @@ impl BesideGames {
         self.systems.get(folder).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    /// Whether a folder may be listed here: on a disk of this computer, by
+    /// the mount table, also where a link leads. What cannot be told is not.
+    fn on_a_local_disk(&mut self, folder: &Path) -> bool {
+        let local = |path: &Path| self.storage.kind(path) == StorageKind::LocalDisk;
+        local(folder)
+            && self
+                .links
+                .resolve_path(folder)
+                .is_some_and(|real| local(&real))
+    }
+
     fn read_system(&mut self, folder: &Path) -> Vec<Listing> {
         let media_folders = if self.list_now {
             None
@@ -518,19 +542,21 @@ impl BesideGames {
         } else {
             return Vec::new();
         };
-        if self.local_only && crate::identity_source::hashing::is_remote(folder) {
+        if self.local_only && !self.on_a_local_disk(folder) {
             return Vec::new();
         }
         let mut out = Vec::new();
-        for media in media_folders.unwrap_or_else(|| picture_folders(folder)) {
+        for media in media_folders.unwrap_or_else(|| picture_folders(folder, &self.mounts)) {
             let Some(kind) = kind_of(&media) else {
                 continue;
             };
             // A mount can itself be called "media" or "covers": nothing in
             // one is ever listed, whatever its name.
-            if media.ancestors().any(|folder| self.mounts.contains(folder))
-                || (self.local_only && crate::identity_source::hashing::is_remote(&media))
-            {
+            if media.ancestors().any(|folder| self.mounts.contains(folder)) {
+                continue;
+            }
+            if self.local_only && !self.on_a_local_disk(&media) {
+                self.unlooked.insert(folder.to_path_buf());
                 continue;
             }
             let changed = changed_at(&media);
@@ -562,6 +588,9 @@ impl BesideGames {
                 // Kept only when the folder did not change while it was read.
                 if let (Some(store), Some(before)) = (&self.store, changed)
                     && !truncated
+                    // Some filesystems (FAT, exFAT) do not show every change
+                    // in the folder's time: listed afresh each time.
+                    && crate::identity_source::hashing::storage_shows_every_change(&media)
                     && changed_at(&media) == Some(before)
                 {
                     keep(store, &media, before, &names);
@@ -587,6 +616,38 @@ impl BesideGames {
             });
         }
         out
+    }
+
+    /// Whether every picture folder that belongs to `game` is at hand and was
+    /// looked into. Ask after [`Self::for_game`]. No for a game on storage
+    /// that is away or not listed here: it may well have pictures there.
+    pub fn looked_beside(&mut self, game: &Path) -> bool {
+        let Some(parent) = game.parent() else {
+            return false;
+        };
+        let folder = match parent
+            .ancestors()
+            .find(|folder| self.mounts.contains(*folder))
+        {
+            Some(mount) => match mount.parent() {
+                Some(system) => system.to_path_buf(),
+                None => return false,
+            },
+            None => parent.to_path_buf(),
+        };
+        let above = folder.parent().map(Path::to_path_buf);
+        let unlooked = self.truncated
+            || self.unlooked.contains(&folder)
+            || above.is_some_and(|above| self.unlooked.contains(&above));
+        if unlooked {
+            return false;
+        }
+        if let Some(there) = self.there.get(&folder) {
+            return *there;
+        }
+        let there = self.on_a_local_disk(&folder);
+        self.there.insert(folder, there);
+        there
     }
 
     /// The pictures named after the game at `game`, one per kind: in the
@@ -643,7 +704,7 @@ impl BesideGames {
                 kind: listing.kind,
                 path,
                 detail: format!(
-                    "Picture in the \"{}\" folder beside the game, matched by the file name (likely, not verified)",
+                    "Picture in the \"{}\" folder beside the game, {BY_NAME} (likely, not verified)",
                     listing.label
                 ),
             });
@@ -865,5 +926,18 @@ mod tests {
         beside.mounts.extend([used, waiting.clone(), gone.clone()]);
         beside.remember_folders();
         assert_eq!(read_mounts(&store), BTreeSet::from([waiting, gone]));
+    }
+
+    #[test]
+    fn a_game_whose_folder_is_away_was_not_looked_beside() {
+        let store = tempfile::tempdir().unwrap();
+        let system = tempfile::tempdir().unwrap();
+        let mut beside = BesideGames::with_store(Some(store.path().to_path_buf()));
+        let game = system.path().join("Game.gb");
+        beside.for_game(&game);
+        assert!(beside.looked_beside(&game));
+        let away = system.path().join("unplugged/Game.gb");
+        beside.for_game(&away);
+        assert!(!beside.looked_beside(&away));
     }
 }

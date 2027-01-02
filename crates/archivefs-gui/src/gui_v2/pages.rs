@@ -4178,6 +4178,9 @@ impl App {
         if let Some(record) = game.dat_exact_label() {
             ui.label(format!("Saved catalogue record: {record}"));
         }
+        if let Some(note) = game.title_without_read_note() {
+            ui.label(note);
+        }
         ui.monospace(format!("Source: {}", game.archive.relative_path.display()));
         ui.monospace(format!("Media kind: {}", game.archive.archive_kind));
         for old in library.historical_for(id) {
@@ -4451,7 +4454,7 @@ impl App {
                 self.picture(ui, &game, Kind::Cover, egui::vec2(128.0, 172.0));
                 ui.add_space(theme::SPACE_MD);
                 ui.vertical(|ui| {
-                    ui.heading(&game.title);
+                    ui.heading(game.title_to_read());
                     ui.horizontal(|ui| {
                         self.imagery.platform_icon(ui, &game.platform, 40.0);
                         ui.vertical(|ui| {
@@ -4976,7 +4979,7 @@ impl App {
                     ui.label("This game is no longer in the current library.");
                     return;
                 };
-                ui.heading(&game.title);
+                ui.heading(game.title_to_read());
                 ui.label(game.system_name());
                 ui.label("Artwork and documents shown here use the selected game's existing identity and association evidence.");
                 let workflows = self.native_workflows.get_or_insert_with(|| {
@@ -5137,7 +5140,7 @@ impl App {
             if candidate.cached {
                 ui.label("Artwork is read from this local file. Display thumbnails use a separate cache.");
             }
-        } else if let Some(source) = index.and_then(|index| index.covers.get(&game)) {
+        } else if let Some(source) = index.and_then(|index| index.source(game, Kind::Cover)) {
             ui.label(match source {
                 Source::Local(_) => "Using local artwork".to_string(),
                 Source::Remote { .. } => "Using RomM artwork".to_string(),
@@ -5147,7 +5150,7 @@ impl App {
             ui.label("ScreenScraper metadata is saved for this game.");
         }
         if index.is_some_and(|index| {
-            !index.covers.contains_key(&game) && !index.descriptions.contains_key(&game)
+            index.source(game, Kind::Cover).is_none() && !index.descriptions.contains_key(&game)
         }) && screenscraper.is_none()
         {
             ui.label("No artwork source matched this game.");
@@ -5218,6 +5221,7 @@ impl App {
         use crate::workflow_status_view::Ask;
         use archivefs_core::dat::workflow_status::Step;
         self.auto_identify.library_numbers = self.verified_now();
+        self.titles_for_dat_catalogues();
         let workflows = self.native_workflows.get_or_insert_with(|| {
             Box::new(super::native_workflows::NativeWorkflows::new(
                 ui.ctx().clone(),
@@ -5257,6 +5261,7 @@ impl App {
                 self.show_workflow_status(ui, StatusPart::ActivityDetails);
                 self.show_auto_identify(ui);
             });
+        self.artwork_fill_card(ui);
         self.show_unlisted_catalogues(ui);
         // Work with no job card, as the status bar names it.
         let unlisted = self.unlisted_work();

@@ -46,6 +46,8 @@ pub(super) struct State {
     /// The last titles saved, and the count they were still open in.
     pub(super) titles_saved: Option<(u64, TitlesSaved)>,
     cards: Option<(Made, Vec<Card>)>,
+    /// For which library and count DAT Catalogues has the titles.
+    titles_told: Option<Made>,
     /// The first count of each system's identified games (before the full
     /// check has numbers), worked out off the drawing thread: it reads every
     /// game of the library, 148,000 in the largest one.
@@ -93,6 +95,10 @@ pub(crate) struct Tally {
     /// Of `not_confirmed` or `no_catalogue`: of a kind none of the system's
     /// lists names, so checking again gives the same answer.
     pub kind_not_listed: usize,
+    /// Of the games that are not identified: the title is known from the file
+    /// itself or a saved checksum, not verified by a read. Part of the
+    /// numbers above, from the Library's own count of them.
+    pub title_known: usize,
     /// From the count of the collection. Before that is made, only what the
     /// saved library says is known, so nothing is called final.
     pub counted: bool,
@@ -177,6 +183,18 @@ struct Card {
     installed: usize,
 }
 
+fn know_titles(
+    cards: &mut [Card],
+    library: &super::library::Library,
+    counts: Option<&CollectionCounts>,
+) {
+    let known =
+        library.titles_known(|id| counts.is_none_or(|counts| counts.by_game.contains_key(&id)));
+    for card in cards {
+        card.tally.title_known = known.get(card.platform.as_str()).copied().unwrap_or(0);
+    }
+}
+
 impl Card {
     /// Every game of the system, the installed ones by name.
     fn games_words(&self) -> String {
@@ -195,6 +213,20 @@ impl Card {
 /// The plain-words result for one system, in a sentence a player can read
 /// without knowing what a catalogue is.
 pub(super) fn plain_result(tally: &Tally) -> String {
+    let result = result_of_checks(tally);
+    if !tally.counted || tally.title_known == 0 {
+        return result;
+    }
+    format!(
+        "{result} Of those not verified, {} known by title.",
+        match tally.title_known {
+            1 => "1 is".to_owned(),
+            n => format!("{} are", super::job_card::count(n as u64)),
+        }
+    )
+}
+
+fn result_of_checks(tally: &Tally) -> String {
     let games = lists::games;
     if tally.games == 0 {
         return "No games here yet.".into();
@@ -272,6 +304,26 @@ impl App {
         )
     }
 
+    /// DAT Catalogues shows the same titles as the cards, by the same rule.
+    /// Only worked out again when the library or the count is another one.
+    pub(super) fn titles_for_dat_catalogues(&mut self) {
+        let made = self.identify_made();
+        if self.identify_games.titles_told == Some(made) {
+            return;
+        }
+        let Some(tallies) = &mut self.auto_identify.tallies else {
+            return;
+        };
+        let counts = self.auto_identify.counts.as_ref();
+        let known = self
+            .library
+            .titles_known(|id| counts.is_none_or(|counts| counts.by_game.contains_key(&id)));
+        for (system, tally) in std::sync::Arc::make_mut(tallies) {
+            tally.title_known = known.get(system.as_str()).copied().unwrap_or(0);
+        }
+        self.identify_games.titles_told = Some(made);
+    }
+
     fn identify_cards(&mut self, context: &egui::Context) -> Vec<Card> {
         let made = self.identify_made();
         if let Some((cached, cards)) = &self.identify_games.cards
@@ -290,7 +342,7 @@ impl App {
             *installed.entry(game.platform.as_str()).or_default() += 1;
         }
         let installed = |system: &str| installed.get(system).copied().unwrap_or(0);
-        let cards: Vec<Card> = match &self.auto_identify.counts {
+        let mut cards: Vec<Card> = match &self.auto_identify.counts {
             Some(counts) => tallies(counts)
                 .into_iter()
                 .map(|(platform, tally)| Card {
@@ -302,7 +354,7 @@ impl App {
             None => {
                 let first = first.unwrap_or_default();
                 let waiting = first.is_none();
-                let cards: Vec<Card> = self
+                let mut cards: Vec<Card> = self
                     .library
                     .totals()
                     .map(|(platform, games)| (platform, games.saturating_sub(installed(platform))))
@@ -321,6 +373,7 @@ impl App {
                         ),
                     })
                     .collect();
+                know_titles(&mut cards, &self.library, None);
                 if waiting {
                     // Not kept: the numbers are still being worked out.
                     return cards;
@@ -328,6 +381,11 @@ impl App {
                 cards
             }
         };
+        know_titles(
+            &mut cards,
+            &self.library,
+            self.auto_identify.counts.as_ref(),
+        );
         self.identify_games.cards = Some((made, cards.clone()));
         cards
     }
@@ -513,6 +571,11 @@ impl App {
                 for (n, words, tone) in [
                     (tally.identified, "content-verified", Chip::Good),
                     (tally.by_scummvm, "identified by ScummVM", Chip::Good),
+                    (
+                        tally.title_known,
+                        "title known, not verified",
+                        Chip::Neutral,
+                    ),
                     (tally.choose, "need you", Chip::Attention),
                     (tally.first_check(), "awaiting first check", Chip::Neutral),
                     (tally.check_again, "to be checked again", Chip::Neutral),

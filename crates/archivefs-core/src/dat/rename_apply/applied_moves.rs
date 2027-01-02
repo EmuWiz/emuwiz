@@ -56,6 +56,7 @@ fn stamp(path: &Path) -> Option<Stamp> {
 struct Kept {
     stamp: Stamp,
     transaction_id: String,
+    created_at: u64,
     moves: Moves,
     /// The files it moved, each under its old and its new path.
     files: Vec<(PathBuf, RecordedFile)>,
@@ -120,6 +121,17 @@ fn files_of(transaction: &RenameTransaction) -> Vec<(PathBuf, RecordedFile)> {
 pub(crate) fn applied_moves(dir: &Path) -> Moves {
     kept_journals(dir)
         .iter()
+        .flat_map(|kept| kept.moves.iter().cloned())
+        .collect()
+}
+
+/// The applied moves of every journal in `dirs`, in the order they were made.
+/// A record both folders hold counts once.
+pub(crate) fn applied_moves_in_order(dirs: &[PathBuf]) -> Moves {
+    let mut kept: Vec<Arc<Kept>> = dirs.iter().flat_map(|dir| kept_journals(dir)).collect();
+    kept.sort_by(|a, b| (a.created_at, &a.transaction_id).cmp(&(b.created_at, &b.transaction_id)));
+    kept.dedup_by(|a, b| a.created_at == b.created_at && a.transaction_id == b.transaction_id);
+    kept.iter()
         .flat_map(|kept| kept.moves.iter().cloned())
         .collect()
 }
@@ -204,6 +216,7 @@ fn kept_journals_now(dir: &Path) -> Vec<Arc<Kept>> {
                 Arc::new(Kept {
                     stamp: Stamp([0; 7]),
                     transaction_id: transaction.transaction_id.clone(),
+                    created_at: transaction.created_at_unix,
                     moves: moves_of(transaction),
                     files: files_of(transaction),
                     folders: Vec::new(),
@@ -249,6 +262,7 @@ fn kept_journals_now(dir: &Path) -> Vec<Arc<Kept>> {
             stamp: before.unwrap_or(Stamp([0; 7])),
             folders: folders.into_iter().map(Path::to_path_buf).collect(),
             transaction_id: transaction.transaction_id.clone(),
+            created_at: transaction.created_at_unix,
             moves,
             files: files_of(&transaction),
         });

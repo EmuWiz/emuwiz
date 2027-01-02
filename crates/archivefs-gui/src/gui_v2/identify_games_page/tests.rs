@@ -748,3 +748,25 @@ fn the_cards_and_mr_wizzy_give_the_same_figures_in_the_same_words() {
     assert_eq!(only.opens, None);
     assert!(!only.words.contains("first check"), "{}", only.words);
 }
+
+#[test]
+fn games_known_by_title_are_said_beside_the_result_and_never_as_verified() {
+    let mut tally = Tally {
+        games: 10,
+        identified: 4,
+        not_listed: 6,
+        counted: true,
+        ..Default::default()
+    };
+    let without = plain_result(&tally);
+    tally.title_known = 5;
+    let with = plain_result(&tally);
+    assert!(with.starts_with(&without), "{with}");
+    assert!(with.contains("4 games content-verified"), "{with}");
+    assert!(
+        with.ends_with("Of those not verified, 5 are known by title."),
+        "{with}"
+    );
+    tally.counted = false;
+    assert!(!plain_result(&tally).contains("by title"));
+}

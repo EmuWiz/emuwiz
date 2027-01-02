@@ -17,6 +17,9 @@ pub const EXTENSION: &str = "lrtl";
 pub struct LogMove {
     pub from: PathBuf,
     pub to: PathBuf,
+    /// The playlist whose repair it follows: it goes back with that list.
+    #[serde(default)]
+    pub list: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -34,14 +37,30 @@ fn stem(path: &Path) -> Option<String> {
         .map(|name| name.to_string_lossy().into_owned())
 }
 
-/// The logs to rename for the moves of every list written: `per_list` holds
-/// each written list's old-to-new game paths.
+/// The logs folder of the RetroArch `list` belongs to, when there is one. Two
+/// installs (native and Flatpak) each keep their own.
 #[must_use]
-pub fn plan(logs_root: &Path, per_list: &[&BTreeMap<PathBuf, PathBuf>]) -> LogPlan {
+pub fn beside(list: &Path) -> Option<PathBuf> {
+    let dir = list.parent()?;
+    let lists = if dir.file_name().is_some_and(|name| name == "builtin") {
+        dir.parent()?
+    } else {
+        dir
+    };
+    // History and favourites can also lie one folder above the playlists.
+    [lists.join("logs"), lists.join("playlists/logs")]
+        .into_iter()
+        .find(|logs| logs.is_dir())
+}
+
+/// The logs to rename for the moves of the lists written that keep theirs in
+/// `logs_root`: each written list with its old-to-new game paths.
+#[must_use]
+pub fn plan(logs_root: &Path, per_list: &[(&Path, &BTreeMap<PathBuf, PathBuf>)]) -> LogPlan {
     let mut out = LogPlan::default();
-    // old stem -> (new stem, how many lists move that stem)
-    let mut wanted: BTreeMap<String, (String, usize)> = BTreeMap::new();
-    for moves in per_list {
+    // old stem -> (new stem, how many lists move that stem, the first of them)
+    let mut wanted: BTreeMap<String, (String, usize, &Path)> = BTreeMap::new();
+    for (list, moves) in per_list {
         let mut in_this_list: BTreeMap<String, String> = BTreeMap::new();
         for (old, new) in *moves {
             if let (Some(old), Some(new)) = (stem(old), stem(new))
@@ -51,7 +70,7 @@ pub fn plan(logs_root: &Path, per_list: &[&BTreeMap<PathBuf, PathBuf>]) -> LogPl
             }
         }
         for (old, new) in in_this_list {
-            let entry = wanted.entry(old).or_insert((new.clone(), 0));
+            let entry = wanted.entry(old).or_insert((new.clone(), 0, *list));
             entry.1 += 1;
             if entry.0 != new {
                 entry.1 += 1; // two different new names: not certain
@@ -65,11 +84,11 @@ pub fn plan(logs_root: &Path, per_list: &[&BTreeMap<PathBuf, PathBuf>]) -> LogPl
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|entry| entry.path())
         .collect();
-    let mut targets: BTreeMap<PathBuf, PathBuf> = BTreeMap::new();
+    let mut targets: BTreeMap<PathBuf, (PathBuf, &Path)> = BTreeMap::new();
     // Names two or more logs asked for: none of them gets it, and a later
     // log asking for one of them is left too, never planned as if alone.
     let mut clashed: BTreeSet<PathBuf> = BTreeSet::new();
-    for (old, (new, lists)) in wanted {
+    for (old, (new, lists, list)) in wanted {
         let holders: Vec<PathBuf> = cores
             .iter()
             .map(|core| core.join(format!("{old}.{EXTENSION}")))
@@ -100,7 +119,7 @@ pub fn plan(logs_root: &Path, per_list: &[&BTreeMap<PathBuf, PathBuf>]) -> LogPl
             ));
             continue;
         }
-        if let Some(other) = targets.insert(to.clone(), from.clone()) {
+        if let Some((other, _)) = targets.insert(to.clone(), (from.clone(), list)) {
             out.left.push((
                 other,
                 "two logs would take the same name; both are kept".into(),
@@ -116,7 +135,11 @@ pub fn plan(logs_root: &Path, per_list: &[&BTreeMap<PathBuf, PathBuf>]) -> LogPl
     }
     out.moves = targets
         .into_iter()
-        .map(|(to, from)| LogMove { from, to })
+        .map(|(to, (from, list))| LogMove {
+            from,
+            to,
+            list: Some(list.to_path_buf()),
+        })
         .collect();
     out
 }

@@ -99,6 +99,16 @@ impl Installation {
         std::fs::metadata(self.keys_path()).is_ok_and(|keys| keys.is_file() && keys.len() > 0)
     }
 
+    /// What is missing, where it belongs and what to do.
+    #[must_use]
+    pub fn keys_missing_words(&self) -> String {
+        format!(
+            "Ryujinx is installed ({}) but has no keys yet, so it cannot start a game. {KEYS_HOW_TO} (Checked for: {})",
+            self.kind_label(),
+            self.keys_path().display()
+        )
+    }
+
     /// "Flatpak", "AppImage" or "installed program", for a status line.
     #[must_use]
     pub fn kind_label(&self) -> &'static str {
@@ -247,11 +257,7 @@ impl Refusal {
     pub fn explanation(&self) -> String {
         match self {
             Self::NotInstalled(why) | Self::Game(why) => why.clone(),
-            Self::KeysMissing(installation) => format!(
-                "Ryujinx is installed ({}) but has no keys yet, so it cannot start a game. {KEYS_HOW_TO} (Checked for: {})",
-                installation.kind_label(),
-                installation.keys_path().display()
-            ),
+            Self::KeysMissing(installation) => installation.keys_missing_words(),
         }
     }
 }

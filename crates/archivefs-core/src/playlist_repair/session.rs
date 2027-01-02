@@ -4,7 +4,9 @@
 
 use super::apply::{self, Applied, Record, Undone};
 use super::page::Page;
-use super::{Disk, PlaylistRead, Preview, Proof, Unread, library, page, preview, read_playlist};
+use super::{
+    Disk, PlaylistRead, Preview, Proof, Unread, library, logs, page, preview, read_playlist,
+};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
@@ -33,15 +35,6 @@ impl Sources {
             records: data.join("playlist-repairs"),
             library,
         })
-    }
-
-    /// The play-time logs folder beside the lists, when there is one.
-    #[must_use]
-    pub fn logs(&self) -> Option<PathBuf> {
-        self.lists
-            .iter()
-            .map(|dir| dir.join("logs"))
-            .find(|dir| dir.is_dir())
     }
 }
 
@@ -133,7 +126,7 @@ pub fn apply_chosen(
         running,
         &crate::retroarch_playlist_relink::retroarch_is_running,
         now,
-        sources.logs().as_deref(),
+        &logs::beside,
     )
 }
 
@@ -189,11 +182,20 @@ mod tests {
     }
 
     #[test]
-    fn the_logs_folder_is_the_one_beside_the_lists() {
+    fn every_list_has_the_logs_of_its_own_retroarch() {
         let dir = tempfile::tempdir().unwrap();
-        let sources = sources(dir.path());
-        assert_eq!(sources.logs(), None);
-        std::fs::create_dir_all(dir.path().join("playlists/logs")).unwrap();
-        assert_eq!(sources.logs(), Some(dir.path().join("playlists/logs")));
+        let (native, flatpak) = (dir.path().join("native"), dir.path().join("flatpak"));
+        assert_eq!(logs::beside(&native.join("playlists/a.lpl")), None);
+        for install in [&native, &flatpak] {
+            let logs = install.join("playlists/logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            for list in [
+                "playlists/a.lpl",
+                "playlists/builtin/content_history.lpl",
+                "content_history.lpl",
+            ] {
+                assert_eq!(logs::beside(&install.join(list)), Some(logs.clone()));
+            }
+        }
     }
 }

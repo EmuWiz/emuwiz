@@ -210,7 +210,61 @@ fn play_states() -> BTreeMap<String, PlayState> {
         "VICE",
         PlayState::from_play_copy("VICE", &pc::vice_play_copy_now()),
     );
+    // Only what stops every game: without its keys Ryujinx starts none.
+    if let Some(state) = archivefs_core::launch::ryujinx::Roots::from_environment()
+        .and_then(|roots| ryujinx_without_keys(&roots))
+    {
+        put("ryujinx", "Ryujinx", state);
+    }
     states
+}
+
+/// Ryujinx is there and its keys file is not. Looks whether the file exists,
+/// never into it.
+fn ryujinx_without_keys(roots: &archivefs_core::launch::ryujinx::Roots) -> Option<PlayState> {
+    let found = archivefs_core::launch::ryujinx::discover(roots).ok()?;
+    (!found.keys_present()).then(|| PlayState {
+        kind: PlayStateKind::NeedsAttention,
+        sentence: found.keys_missing_words(),
+        starts: None,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn ryujinx_needs_attention_only_while_its_keys_file_is_missing() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let roots = archivefs_core::launch::ryujinx::Roots {
+        known: archivefs_core::launch::installation_known::KnownInstallRoots {
+            home: dir.path().join("home"),
+            user_data: dir.path().join("data"),
+            system_data: dir.path().join("system"),
+            path_dirs: vec![dir.path().join("bin")],
+        },
+        config_home: dir.path().join("config"),
+    };
+    assert_eq!(ryujinx_without_keys(&roots), None, "not installed");
+    let program = dir.path().join("bin/ryujinx");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    std::fs::write(&program, b"x").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let said = ryujinx_without_keys(&roots).unwrap();
+    assert_eq!(said.kind, PlayStateKind::NeedsAttention);
+    assert!(
+        said.sentence.contains("has no keys yet"),
+        "{}",
+        said.sentence
+    );
+    assert!(
+        said.sentence.contains("system/prod.keys"),
+        "{}",
+        said.sentence
+    );
+    let keys = dir.path().join("config/Ryujinx/system/prod.keys");
+    std::fs::create_dir_all(keys.parent().unwrap()).unwrap();
+    std::fs::write(&keys, b"made-up").unwrap();
+    assert_eq!(ryujinx_without_keys(&roots), None);
 }
 
 impl EnvironmentSnapshot {

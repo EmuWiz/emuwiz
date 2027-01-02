@@ -10,6 +10,7 @@ mod archive_inspector;
 mod archive_unsupported;
 mod artwork;
 mod artwork_fallback;
+mod artwork_fill;
 mod ask_wizzy;
 mod ask_wizzy_state;
 mod auto_identify;
@@ -555,6 +556,16 @@ pub fn run() -> eframe::Result<()> {
             Ok(library) => {
                 let index = media_sources::MediaIndex::discover_with_stats(&library);
                 println!("{}", index.diagnostic_report(&library));
+                // The step the window does next, for games still without one.
+                let start = std::time::Instant::now();
+                let late = media_sources::late_beside_games(
+                    &index,
+                    &library,
+                    &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                );
+                let took = start.elapsed().as_millis();
+                println!("{}", late.diagnostic_report(&index, &library, took));
+                print!("{}", index.cover_lines(&library, &late.covers));
             }
             Err(error) => eprintln!("Artwork diagnosis failed: {error}"),
         }
@@ -793,6 +804,7 @@ pub(super) struct App {
     artwork_built_from: Option<u64>,
     /// Set by the worker that looked at held matches again when it found something.
     catch_up_done: Arc<std::sync::atomic::AtomicBool>,
+    artwork_fill: artwork_fill::State,
     /// Wakes the window when that worker is done.
     catch_up_context: egui::Context,
     /// How many shelf cards Browse & Play draws, and the scope it was chosen for.
@@ -1082,6 +1094,7 @@ impl App {
             index_job: None,
             artwork_built_from: None,
             catch_up_done: Default::default(),
+            artwork_fill: Default::default(),
             browse_play: Default::default(),
             library_selection: Default::default(),
             rename_games: Default::default(),
@@ -1575,7 +1588,7 @@ impl App {
             self.start_duplicate_scan();
         }
         // Games that have just become verified: held matches are looked at again, on a worker,
-        // using what the old index still says is held.
+        // once the pictures on hand have been gone through.
         self.catch_up_newly_verified(&was_exact);
         // An index built from other rows than these is made again when a
         // page next asks; one built from the same is kept as it is.
@@ -5238,6 +5251,7 @@ impl eframe::App for App {
         frame_watch::checkpoint("loop: rename page");
         // On every page: "Resume" is pressed where no picture is shown.
         self.catch_up_refresh_if_found();
+        self.poll_artwork_fill();
         self.poll_auto_identify(ui.ctx());
         frame_watch::checkpoint("loop: catch-up and identification");
         self.note_quiet(ui.ctx());

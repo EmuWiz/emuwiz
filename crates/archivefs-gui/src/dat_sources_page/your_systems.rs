@@ -66,10 +66,11 @@ fn add(into: &mut Tally, more: &Tally) {
     into.no_catalogue += more.no_catalogue;
     into.no_system += more.no_system;
     into.kind_not_listed += more.kind_not_listed;
+    into.title_known += more.title_known;
 }
 
 /// The headings of the figures, in the words of Identify Games.
-const FIGURES: [&str; 10] = [
+const FIGURES: [&str; 11] = [
     "Games",
     "Content-verified",
     "Need you",
@@ -80,11 +81,12 @@ const FIGURES: [&str; 10] = [
     "No catalogue match",
     "Not confirmed",
     "Other",
+    "Title known, not verified",
 ];
 
-/// The figures of a row, as [`FIGURES`] names them. All but the first add up
-/// to the first.
-fn figures(tally: &Tally) -> [usize; 10] {
+/// The figures of a row, as [`FIGURES`] names them. All between the first and
+/// the last add up to the first; the last is a part of those not verified.
+fn figures(tally: &Tally) -> [usize; 11] {
     [
         tally.games,
         tally.identified,
@@ -96,6 +98,7 @@ fn figures(tally: &Tally) -> [usize; 10] {
         tally.not_listed,
         tally.not_confirmed,
         tally.by_scummvm + tally.no_system,
+        tally.title_known,
     ]
 }
 
@@ -303,7 +306,14 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut 
                             ui.strong(heading);
                         }
                         for column in &columns {
-                            ui.strong(FIGURES[*column]);
+                            let heading = ui.strong(FIGURES[*column]);
+                            if *column == FIGURES.len() - 1 {
+                                heading.on_hover_text(
+                                    "These games are already in the other columns; do not add \
+                                     them again. Their title is known, but it was not verified \
+                                     by reading the game.",
+                                );
+                            }
                         }
                         ui.end_row();
                         for row in &shown {
@@ -460,6 +470,7 @@ mod tests {
             out_of_reach: 2,
             no_catalogue: 7,
             no_system: 8,
+            title_known: 9,
             ..Default::default()
         };
         let counted = BTreeMap::from([
@@ -474,7 +485,8 @@ mod tests {
             counted.values().map(|tally| tally.games).sum::<usize>()
         );
         let nes = rows.iter().find(|r| r.name == "NES").unwrap();
-        let [games, parts @ ..] = figures(&nes.tally.unwrap());
+        let [games, parts @ .., titles] = figures(&nes.tally.unwrap());
+        assert_eq!(titles, 9);
         assert_eq!(parts, [1, 3, 1, 3, 2, 7, 5, 4, 10]);
         assert_eq!(parts.iter().sum::<usize>(), games);
         // Nothing stands in a column that is all zeros.
