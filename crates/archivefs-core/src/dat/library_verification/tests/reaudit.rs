@@ -4128,6 +4128,80 @@ mod first_matching {
             plan.plan.groups.retain(|group| !group.items.is_empty());
         }
 
+        /// Four lists, and an archive whose own list of contents says that the
+        /// game in it is above the limit: answered once for all of them with
+        /// nothing read, and left alone until a version allows more.
+        #[test]
+        fn a_game_too_large_to_unpack_is_refused_unread_and_only_once() {
+            use crate::dat::collection_counts::plain_unsettled_reason;
+            use crate::dat::library_verification::tests::SIZES_INSIDE;
+            use crate::dat::library_verification::tests::reaudit::linked_folders::sevenz;
+            use crate::dat::rename_apply::identity::full_reads;
+            use crate::identity_source::hashing::FILES_HASHED;
+            let mut c = c64();
+            let (large, small) = (tape("Arcade Only"), tape("Shared"));
+            let (large, small) = (large.as_slice(), small.as_slice());
+            let limit = large.len() as u64 - 1;
+            let zip = crate::synthetic_media::stored_zip;
+            let text: &[u8] = b"a note";
+            let alone = zip(&[("game.tap", large), ("read me.txt", text)]);
+            let with_a_small_one = zip(&[("game.tap", large), ("other.tap", b"x")]);
+            c.f.add(51, "large.zip", Some(&alone), Some(C64));
+            c.f.add(52, "both.zip", Some(&with_a_small_one), Some(C64));
+            c.f.add(53, "small.zip", Some(&zip(&[("a.tap", small)])), Some(C64));
+            sevenz(&c.f.root.join("large.7z"), "game.tap", large);
+            c.f.add(54, "large.7z", None, Some(C64));
+            fn run_of(c: &C64Library, id: i64) -> (usize, usize, usize) {
+                let mut plan = c.plan();
+                only(&mut plan, &[id]);
+                let games = plan.plan.games();
+                FILES_HASHED.with_borrow_mut(Vec::clear);
+                let before = full_reads();
+                let report = c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
+                let read = FILES_HASHED.with_borrow(Vec::len) + full_reads() - before;
+                (games, report.verified, read)
+            }
+
+            SIZES_INSIDE.set(Some((0, limit)));
+            assert_eq!(run_of(&c, 51), (1, 0, 0), "nothing of it is read");
+            let note = note_of(&c, 51).unwrap().reason;
+            assert!(
+                note.starts_with("The game inside this archive is"),
+                "{note}"
+            );
+            assert!(note.contains("the limit is"), "{note}");
+            assert!(plain_unsettled_reason(&note).contains("larger than EmuWiz can check"));
+            assert!(rows_of(&c, 51).is_empty());
+            assert_eq!(run_of(&c, 51).0, 0, "the next pass leaves it alone");
+            assert!(run_of(&c, 52).2 > 0, "one game in it can be read");
+            assert_eq!(run_of(&c, 54), (1, 0, 0), "a 7z answers the same");
+            assert!(note_of(&c, 54).unwrap().reason.contains("the limit is"));
+
+            // A later version with a higher limit asks it again.
+            SIZES_INSIDE.set(Some((0, 2_000_000_000)));
+            let waits = c.plan();
+            assert!(!waits.settled_before.contains(&51), "not for good");
+            SIZES_INSIDE.set(None);
+            crate::dat::reaudit::PLANNED_LATER_BY.set(2 * 24 * 3600);
+            let again = run_of(&c, 51);
+            crate::dat::reaudit::PLANNED_LATER_BY.set(0);
+            assert_eq!((again.0, again.1), (1, 1));
+            assert_eq!(run_of(&c, 53).1, 1);
+
+            // One list names the archive itself: its match stands.
+            c.f.add(55, "listed.zip", Some(&alone), Some(C64));
+            c.dats[0].2.push(("Listed.zip".into(), alone.clone()));
+            c.write();
+            SIZES_INSIDE.set(Some((0, limit)));
+            let mut plan = c.plan();
+            only(&mut plan, &[55]);
+            let report = c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
+            SIZES_INSIDE.set(None);
+            assert_eq!(report.verified, 1, "{report:?}");
+            let by: Vec<String> = rows_of(&c, 55).into_iter().map(|row| row.0).collect();
+            assert_eq!(by, ["c64-adventure"]);
+        }
+
         /// [`c64`], whose lists have an entry packed as .rar: only then is such a
         /// file unpacked for them.
         fn c64_with_rar() -> C64Library {

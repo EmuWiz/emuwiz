@@ -3474,6 +3474,7 @@ pub(super) fn reason_is_definitive(reason: &str) -> bool {
         NO_LIST_NAMES_FORMAT,
     ]
     .contains(&reason)
+        || super::library_verification::is_too_large_now(reason)
         || reason.starts_with(CATALOGUES_DISAGREE)
         || reason.starts_with(super::dim_contents::PARTLY)
         || reason.ends_with(LISTED_MORE_THAN_ONCE)
@@ -4346,6 +4347,25 @@ fn settle_better_first(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled
 }
 
 fn settle_among(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
+    // A list that names archives themselves matched this one: that stands,
+    // although the other lists could not look at the game in it.
+    let too_large = |answer: &Seen| {
+        matches!(answer, Seen::Unsettled(why)
+            if why.starts_with(super::library_verification::GAME_TOO_LARGE))
+    };
+    if seen.iter().any(|s| matches!(s, Seen::Verified(_))) && seen.iter().any(too_large) {
+        let others: Vec<Seen> = seen
+            .iter()
+            .map(|one| {
+                if too_large(one) {
+                    Seen::NoEntry
+                } else {
+                    one.clone()
+                }
+            })
+            .collect();
+        return settle_among(&others, names, ranks);
+    }
     if let Some((index, Seen::Unsettled(why))) = seen
         .iter()
         .enumerate()
@@ -4354,6 +4374,7 @@ fn settle_among(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
         // What no list has a part in is said without naming one.
         if why == super::library_verification::REMOTE_NOT_READ
             || why == super::library_verification::GAME_IS_A_FOLDER
+            || why.starts_with(super::library_verification::GAME_TOO_LARGE)
         {
             return Settled::Unsettled(why.clone());
         }

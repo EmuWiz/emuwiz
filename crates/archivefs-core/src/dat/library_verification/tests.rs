@@ -9,6 +9,12 @@ thread_local! {
     /// While set, an archive that could not be read is on a drive that does
     /// not answer.
     pub(super) static STORAGE_AWAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many archives were opened for their list of contents.
+    pub(super) static ASKED_FOR_CONTENTS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// Instead of the sizes [`sizes_inside_archives`] gives.
+    pub(super) static SIZES_INSIDE: std::cell::Cell<Option<(u64, u64)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Games whose audit fails as a whole, whatever else is in it.
