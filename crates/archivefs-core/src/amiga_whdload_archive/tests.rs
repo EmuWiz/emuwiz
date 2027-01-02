@@ -36,7 +36,7 @@ fn lha_entry(name: &str, payload: &[u8]) -> Vec<u8> {
     bytes
 }
 
-fn stored_lha(entries: &[(&str, &[u8])]) -> Vec<u8> {
+pub(crate) fn stored_lha(entries: &[(&str, &[u8])]) -> Vec<u8> {
     let mut bytes = Vec::new();
     for (name, payload) in entries {
         bytes.extend(lha_entry(name, payload));
@@ -120,7 +120,7 @@ fn valid_slave_bytes() -> Vec<u8> {
 /// Every real test in this module needs the same optional local backend
 /// `dat::archive::lha` itself depends on; skip (not fail) when it is
 /// unavailable, exactly like that module's own tests do.
-fn provider() -> Option<LhaProvider> {
+pub(crate) fn provider() -> Option<LhaProvider> {
     LhaProvider::discover(Duration::from_secs(10)).ok()
 }
 

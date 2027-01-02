@@ -174,3 +174,53 @@ fn a_failed_read_is_never_the_answer_no_title() {
         InsideRead::Unreadable(_)
     ));
 }
+
+/// A WHDLoad install as `.lha`: its slave names the game. Several slaves of
+/// one game are its editions; slaves of several games name none.
+#[test]
+fn an_lha_install_gives_the_title_in_its_slave() {
+    use crate::amiga_whdload_archive::tests::{provider, stored_lha};
+    if provider().is_none() {
+        return;
+    }
+    let named = |name: &str| named_whdload_slave(name, "1987 Somebody", "Version 1.1");
+    let (one, aga, other) = (named("Bag It Man"), named("BAG IT MAN"), named("Another"));
+    let bytes = stored_lha(&[
+        ("Bagitman/data", &[7; 600]),
+        ("Bagitman/Bagitman.Slave", &one),
+        ("Bagitman/BagitmanAGA.slave", &aga),
+    ]);
+    let (_dir, path) = image("Bagitman_v1.1.lha", &bytes);
+    let inside = title(read(&path));
+    assert_eq!(inside.title, "Bag It Man");
+    assert_eq!(inside.publisher.as_deref(), Some("1987 Somebody"));
+    assert_eq!(inside.install_version.as_deref(), Some("Version 1.1"));
+    assert_eq!(inside.source, InsideTitleSource::WhdloadSlave);
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+
+    for (name, entries) in [
+        (
+            "two-games.lha",
+            vec![("a.slave", &one[..]), ("b.slave", &other)],
+        ),
+        ("music.lha", vec![("song.mod", b"notes" as &[u8])]),
+        ("not-a-slave.lha", vec![("a.slave", b"text only" as &[u8])]),
+    ] {
+        let (_dir, path) = image(name, &stored_lha(&entries));
+        let read = read(&path);
+        assert!(matches!(read, InsideRead::NoTitle(_)), "{name}: {read:?}");
+    }
+
+    // A slave that cannot be read, and an archive that is none: no answer.
+    let mut damaged = bytes.clone();
+    let at = damaged.windows(8).position(|at| at == b"WHDLOADS").unwrap();
+    damaged[at + 30] ^= 0xff;
+    for (name, bytes) in [("damaged.lha", damaged), ("none.lha", vec![9; 2000])] {
+        let (_dir, path) = image(name, &bytes);
+        let read = read(&path);
+        assert!(
+            matches!(read, InsideRead::Unreadable(_)),
+            "{name}: {read:?}"
+        );
+    }
+}

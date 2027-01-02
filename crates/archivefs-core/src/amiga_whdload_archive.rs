@@ -139,6 +139,39 @@ pub fn discover_whdload_slaves_in_archive(
     path: &Path,
     cancel: &AtomicBool,
 ) -> Result<WhdloadArchiveDiscovery, WhdloadArchiveError> {
+    Ok(inspect_source(path, &opened(path)?, cancel))
+}
+
+/// The bytes of every `.slave` member of the archive at `path`, each at most
+/// `max_bytes`, for its texts alone. All of them or an error: a member that
+/// was not read is never passed over.
+pub(crate) fn slave_members(
+    path: &Path,
+    most: usize,
+    max_bytes: u64,
+    cancel: &AtomicBool,
+) -> Result<Vec<Vec<u8>>, WhdloadArchiveError> {
+    let refused = |detail: String| WhdloadArchiveError::Open { detail };
+    let source = opened(path)?;
+    let names: Vec<&str> = source
+        .member_infos()
+        .filter(|member| member.kind.is_regular() && is_slave_name(member.path))
+        .map(|member| member.path)
+        .collect();
+    if names.len() > most {
+        return Err(refused(format!("it holds {} .slave files", names.len())));
+    }
+    names
+        .into_iter()
+        .map(|name| {
+            source
+                .read_member(name, max_bytes, cancel)
+                .map_err(|error| refused(format!("{name} could not be read: {error}")))
+        })
+        .collect()
+}
+
+fn opened(path: &Path) -> Result<LhaArchiveSource, WhdloadArchiveError> {
     let provider = LhaProvider::discover(WHDLOAD_ARCHIVE_TIMEOUT).map_err(|error| match error {
         LhaError::BackendNotFound => WhdloadArchiveError::BackendUnavailable,
         other => WhdloadArchiveError::Open {
@@ -152,7 +185,7 @@ pub fn discover_whdload_slaves_in_archive(
             detail: "archive path has no readable parent directory".to_string(),
         })?;
     let trusted = TrustedRoots::from_paths([parent]);
-    let source = provider
+    provider
         .open(
             path,
             &trusted,
@@ -161,8 +194,7 @@ pub fn discover_whdload_slaves_in_archive(
         )
         .map_err(|error| WhdloadArchiveError::Open {
             detail: error.to_string(),
-        })?;
-    Ok(inspect_source(path, &source, cancel))
+        })
 }
 
 fn inspect_source(
@@ -292,4 +324,4 @@ fn hexadecimal(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

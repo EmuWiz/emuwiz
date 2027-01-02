@@ -78,5 +78,7 @@ pub use discovery::{
     discover_source_with_fingerprints, discover_source_with_whdload_dat,
     is_known_non_game_extension,
 };
-pub(crate) use inside_title::{InsideRead, read_inside_title};
+pub(crate) use inside_title::{
+    InsideRead, is_install_archive, may_hold_an_install, read_inside_title,
+};
 pub use inside_title::{InsideTitle, InsideTitleSource, inside_title_file_key};
