@@ -477,6 +477,8 @@ fn title_beginnings(name: &str) -> BTreeSet<String> {
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| word.chars().count() > 1 && !PLAIN_WORDS.contains(word))
+        // "Disk 10" and "Disk 11" are not told apart by what they are called.
+        .filter(|word| !word.chars().all(|c| c.is_ascii_digit()))
         .map(|word| word.chars().take(4).collect())
         .collect()
 }
@@ -1066,7 +1068,8 @@ mod tests {
 
     fn touch(path: &Path) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, b"x").unwrap();
+        // Every file its own contents, as different pictures have.
+        std::fs::write(path, path.to_string_lossy().as_bytes()).unwrap();
     }
 
     #[test]
@@ -1161,6 +1164,7 @@ mod tests {
         }
         for number in 1..6 {
             save(&format!("Big Race {number} (Europe).png"), b"series");
+            save(&format!("Game {number}0.png"), b"numbers");
         }
         let store = folder.path().join("store");
         let check = |reused: bool| {
@@ -1181,6 +1185,7 @@ mod tests {
                 "puckman",
                 "piranha",
                 "Big Race 3 (Europe)",
+                "Game 30",
             ] {
                 assert!(cover(game).is_some(), "{game}");
             }
