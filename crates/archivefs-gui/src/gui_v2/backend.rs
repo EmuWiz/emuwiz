@@ -1844,9 +1844,13 @@ pub(super) fn execute(
             indices: library.filter(&filter),
             generation,
         }),
-        Command::RenewGames { library, games } => Ok(Payload::GamesRenewed(
-            super::library_renewal::renewed_now(&library, &games).map(Arc::new),
-        )),
+        // Always answered: a renewal that stops has the whole library read.
+        Command::RenewGames { library, games } => contained(|| {
+            Ok(Payload::GamesRenewed(
+                super::library_renewal::renewed_now(&library, &games).map(Arc::new),
+            ))
+        })
+        .or(Ok(Payload::GamesRenewed(None))),
         Command::BuildProblemSummary {
             library,
             duplicates,

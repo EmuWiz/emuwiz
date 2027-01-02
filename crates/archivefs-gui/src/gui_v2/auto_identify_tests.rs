@@ -212,6 +212,42 @@ fn a_pass_names_the_games_it_saved_and_asks_for_everything_only_when_more_change
     assert_eq!(state.take_what_was_saved(), Saved::Games(vec![5]));
 }
 
+/// Titles inside files are read after the games were checked, for minutes:
+/// the checked games are shown before that, and once.
+#[test]
+fn checked_games_are_named_before_the_titles_inside_files_are_read() {
+    let mut state = State::default();
+    let now = Instant::now();
+    state.tick(now, ready());
+    let (read_on, wait) = std::sync::mpsc::channel::<()>();
+    state.start_with(move |_, _, progress| {
+        progress(AutoPassProgress::GamesSaved(Some(vec![4, 7])));
+        wait.recv().unwrap();
+        let mut made = report(2, 2, 0);
+        made.recheck.as_mut().unwrap().saved_games = vec![4, 7];
+        made.titles_read = 1;
+        Ok(made)
+    });
+    let mut named = Saved::Nothing;
+    while named == Saved::Nothing {
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll(now);
+        named = state.take_what_was_saved();
+    }
+    assert_eq!(named, Saved::Games(vec![4, 7]));
+    assert!(state.busy(), "the titles are still being read");
+    read_on.send(()).unwrap();
+    while state.busy() {
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll(now);
+    }
+    assert_eq!(
+        state.take_what_was_saved(),
+        Saved::Games(Vec::new()),
+        "then the titles, without the games again"
+    );
+}
+
 #[test]
 fn its_own_reload_is_not_a_reason_to_look_again_but_another_reload_is() {
     let mut state = State::default();
@@ -573,7 +609,7 @@ fn another_reload_drops_the_kept_plans_and_a_running_pass_cannot_restore_them() 
     );
 
     // Its own reload after saving keeps them.
-    state.saved = true;
+    state.saved = Saved::Anything;
     assert!(state.take_saved());
     state.tick(
         t0,

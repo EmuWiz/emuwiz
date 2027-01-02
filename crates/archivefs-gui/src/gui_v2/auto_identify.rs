@@ -234,6 +234,8 @@ pub(super) struct State {
     plans: Arc<Mutex<KeptPlans>>,
     /// Rows were saved: the library must show them.
     saved: Saved,
+    /// The running pass has already named the games it saved.
+    games_named: bool,
     /// The next library load is the reload this asked for; it is not a new
     /// reason to look again.
     own_reload: bool,
@@ -367,6 +369,7 @@ impl Default for State {
             relink_started: false,
             born: Instant::now(),
             saved: Saved::Nothing,
+            games_named: false,
             own_reload: false,
             was_loading: false,
             seen_first_load: false,
@@ -1427,6 +1430,10 @@ impl State {
                         running.done += verified + no_match + ambiguous + not_checked;
                     }
                 }
+                Message::Progress(AutoPassProgress::GamesSaved(games)) => {
+                    self.saved.add(games);
+                    self.games_named = true;
+                }
                 Message::Progress(_) => {}
                 Message::Done(result) => {
                     self.finish(now, *result);
@@ -1439,6 +1446,7 @@ impl State {
     fn finish(&mut self, now: Instant, result: Result<AutoPassReport, String>) {
         // Finished, stopped or failed: a pass leaves much free memory behind.
         super::free_later::hand_back_soon();
+        let named = std::mem::take(&mut self.games_named);
         self.receiver = None;
         self.cancel = None;
         self.running = None;
@@ -1450,7 +1458,7 @@ impl State {
                 if let Some(backup) = &report.backup_taken {
                     self.backup_taken = Some(backup.backup_path.clone());
                 }
-                if report.saved() > 0 {
+                if report.saved() > 0 && !named {
                     self.saved.add(report.games_saved());
                 } else if report.titles_read > 0 && self.saved == Saved::Nothing {
                     self.saved = Saved::Games(Vec::new());
@@ -2282,7 +2290,13 @@ fn production_pass(
     }
     // The titles inside Amiga images that the scan's own minute did not
     // reach. Gives way like the pass does; the next pass carries on.
-    if report.as_ref().is_ok_and(|report| report.held.is_none()) {
+    if let Ok(done) = &report
+        && done.held.is_none()
+    {
+        // That can take minutes: the games just checked are shown first.
+        if done.saved() > 0 {
+            progress(AutoPassProgress::GamesSaved(done.games_saved()));
+        }
         let run = archivefs_core::read_inside_titles(
             &database,
             cancel,

@@ -111,8 +111,15 @@ pub enum AutoPhase {
 
 #[derive(Clone, Debug)]
 pub enum AutoPassProgress {
-    Phase { phase: AutoPhase, games: usize },
+    Phase {
+        phase: AutoPhase,
+        games: usize,
+    },
     Run(ReauditProgress),
+    /// The pass has checked its games and goes on with other work: what
+    /// [`AutoPassReport::games_saved`] will say. Sent by the caller, and only
+    /// when something was saved.
+    GamesSaved(Option<Vec<i64>>),
 }
 
 /// Why a pass did not start, or stopped before reading everything planned.

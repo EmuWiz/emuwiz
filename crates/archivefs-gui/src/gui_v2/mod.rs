@@ -1791,13 +1791,16 @@ impl App {
         }
         let games = self.games_to_renew.take().unwrap_or_default();
         self.renewing = Some((self.library.clone(), self.library_number));
-        self.send(
+        let sent = self.send(
             0,
             Command::RenewGames {
                 library: self.library.clone(),
                 games,
             },
         );
+        if !sent {
+            self.games_renewed(None);
+        }
     }
 
     /// The worker's answer: taken over when the window still shows the very

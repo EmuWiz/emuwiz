@@ -30,6 +30,8 @@ pub fn answered_before(
     AnsweredLookup::new(database, inputs)?.get(game)
 }
 
+type KnownLists = Option<std::rc::Rc<SystemLists>>;
+
 /// The usable lists of one system, and every configured list of it.
 struct SystemLists {
     catalogues: HashMap<String, ConfiguredCatalogue>,
@@ -43,7 +45,7 @@ pub struct AnsweredLookup<'a> {
     inputs: CatalogueInventoryInputs<'a>,
     notes: HashMap<i64, Vec<crate::database::DatRecheckAttempt>>,
     /// By system, and whether for its packages. `None`: no usable list.
-    systems: std::cell::RefCell<HashMap<(&'static str, bool), Option<std::rc::Rc<SystemLists>>>>,
+    systems: std::cell::RefCell<HashMap<(&'static str, bool), KnownLists>>,
     before_dim: std::cell::OnceCell<std::collections::HashSet<(i64, String, String)>>,
 }
 
