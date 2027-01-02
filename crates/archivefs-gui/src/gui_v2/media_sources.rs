@@ -15,7 +15,7 @@ use archivefs_core::metadata_aggregation::{
 use sparse::{base_metadata, provider_status};
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
     time::Instant,
 };
