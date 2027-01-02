@@ -1475,3 +1475,21 @@ fn get_a_catalogue_opens_the_page_for_the_games_system_only_when_it_is_known() {
     let unknown = fixture("Not a real system", "bin").game;
     assert!(!opens_catalogues_for(&route, &unknown));
 }
+
+#[test]
+fn a_disc_in_an_rvz_file_that_no_list_has_is_called_a_disc() {
+    use std::path::Path;
+    let none = || Guidance {
+        checked: Some("Checked on 2027-01-02 with 1 catalogue.".into()),
+        ..guidance("No catalogue match", "not listed", Action::AddCatalogue)
+    };
+    let disc = about_the_disc(none(), Path::new("/games/Disc.rvz"));
+    assert!(
+        disc.explanation
+            .contains("this disc is in none of the lists"),
+        "{}",
+        disc.explanation
+    );
+    assert_eq!(disc.reason, "No catalogue match");
+    assert_eq!(about_the_disc(none(), Path::new("/games/Game.sfc")), none());
+}

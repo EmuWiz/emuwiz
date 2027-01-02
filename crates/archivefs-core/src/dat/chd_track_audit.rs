@@ -61,27 +61,36 @@ static RECENT: Mutex<Vec<Read>> = Mutex::new(Vec::new());
 /// of a system's catalogues (28 for Dreamcast) read the whole file again to
 /// find the same thing: 15 GB for one 0.8 GB disc. Only the file as it is
 /// (identity, size, change times) is skipped; a changed file is read again.
-static UNREADABLE: Mutex<Vec<FileFingerprint>> = Mutex::new(Vec::new());
+static UNREADABLE: Mutex<Vec<(FileFingerprint, NoDisc)>> = Mutex::new(Vec::new());
 
-fn known_unreadable(path: &Path) -> bool {
-    let Some(now) = FileFingerprint::observe(path) else {
-        return false;
-    };
-    UNREADABLE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .contains(&now)
+/// Why a file gave no tracks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NoDisc {
+    /// What it holds cannot be decoded.
+    Unreadable,
+    /// A kind EmuWiz does not read; no fault of the file.
+    NotSupported,
 }
 
-fn note_unreadable(fingerprint: &FileFingerprint) {
+pub(crate) fn known_unreadable(path: &Path) -> Option<NoDisc> {
+    let now = FileFingerprint::observe(path)?;
+    let list = UNREADABLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    list.iter()
+        .find(|(seen, _)| *seen == now)
+        .map(|(_, why)| *why)
+}
+
+fn note_unreadable(fingerprint: &FileFingerprint, why: NoDisc) {
     let mut list = UNREADABLE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    list.retain(|seen| seen.path != fingerprint.path);
+    list.retain(|(seen, _)| seen.path != fingerprint.path);
     if list.len() == RECENT_READS {
         list.remove(0);
     }
-    list.push(fingerprint.clone());
+    list.push((fingerprint.clone(), why));
 }
 
 /// A read keeps only hashes (a few hundred bytes), so the list is long enough
@@ -203,6 +212,43 @@ enum Listing {
     Files,
 }
 
+/// Every track of the disc in `file`, and the disc as one image. An `.rvz`
+/// holds a GameCube disc, which is one track and the whole disc at once.
+fn disc_of(
+    path: &Path,
+    mut file: std::fs::File,
+    cancel: &AtomicBool,
+) -> Result<(Vec<ObservedTrack>, Option<String>), ChdRedumpError> {
+    use super::rvz_disc::{RvzRefusal, is_rvz, read_gamecube_disc};
+    if is_rvz(path) {
+        return match read_gamecube_disc(&mut file, cancel) {
+            Ok(disc) => {
+                let whole = disc.file_sha1s.first().cloned();
+                Ok((vec![disc], whole))
+            }
+            Err(RvzRefusal::Cancelled) => Err(ChdRedumpError::Cancelled),
+            Err(RvzRefusal::Storage(why)) => {
+                log::info!("the storage failed while an .rvz file was read: {why}");
+                Err(ChdRedumpError::Io(why))
+            }
+            Err(RvzRefusal::NotSupported(what)) => {
+                log::info!("a kind of .rvz file EmuWiz does not read: {what}");
+                Err(ChdRedumpError::SpecialistBackendRequired)
+            }
+            Err(RvzRefusal::NotRead(why)) => {
+                log::info!("an .rvz file was not read as a GameCube disc: {why}");
+                Err(ChdRedumpError::LogicalReader(why))
+            }
+        };
+    }
+    let report = verify_open_chd_with(file, &[], cancel, &mut |_| {})?;
+    let tracks = report.tracks.into_iter();
+    Ok((
+        tracks.filter_map(|track| track.observed).collect(),
+        report.whole_disc_sha1,
+    ))
+}
+
 fn audit_chd(
     path: &Path,
     trusted: &TrustedRoots,
@@ -248,7 +294,7 @@ fn audit_chd(
     if recent.is_none() {
         recent = kept_lookup(path).filter(|(hashes, _, _)| open_as(&hashes.fingerprint).is_some());
     }
-    if recent.is_none() && known_unreadable(path) {
+    if recent.is_none() && known_unreadable(path).is_some() {
         return unread(AuditVerdict::NoUsableEvidence);
     }
     // Only one heavy read per drive at a time. A reader that waited re-checks
@@ -279,7 +325,7 @@ fn audit_chd(
                 return unread(AuditVerdict::NoUsableEvidence);
             };
             let advised = file.try_clone().ok();
-            let decoded = verify_open_chd_with(file, &[], cancel, &mut |_| {});
+            let decoded = disc_of(path, file, cancel);
             if let Some(advised) = &advised {
                 crate::identity_source::hashing::drop_cached_pages(
                     advised,
@@ -287,17 +333,17 @@ fn audit_chd(
                 );
             }
             let (observed, whole_disc) = match decoded {
-                Ok(report) => (
-                    report
-                        .tracks
-                        .into_iter()
-                        .filter_map(|track| track.observed)
-                        .collect::<Vec<_>>(),
-                    report.whole_disc_sha1,
-                ),
+                Ok(disc) => disc,
                 Err(ChdRedumpError::Cancelled) => return Err(Cancelled),
-                Err(_) => {
-                    note_unreadable(&container.fingerprint);
+                // The storage failed: nothing is known about the disc, and
+                // the next check reads it again.
+                Err(ChdRedumpError::Io(_)) => return unread(AuditVerdict::NoUsableEvidence),
+                Err(error) => {
+                    let why = match error {
+                        ChdRedumpError::SpecialistBackendRequired => NoDisc::NotSupported,
+                        _ => NoDisc::Unreadable,
+                    };
+                    note_unreadable(&container.fingerprint, why);
                     return unread(AuditVerdict::NoUsableEvidence);
                 }
             };
