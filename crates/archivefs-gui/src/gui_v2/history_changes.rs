@@ -100,7 +100,8 @@ fn of(transaction: &RenameTransaction) -> Vec<Change> {
                 EntryState::ApplyFailed => " (failed)",
                 _ => " (not changed)",
             };
-            let line = format!("{} \u{2192} {new}{ended}", entry.original_basename);
+            // No arrow: the font has none and would show an empty box.
+            let line = format!("{} > {new}{ended}", entry.original_basename);
             Change {
                 sought: line.to_lowercase(),
                 line,
@@ -169,6 +170,8 @@ pub(super) fn show(ui: &mut egui::Ui, names: &Names, transaction: &RenameTransac
             egui::ScrollArea::vertical()
                 .id_salt("names")
                 .max_height(LIST_HEIGHT)
+                // Inside the page's own scroll area it would show two rows.
+                .min_scrolled_height(LIST_HEIGHT)
                 .auto_shrink([false, true])
                 .show_rows(ui, height, shown.len(), |ui, rows| {
                     for change in &shown[rows] {
