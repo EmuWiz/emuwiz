@@ -823,6 +823,7 @@ impl App {
                             self.dat_page_for_a_game(ui);
                             self.show_workflow_status(ui, StatusPart::Top);
                             ui.add_space(8.0);
+                            self.dat_page_part(ui, DatPagePart::Systems);
                             self.dat_page_part(ui, DatPagePart::Front);
                             self.show_workflow_status(ui, StatusPart::Offers);
                             self.dat_page_part(ui, DatPagePart::List);
@@ -1200,6 +1201,8 @@ impl App {
                     {
                         self.simple.all_tools = false;
                     }
+                    self.auto_identify
+                        .gaming_mode_control(ui, std::time::Instant::now());
                     // Keep the popup inside the window; the list scrolls when it cannot fit.
                     let popup_height = (ui.ctx().content_rect().height() - 90.0).max(120.0);
                     ui.menu_button("Jump to…", |ui| {
@@ -1318,6 +1321,8 @@ impl App {
                                 self.open_all_tools();
                             }
                         }
+                        self.auto_identify
+                            .gaming_mode_control(ui, std::time::Instant::now());
                     });
                 });
             });

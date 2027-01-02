@@ -209,13 +209,21 @@ pub fn newer_saves_than(backup: &EmulatorBackup) -> Result<usize, EmulatorBackup
 }
 
 /// "Put back the saves from before": its own press, after
-/// [`newer_saves_than`] was shown.
+/// [`newer_saves_than`] was shown. `newer_files_said` is the number the card
+/// showed; the restore is refused, with nothing changed, when it is no
+/// longer true.
 pub fn put_back_saves(
     backup: &EmulatorBackup,
     storage_root: &Path,
     emulator_use: EmulatorUseStatus,
+    newer_files_said: usize,
 ) -> Result<EmulatorRestore, EmulatorBackupError> {
-    restore_emulator_backup(backup, storage_root, emulator_use, RestoreScope::SavesOnly)
+    restore_emulator_backup(
+        backup,
+        storage_root,
+        emulator_use,
+        RestoreScope::SavesOnly { newer_files_said },
+    )
 }
 
 /// How a refusal ends: the way out only when it is true.

@@ -76,7 +76,7 @@ use super::model::IdentityProvider;
 use super::net_policy::EndpointRefusal;
 use super::romm::client::{REQUEST_TIMEOUT, RommRequestError, RommTransport};
 use super::romm::config::ValidatedRommSource;
-use super::romm::media_mapping::resolve_romm_media_reference;
+use super::romm::media_mapping::{ValidatedRommMediaMapping, resolve_romm_media_reference};
 
 /// The box a thumbnail must fit inside. Matches the GUI's cover aspect closely
 /// enough that nothing is stretched: an image is scaled to fit, never to fill.
@@ -791,6 +791,32 @@ impl ArtworkCache {
         Err(last_error.unwrap_or(ArtworkRefusal::NoArtwork))
     }
 
+    /// The picture from the mapped media folder alone: no server, token or
+    /// request is involved, so it works while RomM is off or unreachable. The
+    /// large reference is tried first, then the small one. `Ok(None)` means the
+    /// folder holds neither and the caller goes on to [`Self::fetch`].
+    pub fn fetch_mapped(
+        &self,
+        mapping: &ValidatedRommMediaMapping,
+        server_id: &str,
+        request: &ArtworkRequest<'_>,
+        now_unix_seconds: i64,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Option<CachedThumbnail>, ArtworkRefusal> {
+        for candidate in [*request, request.without_large()] {
+            if let Some(found) = self.fetch_local_media(
+                Some(mapping),
+                server_id,
+                &candidate,
+                now_unix_seconds,
+                cancel,
+            )? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
     fn fetch_one<T: RommTransport>(
         &self,
         source: &ValidatedRommSource,
@@ -809,9 +835,13 @@ impl ArtworkCache {
         // it does not decode - falls through to the existing approved-origin
         // fetch below, so local media is only ever an optimisation, never a new
         // failure mode.
-        if let Some(thumbnail) =
-            self.fetch_local_media(source, &server_id, request, now_unix_seconds, cancel)?
-        {
+        if let Some(thumbnail) = self.fetch_local_media(
+            source.media_mapping(),
+            &server_id,
+            request,
+            now_unix_seconds,
+            cancel,
+        )? {
             return Ok(thumbnail);
         }
 
@@ -903,13 +933,13 @@ impl ArtworkCache {
     /// raises identically.
     fn fetch_local_media(
         &self,
-        source: &ValidatedRommSource,
+        mapping: Option<&ValidatedRommMediaMapping>,
         server_id: &str,
         request: &ArtworkRequest<'_>,
         now_unix_seconds: i64,
         cancel: Option<&AtomicBool>,
     ) -> Result<Option<CachedThumbnail>, ArtworkRefusal> {
-        let Some(mapping) = source.media_mapping() else {
+        let Some(mapping) = mapping else {
             return Ok(None);
         };
         // `fetch` already tries the large reference and then the small one in

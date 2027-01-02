@@ -160,6 +160,7 @@ pub(crate) mod canonical_preview;
 pub(crate) mod simple;
 mod update_all;
 mod update_health;
+mod your_systems;
 use save_result::{DatSaveOperation, DatSaveOutcome, DatSaveResult};
 
 #[path = "dat_sources_page/authority_projection.rs"]
@@ -1003,6 +1004,12 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) update_all_running: bool,
     pub(crate) catalogue_coverage: Vec<update_all::CoverageRow>,
     pub(crate) coverage_loading: bool,
+    /// The shared count by system, as the identification line holds it.
+    pub(crate) system_parts: Option<
+        std::sync::Arc<
+            std::collections::BTreeMap<String, archivefs_core::dat::collection_counts::Buckets>,
+        >,
+    >,
     pub(crate) coverage_unreadable: bool,
     pub(crate) pack_notice: Option<String>,
     pub(crate) unfinished_imports:
@@ -3907,6 +3914,11 @@ pub(crate) struct DatSourcesPageState {
     platform_assignment: Option<Result<String, String>>,
     /// The systems last set for many catalogues at once, with their Undo.
     suggested: suggested::Suggested,
+    system_parts: Option<
+        std::sync::Arc<
+            std::collections::BTreeMap<String, archivefs_core::dat::collection_counts::Buckets>,
+        >,
+    >,
     /// Results of catalogues taken back, being marked for another check.
     marking_stale: Vec<MarkingStale>,
     /// Whether EmuWiz was told not to set a system by itself, for each
@@ -4309,6 +4321,7 @@ impl DatSourcesPageState {
             platform_assignment: None,
             declined_before_choice: BTreeMap::new(),
             suggested,
+            system_parts: None,
             marking_stale: Vec::new(),
             save_results: BTreeMap::new(),
             validated_awaiting_audit: Default::default(),
@@ -8990,6 +9003,7 @@ impl DatSourcesPageState {
             update_all_running: self.update_all.job.is_some(),
             catalogue_coverage: self.update_all.coverage.clone(),
             coverage_loading: self.coverage_loading(),
+            system_parts: self.system_parts.clone(),
             coverage_unreadable: self.update_all.coverage_unreadable,
             pack_notice: self.update_all.pack_notice.clone(),
             unfinished_imports: self.unfinished_imports(),
@@ -10822,6 +10836,8 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 /// something whose difference from disk defines the unsaved-change state.
 #[derive(Default)]
 pub(crate) struct DatSourcesPageUi {
+    pub(crate) system_search: String,
+    pub(crate) system_filter: your_systems::Filter,
     /// `None`: the Advanced catalogue section starts closed (open in tests).
     pub(crate) advanced_open: Option<bool>,
     /// "Details" on the one-line outcome of the last folder check asked for
@@ -11174,6 +11190,7 @@ pub(crate) fn show_dat_sources_page(
     view: &DatSourcesPageView,
     ui_state: &mut DatSourcesPageUi,
 ) -> Option<DatSourcesPageAction> {
+    your_systems::show(ui, view, ui_state);
     let front = front::show(ui, view, ui_state);
     let front = front.or(front::show_list(ui, view, ui_state));
     front.or(show_dat_details(ui, view, ui_state))
@@ -18233,6 +18250,10 @@ impl ArchiveFsApp {
             let ui_state = &mut self.sources_ui.dat_sources_ui;
             match part {
                 front::DatPagePart::All => show_dat_sources_page(ui, &view, ui_state),
+                front::DatPagePart::Systems => {
+                    your_systems::show(ui, &view, ui_state);
+                    None
+                }
                 front::DatPagePart::Front => front::show(ui, &view, ui_state),
                 front::DatPagePart::List => front::show_list(ui, &view, ui_state),
                 front::DatPagePart::System => front::show_system(ui, &view, ui_state),

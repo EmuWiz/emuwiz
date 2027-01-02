@@ -41,6 +41,29 @@ impl Goal {
         Self::Collision,
     ];
 
+    /// A short stable name for records and requests (`lives`, `moon_jump`, ...).
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Lives => "lives",
+            Self::Health => "health",
+            Self::Invincibility => "invincibility",
+            Self::Ammo => "ammo",
+            Self::Speed => "speed",
+            Self::Gravity => "gravity",
+            Self::MoonJump => "moon_jump",
+            Self::Flight => "flight",
+            Self::FreeCamera => "free_camera",
+            Self::LevelSelect => "level_select",
+            Self::CharacterModifiers => "character_modifiers",
+            Self::Collision => "collision",
+        }
+    }
+
+    /// The goal with this id, if there is one.
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|g| g.id() == id)
+    }
+
     /// The card title.
     pub fn title(self) -> &'static str {
         match self {
