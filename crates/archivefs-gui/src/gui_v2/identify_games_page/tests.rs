@@ -748,3 +748,47 @@ fn the_cards_and_mr_wizzy_give_the_same_figures_in_the_same_words() {
     assert_eq!(only.opens, None);
     assert!(!only.words.contains("first check"), "{}", only.words);
 }
+
+#[test]
+fn games_known_by_title_are_said_beside_the_result_and_never_as_verified() {
+    let mut tally = Tally {
+        games: 10,
+        identified: 4,
+        not_listed: 6,
+        counted: true,
+        ..Default::default()
+    };
+    let without = plain_result(&tally);
+    tally.title_known = 5;
+    let with = plain_result(&tally);
+    assert!(with.starts_with(&without), "{with}");
+    assert!(with.contains("4 games content-verified"), "{with}");
+    assert!(
+        with.ends_with("Of those not verified, 5 are known by title only."),
+        "{with}"
+    );
+    tally.counted = false;
+    assert!(!plain_result(&tally).contains("by title"));
+}
+
+/// A game is in one part only: what the count has as verified or as
+/// recognised by ScummVM itself (neither is in its list of open games), and a
+/// file that has gone, is not counted as known by title.
+#[test]
+fn only_a_game_still_open_in_the_count_is_known_by_title() {
+    let check = |why| GameCheck { why };
+    let counts = CollectionCounts {
+        by_game: [
+            (1, check(CheckWhy::NoMatch)),
+            (2, check(CheckWhy::Ready)),
+            (3, check(CheckWhy::FileMoved)),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let open = |id| still_open(Some(&counts), id);
+    assert!(open(1) && open(2));
+    assert!(!open(3), "gone from its place");
+    assert!(!open(4), "verified, or recognised by ScummVM itself");
+    assert!(still_open(None, 4), "before the count");
+}

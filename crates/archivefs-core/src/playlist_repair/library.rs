@@ -23,26 +23,60 @@ fn crc_in(facts: &[u8]) -> Option<String> {
         .then(|| format!("{:0>8}", crc.to_ascii_uppercase()))
 }
 
-/// Reads the evidence. `journal_dir` is the rename journals' folder.
-pub fn evidence(database: &Path, journal_dir: &Path) -> Result<Evidence, String> {
-    let mut evidence = Evidence::default();
-    // A source with two different destinations is not followed.
-    let mut seen: BTreeMap<PathBuf, Option<PathBuf>> = BTreeMap::new();
-    for (from, to) in crate::catalogue_supersession::applied_renames_from_journals(journal_dir) {
-        match seen.get(&from) {
-            None => {
-                seen.insert(from, Some(to));
-            }
-            Some(Some(known)) if *known == to => {}
-            Some(_) => {
-                seen.insert(from, None);
+/// Where the file that left each path is after every recorded move, played in
+/// the order they were made (`moves`, earliest first). Joined without their
+/// order, B to C followed by A to B would send A's file to C, which is another
+/// game. Not in the answer: a path that different files left and that are in
+/// different places now, and a file whose place another one took since.
+#[must_use]
+pub fn where_files_went(moves: &[(PathBuf, PathBuf)]) -> BTreeMap<PathBuf, PathBuf> {
+    // Each departure: the path left, and where that file is now.
+    let mut left: Vec<(&PathBuf, Option<&PathBuf>)> = Vec::new();
+    // The departures whose file is at a path now.
+    let mut at: BTreeMap<&PathBuf, Vec<usize>> = BTreeMap::new();
+    for (from, to) in moves {
+        let mut file = at.remove(from).unwrap_or_default();
+        file.push(left.len());
+        left.push((from, None));
+        if let Some(before) = at.remove(to) {
+            // The same game renamed the same way once more stays known.
+            if before
+                .iter()
+                .any(|old| file.iter().any(|new| left[*old].0 == left[*new].0))
+            {
+                file.extend(before);
+            } else {
+                for gone in before {
+                    left[gone].1 = None;
+                }
             }
         }
+        for departure in &file {
+            left[*departure].1 = Some(to);
+        }
+        at.insert(to, file);
     }
-    evidence.renamed = seen
+    let mut found: BTreeMap<&PathBuf, Option<&PathBuf>> = BTreeMap::new();
+    for (from, now) in left {
+        found
+            .entry(from)
+            .and_modify(|known| *known = known.filter(|known| Some(*known) == now))
+            .or_insert(now);
+    }
+    found
         .into_iter()
-        .filter_map(|(from, to)| Some((from, to?)))
-        .collect();
+        .filter_map(|(from, now)| Some((from.clone(), now?.clone())))
+        .filter(|(from, now)| from != now)
+        .collect()
+}
+
+/// Reads the evidence. `journal_dir` is the rename journals' folder.
+pub fn evidence(database: &Path, journal_dir: &Path) -> Result<Evidence, String> {
+    let moves = crate::catalogue_supersession::applied_renames_in_order(journal_dir);
+    let mut evidence = Evidence {
+        renamed: where_files_went(&moves),
+        ..Evidence::default()
+    };
 
     let connection = open_read_only_connection(database).map_err(|error| error.to_string())?;
     let mut ids: BTreeMap<i64, PathBuf> = BTreeMap::new();
@@ -90,4 +124,47 @@ pub fn evidence(database: &Path, journal_dir: &Path) -> Result<Evidence, String>
         }
     }
     Ok(evidence)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn went(moves: &[(&str, &str)]) -> Vec<(String, String)> {
+        let moves: Vec<(PathBuf, PathBuf)> = moves
+            .iter()
+            .map(|(from, to)| (PathBuf::from(from), PathBuf::from(to)))
+            .collect();
+        where_files_went(&moves)
+            .into_iter()
+            .map(|(from, to)| (from.display().to_string(), to.display().to_string()))
+            .collect()
+    }
+
+    fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
+        list.iter()
+            .map(|(from, to)| ((*from).to_string(), (*to).to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn renames_are_played_in_the_order_they_were_made() {
+        // The game at /b went to /c first; another one took the name /b later.
+        assert_eq!(
+            went(&[("/b", "/c"), ("/a", "/b")]),
+            pairs(&[("/a", "/b"), ("/b", "/c")])
+        );
+        // The other way round it is one game renamed twice.
+        assert_eq!(
+            went(&[("/a", "/b"), ("/b", "/c")]),
+            pairs(&[("/a", "/c"), ("/b", "/c")])
+        );
+        // Two games left /a and are in two places: neither is chosen.
+        assert_eq!(went(&[("/a", "/b"), ("/a", "/c")]), pairs(&[]));
+        // The same rename made again is still that game; there and back is home.
+        assert_eq!(went(&[("/a", "/b"), ("/a", "/b")]), pairs(&[("/a", "/b")]));
+        assert_eq!(went(&[("/a", "/b"), ("/b", "/a")]), pairs(&[("/b", "/a")]));
+        // Another game took the place since: where the first is, is not known.
+        assert_eq!(went(&[("/a", "/c"), ("/b", "/c")]), pairs(&[("/b", "/c")]));
+    }
 }

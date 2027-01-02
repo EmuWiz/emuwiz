@@ -121,6 +121,12 @@ pub fn applied_renames_from_journals(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
         .collect()
 }
 
+/// [`applied_renames_from_journals`] in the order the moves were made: where a
+/// file is after several of them depends on it.
+pub(crate) fn applied_renames_in_order(dir: &Path) -> Vec<(PathBuf, PathBuf)> {
+    crate::dat::rename_apply::applied_moves::applied_moves_in_order(&journal_folders(dir))
+}
+
 /// Until the answer is dropped, this thread reads each folder of rename
 /// journals once and answers from that: for one look or one clean-up, which
 /// asks for the history many times. Every change to a record is still checked

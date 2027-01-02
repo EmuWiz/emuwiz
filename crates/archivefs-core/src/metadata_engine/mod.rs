@@ -73,6 +73,23 @@ pub struct EngineLock {
     _file: std::fs::File,
 }
 
+static JOBS_WANTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// See [`EngineLock::wait_for_job`].
+#[must_use]
+pub struct JobWanted(());
+
+impl Drop for JobWanted {
+    fn drop(&mut self) {
+        JOBS_WANTED.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Bytes free where the engine keeps its pictures.
+pub fn room_left(engine_root: &std::path::Path) -> Result<u64, String> {
+    crate::recovery::prepared_media::available_bytes(engine_root)
+}
+
 /// File name of the lock one long job (a scrape or a download run) holds.
 pub const JOB_LOCK_FILE_NAME: &str = "job.lock";
 
@@ -109,6 +126,24 @@ impl EngineLock {
                 "could not lock the metadata engine folder: {error}"
             )),
         }
+    }
+
+    /// For work somebody is waiting for: asks the background work in this
+    /// program to step aside, and waits up to `patience` until no run works in
+    /// the folder. Keep the answer until the run is over.
+    pub fn wait_for_job(engine_root: &std::path::Path, patience: std::time::Duration) -> JobWanted {
+        JOBS_WANTED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let wanted = JobWanted(());
+        let asked = std::time::Instant::now();
+        while asked.elapsed() < patience && Self::try_job(engine_root).is_err() {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        wanted
+    }
+
+    /// Whether somebody is waiting for, or doing, a run others step aside for.
+    pub fn job_is_wanted() -> bool {
+        JOBS_WANTED.load(std::sync::atomic::Ordering::Acquire) > 0
     }
 
     /// A short lock around one read-change-write. Waits for its turn.

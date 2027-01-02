@@ -53,14 +53,16 @@ fn kind_of<'a>(preview: &'a Preview, old: &str) -> &'a Kind {
 
 #[test]
 fn a_journal_says_where_a_renamed_file_went() {
-    let mut evidence = Evidence::default();
-    evidence
-        .renamed
-        .insert("/old/gb/A.gb".into(), "/new/gb/A (World).gb".into());
-    evidence.renamed.insert(
-        "/new/gb/A (World).gb".into(),
-        "/new/gb/A (World) (Rev 1).gb".into(),
-    );
+    let evidence = Evidence {
+        renamed: library::where_files_went(&[
+            ("/old/gb/A.gb".into(), "/new/gb/A (World).gb".into()),
+            (
+                "/new/gb/A (World).gb".into(),
+                "/new/gb/A (World) (Rev 1).gb".into(),
+            ),
+        ]),
+        ..Evidence::default()
+    };
     let lists = [list("gb.lpl", vec![entry("/old/gb/A.gb", None)])];
     let got = run(&lists, &evidence, &[("/new/gb/A (World) (Rev 1).gb", 10)]);
     assert_eq!(
@@ -219,6 +221,35 @@ fn two_entries_that_would_name_one_file_are_both_left() {
 }
 
 #[test]
+fn a_dead_entry_is_left_when_a_working_one_of_the_list_names_the_game() {
+    let mut evidence = Evidence::default();
+    evidence
+        .renamed
+        .insert("/old/gb/One.gb".into(), "/new/One.gb".into());
+    let there = [("/new/One.gb", 1)];
+    let dead = entry("/old/gb/One.gb", None);
+    let working = entry("/new/One.gb", None);
+    for entries in [
+        vec![dead.clone(), working.clone()],
+        vec![working.clone(), dead.clone()],
+    ] {
+        let got = run(&[list("gb.lpl", entries)], &evidence, &there);
+        assert_eq!(
+            kind_of(&got, "/old/gb/One.gb"),
+            &Kind::Left(Left::SameFileAsAnotherEntry("/new/One.gb".into()))
+        );
+        assert!(got.ticked_moves_for(Path::new("gb.lpl")).is_empty());
+    }
+    // A working entry in another list does not hold this one back.
+    let got = run(
+        &[list("gb.lpl", vec![dead]), list("other.lpl", vec![working])],
+        &evidence,
+        &there,
+    );
+    assert_eq!(got.ticked_moves_for(Path::new("gb.lpl")).len(), 1);
+}
+
+#[test]
 fn an_entry_whose_file_is_there_is_not_touched() {
     let lists = [list("x.lpl", vec![entry("/here/Game.zip", None)])];
     let got = run(&lists, &Evidence::default(), &[("/here/Game.zip", 1)]);
@@ -317,7 +348,7 @@ mod apply_tests {
     use super::super::apply::{self, ListPlan, State};
     use super::super::sha256_hex;
     use std::collections::BTreeMap;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     const LIST: &str = "{\n  \"version\": \"1.5\",\n  \"default_core_path\": \"\",\n  \"items\": [\n    {\n      \"path\": \"/old/gb/A.gb\",\n      \"label\": \"A\",\n      \"core_path\": \"DETECT\",\n      \"crc32\": \"12345678|crc\",\n      \"db_name\": \"gb.lpl\",\n      \"unknown_field\": 7\n    },\n    {\n      \"path\": \"/old/gb/B.gb\",\n      \"label\": \"B\",\n      \"core_path\": \"DETECT\",\n      \"crc32\": \"DETECT\",\n      \"db_name\": \"gb.lpl\"\n    }\n  ]\n}\n";
 
@@ -357,7 +388,7 @@ mod apply_tests {
             std::slice::from_ref(&s.plan),
             false,
             100,
-            None,
+            &|_| None,
         )
         .unwrap();
         assert_eq!((done.written.len(), done.entries), (1, 1));
@@ -392,7 +423,7 @@ mod apply_tests {
             std::slice::from_ref(&s.plan),
             true,
             100,
-            None,
+            &|_| None,
         )
         .unwrap_err();
         assert_eq!(error, apply::RUNNING);
@@ -415,7 +446,7 @@ mod apply_tests {
             std::slice::from_ref(&s.plan),
             false,
             100,
-            None,
+            &|_| None,
         )
         .unwrap();
         assert!(done.written.is_empty());
@@ -433,7 +464,7 @@ mod apply_tests {
             std::slice::from_ref(&s.plan),
             false,
             100,
-            None,
+            &|_| None,
         )
         .unwrap();
         // RetroArch adds an entry and edits a label after the repair.
@@ -495,7 +526,7 @@ mod apply_tests {
             std::slice::from_ref(&s.plan),
             false,
             100,
-            None,
+            &|_| None,
         )
         .unwrap();
         let record = std::fs::read(s.folder.join("pr-1.playlist-repair")).unwrap();
@@ -505,7 +536,7 @@ mod apply_tests {
             std::slice::from_ref(&s.plan),
             false,
             101,
-            None,
+            &|_| None,
         );
         assert!(again.is_err());
         assert_eq!(
@@ -534,7 +565,7 @@ mod apply_tests {
             std::slice::from_ref(&plan),
             false,
             100,
-            Some(&logs),
+            &|_| Some(logs.clone()),
         )
         .unwrap();
         assert_eq!(done.logs_moved, 1);
@@ -556,6 +587,136 @@ mod apply_tests {
         assert!(!core.join("A (World).lrtl").exists());
     }
 
+    /// Two installs, each with a list of its own (`A` in one, `B` in the
+    /// other) and logs beside it; both hold a log named `A`.
+    fn two_installs(dir: &Path) -> (PathBuf, Vec<ListPlan>) {
+        let folder = dir.join("records");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut plans = Vec::new();
+        for (install, game) in [("flatpak", "B"), ("native", "A")] {
+            let lists = dir.join(install).join("playlists");
+            let core = lists.join("logs/Gambatte");
+            std::fs::create_dir_all(&core).unwrap();
+            for log in ["A", game] {
+                std::fs::write(core.join(format!("{log}.lrtl")), install).unwrap();
+            }
+            let list = lists.join("gb.lpl");
+            std::fs::write(&list, LIST).unwrap();
+            plans.push(ListPlan {
+                playlist: list,
+                before_sha256: sha256_hex(LIST.as_bytes()),
+                moves: BTreeMap::from([(
+                    format!("/old/gb/{game}.gb").into(),
+                    format!("/new/gb/{game} (World).gb").into(),
+                )]),
+            });
+        }
+        (folder, plans)
+    }
+
+    #[test]
+    fn each_list_takes_the_logs_of_its_own_install() {
+        let dir = tempfile::tempdir().unwrap();
+        let (folder, plans) = two_installs(dir.path());
+        let done = apply::apply(
+            &folder,
+            "pr-1",
+            &plans,
+            false,
+            100,
+            &super::super::logs::beside,
+        )
+        .unwrap();
+        assert_eq!(done.logs_moved, 2, "{:?}", done.logs_left);
+        let there = |path: &str| dir.path().join(path).exists();
+        assert!(there("native/playlists/logs/Gambatte/A (World).lrtl"));
+        assert!(there("flatpak/playlists/logs/Gambatte/B (World).lrtl"));
+        // The other install's log of that name is not this list's.
+        assert!(there("flatpak/playlists/logs/Gambatte/A.lrtl"));
+    }
+
+    #[test]
+    fn undo_leaves_the_logs_of_a_list_that_stayed_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let (folder, plans) = two_installs(dir.path());
+        apply::apply(
+            &folder,
+            "pr-1",
+            &plans,
+            false,
+            100,
+            &super::super::logs::beside,
+        )
+        .unwrap();
+        // The native list cannot go back: its copy is not what it was.
+        let record = apply::load(&folder, "pr-1").unwrap();
+        let native = record
+            .lists
+            .iter()
+            .find(|list| list.playlist == plans[1].playlist)
+            .unwrap();
+        std::fs::write(&native.backup, "damaged").unwrap();
+        let undone = apply::undo(&folder, "pr-1", false, 200).unwrap();
+        assert_eq!(undone.restored, vec![plans[0].playlist.clone()]);
+        assert_eq!((undone.logs_back, undone.left.len()), (1, 1));
+        let logs = |install: &str| dir.path().join(install).join("playlists/logs/Gambatte");
+        assert!(logs("flatpak").join("B.lrtl").exists());
+        assert!(logs("native").join("A (World).lrtl").exists());
+        // Once its copy is right again, a second Undo takes both back.
+        std::fs::write(&native.backup, LIST).unwrap();
+        let undone = apply::undo(&folder, "pr-1", false, 300).unwrap();
+        assert_eq!(undone.restored, vec![plans[1].playlist.clone()]);
+        assert_eq!(undone.logs_back, 1);
+        assert!(logs("native").join("A.lrtl").exists());
+        assert!(apply::load(&folder, "pr-1").unwrap().logs.is_empty());
+    }
+
+    #[test]
+    fn a_repair_stopped_in_the_middle_says_so_and_can_be_taken_back() {
+        let s = setup();
+        let second = s.list.with_file_name("gb2.lpl");
+        std::fs::write(&second, LIST).unwrap();
+        let mut plans = vec![s.plan.clone(), s.plan.clone()];
+        plans[1].playlist = second.clone();
+        // The record cannot be written any more once the first list is done:
+        // a file lies where its folder was for the second list's steps.
+        let aside = s.folder.with_file_name("aside");
+        let asked = std::cell::Cell::new(0);
+        let done = apply::apply_watching(
+            &s.folder,
+            "pr-1",
+            &plans,
+            false,
+            &|| {
+                asked.set(asked.get() + 1);
+                if asked.get() == 2 {
+                    std::fs::rename(&s.folder, &aside).unwrap();
+                    std::fs::write(&s.folder, "in the way").unwrap();
+                }
+                false
+            },
+            100,
+            &|_| None,
+        )
+        .expect("a list was written, so this is no refusal");
+        assert!(done.stopped.is_some());
+        assert_eq!(done.written, vec![s.list.clone()]);
+        assert_eq!(std::fs::read_to_string(&second).unwrap(), LIST);
+        std::fs::remove_file(&s.folder).unwrap();
+        std::fs::rename(&aside, &s.folder).unwrap();
+        let record = apply::load(&s.folder, "pr-1").unwrap();
+        assert_eq!(
+            (record.lists[0].state, record.lists[1].state),
+            (State::Written, State::Started)
+        );
+        let undone = apply::undo(&s.folder, "pr-1", false, 200).unwrap();
+        assert_eq!(undone.restored, vec![s.list.clone()]);
+        assert_eq!(std::fs::read_to_string(&s.list).unwrap(), LIST);
+        // The one never reached is not counted as repaired and taken back.
+        let record = apply::load(&s.folder, "pr-1").unwrap();
+        assert_eq!(record.lists[1].state, State::Skipped);
+    }
+
     #[test]
     fn a_log_already_under_the_new_name_is_kept_and_reported() {
         let s = setup();
@@ -572,7 +733,7 @@ mod apply_tests {
             std::slice::from_ref(&plan),
             false,
             100,
-            Some(&logs),
+            &|_| Some(logs.clone()),
         )
         .unwrap();
         assert_eq!((done.logs_moved, done.logs_left.len()), (0, 1));
@@ -596,7 +757,10 @@ mod apply_tests {
                 PathBuf::from("/new/gb/New.gb"),
             )]));
         }
-        let per_list: Vec<&BTreeMap<PathBuf, PathBuf>> = lists.iter().collect();
+        let per_list: Vec<(&Path, &BTreeMap<PathBuf, PathBuf>)> = lists
+            .iter()
+            .map(|moves| (Path::new("/p/gb.lpl"), moves))
+            .collect();
         let plan = super::super::logs::plan(dir.path(), &per_list);
         assert!(plan.moves.is_empty(), "{:?}", plan.moves);
         assert_eq!(plan.left.len(), 3, "{:?}", plan.left);
@@ -612,7 +776,7 @@ mod apply_tests {
             false,
             &|| true,
             100,
-            None,
+            &|_| None,
         )
         .unwrap();
         assert!(done.written.is_empty());

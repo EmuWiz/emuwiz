@@ -155,6 +155,81 @@ pub fn discover_whdload_slaves(
     limits: &PartitionTraversalLimits,
     cancel: Option<&AtomicBool>,
 ) -> Result<HdfSlaveDiscovery, FilesystemError> {
+    let mut candidates = Vec::new();
+    let walked = walk_slave_files(
+        disk,
+        partition,
+        limits,
+        cancel,
+        &mut |path, component, bytes| {
+            if let Ok(parsed) = parse_whdload_slave(&bytes) {
+                candidates.push(DiscoveredSlave {
+                    in_image_path: path,
+                    artifact: embedded_artifact(disk.path.clone(), component, bytes, parsed),
+                });
+            }
+        },
+    )?;
+    Ok(HdfSlaveDiscovery {
+        disk: disk.clone(),
+        partition: partition.clone(),
+        filesystem: walked.filesystem,
+        candidates,
+        warnings: walked.warnings,
+    })
+}
+
+/// The `.slave` files of one partition as they are, unchecked.
+pub(crate) struct SlaveFiles {
+    pub(crate) volume_label: Option<String>,
+    pub(crate) slaves: Vec<Vec<u8>>,
+    /// Why part of what `limits` covers was not looked through, if it was
+    /// not: a folder or file that could not be read, or a limit reached.
+    pub(crate) not_looked_through: Option<String>,
+}
+
+/// The `.slave` files of one partition for a reader of its own, with the
+/// same walk and limits as [`discover_whdload_slaves`]. A failed read of the
+/// image file is an error, never a shorter answer.
+pub(crate) fn read_slave_files(
+    disk: &AmigaDisk,
+    partition: &Partition,
+    limits: &PartitionTraversalLimits,
+    cancel: Option<&AtomicBool>,
+) -> Result<SlaveFiles, FilesystemError> {
+    let mut slaves = Vec::new();
+    let walked = walk_slave_files(disk, partition, limits, cancel, &mut |_, _, bytes| {
+        slaves.push(bytes);
+    })?;
+    if let Some(error) = walked.io_failure {
+        return Err(FilesystemError::Io(error));
+    }
+    Ok(SlaveFiles {
+        volume_label: walked.filesystem.volume_label,
+        slaves,
+        not_looked_through: walked.not_looked_through,
+    })
+}
+
+/// What one walk over a partition found out besides the slaves.
+struct Walked {
+    filesystem: AmigaFilesystem,
+    warnings: Vec<String>,
+    /// The first warning that means a slave may have been missed. A folder
+    /// below the depth limit and a node seen before are not among them.
+    not_looked_through: Option<String>,
+    io_failure: Option<String>,
+}
+
+/// Walks one partition and hands every `.slave` file within `limits` to
+/// `visit`: its path in the image, its name and its bytes.
+fn walk_slave_files(
+    disk: &AmigaDisk,
+    partition: &Partition,
+    limits: &PartitionTraversalLimits,
+    cancel: Option<&AtomicBool>,
+    visit: &mut dyn FnMut(String, String, Vec<u8>),
+) -> Result<Walked, FilesystemError> {
     check_cancel(cancel)?;
     let device = open_partition(disk, partition, limits.max_block_reads)?;
     let filesystem = reader_metadata(&device, partition)?;
@@ -163,7 +238,8 @@ pub fn discover_whdload_slaves(
     let reader = AffsReader::with_size(&device, sector_count)
         .map_err(|error| FilesystemError::InvalidFilesystem(format!("{error:?}")))?;
     let mut warnings = Vec::new();
-    let mut candidates = Vec::new();
+    // Positions in `warnings` after which nothing within the limits was missed.
+    let mut harmless = BTreeSet::new();
     let mut visited = BTreeSet::new();
     let mut directories = VecDeque::from([(reader.root_block(), String::new(), 0_usize)]);
     visited.insert(reader.root_block());
@@ -203,6 +279,7 @@ pub fn discover_whdload_slaves(
                 }
             };
             if visited.contains(&entry.block) {
+                harmless.insert(warnings.len());
                 warnings.push(format!(
                     "revisited filesystem node {}; skipped to prevent a cycle",
                     entry.block
@@ -223,6 +300,7 @@ pub fn discover_whdload_slaves(
             let path = join_image_path(&parent_path, &component);
             if entry.is_dir() {
                 if depth >= limits.max_directory_depth {
+                    harmless.insert(warnings.len());
                     warnings.push(format!(
                         "directory depth limit {} reached at {path}; skipped",
                         limits.max_directory_depth
@@ -287,14 +365,7 @@ pub fn discover_whdload_slaves(
                     continue;
                 }
             }
-            let parsed = match parse_whdload_slave(&bytes) {
-                Ok(parsed) => parsed,
-                Err(_) => continue,
-            };
-            candidates.push(DiscoveredSlave {
-                in_image_path: path,
-                artifact: embedded_artifact(disk.path.clone(), component, bytes, parsed),
-            });
+            visit(path, component, bytes);
         }
         if stop {
             break;
@@ -306,12 +377,17 @@ pub fn discover_whdload_slaves(
             limits.max_block_reads
         ));
     }
-    Ok(HdfSlaveDiscovery {
-        disk: disk.clone(),
-        partition: partition.clone(),
+    let not_looked_through = warnings
+        .iter()
+        .enumerate()
+        .find(|(at, _)| !harmless.contains(at))
+        .map(|(_, warning)| warning.clone());
+    let io_failure = device.io_failure.lock().unwrap().clone();
+    Ok(Walked {
         filesystem,
-        candidates,
         warnings,
+        not_looked_through,
+        io_failure,
     })
 }
 

@@ -93,6 +93,10 @@ pub(crate) struct Tally {
     /// Of `not_confirmed` or `no_catalogue`: of a kind none of the system's
     /// lists names, so checking again gives the same answer.
     pub kind_not_listed: usize,
+    /// Of the games that are not identified: the title is known from the file
+    /// itself or a saved checksum, not verified by a read. Part of the
+    /// numbers above, from the Library's own count of them.
+    pub title_known: usize,
     /// From the count of the collection. Before that is made, only what the
     /// saved library says is known, so nothing is called final.
     pub counted: bool,
@@ -177,6 +181,30 @@ struct Card {
     installed: usize,
 }
 
+/// Whether the collection count has the game among those of a card that are
+/// not identified: not a verified one, not one ScummVM recognised, not one
+/// whose file has gone. Before the count, the Library's own word is all there is.
+fn still_open(counts: Option<&CollectionCounts>, id: i64) -> bool {
+    use archivefs_core::dat::game_check::CheckWhy;
+    counts.is_none_or(|counts| {
+        counts
+            .by_game
+            .get(&id)
+            .is_some_and(|check| check.why != CheckWhy::FileMoved)
+    })
+}
+
+fn know_titles(
+    cards: &mut [Card],
+    library: &super::library::Library,
+    counts: Option<&CollectionCounts>,
+) {
+    let known = library.titles_known(|id| still_open(counts, id));
+    for card in cards {
+        card.tally.title_known = known.get(card.platform.as_str()).copied().unwrap_or(0);
+    }
+}
+
 impl Card {
     /// Every game of the system, the installed ones by name.
     fn games_words(&self) -> String {
@@ -195,6 +223,20 @@ impl Card {
 /// The plain-words result for one system, in a sentence a player can read
 /// without knowing what a catalogue is.
 pub(super) fn plain_result(tally: &Tally) -> String {
+    let result = result_of_checks(tally);
+    if !tally.counted || tally.title_known == 0 {
+        return result;
+    }
+    format!(
+        "{result} Of those not verified, {} known by title only.",
+        match tally.title_known {
+            1 => "1 is".to_owned(),
+            n => format!("{} are", super::job_card::count(n as u64)),
+        }
+    )
+}
+
+fn result_of_checks(tally: &Tally) -> String {
     let games = lists::games;
     if tally.games == 0 {
         return "No games here yet.".into();
@@ -290,7 +332,7 @@ impl App {
             *installed.entry(game.platform.as_str()).or_default() += 1;
         }
         let installed = |system: &str| installed.get(system).copied().unwrap_or(0);
-        let cards: Vec<Card> = match &self.auto_identify.counts {
+        let mut cards: Vec<Card> = match &self.auto_identify.counts {
             Some(counts) => tallies(counts)
                 .into_iter()
                 .map(|(platform, tally)| Card {
@@ -302,7 +344,7 @@ impl App {
             None => {
                 let first = first.unwrap_or_default();
                 let waiting = first.is_none();
-                let cards: Vec<Card> = self
+                let mut cards: Vec<Card> = self
                     .library
                     .totals()
                     .map(|(platform, games)| (platform, games.saturating_sub(installed(platform))))
@@ -321,6 +363,7 @@ impl App {
                         ),
                     })
                     .collect();
+                know_titles(&mut cards, &self.library, None);
                 if waiting {
                     // Not kept: the numbers are still being worked out.
                     return cards;
@@ -328,6 +371,11 @@ impl App {
                 cards
             }
         };
+        know_titles(
+            &mut cards,
+            &self.library,
+            self.auto_identify.counts.as_ref(),
+        );
         self.identify_games.cards = Some((made, cards.clone()));
         cards
     }
@@ -528,6 +576,13 @@ impl App {
                     if n > 0 {
                         page_kit::status_chip(ui, &format!("{} {words}", count(n)), tone);
                     }
+                }
+                // Last, and "including": the chips before it add up to the
+                // games, and these are among them.
+                if tally.title_known > 0 {
+                    let words =
+                        format!("including {} known by title only", count(tally.title_known));
+                    page_kit::status_chip(ui, &words, Chip::Neutral);
                 }
                 let arcade_needs = arcade_state
                     .filter(|_| card.platform.eq_ignore_ascii_case("Arcade"))
