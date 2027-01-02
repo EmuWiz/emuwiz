@@ -25,7 +25,9 @@ pub(super) enum TileStatus {
 impl TileStatus {
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Ready => "Ready",
+            // Nothing is wrong with it, which is not yet a game that plays:
+            // that is said per system, once the person confirmed one.
+            Self::Ready => "Installed",
             Self::UpdateAvailable => "Update available",
             Self::ChooseInstall => "Several installs found",
             Self::NeedsSetup => "Needs setup",
@@ -79,8 +81,9 @@ const DETAIL: Route = Route::Section(Section::Emulators);
 
 fn chip(status: TileStatus) -> Chip {
     match status {
-        TileStatus::Ready => Chip::Good,
-        TileStatus::UpdateAvailable | TileStatus::ChooseInstall => Chip::Neutral,
+        TileStatus::Ready | TileStatus::UpdateAvailable | TileStatus::ChooseInstall => {
+            Chip::Neutral
+        }
         TileStatus::NeedsSetup => Chip::Attention,
         TileStatus::NotInstalled => Chip::Neutral,
     }
@@ -620,14 +623,18 @@ fn using_text(
     }
 }
 
+/// Where the page says which systems are proven to play.
+const SEE_TESTED: &str =
+    "\"What your emulators cover\" below shows which game systems you have seen working.";
+
 /// The first line when nothing needs attention. With only downloaded emulators
 /// it does not say "0 installed": the count below would contradict it.
 fn ready_line(installed: usize, downloaded: &[String]) -> String {
     match (installed, downloaded.is_empty()) {
-        (_, true) => format!("{installed} installed and ready to play games."),
+        (_, true) => format!("{installed} installed. {SEE_TESTED}"),
         (0, false) => downloaded_line(downloaded),
         (_, false) => format!(
-            "{installed} installed and ready to play games. {}",
+            "{installed} installed. {} {SEE_TESTED}",
             downloaded_line(downloaded)
         ),
     }
@@ -697,10 +704,10 @@ mod tests {
     fn the_first_line_never_says_none_when_emuwiz_downloaded_one() {
         let one = ["PPSSPP".to_owned()];
         assert_eq!(ready_line(0, &one), "Downloaded by EmuWiz: PPSSPP.");
-        assert_eq!(ready_line(0, &[]), "0 installed and ready to play games.");
+        assert_eq!(ready_line(0, &[]), format!("0 installed. {SEE_TESTED}"));
         assert_eq!(
             ready_line(2, &one),
-            "2 installed and ready to play games. Downloaded by EmuWiz: PPSSPP."
+            format!("2 installed. Downloaded by EmuWiz: PPSSPP. {SEE_TESTED}")
         );
     }
 
@@ -796,6 +803,9 @@ mod tests {
             "A, B, C and 2 more need attention"
         );
         assert_eq!(TileStatus::ChooseInstall.label(), "Several installs found");
+        // The owner, 2027-01-01: never playable solely because it is there.
+        assert_eq!(TileStatus::Ready.label(), "Installed");
+        assert!(chip(TileStatus::Ready) == Chip::Neutral);
     }
 
     #[test]

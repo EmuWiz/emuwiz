@@ -335,11 +335,15 @@ fn summary(rows: &[SystemCoverage], tested: &BTreeMap<String, Tested>) -> String
         .iter()
         .filter(|row| row_chip(&row.state, tested.get(&row.system)).0 == "Launch-tested")
         .count();
-    format!(
-        "{proven} of {} game systems launch-tested: you confirmed that a game worked. {} more have an emulator but no confirmed game yet.",
-        rows.len(),
-        there - proven
-    )
+    let first = format!(
+        "You have seen a game work on {proven} of your {} game systems.",
+        rows.len()
+    );
+    match there - proven {
+        0 => first,
+        1 => format!("{first} 1 other has an emulator installed, but no confirmed game yet."),
+        n => format!("{first} {n} others have an emulator installed, but no confirmed game yet."),
+    }
 }
 
 fn plan_line(item: &BulkSetupItem) -> String {
@@ -603,10 +607,10 @@ mod tests {
         assert_eq!(label(&rows[2]), "Not tried yet");
         let said = summary(&rows, &tested);
         assert!(
-            said.starts_with("1 of 3 game systems launch-tested"),
+            said.starts_with("You have seen a game work on 1 of your 3 game systems."),
             "{said}"
         );
-        assert!(said.contains("2 more have an emulator"), "{said}");
+        assert!(said.contains("2 others have an emulator"), "{said}");
         let steps = steps_line(&rows[2].state, Some(false), None).unwrap();
         assert!(steps.contains("Configured: no"), "{steps}");
         assert!(steps.contains("Launch-tested: not yet"), "{steps}");
