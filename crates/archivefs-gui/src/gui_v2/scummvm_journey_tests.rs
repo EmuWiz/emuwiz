@@ -234,6 +234,17 @@ fn child_entry() {
         blue.wait_until(|_| argv.exists(), 30);
         let args = fs::read_to_string(&argv).unwrap();
         assert!(args.contains("hypno:spider"), "{args}");
+        // The choice is still there when EmuWiz is opened again.
+        let mut blue = Blue::open(&folder, Route::Game(9));
+        blue.wait_until(
+            |b| {
+                b.app
+                    .native_workflows
+                    .as_ref()
+                    .is_some_and(|w| w.launch_plan_for_diagnosis().contains("hypno:spider"))
+            },
+            45,
+        );
         println!("journey {scenario}: ok");
         return;
     }

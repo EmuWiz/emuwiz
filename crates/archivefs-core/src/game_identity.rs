@@ -933,6 +933,14 @@ impl GameIdentityReport {
         self.verified_value(IdentityKind::XexMediaId)
     }
 
+    /// The real folder of [`Self::scummvm_games_in_folder`].
+    pub fn scummvm_games_folder(&self) -> Option<PathBuf> {
+        self.evidence
+            .iter()
+            .find(|evidence| evidence.provenance.method == SCUMMVM_IN_FOLDER)
+            .map(|evidence| evidence.provenance.archive_path.clone())
+    }
+
     /// Every game ScummVM knows in a folder that holds several (`engine:game`
     /// and title); none for a folder with one.
     pub fn scummvm_games_in_folder(&self) -> impl Iterator<Item = (&str, &str)> {
@@ -8033,9 +8041,13 @@ fn apply_scummvm_detection(
         Vec<crate::scummvm_detection::ScummVmDetectedGame>,
     ),
 ) {
+    // The choice between them is kept for the real folder, not for a link.
+    let real = (!in_folder.is_empty())
+        .then(|| report.archive_path.canonicalize().ok())
+        .flatten();
     for game in in_folder {
         let id = format!("{}:{}", game.engine_id, game.game_id);
-        report.evidence.push(evidence(
+        let mut found = evidence(
             report,
             IdentityKind::ScummVmGameId,
             IdentityStatus::Candidate,
@@ -8043,7 +8055,11 @@ fn apply_scummvm_detection(
             IdentityConfidence::StructuredMetadata,
             game.description.as_deref().unwrap_or(&id),
             SCUMMVM_IN_FOLDER,
-        ));
+        );
+        if let Some(real) = &real {
+            found.provenance.archive_path.clone_from(real);
+        }
+        report.evidence.push(found);
     }
     match detection {
         Ok(game) => {

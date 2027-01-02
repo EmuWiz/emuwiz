@@ -369,26 +369,55 @@ fn named_by_marker<'a>(
     named.next().filter(|_| named.next().is_none())
 }
 
-/// Which game to play of a folder that holds several, chosen by the player.
-/// Kept until EmuWiz is closed.
-static CHOSEN: std::sync::Mutex<std::collections::BTreeMap<PathBuf, String>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// Under this name the player's choice for a folder that holds several games
+/// is kept beside the emulator choices ([`crate::launch::launch_choice`]). It
+/// is no system's name, so an EmuWiz that does not know it passes it over.
+const FOLDER_CHOICES: &str = "ScummVM folder";
 
-/// Plays `game` (`engine:game`) of the several in `folder` from now on.
-pub fn choose_game_in_folder(folder: &Path, game: &str) {
-    CHOSEN
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(folder.to_path_buf(), game.to_string());
+#[cfg(test)]
+thread_local! {
+    /// Where tests keep choices; `None`: nowhere.
+    static TEST_CHOICES: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
 }
 
-/// The player's choice for `folder`, if one was made.
+#[cfg(test)]
+fn choices_file() -> Result<PathBuf, String> {
+    TEST_CHOICES
+        .with_borrow(Clone::clone)
+        .ok_or_else(|| "no choices in this test".into())
+}
+
+#[cfg(not(test))]
+fn choices_file() -> Result<PathBuf, String> {
+    crate::launch::launch_choice::default_launch_preferences_path()
+}
+
+/// Plays `game` (`engine:game`) of the several in `folder` from now on.
+/// `folder` is the real one
+/// ([`crate::game_identity::GameIdentityReport::scummvm_games_folder`]).
+pub fn choose_game_in_folder(folder: &Path, game: &str) -> Result<(), String> {
+    let name = folder
+        .to_str()
+        .ok_or("the folder's name cannot be written down")?;
+    let choice = crate::launch::launch_choice::LaunchPreference::game(FOLDER_CHOICES, name, game);
+    crate::launch::launch_choice::set_launch_preference_at(&choices_file()?, &choice)
+}
+
+/// The player's choice for `folder`, which may be reached through a link.
+/// Reads the disk: not for the drawing thread.
 pub fn chosen_game_in_folder(folder: &Path) -> Option<String> {
-    CHOSEN
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(folder)
-        .cloned()
+    let saved =
+        crate::launch::launch_choice::load_launch_preferences_at(&choices_file().ok()?).ok()?;
+    let mut saved = saved
+        .into_iter()
+        .filter(|choice| choice.platform_id == FOLDER_CHOICES)
+        .peekable();
+    saved.peek()?;
+    let folder = folder.canonicalize().ok()?;
+    saved
+        .find(|choice| choice.game_key.as_deref() == folder.to_str())
+        .map(|choice| choice.option_id)
 }
 
 /// The game to play from a folder, and every game in it where there are
@@ -4244,19 +4273,27 @@ exit 0
         assert_eq!(report(&astro).scummvm_games_in_folder().count(), 0);
         assert_eq!(report(&two).verified_scummvm_game_id(), None);
         assert_eq!(report(&two).scummvm_games_in_folder().count(), 2);
+        TEST_CHOICES.set(Some(root.path().join("choices.json")));
         for folder in [&marked, &two] {
-            choose_game_in_folder(folder, "sci:astrochicken");
+            let real = report(folder).scummvm_games_folder().unwrap();
+            choose_game_in_folder(&real, "sci:astrochicken").unwrap();
             assert_eq!(
                 report(folder).verified_scummvm_game_id(),
                 Some("sci:astrochicken")
             );
         }
-        choose_game_in_folder(&marked, "sci:gone");
+        // The same folder through a link of the library has the same choice.
+        let link = root.path().join("linked");
+        std::os::unix::fs::symlink(&games, &link).unwrap();
+        let linked = report(&link.join("Marked"));
+        assert_eq!(linked.verified_scummvm_game_id(), Some("sci:astrochicken"));
+        assert_eq!(linked.scummvm_games_folder(), Some(marked.clone()));
+        choose_game_in_folder(&marked, "sci:gone").unwrap();
         assert_eq!(
             report(&marked).verified_scummvm_game_id(),
             Some("sci:shield")
         );
-        choose_game_in_folder(&marked, "sci:astrochicken");
+        choose_game_in_folder(&marked, "sci:astrochicken").unwrap();
         let again = discover_scummvm_game_directories(&games, &detector).unwrap();
         assert_eq!(again.games, found.games);
     }
