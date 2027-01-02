@@ -2683,17 +2683,19 @@ pub fn checked_without_result(
 /// catalogue set, or the one catalogue's own, as [`ReauditPlan`] chooses. `None`
 /// when no catalogue can be chosen or it cannot be told.
 pub fn current_choice(catalogues: &ReauditCatalogues, platform: &str) -> Option<(String, String)> {
-    current_choice_in(catalogues, &catalogues.configured(), platform)
+    current_choice_in(catalogues, &catalogues.configured(), platform, None)
 }
 
 /// [`current_choice`] with the list from [`ReauditCatalogues::configured`]
 /// the caller already has: making that list validates and digests every
 /// installed catalogue, which a run over many games or systems must do once,
-/// never once per system in the middle of its games.
+/// never once per system in the middle of its games. `None` also when `stop`
+/// was set before the last catalogue was read.
 pub fn current_choice_in(
     catalogues: &ReauditCatalogues,
     configured: &HashMap<String, ConfiguredCatalogue>,
     platform: &str,
+    stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> Option<(String, String)> {
     let platform = crate::canonical_platform_for_alias(platform)?;
     let chosen = catalogues_for(
@@ -2702,7 +2704,7 @@ pub fn current_choice_in(
         &|p| catalogues.for_platform(p),
         &|id| catalogues.resolve_in(configured, id),
         &mut Vec::new(),
-        None,
+        stop,
         None,
     )
     .ok()?;
@@ -2729,6 +2731,13 @@ impl CheckedWithoutResultIndex {
             }
         }
         Ok(Self { latest })
+    }
+
+    /// The files these notes are about.
+    pub fn paths(&self) -> std::collections::HashSet<&Path> {
+        (self.latest.values())
+            .map(|note| note.path.as_path())
+            .collect()
     }
 
     /// [`Self::get`], but a note made against catalogues other than the ones

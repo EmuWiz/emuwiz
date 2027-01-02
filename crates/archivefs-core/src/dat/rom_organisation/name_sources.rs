@@ -1277,6 +1277,84 @@ impl Drop for SavedChecksReadAhead {
     }
 }
 
+/// A system's present choice of catalogues, as [`current_choice_in`] gives it.
+///
+/// [`current_choice_in`]: crate::dat::reaudit::current_choice_in
+type SystemChoice = Option<(String, String)>;
+/// Works a system's choice out; gives up when the flag is set.
+type ChoiceOf = dyn Fn(&str, &std::sync::atomic::AtomicBool) -> SystemChoice + Send + Sync;
+
+/// What each system's checks use now, each worked out once. Telling it reads
+/// every catalogue of the system, seconds for a large one: for a long list it
+/// is done beside the preview, in the order the systems come, so that the
+/// games do not stand still for it. Asked before it is ready, the preview
+/// waits for that one system only.
+struct SystemChoices {
+    of: std::sync::Arc<HashMap<String, std::sync::OnceLock<SystemChoice>>>,
+    work_out: std::sync::Arc<ChoiceOf>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    beside: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SystemChoices {
+    /// `noted` are the files whose last check ended without a result: only
+    /// their systems are asked for.
+    fn start(
+        games: &[RuleGame],
+        noted: &std::collections::HashSet<&Path>,
+        work_out: std::sync::Arc<ChoiceOf>,
+    ) -> Self {
+        let mut of = HashMap::new();
+        let mut systems = Vec::new();
+        for game in games {
+            if noted.contains(game.path.as_path()) && !of.contains_key(&game.platform) {
+                of.insert(game.platform.clone(), std::sync::OnceLock::new());
+                systems.push(game.platform.clone());
+            }
+        }
+        let mut choices = Self {
+            of: std::sync::Arc::new(of),
+            work_out,
+            stop: Default::default(),
+            beside: None,
+        };
+        if games.len() >= SavedChecksReadAhead::WORTH_IT && !systems.is_empty() {
+            let (of, work_out, stop) = (
+                choices.of.clone(),
+                choices.work_out.clone(),
+                choices.stop.clone(),
+            );
+            choices.beside = Some(std::thread::spawn(move || {
+                for system in systems {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    of[&system].get_or_init(|| work_out(&system, &stop));
+                }
+            }));
+        }
+        choices
+    }
+
+    fn get(&self, system: &str) -> SystemChoice {
+        match self.of.get(system) {
+            Some(choice) => choice
+                .get_or_init(|| (self.work_out)(system, &self.stop))
+                .clone(),
+            None => (self.work_out)(system, &self.stop),
+        }
+    }
+}
+
+impl Drop for SystemChoices {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(beside) = self.beside.take() {
+            let _ = beside.join();
+        }
+    }
+}
+
 /// The name the person chose for this game, while the file is still the one
 /// they chose it for. It is used like a typed name: their word, never a
 /// verified identity, and under every check a typed name passes. Asked for
@@ -1337,22 +1415,23 @@ fn preview_by_rule_streaming_inner(
     } else {
         crate::dat::reaudit::ReauditCatalogues::load_default().ok()
     };
-    let mut choices: HashMap<String, Option<(String, String)>> = HashMap::new();
-    let mut choice_now = |platform: &str| -> Option<(String, String)> {
-        let present = present.as_ref()?;
-        choices
-            .entry(platform.to_string())
-            .or_insert_with(|| {
-                // The caller's list of installed catalogues is the one this
-                // would build again (validating and digesting each): reused.
-                if catalogues.is_empty() {
-                    crate::dat::reaudit::current_choice(present, platform)
-                } else {
-                    crate::dat::reaudit::current_choice_in(present, catalogues, platform)
-                }
-            })
-            .clone()
-    };
+    let noted = (checked.as_ref()).map_or_else(Default::default, |checked| checked.paths());
+    let installed = catalogues.clone();
+    let choices = SystemChoices::start(
+        games,
+        &noted,
+        std::sync::Arc::new(move |system, stop| {
+            let present = present.as_ref()?;
+            // The caller's list of installed catalogues is the one this would
+            // build again (validating and digesting each): reused.
+            if installed.is_empty() {
+                crate::dat::reaudit::current_choice(present, system)
+            } else {
+                crate::dat::reaudit::current_choice_in(present, &installed, system, Some(stop))
+            }
+        }),
+    );
+    let mut choice_now = |system: &str| choices.get(system);
     let read_ahead = match wanted {
         None => SavedChecksReadAhead::start(database, games),
         Some(_) => None,
@@ -1984,6 +2063,70 @@ pub fn apply_by_rule_detailed(
 
 #[cfg(test)]
 mod tests {
+    /// The games stood still while a large system's catalogues were read.
+    #[test]
+    fn a_long_list_has_its_systems_catalogues_read_beside_it_and_once_each() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        let game = |n: usize| {
+            let path = std::path::PathBuf::from(format!("/g/{n}.bin"));
+            let platform = ["PSX", "NES", "Arcade"][n % 3].to_owned();
+            (path, platform)
+        };
+        let games: Vec<RuleGame> = (0..SavedChecksReadAhead::WORTH_IT)
+            .map(game)
+            .map(|(path, platform)| RuleGame {
+                title: String::new(),
+                path,
+                platform,
+            })
+            .collect();
+        // No arcade game was ever checked without a result.
+        let noted = (games.iter().filter(|game| game.platform != "Arcade"))
+            .map(|game| game.path.as_path())
+            .collect();
+        let here = std::thread::current().id();
+        let worked_out = Arc::new(Mutex::new(Vec::new()));
+        let waits = Arc::new(AtomicUsize::new(0));
+        let (seen, done) = (worked_out.clone(), waits.clone());
+        let choices = SystemChoices::start(
+            &games,
+            &noted,
+            Arc::new(move |system, _| {
+                let beside = std::thread::current().id() != here;
+                seen.lock().unwrap().push((system.to_owned(), beside));
+                done.fetch_add(1, Ordering::SeqCst);
+                Some((system.to_owned(), "digest".to_owned()))
+            }),
+        );
+        let started = std::time::Instant::now();
+        while waits.load(Ordering::SeqCst) < 2 {
+            assert!(started.elapsed() < std::time::Duration::from_secs(20));
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        for _ in 0..3 {
+            for system in ["PSX", "NES"] {
+                let choice = choices.get(system);
+                assert_eq!(choice, Some((system.to_owned(), "digest".to_owned())));
+            }
+        }
+        drop(choices);
+        assert_eq!(
+            *worked_out.lock().unwrap(),
+            [("PSX".to_owned(), true), ("NES".to_owned(), true)]
+        );
+        // A short list asks when it needs to.
+        let choices = SystemChoices::start(
+            &games[..3],
+            &noted,
+            Arc::new(move |_, _| {
+                assert_eq!(std::thread::current().id(), here);
+                None
+            }),
+        );
+        assert_eq!(choices.get("PSX"), None);
+    }
+
     /// Every reason the Rename page gives is grouped under its own kind, and
     /// rows that can be renamed are not counted.
     #[test]
