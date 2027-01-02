@@ -1265,8 +1265,8 @@ fn several_lists_of_any_system_go_together_in_one_order() {
         ..Default::default()
     };
     let lists = registry(&[
-        list("a other", "a.dat", "Somebody's own list"),
-        list("b main", "b.dat", "No-Intro: Nintendo - Game Boy"),
+        list("a-other", "a.dat", "Somebody's own list"),
+        list("b-main", "b.dat", "No-Intro: Nintendo - Game Boy"),
     ]);
     let none = ManagedDatSources::new();
     let found = fitting_lists("Game Boy", inputs(&lists, &none, temp.path()));
