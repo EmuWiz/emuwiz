@@ -188,9 +188,9 @@ pub(crate) use dat_current::OtherCatalogueNames;
 #[cfg(test)]
 pub(crate) use dat_current::verified_content_sha256;
 pub use dat_current::{
-    CatalogueSet, CurrentLibraryDatEvidence, DatNameDecision, DatRecheckAttempt,
-    SOFTWARE_LIST_NAMES_NO_FILE, SavedDatEvidenceRow, SavedDatEvidenceStatus, VerifiedDatEvidence,
-    VerifiedDatName, VerifiedSystem, WeakStorageMatch, WeakStorageOutcome,
+    CatalogueSet, CatalogueSetNoMatch, CurrentLibraryDatEvidence, DatNameDecision,
+    DatRecheckAttempt, SOFTWARE_LIST_NAMES_NO_FILE, SavedDatEvidenceRow, SavedDatEvidenceStatus,
+    VerifiedDatEvidence, VerifiedDatName, VerifiedSystem, WeakStorageMatch, WeakStorageOutcome,
     names_games_by_short_code,
 };
 #[cfg(test)]

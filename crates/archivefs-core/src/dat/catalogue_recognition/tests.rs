@@ -933,3 +933,105 @@ fn tosec_game_lists_split_by_region_are_ordinary_game_lists() {
         CatalogueRecognition::Games { .. }
     ));
 }
+
+/// TOSEC lists of a known system whose kind EmuWiz did not know (2027-01-02):
+/// they were in no system's set of lists, and nothing said so.
+#[test]
+fn tosec_cover_disks_collections_and_discs_are_a_part_of_their_system() {
+    for (name, platform) in [
+        ("Commodore Amiga - Coverdisks - [ADF]", "Amiga"),
+        ("Commodore Amiga - Collections - Fred Fish", "Amiga"),
+        ("Commodore C64 - Public Domain - [D64]", "Commodore 64"),
+        ("Sinclair ZX Spectrum - Covertapes - [TZX]", "ZX Spectrum"),
+        ("IBM PC Compatibles - CD - Games - [ISO]", "DOS"),
+        ("Acorn BBC - Compilations - [DSD]", "BBC Micro"),
+        (
+            "Sony PlayStation - Samplers - [BIN] (TOSEC-v2020-01-01_CM)",
+            "PSX",
+        ),
+    ] {
+        match tosec(name) {
+            CatalogueRecognition::Extras {
+                platform: found, ..
+            } => {
+                assert_eq!(found, platform, "{name}")
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+        assert!(lists_part_of_a_system(name), "{name}");
+    }
+    for paper in [
+        "Commodore Amiga - Manuals - Games",
+        "Commodore Amiga - CD - Manuals",
+        "Atari 2600 & VCS - Commercials - Games",
+        "Nintendo Game Boy Advance - Videos",
+        "Commodore C64 - Graphics - [PRG]",
+        "Commodore Amiga - Demos - Music",
+    ] {
+        assert!(
+            matches!(tosec(paper), CatalogueRecognition::NotGames { .. }),
+            "{paper}: {:?}",
+            tosec(paper)
+        );
+    }
+    // Nothing is guessed: another machine, an unchecked dump, an unknown word.
+    for unknown in [
+        "Apple III - Collections - Made Up Group",
+        "Sega Dreamcast - Various Unverified Dumps",
+        "Commodore Amiga - Made Up Kind",
+        "Commodore C64DTV - Compilations",
+    ] {
+        assert_eq!(tosec(unknown).platform(), None, "{unknown}");
+    }
+    assert!(!lists_part_of_a_system("Commodore Amiga - Games - [ADF]"));
+    assert!(!lists_part_of_a_system(
+        "Commodore C64 - Games - Sports - [D64]"
+    ));
+}
+
+/// Every name reviewed as one machine is that machine as a whole: no part of
+/// it ("TurboGrafx-16 CD") is read as another system beside it.
+#[test]
+fn a_reviewed_name_is_one_system_and_never_its_parts() {
+    use crate::dat::identity::{DatPlatformIdentity, dat_platform_from_catalogue_names};
+    for (system, platform) in REVIEWED_TOSEC_SYSTEMS {
+        for name in [system.to_string(), format!("{system} - Games - [IMG]")] {
+            let names = [name.clone()];
+            match dat_platform_from_catalogue_names(&names, Some(DatEcosystem::Tosec)) {
+                DatPlatformIdentity::Resolved {
+                    platform: saved, ..
+                } => assert_eq!(saved, *platform, "{name}"),
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+    }
+    let of = |name| crate::platform::platform_for_alias(name).map(|p| p.id);
+    assert_eq!(of("TurboGrafx-16 CD"), Some("PC Engine CD"));
+    assert_eq!(of("TurboGrafx-16"), Some("TurboGrafx-16"));
+}
+
+/// Names of one machine TOSEC spells its own way: their game lists are game
+/// lists, and the save guard names the same system.
+#[test]
+fn tosec_names_of_one_machine_are_its_game_lists() {
+    use crate::dat::identity::{DatPlatformIdentity, dat_platform_from_catalogue_names};
+    for (name, platform) in [
+        ("3DO 3DO Interactive Multiplayer - Games", "3DO"),
+        ("Fairchild VES & Channel F - Games", "Channel F"),
+        (
+            "NEC PC-Engine CD & TurboGrafx-16 CD - Games - [IMG]",
+            "PC Engine CD",
+        ),
+        ("Sanyo MBC-550 & 555 - Games - [TD0]", "Sanyo MBC-550"),
+        ("Sega Game 1000 - Games", "SG-1000"),
+        ("Sega Computer 3000 - Games - [WAV]", "SC-3000"),
+    ] {
+        assert_eq!(tosec(name), games(platform), "{name}");
+        match dat_platform_from_catalogue_names(&[name.to_string()], Some(DatEcosystem::Tosec)) {
+            DatPlatformIdentity::Resolved {
+                platform: saved, ..
+            } => assert_eq!(saved, platform, "{name}"),
+            other => panic!("{name}: {other:?}"),
+        }
+    }
+}

@@ -564,6 +564,78 @@ fn an_unofficial_list_never_makes_an_official_match_doubtful() {
     );
 }
 
+/// A list of cover disks or collections names a game no game list has, and
+/// says so by its own name; beside a game list that proves the file it never
+/// takes the name and never makes the match doubtful, whatever it says.
+#[test]
+fn a_list_of_a_part_of_the_system_never_contests_a_game_list() {
+    use DatEcosystem::Tosec;
+    let game_list = naming_rank(Tosec, "Synthetic System - Games - [ADF] (TOSEC-v1)");
+    let names = ["games".to_string(), "part".to_string()];
+    let good = || verified(Tosec, "Real Game (1990)(Maker)");
+    let other = || verified(Tosec, "Cover Disk 12 (1991)(Magazine)");
+    for list in [
+        "Synthetic System - Coverdisks - [ADF] (TOSEC-v1)",
+        "Synthetic System - Collections - Made Up Club (TOSEC-v1)",
+        "Synthetic System - Demos - [ADF] (TOSEC-v1)",
+        "Synthetic System - Compilations - Games (TOSEC-v1)",
+    ] {
+        let part = naming_rank(Tosec, list);
+        assert!(game_list < part, "{list}");
+        for doubt in [
+            Seen::Ambiguous,
+            Seen::NotWhole,
+            Seen::Probable(Some("Cover Disk 12 (1991)(Magazine)".into())),
+            other(),
+        ] {
+            match settle(&[good(), doubt], &names, &[game_list, part]) {
+                Settled::Match(indexes) => assert_eq!(indexes, vec![0], "{list}"),
+                settled => panic!("{list}: {}", describe(&settled)),
+            }
+        }
+        // Where no game list has the file, the part list names it.
+        match settle(&[Seen::NoEntry, other()], &names, &[game_list, part]) {
+            Settled::Match(indexes) => assert_eq!(indexes, vec![1], "{list}"),
+            settled => panic!("{list}: {}", describe(&settled)),
+        }
+        // A doubt of the game list is not settled by a part list.
+        let doubtful = settle(&[Seen::Ambiguous, other()], &names, &[game_list, part]);
+        assert!(matches!(doubtful, Settled::Ambiguous(_)), "{list}");
+        // An unofficial list still weighs less than a part list.
+        let unofficial = naming_rank(Tosec, "Synthetic System - Homebrew - Games (TOSEC-v1)");
+        assert!(part < unofficial, "{list}");
+    }
+}
+
+/// Found in review: a game only a MAME software list proves is not lost to
+/// the doubts of a list of a part of the system, or of unofficial releases.
+/// A game list's doubt, and another list's own match, still count.
+#[test]
+fn doubts_of_a_lesser_list_do_not_stand_against_a_software_list() {
+    use DatEcosystem::Tosec;
+    let names = ["software list".to_string(), "other".to_string()];
+    let good = || verified(Tosec, "shortname");
+    let rank = |list: &str| naming_rank(Tosec, list);
+    let part = rank("Synthetic System - Coverdisks - [ADF] (TOSEC-v1)");
+    let unofficial = rank("Synthetic System - Homebrew - Games (TOSEC-v1)");
+    let game_list = rank("Synthetic System - Games - [ADF] (TOSEC-v1)");
+    for lesser in [part, unofficial] {
+        for doubt in [Seen::Ambiguous, Seen::NotWhole] {
+            match settle(&[good(), doubt], &names, &[u8::MAX, lesser]) {
+                Settled::Match(indexes) => assert_eq!(indexes, vec![0]),
+                settled => panic!("{lesser}: {}", describe(&settled)),
+            }
+        }
+        let named = [good(), verified(Tosec, "Cover Disk 12 (1991)(Magazine)")];
+        match settle(&named, &names, &[u8::MAX, lesser]) {
+            Settled::Match(indexes) => assert!(indexes.contains(&1), "{lesser}"),
+            settled => panic!("{lesser}: {}", describe(&settled)),
+        }
+    }
+    let doubted = settle(&[good(), Seen::Ambiguous], &names, &[u8::MAX, game_list]);
+    assert!(matches!(doubted, Settled::Ambiguous(_)));
+}
+
 /// A laserdisc game is looked up in Arcade's lists, also when there are two
 /// of them (MAME's and FinalBurn Neo's): that used to be "no catalogue".
 #[test]

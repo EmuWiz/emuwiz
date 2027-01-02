@@ -446,6 +446,17 @@ fn starts_with_name(name: &str, prefix: &str) -> bool {
 /// `System - Category[ - [Media]...]`, the TOSEC convention. Only used when a
 /// TOSEC category word is present, so No-Intro names never take this path.
 fn recognise_tosec(name: &str) -> Option<CatalogueRecognition> {
+    if let Some(not_games) = tosec_not_games(name) {
+        return Some(not_games);
+    }
+    match recognise_tosec_category(name) {
+        None | Some(CatalogueRecognition::NotRecognised { .. }) => {}
+        found => return found,
+    }
+    tosec_part(name).or_else(|| recognise_tosec_category(name))
+}
+
+fn recognise_tosec_category(name: &str) -> Option<CatalogueRecognition> {
     let classification = classify_tosec_catalogue_name(name);
     if classification.category == TosecFriendlyCategory::EverythingElse || !classification.confident
     {
@@ -516,6 +527,112 @@ fn recognise_tosec(name: &str) -> Option<CatalogueRecognition> {
         Some(what) => CatalogueRecognition::Extras { platform, what },
     })
 }
+
+/// The system a TOSEC name leads with, when it is known for certain, and the
+/// words after it that say what the list holds (not the media in brackets).
+fn tosec_system_and_kinds(name: &str) -> Option<(&'static str, Vec<&str>)> {
+    let name = name.split(" (TOSEC").next().unwrap_or(name);
+    let mut segments = name.split(" - ").map(str::trim);
+    let platform = tosec_system_platform(segments.next()?).ok()?;
+    Some((
+        platform,
+        segments
+            .filter(|segment| !segment.starts_with('['))
+            .collect(),
+    ))
+}
+
+/// A list without programs to play, whatever its other words: "CD - Manuals"
+/// and "Manuals - Games" are both paper.
+fn tosec_not_games(name: &str) -> Option<CatalogueRecognition> {
+    let (_, kinds) = tosec_system_and_kinds(name)?;
+    let (_, what) = TOSEC_NOT_GAMES
+        .iter()
+        .find(|(words, _)| kinds.iter().any(|kind| words.contains(kind)))?;
+    Some(CatalogueRecognition::NotGames { what })
+}
+
+/// The kinds of list the category words do not cover ("Commodore Amiga -
+/// Coverdisks - [ADF]", "IBM PC Compatibles - CD - Games").
+fn tosec_part(name: &str) -> Option<CatalogueRecognition> {
+    let (platform, kinds) = tosec_system_and_kinds(name)?;
+    let kind = kinds.iter().find(|kind| TOSEC_PARTS.contains(*kind))?;
+    Some(CatalogueRecognition::Extras {
+        platform,
+        what: format!("\u{201c}{kind}\u{201d}"),
+    })
+}
+
+/// The words TOSEC uses for lists that hold programs of a system, games among
+/// them, but not its ordinary game list. Reviewed by hand against the names
+/// of the 2025-03-13 and 2025-12 releases; exact words only. "CD" and "DVD"
+/// stand here because TOSEC puts a computer's discs beside its game lists.
+/// "Various Unverified Dumps" is left out on purpose.
+const TOSEC_PARTS: &[&str] = &[
+    "Bonus Discs",
+    "CD",
+    "Collections",
+    "Command Modules",
+    "Compilations",
+    "Coverdiscs",
+    "Coverdisks",
+    "Covertapes",
+    "DVD",
+    "Diskmags",
+    "Entertainment",
+    "Expansion Carts",
+    "Kickstart-Disks",
+    "Miscellaneous",
+    "Multimedia",
+    "Operating Systems",
+    "Packmags",
+    "Public Domain",
+    "Samplers",
+    "Unknown",
+    "Various",
+];
+
+/// The words TOSEC uses for lists without programs to play.
+const TOSEC_NOT_GAMES: &[(&[&str], &str)] = &[
+    (
+        &[
+            "Artwork",
+            "Books",
+            "Catalogs",
+            "Commercials",
+            "Docs",
+            "Documentation",
+            "Magazines",
+            "Manuals",
+            "Newsletters",
+            "Online Magazines",
+            "Overlays",
+        ],
+        "manuals and printed media",
+    ),
+    (&["Music"], "music"),
+    (&["TV Series", "Video", "Videos"], "video"),
+    (
+        &["Animations", "Cracktros", "Graphics"],
+        "pictures and intros",
+    ),
+    (&["Drivers", "Patches", "Pokes", "Sources"], "program parts"),
+];
+
+/// Whether a list, by its own name, holds a part of its system's programs as
+/// TOSEC divides them (cover disks, collections, demos, applications ...) and
+/// not its ordinary games. Such a list names a game only where no game list
+/// of the system does ([`super::release_names::naming_rank`]).
+pub fn lists_part_of_a_system(list: &str) -> bool {
+    let plain = list.split(" (TOSEC").next().unwrap_or(list);
+    plain.split(" - ").skip(1).any(|segment| {
+        let segment = segment.trim();
+        TOSEC_PARTS.contains(&segment) || TOSEC_PART_CATEGORIES.contains(&segment)
+    })
+}
+
+/// The category words of [`recognise_tosec_category`] that make a part.
+const TOSEC_PART_CATEGORIES: &[&str] = &["Applications", "Demos", "Educational", "Firmware"];
 
 /// Genre headings TOSEC uses to split one system's ordinary game list
 /// ("Commodore C64 - Games - Sports - [D64]"). Reviewed by hand against the
@@ -794,6 +911,13 @@ const REVIEWED_TOSEC_SYSTEMS: &[(&str, &str)] = &[
         "Tandy Radio Shack TRS-80 Color Computer",
         "Dragon / Tandy CoCo",
     ),
+    ("3DO 3DO Interactive Multiplayer", "3DO"),
+    ("Fairchild VES & Channel F", "Channel F"),
+    ("NEC PC-Engine CD & TurboGrafx-16 CD", "PC Engine CD"),
+    ("Sanyo MBC-550 & 555", "Sanyo MBC-550"),
+    // The names SG-1000 and SC-3000 stand for.
+    ("Sega Game 1000", "SG-1000"),
+    ("Sega Computer 3000", "SC-3000"),
     ("Apple II - Hard Disks", "Apple II"),
     ("Apple IIGS - Hard Disks", "Apple IIGS"),
 ];

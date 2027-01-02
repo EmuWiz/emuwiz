@@ -5050,6 +5050,13 @@ mod first_matching {
                 [serde_json::to_vec(&facts).unwrap()],
             )
             .unwrap();
+            // A new list has what the record now says, so the game is asked.
+            add_list(
+                &mut c,
+                "c64-more-arcade",
+                "Platform",
+                ("Arcade Only", tape("Arcade Only")),
+            );
             add_list(
                 &mut c,
                 "c64-new-pack",
@@ -5216,6 +5223,138 @@ mod first_matching {
                     assert!(read > first_read, "{read} after {first_read}");
                 }
             }
+        }
+
+        /// Owner, 2027-01-02: "Automatically reconsider affected games using
+        /// saved identification evidence when catalogues are added or
+        /// improved", without reading the games again. A list that joins or
+        /// goes, and cannot have the game, leaves the answer as it is: a
+        /// loose file by its saved checksum, a ZIP by its own directory.
+        /// Only a game a new list could have, or one that changed, is read.
+        #[test]
+        fn games_in_no_list_are_not_read_again_for_lists_that_cannot_have_them() {
+            use crate::dat::rename_apply::identity::full_reads;
+            use crate::dat::sources::archive_reads::let_files_settle;
+            use crate::identity_source::hashing::{FILES_HASHED, FILESYSTEM_TYPE};
+            FILESYSTEM_TYPE.set(Some(0xef53));
+            let mut c = c64();
+            c.f.zip("pack.zip", "pack.tap", &tape("In no list"));
+            c.f.add(7, "pack.zip", None, Some(C64));
+            let_files_settle();
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            let conn = rusqlite::Connection::open(&c.f.db).unwrap();
+            // As such a record was written before r15: the date of the read
+            // is not known.
+            conn.execute(
+                "UPDATE dat_catalogue_set_no_matches SET facts_json = \
+                 CAST(json_set(CAST(facts_json AS TEXT), '$.audited_at', 'preview') AS BLOB)",
+                [],
+            )
+            .unwrap();
+            let records = || -> Vec<(i64, String, String)> {
+                conn.prepare(
+                    "SELECT archive_id, set_sha256, \
+                            json_extract(CAST(facts_json AS TEXT), '$.audited_at') \
+                     FROM dat_catalogue_set_no_matches ORDER BY archive_id",
+                )
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+            };
+            // Runs these two games; how often a file was read for it.
+            let check = |c: &C64Library| {
+                let mut plan = c.plan().plan;
+                for group in &mut plan.groups {
+                    group.items.retain(|item| [5, 7].contains(&item.archive_id));
+                }
+                plan.groups.retain(|group| !group.items.is_empty());
+                FILES_HASHED.with_borrow_mut(Vec::clear);
+                let whole = full_reads();
+                let report = c.run(&plan, &AtomicBool::new(false), &|_| {});
+                let hashed = FILES_HASHED.with_borrow(Vec::len);
+                (report, hashed + full_reads() - whole)
+            };
+            let first = records();
+            assert_eq!(
+                first.iter().map(|row| row.0).collect::<Vec<_>>(),
+                [5, 7],
+                "both are in no list"
+            );
+
+            // A list joins that has neither.
+            add_list(
+                &mut c,
+                "c64-long",
+                "Puzzle",
+                (
+                    "Another Game",
+                    tape("Another game, of a length none of the others has"),
+                ),
+            );
+            assert!(is_planned(&c.plan(), 5) && is_planned(&c.plan(), 7));
+            let (report, reads) = check(&c);
+            assert_eq!(reads, 0, "nothing is read");
+            assert_eq!((report.no_match, report.verified), (2, 0));
+            assert_eq!(report.not_reached, 0);
+            assert!(report.not_checked.is_empty(), "{:?}", report.not_checked);
+            let second = records();
+            for (before, after) in first.iter().zip(&second) {
+                assert_eq!(before.0, after.0);
+                assert_ne!(before.1, after.1, "the answer is for the lists of today");
+                assert_eq!(after.2, "preview", "no date of a read is made up");
+            }
+            assert!(rows_of(&c, 5).is_empty() && rows_of(&c, 7).is_empty());
+            let again = c.plan();
+            assert!(
+                !is_planned(&again, 5) && !is_planned(&again, 7),
+                "the next start asks nothing"
+            );
+
+            // A list that goes cannot make a game listed.
+            c.dats.retain(|dat| dat.0 != "c64-sports");
+            assert!(is_planned(&c.plan(), 5) && is_planned(&c.plan(), 7));
+            let (report, reads) = check(&c);
+            assert_eq!((reads, report.no_match), (0, 2));
+            assert_ne!(records()[0].1, second[0].1);
+
+            // A file that changed is read, whatever the new list has.
+            std::fs::write(c.f.root.join("unlisted.tap"), tape("Rewritten, longer")).unwrap();
+            add_list(
+                &mut c,
+                "c64-longer",
+                "Platform",
+                (
+                    "Yet Another Game",
+                    tape("Yet another game, and again of a length of its own"),
+                ),
+            );
+            let (report, reads) = check(&c);
+            assert_eq!(report.no_match, 2);
+            assert!(reads >= 1, "the changed file is read");
+            assert!(
+                FILES_HASHED.with_borrow(|files| files.iter().any(|f| f.ends_with("unlisted.tap")))
+            );
+
+            // A new list has what is in the ZIP: the game is found.
+            add_list(
+                &mut c,
+                "c64-new-pack",
+                "Strategy",
+                ("In No List", tape("In no list")),
+            );
+            let (report, _) = check(&c);
+            FILESYSTEM_TYPE.set(None);
+            assert_eq!(report.verified, 1);
+            assert_eq!(
+                rows_of(&c, 7),
+                vec![(
+                    "c64-new-pack".to_string(),
+                    "verified_single_match".to_string()
+                )]
+            );
+            assert!(records().iter().all(|row| row.0 != 7));
         }
 
         #[test]

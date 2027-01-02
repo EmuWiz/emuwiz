@@ -90,6 +90,13 @@ const CHANGES: &[RuleChange] = &[
             super::rvz_disc::is_gamecube_rvz(earlier.path, Some(earlier.platform))
         }),
     },
+    RuleChange {
+        id: "game-list-match-before-part-list-doubts",
+        since: Since::FirstRun(|earlier| match earlier.answer {
+            Answer::Note(reason) => super::reaudit::a_part_list_was_in_doubt(reason),
+            Answer::InNoList => false,
+        }),
+    },
 ];
 
 /// Whether a later rule changed what `note` says, by its own words. Such a
