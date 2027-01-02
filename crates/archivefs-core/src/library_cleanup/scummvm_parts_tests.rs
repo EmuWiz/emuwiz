@@ -385,11 +385,13 @@ fn a_cartridge_with_its_own_header_stays_loose_zipped_or_linked() {
 /// not: with its own system, and never as missing.
 #[test]
 fn what_stays_is_still_listed_with_its_system_after_every_later_scan() {
-    let mut nes = b"NES\x1a\x01\x01\0\0\0\0\0\0\0\0\0\0".to_vec();
-    nes.resize(16 + 0x4000 + 0x2000, 0);
+    // A scan takes the system of a Wii disc from its header, whatever its
+    // folder is called.
+    let mut wii = vec![0u8; 64];
+    wii[0x18..0x1c].copy_from_slice(&[0x5d, 0x1c, 0x9e, 0xa3]);
     let mut lab = lab_with(&[
         ("scummvm/Queen/bonus.gba", gba_game()),
-        ("scummvm/Queen/own.nes", nes),
+        ("scummvm/Queen/own.iso", wii),
         ("scummvm/Queen/listed.gba", b"in a catalogue".to_vec()),
     ]);
     dat_row(
@@ -397,12 +399,13 @@ fn what_stays_is_still_listed_with_its_system_after_every_later_scan() {
         id_of(&lab, "scummvm/Queen/listed.gba"),
         "verified_single_match",
     );
-    let kept = ["bonus.gba", "listed.gba", "own.nes"].map(|name| format!("scummvm/Queen/{name}"));
+    let kept = ["bonus.gba", "listed.gba", "own.iso"].map(|name| format!("scummvm/Queen/{name}"));
     let ids: Vec<i64> = kept.iter().map(|name| id_of(&lab, name)).collect();
     let system = |lab: &Lab, id: i64| {
         let rows = lab.db.load_archives().unwrap();
         rows.into_iter().find(|row| row.id == id).unwrap().platform
     };
+    assert_eq!(system(&lab, ids[2]).as_deref(), Some("Wii"));
     lab.join().expect("more.gba joins");
 
     let broken = lab.dir.path().join("scummvm-broken");
@@ -419,14 +422,14 @@ fn what_stays_is_still_listed_with_its_system_after_every_later_scan() {
                 "scummvm/Queen",
                 "scummvm/Queen/bonus.gba",
                 "scummvm/Queen/listed.gba",
-                "scummvm/Queen/own.nes",
+                "scummvm/Queen/own.iso",
                 "scummvm/Queen2.gba"
             ]
         );
         for (name, id) in kept.iter().zip(&ids) {
             assert_eq!(id_of(&lab, name), *id);
         }
-        assert_eq!(system(&lab, ids[2]).as_deref(), Some("NES"), "{program:?}");
+        assert_eq!(system(&lab, ids[2]).as_deref(), Some("Wii"), "{program:?}");
     }
     // A file that is new in the folder gets no entry of its own.
     fs::write(
