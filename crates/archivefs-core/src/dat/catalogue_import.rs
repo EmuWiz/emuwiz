@@ -195,8 +195,14 @@ fn same_list<'a>(
             return false;
         }
         let origin = entry.origin.as_deref().unwrap_or_default();
+        // A list just entered has not been checked: its name is all there is.
+        // One that took a mirror's place keeps that entry's own name.
         if origin.starts_with(IMPORT_ORIGIN)
-            && entry.display_name == format!("{}{name}", prefix(ecosystem))
+            && entry
+                .display_name
+                .strip_prefix(&prefix(ecosystem))
+                .unwrap_or(&entry.display_name)
+                == name
         {
             return true;
         }

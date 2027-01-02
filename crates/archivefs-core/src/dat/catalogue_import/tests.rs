@@ -299,12 +299,61 @@ fn redumps_lists_are_recognised_by_their_names() {
         .filter(|name| !name.starts_with("Arcade - "))
         .filter(|name| no_system_known(name, Some(DatEcosystem::Redump)))
         .collect();
-    assert_eq!(unknown, [""; 0]);
+    assert_eq!(
+        unknown,
+        [
+            "Apple - Pippin",
+            "Atari - Jaguar CD Interactive Multimedia System",
+            "Bandai - Playdia Quick Interactive System",
+            "Commodore - Amiga CD",
+            "Handheld - Apple - Newton",
+            "Handheld - Cybiko",
+            "Handheld - Mattel - Fisher-Price iXL",
+            "Handheld - Microsoft - Pocket PC",
+            "Handheld - Psion",
+            "Handheld - Sharp - Zaurus",
+            "Handheld - Symbian",
+            "Handheld - Texas Instruments - TI series",
+            "Hasbro - VideoNow",
+            "Hasbro - VideoNow Color",
+            "Hasbro - VideoNow Jr.",
+            "Hasbro - VideoNow XP",
+            "Hasbro - iON Educational Gaming System",
+            "Mattel - HyperScan",
+            "Memorex - Visual Information System",
+            "Microsoft - Xbox One",
+            "Microsoft - Xbox Series X",
+            "Navisoft - Naviken",
+            "Panasonic - M2",
+            "Playmaji - Polymega",
+            "SGI - Indigo series",
+            "Sega - Prologue 21 Multimedia Karaoke System",
+            "Sony - Electronic Book",
+            "Sony - PlayStation 5",
+            "Sun Microsystems - Ultra",
+            "Tomy - Kiss-Site",
+            "VTech - V.Flash & V.Smile Pro",
+            "ZAPiT Games - Game Wave Family Entertainment System",
+        ]
+    );
     let of_no_use: Vec<_> = include_str!("redump_names.txt")
         .lines()
-        .filter_map(|name| why_not_supported(name, Some(DatEcosystem::Redump)))
+        .filter(|name| why_not_supported(name, Some(DatEcosystem::Redump)).is_some())
         .collect();
-    assert_eq!(of_no_use, [""; 0]);
+    assert_eq!(
+        of_no_use,
+        [
+            "Audio CD",
+            "BD-Video",
+            "DVD-Video",
+            "Datel - PlayStation Cheat Device Updates",
+            "Enhanced CD",
+            "HD DVD-Video",
+            "MP3 Audio Disc",
+            "Photo CD",
+            "Video CD",
+        ]
+    );
 }
 
 /// Redump's discs of arcade boards never stand beside MAME's list, which

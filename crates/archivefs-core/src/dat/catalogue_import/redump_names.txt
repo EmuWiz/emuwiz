@@ -1,5 +1,5 @@
 3DO Interactive Multiplayer
-Acorn - Archimedes &amp; Risc PC
+Acorn - Archimedes & Risc PC
 Apple - Macintosh
 Apple - Pippin
 Arcade - American Laser Games - 3DO-based Arcade
@@ -73,10 +73,10 @@ Microsoft - Xbox
 Microsoft - Xbox 360
 Microsoft - Xbox One
 Microsoft - Xbox Series X
-NEC - PC Engine CD &amp; TurboGrafx CD
+NEC - PC Engine CD & TurboGrafx CD
 NEC - PC-88 series
 NEC - PC-98 series
-NEC - PC-FX &amp; PC-FXGA
+NEC - PC-FX & PC-FXGA
 Navisoft - Naviken
 Nintendo - GameCube
 Nintendo - Wii
@@ -88,7 +88,7 @@ Playmaji - Polymega
 SGI - Indigo series
 SNK - Neo Geo CD
 Sega - Dreamcast
-Sega - Mega CD &amp; Sega CD
+Sega - Mega CD & Sega CD
 Sega - Prologue 21 Multimedia Karaoke System
 Sega - Saturn
 Sharp - X68000
@@ -102,6 +102,6 @@ Sony - PlayStation Portable
 Sun Microsystems - Ultra
 Tomy - Kiss-Site
 VM Labs - Nuon
-VTech - V.Flash &amp; V.Smile Pro
+VTech - V.Flash & V.Smile Pro
 Video CD
 ZAPiT Games - Game Wave Family Entertainment System
