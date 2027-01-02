@@ -696,6 +696,22 @@ impl Game {
         self.weak_storage = None;
     }
 
+    /// Takes over whether its last inspection finished, when `row` still
+    /// describes the same file.
+    pub(super) fn take_mark_from(&mut self, row: &PersistedArchive) {
+        let same = |archive: &PersistedArchive| {
+            let file = (archive.size_bytes, archive.modified_time_unix_seconds);
+            (archive.absolute_path.clone(), file)
+        };
+        if same(row) != same(&self.archive) {
+            return;
+        }
+        self.archive.last_known_health = row.last_known_health.clone();
+        let freshness = EvidenceFreshness::from_stored_health(&row.last_known_health);
+        self.inspection_incomplete = freshness.is_incomplete();
+        self.identified |= Self::identified_by_its_report(&self.archive);
+    }
+
     pub fn from_archive(archive: PersistedArchive) -> Self {
         let title =
             crate::media_sets_page::title_without_cue_suffix(&archive.display_name).to_string();

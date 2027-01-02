@@ -252,7 +252,7 @@ pub use database::remove_unfinished_library_backups;
 pub use database::says_library_is_busy;
 pub use database::says_scan_was_not_saved;
 pub use database::unlist_removed_folder_at;
-pub use database::unread_marks::MarkedZip;
+pub use database::unread_marks::{ClearedMark, MarkedZip};
 pub use database::{
     ArchiveChangeKind, ArchiveObservationKind, ArchiveUpsertOutcome,
     AssignmentBinding as PlatformAssignmentBinding, AutomaticPlatformDetails,

@@ -165,6 +165,17 @@ fn renames(database: &Path) -> Option<String> {
     )
 }
 
+impl Stamp {
+    /// This stamp after one change that moved the counter as said, when it was
+    /// taken just before that change.
+    pub(super) fn after(&self, (before, after): (i64, i64)) -> Option<Self> {
+        (self.counter == before).then(|| Self {
+            counter: after,
+            ..self.clone()
+        })
+    }
+}
+
 /// The stamp of the library at `path` now, read through `database`. `None`
 /// when any part cannot be read: then nothing is remembered or used.
 pub(super) fn stamp(path: &Path, database: &Database) -> Option<Stamp> {

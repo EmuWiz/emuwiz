@@ -148,6 +148,7 @@ mod mame_collection_health;
 mod mame_reconstruction;
 pub(crate) mod mame_software_setup;
 mod manual_viewer;
+mod marked_zips;
 mod media_sets;
 mod museum_copies;
 mod museum_explore;
@@ -797,6 +798,7 @@ pub(super) struct App {
     /// [`library_renewal`]), with its number.
     games_to_renew: Option<Vec<i64>>,
     renewing: Option<(SharedLibrary, u64)>,
+    marked_game: marked_zips::MarkedGame,
     frame_watch: Option<frame_watch::FrameWatch>,
     /// The `load_job` when it is a folder scan (a catalogue writer), so the
     /// native Sources page refuses its own writers meanwhile (Night Watch S06-04).
@@ -1096,6 +1098,7 @@ impl App {
             load_job: None,
             games_to_renew: None,
             renewing: None,
+            marked_game: Default::default(),
             frame_watch: None,
             scan_job: None,
             artwork_job: None,
@@ -5460,6 +5463,7 @@ impl eframe::App for App {
             self.load(false);
         } else if !self.library_reload_wanted {
             self.renew_checked_games();
+            self.recover_marked_game();
         } else {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }

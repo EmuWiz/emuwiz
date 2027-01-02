@@ -13,12 +13,11 @@
 //! the shared storage watch (`crate::storage_gate`): a folder on storage it
 //! knows is not answering is not read at all.
 
+use archivefs_core::Database;
 use archivefs_core::launch::installed_game::{InstalledFolderReport, InstallerKind};
-use archivefs_core::{Database, MarkedZip};
-use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{LazyLock, Mutex, mpsc};
+use std::sync::mpsc;
 use std::time::Duration;
 
 /// How long a Library load waits for the look.
@@ -188,96 +187,6 @@ pub(super) fn file_xbox_360_discs(path: &Path) {
     }
 }
 
-static LOOKING_AT_MARKS: AtomicBool = AtomicBool::new(false);
-/// The ZIPs that were looked at since EmuWiz was started and keep their mark.
-/// They are not read again, so the next load goes on where this one stopped.
-static KEPT: LazyLock<Mutex<HashSet<MarkedZip>>> = LazyLock::new(Default::default);
-
-/// Looks again at the ZIPs marked as not read to the end, and takes the mark
-/// off those that read well, so no scan is needed for it. Within
-/// [`DISC_PATIENCE`], largest first; what did not answer in time keeps its
-/// mark and is looked at by the next load. True when a mark went.
-pub(super) fn clear_marks_without_a_fault(path: &Path) -> bool {
-    if !path.exists()
-        || super::installed_retry::needs_repair(path)
-        || super::library_repair::holds_automatic_changes_to(path)
-    {
-        return false;
-    }
-    let mut marked = Database::open_read_only(path)
-        .and_then(|database| database.marked_zips())
-        .unwrap_or_default();
-    leave_out_kept(&mut marked, &KEPT);
-    if marked.is_empty() {
-        return false;
-    }
-    let (sender, receiver) = mpsc::channel();
-    let started = std::time::Instant::now();
-    bounded_look(&LOOKING_AT_MARKS, DISC_PATIENCE, move || {
-        look_through(marked, &KEPT, DISC_PATIENCE, reads_well, |zip| {
-            let _ = sender.send(zip);
-        });
-    });
-    let well: Vec<_> = receiver.try_iter().collect();
-    if well.is_empty() {
-        return false;
-    }
-    match Database::open_existing(path).and_then(|mut database| database.clear_marks_of(&well)) {
-        Ok(cleared) => {
-            log::info!(
-                "gui_v2 library: {cleared} ZIP(s) marked as not read to the end read well, {} ms",
-                started.elapsed().as_millis()
-            );
-            cleared > 0
-        }
-        Err(error) => {
-            log::warn!("gui_v2 library: ZIPs that read well not recorded: {error}");
-            false
-        }
-    }
-}
-
-fn leave_out_kept(marked: &mut Vec<MarkedZip>, kept: &Mutex<HashSet<MarkedZip>>) {
-    let kept = kept.lock().unwrap_or_else(|held| held.into_inner());
-    marked.retain(|zip| !kept.contains(zip));
-}
-
-/// Hands over each ZIP `look` says yes to and remembers each it says no to;
-/// one whose storage gave no answer (`None`) is neither.
-fn look_through(
-    marked: Vec<MarkedZip>,
-    kept: &Mutex<HashSet<MarkedZip>>,
-    patience: Duration,
-    mut look: impl FnMut(&MarkedZip) -> Option<bool>,
-    mut well: impl FnMut(MarkedZip),
-) {
-    let started = std::time::Instant::now();
-    for zip in marked {
-        if started.elapsed() >= patience {
-            return;
-        }
-        match look(&zip) {
-            Some(true) => well(zip),
-            Some(false) => {
-                kept.lock()
-                    .unwrap_or_else(|held| held.into_inner())
-                    .insert(zip);
-            }
-            None => {}
-        }
-    }
-}
-
-/// `None`: its storage did not answer. A link keeps its mark and costs no
-/// look: reading it is refused anyway, and most lead to remote storage.
-fn reads_well(zip: &MarkedZip) -> Option<bool> {
-    if std::fs::symlink_metadata(&zip.path).is_ok_and(|file| file.is_symlink()) {
-        return Some(false);
-    }
-    let _permit = crate::storage_gate::permit_waiting(&zip.path, 0).ok()?;
-    Some(zip.reads_well_now())
-}
-
 /// Records what a look found. `None` (no answer in time) leaves every
 /// known entry, marked "could not be checked".
 /// True when something was written that changes what the library lists.
@@ -345,8 +254,8 @@ mod tests {
     use archivefs_core::launch::installed_game::{InstalledGameIdentity, InstalledGameRecord};
     use archivefs_core::{InstalledCheck, InstalledInventory};
     use std::path::PathBuf;
-    use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
     use std::time::Instant;
 
     const ROOT: &str = "/stalled-nas/rpcs3/dev_hdd0/game";
@@ -491,116 +400,5 @@ mod tests {
         file_xbox_360_discs(&path);
         let expected = archivefs_core::DISC_LAYOUT_PLATFORM_SOURCE;
         assert_eq!(system(), ("Xbox360".into(), expected.into()));
-    }
-
-    /// As r14 left a game in a ZIP over 1 GiB: a start takes the mark off,
-    /// with no scan. Storage that does not answer changes nothing.
-    #[test]
-    fn a_start_takes_the_mark_off_a_large_zip_that_reads_well() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().canonicalize().unwrap();
-        let folder = root.join("games/xbox");
-        std::fs::create_dir_all(&folder).unwrap();
-        // 1.5 GiB with a hole before its directory: no disk is used for it.
-        let zip = folder.join("Made Up Game.zip");
-        let file = std::fs::File::create(&zip).unwrap();
-        let mut writer = zip::ZipWriter::new(&file);
-        let stored = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        writer.start_file("Made Up Game.bin", stored).unwrap();
-        std::io::Write::write_all(&mut writer, b"game").unwrap();
-        writer.finish().unwrap();
-        let bytes = std::fs::read(&zip).unwrap();
-        let end = bytes.len() - 22;
-        let from = u32::from_le_bytes(bytes[end + 16..end + 20].try_into().unwrap()) as usize;
-        let (game, directory) = bytes.split_at(from);
-        let mut directory = directory.to_vec();
-        let at = 1_610_612_736_u32;
-        directory[end - from + 16..end - from + 20].copy_from_slice(&at.to_le_bytes());
-        std::fs::write(&zip, game).unwrap();
-        let file = std::fs::File::options().write(true).open(&zip).unwrap();
-        std::os::unix::fs::FileExt::write_all_at(&file, &directory, at.into()).unwrap();
-        drop(file);
-        let path = root.join("library.sqlite3");
-        let mut database = Database::open_or_create(&path).unwrap();
-        let config = archivefs_core::Config {
-            configured_source_roots: None,
-            source_folders: vec![root.join("games")],
-            mount_root: root.join("mounts"),
-            ratarmount_bin: "ratarmount".into(),
-            master_rom_root: None,
-        };
-        archivefs_core::scan_and_persist(&mut database, &config, "test").unwrap();
-        drop(database);
-        let health = || {
-            let database = Database::open_read_only(&path).unwrap();
-            database
-                .load_archives()
-                .unwrap()
-                .remove(0)
-                .last_known_health
-        };
-        let marked = archivefs_core::ArchiveHealth::RetryAvailable.to_string();
-        assert_ne!(health(), marked, "the scan does not mark it");
-        assert!(!clear_marks_without_a_fault(&path), "nothing to do");
-        rusqlite::Connection::open(&path)
-            .unwrap()
-            .execute("UPDATE archives SET last_known_health = ?1", [&marked])
-            .unwrap();
-        let waiting = Database::open_read_only(&path)
-            .unwrap()
-            .marked_zips()
-            .unwrap();
-        assert_eq!(waiting.len(), 1);
-        let silent = crate::storage_gate::on_unanswered_remote_storage(|| reads_well(&waiting[0]));
-        assert_eq!(silent, None);
-        // A link is settled before its storage is asked.
-        let mut link = waiting[0].clone();
-        link.path = root.join("link.zip");
-        std::os::unix::fs::symlink(&zip, &link.path).unwrap();
-        let linked = crate::storage_gate::on_unanswered_remote_storage(|| reads_well(&link));
-        assert_eq!(linked, Some(false));
-        assert!(clear_marks_without_a_fault(&path));
-        assert_ne!(health(), marked);
-
-        // A look that runs out of time at one that fails is not stuck there:
-        // the next one goes on, and nothing is read twice.
-        let other = std::fs::File::create(folder.join("Other.zip")).unwrap();
-        std::os::unix::fs::FileExt::write_all_at(&other, game, 0).unwrap();
-        std::os::unix::fs::FileExt::write_all_at(&other, &directory, at.into()).unwrap();
-        drop(other);
-        let mut database = Database::open_or_create(&path).unwrap();
-        archivefs_core::scan_and_persist(&mut database, &config, "test").unwrap();
-        drop(database);
-        rusqlite::Connection::open(&path)
-            .unwrap()
-            .execute("UPDATE archives SET last_known_health = ?1", [&marked])
-            .unwrap();
-        let kept = Mutex::new(HashSet::new());
-        let mut read = Vec::new();
-        let mut well = 0;
-        for answers in [None, Some(false), Some(true)] {
-            let mut waiting = Database::open_read_only(&path)
-                .unwrap()
-                .marked_zips()
-                .unwrap();
-            assert_eq!(waiting.len(), 2);
-            leave_out_kept(&mut waiting, &kept);
-            let patience = Duration::from_millis(40);
-            let look = |zip: &MarkedZip| {
-                read.push(zip.path.clone());
-                std::thread::sleep(patience * 2);
-                answers
-            };
-            look_through(waiting, &kept, patience, look, |_| well += 1);
-        }
-        assert_eq!(
-            read.len(),
-            3,
-            "silent, then failing, then the other: {read:?}"
-        );
-        assert_eq!(read[0], read[1]);
-        assert_ne!(read[1], read[2]);
-        assert_eq!(well, 1);
     }
 }

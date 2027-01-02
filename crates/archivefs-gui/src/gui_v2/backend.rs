@@ -226,6 +226,11 @@ pub(super) enum Command {
         library: SharedLibrary,
         games: Vec<i64>,
     },
+    /// The game whose "not read to the end" mark went, shown without it.
+    RenewMark {
+        library: SharedLibrary,
+        cleared: archivefs_core::ClearedMark,
+    },
     BuildProblemSummary {
         library: SharedLibrary,
         duplicates: Option<DuplicateReport>,
@@ -518,6 +523,7 @@ impl Command {
             Command::RommOperation { .. } => "RommOperation",
             Command::Filter { .. } => "Filter",
             Command::RenewGames { .. } => "RenewGames",
+            Command::RenewMark { .. } => "RenewMark",
             Command::BuildProblemSummary { .. } => "BuildProblemSummary",
             Command::Detail { .. } => "Detail",
             Command::Verify { .. } => "Verify",
@@ -1464,7 +1470,7 @@ fn clear_unfinished_safety_copies(path: &std::path::Path) {
 /// before it finishes, so a page without animation shows it at once.
 static WINDOW: std::sync::Mutex<Option<eframe::egui::Context>> = std::sync::Mutex::new(None);
 
-fn wake_window() {
+pub(super) fn wake_window() {
     if let Some(window) = WINDOW
         .lock()
         .unwrap_or_else(|held| held.into_inner())
@@ -1805,9 +1811,7 @@ pub(super) fn execute(
                     // for its upgrade: nothing is written to it then.
                     let named =
                         shown.upgrade.is_none() && super::folder_names_look::before_read(&path);
-                    let readable = shown.upgrade.is_none()
-                        && super::installed_look::clear_marks_without_a_fault(&path);
-                    let (shown, rest) = if installed_look() || named || readable {
+                    let (shown, rest) = if installed_look() || named {
                         // Taken before the rows are read: the library as the
                         // looks left it.
                         let stamp = Database::open_read_only(&path)
@@ -1877,6 +1881,12 @@ pub(super) fn execute(
         Command::RenewGames { library, games } => contained(|| {
             Ok(Payload::GamesRenewed(
                 super::library_renewal::renewed_now(&library, &games).map(Arc::new),
+            ))
+        })
+        .or(Ok(Payload::GamesRenewed(None))),
+        Command::RenewMark { library, cleared } => contained(|| {
+            Ok(Payload::GamesRenewed(
+                super::marked_zips::renewed_now(&library, &cleared).map(Arc::new),
             ))
         })
         .or(Ok(Payload::GamesRenewed(None))),

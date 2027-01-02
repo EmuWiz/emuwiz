@@ -21581,7 +21581,8 @@ echo "$out"
         let forget = "DELETE FROM scan_fingerprints WHERE relative_path = ?1";
         only(&database, forget, "unproven");
 
-        let seen: Vec<_> = (database.marked_zips().unwrap().into_iter())
+        let seen: Vec<_> = (rows.iter())
+            .filter_map(|row| database.marked_zip(row.id).unwrap())
             .filter(|zip| zip.reads_well_now())
             .collect();
         let mut read: Vec<_> = seen.iter().map(|zip| zip.path.clone()).collect();
@@ -21590,7 +21591,12 @@ echo "$out"
         // Something else recorded the file anew before the answer was saved.
         let newer = "UPDATE archives SET size_bytes = size_bytes + 1 WHERE relative_path = ?1";
         only(&database, newer, "late");
-        assert_eq!(database.clear_marks_of(&seen).unwrap(), 1);
+        let cleared: Vec<_> = (seen.iter())
+            .filter_map(|zip| database.clear_mark_of(zip).unwrap())
+            .collect();
+        assert_eq!(cleared.len(), 1);
+        let (_, counter) = cleared[0].counter.unwrap();
+        assert_eq!(database.library_change_counter().unwrap(), Some(counter));
         assert_eq!(
             marked(&database),
             ["changed", "cut", "gone", "holed", "late", "unproven"]

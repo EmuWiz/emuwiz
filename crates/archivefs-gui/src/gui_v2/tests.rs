@@ -145,6 +145,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         load_job: None,
         games_to_renew: None,
         renewing: None,
+        marked_game: Default::default(),
         frame_watch: None,
         scan_job: None,
         artwork_job: None,
