@@ -445,8 +445,8 @@ mod tests {
             &found.game_key
         ));
         assert!(key(&game, "CasioLoopy").is_some());
-        // No machine of MAME's: as before.
-        assert!(key(&game, "Sharp X68000").is_none());
+        // Not one of these machines, and no ZIP among its formats: as before.
+        assert!(key(&game, "Videopac").is_none());
         // Two files, another kind of file, nothing, no ZIP at all, or a tape
         // in the ZIP of a machine that puts a ZIP in its disk drive.
         for (name, holds) in [
