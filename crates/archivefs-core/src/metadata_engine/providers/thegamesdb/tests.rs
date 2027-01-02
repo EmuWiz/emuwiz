@@ -252,7 +252,7 @@ fn automatic_work_leaves_the_last_and_the_bought_requests_to_the_person() {
     // Also after a restart: a new one reads the same note.
     assert!(matches!(
         ask(&provider(true), &evidence(), &nothing),
-        ScrapeOutcome::Unavailable { .. }
+        ScrapeOutcome::NotApplicable { .. }
     ));
     assert_eq!(asked(), first);
     assert!(matches!(
@@ -260,11 +260,31 @@ fn automatic_work_leaves_the_last_and_the_bought_requests_to_the_person() {
         ScrapeOutcome::Found(_)
     ));
     assert!(asked() > first);
+    let until = || -> u64 {
+        std::fs::read_to_string(root.path().join(USED_UP_FILE_NAME))
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    assert!(until() <= now_unix() + ALLOWANCE_PAUSE_SECONDS);
     // A day later it looks once more whether a new month has begun.
     std::fs::write(root.path().join(USED_UP_FILE_NAME), "1").unwrap();
     let before = asked();
     ask(&provider(true), &evidence(), &nothing);
     assert!(asked() > before);
+    // None left: that look itself would take a bought one, so it waits for
+    // the new month.
+    let none = TestServer::start(|_| {
+        Response::ok(
+            r#"{"data":{"games":[]},"remaining_monthly_allowance":0,"extra_allowance":50}"#,
+        )
+    });
+    std::fs::write(root.path().join(USED_UP_FILE_NAME), "1").unwrap();
+    let emptied = TheGamesDb::new(&transport, ProviderKey::parse(TEST_KEY), root.path())
+        .with_base(&none.origin)
+        .automatic(true);
+    ask(&emptied, &evidence(), &nothing);
+    assert!(until() > now_unix() + 30 * ALLOWANCE_PAUSE_SECONDS);
 }
 
 #[test]

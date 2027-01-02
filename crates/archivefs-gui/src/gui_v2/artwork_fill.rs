@@ -1717,6 +1717,19 @@ mod tests {
         let libretro = Provider::LibretroThumbnails;
         assert_eq!(answer_of(&report(libretro, 0, 1)), Answer::Nobody);
         assert_eq!(answer_of(&report(libretro, 1, 0)), Answer::Finished);
+        // Not asked now, while the others were asked lately: no failure, so
+        // the search does not hold back as if nobody could be reached.
+        let mut kept_for_the_person = report(Provider::TheGamesDb, 0, 0);
+        kept_for_the_person.steps = vec![
+            (Provider::Igdb, ProviderStep::NotFoundRecently),
+            (
+                Provider::TheGamesDb,
+                ProviderStep::NotApplicable {
+                    detail: String::new(),
+                },
+            ),
+        ];
+        assert_eq!(answer_of(&kept_for_the_person), Answer::Finished);
         // Another provider's answer came over the network.
         assert_eq!(
             answer_of(&report(Provider::SteamGridDb, 0, 1)),

@@ -157,9 +157,10 @@ impl State {
         }
         ui.add_space(4.0);
         ui.label(
-            "Automatic artwork asks the providers you allow. None of them can charge \
-             you through EmuWiz, and extra TheGamesDB requests you may have bought are \
-             kept for your own use.",
+            "Automatic artwork asks the providers you allow. Hasheous, Libretro \
+             thumbnails, SteamGridDB, IGDB and TheGamesDB cannot charge you through \
+             EmuWiz. Extra TheGamesDB requests you may have bought are kept for your \
+             own use.",
         );
         for (provider, name) in PROVIDERS {
             if is_free(provider) {

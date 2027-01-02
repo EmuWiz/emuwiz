@@ -560,10 +560,10 @@ impl<'a> Scraper<'a> {
                 // Asked only for more: another game's answer does not push out
                 // the one in use, nor its pictures.
                 let another = in_use.filter(|in_use| {
-                    record
-                        .providers
-                        .get(&provider)
-                        .is_some_and(|now| now.provider_game_id != in_use.provider_game_id)
+                    record.providers.get(&provider).is_some_and(|now| {
+                        now.provider_game_id != in_use.provider_game_id
+                            || (now.provider_game_id.is_none() && now.title != in_use.title)
+                    })
                 });
                 if let Some(in_use) = another {
                     record.providers.insert(provider, in_use);

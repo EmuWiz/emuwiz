@@ -38,6 +38,7 @@ const MAX_CANDIDATES: usize = 5;
 const ALLOWANCE_PAUSE_SECONDS: u64 = 24 * 60 * 60;
 /// Requests of each month that automatic work leaves for the person.
 const KEPT_FOR_THE_PERSON: i64 = 100;
+const MONTH_SECONDS: u64 = 31 * 24 * 60 * 60;
 const USED_UP_FILE_NAME: &str = "thegamesdb-month-used-up";
 
 /// Canonical EmuWiz platform id -> TheGamesDB platform ids.
@@ -139,6 +140,9 @@ struct Envelope<D, I = serde_json::Value> {
     remaining_monthly_allowance: Option<i64>,
     #[serde(default)]
     extra_allowance: Option<i64>,
+    /// Seconds until the monthly requests are given anew.
+    #[serde(default)]
+    allowance_refresh_timer: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -226,7 +230,7 @@ pub struct TheGamesDb<'a> {
     base: String,
     /// Work nobody asked for; see [`Self::automatic`].
     automatic: bool,
-    /// Holds the time the month's requests were last seen nearly used up.
+    /// Holds the time until which nothing is asked automatically.
     used_up_path: PathBuf,
 }
 
@@ -251,8 +255,9 @@ impl<'a> TheGamesDb<'a> {
 
     /// For automatic work. The key's "extra allowance" can be bought and does
     /// not come back, so it is left for the person, with the last of the
-    /// month's own requests: from then on nothing more is asked, but for one
-    /// look a day whether a new month has begun.
+    /// month's own requests: from then on nothing more is asked until a new
+    /// month begins, or, where the answer does not say when, but for one look
+    /// a day while any are left.
     pub fn automatic(mut self, automatic: bool) -> Self {
         self.automatic = automatic;
         self
@@ -261,8 +266,8 @@ impl<'a> TheGamesDb<'a> {
     fn rest_is_for_the_person(&self) -> bool {
         std::fs::read_to_string(&self.used_up_path)
             .ok()
-            .and_then(|seen| seen.trim().parse::<u64>().ok())
-            .is_some_and(|seen| now_unix() < seen + ALLOWANCE_PAUSE_SECONDS)
+            .and_then(|until| until.trim().parse::<u64>().ok())
+            .is_some_and(|until| now_unix() < until)
     }
 
     /// Tests only: talk to a local test server instead of the real API.
@@ -282,9 +287,12 @@ impl<'a> TheGamesDb<'a> {
             detail: format!("TheGamesDB: {detail}"),
         };
         if self.automatic && self.rest_is_for_the_person() {
-            return Err(unavailable(
-                "this month's requests are nearly used up; the rest are kept for you".to_string(),
-            ));
+            // Not a failure: it is simply not asked now.
+            return Err(ScrapeOutcome::NotApplicable {
+                detail: "this month's TheGamesDB requests are nearly used up; the rest are kept \
+                         for you"
+                    .to_string(),
+            });
         }
         let mut url = url::Url::parse(&format!("{}{path}", self.base))
             .map_err(|_| unavailable("the request could not be built".to_string()))?;
@@ -320,11 +328,16 @@ impl<'a> TheGamesDb<'a> {
         let envelope: Envelope<D, I> = serde_json::from_slice(&bytes)
             .map_err(|_| unavailable("the answer was not in the expected form".to_string()))?;
         if self.automatic
-            && envelope
-                .remaining_monthly_allowance
-                .is_some_and(|left| left <= KEPT_FOR_THE_PERSON)
+            && let Some(left) = envelope.remaining_monthly_allowance
+            && left <= KEPT_FOR_THE_PERSON
         {
-            std::fs::write(&self.used_up_path, now_unix().to_string())
+            // With none left, even one look would use a bought request.
+            let wait = match envelope.allowance_refresh_timer {
+                Some(seconds) if seconds > 0 => (seconds as u64).min(MONTH_SECONDS),
+                _ if left <= 0 => MONTH_SECONDS,
+                _ => ALLOWANCE_PAUSE_SECONDS,
+            };
+            std::fs::write(&self.used_up_path, (now_unix() + wait).to_string())
                 .map_err(|error| unavailable(format!("could not be noted: {error}")))?;
         }
         Ok(envelope)
