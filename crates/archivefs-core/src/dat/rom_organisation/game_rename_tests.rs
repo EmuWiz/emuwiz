@@ -9315,6 +9315,7 @@ fn a_taken_name_is_judged_by_the_saved_checks_and_read_only_without_them() {
             raw_disks_as_dim: false,
             also_listed_as: Vec::new(),
             person_choice: None,
+            saved_without_read_at: None,
         };
         lib.db.persist_library_dat_identity(id, &saved).unwrap();
     };
@@ -9346,6 +9347,17 @@ fn a_taken_name_is_judged_by_the_saved_checks_and_read_only_without_them() {
     changed[5] ^= 1;
     std::fs::write(&held, changed).unwrap();
     assert_eq!(ask(&lib), (conflict, 1));
+    // Too large for a clean-up to compare: the same by both checks is only a
+    // candidate for Duplicates, and different by both checks is a conflict.
+    for path in [&game, &held] {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(256 * 1024 * 1024 + 1).unwrap();
+    }
+    check(&mut lib, id, &game, &one);
+    check(&mut lib, held_id, &held, &one);
+    assert_eq!(ask(&lib), (Some(RefusalKind::PossibleExtraCopy), 0));
+    check(&mut lib, held_id, &held, &other);
+    assert_eq!(ask(&lib), (conflict, 0));
 }
 
 #[test]

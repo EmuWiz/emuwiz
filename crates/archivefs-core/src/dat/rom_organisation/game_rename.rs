@@ -303,15 +303,18 @@ fn refusal_kind(
 ) -> Option<RefusalKind> {
     let conflict = entry.conflict?;
     if conflict == super::model::ConflictKind::DestinationExists {
-        let copy = match same_by_saved_checks(database, source, &entry.destination_path) {
-            Some(same) => same,
-            None => same_bytes_elsewhere(source, &entry.destination_path),
-        };
-        if copy {
-            return Some(RefusalKind::ExtraCopy);
-        }
-        if same_size_over_limit(source, &entry.destination_path) {
-            return Some(RefusalKind::PossibleExtraCopy);
+        let destination = &entry.destination_path;
+        // Over the comparing limit a copy is never called one here: a
+        // clean-up could not prove it, so Duplicates gets the pair to read.
+        let over_limit = same_size_over_limit(source, destination);
+        match same_by_saved_checks(database, source, destination) {
+            Some(false) => {}
+            _ if over_limit => return Some(RefusalKind::PossibleExtraCopy),
+            Some(true) => return Some(RefusalKind::ExtraCopy),
+            None if same_bytes_elsewhere(source, destination) => {
+                return Some(RefusalKind::ExtraCopy);
+            }
+            None => {}
         }
     }
     Some(RefusalKind::Conflict(conflict))
