@@ -329,6 +329,13 @@ fn identify_these_games_checks_them_where_it_is_pressed() {
         Ok(Default::default())
     });
     let strings = shown(&context, &mut app, DESKTOP);
-    app.auto_identify.stop_system_check();
     assert!(strings.iter().any(|line| line == follow), "{strings:?}");
+    // With numbers on the page, it says that they are older than the check.
+    let before = super::super::identify_games_page::NUMBERS_BEFORE;
+    assert!(!strings.iter().any(|line| line == before), "{strings:?}");
+    app.auto_identify.counts = Some(Default::default());
+    let strings = shown(&context, &mut app, DESKTOP);
+    app.auto_identify.stop_system_check();
+    assert!(strings.iter().any(|line| line == before), "{strings:?}");
+    assert!(!strings.iter().any(|line| line == follow), "{strings:?}");
 }

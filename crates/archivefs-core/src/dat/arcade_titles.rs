@@ -42,6 +42,9 @@ type Ranked<R> = (R, Option<String>);
 /// A list to take titles from: its rank, name and games.
 type RankedList<R> = (R, String, Vec<DatGameEntry>);
 
+/// What the lists say of one set: each list's rank, its title and its place.
+type Said<R> = Vec<(R, (String, usize))>;
+
 impl ArcadeTitles {
     pub fn from_games(list: &str, games: &[DatGameEntry]) -> Self {
         Self::from_lists(vec![((), list.to_owned(), games.to_vec())])
@@ -50,7 +53,7 @@ impl ArcadeTitles {
     fn from_lists<R: Ord + Copy>(lists: Vec<RankedList<R>>) -> Self {
         let mut names = Vec::new();
         let mut versions: BTreeMap<String, Ranked<R>> = BTreeMap::new();
-        let mut said: HashMap<String, Vec<(R, (String, usize))>> = HashMap::new();
+        let mut said: HashMap<String, Said<R>> = HashMap::new();
         for (at, (rank, name, games)) in lists.into_iter().enumerate() {
             names.push(name);
             for game in games {
@@ -236,10 +239,14 @@ type Kept = HashMap<String, (Vec<String>, Arc<ArcadeTitles>, Option<Instant>)>;
 /// How long "no usable list" is believed while the lists in use are the same.
 const NONE_KEPT_FOR: Duration = Duration::from_secs(60);
 
+/// Per system the words for the person, and whether they are why there are no
+/// titles.
+type Notes = HashMap<String, (String, bool)>;
+
 /// What there is to say about a system's lists, as last found, and whether it
 /// is why there are no titles. Apart from what was read, so that a page never
 /// waits for a list being read.
-static NOTES: Mutex<Option<HashMap<String, (String, bool)>>> = Mutex::new(None);
+static NOTES: Mutex<Option<Notes>> = Mutex::new(None);
 
 fn note_of(platform: &str) -> Option<(String, bool)> {
     let notes = NOTES.lock().unwrap_or_else(|e| e.into_inner());
