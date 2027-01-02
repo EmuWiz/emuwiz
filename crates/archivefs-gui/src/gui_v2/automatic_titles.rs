@@ -49,6 +49,8 @@ pub(super) struct Done {
     /// Titles set, by system.
     pub set: BTreeMap<String, usize>,
     pub for_review: usize,
+    /// Old titles saved for an Undo that was cut off; the pass ends there.
+    pub put_back: usize,
 }
 
 /// Why a pass saved nothing, or nothing more.
@@ -140,9 +142,16 @@ pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left>
         // EmuWiz was closed in the middle: History lists the change, with its
         // Undo, if it reached the library.
         give_way()?;
-        archivefs_core::Database::open_existing(around.database)
+        let put_back = archivefs_core::Database::open_existing(around.database)
             .map_err(failed)?
             .settle_title_changes(around.receipts);
+        if put_back > 0 {
+            // `library` still shows the other titles: it is read again first.
+            return Ok(Done {
+                put_back,
+                ..Done::default()
+            });
+        }
         facts = TitleFacts::read(around.receipts);
     }
     if facts.unread() {
@@ -292,6 +301,12 @@ pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left>
 
 /// The one sentence after titles were set.
 pub(super) fn said(done: &Done) -> Option<String> {
+    if done.put_back > 0 {
+        return Some(format!(
+            "An Undo that was interrupted is now finished. Old titles put back: {}.",
+            thousands(done.put_back)
+        ));
+    }
     let total: usize = done.set.values().sum();
     if total == 0 {
         return None;

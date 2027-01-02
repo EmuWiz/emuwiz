@@ -316,7 +316,7 @@ impl TitleFacts {
         for receipt in receipts.into_iter().rev() {
             facts.ever_automatic |=
                 receipt.automatic.is_some() && receipt.state != TitleState::Applying;
-            facts.unsettled |= receipt.state == TitleState::Applying;
+            facts.unsettled |= receipt.state == TitleState::Applying || receipt.unfinished;
             for change in receipt.changes {
                 let title = hashed(change.new_title.as_str());
                 let name = hashed(stem_of(&change.path).as_str());
@@ -528,9 +528,10 @@ pub fn note_asked(receipts: &Path, key: &str) {
 
 impl Database {
     /// Looks up in the library whether a change that was cut off is there:
-    /// one that is gets its Undo in History, one that is not is forgotten.
-    pub fn settle_title_changes(&self, dir: &Path) {
-        self.settle_applying_title_receipts(dir);
+    /// one that is gets its Undo in History, one that is not is forgotten. An
+    /// Undo that was cut off is finished; how many titles that put back.
+    pub fn settle_title_changes(&mut self, dir: &Path) -> usize {
+        self.settle_title_receipts(dir)
     }
 
     /// [`Self::apply_title_changes`] for titles nobody asked for: the same
