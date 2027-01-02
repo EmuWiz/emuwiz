@@ -230,11 +230,13 @@ fn poll_standalone(state: &mut StandalonePatchPageState) -> bool {
             }
             Ok(Err(error)) => {
                 state.failure = Some(error);
+                patch_output_recovery::look_again(&mut state.recovery);
                 changed = true;
             }
             Err(TryRecvError::Empty) => state.applying = Some(receiver),
             Err(TryRecvError::Disconnected) => {
                 state.failure = Some("The patch apply worker stopped early.".into());
+                patch_output_recovery::look_again(&mut state.recovery);
                 changed = true;
             }
         }
@@ -1176,7 +1178,8 @@ fn package_fit(state: ModCompatibilityState) -> Fit {
 
 fn patch_fit(compatibility: PatchCompatibility) -> Fit {
     match compatibility {
-        PatchCompatibility::Compatible => Fit::ThisVersion,
+        // The patch file only carries a CRC32 to compare with.
+        PatchCompatibility::Compatible => Fit::Likely,
         PatchCompatibility::Incompatible => Fit::OtherVersion,
         PatchCompatibility::ReviewRequired | PatchCompatibility::Unknown => Fit::Unknown,
     }
@@ -1949,8 +1952,32 @@ mod fit_tests {
     use super::*;
 
     #[test]
+    fn a_patch_that_breaks_off_has_its_leftovers_looked_for_again() {
+        let folder = tempfile::tempdir().unwrap();
+        let game = folder.path().join("game.rom");
+        let context = egui::Context::default();
+        let mut state = StandalonePatchPageState::default();
+        let show = |state: &mut StandalonePatchPageState| {
+            let _ = context.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    patch_output_recovery::show(ui, &mut state.recovery, &game);
+                });
+            });
+        };
+        show(&mut state);
+        assert!(state.recovery.looked_at(&game));
+        let (sender, receiver) = mpsc::channel();
+        sender.send(Err("the drive is full".into())).unwrap();
+        state.applying = Some(receiver);
+        assert!(poll_standalone(&mut state));
+        assert!(!state.recovery.looked_at(&game));
+        show(&mut state);
+        assert!(state.recovery.looked_at(&game));
+    }
+
+    #[test]
     fn a_patch_that_is_not_proven_to_fit_never_says_it_was_made_for_this_version() {
-        assert_eq!(patch_fit(PatchCompatibility::Compatible), Fit::ThisVersion);
+        assert_eq!(patch_fit(PatchCompatibility::Compatible), Fit::Likely);
         assert_eq!(
             patch_fit(PatchCompatibility::Incompatible),
             Fit::OtherVersion

@@ -18,6 +18,8 @@ use crate::ui::theme;
 pub(crate) enum Fit {
     /// Matched by the game's own ID or checksum.
     ThisVersion,
+    /// A short checksum agrees, or would after a header is taken off.
+    Likely,
     /// A general setting, or a match that was not proven.
     Experimental,
     /// Nothing says which version it is for.
@@ -30,6 +32,7 @@ impl Fit {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::ThisVersion => "Made for this version",
+            Self::Likely => "Probably made for this version",
             Self::Experimental => "Experimental: not tested with this game",
             Self::Unknown => "Not known if it fits this version",
             Self::OtherVersion => "Not made for this version",
@@ -39,7 +42,7 @@ impl Fit {
     pub(crate) fn chip(self, ui: &mut egui::Ui) {
         let tone = match self {
             Self::ThisVersion => Chip::Good,
-            Self::Experimental | Self::Unknown => Chip::Attention,
+            Self::Likely | Self::Experimental | Self::Unknown => Chip::Attention,
             Self::OtherVersion => Chip::Problem,
         };
         page_kit::status_chip(ui, self.label(), tone);

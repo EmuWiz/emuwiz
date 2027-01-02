@@ -28,6 +28,13 @@ pub(super) struct RecoveryPageState {
     status: Option<(bool, String)>,
 }
 
+#[cfg(test)]
+impl RecoveryPageState {
+    pub(super) fn looked_at(&self, game: &Path) -> bool {
+        self.selected_game.as_deref() == Some(game)
+    }
+}
+
 enum Record {
     Inspected {
         inspection: Inspection,
@@ -83,6 +90,14 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut RecoveryPageState, game: &Path
             show_record(ui, state, index);
         }
     });
+}
+
+/// A patch just broke off: what it left is looked for when the page is next
+/// drawn, as when the game is opened.
+pub(super) fn look_again(state: &mut RecoveryPageState) {
+    if state.running.is_none() {
+        state.selected_game = None;
+    }
 }
 
 fn select_game(state: &mut RecoveryPageState, game: &Path, context: egui::Context) {
