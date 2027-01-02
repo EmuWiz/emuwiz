@@ -349,6 +349,7 @@ fn print_report(
 
 pub(crate) const BREAKDOWN_USAGE: &str = "\
 emuwiz-cli collection breakdown [--database <file>] [--rename <system>]...
+                                [--every-storage]
 
 Read-only. For every system: where the app's own count places each game, and,
 for every saved verified result, whether the app still counts it as current
@@ -358,10 +359,15 @@ reads no game content and changes nothing. Output: one JSON object per line.
 
   --rename <system>   also run the Rename page's own preview (catalogue names)
                       for every game of that system, and count what it would
-                      do and why not (repeatable). Games in mounted
+                      do and why not (repeatable). The games are those the
+                      page lists: records of a folder removed from the
+                      settings are not among them. \"Unknown system\" asks for
+                      the games no system is known for. Games in mounted
                       collections of archives on this computer are counted
                       as read-only. Games on storage that is, or may be, on a
                       network are not asked: they are counted as left out.
+  --every-storage     ask for those too, as the page does. Can take long when
+                      such storage is slow to answer.
   --carry-over        first do what the app's start does: move saved results
                       to renamed lists of the same content (reads no game).
                       WRITES the database given: use it on a copy only.";
@@ -372,6 +378,7 @@ fn breakdown(args: Vec<String>) -> Outcome {
     use std::collections::BTreeMap;
     let mut database = None;
     let mut rename_systems: Vec<String> = Vec::new();
+    let mut every_storage = false;
     let mut carry_over = false;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -381,6 +388,7 @@ fn breakdown(args: Vec<String>) -> Outcome {
                 return Ok(());
             }
             "--carry-over" => carry_over = true,
+            "--every-storage" => every_storage = true,
             "--rename" => rename_systems.push(args.next().ok_or("--rename needs a system")?),
             "--database" => {
                 database = Some(absolute(&args.next().ok_or("--database needs a file")?))
@@ -486,7 +494,7 @@ fn breakdown(args: Vec<String>) -> Outcome {
         serde_json::json!({"kind": "count_done", "catalogues_changed": counts.catalogues_changed})
     );
     if !rename_systems.is_empty() {
-        rename_eligibility(&database, &configured, &rename_systems)?;
+        rename_eligibility(&database, &configured, &rename_systems, every_storage)?;
     }
     Ok(())
 }
@@ -712,6 +720,9 @@ fn storage_left_out(kind: StorageKind) -> Option<&'static str> {
     }
 }
 
+/// What the pages call the system of a game none is known for.
+const NO_SYSTEM: &str = "Unknown system";
+
 /// The Rename page's own preview, per system: how many games it would
 /// rename, leave as they are, and why it would not rename the rest.
 fn rename_eligibility(
@@ -721,20 +732,25 @@ fn rename_eligibility(
         archivefs_core::dat::configured_catalogues::ConfiguredCatalogue,
     >,
     systems: &[String],
+    every_storage: bool,
 ) -> Outcome {
     use archivefs_core::dat::rom_organisation::{game_rename, name_sources};
     use std::collections::BTreeMap;
     let db = archivefs_core::Database::open_read_only(database)?;
     let mounts = ArchiveMounts::load();
-    let archives = db.load_archives()?;
+    // The games the page lists, or the two never add up to the same number.
+    let archives = archivefs_core::record_standing::load_current_archives(&db, database)?;
     let saves = game_rename::RetroArchSaveLocations::discover();
     for system in systems {
         let mut left_out: BTreeMap<&'static str, usize> = BTreeMap::new();
         let games: Vec<name_sources::RuleGame> = archives
             .iter()
             .filter(|game| game.last_verified_missing_at.is_none())
-            .filter(|game| game.platform.as_deref() == Some(system.as_str()))
+            .filter(|game| game.platform.as_deref().unwrap_or(NO_SYSTEM) == system)
             .filter(|game| {
+                if every_storage {
+                    return true;
+                }
                 let why = storage_left_out(mounts.kind_reached(&game.absolute_path));
                 if let Some(why) = why {
                     *left_out.entry(why).or_default() += 1;
