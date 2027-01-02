@@ -593,6 +593,14 @@ impl Game {
             .then_some(known)
     }
 
+    /// The title the game's own file gives from inside, while it counts: saved
+    /// earlier, so no file is read for it, and never of a verified game.
+    pub fn title_from_inside(&self) -> Option<&str> {
+        self.counted_title()
+            .filter(|known| known.stands_beside_no_match())
+            .map(|known| known.title.as_str())
+    }
+
     fn titled_by_its_file(&self) -> bool {
         let path = &self.archive.absolute_path;
         [path.file_stem(), path.file_name()]
@@ -2749,6 +2757,14 @@ mod tests {
             ),
         );
         assert_eq!(image.title_to_read(), "Stunt Track Racer");
+        assert_eq!(image.title_from_inside(), Some("Stunt Track Racer"));
+        let mut verified = image.clone();
+        verified.mark_dat_exact(None);
+        assert_eq!(
+            verified.title_from_inside(),
+            None,
+            "its verified name counts"
+        );
         assert!(image.search.contains("stunt track racer"));
         assert_eq!(image.dat_identity_summary(), "Title known");
         // Counted once, and never as verified.

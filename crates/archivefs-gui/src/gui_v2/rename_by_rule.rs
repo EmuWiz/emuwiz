@@ -2382,14 +2382,17 @@ impl App {
             .collect()
     }
 
-    /// The title each game's own file gave, where its saved identity report
-    /// has one (a disc header). Never a catalogue name.
-    fn rule_games_detected(&self) -> std::collections::HashMap<std::path::PathBuf, (String, bool)> {
+    /// The title each game's own file gave, where the library has one saved (a
+    /// disc header, or the install inside an Amiga file). Never a catalogue
+    /// name; no file is read here.
+    fn rule_games_detected(
+        &self,
+    ) -> std::collections::HashMap<std::path::PathBuf, (String, titles::DetectedFrom)> {
         self.rule_game_ids()
             .into_values()
             .filter_map(|id| self.library.game(id))
             .filter_map(|game| {
-                let title = titles::detected_from_report(game.archive.identity_report.as_ref()?)?;
+                let title = titles::detected_of(game)?;
                 Some((game.archive.absolute_path.clone(), title))
             })
             .collect()
@@ -2426,6 +2429,7 @@ impl App {
             self.rename_rule.gone = self.rule_games_gone();
             titles::set_scummvm(self.rule_games_scummvm());
             titles::set_detected(self.rule_games_detected());
+            self.rename_rule.titles.detected_unread = self.library.checks_pending();
             self.rename_rule.start_preview(games);
         }
     }
@@ -2433,6 +2437,12 @@ impl App {
     /// Collects the rename workers every frame, whatever page is open, and
     /// keeps Activity saying that an Apply is running.
     pub(super) fn poll_rename_rule(&mut self, ctx: &egui::Context) {
+        // The library reads its known titles last, maybe after the preview
+        // began: they are offered as soon as it has them.
+        if self.rename_rule.titles.detected_unread && !self.library.checks_pending() {
+            self.rename_rule.titles.detected_unread = false;
+            titles::set_detected(self.rule_games_detected());
+        }
         let finished = self.rename_rule.poll();
         self.note_games_out_of_reach();
         self.settle_earlier_undo_attempts();
@@ -4990,6 +5000,118 @@ mod tests {
         }
     }
 
+    /// An Amiga image its own install names, in a file that may be renamed:
+    /// the title is offered with where it came from, waits for the person,
+    /// changes no file name and no count, and never stands before a verified
+    /// name or a title the person chose.
+    #[test]
+    fn a_title_read_from_inside_is_offered_as_a_title_and_nothing_more() {
+        use archivefs_core::dat::rom_organisation::name_sources as names;
+        let row_of = |n: usize, why: &str| {
+            let mut row = synthetic_row(n, Vec::new());
+            row.source = format!("/library/amiga/MadeUp{n}_v1.0.hdf").into();
+            row.current = format!("MadeUp{n}_v1.0.hdf");
+            row.title = format!("MadeUp{n}_v1.0");
+            row.preview = Err(why.into());
+            row
+        };
+        let waiting = row_of(0, names::NO_VERIFIED_NAME);
+        let mut chosen = row_of(1, names::NO_VERIFIED_NAME);
+        chosen.title = "My own title".into();
+        let mut verified = row_of(2, names::NAME_UNCHANGED);
+        verified.agreed = Some(names::CandidateName {
+            stem: "MadeUp2_v1.0".into(),
+            label: "catalogue Test".into(),
+            status: names::CandidateStatus::Applicable,
+            audited: None,
+            disc_tracks: Vec::new(),
+        });
+        let typed = row_of(3, names::NO_VERIFIED_NAME);
+        // One whose file name can never change is offered it just the same.
+        let mut mounted = row_of(4, names::NO_VERIFIED_NAME);
+        mounted.source = "/mnt/ratarmount/amiga/MadeUp4_v1.0.hdf".into();
+        let rows = vec![waiting, chosen, verified, typed, mounted];
+        let inside = |row: &RuleRow| {
+            let n = row.current.chars().find(char::is_ascii_digit).unwrap();
+            let title = format!("Inside Title {n}");
+            (row.source.clone(), (title, titles::DetectedFrom::Inside))
+        };
+        let found: std::collections::HashMap<_, _> = rows.iter().map(inside).collect();
+        let mut state = RuleState {
+            kind: RuleKind::Catalogue,
+            rows: rows.clone(),
+            ..Default::default()
+        };
+        let typed_path = rows[3].source.clone();
+        state
+            .titles
+            .typed
+            .insert(typed_path.clone(), "Typed".into());
+        let counts = |state: &RuleState| {
+            [
+                RowFilter::NotChecked,
+                RowFilter::Review,
+                RowFilter::Ready,
+                RowFilter::Titles,
+                RowFilter::KeepsName,
+                RowFilter::Catalogue,
+            ]
+            .map(|filter| view::count_now(state, filter))
+        };
+        titles::set_detected(Default::default());
+        let without = counts(&state);
+        titles::set_detected(found);
+        assert_eq!(counts(&state), without, "no count changes");
+        let offered = |state: &RuleState, n: usize| {
+            titles::inside_to_offer(&state.rows[n], RuleKind::Catalogue, &state.titles)
+        };
+        assert_eq!(offered(&state, 0).as_deref(), Some("Inside Title 0"));
+        assert_eq!(offered(&state, 1), None, "a chosen title stays");
+        assert_eq!(offered(&state, 2), None, "a verified name counts first");
+        assert_eq!(offered(&state, 3), None, "a typed title counts first");
+        assert_eq!(offered(&state, 4).as_deref(), Some("Inside Title 4"));
+        // Nothing is chosen by itself.
+        let pending = |state: &RuleState| {
+            titles::pending(&state.rows, &state.excluded, state.kind, &state.titles)
+                .into_iter()
+                .map(|(path, _, new)| (path, new.text().to_owned()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(pending(&state), [(typed_path.clone(), "Typed".into())]);
+        let ctx = egui::Context::default();
+        card_frame(&ctx, &mut state, Vec::new());
+        let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+        for said in [
+            "Suggested title: Inside Title 0 (read from the file, not verified)",
+            "Suggested title: Inside Title 4 (read from the file, not verified)",
+            "Use 2 detected titles",
+            "Rename 0 games",
+        ] {
+            assert!(text_rect(&output, said).is_some(), "{said}");
+        }
+        for other in ["Inside Title 1", "Inside Title 2", "Inside Title 3"] {
+            assert!(text_rect(&output, other).is_none(), "{other}");
+        }
+        // Chosen for every game at once: only the two it was offered for.
+        let all: Vec<_> = rows.iter().map(|row| row.source.clone()).collect();
+        state.titles.detected.accept(all);
+        assert_eq!(
+            pending(&state),
+            [
+                (rows[0].source.clone(), "Inside Title 0".into()),
+                (typed_path, "Typed".into()),
+                (rows[4].source.clone(), "Inside Title 4".into()),
+            ]
+        );
+        assert_eq!(
+            format!("{:?}", state.rows),
+            format!("{rows:?}"),
+            "no row and no proposed name changes"
+        );
+        let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+        assert!(text_rect(&output, "Rename 0 games").is_some());
+    }
+
     /// A 7z or RAR that may not be renamed is no fault of the file either.
     #[test]
     fn a_7z_or_rar_that_keeps_its_name_needs_no_review() {
@@ -6763,8 +6885,14 @@ mod scummvm_tests {
         assert!(!titles::title_only(&open_game), "a writable game is not");
         titles::set_detected(
             [
-                (game.clone(), ("Header Title".to_string(), false)),
-                (open_game.clone(), ("Other Title".to_string(), false)),
+                (
+                    game.clone(),
+                    ("Header Title".to_string(), titles::DetectedFrom::Header),
+                ),
+                (
+                    open_game.clone(),
+                    ("Other Title".to_string(), titles::DetectedFrom::Header),
+                ),
             ]
             .into(),
         );
@@ -6823,7 +6951,7 @@ mod scummvm_tests {
             archivefs_core::game_identity::inspect_catalogued_game_identity(&path, Some("Wii"));
         assert_eq!(
             titles::detected_from_report(&report),
-            Some(("My Title".to_string(), false))
+            Some(("My Title".to_string(), titles::DetectedFrom::Header))
         );
     }
 
@@ -6833,8 +6961,14 @@ mod scummvm_tests {
         let named = std::path::PathBuf::from("/games-n64-test/Zelda.z64");
         titles::set_detected(
             [
-                (bare.clone(), ("STARFOX64".to_string(), true)),
-                (named.clone(), ("ZELDA".to_string(), true)),
+                (
+                    bare.clone(),
+                    ("STARFOX64".to_string(), titles::DetectedFrom::RawHeader),
+                ),
+                (
+                    named.clone(),
+                    ("ZELDA".to_string(), titles::DetectedFrom::RawHeader),
+                ),
             ]
             .into(),
         );
@@ -6847,7 +6981,13 @@ mod scummvm_tests {
         );
         assert_eq!(titles::detected_title(&named_row), None);
         // A header read as ordinary text (a disc) is not held back.
-        titles::set_detected([(named.clone(), ("Zelda Disc".to_string(), false))].into());
+        titles::set_detected(
+            [(
+                named.clone(),
+                ("Zelda Disc".to_string(), titles::DetectedFrom::Header),
+            )]
+            .into(),
+        );
         assert_eq!(
             titles::detected_title(&named_row).as_deref(),
             Some("Zelda Disc")
