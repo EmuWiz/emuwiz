@@ -210,18 +210,41 @@ pub(super) struct MediaIndex {
 /// Whether reading `path` means waiting for something other than this
 /// computer's own disks, by the mount table alone. What cannot be told is read
 /// as it always was. A link is followed to the folder it names.
-fn waits_on(mounts: &archivefs_core::dat::archive_mounts::ArchiveMounts, path: &Path) -> bool {
+fn waits_on(
+    mounts: &archivefs_core::dat::archive_mounts::ArchiveMounts,
+    links: &mut archivefs_core::scan_links::LinkResolver,
+    path: &Path,
+) -> bool {
     use archivefs_core::dat::archive_mounts::StorageKind;
     let far = |path: &Path| {
         let kind = mounts.kind(path);
         kind != StorageKind::NotKnown && !kind.is_local()
     };
-    far(path) || std::fs::canonicalize(path).is_ok_and(|real| far(&real))
+    // Each part is judged before it is looked at, so a link that leads to
+    // storage that stopped answering is never followed into it.
+    let mut real = PathBuf::new();
+    for part in path.components() {
+        real.push(part);
+        if far(&real) {
+            return true;
+        }
+        match std::fs::symlink_metadata(&real) {
+            Ok(found) if found.file_type().is_symlink() => match links.resolve(&real) {
+                Ok(end) => real = end.target,
+                Err(BrokenLinkCause::NotChecked { mount }) => return far(&mount),
+                Err(_) => return false,
+            },
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    far(&real)
 }
 
 /// See [`MediaIndex::late`].
 #[derive(Default)]
 pub(super) struct Late {
+    use archivefs_core::scan_links::BrokenLinkCause;
     pub covers: HashMap<i64, Source>,
     pub screenshots: HashMap<i64, Vec<Source>>,
 }
@@ -622,10 +645,10 @@ impl MediaIndex {
         let left_for_later = std::cell::Cell::new(false);
         let take = |root: &Path| {
             let now = !(only_near
-                && (waits_on(&mounts, root)
+                && (waits(root)
                     || ["downloaded_media", "gamelists", "Images"]
                         .iter()
-                        .any(|inside| waits_on(&mounts, &root.join(inside)))));
+                        .any(|inside| waits(&root.join(inside)))));
             if !now {
                 left_for_later.set(true);
             }
@@ -656,6 +679,8 @@ impl MediaIndex {
                 archivefs_core::emulator_environment::es_de_metadata::configured_rom_directory(
                     root,
                 ),
+        let links = std::cell::RefCell::new(archivefs_core::scan_links::LinkResolver::live(None));
+        let waits = |path: &Path| waits_on(&mounts, &mut links.borrow_mut(), path);
                 config
                     .as_ref()
                     .and_then(|config| config.master_rom_root.clone()),
@@ -761,7 +786,7 @@ impl MediaIndex {
         // the verified catalogue name only.
         let (local_thumbnails, thumbnails_left) =
             archivefs_core::metadata_engine::local_thumbnails::LocalThumbnails::discover_where(
-                |root| !(only_near && waits_on(&mounts, root)),
+                |root| !(only_near && waits(root)),
             );
         index.left_for_later = left_for_later.get() || thumbnails_left;
         if local_thumbnails.truncated {
@@ -1751,13 +1776,35 @@ mod storage_tests {
             "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
              21 20 0:50 / /remote-pictures rw - nfs4 server:/pictures rw\n",
         );
-        assert!(!waits_on(&mounts, Path::new("/home/user/ES-DE")));
-        assert!(waits_on(&mounts, Path::new("/remote-pictures/ES-DE")));
+        let links = &mut archivefs_core::scan_links::LinkResolver::live(None);
+        assert!(!waits_on(&mounts, links, Path::new("/home/user/ES-DE")));
+        assert!(waits_on(
+            &mounts,
+            links,
+            Path::new("/remote-pictures/ES-DE")
+        ));
+        // Also where a link on a local disk leads.
+        let folder = tempfile::tempdir().unwrap();
+        let pictures = folder.path().canonicalize().unwrap().join("pictures");
+        std::fs::create_dir(&pictures).unwrap();
+        let link = folder.path().join("ES-DE");
+        std::os::unix::fs::symlink(&pictures, &link).unwrap();
+        assert!(!waits_on(&mounts, links, &link));
+        let shared = archivefs_core::dat::archive_mounts::ArchiveMounts::parse(&format!(
+            "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+             21 20 0:50 / {} rw - nfs4 server:/pictures rw\n",
+            pictures.display()
+        ));
+        assert!(waits_on(&shared, links, &link));
         // A folder that is only called "remote" is an ordinary folder.
-        assert!(!waits_on(&mounts, Path::new("/remote/ES-DE")));
+        assert!(!waits_on(&mounts, links, Path::new("/remote/ES-DE")));
         // An unreadable mount table changes nothing.
         let unknown = archivefs_core::dat::archive_mounts::ArchiveMounts::parse("");
-        assert!(!waits_on(&unknown, Path::new("/remote-pictures/ES-DE")));
+        assert!(!waits_on(
+            &unknown,
+            links,
+            Path::new("/remote-pictures/ES-DE")
+        ));
     }
 }
 

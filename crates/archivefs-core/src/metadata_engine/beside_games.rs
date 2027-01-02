@@ -21,6 +21,7 @@
 
 use crate::dat::archive_mounts::{ArchiveMounts, StorageKind};
 use crate::metadata_aggregation::AssetKind;
+use crate::scan_links::LinkResolver;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -63,6 +64,8 @@ pub struct BesideGames {
     mounts: BTreeSet<PathBuf>,
     /// What storage a path is on.
     storage: ArchiveMounts,
+    /// Follows a link without ever entering a mount that may not answer.
+    links: LinkResolver,
     systems: HashMap<PathBuf, Vec<Listing>>,
     /// Media folders left unlisted because listing was not asked for.
     pub waiting: usize,
@@ -489,6 +492,7 @@ impl BesideGames {
             own: store.as_deref().map(read_own_renames).unwrap_or_default(),
             mounts: store.as_deref().map(read_mounts).unwrap_or_default(),
             storage: ArchiveMounts::load(),
+            links: LinkResolver::live(None),
             store,
             local_only: false,
             list_now: true,
@@ -512,9 +516,13 @@ impl BesideGames {
 
     /// Whether a folder may be listed here: on a disk of this computer, by
     /// the mount table, also where a link leads. What cannot be told is not.
-    fn on_a_local_disk(&self, folder: &Path) -> bool {
+    fn on_a_local_disk(&mut self, folder: &Path) -> bool {
         let local = |path: &Path| self.storage.kind(path) == StorageKind::LocalDisk;
-        local(folder) && std::fs::canonicalize(folder).is_ok_and(|real| local(&real))
+        local(folder)
+            && self
+                .links
+                .resolve_path(folder)
+                .is_some_and(|real| local(&real))
     }
 
     fn read_system(&mut self, folder: &Path) -> Vec<Listing> {
