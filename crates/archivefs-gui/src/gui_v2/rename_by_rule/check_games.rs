@@ -437,6 +437,27 @@ impl CheckGames {
     /// Starts the check for exactly `paths` on a worker, and says whether it
     /// did, so a press never ends in silence.
     pub fn start(&mut self, database: PathBuf, paths: Vec<PathBuf>, scope: ScopeKey) -> Started {
+        self.start_as(database, paths, scope, false)
+    }
+
+    /// [`Self::start`], but every one of these files is read, also where a
+    /// saved check still holds ([`READ_AGAIN`]).
+    pub fn start_reading_again(
+        &mut self,
+        database: PathBuf,
+        paths: Vec<PathBuf>,
+        scope: ScopeKey,
+    ) -> Started {
+        self.start_as(database, paths, scope, true)
+    }
+
+    fn start_as(
+        &mut self,
+        database: PathBuf,
+        paths: Vec<PathBuf>,
+        scope: ScopeKey,
+        read_again: bool,
+    ) -> Started {
         if let Some(line) = self.running_line() {
             return Started::AlreadyRunning(line);
         }
@@ -453,7 +474,7 @@ impl CheckGames {
         let theirs = told.clone();
         let asked = paths.clone();
         crate::gui_v2::backend::spawn_worker(move || {
-            let _ = sender.send(check_now(&database, &paths, &c, &d, &theirs));
+            let _ = sender.send(check_now(&database, &paths, &c, &d, &theirs, read_again));
         });
         self.running = Some(Running {
             scope,
@@ -588,6 +609,7 @@ fn check_now(
     cancel: &AtomicBool,
     done: &AtomicUsize,
     told: &Told,
+    read_again: bool,
 ) -> Result<Summary, String> {
     let inputs = crate::gui_v2::game_dat_check::load_inputs()?;
     let trusted = inputs.trusted.clone();
@@ -615,7 +637,13 @@ fn check_now(
         advance_done(&event, &set_base, done, limit);
         told.note(&event);
     };
-    let result = archivefs_core::dat::bulk_verify::verify_games(
+    use archivefs_core::dat::bulk_verify::{read_games_again, verify_games};
+    let check = if read_again {
+        read_games_again
+    } else {
+        verify_games
+    };
+    let result = check(
         database,
         &wanted,
         inputs.inventory.inputs(),
@@ -728,6 +756,27 @@ pub(super) fn toolbar_button(
         .on_hover_text(
             "Compares only the games that have no catalogue name yet with your catalogue, here, then shows the new names. Nothing is renamed.",
         )
+        .clicked()
+}
+
+pub(super) const READ_AGAIN: &str = "Read these files again";
+
+/// Where the Check button was, once no game waits for a check: reads the
+/// files of the listed games that are part of the rename from start to end.
+/// Returns true when pressed.
+pub(super) fn read_again_button(ui: &mut egui::Ui, games: usize, busy: bool) -> bool {
+    if games == 0 {
+        return false;
+    }
+    let which = if games == 1 {
+        "Reads this game's file".to_owned()
+    } else {
+        format!("Reads the files of all {games} listed games")
+    };
+    ui.add_enabled(!busy, egui::Button::new(READ_AGAIN))
+        .on_hover_text(format!(
+            "{which} from start to end and compares what is in them now with your catalogues, instead of relying on the last check. This takes as long as the drive needs to read them: seconds for small games, hours for many disc games. You can stop it at any time; what was finished is kept. Nothing is renamed."
+        ))
         .clicked()
 }
 

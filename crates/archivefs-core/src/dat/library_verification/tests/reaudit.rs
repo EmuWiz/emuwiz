@@ -3538,6 +3538,65 @@ mod first_matching {
             );
         }
 
+        /// A check of one game against one list reads the file. When it holds
+        /// something else than another list's saved match says, that match is
+        /// no longer proof, though size and times show no change.
+        #[test]
+        fn a_read_that_finds_other_content_withdraws_what_other_lists_proved() {
+            let c = c64();
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            let proven = |source: &str| -> bool {
+                rusqlite::Connection::open(&c.f.db)
+                    .unwrap()
+                    .query_row(
+                        "SELECT json_extract(CAST(facts_json AS TEXT), '$.audit_file') IS NOT NULL \
+                         FROM library_dat_identities WHERE archive_id = 2 AND dat_source_id = ?1",
+                        [source],
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+            };
+            let check_arcade = || {
+                let registry = c.registry();
+                let arcade = crate::dat::configured_catalogues::resolve_configured_catalogue(
+                    "c64-arcade",
+                    inputs_for(&registry, &c.f),
+                )
+                .unwrap();
+                let path = c.f.root.join("shared.tap");
+                preview_game_verification(arcade, c.f.db.clone(), C64.into(), 2, path)
+                    .unwrap()
+                    .execute(&TrustedRoots::none(), &AtomicBool::new(false), &|_| {})
+                    .unwrap()
+                    .verified
+            };
+            assert!(proven("c64-adventure"));
+            assert_eq!(check_arcade(), 1);
+            assert!(proven("c64-adventure"), "the same content");
+            // As if the other list's result came from other content.
+            let conn = rusqlite::Connection::open(&c.f.db).unwrap();
+            let facts: Vec<u8> = conn
+                .query_row(
+                    "SELECT facts_json FROM library_dat_identities \
+                     WHERE archive_id = 2 AND dat_source_id = 'c64-adventure'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let mut facts: serde_json::Value = serde_json::from_slice(&facts).unwrap();
+            facts["audited_hashes"]["sha1"] = sha1(&tape("Something else")).into();
+            conn.execute(
+                "UPDATE library_dat_identities SET facts_json = ?1 \
+                 WHERE archive_id = 2 AND dat_source_id = 'c64-adventure'",
+                [serde_json::to_vec(&facts).unwrap()],
+            )
+            .unwrap();
+            drop(conn);
+            assert_eq!(check_arcade(), 1);
+            assert!(!proven("c64-adventure"), "it says something else");
+            assert!(proven("c64-arcade"));
+        }
+
         /// Whether a drive or the zip is at fault is found out by reading the
         /// file once for all lists, and only for a zip that looks damaged:
         /// never for a locked one or one a list knows.

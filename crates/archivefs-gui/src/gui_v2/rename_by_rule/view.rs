@@ -1186,6 +1186,13 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
             {
                 actions.check_games = true;
             }
+            if unchecked.is_empty()
+                && state.check_games.progress().is_none()
+                && !super::check_games::needs_a_catalogue(state)
+                && super::check_games::read_again_button(ui, state.to_read_again().len(), busy)
+            {
+                actions.read_again = true;
+            }
         }
         crate::gui_v2::frame_watch::timed("header: title controls", || {
             super::titles::controls(ui, state, busy)

@@ -454,7 +454,7 @@ fn plan_reaudit_of(
         .map_err(|e| e.to_string());
     // Being asked to stop is the answer, whatever the reader made of it.
     unless_stopped(stop)?;
-    plan_from_rows(rows?, catalogues, include_remote, stop)
+    plan_from_rows(rows?, catalogues, include_remote, false, stop)
 }
 
 /// [`plan_reaudit`] for one library game: its own saved rows only.
@@ -467,14 +467,16 @@ pub fn plan_reaudit_for_game(
     let rows = db
         .saved_dat_evidence_status_for(catalogues, archive_id)
         .map_err(|e| e.to_string())?;
-    plan_from_rows(rows, catalogues, true, None)
+    plan_from_rows(rows, catalogues, true, false, None)
 }
 
-/// [`plan_reaudit_for_game`] for several library games, read once.
+/// [`plan_reaudit_for_game`] for several library games, read once. With
+/// `read_again` also the results that are current.
 pub fn plan_reaudit_for_games(
     database_path: &Path,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
     archive_ids: &BTreeSet<i64>,
+    read_again: bool,
 ) -> Result<ReauditPlan, String> {
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
     let mut rows = Vec::new();
@@ -484,13 +486,14 @@ pub fn plan_reaudit_for_games(
                 .map_err(|e| e.to_string())?,
         );
     }
-    plan_from_rows(rows, catalogues, true, None)
+    plan_from_rows(rows, catalogues, true, read_again, None)
 }
 
 fn plan_from_rows(
     rows: Vec<crate::database::SavedDatEvidenceRow>,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
     include_remote: bool,
+    read_again: bool,
     stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<ReauditPlan, String> {
     let mut plan = ReauditPlan {
@@ -503,6 +506,7 @@ fn plan_from_rows(
         use SavedDatEvidenceStatus as S;
         let catalogue = catalogues.get(&row.dat_source_id);
         let block = match row.status {
+            S::Current if read_again => None,
             S::Current => {
                 plan.current += 1;
                 continue;
@@ -618,6 +622,9 @@ pub struct FirstMatchScope<'a> {
     /// are). Unlike `game`, a game already listed in no catalogue of the
     /// current set, unchanged since, is not read again.
     pub games: Option<&'a BTreeSet<i64>>,
+    /// Of these games, also the ones already listed in no catalogue: the
+    /// person asked for their files to be read again.
+    pub read_again: bool,
     /// Plan games on network and archive-mounted storage too: only for a
     /// person who then confirms [`ReauditPlan::remote_included`].
     pub include_remote: bool,
@@ -1149,6 +1156,7 @@ pub fn plan_first_matching_in(
         // nothing about the game, its system or the set has changed since.
         if !pool.is_empty()
             && scope.game.is_none()
+            && !scope.read_again
             && not_listed.get(&archive.id).is_some_and(|record| {
                 record.holds(
                     &archive.absolute_path,
@@ -2420,6 +2428,9 @@ fn remote_rows(group: &ReauditGroup) -> BTreeSet<i64> {
 /// set already makes (its saved rows, the catalogue's digest), and the next
 /// attempt then starts afresh.
 struct RunReuse {
+    /// The person asked for the files to be read: no checksum saved earlier
+    /// stands in for a read, neither when matching nor when saving.
+    read_again: bool,
     library: std::cell::RefCell<Option<std::rc::Rc<Vec<crate::PersistedArchive>>>>,
     catalogues:
         std::cell::RefCell<HashMap<String, std::rc::Rc<(ResolvedCatalogue, FrozenCatalogue)>>>,
@@ -2430,6 +2441,7 @@ struct RunReuse {
 impl Default for RunReuse {
     fn default() -> Self {
         Self {
+            read_again: false,
             library: Default::default(),
             catalogues: Default::default(),
             prepared: super::sources::audit_run::KeepingCatalogues::begin(),
@@ -4076,7 +4088,9 @@ fn screen_pool(
     // The size-of-the-library work of a preview, done once for the set's
     // catalogues instead of once for each.
     let library = super::library_verification::LibraryView::new(&places);
-    reuse_saved_hashes(&db, rows, hash_cache);
+    if !reuse.read_again {
+        reuse_saved_hashes(&db, rows, hash_cache);
+    }
     let by_path: HashMap<&Path, i64> = rows.iter().map(|(id, p)| (p.as_path(), *id)).collect();
     let mut screen = PoolScreen {
         seen: rows.keys().map(|id| (*id, Vec::new())).collect(),
@@ -4478,19 +4492,18 @@ fn run_pool_set(
                         catalogue.display_name
                     ));
                 }
+                let audit = |p| progress(ReauditProgress::Audit(p));
+                let as_screened = |path: &Path, read: &PersistedLibraryDatIdentity| {
+                    expected
+                        .get(path)
+                        .is_some_and(|screened| same_result(read, screened))
+                };
+                if reuse.read_again {
+                    return preview.execute_expecting(trusted, cancel, &audit, &as_screened);
+                }
                 // Read again only where a saved checksum cannot stand in
                 // for it ([`super::saved_checksum`]).
-                preview.execute_expecting_reusing(
-                    trusted,
-                    cancel,
-                    &|p| progress(ReauditProgress::Audit(p)),
-                    &|path, read| {
-                        expected
-                            .get(path)
-                            .is_some_and(|screened| same_result(read, screened))
-                    },
-                    hash_cache,
-                )
+                preview.execute_expecting_reusing(trusted, cancel, &audit, &as_screened, hash_cache)
             });
         match saved {
             Ok(result) => {
@@ -4613,6 +4626,32 @@ pub fn run_reaudit(
         cancel,
         limits,
         progress,
+        false,
+        lock,
+    )
+}
+
+/// [`run_reaudit`] for a person who asked for the files to be read again: no
+/// checksum saved earlier is used, and every result saved is a fresh one.
+pub fn run_reaudit_reading_again(
+    database_path: &Path,
+    plan: &ReauditPlan,
+    resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
+    trusted: &TrustedRoots,
+    cancel: &AtomicBool,
+    limits: ReauditLimits,
+    progress: &dyn Fn(ReauditProgress),
+) -> Result<ReauditReport, String> {
+    let lock = RunLock::acquire_as(database_path, false)?;
+    run_locked(
+        database_path,
+        plan,
+        resolve,
+        trusted,
+        cancel,
+        limits,
+        progress,
+        true,
         lock,
     )
 }
@@ -4639,6 +4678,7 @@ pub fn run_reaudit_in_background(
         cancel,
         limits,
         progress,
+        false,
         lock,
     )
 }
@@ -4664,6 +4704,7 @@ fn run_locked(
     cancel: &AtomicBool,
     limits: ReauditLimits,
     progress: &dyn Fn(ReauditProgress),
+    read_again: bool,
     lock: RunLock,
 ) -> Result<ReauditReport, String> {
     let planned = plan.games();
@@ -4673,7 +4714,10 @@ fn run_locked(
     };
     let mut done = 0usize;
     let earlier = earlier_timeouts(database_path);
-    let reuse = RunReuse::default();
+    let reuse = RunReuse {
+        read_again,
+        ..Default::default()
+    };
     // Loose-file hashes shared by the catalogues of one set; private to this
     // run and removed with it.
     let hash_cache = if plan.groups.iter().any(|g| !g.pool.is_empty()) {
