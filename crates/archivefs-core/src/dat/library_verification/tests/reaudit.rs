@@ -2563,7 +2563,8 @@ mod first_matching {
             );
             plan.for_automatic_run();
             assert_eq!(
-                plan.plan.groups[0].items[0].archive_id, 1,
+                ids(group(&plan, "synthetic"))[0],
+                1,
                 "{wording}: its own turn, by the usual order"
             );
             assert_eq!(
