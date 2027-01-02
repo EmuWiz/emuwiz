@@ -46,7 +46,7 @@ impl Fixture {
         let mut database = Database::open_or_create(self.database()).unwrap();
         scan_and_persist(&mut database, &self.config, "test").unwrap();
     }
-    /// The library as a load shows it: `.zip` are arcade sets, `.hdf` Amiga
+    /// The library as a load shows it: `.zip` are arcade sets, `.lha` Amiga
     /// images with a title inside.
     fn library(&self, inside: &[(&str, &str)]) -> Library {
         let database = Database::open_read_only(self.database()).unwrap();
@@ -137,8 +137,8 @@ impl Fixture {
 }
 
 const INSIDE: [(&str, &str); 2] = [
-    ("PuzzleTitans_v1.hdf", "Something Else"),
-    ("StuntRacer_v1.hdf", "Stunt Racer"),
+    ("PuzzleTitans_v1.lha", "Something Else"),
+    ("StuntRacer_v1.lha", "Stunt Racer"),
 ];
 
 /// Owner: titles get better by themselves; file names, verification and what
@@ -146,8 +146,8 @@ const INSIDE: [(&str, &str); 2] = [
 #[test]
 fn reliable_titles_are_set_by_themselves_and_an_undo_lasts() {
     let f = fixture(&[
-        "PuzzleTitans_v1.hdf",
-        "StuntRacer_v1.hdf",
+        "PuzzleTitans_v1.lha",
+        "StuntRacer_v1.lha",
         "madeup.zip",
         "madeupa.zip",
         "unlisted.zip",
@@ -187,7 +187,7 @@ fn reliable_titles_are_set_by_themselves_and_an_undo_lasts() {
         .title_facts
         .source_of(arcade.archive.id, &arcade.title);
     assert!(from.unwrap().contains("Test arcade list"));
-    let doubtful = game(&library, "PuzzleTitans_v1.hdf");
+    let doubtful = game(&library, "PuzzleTitans_v1.lha");
     assert_eq!(doubtful.title_for_matching(), None);
     assert_eq!(doubtful.title_to_read(), before[0]);
     assert_eq!(doubtful.title_doubt, Some(TitleDoubt::Differs));
@@ -209,7 +209,7 @@ fn reliable_titles_are_set_by_themselves_and_an_undo_lasts() {
     f.scan();
     let library = f.library(&INSIDE);
     assert_eq!(
-        game(&library, "StuntRacer_v1.hdf").title_for_matching(),
+        game(&library, "StuntRacer_v1.lha").title_for_matching(),
         None
     );
     let done = f.pass(&library);
