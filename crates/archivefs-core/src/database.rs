@@ -21498,7 +21498,7 @@ echo "$out"
         database.set_inspection_retry_mark(id, true).unwrap();
         assert!(!usable(&saved(&database).1));
         let again = scan_and_persist(&mut database, &config, "test").unwrap();
-        assert_eq!(again.archives_changed, 0);
+        assert_eq!(again.counts.archives_changed, 0);
         assert!(usable(&saved(&database).1));
         assert_eq!(current_assignment(&database, id), system);
 

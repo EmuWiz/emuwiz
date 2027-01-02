@@ -24,7 +24,7 @@ const MARKED: &str = "FROM archives a \
      AND f.modified_time_ns / 1000000000 = a.modified_time_unix_seconds";
 
 /// A ZIP the library says could not be read to the end.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MarkedZip {
     id: i64,
     pub path: PathBuf,

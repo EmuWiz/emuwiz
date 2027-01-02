@@ -28,10 +28,13 @@ thread_local! {
         const { std::cell::Cell::new(MAX_ARCHIVE_BYTES) };
 }
 
+#[cfg(test)]
 fn max_archive_bytes() -> u64 {
-    #[cfg(test)]
-    return ARCHIVE_LIMIT.get();
-    #[cfg(not(test))]
+    ARCHIVE_LIMIT.get()
+}
+
+#[cfg(not(test))]
+fn max_archive_bytes() -> u64 {
     MAX_ARCHIVE_BYTES
 }
 
