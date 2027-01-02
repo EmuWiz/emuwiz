@@ -13854,7 +13854,11 @@ fn scan_and_persist_folders_transaction(
                 control.cancel.load(std::sync::atomic::Ordering::Relaxed)
                     || budget.is_some_and(|limit| budget_started.elapsed() >= limit)
             };
-            let (roots, truncated) = crate::scummvm_detection::discovery_roots_reporting(
+            let crate::scummvm_detection::DiscoverySearches {
+                roots,
+                parents,
+                truncated,
+            } = crate::scummvm_detection::discovery_searches(
                 &folder.path,
                 &catalogued_games,
                 search_deadline,
@@ -13869,7 +13873,21 @@ fn scan_and_persist_folders_transaction(
             // source: copies, the same game in two folders, markers.
             let mut whole: Vec<crate::scummvm_detection::ScummVmDiscovery> = Vec::new();
             let mut not_searched: Vec<PathBuf> = Vec::new();
-            for (searched, detection_root) in roots.iter().cloned().enumerate() {
+            for (searched, detection_root) in roots.iter().chain(&parents).cloned().enumerate() {
+                // A folder that was searched folder by folder is asked about
+                // itself only where that found no game.
+                let itself = searched >= roots.len();
+                if itself
+                    && whole.iter().any(|found| {
+                        found
+                            .games
+                            .iter()
+                            .chain(&found.unknown_variants)
+                            .any(|game| game.path.starts_with(&detection_root))
+                    })
+                {
+                    continue;
+                }
                 // Stopped before the end: the remaining folders are not
                 // searched, so only ScummVM rows are withheld from missing
                 // reconciliation. What was searched is already saved.
@@ -13878,18 +13896,28 @@ fn scan_and_persist_folders_transaction(
                         detection_root.clone(),
                         format!(
                             "the ScummVM search was stopped; {} of {} folders were not searched yet (the finished ones are kept and not searched again)",
-                            roots.len() - searched,
-                            roots.len()
+                            (roots.len() + parents.len()) - searched,
+                            roots.len() + parents.len()
                         ),
                     ));
                     scummvm_incomplete = true;
-                    not_searched.extend_from_slice(&roots[searched..]);
+                    not_searched.extend_from_slice(&roots[searched.min(roots.len())..]);
+                    not_searched.extend(
+                        parents[searched.saturating_sub(roots.len())..]
+                            .iter()
+                            .filter(|parent| {
+                                !whole.iter().any(|found| {
+                                    found.games.iter().any(|game| game.path.starts_with(parent))
+                                })
+                            })
+                            .cloned(),
+                    );
                     break;
                 }
                 (control.progress)(
                     crate::job_progress::JobProgress::new("Looking for ScummVM games", "folders")
                         .with_total(roots.len() as u64)
-                        .at(searched as u64),
+                        .at(searched.min(roots.len()) as u64),
                 );
                 let cache_key = detection_root.display().to_string();
                 let started = std::time::Instant::now();
@@ -13898,6 +13926,7 @@ fn scan_and_persist_folders_transaction(
                     &executable,
                     cache.get(&cache_key),
                     &archive_mounts,
+                    itself,
                 ) {
                     Ok((found, entry)) => {
                         let hit = entry
@@ -22256,6 +22285,97 @@ echo "$out"
         let said = summary.scummvm.marker_without_game;
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].0.ends_with("unknown"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A recognised game is listed also when ScummVM calls a folder in it an
+    /// unknown variant of the same game, and when it holds so many folders
+    /// that it is searched folder by folder. A folder inside that is the game
+    /// stays the game.
+    #[cfg(unix)]
+    #[test]
+    fn a_recognised_folder_is_listed_whatever_is_inside_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_dir("scummvm-parent-listed");
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let exe = bin.join("scummvm");
+        fs::write(
+            &exe,
+            r#"#!/bin/sh
+for a in "$@"; do case "$a" in --path=*) p="${a#--path=}";; --recursive) rec=1;; --version) echo "ScummVM 2.8.0 (test)"; exit 0;; esac; done
+if [ -n "$rec" ]; then list=$(find "$p" -type d | sort); else list="$p"; fi
+out=$(echo "$list" | while read -r d; do
+  if [ -e "$d/known" ] || [ -e "$d/guess" ]; then printf '%-30s %-58s %s\n' 'toon:toon' 'Toonstruck (DOS/English)' "$d"; fi
+done)
+echo "$list" | while read -r d; do
+  [ -e "$d/guess" ] && echo "The game in '$(basename "$d")' seems to be an unknown game variant."
+done
+if [ -z "$out" ]; then echo "WARNING: ScummVM could not find any game in $p"; exit 0; fi
+printf '%-30s %-58s %s\n' GameID Description 'Full Path'
+printf '%-30s %-58s %s\n' '------------------------------' '----------------------------------------------------------' '---------'
+echo "$out"
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let source = root.join("scummvm");
+        let put = |name: &str, bytes: &str| {
+            let path = source.join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+        };
+        put("Inner guess/known", "one");
+        put("Inner guess/MISC/guess", "two");
+        put("Inner game/known", "three");
+        put("Inner game/CD/known", "four");
+        put("Inner marked/known", "five");
+        put("Inner marked/CD/guess", "six");
+        put("Inner marked/CD/toon.scummvm", "toon");
+        put("Many folders/known", "seven");
+        put("Only guess/CD/guess", "eight");
+        for n in 0..31 {
+            fs::create_dir_all(source.join(format!("Many folders/SC{n:02}"))).unwrap();
+            fs::create_dir_all(source.join(format!("nothing {n:02}"))).unwrap();
+        }
+        let config = config_for(&source, &root.join("mount"));
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        let mut scan = || {
+            crate::scummvm_detection::TEST_EXECUTABLE.with(|c| *c.borrow_mut() = Some(exe.clone()));
+            let summary = scan_and_persist(&mut database, &config, "test").unwrap();
+            crate::scummvm_detection::TEST_EXECUTABLE.with(|c| *c.borrow_mut() = None);
+            let mut listed: Vec<String> = database
+                .load_archives()
+                .unwrap()
+                .into_iter()
+                .filter(|row| row.last_verified_missing_at.is_none())
+                .map(|row| {
+                    let at = row.absolute_path.strip_prefix(&source).unwrap();
+                    at.display().to_string()
+                })
+                .collect();
+            listed.sort();
+            (listed, summary.scummvm)
+        };
+        let (first, said) = scan();
+        assert_eq!(
+            first,
+            [
+                "Inner game/CD",
+                "Inner guess",
+                "Inner marked/CD",
+                "Many folders"
+            ]
+        );
+        assert_eq!(
+            said.unknown_variants,
+            [source.join("Only guess/CD")],
+            "a folder of a listed game is not reported beside it"
+        );
+        let (again, said) = scan();
+        assert_eq!(again, first);
+        assert_eq!(said.detector_runs, 0, "every answer is kept");
         let _ = fs::remove_dir_all(&root);
     }
 
