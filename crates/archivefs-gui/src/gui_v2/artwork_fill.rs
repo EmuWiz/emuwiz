@@ -436,8 +436,6 @@ enum Romm {
     HoldsNone,
     /// The games that had their cover from it when it was last read.
     Holds(HashSet<u64>),
-    /// It was never read here, so nothing is known about any game.
-    HoldsAll,
 }
 
 impl Romm {
@@ -470,17 +468,16 @@ impl Romm {
         if go_on_without {
             return Ok(Self::HoldsNone);
         }
-        Ok(match (known, list) {
-            (Some(known), _) => Self::Holds(
+        Ok(match known {
+            Some(known) => Self::Holds(
                 known
                     .lines()
                     .filter_map(|line| u64::from_str_radix(line, 16).ok())
                     .collect(),
             ),
-            (None, RommList::Unreadable) => Self::HoldsAll,
-            // RomM was never set up, or never read: there is nothing to wait
-            // for.
-            (None, _) => Self::HoldsNone,
+            // Never read: no game is known to have a cover there, and the
+            // others do not wait on a guess.
+            None => Self::HoldsNone,
         })
     }
 
@@ -488,7 +485,6 @@ impl Romm {
         match self {
             Self::HoldsNone => false,
             Self::Holds(games) => games.contains(&mark(game)),
-            Self::HoldsAll => true,
         }
     }
 }
@@ -1785,9 +1781,8 @@ mod tests {
         let root = root.path();
         let (had, other) = (Path::new("/fixture/1.gba"), Path::new("/fixture/2.gba"));
         let now = |list, without| Romm::now(root, list, without, || vec![mark(had)]).unwrap();
-        // Never read here: nothing is known, so every game waits.
-        assert_eq!(now(RommList::Unreadable, false), Romm::HoldsAll);
-        // No RomM at all: nothing waits.
+        // Never read here, or no RomM at all: nothing waits.
+        assert_eq!(now(RommList::Unreadable, false), Romm::HoldsNone);
         assert_eq!(now(RommList::Absent, false), Romm::HoldsNone);
         assert_eq!(now(RommList::Read, false), Romm::HoldsNone);
         for list in [RommList::Unreadable, RommList::Absent] {

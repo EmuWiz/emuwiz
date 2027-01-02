@@ -4,14 +4,14 @@
 //! limits are on top of each provider's own, and apply only to the automatic
 //! work, never to "Get artwork" pressed by the person.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 use super::limiter::RequestLimiter;
 use super::policy::ProviderPolicy;
-use super::provider_registry::{has_needed_key, is_free};
+use super::provider_registry::has_needed_key;
 use crate::metadata_aggregation::Provider;
 
 pub const SETTINGS_FILE_NAME: &str = "catch-up-settings.json";
@@ -31,10 +31,6 @@ pub struct CatchUpSettings {
     /// waits for the next day; `None` is no limit of its own.
     #[serde(default = "daily_total")]
     pub daily_total: Option<u32>,
-    /// Providers not known to be free that the person lets the automatic work
-    /// ask all the same.
-    #[serde(default)]
-    pub cost_agreed: BTreeSet<Provider>,
 }
 
 /// What [`CatchUpSettings::daily_total`] is until the person changes it.
@@ -55,7 +51,6 @@ impl Default for CatchUpSettings {
             paused: false,
             daily_limits: BTreeMap::new(),
             daily_total: daily_total(),
-            cost_agreed: BTreeSet::new(),
         }
     }
 }
@@ -90,8 +85,10 @@ impl CatchUpSettings {
     }
 
     /// The online providers the automatic work may ask, in the person's
-    /// order: allowed by them, set up, and free or agreed to. RomM is not
-    /// among them: it answers from its copy on this computer.
+    /// order: the same ones "Get artwork" asks, if they are allowed and set
+    /// up. EmuWiz has no means to pay any of them; what is left of a bought
+    /// allowance is kept for the person, see `TheGamesDb::automatic`. RomM is
+    /// not among them: it answers from its copy on this computer.
     pub fn may_ask(&self, engine_root: &Path, policy: &ProviderPolicy) -> Vec<Provider> {
         self.may_ask_with(policy, &|provider| has_needed_key(engine_root, provider))
     }
@@ -102,11 +99,7 @@ impl CatchUpSettings {
         has_key: &dyn Fn(Provider) -> bool,
     ) -> Vec<Provider> {
         let mut providers = policy.askable_order();
-        providers.retain(|provider| {
-            *provider != Provider::Romm
-                && has_key(*provider)
-                && (is_free(*provider) || self.cost_agreed.contains(provider))
-        });
+        providers.retain(|provider| *provider != Provider::Romm && has_key(*provider));
         providers
     }
 }
@@ -141,12 +134,15 @@ mod tests {
         without.set_consent(Provider::TheGamesDb, false);
         let asked = settings.may_ask_with(&without, &|_| true);
         assert!(!asked.contains(&Provider::TheGamesDb));
-        // One sold as a paid plan waits for a yes.
-        let mut paid = policy.clone();
-        paid.order.push(Provider::MobyGames);
-        paid.set_consent(Provider::MobyGames, true);
-        let asked = settings.may_ask_with(&paid, &|_| true);
-        assert!(!asked.contains(&Provider::MobyGames));
+        // One that was never allowed is not asked; one that was needs nothing
+        // more.
+        let mut more = policy.clone();
+        more.order.push(Provider::MobyGames);
+        for allowed in [false, true] {
+            more.set_consent(Provider::MobyGames, allowed);
+            let asked = settings.may_ask_with(&more, &|_| true);
+            assert_eq!(asked.contains(&Provider::MobyGames), allowed);
+        }
         // Without its key it is not among them, so saving the key is a change
         // and every game is asked about again.
         let keyless = settings.may_ask_with(&policy, &|provider| provider != Provider::SteamGridDb);

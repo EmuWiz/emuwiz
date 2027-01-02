@@ -73,27 +73,6 @@ impl Sends {
     }
 }
 
-/// Whether asking can cost the person money.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Cost {
-    /// A request cannot cost the person anything: the provider says it is free
-    /// for personal use (IGDB, Hasheous), there is no account to charge
-    /// (libretro), it is the person's own server, or EmuWiz holds only a key,
-    /// no means of payment, and the provider refuses requests past the key's
-    /// allowance (ScreenScraper, SteamGridDB, TheGamesDB; looked up January
-    /// 2027). Allowance somebody paid for is kept for their own requests, see
-    /// `TheGamesDb::automatic`.
-    Free,
-    /// Sold as a paid plan, or not known: work nobody asked for waits for the
-    /// person's yes.
-    NeedsYes,
-}
-
-/// A provider that is not listed counts as one that may charge.
-pub fn is_free(provider: Provider) -> bool {
-    descriptor(provider).is_some_and(|descriptor| descriptor.cost == Cost::Free)
-}
-
 /// Whether the provider can be asked as it is set up: it needs no key, or the
 /// key is there. Only the key's existence is looked at.
 pub fn has_needed_key(engine_root: &Path, provider: Provider) -> bool {
@@ -147,7 +126,6 @@ pub struct ProviderDescriptor {
     /// Public page where the person gets a key; empty when none is needed.
     pub get_key_url: &'static str,
     pub sends: Sends,
-    pub cost: Cost,
     pub assets: &'static [AssetKind],
     pub metadata: &'static [MetadataField],
     pub test_connection: Option<ConnectionTest>,
@@ -248,7 +226,6 @@ pub const REGISTRY: &[ProviderDescriptor] = &[
         fields: OPTIONAL_API_KEY,
         get_key_url: "",
         sends: Sends::Hashes,
-        cost: Cost::Free,
         assets: &[],
         metadata: &[MetadataField::Publisher],
         test_connection: None,
@@ -260,7 +237,6 @@ pub const REGISTRY: &[ProviderDescriptor] = &[
         fields: &[],
         get_key_url: "",
         sends: Sends::Nothing,
-        cost: Cost::Free,
         assets: ALL_PICTURES,
         metadata: DESCRIPTIVE,
         test_connection: None,
@@ -272,7 +248,6 @@ pub const REGISTRY: &[ProviderDescriptor] = &[
         fields: &[],
         get_key_url: "",
         sends: Sends::Titles,
-        cost: Cost::Free,
         assets: &[
             AssetKind::CoverFront,
             AssetKind::TitleScreen,
@@ -288,7 +263,6 @@ pub const REGISTRY: &[ProviderDescriptor] = &[
         fields: &[],
         get_key_url: "https://screenscraper.fr/",
         sends: Sends::HashesAndTitles,
-        cost: Cost::Free,
         assets: &[],
         metadata: DESCRIPTIVE,
         test_connection: None,
@@ -300,7 +274,6 @@ pub const REGISTRY: &[ProviderDescriptor] = &[
         fields: API_KEY,
         get_key_url: "https://www.steamgriddb.com/profile/preferences/api",
         sends: Sends::Titles,
-        cost: Cost::Free,
         assets: &[
             AssetKind::CoverFront,
             AssetKind::HeroBackground,
@@ -317,7 +290,6 @@ pub const REGISTRY: &[ProviderDescriptor] = &[
         fields: CLIENT_ID_AND_SECRET,
         get_key_url: "https://api-docs.igdb.com/#account-creation",
         sends: Sends::Titles,
-        cost: Cost::Free,
         assets: &[AssetKind::CoverFront, AssetKind::Screenshot],
         metadata: DESCRIPTIVE,
         test_connection: Some(test_igdb),
@@ -329,7 +301,6 @@ pub const REGISTRY: &[ProviderDescriptor] = &[
         fields: API_KEY,
         get_key_url: "https://thegamesdb.net/",
         sends: Sends::Titles,
-        cost: Cost::Free,
         assets: ALL_PICTURES,
         metadata: DESCRIPTIVE,
         test_connection: None,
@@ -341,7 +312,6 @@ pub const REGISTRY: &[ProviderDescriptor] = &[
         fields: API_KEY,
         get_key_url: "https://www.mobygames.com/info/api/",
         sends: Sends::Titles,
-        cost: Cost::NeedsYes,
         assets: COVERS,
         metadata: DESCRIPTIVE,
         test_connection: None,
@@ -353,7 +323,6 @@ pub const REGISTRY: &[ProviderDescriptor] = &[
         fields: &[],
         get_key_url: "",
         sends: Sends::Titles,
-        cost: Cost::NeedsYes,
         assets: COVERS,
         metadata: &[],
         test_connection: None,

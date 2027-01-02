@@ -7,7 +7,6 @@ use archivefs_core::metadata_engine::{
     catch_up::{CatchUpSettings, DAILY_TOTAL},
     now_unix,
     policy::{load_policy, save_policy},
-    provider_registry::is_free,
     runner::engine_root,
 };
 use eframe::egui;
@@ -157,30 +156,10 @@ impl State {
         }
         ui.add_space(4.0);
         ui.label(
-            "Automatic artwork asks the providers you allow. Hasheous, Libretro \
-             thumbnails, SteamGridDB, IGDB and TheGamesDB cannot charge you through \
-             EmuWiz. Extra TheGamesDB requests you may have bought are kept for your \
-             own use.",
+            "Automatic artwork asks the providers you allow. EmuWiz never buys \
+             requests, and extra TheGamesDB requests you may have bought are kept \
+             for your own use.",
         );
-        for (provider, name) in PROVIDERS {
-            if is_free(provider) {
-                continue;
-            }
-            let mut agreed = loaded.settings.cost_agreed.contains(&provider);
-            if ui
-                .checkbox(
-                    &mut agreed,
-                    format!("Ask {name} automatically (it may cost money)"),
-                )
-                .changed()
-            {
-                if agreed {
-                    loaded.settings.cost_agreed.insert(provider);
-                } else {
-                    loaded.settings.cost_agreed.remove(&provider);
-                }
-            }
-        }
         if loaded.settings != before {
             self.error = loaded.settings.save(&loaded.root).err();
             if resumed && self.error.is_none() {
