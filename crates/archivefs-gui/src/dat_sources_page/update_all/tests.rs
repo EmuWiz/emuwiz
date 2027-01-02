@@ -389,6 +389,31 @@ fn a_library_that_cannot_be_counted_is_said_and_keeps_the_earlier_figures() {
     assert!(coverage_text(&page).contains("figures from before"));
 }
 
+/// "Your systems" kept the lists from before an import and after its Undo.
+#[test]
+fn a_changed_catalogue_list_has_the_systems_read_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut page = page(temp.path());
+    page.database_path = Some(temp.path().join("missing.sqlite3"));
+    page.poll_update_all();
+    wait_for_coverage(&mut page);
+    page.poll_update_all();
+    wait_for_coverage(&mut page);
+    page.poll_update_all();
+    assert!(!page.coverage_loading(), "nothing changed, nothing is read");
+
+    page.take_saved(page.saved.clone());
+    page.native_verification_busy = true;
+    page.poll_update_all();
+    assert!(!page.coverage_loading(), "the import is still at work");
+    page.native_verification_busy = false;
+    page.poll_update_all();
+    assert!(page.coverage_loading());
+    wait_for_coverage(&mut page);
+    page.poll_update_all();
+    assert!(!page.coverage_loading(), "read once");
+}
+
 /// A pack ZIP of three catalogues; `mark` makes their contents differ.
 fn pack_zip(path: &std::path::Path, folder: &str, mark: &str) {
     use std::io::Write;

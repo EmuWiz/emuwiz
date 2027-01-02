@@ -8380,6 +8380,7 @@ impl DatSourcesPageState {
     fn take_saved(&mut self, registry: DatSourceRegistry) {
         let changed = catalogues_in_use(&self.saved) != catalogues_in_use(&registry);
         self.saved = registry;
+        self.update_all.coverage_outdated = true;
         if changed {
             self.identity_enrichment_generation += 1;
         }

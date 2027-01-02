@@ -429,16 +429,54 @@ fn used(bench: &Bench) -> Use {
 /// so the import must not say that one of them is not used.
 #[test]
 fn a_list_with_the_name_of_another_is_said_to_be_used() {
+    use crate::dat::updates::{
+        ManagedDatSnapshot, ManagedDatSourceDescriptor, ManagedDatState, ManagedDatUpdatePolicy,
+        RedumpGameSystem, save_managed_dat_state,
+    };
     let mut bench = Bench::new();
     let text = redump("Sony - PlayStation", "2026-12-01 01-02-03")
         .replace("crc=", &format!("sha1=\"{}\" crc=", "a".repeat(40)));
-    let source = bench.folder_of("redump", &[("list.dat", text)]);
+    let source = bench.folder_of("redump", &[("list.dat", text.clone())]);
     bench.import("1", &source);
-    assert_eq!(used(&bench).used, 1);
-    let mut twin = bench.registry.entries()[0].clone();
+
+    // EmuWiz's own.
+    let own = ManagedDatSourceDescriptor::redump_games(RedumpGameSystem::PlayStation).unwrap();
+    let sha: String = Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let state = ManagedDatState::new(&own, ManagedDatSnapshot::new(sha.clone()).unwrap()).unwrap();
+    let root = bench.folder.path().join("managed");
+    let objects = root
+        .join(state.source_id.storage_relative_path())
+        .join("objects");
+    fs::create_dir_all(&objects).unwrap();
+    fs::write(objects.join(&sha), &text).unwrap();
+    save_managed_dat_state(&root, &state).unwrap();
+    let mut managed = ManagedDatSources::default();
+    managed
+        .add_redump_games(
+            RedumpGameSystem::PlayStation,
+            ManagedDatUpdatePolicy::Manual,
+        )
+        .unwrap();
+
+    let id = bench.registry.entries()[0].id.clone();
+    bench.registry.get_mut(&id).unwrap().display_name = state.authoritative_name.clone();
+    // And a second one of the person's with that name.
+    let mut twin = bench.registry.get(&id).unwrap().clone();
     twin.id = "twin".into();
     bench.registry.add(twin).unwrap();
-    let found = used(&bench);
+
+    let inputs = CatalogueInventoryInputs {
+        local_registry: &bench.registry,
+        managed_sources: &managed,
+        managed_root: &root,
+        limits: DatLimits::default(),
+    };
+    let asked = &consulted_lists(inputs).systems["PSX"].asked;
+    assert_eq!(asked.len(), 3, "{asked:?}");
+    let found = how_used(inputs, &[id, "twin".to_string()].into());
     assert_eq!(found.used, 2, "{found:?}");
     assert!(found.not_used.is_empty(), "{found:?}");
 }

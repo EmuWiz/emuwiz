@@ -81,6 +81,8 @@ pub(super) struct Coordinator {
     /// The recommended-catalogues preview is showing, waiting for a Confirm.
     pub(super) confirm_recommended: bool,
     pub(super) coverage_loaded: bool,
+    /// The catalogue list was saved since the systems were last read.
+    pub(super) coverage_outdated: bool,
     /// The last count could not read the library.
     pub(super) coverage_unreadable: bool,
     /// `None` inside: the library could not be read.
@@ -401,6 +403,7 @@ impl DatSourcesPageState {
     /// still running is dropped, so its answer never replaces this one.
     pub(super) fn refresh_catalogue_coverage(&mut self) {
         self.update_all.coverage_loaded = true;
+        self.update_all.coverage_outdated = false;
         self.update_all.coverage_job = None;
         let Some(path) = self.database_path.clone() else {
             return;
@@ -456,6 +459,11 @@ impl DatSourcesPageState {
 
     pub(super) fn poll_update_all(&mut self) -> bool {
         if !self.update_all.coverage_loaded && self.update_all.job.is_none() {
+            self.refresh_catalogue_coverage();
+        }
+        // After an import, its Undo or any other change of the list. One
+        // import saves several times: read once, when it is through.
+        if self.update_all.coverage_outdated && !self.coverage_loading() && !self.is_busy() {
             self.refresh_catalogue_coverage();
         }
         self.poll_coverage();

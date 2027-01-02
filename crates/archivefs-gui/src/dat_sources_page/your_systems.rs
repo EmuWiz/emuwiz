@@ -868,26 +868,29 @@ mod tests {
         )
         .view();
         view.catalogue_coverage = vec![row];
-        let mut ui_state = DatSourcesPageUi::default();
-        let context = egui::Context::default();
-        let (mut room, mut taken) = (0.0, 0.0);
-        for _ in 0..3 {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(460.0, 900.0),
-                )),
-                ..Default::default()
-            };
-            let _ = context.run(input, |context| {
-                egui::CentralPanel::default().show(context, |ui| {
-                    room = ui.max_rect().right();
-                    let shown = ui.scope(|ui| show(ui, &view, &mut ui_state));
-                    taken = shown.response.rect.right();
+        // What is left beside the sidebar at 1280, and in a small window.
+        for width in [1_000.0, 640.0, 460.0] {
+            let mut ui_state = DatSourcesPageUi::default();
+            let context = egui::Context::default();
+            let (mut room, mut taken) = (0.0, 0.0);
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 900.0),
+                    )),
+                    ..Default::default()
+                };
+                let _ = context.run(input, |context| {
+                    egui::CentralPanel::default().show(context, |ui| {
+                        room = ui.max_rect().right();
+                        let shown = ui.scope(|ui| show(ui, &view, &mut ui_state));
+                        taken = shown.response.rect.right();
+                    });
                 });
-            });
+            }
+            assert!(taken <= room + 1.0, "{taken} of {room}");
         }
-        assert!(taken <= room + 1.0, "{taken} of {room}");
     }
 
     #[test]
