@@ -368,6 +368,10 @@ pub struct JobRequest {
     /// What to look for; `None` is the tools' usual search for hidden menus and debug modes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub objective: Option<crate::research_job::JobObjective>,
+    /// The person asked for an investigation that already ended to be done again. Without it the runner refuses a
+    /// repeat and shows the earlier result.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -739,6 +743,7 @@ mod tests {
             minutes: None,
             max_turns: None,
             objective: None,
+            again: false,
         };
         assert_eq!(
             bridge.job_start(&request),

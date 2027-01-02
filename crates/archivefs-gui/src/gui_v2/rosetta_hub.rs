@@ -71,6 +71,8 @@ pub(super) struct Rosetta {
     pub jobs: Option<archivefs_core::research_job::RecordsScan>,
     pub jobs_for: String,
     pub jobs_loaded: bool,
+    /// What this page last saw of the shared selected game.
+    pub(super) seen_game: super::selected_game::Seen,
     status_in_flight: bool,
     last_status: Option<Instant>,
     /// A job was started from this window and has not been seen finishing yet.
@@ -109,6 +111,7 @@ impl Default for Rosetta {
             jobs: None,
             jobs_for: String::new(),
             jobs_loaded: false,
+            seen_game: Default::default(),
             status_in_flight: false,
             last_status: None,
             watching: false,

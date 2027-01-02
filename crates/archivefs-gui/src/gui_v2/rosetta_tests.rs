@@ -514,6 +514,53 @@ fn start_sends_the_chosen_system_and_only_its_plain_game_files() {
 }
 
 #[test]
+fn try_again_sends_the_library_file_the_goal_more_time_and_the_wish_to_repeat() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = fake_bridge(dir.path());
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.library = std::sync::Arc::new(super::library::Library::new(vec![
+        library_archive(1, MD, "megadrive_rom", "/library/Mega Game (USA).md"),
+        library_archive(2, MD, "megadrive_rom", "/library/Other (USA).md"),
+    ]));
+    app.rosetta.bridge = Ok(bridge);
+    app.router.current = Route::Tool(ToolPage::ResearchCentre);
+    for _ in 0..6 {
+        frame(&context, &mut app, [1024.0, 768.0]);
+        settle();
+    }
+    // As the runner writes it: the game is a file name, not a path.
+    let rec = serde_json::from_str(
+        r#"{"job_key":"k","state":"stopped","reason":"stopped: budget used, nothing verified",
+            "request":{"system":"megadrive","mode":"independent","profiles":["my ai"],"minutes":15,
+            "objective":{"kind":"goal","goal_id":"health"},"game":"Mega Game (USA).md"}}"#,
+    )
+    .unwrap();
+    app.repeat_investigation(&context, 1, &rec);
+    for _ in 0..6 {
+        frame(&context, &mut app, [1024.0, 768.0]);
+        settle();
+    }
+    let job = std::fs::read_to_string(dir.path().join("job.json")).unwrap();
+    for want in [
+        "/library/Mega Game (USA).md",
+        "\"goal_id\":\"health\"",
+        "\"minutes\":30",
+        "\"again\":true",
+    ] {
+        assert!(job.contains(want), "{want} missing in {job}");
+    }
+    assert!(!job.contains("Other (USA)"), "{job}");
+    // The press is always answered on the page.
+    assert!(
+        app.rosetta
+            .notes
+            .iter()
+            .any(|n| n.contains("Starting this investigation"))
+    );
+}
+
+#[test]
 fn archived_games_are_offered_by_kind_and_platform_without_opening_anything() {
     use super::research_centre::archived_research_system_of as of;
     let game = |a| super::library::Game::from_archive(a);
