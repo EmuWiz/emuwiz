@@ -12,6 +12,12 @@
 //! of that folder is asked about. A listing is kept between starts with the
 //! folder's own change time, so a folder that did not change is not listed
 //! again. Network, FUSE and archive-mounted folders are not listed here.
+//!
+//! A game inside an archive collection that is mounted below a system folder
+//! (`<system>/<mount>/...`) belongs to that system folder: its pictures are
+//! looked for there, and the mount itself is not touched. Where collections
+//! were mounted is remembered, so one that is not there now keeps its
+//! pictures.
 
 use crate::metadata_aggregation::AssetKind;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -52,6 +58,8 @@ pub struct BesideGames {
     stop: Option<Arc<AtomicBool>>,
     known: BTreeMap<PathBuf, Vec<PathBuf>>,
     own: HashMap<PathBuf, Vec<OwnRename>>,
+    /// Mounted archive collections, now or when last seen.
+    mounts: BTreeSet<PathBuf>,
     systems: HashMap<PathBuf, Vec<Listing>>,
     /// Media folders left unlisted because listing was not asked for.
     pub waiting: usize,
@@ -128,6 +136,16 @@ fn picture_folders(folder: &Path) -> Vec<PathBuf> {
 /// Which folders of games have which picture folders, as the last full pass
 /// found them: the quick pass asks this instead of the drive.
 const KNOWN_FOLDERS: &str = "folders.json";
+
+/// Where archive collections were mounted when the last full pass ran.
+const KNOWN_MOUNTS: &str = "mounts.json";
+
+fn read_mounts(store: &Path) -> BTreeSet<PathBuf> {
+    std::fs::read_to_string(store.join(KNOWN_MOUNTS))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
 
 fn read_known(store: &Path) -> BTreeMap<PathBuf, Vec<PathBuf>> {
     std::fs::read_to_string(store.join(KNOWN_FOLDERS))
@@ -376,10 +394,17 @@ impl BesideGames {
     /// Listings are kept in EmuWiz's own data folder.
     #[must_use]
     pub fn open() -> Self {
-        Self {
+        let mut beside = Self {
             local_only: true,
             ..Self::with_store(default_store())
-        }
+        };
+        // Read from the kernel's mount table: no mount is opened for this.
+        beside.mounts.extend(
+            crate::external_collections::external_collections(&[])
+                .into_iter()
+                .map(|collection| collection.mount_point),
+        );
+        beside
     }
 
     /// Like [`Self::open`], but a folder is never listed: only listings kept
@@ -422,6 +447,9 @@ impl BesideGames {
             && let Ok(bytes) = serde_json::to_vec(&known)
         {
             let _ = crate::homebrew_library::write_atomic(&store.join(KNOWN_FOLDERS), &bytes);
+            if let Ok(bytes) = serde_json::to_vec(&self.mounts) {
+                let _ = crate::homebrew_library::write_atomic(&store.join(KNOWN_MOUNTS), &bytes);
+            }
             // A rename recorded while this pass ran is lost with it: its
             // folder is then listed again, nothing worse.
             if !self.own.is_empty() {
@@ -436,6 +464,7 @@ impl BesideGames {
     pub fn with_store(store: Option<PathBuf>) -> Self {
         Self {
             own: store.as_deref().map(read_own_renames).unwrap_or_default(),
+            mounts: store.as_deref().map(read_mounts).unwrap_or_default(),
             store,
             local_only: false,
             list_now: true,
@@ -539,6 +568,19 @@ impl BesideGames {
         ) else {
             return Vec::new();
         };
+        let own = parent.file_name().and_then(|name| name.to_str());
+        if let Some(mount) = parent
+            .ancestors()
+            .find(|folder| self.mounts.contains(*folder))
+        {
+            let Some(system) = mount.parent().map(Path::to_path_buf) else {
+                return Vec::new();
+            };
+            // Directly in the mount, the folder's name is the mount's own.
+            let own = own.filter(|_| parent != mount);
+            let stems: Vec<&str> = std::iter::once(stem).chain(own).collect();
+            return self.find_in(&system, &stems);
+        }
         let mut found = self.find_in(parent, &[stem]);
         if found.is_empty()
             && let (Some(above), Some(own)) = (
@@ -728,5 +770,28 @@ mod tests {
         touch(&covers.join("Added.png"));
         at(10);
         assert_eq!(count(&["New.tap", "Added.tap"]), (vec![1, 1], 1, 0));
+    }
+
+    #[test]
+    fn a_game_in_a_mounted_collection_finds_the_system_folders_pictures() {
+        let folder = tempfile::tempdir().unwrap();
+        let system = folder.path().join("gba");
+        let store = folder.path().join("store");
+        let mount = system.join("ratarmount");
+        touch(&system.join("covers/Deep Game.png"));
+        touch(&system.join("covers/ratarmount.png"));
+        let deep = mount.join("Some Collection/Deep Game.gba");
+        // The mount is not there at all: only its place is known.
+        let mut full = BesideGames::with_store(Some(store.clone()));
+        assert!(full.for_game(&deep).is_empty());
+        full.mounts.insert(mount.clone());
+        assert_eq!(full.for_game(&deep).len(), 1);
+        // The mount's own name is never taken for a game's.
+        assert!(full.for_game(&mount.join("Other.gba")).is_empty());
+        full.remember_folders();
+        // The next start still knows, with the mount gone.
+        let mut quick = BesideGames::with_store(Some(store)).kept_only();
+        assert_eq!(quick.for_game(&deep).len(), 1);
+        assert_eq!(quick.listed, 0);
     }
 }
