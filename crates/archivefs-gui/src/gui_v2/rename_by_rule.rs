@@ -4641,6 +4641,47 @@ mod tests {
         assert!((buttons[0] - buttons[1]).abs() < 1.0, "{buttons:?}");
     }
 
+    /// The button for a title of one's own stands under the name: beside it,
+    /// it pushed the "\u{2026}" menu, where a name is typed, out of the window.
+    #[test]
+    fn games_no_catalogue_knows_keep_their_menu_in_sight() {
+        let (f, games) = fixture(&[("", "plain.nes"), ("", "two__spaces_here.nes")]);
+        let mut state = state_for(&f);
+        state.kind = RuleKind::Cleanup;
+        state.start_preview(games);
+        wait(&mut state);
+        let menus = |state: &mut RuleState| {
+            let ctx = egui::Context::default();
+            card_frame(&ctx, state, Vec::new());
+            let (output, _) = card_frame(&ctx, state, Vec::new());
+            let menus: Vec<f32> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "\u{2026}" => Some(text.pos.x),
+                    _ => None,
+                })
+                .collect();
+            let offered = text_rect(&output, "Give it a title yourself").is_some();
+            (menus, offered)
+        };
+        let (before, offered) = menus(&mut state);
+        assert!(!offered);
+        assert_eq!(before.len(), 2, "{before:?}");
+        let sources: Vec<PathBuf> = state.rows.iter().map(|row| row.source.clone()).collect();
+        for source in sources {
+            state
+                .check_games
+                .set_outcome(source, check_games::GameOutcome::NotInCatalogue);
+        }
+        let (after, offered) = menus(&mut state);
+        assert!(offered, "the button is drawn");
+        assert_eq!(after.len(), 2, "{after:?}");
+        for (x, was) in after.iter().zip(&before) {
+            assert!((x - was).abs() < 1.0, "{after:?} {before:?}");
+        }
+    }
+
     /// At 80% and 150% the header actions and chips are all drawn, inside the
     /// page, and none overlaps another.
     #[test]
