@@ -27,6 +27,7 @@ use rusqlite::{Connection, OpenFlags};
 
 use super::switch_kind::{SwitchKind, kind_of_id};
 use crate::safe_read::{SafeFile, TrustedRoots, open_bounded_read};
+use crate::scan_links::LinkResolver;
 
 /// More files than any package has: every DLC of a game in one is some hundreds.
 const MOST_FILES: u32 = 4096;
@@ -177,6 +178,16 @@ fn read_package(row: &Path) -> Option<Option<u64>> {
     Some(stated_id(&mut file))
 }
 
+/// Whether `row`, or the file it links to, is on a network or FUSE mount by
+/// the mount table. Neither that storage nor the file is asked, so storage
+/// that stopped answering cannot hold this up.
+fn is_on_remote_mount(row: &Path, storage: &LinkResolver) -> bool {
+    storage.is_remote(row)
+        || std::fs::read_link(row).is_ok_and(|target| {
+            storage.is_remote(&row.parent().unwrap_or(Path::new("/")).join(target))
+        })
+}
+
 fn is_package(path: &Path) -> bool {
     path.extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("nsp"))
@@ -298,6 +309,7 @@ pub fn read_switch_contents(
     }
     let mut notes = read_notes(library);
     let (mut unsaved, mut found) = (0, 0);
+    let storage = LinkResolver::live(None);
     for package in &packages {
         if cancel.load(Ordering::Relaxed) || pause() || started.elapsed() >= time {
             break;
@@ -306,11 +318,17 @@ pub fn read_switch_contents(
         if package.missing || noted.is_some_and(|note| note.file == package.file) {
             continue;
         }
+        // Asked before anything about the file itself.
+        if is_on_remote_mount(&package.path, &storage)
+            || crate::identity_source::hashing::on_network_or_fuse(&package.path)
+        {
+            continue;
+        }
         let as_listed = || {
             std::fs::metadata(&package.path)
                 .is_ok_and(|now| crate::ingestion::inside_title_file_key(&now) == package.file)
         };
-        if !as_listed() || crate::identity_source::hashing::on_network_or_fuse(&package.path) {
+        if !as_listed() {
             continue;
         }
         let Some(title_id) = read_package(&package.path) else {

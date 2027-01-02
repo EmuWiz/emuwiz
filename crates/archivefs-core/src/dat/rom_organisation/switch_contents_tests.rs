@@ -242,3 +242,28 @@ fn a_stopped_run_and_a_file_not_as_listed_leave_no_answer() {
     assert_eq!(place.read(), 0);
     assert!(read_notes(&place.library()).is_empty());
 }
+
+#[test]
+fn a_remote_mount_is_known_from_the_mount_table_also_through_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let table = format!(
+        "1 0 8:1 / / rw - ext4 /dev/made-up rw\n2 1 0:50 / {}/away rw - nfs4 made-up:/games rw\n",
+        root.display()
+    );
+    let storage = LinkResolver::with_table(&table, None);
+    std::os::unix::fs::symlink("away/a.nsp", root.join("link.nsp")).unwrap();
+    std::os::unix::fs::symlink("b.nsp", root.join("local-link.nsp")).unwrap();
+    for (name, remote) in [
+        ("away/a.nsp", true),
+        ("link.nsp", true),
+        ("b.nsp", false),
+        ("local-link.nsp", false),
+    ] {
+        assert_eq!(
+            is_on_remote_mount(&root.join(name), &storage),
+            remote,
+            "{name}"
+        );
+    }
+}
