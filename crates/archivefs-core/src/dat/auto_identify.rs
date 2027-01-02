@@ -382,6 +382,40 @@ impl AutoPassPlans {
         Self::with_first(database_path, configured, cancel, || Ok(planned.first)).ok()
     }
 
+    /// The plans for the games of one system only (`system`: its id or a
+    /// known other name), for a person who asked for that system to be
+    /// checked. Everything else is as an automatic pass plans it.
+    pub fn for_system(
+        database_path: &Path,
+        inputs: &AutoPassInputs<'_>,
+        system: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Self, String> {
+        let only = crate::canonical_platform_for_alias(system)
+            .ok_or_else(|| format!("EmuWiz does not know the system \"{system}\""))?;
+        let stop = inputs.planning_stop.unwrap_or(cancel);
+        let mut plans = Self::with_first(database_path, inputs.configured, stop, || {
+            plan_first_matching_in(
+                database_path,
+                inputs.configured,
+                inputs.for_platform,
+                inputs.resolve,
+                FirstMatchScope {
+                    platform: Some(only),
+                    archive_mounts: inputs.include_local_archives,
+                    include_remote: inputs.include_remote,
+                    stop: Some(stop),
+                    ..Default::default()
+                },
+            )
+        })?;
+        plans
+            .recheck
+            .groups
+            .retain(|group| crate::canonical_platform_for_alias(&group.platform) == Some(only));
+        Ok(plans)
+    }
+
     fn with_first(
         database_path: &Path,
         configured: &HashMap<String, ConfiguredCatalogue>,
