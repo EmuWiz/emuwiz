@@ -1158,7 +1158,9 @@ fn inspect_game_identity_with_platform_trust_and_budget(
         );
         report.archive_path = path.to_path_buf();
         for item in &mut report.evidence {
-            if item.provenance.archive_path == real {
+            // The games of a folder keep the real one: a choice between them
+            // is saved and looked up for it.
+            if item.provenance.archive_path == real && item.provenance.method != SCUMMVM_IN_FOLDER {
                 item.provenance.archive_path = path.to_path_buf();
             }
         }

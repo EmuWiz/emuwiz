@@ -212,8 +212,14 @@ fn child_entry() {
         return;
     }
     if scenario == "two-games" {
-        // The folder holds two games: Play starts the one that
-        // was chosen.
+        // The folder holds two games: Play starts the one that was chosen.
+        // The library entry is a link to it, as in a linked collection.
+        let folder = {
+            let link = root.join("library/Wetlands");
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&folder, &link).unwrap();
+            link
+        };
         fs::write(root.join("detect"), "hypno:wetlands\nGame ID: hypno:spider").unwrap();
         let mut blue = Blue::open(&folder, Route::Game(9));
         blue.wait_until(|b| b.shown("This folder holds more than one game"), 45);

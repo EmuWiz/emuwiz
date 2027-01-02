@@ -4282,12 +4282,22 @@ exit 0
                 Some("sci:astrochicken")
             );
         }
-        // The same folder through a link of the library has the same choice.
-        let link = root.path().join("linked");
-        std::os::unix::fs::symlink(&games, &link).unwrap();
-        let linked = report(&link.join("Marked"));
-        assert_eq!(linked.verified_scummvm_game_id(), Some("sci:astrochicken"));
-        assert_eq!(linked.scummvm_games_folder(), Some(marked.clone()));
+        // Through a library link, read the way Game Details reads it: a choice
+        // made there is found again, and is the same for the real folder.
+        let link = root.path().join("library/Linked game");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&marked, &link).unwrap();
+        TEST_EXECUTABLE.set(Some(detector.clone()));
+        let linked = || crate::game_identity::inspect_library_game_identity(&link, Some("ScummVM"));
+        for id in ["sci:shield", "sci:astrochicken"] {
+            let real = linked().scummvm_games_folder().unwrap();
+            assert_eq!(real, marked);
+            choose_game_in_folder(&real, id).unwrap();
+            assert_eq!(linked().archive_path, link);
+            assert_eq!(linked().verified_scummvm_game_id(), Some(id));
+            assert_eq!(report(&marked).verified_scummvm_game_id(), Some(id));
+        }
+        TEST_EXECUTABLE.set(None);
         choose_game_in_folder(&marked, "sci:gone").unwrap();
         assert_eq!(
             report(&marked).verified_scummvm_game_id(),
