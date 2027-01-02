@@ -557,6 +557,8 @@ pub struct MetadataStore {
 
 /// Where the records of renamed games are, beside the records themselves.
 const RENAMED: &str = "renamed-games.json";
+/// The same, written first.
+const RENAMED_TOO: &str = "renamed-games-copy.json";
 const MAX_RENAMED_BYTES: u64 = 64 * 1024 * 1024;
 
 /// What is known of one place since a game was renamed from or to it.
@@ -597,25 +599,40 @@ impl MetadataStore {
     }
 
     /// What is known of renamed games; read again only when the file changed.
+    /// Kept twice: with one of them damaged or gone the other counts, so that
+    /// no picture is hidden or shown for the wrong game.
     fn places(&self) -> Result<std::sync::Arc<Places>, String> {
-        let file = self.root.join(RENAMED);
+        let first = self.places_in(RENAMED);
+        if let Ok(Some(places)) = &first {
+            return Ok(places.clone());
+        }
+        match (first, self.places_in(RENAMED_TOO)) {
+            (_, Ok(Some(places))) => Ok(places),
+            (Ok(_), Ok(_)) => Ok(Default::default()),
+            (Err(error), _) | (_, Err(error)) => Err(error),
+        }
+    }
+
+    fn places_in(&self, name: &str) -> Result<Option<std::sync::Arc<Places>>, String> {
+        let file = self.root.join(name);
         let mark = std::fs::metadata(&file)
             .ok()
             .and_then(|data| Some((data.modified().ok()?, data.len())));
         if mark.is_none() && !file.exists() {
-            return Ok(Default::default());
+            return Ok(None);
         }
         let mut read = PLACES_READ.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((at, places)) = read.get(&file)
             && *at == mark
         {
-            return Ok(places.clone());
+            return Ok(Some(places.clone()));
         }
-        let places = std::sync::Arc::new(
-            super::read_json::<Places>(&file, MAX_RENAMED_BYTES)?.unwrap_or_default(),
-        );
+        let Some(places) = super::read_json::<Places>(&file, MAX_RENAMED_BYTES)? else {
+            return Ok(None);
+        };
+        let places = std::sync::Arc::new(places);
         read.insert(file, (mark, places.clone()));
-        Ok(places)
+        Ok(Some(places))
     }
 
     /// [`Self::places`] for a look: what cannot be read is as if no game had
@@ -670,7 +687,16 @@ impl MetadataStore {
     /// rename and (`undo`) for putting it back. One write for all `steps`,
     /// which are given oldest first, and none when nothing stored is
     /// concerned. No record or picture is changed.
-    pub fn note_renames(&self, steps: &[RenameStep<'_>], undo: bool) -> Result<(), String> {
+    ///
+    /// `when` says at what time the game left a place, if that is known: what
+    /// was chosen by hand there at that time or later stays there, as it was
+    /// chosen for the game that came.
+    pub fn note_renames(
+        &self,
+        steps: &[RenameStep<'_>],
+        undo: bool,
+        when: &dyn Fn(&Path) -> Option<u64>,
+    ) -> Result<(), String> {
         let stored = self.names_of_files();
         if stored.is_empty() || steps.iter().all(|(_, moves)| moves.is_empty()) {
             return Ok(());
@@ -703,6 +729,7 @@ impl MetadataStore {
             |key: &GameKey| stored.contains(key.as_str()) && self.record_path(key).is_file();
         let mut after = (*before).clone();
         let mut brought = Vec::new();
+        let mut staying: BTreeMap<GameKey, Vec<GameKey>> = BTreeMap::new();
         for (from, to) in &moves {
             let (old, new) = (GameKey::from_path(from), GameKey::from_path(to));
             // Names traded before such notes were kept, put back: what is
@@ -716,11 +743,17 @@ impl MetadataStore {
             if records.is_empty() && stored.contains(own.as_str()) {
                 records.extend(self.noted_key(&own));
             }
-            let leaves_something = stored.contains(own.as_str());
+            let (stay, records): (Vec<GameKey>, Vec<GameKey>) = records
+                .into_iter()
+                .partition(|key| key.is_by_path() && self.chosen_since(key, from, when));
+            let leaves_something = stored.contains(own.as_str()) && !stay.contains(&own);
             if leaves_something || before.contains_key(&old) {
                 let place = after.entry(old).or_default();
                 place.left += u32::from(leaves_something);
-                place.records.clear();
+                place.records = stay.iter().filter(|key| **key != own).cloned().collect();
+            }
+            if !stay.is_empty() {
+                staying.insert(GameKey::from_path(from), stay);
             }
             // Names that were traded are always noted: a picture stored later
             // is then known to be of the game that stands there now.
@@ -737,11 +770,16 @@ impl MetadataStore {
             let may_be_its_own = !traded
                 && !after.contains_key(&new)
                 && (undo || records.is_empty() || self.has_choices(&here));
-            let taken = stored.contains(here.as_str()) && !may_be_its_own;
+            let stay = staying.remove(&new).unwrap_or_default();
+            let taken = stored.contains(here.as_str()) && !may_be_its_own && !stay.contains(&here);
             if !records.is_empty() || taken || traded || after.contains_key(&new) {
                 let place = after.entry(new).or_default();
                 place.left += u32::from(taken);
-                place.records = records;
+                place.records = stay
+                    .into_iter()
+                    .filter(|key| *key != here)
+                    .chain(records)
+                    .collect();
             }
         }
         if after == *before {
@@ -758,12 +796,38 @@ impl MetadataStore {
                 }
             }
         }
-        let file = self.root.join(RENAMED);
-        super::write_json(&file, &after)?;
-        // Two writes in one moment can look the same.
-        let mut read = PLACES_READ.lock().unwrap_or_else(|e| e.into_inner());
-        read.remove(&file);
+        for name in [RENAMED_TOO, RENAMED] {
+            let file = self.root.join(name);
+            super::write_json(&file, &after)?;
+            // Two writes in one moment can look the same.
+            let mut read = PLACES_READ.lock().unwrap_or_else(|e| e.into_inner());
+            read.remove(&file);
+        }
         Ok(())
+    }
+
+    /// Whether something in this record was chosen by hand when the game had
+    /// left `from` already.
+    fn chosen_since(
+        &self,
+        key: &GameKey,
+        from: &Path,
+        when: &dyn Fn(&Path) -> Option<u64>,
+    ) -> bool {
+        self.load(key).is_ok_and(|record| {
+            let pictures = record
+                .manual_assets
+                .values()
+                .map(|one| one.set_at_unix_seconds);
+            let fields = record
+                .manual_fields
+                .values()
+                .map(|one| one.set_at_unix_seconds);
+            pictures
+                .chain(fields)
+                .max()
+                .is_some_and(|chosen| when(from).is_some_and(|left| chosen >= left))
+        })
     }
 
     /// Whether the person chose or wrote something in this record; also when
@@ -1341,7 +1405,9 @@ mod tests {
             .iter()
             .map(|(from, to)| (PathBuf::from(from), PathBuf::from(to)))
             .collect();
-        store.note_renames(&[(&[id], &moves)], undo).unwrap();
+        store
+            .note_renames(&[(&[id], &moves)], undo, &|_| None)
+            .unwrap();
     }
 
     #[test]
@@ -1428,7 +1494,7 @@ mod tests {
         let ids: [&[&str]; 3] = [&["1"], &["2"], &["3"]];
         let all: Vec<RenameStep> = ids.into_iter().zip(&steps).collect();
         for again in [&all[..], &all[..1], &all[1..2], &all[2..]] {
-            store.note_renames(again, false).unwrap();
+            store.note_renames(again, false, &|_| None).unwrap();
             assert_eq!(shown(&store, None, "/g/a"), "/g/b.png");
             assert_eq!(shown(&store, None, "/g/b"), "/g/a.png");
         }
@@ -1497,6 +1563,70 @@ mod tests {
         chosen(&store, "/g/b");
         step(&store, "1", true, &[("/g/b", "/g/a")]);
         assert_eq!(shown(&store, None, "/g/a"), "/g/b.png");
+    }
+
+    /// The pictures of [`chosen`] are from second 1.
+    #[test]
+    fn after_a_trade_a_picture_chosen_since_stays_where_it_was_put() {
+        let moves =
+            [("/g/a", "/g/b"), ("/g/b", "/g/a")].map(|(a, b)| (PathBuf::from(a), PathBuf::from(b)));
+        let moves = BTreeMap::from(moves);
+        let left_a_first = |path: &Path| Some(if path.ends_with("a") { 1 } else { 2 });
+        let root = tempfile::tempdir().unwrap();
+        let store = MetadataStore::new(root.path());
+        chosen(&store, "/g/a");
+        chosen(&store, "/g/b");
+        for _ in 0..2 {
+            store
+                .note_renames(&[(&["1"], &moves)], false, &left_a_first)
+                .unwrap();
+            // Chosen at `a` when its game had gone; the one at `b` before.
+            assert_eq!(shown(&store, None, "/g/a"), "/g/a.png");
+            assert_eq!(shown(&store, None, "/g/b"), "");
+        }
+    }
+
+    #[test]
+    fn one_damaged_note_of_renamed_games_changes_nothing() {
+        for (damaged, gone) in [(RENAMED, false), (RENAMED_TOO, false), (RENAMED, true)] {
+            let root = tempfile::tempdir().unwrap();
+            let store = MetadataStore::new(root.path());
+            chosen(&store, "/g/a");
+            chosen(&store, "/g/b");
+            let trade = [("/g/a", "/g/b"), ("/g/b", "/g/a")];
+            step(&store, "1", false, &trade);
+            let file = store.root.join(damaged);
+            match gone {
+                true => std::fs::remove_file(&file).unwrap(),
+                false => std::fs::write(&file, b"{ damaged").unwrap(),
+            }
+            assert_eq!(shown(&store, None, "/g/a"), "/g/b.png");
+            assert_eq!(shown(&store, None, "/g/b"), "/g/a.png");
+            // The next one puts both right again.
+            step(&store, "1", true, &trade);
+            assert_eq!(shown(&store, None, "/g/a"), "/g/a.png");
+            assert!(store.places_in(damaged).unwrap().is_some());
+        }
+    }
+
+    /// Both damaged: as if nothing had been renamed, and never an error for
+    /// a look; nothing is written over what could not be read.
+    #[test]
+    fn with_both_notes_damaged_the_stored_records_are_still_read() {
+        let root = tempfile::tempdir().unwrap();
+        let store = MetadataStore::new(root.path());
+        chosen(&store, "/g/a");
+        for name in [RENAMED, RENAMED_TOO] {
+            std::fs::write(store.root.join(name), b"{ damaged").unwrap();
+        }
+        assert_eq!(shown(&store, None, "/g/a"), "/g/a.png");
+        let moves = BTreeMap::from([(PathBuf::from("/g/a"), PathBuf::from("/g/b"))]);
+        let noted = store.note_renames(&[(&["1"], &moves)], false, &|_| None);
+        assert!(noted.is_err());
+        assert_eq!(
+            std::fs::read(store.root.join(RENAMED)).unwrap(),
+            b"{ damaged"
+        );
     }
 
     #[test]
