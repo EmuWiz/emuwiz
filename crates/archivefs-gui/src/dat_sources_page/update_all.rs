@@ -24,6 +24,8 @@ use archivefs_core::dat::catalogue_support::{
     platform_catalogue_support,
 };
 
+use archivefs_core::dat::consulted_lists::ListProvider;
+
 /// One system in the person's library and what its catalogue situation is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CoverageRow {
@@ -34,6 +36,8 @@ pub(crate) struct CoverageRow {
     pub(crate) needed: Option<NeededCatalogue>,
     /// Which installed lists its games are checked against, and which not.
     pub(crate) lists: archivefs_core::dat::consulted_lists::SystemLists,
+    /// How many of its files each provider's lists verified, each file once.
+    pub(crate) matched: BTreeMap<ListProvider, usize>,
 }
 
 #[derive(Default)]
@@ -66,10 +70,9 @@ pub(super) struct Coordinator {
 /// index and the installed catalogues only: no network, no game file.
 fn read_coverage(database: &Path, failed_sources: &[String]) -> Option<Vec<CoverageRow>> {
     use archivefs_core::game_identity::IdentityPlatform;
-    let counts = archivefs_core::Database::open_read_only(database)
-        .ok()?
-        .library_platform_counts()
-        .ok()?;
+    let library = archivefs_core::Database::open_read_only(database).ok()?;
+    let counts = library.library_platform_counts().ok()?;
+    let verified = library.verified_files_by_ecosystem().ok()?;
     let inventory = crate::dat_catalogue_picker::reference_inventory().unwrap_or_default();
     let lists = archivefs_core::dat::reaudit::ReauditCatalogues::load_default()
         .map(|own| archivefs_core::dat::consulted_lists::consulted_lists(own.inputs()))
@@ -91,6 +94,12 @@ fn read_coverage(database: &Path, failed_sources: &[String]) -> Option<Vec<Cover
             support: platform_catalogue_support(&platform, &inventory, &failed),
             needed: needed_catalogue(&platform, &inventory),
             lists: lists.of(&platform),
+            matched: verified
+                .get(&platform)
+                .into_iter()
+                .flatten()
+                .map(|(ecosystem, files)| (ListProvider::of_ecosystem(*ecosystem), *files))
+                .collect(),
         })
         .collect();
     rows.sort_by(|a, b| {
@@ -438,7 +447,7 @@ impl DatSourcesPageState {
                         .chain(&view.redump_bios_rows)
                         .chain(&view.redump_game_rows)
                         .chain(&view.fbneo_rows)
-                        .map(|row| (managed_source_key(&row.source_id), row.source_label.clone()))
+                        .map(|row| (managed_source_key(&row.source_id), managed_row_title(row)))
                         .collect()
                 };
                 let mut lines: Vec<ReportLine> = self

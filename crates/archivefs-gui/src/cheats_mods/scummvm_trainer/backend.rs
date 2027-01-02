@@ -11,7 +11,7 @@ use archivefs_core::patch_manager::{
     generate_shared_operation_id, preview_shared_rollback, scummvm_trainer_options,
 };
 use archivefs_core::scummvm_detection::{
-    detect_scummvm_directory_with_executable, resolve_scummvm_executable,
+    detect_chosen_game_with_executable, resolve_scummvm_executable,
 };
 use sha2::{Digest, Sha256};
 
@@ -124,7 +124,7 @@ pub(super) fn prepare_with(
         return Err("The owned profile directory must be outside the game directory.".into());
     }
     let detected =
-        detect_scummvm_directory_with_executable(folder, &executable).map_err(|e| e.to_string())?;
+        detect_chosen_game_with_executable(folder, &executable).map_err(|e| e.to_string())?;
     let id = format!("{}:{}", detected.engine_id, detected.game_id);
     if expected_id.is_some_and(|expected| expected != id) || source_binding(folder)? != source {
         return Err(
@@ -164,7 +164,7 @@ pub(super) fn apply(prepared: Prepared) -> Result<SharedApplyResult, String> {
     if source_binding(folder)? != prepared.source {
         return Err("The source directory changed since Preview. Nothing was applied.".into());
     }
-    let detected = detect_scummvm_directory_with_executable(folder, &prepared.executable)
+    let detected = detect_chosen_game_with_executable(folder, &prepared.executable)
         .map_err(|e| e.to_string())?;
     if format!("{}:{}", detected.engine_id, detected.game_id) != prepared.identity.game_id
         || source_binding(folder)? != prepared.source

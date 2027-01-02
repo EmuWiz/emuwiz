@@ -696,6 +696,14 @@ pub struct IdentityProvenance {
     pub method: String,
 }
 
+impl IdentityEvidence {
+    /// Whether this fact names the real folder of a linked game on purpose:
+    /// one of several games in a folder, between which the player chooses.
+    pub fn names_the_real_folder(&self) -> bool {
+        self.provenance.method == SCUMMVM_IN_FOLDER
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityEvidence {
     pub kind: IdentityKind,
@@ -933,6 +941,23 @@ impl GameIdentityReport {
         self.verified_value(IdentityKind::XexMediaId)
     }
 
+    /// The real folder of [`Self::scummvm_games_in_folder`].
+    pub fn scummvm_games_folder(&self) -> Option<PathBuf> {
+        self.evidence
+            .iter()
+            .find(|evidence| evidence.provenance.method == SCUMMVM_IN_FOLDER)
+            .map(|evidence| evidence.provenance.archive_path.clone())
+    }
+
+    /// Every game ScummVM knows in a folder that holds several (`engine:game`
+    /// and title); none for a folder with one.
+    pub fn scummvm_games_in_folder(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.evidence
+            .iter()
+            .filter(|evidence| evidence.provenance.method == SCUMMVM_IN_FOLDER)
+            .filter_map(|evidence| Some((evidence.value.as_deref()?, evidence.diagnostic.as_str())))
+    }
+
     pub fn verified_scummvm_game_id(&self) -> Option<&str> {
         self.verified_value(IdentityKind::ScummVmGameId)
     }
@@ -1141,7 +1166,9 @@ fn inspect_game_identity_with_platform_trust_and_budget(
         );
         report.archive_path = path.to_path_buf();
         for item in &mut report.evidence {
-            if item.provenance.archive_path == real {
+            // The games of a folder keep the real one: a choice between them
+            // is saved and looked up for it.
+            if item.provenance.archive_path == real && item.provenance.method != SCUMMVM_IN_FOLDER {
                 item.provenance.archive_path = path.to_path_buf();
             }
         }
@@ -7967,8 +7994,11 @@ fn add_unavailable(report: &mut GameIdentityReport, status: IdentityStatus, diag
 fn inspect_scummvm_directory(report: &mut GameIdentityReport) {
     report.format = IdentityImageFormat::ScummVmDirectory;
     let detection = match crate::scummvm_detection::resolve_scummvm_executable() {
-        Some(executable) => crate::text_damage::detect_game(&report.archive_path, &executable),
-        None => Err(crate::scummvm_detection::ScummVmDetectionError::DetectorUnavailable),
+        Some(executable) => crate::text_damage::detect_games(&report.archive_path, &executable),
+        None => (
+            Err(crate::scummvm_detection::ScummVmDetectionError::DetectorUnavailable),
+            Vec::new(),
+        ),
     };
     apply_scummvm_detection(report, detection);
 }
@@ -8003,18 +8033,45 @@ pub fn inspect_scummvm_directory_with_executable(
     ));
     apply_scummvm_detection(
         &mut report,
-        crate::text_damage::detect_game(path, executable),
+        crate::text_damage::detect_games(path, executable),
     );
     report
 }
 
+/// Evidence of one of several games in a folder; its diagnostic is the title.
+pub const SCUMMVM_IN_FOLDER: &str =
+    "installed ScummVM --detect: one of several games in this folder";
+
 fn apply_scummvm_detection(
     report: &mut GameIdentityReport,
-    detection: Result<
-        crate::scummvm_detection::ScummVmDetectedGame,
-        crate::scummvm_detection::ScummVmDetectionError,
-    >,
+    (detection, in_folder): (
+        Result<
+            crate::scummvm_detection::ScummVmDetectedGame,
+            crate::scummvm_detection::ScummVmDetectionError,
+        >,
+        Vec<crate::scummvm_detection::ScummVmDetectedGame>,
+    ),
 ) {
+    // The choice between them is kept for the real folder, not for a link.
+    let real = (!in_folder.is_empty())
+        .then(|| report.archive_path.canonicalize().ok())
+        .flatten();
+    for game in in_folder {
+        let id = format!("{}:{}", game.engine_id, game.game_id);
+        let mut found = evidence(
+            report,
+            IdentityKind::ScummVmGameId,
+            IdentityStatus::Candidate,
+            Some(id.clone()),
+            IdentityConfidence::StructuredMetadata,
+            game.description.as_deref().unwrap_or(&id),
+            SCUMMVM_IN_FOLDER,
+        );
+        if let Some(real) = &real {
+            found.provenance.archive_path.clone_from(real);
+        }
+        report.evidence.push(found);
+    }
     match detection {
         Ok(game) => {
             let mut diagnostic = format!(

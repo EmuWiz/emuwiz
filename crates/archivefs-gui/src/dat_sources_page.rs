@@ -9393,7 +9393,8 @@ impl DatSourcesPageState {
     /// files. This uses no transport and never creates state, so rendering the
     /// page cannot check or download anything.
     fn managed_rows_view(&self) -> Vec<ManagedDatSourceRowView> {
-        self.managed_sources
+        let mut rows: Vec<_> = self
+            .managed_sources
             .entries()
             .iter()
             .filter_map(|config| {
@@ -9416,7 +9417,7 @@ impl DatSourcesPageState {
                         self.managed_row_from_parts(
                             source.descriptor,
                             ManagedDatProvider::MameSoftwareList,
-                            format!("System/List: {}", source.config.authoritative_name),
+                            mame_list_system_name(&source.config.authoritative_name),
                             true,
                             source.config.update_policy,
                             source.state.as_ref(),
@@ -9431,7 +9432,9 @@ impl DatSourcesPageState {
                     )),
                 }
             })
-            .collect()
+            .collect();
+        rows.sort_by_key(|row| row.source_label.to_lowercase());
+        rows
     }
 
     // Each parameter is one already-resolved fact about a single managed DAT
@@ -9531,7 +9534,7 @@ impl DatSourcesPageState {
         self.managed_row_from_parts(
             descriptor.clone(),
             ManagedDatProvider::MameSoftwareList,
-            format!("System/List: {}", descriptor.expected_softwarelist_name()),
+            mame_list_system_name(descriptor.expected_softwarelist_name()),
             true,
             ManagedDatUpdatePolicy::Manual,
             None,
@@ -9571,7 +9574,7 @@ impl DatSourcesPageState {
                     return self.managed_row_from_parts(
                         source.descriptor,
                         ManagedDatProvider::RedumpBios,
-                        format!("System: {}", redump_bios_label(system)),
+                        redump_bios_label(system).to_owned(),
                         true,
                         policy,
                         source.state.as_ref(),
@@ -9584,7 +9587,7 @@ impl DatSourcesPageState {
                     return self.managed_row_from_parts(
                         descriptor,
                         ManagedDatProvider::RedumpBios,
-                        format!("System: {}", redump_bios_label(system)),
+                        redump_bios_label(system).to_owned(),
                         true,
                         policy,
                         None,
@@ -9598,7 +9601,7 @@ impl DatSourcesPageState {
         self.managed_row_from_parts(
             descriptor,
             ManagedDatProvider::RedumpBios,
-            format!("System: {}", redump_bios_label(system)),
+            redump_bios_label(system).to_owned(),
             false,
             policy,
             None,
@@ -9635,7 +9638,7 @@ impl DatSourcesPageState {
                     return self.managed_row_from_parts(
                         source.descriptor,
                         ManagedDatProvider::RedumpGames,
-                        format!("System: {}", redump_game_label(system)),
+                        redump_game_label(system).to_owned(),
                         true,
                         policy,
                         source.state.as_ref(),
@@ -9648,7 +9651,7 @@ impl DatSourcesPageState {
                     return self.managed_row_from_parts(
                         descriptor,
                         ManagedDatProvider::RedumpGames,
-                        format!("System: {}", redump_game_label(system)),
+                        redump_game_label(system).to_owned(),
                         true,
                         policy,
                         None,
@@ -9662,7 +9665,7 @@ impl DatSourcesPageState {
         self.managed_row_from_parts(
             descriptor,
             ManagedDatProvider::RedumpGames,
-            format!("System: {}", redump_game_label(system)),
+            redump_game_label(system).to_owned(),
             false,
             policy,
             None,
@@ -13047,7 +13050,7 @@ fn show_managed_dat_sources_section(
     );
     for row in &view.fbneo_rows {
         let default_open = managed_count < 10 || row.configured;
-        egui::CollapsingHeader::new(format!("{} · {}", row.source_label, row.authoritative_name))
+        egui::CollapsingHeader::new(managed_row_title(row))
             .id_salt(("managed-dat-source", row.source_id.clone()))
             .default_open(default_open)
             .open(ui_state.managed_sources_expanded)
@@ -13063,7 +13066,7 @@ fn show_managed_dat_sources_section(
 
     for row in &view.managed_rows {
         let default_open = managed_count < 10 || row.configured;
-        egui::CollapsingHeader::new(format!("{} · {}", row.source_label, row.authoritative_name))
+        egui::CollapsingHeader::new(managed_row_title(row))
             .id_salt(("managed-dat-source", row.source_id.clone()))
             .default_open(default_open)
             .open(ui_state.managed_sources_expanded)
@@ -13084,7 +13087,7 @@ fn show_managed_dat_sources_section(
     );
     for row in &view.redump_bios_rows {
         let default_open = managed_count < 10 || row.configured;
-        egui::CollapsingHeader::new(format!("{} · {}", row.source_label, row.authoritative_name))
+        egui::CollapsingHeader::new(managed_row_title(row))
             .id_salt(("managed-dat-source", row.source_id.clone()))
             .default_open(default_open)
             .open(ui_state.managed_sources_expanded)
@@ -13104,7 +13107,7 @@ fn show_managed_dat_sources_section(
     );
     for row in &view.redump_game_rows {
         let default_open = managed_count < 10 || row.configured;
-        egui::CollapsingHeader::new(format!("{} · {}", row.source_label, row.authoritative_name))
+        egui::CollapsingHeader::new(managed_row_title(row))
             .id_salt(("managed-dat-source", row.source_id.clone()))
             .default_open(default_open)
             .open(ui_state.managed_sources_expanded)
@@ -13130,14 +13133,21 @@ fn show_managed_dat_source_row(
     let busy = view.background_busy;
     widgets::card(ui, |ui| {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(managed_provider_label(row.provider)).strong());
+            ui.label(egui::RichText::new(&row.source_label).strong());
             let (label, tone) = managed_dat_status_presentation(&row.status);
             widgets::status_badge(ui, label, tone);
             if row.busy {
                 crate::gui_v2::busy_symbol::show(ui);
             }
         });
-        ui.label(&row.source_label);
+        ui.label(match row.provider {
+            ManagedDatProvider::MameSoftwareList => format!(
+                "{} (MAME calls it {})",
+                managed_provider_label(row.provider),
+                row.authoritative_name
+            ),
+            provider => managed_provider_label(provider).to_owned(),
+        });
         ui.label(
             egui::RichText::new(if row.configured {
                 format!(
@@ -13454,6 +13464,25 @@ fn show_managed_dat_source_row(
 
 fn managed_source_key(source_id: &ManagedDatSourceId) -> String {
     format!("{:?}:{}", source_id.provider, source_id.source_key)
+}
+
+/// The ordinary name of the system a MAME list is for. Where EmuWiz does not
+/// know the system it says so, with MAME's own short name.
+fn mame_list_system_name(list: &str) -> String {
+    archivefs_core::dat::managed_sources::mame_list_shown_system(list).map_or_else(
+        || format!("System not known to EmuWiz (\u{201c}{list}\u{201d})"),
+        |system| archivefs_core::platform::display_name_for(system).to_owned(),
+    )
+}
+
+/// "Nintendo Game Boy Color · MAME software list": the system first.
+fn managed_row_title(row: &ManagedDatSourceRowView) -> String {
+    let provider = managed_provider_label(row.provider);
+    if row.provider == ManagedDatProvider::Fbneo {
+        row.source_label.clone()
+    } else {
+        format!("{} · {provider}", row.source_label)
+    }
 }
 
 fn managed_provider_label(provider: ManagedDatProvider) -> &'static str {

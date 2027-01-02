@@ -95,6 +95,7 @@ mod arrivals;
 pub mod automatic_titles;
 mod cd32_installs;
 mod disc_layout;
+pub use disc_layout::system_is_only_from_a_folder;
 mod library_platforms;
 pub mod library_titles;
 mod new_folder;
@@ -28402,7 +28403,9 @@ echo "$out"
                 // FBNeo name arcade machines and are left unassigned, so the
                 // guard's arcade rule is what these tests exercise.
                 configured_platform: match id {
-                    "no-intro-gba" => Some("Game Boy Advance".into()),
+                    "no-intro-gba" | "no-intro-gba-again" | "tosec-gba" => {
+                        Some("Game Boy Advance".into())
+                    }
                     "no-intro-snk" => Some("NeoGeo".into()),
                     id if id == "fbneo" || id == "mame" || id.starts_with("mame:") => None,
                     _ => Some("NES".into()),
@@ -30297,6 +30300,42 @@ echo "$out"
 
             fn assigned(platform: &'static str) -> CoverageSourceScope<'static> {
                 CoverageSourceScope::assigned_to(platform, Some("v1"))
+            }
+
+            /// The No-Intro list registered twice gives one file two saved
+            /// results; it is still one file of the collection.
+            #[test]
+            fn a_file_counts_once_for_each_provider_that_verified_it() {
+                let (root, mut database) = open("cov-by-provider");
+                let a = on_platform(&mut database, "A.gba", "Game Boy Advance");
+                let b = on_platform(&mut database, "B.gba", "Game Boy Advance");
+                on_platform(&mut database, "C.gba", "Game Boy Advance");
+                persist_verified(&mut database, a, "no-intro-gba", "Game A");
+                persist_verified(&mut database, a, "no-intro-gba-again", "Game A");
+                persist_verified(&mut database, b, "no-intro-gba", "Game B");
+                let tosec = database
+                    .persist_library_dat_identity(
+                        a,
+                        &verified(
+                            "tosec-gba",
+                            DatEcosystem::Tosec,
+                            Some("v1"),
+                            "Game A",
+                            DatAuditCompleteness::Exhaustive,
+                        ),
+                    )
+                    .unwrap();
+                // A list set up for another system is refused, not saved.
+                assert_eq!(tosec, LibraryDatIdentityPersistOutcome::Inserted);
+                assert!(summary_for(&database, a, "no-intro-gba-again").is_verified());
+
+                let counts = database.verified_files_by_ecosystem().unwrap();
+                let mut gba = counts["Game Boy Advance"].clone();
+                gba.sort();
+                assert_eq!(gba, [(DatEcosystem::NoIntro, 2), (DatEcosystem::Tosec, 1)]);
+
+                database.close().unwrap();
+                let _ = fs::remove_dir_all(&root);
             }
 
             // --- explicit-platform scope (items 7-11, 15) --------------

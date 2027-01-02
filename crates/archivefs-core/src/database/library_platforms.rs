@@ -29,6 +29,55 @@ impl Database {
         Ok(counts)
     }
 
+    /// System -> who made the list (as saved with the result) -> how many
+    /// present files it verified. A file counts once for each of them,
+    /// however many of its lists or entries name it; kinds of list shown as
+    /// one provider are counted as one. Read-only.
+    pub fn verified_files_by_ecosystem(
+        &self,
+    ) -> crate::Result<BTreeMap<String, Vec<(crate::dat::model::DatEcosystem, usize)>>> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT p.platform, CASE d.dat_ecosystem \
+                 WHEN 'generic_clr_mame_pro' THEN 'generic_logiqx' \
+                 WHEN 'm_a_m_e_arcade' THEN 'm_a_m_e_software_list' \
+                 ELSE d.dat_ecosystem END AS made_by, COUNT(DISTINCT a.id) \
+                 FROM library_dat_identities d \
+                 JOIN archives a ON a.id=d.archive_id \
+                 JOIN source_folders s ON s.id=a.source_folder_id \
+                 JOIN platform_assignments p ON p.archive_id=a.id AND p.is_current=1 \
+                 WHERE a.last_verified_missing_at IS NULL AND s.removed_from_config_at IS NULL \
+                 AND p.platform IS NOT NULL AND p.platform != '' \
+                 AND d.verification_state='verified_single_match' \
+                 AND d.revision_marked_stale=0 AND d.dat_ecosystem IS NOT NULL \
+                 GROUP BY p.platform, made_by",
+            )
+            .map_err(|e| db_error("prepare verified files by provider", e))?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|e| db_error("read verified files by provider", e))?;
+        let mut counts: BTreeMap<String, Vec<_>> = BTreeMap::new();
+        for row in rows {
+            let (platform, ecosystem, files) =
+                row.map_err(|e| db_error("read verified files row", e))?;
+            // A word a newer build wrote is left out, not guessed.
+            if let Ok(ecosystem) = serde_json::from_value(serde_json::Value::String(ecosystem)) {
+                counts
+                    .entry(platform)
+                    .or_default()
+                    .push((ecosystem, files.max(0) as usize));
+            }
+        }
+        Ok(counts)
+    }
+
     /// The file name and full path of every present game of `platform`
     /// (current assignment), for working out which file formats the person
     /// owns. Read-only; no file is opened.

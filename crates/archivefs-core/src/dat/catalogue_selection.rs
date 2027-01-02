@@ -880,7 +880,7 @@ pub(crate) enum ManagedRowState {
     },
 }
 
-fn managed_descriptors(
+pub(crate) fn managed_descriptors(
     managed_sources: &ManagedDatSources,
     provider: ManagedDatProvider,
 ) -> Vec<Result<ManagedDatSourceDescriptor, CatalogueResolveError>> {
