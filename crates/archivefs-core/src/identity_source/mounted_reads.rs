@@ -188,7 +188,62 @@ pub(crate) fn member_at(path: &Path, cancel: Option<&AtomicBool>) -> Option<Memb
 
 /// Held while a file of one archive is read.
 #[derive(Debug)]
-pub(crate) struct Turn(Option<PathBuf>);
+pub(crate) struct Turn(Option<(PathBuf, PathBuf)>);
+
+impl Turn {
+    /// Between two blocks of a long read: a page that asked for another file
+    /// of the archive reads first. Reading on afterwards where this read
+    /// stopped is right: only a jump after another file was read is not, and
+    /// the checksum compared at the end would show it. Comes back when the
+    /// page is done, or when `cancel` is raised (the reader looks at it next).
+    pub(crate) fn let_a_page_read(&mut self, cancel: Option<&AtomicBool>) {
+        let Some((archive, file)) = self.0.clone() else {
+            return;
+        };
+        let alone = READING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&archive)
+            .is_some_and(|(_, holders)| *holders == 1);
+        if !alone || !page_waits_for(&archive) {
+            return;
+        }
+        *self = Turn(None);
+        if let Some(turn) = wait_for(&archive, &file, cancel) {
+            *self = turn;
+        }
+    }
+}
+
+fn page_waits_for(archive: &Path) -> bool {
+    ASKED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .is_some_and(|(asked, at)| asked == archive && at.elapsed() < PAGE_FIRST)
+}
+
+/// Waits for the turn to read `file` of `archive`, after any page that asked.
+/// `None` when `cancel` was raised.
+fn wait_for(archive: &Path, file: &Path, cancel: Option<&AtomicBool>) -> Option<Turn> {
+    loop {
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+            return None;
+        }
+        // Not before a reader that already holds this very file.
+        let ours = READING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(archive)
+            .is_some_and(|(now, _)| now == file);
+        if (ours || !page_waits_for(archive))
+            && let Some(turn) = take(archive, file)
+        {
+            return Some(turn);
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
 
 /// The same file may be taken again: a worker that holds its turn for a game
 /// calls others that take it too.
@@ -201,7 +256,7 @@ fn take(archive: &Path, file: &Path) -> Option<Turn> {
             reading.insert(archive.to_path_buf(), (file.to_path_buf(), 1));
         }
     }
-    Some(Turn(Some(archive.to_path_buf())))
+    Some(Turn(Some((archive.to_path_buf(), file.to_path_buf()))))
 }
 
 /// A page's answer to "may `path` be read now?".
@@ -212,6 +267,23 @@ pub(crate) enum Now {
     Busy,
     /// It has to be looked up first, off this thread ([`look_up`]).
     NotKnown,
+}
+
+/// Loads the mount table on a thread of its own, once at a time: a table that
+/// does not come back never holds the window.
+pub(crate) fn load_mounts() {
+    static LOADING: AtomicBool = AtomicBool::new(false);
+    if !LOADING.swap(true, Ordering::Relaxed) {
+        let started = std::thread::Builder::new()
+            .name("mount-table".into())
+            .spawn(|| {
+                mounts_now();
+                LOADING.store(false, Ordering::Relaxed);
+            });
+        if started.is_err() {
+            LOADING.store(false, Ordering::Relaxed);
+        }
+    }
 }
 
 /// For a page, which must not wait: reads nothing of any drive.
@@ -225,20 +297,19 @@ pub(crate) fn turn_now(path: &Path) -> Now {
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
     #[cfg(test)]
-    let held = held.filter(|_| false);
-    let mounts = match held {
-        Some((at, mounts)) => {
-            static LOADING: AtomicBool = AtomicBool::new(false);
-            // A mount made since then is seen from the next question on.
-            if at.elapsed() >= LOADED_AGAIN_AFTER && !LOADING.swap(true, Ordering::Relaxed) {
-                std::thread::spawn(|| {
-                    mounts_now();
-                    LOADING.store(false, Ordering::Relaxed);
-                });
-            }
-            mounts
-        }
-        None => mounts_now(),
+    let held = held.or_else(|| Some((Instant::now(), mounts_now())));
+    #[cfg(test)]
+    let held = held.map(|(at, _)| (at, mounts_now()));
+    // A mount made since the last look is seen from the next question on.
+    if held
+        .as_ref()
+        .is_none_or(|(at, _)| at.elapsed() >= LOADED_AGAIN_AFTER)
+    {
+        load_mounts();
+    }
+    // Not loaded yet (the moment the window is made): read as without this.
+    let Some((_, mounts)) = held else {
+        return Now::Yes(None);
     };
     if !mounts.covers(path) {
         return Now::Yes(None);
@@ -284,7 +355,7 @@ pub(crate) fn look_up(path: &Path) {
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        if let Some(archive) = &self.0 {
+        if let Some((archive, _)) = &self.0 {
             let mut reading = READING.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some((_, holders)) = reading.get_mut(archive) {
                 *holders -= 1;
@@ -307,31 +378,7 @@ impl Member {
         if !self.one_at_a_time {
             return Some(Turn(None));
         }
-        loop {
-            if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
-                return None;
-            }
-            // A page that asked goes first, except before a reader that
-            // already holds this very file.
-            let page_first = ASKED
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .as_ref()
-                .is_some_and(|(archive, at)| *archive == self.archive && at.elapsed() < PAGE_FIRST);
-            let ours = || {
-                READING
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .get(&self.archive)
-                    .is_some_and(|(file, _)| *file == self.file)
-            };
-            if (!page_first || ours())
-                && let Some(turn) = take(&self.archive, &self.file)
-            {
-                return Some(turn);
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        wait_for(&self.archive, &self.file, cancel)
     }
 
     /// Whether the CRC-32 just read (`crc32`, in hex) is the one the archive
@@ -461,6 +508,43 @@ mod tests {
             assert!(got.recv_timeout(Duration::from_millis(300)).is_err());
             drop(again);
             assert_eq!(got.recv_timeout(Duration::from_secs(20)), Ok(true));
+        });
+    }
+
+    /// A long read stops between two blocks for a page, then goes on.
+    #[test]
+    fn a_long_read_lets_a_page_in_between_two_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (point, zip) = (dir.path().join("view"), dir.path().join("games.zip"));
+        stored_zip(&zip, &[("A.bin", &[7; 9000]), ("B.bin", b"b")]);
+        pretend(&point, &zip);
+        let (a, b) = (point.join("A.bin"), point.join("B.bin"));
+        look_up(&b);
+        let mut long = member_at(&a, None).unwrap().wait_for_turn(None).unwrap();
+        long.let_a_page_read(None);
+        assert!(
+            matches!(turn_now(&b), Now::Busy),
+            "nobody asked: it kept on"
+        );
+        let (sent, got) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                long.let_a_page_read(None);
+                sent.send(long).unwrap();
+            });
+            let until = Instant::now() + Duration::from_secs(20);
+            let page = loop {
+                match turn_now(&b) {
+                    Now::Yes(Some(turn)) => break turn,
+                    _ => assert!(Instant::now() < until, "the page never got its turn"),
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert!(got.recv_timeout(Duration::from_millis(300)).is_err());
+            drop(page);
+            let long = got.recv_timeout(Duration::from_secs(20)).unwrap();
+            assert!(matches!(turn_now(&b), Now::Busy), "it reads on");
+            drop(long);
         });
     }
 

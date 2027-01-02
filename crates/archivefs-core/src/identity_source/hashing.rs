@@ -679,7 +679,7 @@ pub fn hash_file_allowing(
 
     // A game in an archive mount: what the archive itself says of it.
     let member = super::mounted_reads::member_at(path, cancel);
-    let turn = match &member {
+    let mut turn = match &member {
         Some(member) => Some(member.wait_for_turn(cancel).ok_or(HashRefusal::Cancelled)?),
         None => None,
     };
@@ -724,6 +724,9 @@ pub fn hash_file_allowing(
     loop {
         // Checked every chunk, so cancelling a multi-gigabyte hash takes effect
         // within one chunk rather than at the end.
+        if let Some(turn) = &mut turn {
+            turn.let_a_page_read(cancel);
+        }
         if cancelled(cancel) {
             return Err(HashRefusal::Cancelled);
         }

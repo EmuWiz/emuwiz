@@ -293,11 +293,15 @@ fn audit_chd(
             // A second read: in an archive mount it can go wrong although the
             // first was right. The CHD's own checksum of each block shows it.
             let member = crate::identity_source::mounted_reads::member_at(path, Some(cancel));
-            let turn = match &member {
+            let mut turn = match &member {
                 Some(member) => Some(member.wait_for_turn(Some(cancel)).ok_or(Cancelled)?),
                 None => None,
             };
-            let decoded = verify_open_chd_with(file, &[], cancel, &mut |_| {});
+            let decoded = verify_open_chd_with(file, &[], cancel, &mut |_| {
+                if let Some(turn) = &mut turn {
+                    turn.let_a_page_read(Some(cancel));
+                }
+            });
             drop(turn);
             if let Some(advised) = &advised {
                 crate::identity_source::hashing::drop_cached_pages(

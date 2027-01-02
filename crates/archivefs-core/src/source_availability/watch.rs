@@ -22,7 +22,7 @@ use super::{
     SourceProber,
 };
 use crate::bounded_paths::PathGate;
-use crate::identity_source::mounted_reads::{Now, Turn, look_up, member_at, turn_now};
+use crate::identity_source::mounted_reads::{Now, Turn, load_mounts, look_up, member_at, turn_now};
 use crate::save_library::storage::{FolderMemo, Mounts, OwnDisks, Place, Storage};
 use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -391,6 +391,8 @@ impl StorageWatch {
     /// is in: the interface asks for a repaint.
     pub fn set_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
         self.state().waker = Some(Arc::new(waker));
+        // Known before the first page asks for a permit.
+        load_mounts();
     }
 
     /// The reader this watch asks with. Its bounded reads count against
