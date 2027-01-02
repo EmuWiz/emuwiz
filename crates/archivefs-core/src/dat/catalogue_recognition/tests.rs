@@ -989,6 +989,27 @@ fn tosec_cover_disks_collections_and_discs_are_a_part_of_their_system() {
     ));
 }
 
+/// Every name reviewed as one machine is that machine as a whole: no part of
+/// it ("TurboGrafx-16 CD") is read as another system beside it.
+#[test]
+fn a_reviewed_name_is_one_system_and_never_its_parts() {
+    use crate::dat::identity::{DatPlatformIdentity, dat_platform_from_catalogue_names};
+    for (system, platform) in REVIEWED_TOSEC_SYSTEMS {
+        for name in [system.to_string(), format!("{system} - Games - [IMG]")] {
+            let names = [name.clone()];
+            match dat_platform_from_catalogue_names(&names, Some(DatEcosystem::Tosec)) {
+                DatPlatformIdentity::Resolved {
+                    platform: saved, ..
+                } => assert_eq!(saved, *platform, "{name}"),
+                other => panic!("{name}: {other:?}"),
+            }
+        }
+    }
+    let of = |name| crate::platform::platform_for_alias(name).map(|p| p.id);
+    assert_eq!(of("TurboGrafx-16 CD"), Some("PC Engine CD"));
+    assert_eq!(of("TurboGrafx-16"), Some("TurboGrafx-16"));
+}
+
 /// Names of one machine TOSEC spells its own way: their game lists are game
 /// lists, and the save guard names the same system.
 #[test]
