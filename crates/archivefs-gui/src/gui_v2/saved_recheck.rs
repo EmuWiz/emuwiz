@@ -27,7 +27,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 #[cfg(test)]
 #[path = "saved_recheck_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 pub(super) const TITLE: &str = "Saved results that need checking again";
 pub(super) const NOT_A_PROMISE: &str = "Verified means the file matches its catalogue entry exactly. It does not promise that an emulator will run it.";
@@ -205,10 +205,16 @@ impl State {
         self.list_scope(false);
     }
 
-    /// Saved results were carried over to updated lists: a list made before
-    /// that would offer to check games whose results hold. It is made again
-    /// when the card is next shown.
-    pub(super) fn results_carried_over(&mut self) {
+    /// Whether a list is there to be shown (test seam).
+    #[cfg(test)]
+    pub(super) fn has_list(&self) -> bool {
+        matches!(self.stage, Stage::Listed(_))
+    }
+
+    /// Saved results may have changed (carried over to updated lists, or saved
+    /// by another check): a list made before that would offer to check games
+    /// whose results hold. It is made again when the card is next shown.
+    pub(super) fn results_changed(&mut self) {
         match self.stage {
             Stage::Listing => self.list_again = true,
             Stage::Listed(_) | Stage::Confirm(_) => self.stage = Stage::NotLoaded,

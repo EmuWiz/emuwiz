@@ -2867,6 +2867,19 @@ fn the_library_is_read_again_once_results_were_carried_over() {
     assert!(!due(&mut app), "once");
 }
 
+/// The automatic pass checks a game and the library is read again: the box of
+/// games to check again no longer says what it said before the pass.
+#[test]
+fn the_box_of_games_to_check_again_follows_each_reading_of_the_library() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.backend = super::backend::Backend::disconnected();
+    app.saved_recheck = super::saved_recheck::tests::listed(4, 0, 0);
+    assert!(app.saved_recheck.has_list());
+    app.complete_library_is_in();
+    assert!(!app.saved_recheck.has_list(), "made again when next shown");
+}
+
 #[test]
 fn gui_v2_every_sidebar_route_has_a_purpose_and_action() {
     let mut unique = std::collections::HashSet::new();

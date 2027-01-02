@@ -1630,6 +1630,10 @@ impl App {
         self.library_repair.library_loaded();
         if self.saved_recheck.waits_for_library() {
             self.saved_recheck.list();
+        } else {
+            // Whatever saved results since (the automatic pass, a check on
+            // another page), the box follows the numbers beside it.
+            self.saved_recheck.results_changed();
         }
         self.look_at_folder_names_if_due();
     }
@@ -1799,7 +1803,7 @@ impl App {
         let moved = self.auto_identify.take_results_moved();
         if moved {
             self.rename_rule.hold_checks_until_rows_follow();
-            self.saved_recheck.results_carried_over();
+            self.saved_recheck.results_changed();
         }
         moved
     }
