@@ -1,7 +1,7 @@
 //! Read-only content analysis of a selected loose PSP ISO from Game Details.
 //! Analysis only: no removal, ISO rewriting, conversion or output file. The
 //! existing Converter owns ISO→CSO; this panel only links to it.
-use super::library::Game;
+use super::{file_look::FileLook, library::Game};
 use crate::ui::components::card;
 use archivefs_core::psp_game_slimmer::{
     PspCandidateCategory, PspContentReport, PspSlimAnalysisError, analyze_psp_iso_report,
@@ -14,7 +14,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, TryRecvError},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const EXPLANATION: &str = "Read-only analysis of this ISO. Nothing is removed, rewritten or converted, and no file is created. Results describe what was observed in the image when you ran the analysis.";
@@ -46,7 +46,7 @@ struct Panel {
     job: Option<Job>,
     report: Option<PspContentReport>,
     error: Option<String>,
-    checked: Option<Instant>,
+    look: FileLook,
 }
 
 impl Panel {
@@ -63,7 +63,7 @@ impl Panel {
             self.generation = self.generation.wrapping_add(1);
             self.report = None;
             self.error = None;
-            self.checked = None;
+            self.look = FileLook::default();
         }
     }
 
@@ -81,32 +81,29 @@ impl Panel {
         if !same {
             return;
         }
-        let path = self.key.as_ref().map(|(_, path)| path.clone());
         match result {
-            Ok(report) if path.is_some_and(|p| report.stamp.is_current(&p)) => {
+            // `recheck` looks at once whether the file is still the one read.
+            Ok(report) => {
                 self.report = Some(report);
                 self.error = None;
             }
-            Ok(_) => self.error = Some("The ISO changed during analysis. Analyse again.".into()),
             Err(PspSlimAnalysisError::Cancelled) => self.error = Some("Analysis cancelled.".into()),
             Err(error) => self.error = Some(format!("No analysis available. {error}")),
         }
-        self.checked = Some(Instant::now());
+        self.look = FileLook::default();
     }
 
     fn recheck(&mut self) {
-        if self
-            .checked
-            .is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
-        {
-            if let (Some(report), Some((_, path))) = (&self.report, &self.key)
-                && !report.stamp.is_current(path)
-            {
-                self.report = None;
-                self.error =
-                    Some("The ISO changed, was replaced or is unavailable. Analyse again.".into());
-            }
-            self.checked = Some(Instant::now());
+        let (Some(report), Some((_, path))) = (&self.report, &self.key) else {
+            return;
+        };
+        if self.look.changed(|| {
+            let (stamp, path) = (report.stamp.clone(), path.clone());
+            Some(move || stamp.is_current(&path))
+        }) {
+            self.report = None;
+            self.error =
+                Some("The ISO changed, was replaced or is unavailable. Analyse again.".into());
         }
     }
 
