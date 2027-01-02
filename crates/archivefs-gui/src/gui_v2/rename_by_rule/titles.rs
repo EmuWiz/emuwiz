@@ -700,14 +700,10 @@ pub(super) fn why_it_waits(row: &RuleRow, offer: OpenOffer) -> &'static str {
     if let Some(why) = doubts.get(&row.source) {
         return why;
     }
-    match suggestion(row) {
-        Some(name)
-            if offer == OpenOffer::Catalogue && facts.was_undone(-1, &row.source, &name.stem) =>
-        {
-            TitleDoubt::Undone.words()
-        }
-        _ => "",
+    if offer == OpenOffer::Catalogue && facts.was_undone(-1, &row.source) {
+        return TitleDoubt::Undone.words();
     }
+    ""
 }
 
 /// The rows a title change would touch now.

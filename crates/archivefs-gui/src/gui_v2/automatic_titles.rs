@@ -136,6 +136,11 @@ pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left>
             .settle_title_changes(around.receipts);
         facts = TitleFacts::read(around.receipts);
     }
+    if facts.unread() {
+        return Err(Left::Failed(
+            "a record of earlier title changes cannot be read".into(),
+        ));
+    }
     let open: Vec<&Game> = library
         .games
         .iter()

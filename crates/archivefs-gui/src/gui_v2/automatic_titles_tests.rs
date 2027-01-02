@@ -296,6 +296,21 @@ fn putting_the_titles_off_never_makes_a_second_backup() {
     assert_eq!(made.get(), 1);
 }
 
+/// A record that cannot be read may say a title was undone: none is set.
+#[test]
+fn nothing_is_set_while_a_record_of_earlier_changes_cannot_be_read() {
+    let f = fixture(&["madeup.zip"]);
+    let before = f.titles();
+    std::fs::create_dir_all(f.receipts()).unwrap();
+    let broken = f.receipts().join("titles-1.json");
+    std::fs::write(&broken, "{ cut off").unwrap();
+    let held = f.pass_with(&f.library(&[]), &|| Ok(()), &|_| Ok(()), false);
+    assert!(matches!(held, Err(Left::Failed(_))), "{held:?}");
+    assert_eq!(f.titles(), before);
+    std::fs::remove_file(&broken).unwrap();
+    assert_eq!(f.pass(&f.library(&[])).set.len(), 1);
+}
+
 #[test]
 fn one_plain_sentence_says_what_changed_and_where_undo_is() {
     assert_eq!(said(&Done::default()), None);
