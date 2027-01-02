@@ -817,6 +817,8 @@ pub(super) enum RowFilter {
     NeedsCatalogue,
     /// Its file changed since the check: it has to be verified again.
     FileChanged,
+    /// Its storage cannot be reached now, by the collection's one count.
+    OutOfReach,
     /// The storage is read-only here: the file cannot be renamed on disk.
     ReadOnlyHere,
     /// Not renamed for a reason of its own, said in its row.
@@ -826,7 +828,7 @@ pub(super) enum RowFilter {
 impl RowFilter {
     /// The pills that between them hold every game exactly once, in the
     /// order they are shown: their counts always add up to All.
-    pub(super) const PARTS: [RowFilter; 13] = [
+    pub(super) const PARTS: [RowFilter; 14] = [
         RowFilter::Ready,
         RowFilter::Review,
         RowFilter::LeftOut,
@@ -834,6 +836,7 @@ impl RowFilter {
         RowFilter::NoMatch,
         RowFilter::NeedsCatalogue,
         RowFilter::FileChanged,
+        RowFilter::OutOfReach,
         RowFilter::ReadOnlyHere,
         RowFilter::KeepsName,
         RowFilter::ArcadeSet,
@@ -877,6 +880,7 @@ pub(super) fn part_of(
         Some(NotReady::CheckedNoMatch) => RowFilter::NoMatch,
         Some(NotReady::NoSuitableCatalogue) => RowFilter::NeedsCatalogue,
         Some(NotReady::VerificationRequired) => RowFilter::FileChanged,
+        Some(NotReady::OutOfReach) => RowFilter::OutOfReach,
         Some(NotReady::CannotRenameHere) => RowFilter::ReadOnlyHere,
         Some(NotReady::TitleOnly) => RowFilter::KeepsName,
         Some(NotReady::NeedsDecision) => RowFilter::Review,
@@ -1058,7 +1062,11 @@ pub(super) fn check_again_paths(state: &RuleState) -> Vec<std::path::PathBuf> {
                 && !settled_against_current_lists(state, row)
                 // A game never checked is not checked "again": it is under
                 // "Awaiting first check" only, with its own Check button.
-                && not_ready(state, row) != Some(NotReady::AwaitingFirstCheck)
+                // One that cannot be reached cannot be read either.
+                && !matches!(
+                    not_ready(state, row),
+                    Some(NotReady::AwaitingFirstCheck | NotReady::OutOfReach)
+                )
         })
         .map(|row| row.source.clone())
         .collect()
@@ -1111,6 +1119,11 @@ pub(super) struct RuleState {
     /// Systems of these games with no catalogue installed, known before any
     /// check from what is installed (empty when that cannot be proven).
     no_catalogue_for: std::collections::BTreeSet<String>,
+    /// Games whose storage cannot be reached, as the collection's one count
+    /// placed them (the same answer Identify Games shows), and which count
+    /// and how many library games that was read from.
+    out_of_reach: std::collections::HashSet<std::path::PathBuf>,
+    out_of_reach_from: (u64, usize),
     /// The saved names and decisions for games their catalogues name
     /// differently, by the game's path.
     pub(super) saved_names: name_choice::Saved,
@@ -2419,6 +2432,7 @@ impl App {
     /// keeps Activity saying that an Apply is running.
     pub(super) fn poll_rename_rule(&mut self, ctx: &egui::Context) {
         let finished = self.rename_rule.poll();
+        self.note_games_out_of_reach();
         self.settle_earlier_undo_attempts();
         if !self.rename_rule.last_transaction.is_empty() {
             let undone: std::collections::BTreeSet<&str> = self
@@ -2453,6 +2467,34 @@ impl App {
         if self.rename_rule.busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
+    }
+
+    /// Hands the page the games the collection's count found out of reach:
+    /// once per count or library read, and without looking at any drive.
+    fn note_games_out_of_reach(&mut self) {
+        use archivefs_core::dat::collection_counts::WaitingFor;
+        use archivefs_core::dat::game_check::CheckWhy;
+        let Some(counts) = &self.auto_identify.counts else {
+            return;
+        };
+        let from = (self.auto_identify.counts_made, self.library.games.len());
+        if self.rename_rule.out_of_reach_from == from {
+            return;
+        }
+        self.rename_rule.out_of_reach_from = from;
+        let away = self
+            .library
+            .games
+            .iter()
+            .filter(|game| {
+                counts
+                    .by_game
+                    .get(&game.archive.id)
+                    .is_some_and(|check| check.why == CheckWhy::Waiting(WaitingFor::FileAccess))
+            })
+            .map(|game| game.archive.absolute_path.clone())
+            .collect();
+        self.rename_rule.set_out_of_reach(away);
     }
 
     /// An Undo that paused (library busy) and was finished from Rename Games
@@ -2932,6 +2974,8 @@ pub(super) enum NotReady {
     /// No installed list can check this game (none for its system, none
     /// chosen, or none that lists this kind of file).
     NoSuitableCatalogue,
+    /// Its storage cannot be reached: nothing can be read until it is back.
+    OutOfReach,
     CannotRenameHere,
     TitleOnly,
     /// Catalogues disagree, or the new name is taken.
@@ -2946,6 +2990,7 @@ impl NotReady {
             Self::VerificationRequired => "File changed",
             Self::CheckedNoMatch => "Checked: no match",
             Self::NoSuitableCatalogue => "Needs a catalogue",
+            Self::OutOfReach => "Cannot be reached",
             Self::CannotRenameHere => "Read-only here",
             Self::TitleOnly => "Keeps its name",
             Self::NeedsDecision => "Needs a decision",
@@ -2963,6 +3008,16 @@ pub(super) fn needs_no_catalogue_check(row: &RuleRow) -> bool {
         || row.preview.as_ref().err().is_some_and(|why| {
             why == ARCADE_SET_NAMED_ROW || why.starts_with(ARCADE_KEEPS_ITS_NAME_ROW)
         })
+}
+
+impl RuleState {
+    /// The games whose storage cannot be reached; the pills follow a change.
+    pub(super) fn set_out_of_reach(&mut self, away: std::collections::HashSet<std::path::PathBuf>) {
+        if self.out_of_reach != away {
+            self.out_of_reach = away;
+            self.rows_made_again();
+        }
+    }
 }
 
 fn slow_game_words(path: &std::path::Path, waited: std::time::Duration) -> String {
@@ -3111,6 +3166,7 @@ pub(super) fn not_ready(state: &RuleState, row: &RuleRow) -> Option<NotReady> {
                 | CheckState::CatalogueInstalledButUnassigned
                 | CheckState::FormatNotSupported,
             ) => return Some(NotReady::NoSuitableCatalogue),
+            Some(CheckState::StorageUnavailable) => return Some(NotReady::OutOfReach),
             _ => {}
         }
     }

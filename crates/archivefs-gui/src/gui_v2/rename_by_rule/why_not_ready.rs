@@ -528,6 +528,38 @@ mod tests {
         );
     }
 
+    /// A game the collection's count found out of reach is not "awaiting first
+    /// check": it has a pill of its own, no check is offered for it, and a
+    /// check that did read it since then speaks for it.
+    #[test]
+    fn a_game_out_of_reach_has_its_own_pill_on_rename_by_rule() {
+        use super::super::view::count_for_tests as count;
+        let mut state = page();
+        state.rows.retain(|row| !state.gone.contains(&row.source));
+        let waiting = count(&state, RowFilter::NotChecked);
+        let all = count(&state, RowFilter::All);
+        let before = state.times_made_again();
+        state.set_out_of_reach([PathBuf::from("/g/new1.chd")].into());
+        assert_eq!(state.times_made_again(), before + 1);
+        state.set_out_of_reach([PathBuf::from("/g/new1.chd")].into());
+        assert_eq!(state.times_made_again(), before + 1, "nothing changed");
+        assert_eq!(count(&state, RowFilter::OutOfReach), 1);
+        assert_eq!(count(&state, RowFilter::NotChecked), waiting - 1);
+        let parts = |state: &RuleState| {
+            RowFilter::PARTS
+                .iter()
+                .map(|part| count(state, *part))
+                .sum::<usize>()
+        };
+        assert_eq!(parts(&state), all);
+        assert!(!super::super::check_again_paths(&state).contains(&PathBuf::from("/g/new1.chd")));
+        state
+            .check_games
+            .set_outcome("/g/new1.chd".into(), GameOutcome::NotInCatalogue);
+        assert_eq!(count(&state, RowFilter::OutOfReach), 0);
+        assert_eq!(parts(&state), all);
+    }
+
     /// Every game is under exactly one pill, so the pills add up to All.
     #[test]
     fn every_game_is_counted_under_exactly_one_pill() {

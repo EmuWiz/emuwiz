@@ -519,6 +519,7 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
             (RowFilter::NoMatch, "No catalogue match"),
             (RowFilter::NeedsCatalogue, "No catalogue in use"),
             (RowFilter::FileChanged, "File changed"),
+            (RowFilter::OutOfReach, "Storage cannot be reached"),
             (RowFilter::ReadOnlyHere, "Read-only here"),
             (RowFilter::KeepsName, "Keeps its name"),
             (RowFilter::ArcadeSet, "File name fixed by the arcade set"),
@@ -1223,7 +1224,7 @@ fn groups_line(ui: &mut egui::Ui, state: &RuleState) {
 
 /// The groups in the order the line names them, each with what it means for
 /// the person.
-const GROUP_ORDER: [(super::NotReady, &str); 7] = [
+const GROUP_ORDER: [(super::NotReady, &str); 8] = [
     (
         super::NotReady::AwaitingFirstCheck,
         "awaiting first check (identification gets to them, nothing to do)",
@@ -1239,6 +1240,10 @@ const GROUP_ORDER: [(super::NotReady, &str); 7] = [
     (
         super::NotReady::NoSuitableCatalogue,
         "no suitable catalogue available",
+    ),
+    (
+        super::NotReady::OutOfReach,
+        "on storage that cannot be reached (connect it, then they can be checked)",
     ),
     (
         super::NotReady::CannotRenameHere,
@@ -1578,6 +1583,10 @@ fn checked_chip(
     chip: (&'static str, Chip),
 ) -> (&'static str, Chip) {
     match (group, chip.0) {
+        (
+            Some(group @ super::NotReady::OutOfReach),
+            "Awaiting first check" | "Needs review" | "Needs a catalogue",
+        ) => (group.chip(), Chip::Neutral),
         (
             Some(
                 group @ (super::NotReady::AwaitingFirstCheck
