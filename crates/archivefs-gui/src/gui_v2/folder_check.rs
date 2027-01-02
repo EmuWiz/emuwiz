@@ -427,6 +427,9 @@ pub(super) struct State {
     pub remote: BTreeMap<i64, u64>,
     /// The person is being shown how much reading them is.
     confirm_remote: bool,
+    /// Whether games in archive collections on this computer's own disks are
+    /// read with the others: the setting of Identify Games.
+    pub read_local_archives: bool,
     pub stopped_early: bool,
     pub error: Option<String>,
     pub ran: bool,
@@ -499,6 +502,7 @@ impl State {
                 preferences: std::mem::take(&mut self.preferences),
                 picked_folders: std::mem::take(&mut self.picked_folders),
                 picked_files: std::mem::take(&mut self.picked_files),
+                read_local_archives: self.read_local_archives,
                 candidates: candidates_of(games),
                 ran: true,
                 ..Default::default()
@@ -554,6 +558,7 @@ impl State {
     fn spawn_check(&mut self, candidates: Vec<Candidate>, start: usize, read_remote: bool) {
         self.stopped_early = false;
         let known = self.catalogues.clone();
+        let read_local_archives = self.read_local_archives;
         let progress = Arc::new(AtomicUsize::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
         self.progress = progress.clone();
@@ -586,6 +591,7 @@ impl State {
                     &trusted,
                     &cancel,
                     read_remote,
+                    read_local_archives,
                     &mut |n| progress.store(n, Ordering::Relaxed),
                 );
                 Ok((catalogues, complete, output))
@@ -787,6 +793,7 @@ impl App {
                 }
                 // No copy of the library on the click: it is shared and only read.
                 let library = self.library.clone();
+                self.folder_check.read_local_archives = self.auto_identify.include_local_archives;
                 self.folder_check.start(&library.games);
             }
             if busy && ui.button("Cancel").clicked() {

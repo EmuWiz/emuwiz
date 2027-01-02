@@ -1582,6 +1582,28 @@ impl ReadinessSources<'_> {
             content = archivefs_core::launch::launch_content_ref_for_mounted_archive(path);
         }
 
+        // MAME opens the ZIP of one of its own machines itself; that it holds
+        // one game for that machine is part of the key the lane resolved.
+        if (content.requires_mount || content.resolved_path.is_none())
+            && identity_unverified.is_some()
+            && let archivefs_core::launch::CanonicalIdentityStatus::Resolved(resolved) =
+                &identity_status
+            && archivefs_core::launch::mame_software::machine_for_platform(&resolved.platform_id)
+                .is_some()
+            && let Some(path) = focused
+            && path
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
+        {
+            content = archivefs_core::launch::LaunchContentRef {
+                kind: None,
+                container: Some(archivefs_core::launch::LaunchContainerKind::PlainFile),
+                resolved_path: Some(path.to_path_buf()),
+                requires_mount: false,
+                provenance: "zipped game: MAME opens the ZIP itself".to_string(),
+            };
+        }
+
         // Whether an archive's game can be staged or mounted decides what
         // would be started; until that is known there is no plan to show.
         if (content.requires_mount || content.resolved_path.is_none())

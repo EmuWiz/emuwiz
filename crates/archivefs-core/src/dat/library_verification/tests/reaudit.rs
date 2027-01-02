@@ -2843,8 +2843,12 @@ mod first_matching {
             let classic: &[u8] = b"a PS3 package";
             let first = [("Classic, The (Europe)", "pkg", classic)];
             let renewed = [("Classic, The (World)", "pkg", classic)];
-            const DISCS: &[(&str, &str, &[u8])] = &[("Other (Europe)", "iso", b"other")];
-            let of = |name, system| -> List<'_> { (name, Some(system), DISCS) };
+            // A package is only looked at when a list holds any.
+            const GAMES: &[(&str, &str, &[u8])] = &[
+                ("Other (Europe)", "iso", b"other"),
+                ("Package (Europe)", "pkg", b"another package"),
+            ];
+            let of = |name, system| -> List<'_> { (name, Some(system), GAMES) };
             // One system with a single list, others with a set.
             let mut lists = vec![
                 of("Sony - PlayStation", "PSX"),

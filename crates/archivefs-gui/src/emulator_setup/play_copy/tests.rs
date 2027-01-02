@@ -302,6 +302,65 @@ fn pcsx2_native_beside_its_flatpak_follows_the_saved_choice_with_play_s_binding(
     assert!(matches!(answer(gone), PlayCopy::ChosenUnusable { .. }));
 }
 
+/// The owner's machine: the xemu Flatpak is the saved choice, beside another
+/// xemu. Every copy used to be labelled an ordinary program, so the choice
+/// matched none and the page said it needed attention.
+#[test]
+fn xemu_s_chosen_flatpak_is_the_copy_in_use() {
+    use archivefs_core::patch_manager::{
+        XEMU_FLATPAK_APP_ID, XemuProfileDiscoveryRoots, set_xemu_flatpak_launcher_for_test,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let home = root.join("home");
+    let bin = root.join("bin");
+    let native_program = program(bin.join("xemu"));
+    let launcher = program(root.join("flatpak"));
+    let flatpak_settings = home
+        .join(".var/app")
+        .join(XEMU_FLATPAK_APP_ID)
+        .join("data/xemu/xemu");
+    let native_settings = home.join(".local/share/xemu/xemu");
+    for folder in [&flatpak_settings, &native_settings] {
+        write_file(&folder.join("xemu.toml"), b"");
+    }
+    fs::create_dir_all(
+        home.join(".local/share/flatpak/app")
+            .join(XEMU_FLATPAK_APP_ID),
+    )
+    .unwrap();
+    let roots = XemuProfileDiscoveryRoots {
+        xdg_config_home: home.join(".config"),
+        xdg_data_home: home.join(".local/share"),
+        home,
+        explicit_configuration_roots: Vec::new(),
+        portable_configuration_roots: Vec::new(),
+        explicit_executables: Vec::new(),
+        candidate_executables: Vec::new(),
+        once: None,
+        known_version_outputs: Default::default(),
+        appimage_directory: None,
+        path_override: Some(vec![bin]),
+    };
+    set_xemu_flatpak_launcher_for_test(Some(launcher.clone()));
+    let answer = |choice: Choice| {
+        emulator_install_choice::without_choice(|| xemu_play_copy(&roots, &chosen(choice)))
+            .same_copy()
+            .cloned()
+    };
+    let flatpak = answer(Choice::Flatpak {
+        app_id: XEMU_FLATPAK_APP_ID.into(),
+    });
+    let native = answer(Choice::Path {
+        path: native_program.clone(),
+    });
+    set_xemu_flatpak_launcher_for_test(None);
+    let flatpak = flatpak.expect("the chosen Flatpak is the copy in use");
+    assert_eq!(flatpak.folder, flatpak_settings);
+    assert_eq!(flatpak.program, launcher);
+    assert_eq!(native.unwrap().program, native_program);
+}
+
 // ---------------------------------------------------------------------
 // Each writer with two copies, through Play's real discovery and binding
 // ---------------------------------------------------------------------

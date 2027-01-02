@@ -453,6 +453,34 @@ fn a_format_recommends_nothing_when_anything_speaks_against_it() {
     }
 }
 
+/// Seen in a window: two `.wbfs` files beside a DS game were recommended for
+/// the Wii. One answer covers everything in the folder and below it.
+#[test]
+fn a_recommendation_never_covers_a_game_of_another_system() {
+    let recommended = |others: &[(&str, Option<(&str, &str)>)]| {
+        let mut lib = Lib::new();
+        lib.file("Mixed bag/a.wbfs", b"WBFS a");
+        lib.file("Mixed bag/b.wbfs", b"WBFS b");
+        for (file, system) in others {
+            lib.game(file, *system);
+        }
+        let folder = lib.root.join("Mixed bag");
+        let found = lib.read();
+        let row = found.folders.iter().find(|row| row.folder == folder);
+        let row = row.expect("still asked about");
+        assert!(row.together.contains(&"Wii"), "still a choice");
+        row.format_says.as_ref().map(|says| says.system)
+    };
+    assert_eq!(recommended(&[]), Some("Wii"));
+    let ds = Some(("Nintendo DS", "registry_detector"));
+    let wii = Some(("Wii", "header_identity"));
+    assert_eq!(recommended(&[("Mixed bag/c.nds", ds)]), None);
+    assert_eq!(recommended(&[("Mixed bag/DS/c.nds", ds)]), None);
+    assert_eq!(recommended(&[("Mixed bag/Other/c.iso", None)]), None);
+    assert_eq!(recommended(&[("Mixed bag/Other/c.iso", wii)]), Some("Wii"));
+    assert_eq!(recommended(&[("Beside/c.nds", ds)]), Some("Wii"));
+}
+
 /// One folder per game, as Wii collections are usually kept: asked once, and
 /// the one answer covers a game folder added later.
 #[test]

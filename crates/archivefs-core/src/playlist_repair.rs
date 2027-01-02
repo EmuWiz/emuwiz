@@ -40,7 +40,8 @@ pub struct RecordedFile {
 /// records, or by hand in tests.
 #[derive(Debug, Clone, Default)]
 pub struct Evidence {
-    /// Where a rename or move recorded in a journal took a file.
+    /// Where a file that left this path is now, after every rename and move
+    /// the journals record ([`library::where_files_went`]).
     pub renamed: BTreeMap<PathBuf, PathBuf>,
     /// The library's records, by the path the file has (or had).
     pub files: BTreeMap<PathBuf, RecordedFile>,
@@ -229,16 +230,12 @@ fn real_crc(saved: &str) -> Option<String> {
     .then(|| format!("{:0>8}", digits.to_ascii_uppercase()))
 }
 
-/// Where a path went through the recorded renames (a chain, at most ten).
+/// Where the file that was at `start` is now, as the journals record it.
 fn follow(evidence: &Evidence, start: &Path) -> PathBuf {
-    let mut at = start.to_path_buf();
-    for _ in 0..10 {
-        match evidence.renamed.get(&at) {
-            Some(next) if *next != at => at = next.clone(),
-            _ => break,
-        }
-    }
-    at
+    evidence
+        .renamed
+        .get(start)
+        .map_or_else(|| start.to_path_buf(), Clone::clone)
 }
 
 fn folder_name(path: &Path) -> Option<&std::ffi::OsStr> {
@@ -338,10 +335,12 @@ pub struct Preview {
 pub fn preview(lists: &[PlaylistRead], evidence: &Evidence, disk: &Disk<'_>) -> Preview {
     let mut out = Preview::default();
     let mut dead: Vec<(&PlaylistRead, &Entry)> = Vec::new();
+    let mut working: BTreeSet<(&Path, &Path)> = BTreeSet::new();
     for list in lists {
         for entry in &list.entries {
             if (disk.exists)(&entry.file) {
                 out.fine += 1;
+                working.insert((&list.path, &entry.file));
             } else {
                 dead.push((list, entry));
             }
@@ -362,7 +361,7 @@ pub fn preview(lists: &[PlaylistRead], evidence: &Evidence, disk: &Disk<'_>) -> 
             kind,
         });
     }
-    two_entries_one_file(&mut out.lines);
+    two_entries_one_file(&mut out.lines, &working);
     out.folders = map;
     out
 }
@@ -449,15 +448,19 @@ fn classify(
 }
 
 /// Entries of one list that would end up naming one file are not ticked: the
-/// list would then show that game twice. Only where an earlier entry of the
-/// same list already names the file, or another dead one is sent to it.
-fn two_entries_one_file(lines: &mut [Line]) {
+/// list would then show that game twice. That is where an entry of the same
+/// list that works (`working`: list, file) already names the file, or where
+/// another dead one is sent to it.
+fn two_entries_one_file(lines: &mut [Line], working: &BTreeSet<(&Path, &Path)>) {
     let mut first: BTreeMap<(PathBuf, PathBuf), usize> = BTreeMap::new();
     let mut clashes: Vec<(usize, PathBuf)> = Vec::new();
     for (number, line) in lines.iter().enumerate() {
         let Some(to) = line.kind.target() else {
             continue;
         };
+        if working.contains(&(line.playlist.as_path(), to)) {
+            clashes.push((number, to.to_path_buf()));
+        }
         let key = (line.playlist.clone(), to.to_path_buf());
         match first.get(&key) {
             Some(&earlier) => {

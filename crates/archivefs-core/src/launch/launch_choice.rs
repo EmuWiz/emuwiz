@@ -245,6 +245,8 @@ pub fn option_id_matches(target: &LaunchTarget, option_id: &str) -> bool {
                     .filter(|path| *path != "native" && *path != "explicit")
                     .zip(crate::emulator_install_choice::chosen_program(choice_id))
                     .is_some_and(|(path, chosen)| {
+                        // The link a choice may be is not followed here: a
+                        // page is being drawn.
                         crate::emulator_install_choice::same_program(
                             std::path::Path::new(path),
                             &chosen,
