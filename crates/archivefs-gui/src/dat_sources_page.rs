@@ -142,6 +142,7 @@ mod import_lists;
 pub(crate) mod in_place;
 mod kept;
 mod libretro_card;
+mod list_reading;
 pub(crate) mod long_list;
 mod native_verification;
 mod no_intro_check;
@@ -3988,6 +3989,8 @@ pub(crate) struct DatSourcesPageState {
     put_back: Vec<put_back::PutBack>,
     /// The last background-check count this page has taken up.
     seen_check_generation: u64,
+    /// The saved list being read again after a background check.
+    list_reading: Option<list_reading::ListReading>,
     /// Changes workers made to the saved list, not taken up yet.
     list_changes: Vec<archivefs_core::dat::sources::ListChange>,
     /// The worker that makes them is not done.
@@ -4447,6 +4450,7 @@ impl DatSourcesPageState {
             added_lists: Vec::new(),
             put_back: Vec::new(),
             seen_check_generation: 0,
+            list_reading: None,
             list_changes: Vec::new(),
             more_list_changes: false,
             list_changed: false,
@@ -4688,6 +4692,7 @@ impl DatSourcesPageState {
     pub(crate) fn look_again(&self, context: &egui::Context, changed: bool) {
         let reading = self.catalogue_check.is_some()
             || self.tosec_managed_reading.is_some()
+            || self.list_reading.is_some()
             || !self.marking_stale.is_empty()
             || self.recovery_read.is_some();
         if self.is_busy() || reading || self.file_looks.is_looking() {
@@ -5166,9 +5171,13 @@ impl DatSourcesPageState {
 
     /// When a background check (startup, Check Games) finished after this page
     /// read the list, takes up what it saved, unless the page has unsaved
-    /// edits of its own. Cheap: a counter compare unless something changed.
+    /// edits of its own. Cheap: a counter compare unless something changed, and
+    /// then the list is read on another thread ([`list_reading`]).
     pub(crate) fn take_up_background_check(&mut self) -> bool {
-        let changed = self.take_up_list_changes();
+        let changed = self.take_up_list_changes() | self.poll_list_reading();
+        if self.list_reading.is_some() {
+            return changed;
+        }
         let now = crate::dat_catalogue_picker::checks_finished_for(&self.config_path);
         if now == self.seen_check_generation {
             return changed;
@@ -5176,23 +5185,10 @@ impl DatSourcesPageState {
         if self.is_dirty() || self.is_busy() {
             return changed;
         }
-        self.seen_check_generation = now;
-        let read = |list: &DatSourceRegistry| -> Vec<_> {
-            let entries = list.entries().iter();
-            entries
-                .filter_map(|entry| {
-                    Some((entry.id.clone(), entry.health.current_header()?.clone()))
-                })
-                .collect()
-        };
-        let (before, signalled) = (read(&self.saved), self.identity_enrichment_generation);
-        self.reload_setup();
-        // What a catalogue says about itself makes its system certain: the
-        // reconcile that follows this sets it.
-        if read(&self.saved) != before {
-            self.signal_identification_since(signalled);
-        }
-        true
+        self.start_list_reading(now);
+        #[cfg(test)]
+        self.wait_list_reading();
+        self.poll_list_reading() || changed
     }
 
     pub(crate) fn poll(&mut self) -> bool {
@@ -8475,22 +8471,9 @@ impl DatSourcesPageState {
         if self.is_busy() {
             return;
         }
-        match load_dat_sources_config_with_revision(&self.config_path) {
-            Ok((config, revision)) => {
-                let (registry, problems) = DatSourceRegistry::from_config(&config);
-                self.take_saved(registry.clone());
-                self.saved_revision = Some(revision);
-                self.list_changes_read();
-                self.draft = registry;
-                self.load_problems = problems;
-                self.load_error = None;
-                self.save_state = DatSaveState::Idle;
-                // Undo is read from the saved receipts, so it stays
-                // available after a reload.
-                self.recognition_message = None;
-            }
-            Err(error) => self.load_error = Some(error.to_string()),
-        }
+        let read = list_reading::ListRead::of(&self.config_path);
+        let waiting = self.waiting_changes();
+        self.take_list(read, &waiting);
     }
 
     /// The recognition summary for the catalogues as they are on this page.

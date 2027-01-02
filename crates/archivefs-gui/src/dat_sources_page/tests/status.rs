@@ -1297,3 +1297,54 @@ fn the_summary_does_not_deny_a_catalogue_that_is_in_use() {
     );
     assert_eq!(in_use_line(false, 2), None, "a working row says it itself");
 }
+
+/// A list that a background check changed is read on another thread, and what
+/// was read never replaces newer work of the page: it is read again instead.
+#[test]
+fn a_changed_list_is_read_away_from_the_page_and_taken_only_when_it_fits() {
+    let fixture = Fixture::new();
+    let entry = |id: &str| {
+        let file = fixture.write(&format!("{id}.dat"), super::TOSEC_AMIGA_FLOPPY);
+        DatSourceEntry::new(id.into(), id.into(), file, DatSourceKind::File)
+    };
+    let save_elsewhere = |id: &str| {
+        let mut other = fixture.page();
+        let mut registry = other.saved.clone();
+        registry.add(entry(id)).unwrap();
+        assert!(other.save_registry(registry, &[]));
+    };
+    let mut page = fixture.page();
+    save_elsewhere("first");
+    page.start_list_reading(7);
+    assert!(page.saved.get("first").is_none(), "not taken yet");
+    page.wait_list_reading();
+
+    // The person began to edit: their edit stays, the check still counts.
+    page.draft.add(entry("mine")).unwrap();
+    assert!(!page.poll_list_reading());
+    assert!(page.list_reading.is_none());
+    assert!(page.saved.get("first").is_none());
+    assert!(page.draft.get("mine").is_some());
+    assert_ne!(page.seen_check_generation, 7);
+
+    // Read again once the edit is gone.
+    page.draft = page.saved.clone();
+    page.start_list_reading(7);
+    page.wait_list_reading();
+    assert!(page.poll_list_reading());
+    assert!(page.saved.get("first").is_some() && page.draft.get("first").is_some());
+    assert_eq!(page.seen_check_generation, 7);
+
+    // The page took a newer list itself meanwhile: the older answer is dropped.
+    page.start_list_reading(8);
+    page.wait_list_reading();
+    save_elsewhere("second");
+    page.reload_setup();
+    assert!(!page.poll_list_reading());
+    assert!(page.saved.get("second").is_some(), "nothing newer is lost");
+    assert_eq!(page.seen_check_generation, 7, "it is read again");
+    crate::dat_catalogue_picker::note_check_finished(&fixture.config_path);
+    assert!(page.take_up_background_check());
+    assert!(page.saved.get("second").is_some());
+    assert!(!page.take_up_background_check(), "taken up once");
+}
