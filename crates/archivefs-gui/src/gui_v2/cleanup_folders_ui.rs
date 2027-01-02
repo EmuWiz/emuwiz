@@ -479,7 +479,21 @@ fn details_card(ui: &mut egui::Ui, totals: &backend::EverythingTotals, empty: &m
 fn offer_words(totals: &backend::EverythingTotals, incomplete: bool) -> (String, Vec<String>) {
     let n = totals.combine;
     if n == 0 {
-        return if incomplete {
+        // Entries nothing is proven for are not "in order" (owner, 2027-01-02).
+        let unsettled = totals.stays + totals.retire;
+        return if unsettled > 0 {
+            (
+                format!(
+                    "No certain move found. {} not settled yet",
+                    plural(unsettled, "old entry is", "old entries are")
+                ),
+                vec![
+                    "EmuWiz cannot show what became of these games, so it leaves their entries \
+                     as they are. They are listed by kind below."
+                        .into(),
+                ],
+            )
+        } else if incomplete {
             (
                 "Nothing to clean up so far".into(),
                 vec!["Some storage gave no clear answer, so this may not be everything.".into()],
@@ -1867,6 +1881,36 @@ mod everything_tests {
         let none = backend::EverythingTotals::default();
         assert_eq!(incomplete_words(&none, &FolderList::default()), None);
         assert_eq!(offer_words(&none, false).0, "Nothing needs cleaning up");
+    }
+
+    /// Owner, 2027-01-02: thousands of unsettled entries stood under "Nothing
+    /// needs cleaning up".
+    #[test]
+    fn unsettled_entries_are_never_called_nothing_to_clean_up() {
+        let left = |stays, retire| backend::EverythingTotals {
+            stays,
+            retire,
+            ..Default::default()
+        };
+        for incomplete in [false, true] {
+            let (heading, words) = offer_words(&left(1234, 0), incomplete);
+            assert_eq!(
+                heading,
+                "No certain move found. 1,234 old entries are not settled yet"
+            );
+            assert!(!words.concat().contains("in order"), "{words:?}");
+            let one = offer_words(&left(0, 1), incomplete).0;
+            assert!(one.ends_with("1 old entry is not settled yet"), "{one}");
+        }
+        // With proven moves the heading stays theirs.
+        let moved = backend::EverythingTotals {
+            combine: 2,
+            ..left(5, 0)
+        };
+        assert_eq!(
+            offer_words(&moved, false).0,
+            "2 moved games can be cleaned up"
+        );
     }
 
     #[test]
