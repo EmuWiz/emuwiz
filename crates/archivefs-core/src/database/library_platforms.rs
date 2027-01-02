@@ -97,13 +97,13 @@ impl Database {
         ))
     }
 
-    /// The same for sets a list recognised but did not match, by what they
-    /// lack. A file is in one of these at most for each provider, and never
+    /// The same for sets an arcade list recognised but did not match, by what
+    /// they lack. A file is in one of these at most for each provider, and never
     /// in one that [`Self::verified_files_by_ecosystem`] counts.
     pub fn unmatched_sets_by_ecosystem(&self, lacks: SetLacks) -> crate::Result<FilesByProvider> {
-        let mut query = format!("{SETS} {}", lacks.condition());
+        let mut query = format!("{SETS} {ARCADE} {}", lacks.condition());
         for earlier in SetLacks::ALL.iter().take_while(|one| **one != lacks) {
-            query.push_str(&format!(" EXCEPT {SETS} {}", earlier.condition()));
+            query.push_str(&format!(" EXCEPT {SETS} {ARCADE} {}", earlier.condition()));
         }
         query.push_str(&format!(
             " EXCEPT {FILES_VERIFIED} EXCEPT {SETS} {ARCADE} {COMPLETE}"
