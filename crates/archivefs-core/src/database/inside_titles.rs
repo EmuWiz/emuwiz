@@ -22,10 +22,16 @@
 //! at. So a title follows a game that another EmuWiz version renamed or
 //! moved (same number, same file), and is never given for another file: a
 //! number that now means a different file, or a file that changed, has no
-//! title until a scan reads it again.
+//! title until it is read again.
+//!
+//! The files are read after a scan has saved the library, from the library's
+//! own list, never while it is being written to: looking inside a few
+//! thousand images on a slow drive takes many minutes
+//! ([`read_inside_titles`]). "No title inside" and "could not be read" are
+//! kept apart (table `inside_looks`); only the first is an answer.
 
 use super::*;
-use crate::ingestion::{InsideTitle, InsideTitleSource};
+use crate::ingestion::{InsideRead, InsideTitle, InsideTitleSource};
 
 /// One saved title, with the game it is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +54,10 @@ impl SavedInsideTitle {
     }
 }
 
+/// Raised when the reader learns to take more files, so that files it found
+/// no title in are looked at once more. Saved titles are kept.
+const READER: i64 = 1;
+
 /// A file's size and modification time as the library holds them.
 type SizeAndTime = (Option<i64>, Option<i64>);
 
@@ -62,6 +72,14 @@ const CREATE: &str = "CREATE TABLE IF NOT EXISTS archive_inside_titles (
     cd32            INTEGER NOT NULL DEFAULT 0,
     slave_sha1      TEXT,
     read_at         TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS inside_looks (
+    archive_id      INTEGER PRIMARY KEY,
+    file_key        TEXT NOT NULL,
+    looked_through  INTEGER NOT NULL,
+    detail          TEXT NOT NULL,
+    reader          INTEGER NOT NULL,
+    looked_at       TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS belongs_to (
     id      INTEGER PRIMARY KEY CHECK (id = 1),
@@ -92,7 +110,7 @@ fn for_reading(library: &Path) -> rusqlite::Result<Option<Connection>> {
     connection.busy_timeout(Duration::from_secs(5))?;
     let made: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema \
-         WHERE type = 'table' AND name = 'archive_inside_titles')",
+         WHERE type = 'table' AND name = 'inside_looks')",
         [],
         |row| row.get(0),
     )?;
@@ -136,18 +154,175 @@ fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Option<SavedInsideTitle
     }))
 }
 
-/// Saves the titles a scan read. `library` is the scan's own connection
-/// (inside its transaction), used only to find each game's number; the
-/// titles go into the file beside the library at `library_path`. A title is
-/// saved only for a game the library has at exactly that path; a game read
-/// again replaces its row. Returns how many rows were written.
-pub(crate) fn save_on(
-    library: &Connection,
-    library_path: &Path,
-    found: &[(PathBuf, InsideTitle)],
-) -> Result<usize> {
+/// One file of the library still to look inside.
+struct ToLookInside {
+    archive_id: i64,
+    path: PathBuf,
+    /// Its size and time as the library has them.
+    file_key: String,
+}
+
+/// What one run of [`read_inside_titles`] did. What it did not reach is read
+/// by the next run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InsideTitlesRun {
+    /// Files that gave a title.
+    pub titles: u64,
+    /// Files looked through that name no one game.
+    pub without_title: u64,
+    /// Files that could not be read, or not far enough: no answer, tried
+    /// again by the next run, after the files never looked at.
+    pub unreadable: u64,
+    /// Files still without an answer that this run did not get to.
+    pub left: u64,
+}
+
+/// The `.hdf` files of the library whose inside is not known yet: the ones
+/// never looked at first, then the ones an earlier run could not read, the
+/// longest ago first. A saved answer is used while the file has the size and
+/// time it was read at, a title for good and "no title" until a newer
+/// [`READER`].
+fn files_to_look_inside(library: &Path) -> rusqlite::Result<Vec<ToLookInside>> {
+    let mut answered: HashMap<i64, String> = HashMap::new();
+    let mut failed: HashMap<i64, (String, String)> = HashMap::new();
+    if let Some(saved) = for_reading(library)? {
+        let mut statement =
+            saved.prepare("SELECT archive_id, file_key FROM archive_inside_titles")?;
+        for row in statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))? {
+            let (id, key) = row?;
+            answered.insert(id, key);
+        }
+        let mut statement = saved.prepare(
+            "SELECT archive_id, file_key, looked_through, reader, looked_at FROM inside_looks",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, bool>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, String>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, key, looked_through, reader, at) = row?;
+            if !looked_through {
+                failed.insert(id, (key, at));
+            } else if reader >= READER {
+                answered.insert(id, key);
+            }
+        }
+    }
+    let connection = Connection::open_with_flags(
+        library,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    connection.busy_timeout(Duration::from_secs(5))?;
+    let mut statement = connection.prepare(
+        "SELECT id, absolute_path_cached, size_bytes, modified_time_unix_seconds FROM archives \
+         WHERE last_verified_missing_at IS NULL AND size_bytes IS NOT NULL \
+         AND modified_time_unix_seconds IS NOT NULL ORDER BY id",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            row.get::<_, i64>(0)?,
+            row.get::<_, Vec<u8>>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+    let mut never = Vec::new();
+    let mut again = Vec::new();
+    for row in rows {
+        let (archive_id, path, size, modified) = row?;
+        let path = PathBuf::from(OsString::from_vec(path));
+        let image = path
+            .extension()
+            .is_some_and(|is| is.eq_ignore_ascii_case("hdf") || is.eq_ignore_ascii_case("hdfx"));
+        let file_key = format!("{size}:{modified}");
+        if !image || answered.get(&archive_id) == Some(&file_key) {
+            continue;
+        }
+        let tried = failed
+            .remove(&archive_id)
+            .filter(|(key, _)| *key == file_key);
+        let file = ToLookInside {
+            archive_id,
+            path,
+            file_key,
+        };
+        match tried {
+            None => never.push(file),
+            Some((_, at)) => again.push((at, file)),
+        }
+    }
+    again.sort_by(|a, b| a.0.cmp(&b.0));
+    never.extend(again.into_iter().map(|(_, file)| file));
+    Ok(never)
+}
+
+/// Looks inside the library's Amiga hard-disk images whose inside is not
+/// known yet and saves what they say, for at most `time`, until `cancel` is
+/// set or `pause` says so. The images are only read and the library is only
+/// read; the answers go into the file beside it, a few at a time, so a run
+/// that ends early keeps what it has and the next one carries on.
+///
+/// A file that is not there, is no longer as the library has it, or is on
+/// network or mounted storage is passed over without an answer.
+pub fn read_inside_titles(
+    library: &Path,
+    cancel: &AtomicBool,
+    pause: &dyn Fn() -> bool,
+    time: Duration,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<InsideTitlesRun> {
+    const SAVE_EVERY: usize = 20;
+    let started = std::time::Instant::now();
+    let files = files_to_look_inside(library).map_err(|error| {
+        db_error(
+            "failed to list the files whose titles are not read yet",
+            error,
+        )
+    })?;
+    let total = files.len() as u64;
+    let mut run = InsideTitlesRun::default();
+    let mut unsaved = Vec::new();
+    for (done, file) in files.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) || pause() || started.elapsed() >= time {
+            break;
+        }
+        progress(done as u64, total);
+        let as_listed = std::fs::metadata(&file.path)
+            .is_ok_and(|now| crate::ingestion::inside_title_file_key(&now) == file.file_key);
+        if !as_listed || crate::identity_source::hashing::on_network_or_fuse(&file.path) {
+            continue;
+        }
+        let read = crate::ingestion::read_inside_title(&file.path, cancel);
+        // Stopped in the middle of this file: it was not looked at.
+        if cancel.load(Ordering::Relaxed) && matches!(read, InsideRead::Unreadable(_)) {
+            break;
+        }
+        match &read {
+            InsideRead::Title(_) => run.titles += 1,
+            InsideRead::NoTitle(_) => run.without_title += 1,
+            InsideRead::Unreadable(_) => run.unreadable += 1,
+        }
+        unsaved.push((file, read));
+        if unsaved.len() >= SAVE_EVERY {
+            save(library, &unsaved)?;
+            unsaved.clear();
+        }
+    }
+    save(library, &unsaved)?;
+    run.left = total - run.titles - run.without_title - run.unreadable;
+    Ok(run)
+}
+
+/// Saves what looking inside gave, all of it or none. A failed read never
+/// touches a saved title.
+fn save(library_path: &Path, found: &[(&ToLookInside, InsideRead)]) -> Result<()> {
     if found.is_empty() {
-        return Ok(0);
+        return Ok(());
     }
     let failed = |error| {
         db_error(
@@ -155,31 +330,33 @@ pub(crate) fn save_on(
             error,
         )
     };
-    let mut rows = Vec::new();
-    for (path, inside) in found {
-        let id: Option<i64> = library
-            .query_row(
-                "SELECT id FROM archives WHERE absolute_path_cached = ?1",
-                params![path.as_os_str().as_bytes()],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(failed)?;
-        if let Some(id) = id {
-            rows.push((id, path, inside));
-        }
-    }
-    if rows.is_empty() {
-        return Ok(0);
-    }
     let mut titles = for_writing(library_path).map_err(failed)?;
     let tx = titles.transaction().map_err(failed)?;
     let now = now_utc_string();
-    let mut written = 0;
-    for (id, path, inside) in rows {
-        written += tx
-            .execute(
-                "INSERT INTO archive_inside_titles \
+    for (file, read) in found {
+        let (id, path) = (file.archive_id, &file.path);
+        let (looked_through, detail) = match read {
+            InsideRead::Title(_) => (true, None),
+            InsideRead::NoTitle(why) => (true, Some(*why)),
+            InsideRead::Unreadable(why) => (false, Some(why.as_str())),
+        };
+        if let Some(detail) = detail {
+            tx.execute(
+                "INSERT OR REPLACE INTO inside_looks \
+                 (archive_id, file_key, looked_through, detail, reader, looked_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![id, file.file_key, looked_through, detail, READER, now],
+            )
+            .map_err(failed)?;
+        } else {
+            tx.execute("DELETE FROM inside_looks WHERE archive_id = ?1", [id])
+                .map_err(failed)?;
+        }
+        let InsideRead::Title(inside) = read else {
+            continue;
+        };
+        tx.execute(
+            "INSERT INTO archive_inside_titles \
                  (archive_id, archive_path, file_key, title, publisher, install_version, \
                   source, cd32, slave_sha1, read_at) \
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
@@ -189,29 +366,56 @@ pub(crate) fn save_on(
                   install_version = excluded.install_version, source = excluded.source, \
                   cd32 = excluded.cd32, slave_sha1 = excluded.slave_sha1, \
                   read_at = excluded.read_at",
-                params![
-                    id,
-                    path.as_os_str().as_bytes(),
-                    inside.file_key,
-                    inside.title,
-                    inside.publisher,
-                    inside.install_version,
-                    inside.source.as_str(),
-                    i64::from(inside.cd32),
-                    inside.slave_sha1,
-                    now
-                ],
-            )
-            .map_err(failed)?;
+            params![
+                id,
+                path.as_os_str().as_bytes(),
+                inside.file_key,
+                inside.title,
+                inside.publisher,
+                inside.install_version,
+                inside.source.as_str(),
+                i64::from(inside.cd32),
+                inside.slave_sha1,
+                now
+            ],
+        )
+        .map_err(failed)?;
     }
-    tx.commit().map_err(failed)?;
-    Ok(written)
+    tx.commit().map_err(failed)
 }
 
 impl Database {
-    /// Saves titles read from inside files (see [`save_on`]).
-    pub fn save_inside_titles(&mut self, found: &[(PathBuf, InsideTitle)]) -> Result<usize> {
-        save_on(&self.connection, self.path(), found)
+    /// The games whose file was looked through and names no one game, with
+    /// the reason in plain words. A file that could not be read is not among
+    /// them: nothing is known about it.
+    pub fn without_inside_title(&self) -> Result<HashMap<i64, String>> {
+        let failed = |error| db_error("failed to read which files have no title inside", error);
+        let Some(saved) = for_reading(self.path()).map_err(failed)? else {
+            return Ok(HashMap::new());
+        };
+        let files = self.files_now().map_err(failed)?;
+        let mut statement = saved
+            .prepare("SELECT archive_id, file_key, detail FROM inside_looks WHERE looked_through")
+            .map_err(failed)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(failed)?;
+        let mut all = HashMap::new();
+        for row in rows {
+            let (id, key, why) = row.map_err(failed)?;
+            if let Some((Some(size), Some(modified))) = files.get(&id)
+                && key == format!("{size}:{modified}")
+            {
+                all.insert(id, why);
+            }
+        }
+        Ok(all)
     }
 
     /// Size and modification time the library holds for each game now.

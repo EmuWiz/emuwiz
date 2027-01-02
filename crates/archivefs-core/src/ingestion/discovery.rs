@@ -334,110 +334,6 @@ impl SkipReasonCounts {
 pub struct DiscoveredStructuralEvidence {
     pub path: PathBuf,
     pub observation: EvidenceObservation,
-    /// What the file says about itself, when it names its game inside.
-    pub inside_title: Option<InsideTitle>,
-}
-
-/// Where a title read from inside a file came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum InsideTitleSource {
-    /// The WHDLoad slave inside names the game.
-    WhdloadSlave,
-    /// An older slave names nothing: the volume's own name.
-    VolumeName,
-}
-
-impl InsideTitleSource {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::WhdloadSlave => "whdload-slave",
-            Self::VolumeName => "volume-name",
-        }
-    }
-
-    pub fn parse(text: &str) -> Option<Self> {
-        match text {
-            "whdload-slave" => Some(Self::WhdloadSlave),
-            "volume-name" => Some(Self::VolumeName),
-            _ => None,
-        }
-    }
-}
-
-/// A game's title as the file itself gives it (owner, 2027-01-01: "distinguish
-/// internally identified game titles from exact catalogue-verified
-/// releases"). Enough to show a title and to find artwork, information and
-/// the same game in other packaging. Never a catalogue match: nothing here
-/// makes a game verified, renames a file or merges two files.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct InsideTitle {
-    pub title: String,
-    /// The publisher line as written inside ("1987 Probe").
-    pub publisher: Option<String>,
-    /// The install's own version line ("Version 1.2 (20.08.2006)").
-    pub install_version: Option<String>,
-    pub source: InsideTitleSource,
-    /// The install says it is the CD32 edition (its volume or file name).
-    pub cd32: bool,
-    /// SHA-1 of the slave the title was read from.
-    pub slave_sha1: Option<String>,
-    /// Size and modification time of the file when it was read: the title
-    /// stands only for the file as it was then.
-    pub file_key: String,
-}
-
-/// The key a title read from inside a file stands on: the file's size and
-/// modification time.
-pub fn inside_title_file_key(metadata: &std::fs::Metadata) -> String {
-    use std::os::unix::fs::MetadataExt;
-    format!("{}:{}", metadata.len(), metadata.mtime())
-}
-
-fn says_cd32(text: &str) -> bool {
-    text.to_ascii_lowercase().contains("cd32")
-}
-
-/// The title one image gives from inside: its single slave's game name, or
-/// for an older slave the volume's name. Several slaves name no one game.
-fn inside_title_of(
-    path: &Path,
-    slaves: &[amiga_disk::DiscoveredSlave],
-    volume: Option<&str>,
-) -> Option<InsideTitle> {
-    let [slave] = slaves else {
-        return None;
-    };
-    let parsed = &slave.artifact.parsed;
-    let named = parsed
-        .name
-        .as_deref()
-        .map(plain_line)
-        .filter(|name| !name.is_empty());
-    let (title, source) = match named {
-        Some(name) => (name, InsideTitleSource::WhdloadSlave),
-        None => (
-            volume.map(plain_line).filter(|name| !name.is_empty())?,
-            InsideTitleSource::VolumeName,
-        ),
-    };
-    let file_key = inside_title_file_key(&std::fs::metadata(path).ok()?);
-    Some(InsideTitle {
-        title,
-        publisher: parsed
-            .copyright
-            .as_deref()
-            .map(plain_line)
-            .filter(|line| !line.is_empty()),
-        install_version: parsed.info.as_deref().and_then(install_version_line),
-        source,
-        cd32: volume.is_some_and(says_cd32)
-            || path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(says_cd32),
-        slave_sha1: Some(slave.artifact.hashes.sha1.clone()),
-        file_key,
-    })
 }
 
 /// The full, read-only result of discovering one source folder.
@@ -543,15 +439,12 @@ pub fn discover_source_with_fingerprints(
     root: &Path,
     fingerprints: &[(i64, crate::ScanFingerprint)],
 ) -> Result<SourceDiscoveryReport, DiscoveryError> {
-    discover_with_annotations(root, fingerprints, &KnownInsideTitles::new(), &mut |_| {
-        String::new()
-    })
+    discover_with_annotations(root, fingerprints, &mut |_| String::new())
 }
 
 pub(crate) fn discover_with_annotations(
     root: &Path,
     fingerprints: &[(i64, crate::ScanFingerprint)],
-    known_titles: &KnownInsideTitles,
     annotate: &mut dyn FnMut(&[SlaveArtifact]) -> String,
 ) -> Result<SourceDiscoveryReport, DiscoveryError> {
     let cache: HashMap<&Path, &crate::ScanFingerprint> = fingerprints
@@ -571,7 +464,7 @@ pub(crate) fn discover_with_annotations(
         .iter()
         .map(|(path, fingerprint)| (path.as_path(), *fingerprint))
         .collect();
-    discover_source_inner(root, annotate, &cache, known_titles)
+    discover_source_inner(root, annotate, &cache)
 }
 
 /// [`discover_source`] with an optional generic DAT context for reconciling
@@ -589,7 +482,6 @@ pub fn discover_source_with_whdload_dat(
         root,
         &mut |slaves| super::whdload_dat::explain(slaves, &contexts),
         &HashMap::new(),
-        &KnownInsideTitles::new(),
     )
 }
 
@@ -597,7 +489,6 @@ fn discover_source_inner(
     root: &Path,
     annotate: &mut dyn FnMut(&[SlaveArtifact]) -> String,
     cache: &HashMap<&Path, &crate::ScanFingerprint>,
-    known_titles: &KnownInsideTitles,
 ) -> Result<SourceDiscoveryReport, DiscoveryError> {
     if !root.is_dir() {
         return Err(DiscoveryError::NotADirectory);
@@ -621,12 +512,6 @@ fn discover_source_inner(
 
     walk_source(root, |path| {
         if !consumed.contains(path) && extension_lowercase(path).as_deref() != Some("cue") {
-            // An unchanged file whose title is already known from inside is
-            // not opened again (see `KnownInsideTitles`).
-            if let Some(item) = known_inside_title(path, root, known_titles) {
-                items.push(item);
-                return Ok(());
-            }
             let item = discover_file(
                 path,
                 root,
@@ -1200,7 +1085,7 @@ fn discover_direct_file(
         return discover_amiga_adz_floppy(path, source_root, structural_evidence);
     }
     if matches!(extension.as_str(), "hdf" | "hdfx") {
-        return discover_ambiguous_disk_image(path, source_root, structural_evidence);
+        return discover_ambiguous_disk_image(path, source_root);
     }
     if matches!(extension.as_str(), "lha" | "lzh") {
         return discover_whdload_archive(path, source_root, structural_evidence, annotate);
@@ -1831,41 +1716,14 @@ fn discover_amiga_image(path: &Path, source_root: &Path) -> GameDiscovery {
 ///    known platform even though the exact disk format wasn't verified.
 /// 3. Neither -> visible but flagged [`SkipReason::AmbiguousPlatform`]:
 ///    genuinely unresolved which format/platform this is.
-fn discover_ambiguous_disk_image(
-    path: &Path,
-    source_root: &Path,
-    structural_evidence: &mut Vec<DiscoveredStructuralEvidence>,
-) -> GameDiscovery {
+fn discover_ambiguous_disk_image(path: &Path, source_root: &Path) -> GameDiscovery {
     if let Ok(disk) = amiga_disk::inspect_amiga_image(path) {
-        // No catalogue lists hard-disk images, so what the image says about
-        // itself is the evidence there is: a WHDLoad install names its game,
-        // publisher and install version in its own `.slave` file. The slave's
-        // SHA-1 is kept with the title, so a list of slaves can be compared
-        // later without opening the image again.
-        let (slaves, volume) = whdload_slaves_inside(&disk);
-        let inside = inside_title_of(path, &slaves, volume.as_deref());
-        let explanation = match &inside {
-            Some(inside) => inside_title_explanation(inside),
-            None if slaves.is_empty() => amiga_explanation(&disk),
-            None => format!(
-                "{} {} WHDLoad installs inside the image, so no one game is named.",
-                amiga_explanation(&disk),
-                slaves.len()
-            ),
-        };
-        for slave in &slaves {
-            structural_evidence.push(DiscoveredStructuralEvidence {
-                path: path.to_path_buf(),
-                observation: amiga_disk::structural_discovered_slave_observation(slave),
-                inside_title: inside.clone(),
-            });
-        }
         return accepted(
             path.to_path_buf(),
             ContainerKind::DirectFile,
             ContentKind::AmigaImage,
             identity_for(path, source_root),
-            explanation,
+            amiga_explanation(&disk),
         );
     }
 
@@ -1891,129 +1749,6 @@ fn discover_ambiguous_disk_image(
                 .to_string(),
         ),
     }
-}
-
-/// How far a scan looks inside one hard-disk image for a WHDLoad install:
-/// the top folder and one level below it, a few small `.slave` files, and a
-/// fixed number of 512-byte reads. A WHDLoad install keeps its `.slave` at
-/// the top, so an ordinary image costs a few dozen reads.
-fn hdf_scan_limits() -> amiga_disk::PartitionTraversalLimits {
-    amiga_disk::PartitionTraversalLimits {
-        max_directory_depth: 1,
-        max_directory_entries: 2_000,
-        max_nodes_visited: 2_000,
-        max_slave_candidates: 4,
-        max_individual_slave_bytes: 1024 * 1024,
-        max_total_slave_bytes: 2 * 1024 * 1024,
-        max_block_reads: 12_000,
-    }
-}
-
-/// The valid WHDLoad slaves inside the first few partitions of an Amiga
-/// hard-disk image. Nothing found, or a filesystem the reader does not
-/// know, is simply no evidence: the image is still an Amiga image.
-fn whdload_slaves_inside(disk: &AmigaDisk) -> (Vec<amiga_disk::DiscoveredSlave>, Option<String>) {
-    let limits = hdf_scan_limits();
-    let mut found = Vec::new();
-    let mut volume = None;
-    for partition in disk.rdb.partitions.iter().take(4) {
-        if let Ok(discovery) = amiga_disk::discover_whdload_slaves(disk, partition, &limits, None) {
-            if !discovery.candidates.is_empty() && volume.is_none() {
-                volume = discovery.filesystem.volume_label.clone();
-            }
-            found.extend(discovery.candidates);
-        }
-        if found.len() >= limits.max_slave_candidates {
-            break;
-        }
-    }
-    found.truncate(limits.max_slave_candidates);
-    (found, volume)
-}
-
-/// What the image says about itself, in words. These come from inside the
-/// file, so they are a description to suggest a name from, never a catalogue
-/// match.
-fn inside_title_explanation(inside: &InsideTitle) -> String {
-    let mut text = format!(
-        "Amiga hard-disk image. WHDLoad install inside the image: \"{}\"",
-        inside.title
-    );
-    if inside.source == InsideTitleSource::VolumeName {
-        text.push_str(" (the disk's own name; this older install does not name its game)");
-    }
-    if let Some(publisher) = &inside.publisher {
-        text.push_str(&format!(" ({publisher})"));
-    }
-    if let Some(version) = &inside.install_version {
-        text.push_str(&format!(", install {version}"));
-    }
-    text.push_str(". Read from inside the file; no catalogue lists hard-disk images.");
-    text
-}
-
-/// Titles earlier scans read from inside files, by the path they were read
-/// at. While the file there has the size and time of that read, a scan takes
-/// the saved title and does not open the file: looking inside a few thousand
-/// images on a slow drive takes many minutes, while the library is being
-/// written to.
-pub(crate) type KnownInsideTitles = HashMap<PathBuf, InsideTitle>;
-
-/// The scan's answer for a hard-disk image whose title is known and whose
-/// file is unchanged. Nothing new was read, so no evidence is added and
-/// nothing is saved again.
-fn known_inside_title(
-    path: &Path,
-    source_root: &Path,
-    known: &KnownInsideTitles,
-) -> Option<GameDiscovery> {
-    let inside = known.get(path)?;
-    let metadata = std::fs::symlink_metadata(path).ok()?;
-    if !metadata.is_file() || inside_title_file_key(&metadata) != inside.file_key {
-        return None;
-    }
-    Some(accepted(
-        path.to_path_buf(),
-        ContainerKind::DirectFile,
-        ContentKind::AmigaImage,
-        identity_for(path, source_root),
-        inside_title_explanation(inside),
-    ))
-}
-
-/// One line of readable text: control and non-ASCII bytes of a slave's own
-/// text become spaces, runs of spaces and dashes used as decoration go.
-fn plain_line(text: &str) -> String {
-    let cleaned: String = text
-        .chars()
-        .map(|c| if c.is_ascii_graphic() { c } else { ' ' })
-        .collect();
-    cleaned
-        .split_whitespace()
-        .filter(|word| word.chars().any(|c| c.is_ascii_alphanumeric()))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// The line of a slave's information text that gives the install version
-/// ("Version 1.2 (20.08.2006)", "V1.1 (09-Jul-2006)"), if it has one.
-fn install_version_line(info: &str) -> Option<String> {
-    info.split(|c: char| c == '\n' || c == '\r' || (c as u32) == 0xFF)
-        .map(plain_line)
-        .find_map(|line| {
-            let lower = line.to_ascii_lowercase();
-            let at = lower.find("version ").or_else(|| {
-                lower.match_indices('v').map(|(at, _)| at).find(|&at| {
-                    (at == 0 || lower.as_bytes()[at - 1] == b' ')
-                        && lower.as_bytes().get(at + 1).is_some_and(u8::is_ascii_digit)
-                })
-            })?;
-            let version = line[at..].trim();
-            lower[at..]
-                .chars()
-                .any(|c| c.is_ascii_digit())
-                .then(|| version.to_string())
-        })
 }
 
 fn amiga_explanation(disk: &AmigaDisk) -> String {
@@ -2058,7 +1793,6 @@ fn discover_amiga_floppy(
             structural_evidence.push(DiscoveredStructuralEvidence {
                 path: path.to_path_buf(),
                 observation,
-                inside_title: None,
             });
             GameDiscovery {
                 path: path.to_path_buf(),
@@ -2202,7 +1936,6 @@ fn discover_amiga_adz_floppy(
             structural_evidence.push(DiscoveredStructuralEvidence {
                 path: path.to_path_buf(),
                 observation,
-                inside_title: None,
             });
             GameDiscovery {
                 path: path.to_path_buf(),
@@ -2291,7 +2024,6 @@ fn discover_whdload_archive(
                     observation: crate::identity_source::whdload::structural_slave_observation(
                         &candidate.artifact,
                     ),
-                    inside_title: None,
                 });
             }
             let mut explanation = if discovery.candidates.len() == 1 {
@@ -2783,7 +2515,6 @@ fn discover_d88_image(
                 structural_evidence.push(DiscoveredStructuralEvidence {
                     path: path.to_path_buf(),
                     observation,
-                    inside_title: None,
                 });
                 let identity = identity_for(path, source_root);
                 let conflicting = identity
@@ -2825,7 +2556,6 @@ fn discover_d88_image(
                 structural_evidence.push(DiscoveredStructuralEvidence {
                     path: path.to_path_buf(),
                     observation,
-                    inside_title: None,
                 });
                 let identity = identity_for(path, source_root);
                 let conflicting = identity
@@ -2999,7 +2729,6 @@ fn discover_hard_disk_image(
                 structural_evidence.push(DiscoveredStructuralEvidence {
                     path: path.to_path_buf(),
                     observation,
-                    inside_title: None,
                 });
                 let identity = identity_for(path, source_root);
                 let conflicting = identity
@@ -3041,7 +2770,6 @@ fn discover_hard_disk_image(
                 structural_evidence.push(DiscoveredStructuralEvidence {
                     path: path.to_path_buf(),
                     observation,
-                    inside_title: None,
                 });
                 let identity = identity_for(path, source_root);
                 let conflicting = identity

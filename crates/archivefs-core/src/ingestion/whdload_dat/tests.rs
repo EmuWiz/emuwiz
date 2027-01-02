@@ -143,7 +143,7 @@ fn unrelated_discovery_never_loads_dat_configuration() {
     let temp = tempfile::tempdir().unwrap();
     std::fs::write(temp.path().join("readme.txt"), b"notes").unwrap();
     let mut scan = ScanCatalogues::default();
-    let report = discover(temp.path(), &[], &Default::default(), &mut scan).unwrap();
+    let report = discover(temp.path(), &[], &mut scan).unwrap();
     assert!(report.items.is_empty());
     assert!(scan.loaded.is_none());
 }

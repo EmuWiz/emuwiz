@@ -82,7 +82,9 @@ mod collections_upgrade_tests;
 pub mod confirmed_folders;
 mod discovery_import;
 mod inside_titles;
-pub use inside_titles::{SavedInsideTitle, inside_titles_path};
+pub use inside_titles::{
+    InsideTitlesRun, SavedInsideTitle, inside_titles_path, read_inside_titles,
+};
 #[cfg(test)]
 #[path = "database/inside_titles_tests.rs"]
 mod inside_titles_tests;
@@ -12897,6 +12899,33 @@ pub(crate) fn scan_and_persist_folders_with_skipped(
     })
 }
 
+/// A finished scan spends at most a minute on titles inside Amiga images; the
+/// rest is read by later scans and by background identification. Never fails
+/// the scan.
+fn read_inside_titles_after_scan(library: &Path, control: &mut crate::ScanControl<'_>) {
+    let cancel = control.cancel;
+    let run = inside_titles::read_inside_titles(
+        library,
+        cancel,
+        &|| false,
+        Duration::from_secs(60),
+        &mut |done, total| {
+            control.report(
+                crate::job_progress::JobProgress::new(
+                    "Reading the titles inside Amiga disk images",
+                    "files",
+                )
+                .with_total(total)
+                .at(done),
+            );
+        },
+    );
+    match run {
+        Ok(run) => info!("titles inside Amiga images: {run:?}"),
+        Err(error) => warn!("titles inside Amiga images were not read: {error}"),
+    }
+}
+
 /// [`scan_and_persist_folders_with_skipped`] that reports each source as it
 /// starts and stops before the next source once `control` asks: the sources
 /// already scanned are saved, the ones not reached are left exactly as they
@@ -12925,7 +12954,7 @@ pub(crate) fn scan_and_persist_folders_controlled(
     // From here until the commit or rollback below: a closing EmuWiz does
     // not end the process once this transaction has written into the
     // library file (see `exit_hold`).
-    let _unfinished = crate::exit_hold::unfinished_write(database.path());
+    let unfinished = crate::exit_hold::unfinished_write(database.path());
     let result = scan_and_persist_folders_transaction(
         database,
         folders,
@@ -12976,6 +13005,10 @@ pub(crate) fn scan_and_persist_folders_controlled(
             {
                 eprintln!("emuwiz: what the scan found about links was not kept: {error}");
             }
+            // The library is saved: a closing EmuWiz need not wait for the
+            // titles, which are an extra and carry on at the next run.
+            drop(unfinished);
+            read_inside_titles_after_scan(database.path(), control);
             Ok(summary)
         }
         Err(error) => {
@@ -13029,18 +13062,6 @@ fn scan_and_persist_folders_transaction(
     let mut ingestion_recognised_sample: Vec<crate::ingestion::GameDiscovery> = Vec::new();
     let mut arcade_ingestion = crate::ingestion::ArcadeIngestionDiagnostics::default();
     let mut whdload_catalogues = crate::ingestion::whdload_dat::ScanCatalogues::default();
-    // Titles the files of this scan give from inside, saved at the end.
-    let mut inside_titles_read: Vec<(PathBuf, crate::ingestion::InsideTitle)> = Vec::new();
-    // Titles earlier scans read. Unreadable ones are only read again.
-    let known_inside_titles: crate::ingestion::KnownInsideTitles = database
-        .all_inside_titles()
-        .unwrap_or_else(|error| {
-            warn!("titles read from inside files could not be loaded: {error}");
-            Vec::new()
-        })
-        .into_iter()
-        .map(|saved| (saved.path, saved.inside))
-        .collect();
 
     // Files looked at in the folders read so far, for the progress line.
     let mut files_looked_at = 0_u64;
@@ -13385,7 +13406,6 @@ fn scan_and_persist_folders_transaction(
             && let Ok(report) = crate::ingestion::whdload_dat::discover(
                 &folder.path,
                 &fingerprint_refs,
-                &known_inside_titles,
                 &mut whdload_catalogues,
             )
         {
@@ -13423,9 +13443,6 @@ fn scan_and_persist_folders_transaction(
                     &report.detail_fingerprint,
                 )?;
             }
-            inside_titles_read.extend(report.structural_evidence.iter().filter_map(|evidence| {
-                Some((evidence.path.clone(), evidence.inside_title.clone()?))
-            }));
             for item in &report.items {
                 crate::exit_hold::progress();
                 if let Some(platform) = &item.platform_hint {
@@ -14166,13 +14183,6 @@ fn scan_and_persist_folders_transaction(
             .iter()
             .any(|folder| target.starts_with(folder) || folder.starts_with(target))
     });
-    // A title read from inside a file is an extra: failing to save it never
-    // fails the scan, and the next scan reads it again.
-    if let Err(error) =
-        inside_titles::save_on(&database.connection, database.path(), &inside_titles_read)
-    {
-        warn!("titles read from inside files were not saved: {error}");
-    }
     Ok(ScanPersistSummary {
         scummvm: scummvm_report,
         scan_run_id,

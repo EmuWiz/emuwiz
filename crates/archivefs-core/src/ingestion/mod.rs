@@ -51,6 +51,7 @@ pub mod discovery;
 pub mod explicit_preview;
 pub mod gdi;
 pub mod import_batches;
+mod inside_title;
 pub mod preview;
 pub mod ps1_cue_disc;
 mod saved_archive_checks;
@@ -70,11 +71,12 @@ pub use arcade::{
 };
 pub use container::{ArchiveFormat, ContainerKind, FolderRole};
 pub use content_registry::ContentKind;
-pub(crate) use discovery::KnownInsideTitles;
 pub use discovery::{
     ArchiveListingEvidence, DiscoveredStructuralEvidence, DiscoveryError, DiscoveryReuseStats,
-    DiscoveryStats, GameDiscovery, INGESTION_PARSER_VERSION, IdentitySummary, InsideTitle,
-    InsideTitleSource, SkipReason, SkipReasonCounts, SourceDiscoveryReport, ValidationState,
-    discover_source, discover_source_with_fingerprints, discover_source_with_whdload_dat,
-    inside_title_file_key, is_known_non_game_extension,
+    DiscoveryStats, GameDiscovery, INGESTION_PARSER_VERSION, IdentitySummary, SkipReason,
+    SkipReasonCounts, SourceDiscoveryReport, ValidationState, discover_source,
+    discover_source_with_fingerprints, discover_source_with_whdload_dat,
+    is_known_non_game_extension,
 };
+pub(crate) use inside_title::{InsideRead, read_inside_title};
+pub use inside_title::{InsideTitle, InsideTitleSource, inside_title_file_key};
