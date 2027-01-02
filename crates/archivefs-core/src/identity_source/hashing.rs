@@ -754,7 +754,8 @@ fn read_hashes(
     loop {
         // Checked every chunk, so cancelling a multi-gigabyte hash takes effect
         // within one chunk rather than at the end.
-        if let Some(turn) = &mut turn {
+        // Play keeps its turn: it waited for it, for a short while only.
+        if !to_play && let Some(turn) = &mut turn {
             turn.let_a_page_read(cancel);
         }
         if cancelled(cancel) {

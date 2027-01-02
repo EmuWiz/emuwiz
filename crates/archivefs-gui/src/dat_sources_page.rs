@@ -1663,6 +1663,8 @@ pub(crate) struct RenameApplyView {
     pub(crate) resume_running: bool,
     /// Interrupted transactions found on disk, offered for review.
     pub(crate) recovery: Vec<RecoveryTransactionView>,
+    /// Why `recovery` may be incomplete: not read yet, or not readable.
+    pub(crate) recovery_note: Option<&'static str>,
     /// The journal directory, shown for transparency.
     pub(crate) journal_dir: String,
     /// The error from the last failed attempt to persist a "Leave
@@ -1979,6 +1981,29 @@ enum RenameRecords {
     Now,
     /// The app: the first poll has them read, on a worker.
     WithTheFirstPoll,
+}
+
+/// What the page knows of earlier renames. An empty list means "there are
+/// none" only once they were read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EarlierRenames {
+    NotReadYet,
+    CouldNotBeRead,
+    Known,
+}
+
+impl EarlierRenames {
+    fn note(self) -> Option<&'static str> {
+        match self {
+            Self::NotReadYet => {
+                Some("Looking for earlier renames that are unfinished or can be undone\u{2026}")
+            }
+            Self::CouldNotBeRead => Some(
+                "Earlier renames could not be read, so unfinished ones are not listed here. Nothing was changed. Open History & Undo to see them.",
+            ),
+            Self::Known => None,
+        }
+    }
 }
 
 /// What the journal folder holds: the visibility index, and the transactions
@@ -4072,6 +4097,7 @@ pub(crate) struct DatSourcesPageState {
     recovery_stamp_checked: Option<std::time::Instant>,
     /// The records being read on a worker (see `read_recovery_apart`).
     recovery_read: Option<std::sync::mpsc::Receiver<RecoveryRecords>>,
+    earlier_renames: EarlierRenames,
     /// The error from the last failed attempt to persist a "Leave
     /// untouched" resolution to a journal (disk I/O, an unreadable
     /// journal, …). `None` on success or before any attempt.
@@ -4421,6 +4447,11 @@ impl DatSourcesPageState {
             recovery_transactions,
             recovery_cleanup: RecoveryCleanupChecks::default(),
             recovery_read: None,
+            earlier_renames: if records == RenameRecords::Now {
+                EarlierRenames::Known
+            } else {
+                EarlierRenames::NotReadYet
+            },
             recovery_stamp: None,
             recovery_stamp_checked: None,
             recovery_resolution_error: None,
@@ -4917,8 +4948,7 @@ impl DatSourcesPageState {
             Err(TryRecvError::Disconnected) => {
                 // Read again when the folder next changes, not every frame.
                 self.recovery_read = None;
-                self.recovery_archive_error =
-                    Some("The rename records could not be read. Nothing was changed.".into());
+                self.earlier_renames = EarlierRenames::CouldNotBeRead;
                 true
             }
         }
@@ -4938,6 +4968,7 @@ impl DatSourcesPageState {
     }
 
     fn take_recovery(&mut self, records: RecoveryRecords) {
+        self.earlier_renames = EarlierRenames::Known;
         match records.archive {
             Ok(state) => {
                 self.recovery_archive_state = state;
@@ -9825,6 +9856,11 @@ impl DatSourcesPageState {
             rollback_running: self.rollback_running,
             resume_running: self.resume_running,
             recovery,
+            recovery_note: self
+                .journal_dir_unavailable
+                .is_none()
+                .then(|| self.earlier_renames.note())
+                .flatten(),
             journal_dir: self.transaction_dir.to_string_lossy().into_owned(),
             recovery_resolution_error: self.recovery_resolution_error.clone(),
             recovery_archive_error: self.recovery_archive_error.clone(),
@@ -12536,6 +12572,10 @@ pub(crate) fn show_quick_rename_page(
     // is no current target to compare against at all - matching nothing is
     // not the same as *proven* irrelevant, so every unresolved transaction
     // stays in group (A) rather than being guessed into (B).
+    if let Some(note) = view.rename_apply.recovery_note {
+        ui.add_space(10.0);
+        ui.label(note);
+    }
     if action.is_none() && !view.rename_apply.recovery.is_empty() {
         let current_root: Option<&str> = view
             .rename_plan
@@ -16578,6 +16618,10 @@ fn show_rename_apply_section(
         );
     }
 
+    if let Some(note) = apply.recovery_note {
+        ui.add_space(10.0);
+        ui.label(note);
+    }
     // Transactions found on disk first: a settled `Applied` batch is offered
     // for rollback, and an interrupted batch is surfaced for crash recovery -
     // never auto-resumed.

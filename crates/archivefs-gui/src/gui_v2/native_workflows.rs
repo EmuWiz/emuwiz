@@ -2751,13 +2751,18 @@ impl NativeWorkflows {
                     entry.pending = None;
                 }
                 Some(Err(TryRecvError::Empty)) => {
+                    // Another game of the archive is being read: that wait
+                    // has its own end, and a box that says so. Only the
+                    // reading after it is counted here.
+                    if archivefs_core::source_availability::waiting_for_a_turn().is_some()
+                        && let Some((began, _)) = entry.pending.as_mut()
+                    {
+                        *began = std::time::Instant::now();
+                    }
                     if entry
                         .pending
                         .as_ref()
                         .is_some_and(|(at, _)| at.elapsed() > PATIENCE)
-                        // Another game of the archive is being read: that
-                        // wait has its own end, and a box that says so.
-                        && archivefs_core::source_availability::waiting_for_a_turn().is_none()
                     {
                         entry.pending = None;
                         entry.at = std::time::Instant::now();

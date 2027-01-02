@@ -291,7 +291,7 @@ pub(crate) fn turn_for_a_short_read(path: &Path) -> Result<Option<Turn>, NotNow>
     short_read_within(path, SHORT_READ_WAITS)
 }
 
-pub(crate) const NOT_AS_ARCHIVED: &str = "the mounted archive did not return this game as the archive on disk has it, so it was not started and nothing was copied or changed. Try again in a moment; if it stays so, mount the archive again.";
+pub(crate) const NOT_AS_ARCHIVED: &str = "the mounted archive did not return this game as the archive on disk has it, so it was not started and nothing was copied or changed. Try again in a moment; if it stays so, mount the archive again, or the archive itself may be damaged.";
 
 /// Reads `path` whole with `read` for something that is found again by its
 /// contents (a private copy and the saves beside it): wrong bytes would name

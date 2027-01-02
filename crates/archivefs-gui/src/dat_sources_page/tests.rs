@@ -6683,6 +6683,7 @@ fn a_realistic_multi_section_dat_sources_render_has_no_cross_widget_id_collision
         ],
         journal_dir: "/journal".to_string(),
         recovery_resolution_error: None,
+        recovery_note: None,
         recovery_archive_error: None,
         recovery_archive_confirm: None,
         recovery_archive_outcome: None,
@@ -7285,11 +7286,34 @@ fn the_window_never_reads_the_rename_records_itself() {
             page.poll();
         }
     };
+    // Until they are read the page says so, and never that there are none.
+    let drawn = |page: &DatSourcesPageState, text: &str| {
+        let output = render_quick_rename(&page.view(), &mut DatSourcesPageUi::default());
+        rendered_text_contains(&output, text)
+    };
+    assert!(drawn(&page, "Looking for earlier renames"));
     wait_for(&mut page, 1);
+    assert!(!drawn(&page, "Looking for earlier renames"));
+    assert!(drawn(&page, "Action needed to finish a previous change"));
     // A rename that stops later is still shown, and read apart as well.
     write("interrupted-two");
     wait_for(&mut page, 2);
     assert_eq!(take_journal_folder_reads(), 0);
+}
+
+/// A reader that stopped says so instead of leaving an empty list.
+#[test]
+fn earlier_renames_that_could_not_be_read_are_said() {
+    let (_fixture, _roms, mut page) = page_with_apply_plan(0);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    page.recovery_read = Some(receiver);
+    drop(sender);
+    assert!(page.poll_recovery_read());
+    let output = render_quick_rename(&page.view(), &mut DatSourcesPageUi::default());
+    assert!(rendered_text_contains(
+        &output,
+        "Earlier renames could not be read"
+    ));
 }
 
 /// What a worker read before a change was made here never replaces the change.
