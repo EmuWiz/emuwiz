@@ -216,7 +216,7 @@ fn chip(state: &CoverageState) -> (&'static str, Chip) {
     match state {
         // An emulator that is there is not yet a game that plays.
         CoverageState::Working { .. } | CoverageState::Alternative { .. } => {
-            ("Not tried yet", Chip::Neutral)
+            ("Not confirmed yet", Chip::Neutral)
         }
         CoverageState::NeedsBios { .. } => ("Needs BIOS", Chip::Attention),
         CoverageState::Available { .. } => ("Not set up", Chip::Attention),
@@ -297,7 +297,7 @@ fn steps_line(
         None => "checked when you open a game",
     };
     let launch = tested.map_or_else(
-        || "not yet. Play a game, then press \"It worked\" on its page".to_string(),
+        || "not confirmed yet. Play works as usual; after a game worked, press \"It worked\" on its page".to_string(),
         |tested| {
             let mut words = super::played_page::when_local(tested.unix);
             if !tested.emulator.is_empty() {
@@ -604,7 +604,7 @@ mod tests {
         let label = |row: &SystemCoverage| row_chip(&row.state, tested.get(&row.system)).0;
         assert_eq!(label(&rows[0]), "Launch-tested");
         assert_eq!(label(&rows[1]), "Tested before a change");
-        assert_eq!(label(&rows[2]), "Not tried yet");
+        assert_eq!(label(&rows[2]), "Not confirmed yet");
         let said = summary(&rows, &tested);
         assert!(
             said.starts_with("You have seen a game work on 1 of your 3 game systems."),
@@ -613,7 +613,10 @@ mod tests {
         assert!(said.contains("2 others have an emulator"), "{said}");
         let steps = steps_line(&rows[2].state, Some(false), None).unwrap();
         assert!(steps.contains("Configured: no"), "{steps}");
-        assert!(steps.contains("Launch-tested: not yet"), "{steps}");
+        assert!(
+            steps.contains("Launch-tested: not confirmed yet"),
+            "{steps}"
+        );
         // No emulator any more: an old word does not make it ready.
         let gone = CoverageState::NoLaunchSupport;
         assert_eq!(

@@ -189,11 +189,15 @@ pub(crate) fn takes_game(file: &std::fs::File, path: &Path, platform: &str) -> b
     else {
         return false;
     };
-    let mut files = archive.file_names().filter(|name| !name.ends_with('/'));
+    // A name that cannot be read is a file nobody can judge.
+    let Ok(names) = archive.file_names().collect::<Result<Vec<_>, _>>() else {
+        return false;
+    };
+    let mut files = names.iter().filter(|name| !name.ends_with('/'));
     let (Some(only), None) = (files.next(), files.next()) else {
         return false;
     };
-    let only = Path::new(only);
+    let only = Path::new(only.as_ref());
     !only
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
