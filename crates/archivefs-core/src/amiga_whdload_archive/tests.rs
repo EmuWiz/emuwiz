@@ -404,3 +404,23 @@ fn amiga_link_members_named_slave_are_never_read_as_slaves() {
         assert_eq!(names, ["Real.slave"], "level {level} marker {marker:#x}");
     }
 }
+
+/// An install whose own program has a name that cannot be proven is not passed
+/// over: the package does not get the title of the other one.
+#[test]
+fn a_slave_with_an_unproven_name_is_told_and_not_passed_over() {
+    let Some(_provider) = provider() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let mut latin = Entry::amiga("x", &valid_slave_bytes()).level(1);
+    latin.name = b"Espa\xf1ol.slave".to_vec();
+    let plain = || Entry::amiga("Game.slave", &valid_slave_bytes()).level(1);
+    let cancel = AtomicBool::new(false);
+    let alone = write_entries(dir.path(), "alone.lha", &[plain()]);
+    assert_eq!(slave_members(&alone, 4, 4096, &cancel).unwrap().len(), 1);
+    let both = write_entries(dir.path(), "both.lha", &[plain(), latin]);
+    let refused = slave_members(&both, 4, 4096, &cancel).unwrap_err();
+    assert!(refused.to_string().contains("Español.slave"), "{refused}");
+    let found = discover_whdload_slaves_in_archive(&both, &cancel).unwrap();
+    assert_eq!(found.candidates.len(), 1);
+    assert_eq!(found.diagnostics[0].member_path, "Español.slave");
+}
