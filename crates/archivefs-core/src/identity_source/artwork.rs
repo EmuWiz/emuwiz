@@ -76,7 +76,10 @@ use super::model::IdentityProvider;
 use super::net_policy::EndpointRefusal;
 use super::romm::client::{REQUEST_TIMEOUT, RommRequestError, RommTransport};
 use super::romm::config::ValidatedRommSource;
-use super::romm::media_mapping::{ValidatedRommMediaMapping, resolve_romm_media_reference};
+use super::romm::media_mapping::{
+    RommMediaMapping, ValidatedRommMediaMapping, resolve_romm_media_reference,
+    validate_romm_media_mapping,
+};
 
 /// The box a thumbnail must fit inside. Matches the GUI's cover aspect closely
 /// enough that nothing is stretched: an image is scaled to fit, never to fill.
@@ -112,6 +115,13 @@ pub const ARTWORK_FORMAT_VERSION: u32 = 1;
 pub const ARTWORK_DIRECTORY_NAME: &str = "artwork";
 pub const THUMBNAIL_DIRECTORY_NAME: &str = "thumbnails";
 pub const INDEX_FILE_NAME: &str = "index.json";
+
+/// RomM serves its pictures from addresses with this folder in them.
+const MEDIA_FOLDER: &str = "/resources/";
+/// See [`ArtworkCache::find_media_folder`].
+const SAMPLES: usize = 24;
+const PROOFS: usize = 4;
+const FOR_ONE_REPLACED: usize = 10;
 
 /// How stale a recorded "last used" may get before a hit rewrites the index.
 ///
@@ -315,6 +325,10 @@ pub struct ArtworkEntry {
     pub bytes: u64,
     pub stored_at_unix_seconds: i64,
     pub last_used_unix_seconds: i64,
+    /// Read from a folder on this computer, not fetched from the server: says
+    /// nothing about whether that folder is the server's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_folder: bool,
 }
 
 /// The on-disk index.
@@ -817,6 +831,81 @@ impl ArtworkCache {
         Ok(None)
     }
 
+    /// Finds the folder where a RomM on this computer keeps its pictures, so
+    /// that they can be read from there with nothing set up. A folder counts
+    /// only with proof that it is this server's: of up to [`SAMPLES`] pictures
+    /// fetched from the server earlier, at least [`PROOFS`] different ones are
+    /// the same as the files in it, and for each that differs there are
+    /// [`FOR_ONE_REPLACED`] that do not (RomM replaces a cover now and then).
+    /// So an old copy, or a RomM set up again, is refused. Only reads.
+    pub fn find_media_folder(
+        &self,
+        server_id: &str,
+        records: &[&super::model::ExternalIdentityRecord],
+        folders: &[PathBuf],
+    ) -> Option<RommMediaMapping> {
+        let folders: Vec<&PathBuf> = folders.iter().filter(|folder| folder.is_dir()).collect();
+        if folders.is_empty() {
+            return None;
+        }
+        let kept: std::collections::HashSet<String> = self
+            .load_index(server_id)
+            .entries
+            .into_iter()
+            .filter(|entry| !entry.from_folder)
+            .map(|entry| entry.key)
+            .collect();
+        // A kept picture, and the reference it was fetched from.
+        let mut samples = Vec::new();
+        for record in records {
+            let whole = ArtworkRequest::from_record(record);
+            for request in [whole, whole.without_large()] {
+                let key = Self::key_for(server_id, &request);
+                if let Some(reference) = request.large_reference.or(request.small_reference)
+                    && kept.contains(&key)
+                {
+                    samples.push((key, reference.split(['?', '#']).next().unwrap_or(reference)));
+                    break;
+                }
+            }
+            if samples.len() == SAMPLES {
+                break;
+            }
+        }
+        let (_, first) = samples.first()?;
+        let prefix = &first[..first.find(MEDIA_FOLDER)? + MEDIA_FOLDER.len() - 1];
+        folders.into_iter().find_map(|folder| {
+            let mapping = RommMediaMapping {
+                provider_prefix: prefix.to_string(),
+                local_root: folder.clone(),
+            };
+            let checked = validate_romm_media_mapping(&mapping).ok()?;
+            let mut same = std::collections::HashSet::new();
+            let (mut equal, mut different) = (0, 0);
+            for (key, reference) in &samples {
+                let Ok(kept) = fs::read(self.thumbnail_path(key)) else {
+                    continue;
+                };
+                let Some(file) = checked.resolve(reference).ok().flatten() else {
+                    continue;
+                };
+                let read = fs::metadata(&file)
+                    .ok()
+                    .filter(|it| it.len() <= MAX_ARTWORK_RESPONSE_BYTES as u64)
+                    .and_then(|_| fs::read(&file).ok())
+                    .and_then(|bytes| render_thumbnail(&bytes).ok());
+                if read.is_some_and(|made| same_picture(&made.png, &kept)) {
+                    equal += 1;
+                    // One placeholder under many games proves it once.
+                    same.insert(kept);
+                } else {
+                    different += 1;
+                }
+            }
+            (same.len() >= PROOFS && different * FOR_ONE_REPLACED <= equal).then_some(mapping)
+        })
+    }
+
     fn fetch_one<T: RommTransport>(
         &self,
         source: &ValidatedRommSource,
@@ -908,7 +997,7 @@ impl ArtworkCache {
         if cancelled(cancel) {
             return Err(ArtworkRefusal::Cancelled);
         }
-        self.store(&server_id, request, thumbnail, now_unix_seconds)
+        self.store(&server_id, request, thumbnail, false, now_unix_seconds)
     }
 
     /// Tries to satisfy `request` from an explicitly-mapped local media file
@@ -998,7 +1087,7 @@ impl ArtworkCache {
         if cancelled(cancel) {
             return Err(ArtworkRefusal::Cancelled);
         }
-        self.store(server_id, request, thumbnail, now_unix_seconds)
+        self.store(server_id, request, thumbnail, true, now_unix_seconds)
             .map(Some)
     }
 
@@ -1077,6 +1166,7 @@ impl ArtworkCache {
         server_id: &str,
         request: &ArtworkRequest<'_>,
         thumbnail: RenderedThumbnail,
+        from_folder: bool,
         now_unix_seconds: i64,
     ) -> Result<CachedThumbnail, ArtworkRefusal> {
         let key = Self::key_for(server_id, request);
@@ -1115,6 +1205,7 @@ impl ArtworkCache {
             bytes: thumbnail.png.len() as u64,
             stored_at_unix_seconds: now_unix_seconds,
             last_used_unix_seconds: now_unix_seconds,
+            from_folder,
         };
         self.update_index(server_id, |index| {
             index.entries.retain(|held| held.key != key);
@@ -1407,22 +1498,43 @@ struct RenderedThumbnail {
     height: u32,
 }
 
+/// Equal picture for picture; how the file was packed does not matter.
+fn same_picture(one: &[u8], other: &[u8]) -> bool {
+    let open = |bytes| {
+        image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+            .ok()
+            .map(|picture| picture.to_rgba8())
+    };
+    let (Some(one), Some(other)) = (open(one), open(other)) else {
+        return false;
+    };
+    if one.dimensions() != other.dimensions() {
+        return false;
+    }
+    // Both were made by the same code, perhaps by two versions of it.
+    one.as_raw()
+        .iter()
+        .zip(other.as_raw())
+        .all(|(a, b)| a.abs_diff(*b) <= 16)
+}
+
 /// Decodes a cover and renders a bounded thumbnail.
 ///
-/// PNG only, which is what RomM serves for `path_cover_small` - 29,473 of the
-/// 29,759 covers on the instance this was measured against, with the remainder
-/// carrying no extension and resolved by magic bytes. Another format is named in
-/// the refusal rather than silently skipped, so the reason is actionable instead of
-/// looking like a missing cover.
+/// PNG, JPEG and WebP by their first bytes: RomM calls its large covers `.png`
+/// whatever they are, and many are JPEG. Another format is named in the refusal
+/// rather than silently skipped, so the reason is actionable instead of looking
+/// like a missing cover. What is kept is always a PNG.
 fn render_thumbnail(bytes: &[u8]) -> Result<RenderedThumbnail, ArtworkRefusal> {
     use image::{ImageDecoder as _, ImageEncoder as _};
 
-    match detect_format(bytes) {
-        Some(ImageFormat::Png) => {}
+    let format = match detect_format(bytes) {
+        Some(ImageFormat::Png) => image::ImageFormat::Png,
+        Some(ImageFormat::Jpeg) => image::ImageFormat::Jpeg,
+        Some(ImageFormat::WebP) => image::ImageFormat::WebP,
         Some(other) => {
             return Err(ArtworkRefusal::NotAnImage {
                 detail: format!(
-                    "RomM sent a {} cover; this build reads PNG thumbnails only",
+                    "RomM sent a {} cover; this build reads PNG, JPEG and WebP covers only",
                     other.label()
                 ),
             });
@@ -1433,9 +1545,13 @@ fn render_thumbnail(bytes: &[u8]) -> Result<RenderedThumbnail, ArtworkRefusal> {
                     .to_string(),
             });
         }
-    }
+    };
 
-    let mut decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes))
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    // Only the header is read here; the limits follow before any pixel is.
+    reader.no_limits();
+    let mut decoder = reader
+        .into_decoder()
         .map_err(|_| ArtworkRefusal::DecodeFailed)?;
     // The allocation ceiling is what actually stops a decompression bomb: a few
     // hundred bytes of PNG can describe an image with billions of pixels.
@@ -1466,7 +1582,8 @@ fn render_thumbnail(bytes: &[u8]) -> Result<RenderedThumbnail, ArtworkRefusal> {
         .into_rgba8();
 
     let (target_width, target_height) = thumbnail_size(width, height);
-    if target_width == width && target_height == height {
+    let fits = target_width == width && target_height == height;
+    if fits && format == image::ImageFormat::Png {
         // Already inside the box, so there is nothing to scale - and re-encoding it
         // would only make it bigger. RomM's own small covers arrive at 162x216 in
         // about 55 KB; a naive RGBA8 re-encode of the same pixels came out at 76 KB,

@@ -1335,19 +1335,25 @@ fn preview_by_rule_streaming_inner(
     } else {
         crate::dat::reaudit::ReauditCatalogues::load_default().ok()
     };
-    let mut choices: HashMap<String, Option<(String, String)>> = HashMap::new();
-    let mut choice_now = |platform: &str| -> Option<(String, String)> {
+    let mut choices: HashMap<(String, bool), Option<(String, String)>> = HashMap::new();
+    let mut built = None;
+    let mut choice_now = |platform: &str, path: &std::path::Path| -> Option<(String, String)> {
         let present = present.as_ref()?;
         choices
-            .entry(platform.to_string())
+            .entry((
+                platform.to_string(),
+                crate::dat::reaudit::asks_package_lists(platform, path),
+            ))
             .or_insert_with(|| {
                 // The caller's list of installed catalogues is the one this
-                // would build again (validating and digesting each): reused.
-                if catalogues.is_empty() {
-                    crate::dat::reaudit::current_choice(present, platform)
+                // would build again (validating and digesting each): reused,
+                // or built once where the caller has none.
+                let configured: &HashMap<_, _> = if catalogues.is_empty() {
+                    built.get_or_insert_with(|| present.configured())
                 } else {
-                    crate::dat::reaudit::current_choice_in(present, catalogues, platform)
-                }
+                    catalogues
+                };
+                crate::dat::reaudit::current_choice_in(present, configured, platform, path)
             })
             .clone()
     };
@@ -1428,7 +1434,9 @@ fn preview_by_rule_streaming_inner(
                 let noted = checked
                     .as_ref()
                     .and_then(|checked| {
-                        checked.get_now(id, &game.path, &game.platform, &mut choice_now)
+                        checked.get_now(id, &game.path, &game.platform, &mut |platform| {
+                            choice_now(platform, &game.path)
+                        })
                     })
                     .filter(|note| note.settled);
                 match noted {

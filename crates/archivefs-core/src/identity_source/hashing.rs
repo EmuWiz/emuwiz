@@ -329,6 +329,13 @@ fn on_network_filesystem(path: &Path) -> bool {
     filesystem_type(path).is_some_and(is_network_type)
 }
 
+/// Whether `path` is on a network or FUSE filesystem by the type it reports.
+/// Unlike [`is_remote`] it asks nothing about proof of unchanged content.
+pub(crate) fn on_network_or_fuse(path: &Path) -> bool {
+    const FUSE: u32 = 0x6573_5546;
+    filesystem_type(path).is_some_and(|kind| is_network_type(kind) || kind == FUSE)
+}
+
 #[cfg(test)]
 thread_local! {
     /// Test-only: the filesystem type every path is on (no test can plug in a
@@ -655,6 +662,26 @@ pub fn hash_file_allowing(
     allowance: HashAllowance,
     on_progress: &dyn Fn(HashProgress),
 ) -> Result<LocalHashes, HashRefusal> {
+    read_hashes(path, trusted, cancel, allowance, on_progress, false)
+}
+
+/// [`hash_file`] for a game that is being started: where games of the same
+/// mounted archive are read one at a time, it waits a short while at most
+/// and then reads without its turn. What was read like that and agrees with
+/// the archive is returned, but never remembered.
+pub fn hash_file_to_play(path: &Path, trusted: &TrustedRoots) -> Result<LocalHashes, HashRefusal> {
+    let allowance = HashAllowance::automatic();
+    read_hashes(path, trusted, None, allowance, &|_| {}, true)
+}
+
+fn read_hashes(
+    path: &Path,
+    trusted: &TrustedRoots,
+    cancel: Option<&AtomicBool>,
+    allowance: HashAllowance,
+    on_progress: &dyn Fn(HashProgress),
+    to_play: bool,
+) -> Result<LocalHashes, HashRefusal> {
     note_interface_thread_read();
     use md5::Md5;
     use sha1::Sha1;
@@ -680,6 +707,9 @@ pub fn hash_file_allowing(
     // A game in an archive mount: what the archive itself says of it.
     let member = super::mounted_reads::member_at(path, cancel);
     let mut turn = match &member {
+        Some(_) if to_play => super::mounted_reads::turn_for_a_short_read(path)
+            .ok()
+            .flatten(),
         Some(member) => Some(member.wait_for_turn(cancel).ok_or(HashRefusal::Cancelled)?),
         None => None,
     };
@@ -761,6 +791,7 @@ pub fn hash_file_allowing(
         return Err(HashRefusal::ChangedWhileReading);
     }
 
+    let out_of_turn = member.is_some() && turn.is_none();
     drop(turn);
     let crc32 = crc.finish_hex();
     if member.is_some_and(|member| !member.agrees(&crc32)) {
@@ -779,7 +810,7 @@ pub fn hash_file_allowing(
         sha1: hex(&sha1.finalize()),
         bytes_hashed: total,
     };
-    if storage_is_weak(path) {
+    if !out_of_turn && storage_is_weak(path) {
         let mount = mount.filter(|mount| mount_instance(path) == Some(*mount));
         let mut reads = SESSION_READS.lock().unwrap_or_else(|e| e.into_inner());
         match mount {

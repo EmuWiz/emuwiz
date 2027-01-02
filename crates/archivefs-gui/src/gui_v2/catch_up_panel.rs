@@ -3,7 +3,12 @@
 
 use super::get_artwork::{Progress, catch_up_left};
 use archivefs_core::metadata_aggregation::Provider;
-use archivefs_core::metadata_engine::{catch_up::CatchUpSettings, now_unix, runner::engine_root};
+use archivefs_core::metadata_engine::{
+    catch_up::{CatchUpSettings, DAILY_TOTAL},
+    now_unix,
+    policy::{load_policy, save_policy},
+    runner::engine_root,
+};
 use eframe::egui;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,6 +41,8 @@ pub(super) struct State {
 struct Loaded {
     root: PathBuf,
     settings: CatchUpSettings,
+    /// Days before something not found is looked for again.
+    again_after: u32,
     left: (usize, u64),
     read: Instant,
 }
@@ -53,6 +60,7 @@ impl State {
             };
             self.loaded = Some(Loaded {
                 settings: CatchUpSettings::load(&root),
+                again_after: load_policy(&root).unwrap_or_default().not_found_days,
                 left: catch_up_left(&root),
                 read: Instant::now(),
                 root,
@@ -67,7 +75,9 @@ impl State {
         }
         ui.label(
             "When a game becomes verified, EmuWiz looks again at the pictures it held \
-             back for it. Your own pictures and details are never replaced.",
+             back for it. Verified games with no cover are looked up with the providers you \
+             allow, slowly and a few at a time. Your own pictures and details are never \
+             replaced.",
         );
         let before = loaded.settings.clone();
         ui.checkbox(&mut loaded.settings.enabled, "Do this automatically");
@@ -89,9 +99,31 @@ impl State {
             loaded.left,
             now_unix(),
         ));
+        let covers = super::artwork_fill::line();
+        if loaded.settings.may_run() && !covers.is_empty() {
+            ui.label(covers);
+        }
         ui.add_space(4.0);
         ui.strong("Most requests in a day");
         ui.label("Counts all of today's requests. Only the automatic work stops at the limit.");
+        ui.horizontal(|ui| {
+            let total = &mut loaded.settings.daily_total;
+            let mut limited = total.is_some();
+            if ui
+                .checkbox(&mut limited, "All providers together")
+                .changed()
+            {
+                *total = limited.then_some(DAILY_TOTAL);
+            }
+            match total {
+                Some(total) => {
+                    ui.add(egui::DragValue::new(total).range(0..=100_000));
+                }
+                None => {
+                    ui.label("no limit");
+                }
+            }
+        });
         for (provider, name) in PROVIDERS {
             ui.horizontal(|ui| {
                 let mut limited = loaded.settings.daily_limits.contains_key(&provider);
@@ -107,6 +139,27 @@ impl State {
                 }
             });
         }
+        ui.add_space(4.0);
+        let days = loaded.again_after;
+        ui.horizontal(|ui| {
+            ui.label("Look again for what was not found after");
+            ui.add(egui::DragValue::new(&mut loaded.again_after).range(1..=3650));
+            ui.label("days");
+        });
+        if loaded.again_after != days {
+            self.error = load_policy(&loaded.root)
+                .and_then(|mut policy| {
+                    policy.not_found_days = loaded.again_after;
+                    save_policy(&loaded.root, &policy)
+                })
+                .err();
+        }
+        ui.add_space(4.0);
+        ui.label(
+            "Automatic artwork asks the providers you allow. EmuWiz never buys \
+             requests, and extra TheGamesDB requests you may have bought are kept \
+             for your own use.",
+        );
         if loaded.settings != before {
             self.error = loaded.settings.save(&loaded.root).err();
             if resumed && self.error.is_none() {

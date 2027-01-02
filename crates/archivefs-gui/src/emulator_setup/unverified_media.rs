@@ -663,13 +663,14 @@ const STANDALONE_TRUSTS_CALLER_IDENTITY: &[&str] = &[
 
 /// A standalone route that re-derives the file's launch-only key from the
 /// file itself when Play is pressed (openMSX: `StandaloneLaunchRequest::OpenMsx`
-/// recomputes it with `platform_media_identity_fresh`), so it is warned like
-/// RetroArch instead of blocked.
+/// recomputes it with `platform_media_identity_fresh`, and so does MAME's
+/// `mame_software::Request::execute`), so it is warned like RetroArch instead
+/// of blocked.
 pub(crate) fn rechecks_key_at_play(candidate: &archivefs_core::launch::LaunchCandidate) -> bool {
     matches!(
         &candidate.target,
         archivefs_core::launch::LaunchTarget::Standalone {
-            adapter_id: "openmsx",
+            adapter_id: "openmsx" | "mame_software",
             ..
         }
     )

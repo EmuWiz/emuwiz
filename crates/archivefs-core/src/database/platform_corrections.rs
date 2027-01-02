@@ -48,7 +48,9 @@ use super::{
     Database, PlatformProvenanceClass, VERIFIED_DAT_PLATFORM_SOURCE, db_error, now_utc_string,
     persist_library_dat_identity_row,
 };
-use crate::dat::identity::{CatalogueSystems, catalogue_systems, identifies_system};
+use crate::dat::identity::{
+    CatalogueSystems, catalogue_systems, identifies_system, names_package_of_another_playstation,
+};
 use crate::dat::library_identity_summary::{
     DatAuditCompleteness, DatVerificationState, PersistedLibraryDatIdentity,
 };
@@ -316,6 +318,9 @@ impl Database {
             return Ok(None);
         }
         let identity = &item.identity;
+        if names_package_of_another_playstation(identity, Some(&current.platform)) {
+            return Ok(None);
+        }
         let DatVerificationState::VerifiedSingleMatch { algorithm } = &identity.verification_state
         else {
             return Ok(match &identity.verification_state {
@@ -504,6 +509,11 @@ fn other_strong_result(
                 "a saved result from another catalogue ({other}) cannot be read, so it cannot be ruled out"
             )));
         };
+        // A package's title from another PlayStation's list says nothing of
+        // its system.
+        if names_package_of_another_playstation(&saved, Some(recorded)) {
+            continue;
+        }
         if !identifies_system(&saved)
             && !crate::dat::identity::confirms_x68000_by_dim_contents(&saved, Some(recorded))
         {

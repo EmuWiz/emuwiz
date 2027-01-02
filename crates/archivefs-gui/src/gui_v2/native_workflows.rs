@@ -302,7 +302,7 @@ fn show_wait_for_archive(context: &egui::Context) {
         .resizable(false)
         .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -70.0))
         .show(context, |ui| {
-            ui.label("Another game in the same archive is being read. Your game starts as soon as that pauses, in 15 seconds at most.");
+            ui.label("Another game in the same archive is being read. EmuWiz reads them one after the other, so that each is read reliably, and waits 15 seconds at most.");
             if ui.button("Don't wait").clicked() {
                 wait_no_longer();
             }
@@ -2755,6 +2755,9 @@ impl NativeWorkflows {
                         .pending
                         .as_ref()
                         .is_some_and(|(at, _)| at.elapsed() > PATIENCE)
+                        // Another game of the archive is being read: that
+                        // wait has its own end, and a box that says so.
+                        && archivefs_core::source_availability::waiting_for_a_turn().is_none()
                     {
                         entry.pending = None;
                         entry.at = std::time::Instant::now();
@@ -2793,6 +2796,21 @@ impl NativeWorkflows {
         }
     }
 
+    /// The storage does not answer, so nobody can tell: Play is told so.
+    fn cheats_not_checked(&mut self, content: &Path, writes: u64, for_play: bool) {
+        if for_play {
+            self.installed = Some(InstalledEntry {
+                content: content.to_path_buf(),
+                route: None,
+                at: std::time::Instant::now(),
+                writes,
+                state: Some(storage_did_not_answer()),
+                took: std::time::Duration::ZERO,
+                pending: None,
+            });
+        }
+    }
+
     fn spawn_installed(
         &mut self,
         context: &egui::Context,
@@ -2808,27 +2826,30 @@ impl NativeWorkflows {
         // Counted against the storage's reader budget. None is free while the
         // storage does not answer: the page asks again at a later look, and
         // Play (which waits for this) is told so.
-        let Some(permit) = crate::storage_gate::permit(content) else {
-            if input.is_none() {
-                self.installed = Some(InstalledEntry {
-                    content: content.to_path_buf(),
-                    route: None,
-                    at: std::time::Instant::now(),
-                    writes,
-                    state: Some(storage_did_not_answer()),
-                    took: std::time::Duration::ZERO,
-                    pending: None,
-                });
+        let permit = match crate::storage_gate::permit_for(content, 0) {
+            Ok(permit) => Some(permit),
+            // Play waits for the answer: the worker waits for its turn in the
+            // archive, and for storage that is only being asked.
+            Err(archivefs_core::source_availability::Refused::Checking) if input.is_none() => None,
+            Err(_) => {
+                self.cheats_not_checked(content, writes, input.is_none());
+                return;
             }
-            return;
         };
+        let watch = crate::storage_gate::watch();
         let (sender, receiver) = mpsc::channel();
         let game = content.to_path_buf();
         let repaint = context.clone();
         let route = route_of(input);
         let input = input.cloned();
         std::thread::spawn(move || {
-            let _permit = permit;
+            let Some(_permit) =
+                permit.or_else(|| crate::storage_gate::permit_to_play(watch, &game).ok())
+            else {
+                let _ = sender.send(storage_did_not_answer());
+                repaint.request_repaint();
+                return;
+            };
             if tie {
                 // The person said these cheats are for this game: tie them to
                 // the contents as they are now. A refusal shows in the state.
@@ -6981,6 +7002,7 @@ impl NativeWorkflows {
             self.app.launch_amiga_whdload.start_phase(),
         ]
         .contains(&StartPhase::Starting)
+            || self.play_asked.is_some()
     }
 
     pub(super) fn launch_active(&self) -> bool {

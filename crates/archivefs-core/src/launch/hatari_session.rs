@@ -286,7 +286,18 @@ fn session_arguments(
     Ok(args)
 }
 
+/// The disk's save folder is named by these bytes.
 fn read_source(path: &Path) -> Result<Vec<u8>, String> {
+    crate::identity_source::mounted_reads::read_as_archived(path, |crc| {
+        let bytes = read_source_once(path)?;
+        if let Some(crc) = crc {
+            crc.update(&bytes);
+        }
+        Ok(bytes)
+    })
+}
+
+fn read_source_once(path: &Path) -> Result<Vec<u8>, String> {
     // A disk reached through a library link (the file itself, or a linked
     // folder above it) is opened through the shared link gate; any other
     // path is opened without following a link, as before.

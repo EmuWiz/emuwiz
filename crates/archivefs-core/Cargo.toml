@@ -135,8 +135,9 @@ sevenz-rust2 = { version = "0.21.4", default-features = false }
 # parser sees it (`dat::archive::sevenz_preflight`). Decoders only: no
 # encoder, xz or lzip.
 lzma-rust2 = { version = "=0.18.1", default-features = false, features = ["std"] }
-# Each block is compared with the checksum the CHD keeps for it: a wrong read
-# (an archive mount, a failing disk) is an error, never another disc.
+# Each compressed block is compared with the checksum the CHD keeps for it: a
+# wrong read of one (an archive mount, a failing disk) is an error, never
+# another disc. An uncompressed CHD v5 keeps none to compare with.
 chd = { version = "0.3.4", features = ["verify_block_crc"] }
 # Backs two independent features - see `[features]` below and each
 # feature's own module doc comment (`crate::dreamcast_cdi`,

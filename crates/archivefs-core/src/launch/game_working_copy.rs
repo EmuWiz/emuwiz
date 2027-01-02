@@ -967,7 +967,15 @@ fn disk_list(
     Ok(path)
 }
 
+/// The game's kept folder and its saves are found again by this.
 pub(crate) fn digest_of(path: &Path) -> Result<String, String> {
+    crate::identity_source::mounted_reads::read_as_archived(path, |crc| digest_once(path, crc))
+}
+
+fn digest_once(
+    path: &Path,
+    mut crc: Option<&mut crate::identity_source::hashing::Crc32>,
+) -> Result<String, String> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -978,7 +986,12 @@ pub(crate) fn digest_of(path: &Path) -> Result<String, String> {
     loop {
         match file.read(&mut buffer) {
             Ok(0) => return Ok(hex(&hash.finalize())),
-            Ok(read) => hash.update(&buffer[..read]),
+            Ok(read) => {
+                hash.update(&buffer[..read]);
+                if let Some(crc) = crc.as_deref_mut() {
+                    crc.update(&buffer[..read]);
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(format!("cannot read the game: {e}")),
         }

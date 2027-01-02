@@ -48,7 +48,12 @@ const PAGE_FIRST: Duration = Duration::from_millis(1500);
 
 /// How long a short read waits for its turn. A long read gives way between two
 /// blocks, so only a mount that has stopped answering takes this long.
-const SHORT_READ_WAITS: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
+const SHORT_READ_WAITS: Duration =
+    Duration::from_secs(if cfg!(any(test, feature = "test-support")) {
+        1
+    } else {
+        15
+    });
 /// How long a wait in vain counts for the next short reads of the archive.
 const WAITED_LASTS: Duration = Duration::from_secs(30);
 /// For each file a page asked for: the archive it is read from one at a time,
@@ -57,7 +62,7 @@ static LOOKED_UP: Mutex<Option<LookedUp>> = Mutex::new(None);
 const LOOKED_UP_LASTS: Duration = Duration::from_secs(600);
 const LOOKED_UP_AT_MOST: usize = 4096;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     pub(crate) static PRETENDED: std::cell::RefCell<Option<Arc<ArchiveMounts>>> =
         const { std::cell::RefCell::new(None) };
@@ -139,7 +144,7 @@ fn holds_uncompressed(archive: &Path) -> bool {
 }
 
 fn mounts_now() -> Arc<ArchiveMounts> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(mounts) = PRETENDED.with_borrow(Clone::clone) {
         return mounts;
     }
@@ -166,9 +171,9 @@ pub(crate) struct Member {
 /// `path` as its archive knows it; `None` when it is not in an archive mount
 /// or it cannot be told which one archive it is from.
 pub(crate) fn member_at(path: &Path, cancel: Option<&AtomicBool>) -> Option<Member> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let pretended = PRETENDED.with_borrow(Option::is_some);
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     let pretended = false;
     if !pretended && super::hashing::filesystem_type(path) != Some(FUSE) {
         return None;
@@ -284,6 +289,35 @@ pub(crate) const NOT_NOW: &str = "Another game in the same mounted archive was b
 /// is not found says nothing.
 pub(crate) fn turn_for_a_short_read(path: &Path) -> Result<Option<Turn>, NotNow> {
     short_read_within(path, SHORT_READ_WAITS)
+}
+
+pub(crate) const NOT_AS_ARCHIVED: &str = "the mounted archive did not return this game as the archive on disk has it, so it was not started and nothing was copied or changed. Try again in a moment; if it stays so, mount the archive again.";
+
+/// Reads `path` whole with `read` for something that is found again by its
+/// contents (a private copy and the saves beside it): wrong bytes would name
+/// another copy. `read` adds what it got to the CRC-32 it is given; there is
+/// one only where the archive keeps something to compare with. Read once more
+/// when it differs, then refused.
+pub(crate) fn read_as_archived<T>(
+    path: &Path,
+    mut read: impl FnMut(Option<&mut super::hashing::Crc32>) -> Result<T, String>,
+) -> Result<T, String> {
+    let Some(member) = member_at(path, None) else {
+        return read(None);
+    };
+    for _ in 0..2 {
+        // Read without its turn after a wait in vain: compared all the same.
+        let _turn = turn_for_a_short_read(path);
+        if member.crc32.is_none() {
+            return read(None);
+        }
+        let mut crc = super::hashing::Crc32::new();
+        let found = read(Some(&mut crc))?;
+        if member.agrees(&crc.finish_hex()) {
+            return Ok(found);
+        }
+    }
+    Err(NOT_AS_ARCHIVED.into())
 }
 
 /// Since when each short read waits for its turn, and how often a person said
@@ -488,7 +522,7 @@ impl Member {
 }
 
 /// Test-only: folder `point` stands for a mount that shows archive `zip`.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn pretend(point: &Path, zip: &Path) {
     let mounts = ArchiveMounts::parse_with(
         &format!(
@@ -506,7 +540,7 @@ pub(crate) fn pretend(point: &Path, zip: &Path) {
     PRETENDED.set(Some(Arc::new(mounts)));
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn stored_zip(path: &Path, files: &[(&str, &[u8])]) {
     use std::io::Write as _;
     let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
@@ -517,6 +551,31 @@ pub(crate) fn stored_zip(path: &Path, files: &[(&str, &[u8])]) {
         zip.write_all(bytes).unwrap();
     }
     zip.finish().unwrap();
+}
+
+/// Test-only: a mounted ZIP of which another game is being read.
+#[cfg(any(test, feature = "test-support"))]
+pub mod for_tests {
+    use super::*;
+
+    /// The other game is read until this is dropped.
+    pub struct Reading(#[allow(dead_code)] Turn);
+
+    /// From now on folder `point` stands, on this thread, for the mount of a
+    /// new archive `zip` with `files` stored uncompressed, and `name`, one of
+    /// them, is being read.
+    pub fn another_game_is_read(
+        point: &Path,
+        zip: &Path,
+        files: &[(&str, &[u8])],
+        name: &str,
+    ) -> Reading {
+        stored_zip(zip, files);
+        pretend(point, zip);
+        let member = member_at(&point.join(name), None).expect("in the mount");
+        assert!(member.one_at_a_time);
+        Reading(member.wait_for_turn(None).expect("nobody else reads it"))
+    }
 }
 
 #[cfg(test)]
@@ -688,6 +747,106 @@ mod tests {
             assert!(matches!(turn_now(&b), Now::Busy), "it reads on");
             drop(long);
         });
+    }
+
+    /// Play waits a short while, goes before a check of other games, and what
+    /// it read without its turn is not remembered.
+    #[test]
+    fn play_goes_first_and_never_waits_for_a_whole_check() {
+        use crate::identity_source::hashing::{hash_file_to_play, session_read};
+        let dir = tempfile::tempdir().unwrap();
+        let (point, zip) = (dir.path().join("view"), dir.path().join("games.zip"));
+        std::fs::create_dir(&point).unwrap();
+        std::fs::write(point.join("B.iso"), b"the game").unwrap();
+        stored_zip(&zip, &[("A.iso", &[7; 9000]), ("B.iso", b"the game")]);
+        pretend(&point, &zip);
+        let member = |name: &str| member_at(&point.join(name), None).expect("in the mount");
+        let play = || hash_file_to_play(&point.join("B.iso"), &TrustedRoots::none());
+
+        let read = member("A.iso").wait_for_turn(None).unwrap();
+        let started = Instant::now();
+        assert!(play().is_ok(), "read without its turn");
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert!(session_read(&point.join("B.iso")).is_none());
+        // Wrong bytes are not taken for the game, with a turn or without.
+        std::fs::write(point.join("B.iso"), b"the gone").unwrap();
+        assert!(play().unwrap_err().detail().contains("not reliable"));
+    }
+
+    /// Between two games of a long check the short read that waits comes first.
+    #[test]
+    fn a_short_read_goes_before_the_next_game_of_a_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let (point, zip) = (dir.path().join("view"), dir.path().join("games.zip"));
+        stored_zip(&zip, &[("A.iso", &[7; 9000]), ("B.iso", b"b")]);
+        pretend(&point, &zip);
+        let (a, b) = (point.join("A.iso"), point.join("B.iso"));
+        let next = member_at(&a, None).unwrap();
+        let read = next.wait_for_turn(None).unwrap();
+        let mounts = PRETENDED.with_borrow(Clone::clone);
+        let order = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                PRETENDED.set(mounts);
+                // Again when another test ended all waits.
+                let turn = loop {
+                    if let Ok(turn) = short_read_within(&b, Duration::from_secs(60)) {
+                        break turn;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                order.lock().unwrap().push("play");
+                std::thread::sleep(Duration::from_millis(200));
+                drop(turn);
+            });
+            while !page_waits_for(&zip) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            scope.spawn(|| {
+                let turn = next.wait_for_turn(None);
+                order.lock().unwrap().push("check");
+                drop(turn);
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            drop(read);
+        });
+        assert_eq!(*order.lock().unwrap(), ["play", "check"]);
+    }
+
+    /// What a private copy is named by is read again when it differs from the
+    /// archive, and refused when it still does.
+    #[test]
+    fn a_game_is_kept_only_as_its_archive_has_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (point, zip) = (dir.path().join("view"), dir.path().join("games.zip"));
+        stored_zip(&zip, &[("A.hdf", b"the right bytes")]);
+        pretend(&point, &zip);
+        let times = std::cell::Cell::new(0);
+        let read = |answers: [&'static [u8]; 2], path: &Path| {
+            times.set(0);
+            read_as_archived(path, |crc| {
+                let bytes = answers[times.replace(times.get() + 1)];
+                if let Some(crc) = crc {
+                    crc.update(bytes);
+                }
+                Ok(bytes)
+            })
+        };
+        let (right, wrong): (&[u8], &[u8]) = (b"the right bytes", b"the wrong bytes");
+        let game = point.join("A.hdf");
+        assert_eq!(read([right, wrong], &game), Ok(right));
+        assert_eq!(times.get(), 1);
+        assert_eq!(read([wrong, right], &game), Ok(right));
+        assert_eq!(
+            read([wrong, wrong], &game),
+            Err(NOT_AS_ARCHIVED.to_string())
+        );
+        assert_eq!(times.get(), 2);
+        // Nothing to compare with: read once, as ever.
+        assert_eq!(
+            read([wrong, right], &dir.path().join("loose.hdf")),
+            Ok(wrong)
+        );
     }
 
     /// A TAR keeps no checksums, and listing it would read all of it.

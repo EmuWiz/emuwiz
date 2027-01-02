@@ -211,7 +211,11 @@ pub fn apply(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
         running,
         &archivefs_core::retroarch_playlist_relink::retroarch_is_running,
         stamp,
-        args.logs.as_deref(),
+        // Only the lists that keep their play-time logs in the folder named.
+        &|list| {
+            archivefs_core::playlist_repair::logs::beside(list)
+                .filter(|logs| args.logs.as_ref() == Some(logs))
+        },
     )?;
     let mut out = format!(
         "Playlist repair {}: {} lists rewritten, {} entries re-pointed; a copy of each list is kept beside it.\n",
@@ -219,6 +223,9 @@ pub fn apply(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
         done.written.len(),
         done.entries
     );
+    if let Some(why) = &done.stopped {
+        let _ = writeln!(out, "Stopped before it was done: {why}");
+    }
     for (list, why) in &done.skipped {
         let _ = writeln!(out, "Left as it is: {}: {why}", list.display());
     }

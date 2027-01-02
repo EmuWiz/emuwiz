@@ -84,16 +84,26 @@ impl LocalThumbnails {
     /// discovery finds for this user, indexed. Read-only; when discovery
     /// fails there are simply no local thumbnails.
     pub fn discover() -> Self {
+        Self::discover_where(|_| true).0
+    }
+
+    /// [`Self::discover`] with only the folders `take` accepts. The flag says
+    /// whether one was left out.
+    pub fn discover_where(take: impl Fn(&Path) -> bool) -> (Self, bool) {
         use crate::emulator_environment::HostReadOnlyFilesystem;
         use crate::emulator_environment::retroarch::{
             DiscoveryEnvironment, discover_retroarch_environment,
         };
         let environment = DiscoveryEnvironment::from_process_environment();
         match discover_retroarch_environment(&HostReadOnlyFilesystem, &environment) {
-            Ok(report) => Self::index(&thumbnail_roots(&report)),
+            Ok(report) => {
+                let all = thumbnail_roots(&report);
+                let taken: Vec<PathBuf> = all.iter().filter(|root| take(root)).cloned().collect();
+                (Self::index(&taken), taken.len() < all.len())
+            }
             Err(error) => {
                 log::debug!("local thumbnails: no thumbnail folders found: {error}");
-                Self::default()
+                (Self::default(), false)
             }
         }
     }
@@ -102,7 +112,7 @@ impl LocalThumbnails {
     /// already on this computer. Only a verified catalogue name counts.
     pub fn known_for(&self, evidence: &GameEvidence) -> KnownFacts {
         let (Some(platform), Some(verified)) =
-            (evidence.platform.as_deref(), evidence.verified.as_ref())
+            (evidence.lookup_platform(), evidence.verified.as_ref())
         else {
             return KnownFacts::default();
         };

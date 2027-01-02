@@ -427,3 +427,39 @@ fn returning_to_game_retains_process_feedback_without_a_reviewed_request() {
     );
     assert!(!rendered.contains("synthetic"), "{rendered}");
 }
+
+/// Another game of the same mounted ZIP is read all the while: Play waits a
+/// short while at most, then checks the disc as before, and the game starts.
+#[test]
+fn play_starts_a_disc_while_another_game_of_its_mounted_zip_is_read() {
+    use archivefs_core::identity_source::mounted_reads_for_tests::another_game_is_read;
+    let mut f = fixture();
+    let dat = f.root.path().join("registered.dat");
+    super::super::native_cd_identity::tests::dat(&dat, &f.path, "Fujitsu - FM Towns");
+    let verify = |path: &Path| {
+        super::super::native_cd_identity::verify_from_paths(path, std::slice::from_ref(&dat))
+    };
+    f.identity = verify(&f.path).unwrap();
+    let request = request(&f);
+    let disc = std::fs::read(&f.path).unwrap();
+    let name = f.path.file_name().unwrap().to_str().unwrap();
+    let archive = tempfile::tempdir().unwrap();
+    let reading = another_game_is_read(
+        f.path.parent().unwrap(),
+        &archive.path().join("games.zip"),
+        &[("another.iso", &[7; 9000]), (name, &disc)],
+        "another.iso",
+    );
+    let started = Instant::now();
+    let mut process = request.clone().execute_with_verifier(verify).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(20));
+    while process.poll().is_none() {
+        assert!(started.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Bytes of another place in the archive never start anything.
+    std::fs::write(&f.path, vec![1; disc.len()]).unwrap();
+    let refused = request.execute_with_verifier(verify).err().unwrap();
+    assert!(refused.contains("not reliable"), "{refused}");
+    drop(reading);
+}

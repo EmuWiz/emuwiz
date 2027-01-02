@@ -84,6 +84,7 @@ impl ArchiveFsApp {
                                 platform_hint.as_deref(),
                             )
                         },
+                        |report| !report.game_identity_report.read_out_of_turn(),
                     )
                     .map(|report| (*report).clone())
                     .map_err(|error| {

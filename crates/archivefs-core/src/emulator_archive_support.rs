@@ -65,7 +65,7 @@ use ArchiveReads::{Member, No, Unverified, WholeSet};
 /// [`retroarch_reads_archive`].
 pub const ARCHIVE_SUPPORT: &[ArchiveSupport] = &[
     row("mame", &["zip", "7z"], WholeSet, Native),
-    row("mame_software", &["zip", "7z"], Member, RetroArchOnly),
+    row("mame_software", &["zip"], Member, Native),
     row("mesen", &["zip", "7z"], Member, Staged),
     row("stella", &["zip"], Member, Native),
     row("hatari", &["zip"], Member, RetroArchOnly),

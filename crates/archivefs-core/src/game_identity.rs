@@ -770,7 +770,7 @@ impl GameIdentityReport {
     /// The file was read while another of its mounted archive was being read:
     /// what was found can be compared with what is known, never saved, and
     /// what was not found says nothing.
-    pub(crate) fn read_out_of_turn(&self) -> bool {
+    pub fn read_out_of_turn(&self) -> bool {
         self.warnings
             .iter()
             .any(|warning| warning == crate::identity_source::mounted_reads::NOT_NOW)
