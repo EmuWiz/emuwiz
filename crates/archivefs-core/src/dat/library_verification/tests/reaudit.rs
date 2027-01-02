@@ -524,22 +524,138 @@ fn a_catalogue_replaced_during_a_run_never_lends_its_old_identity() {
     assert!(f.statuses().values().all(|s| *s == Status::Current));
 }
 
+/// What counts as verified, by the library's evidence and by the counts.
+fn verified_now(f: &Fixture) -> usize {
+    let states = f.evidence().states;
+    let verified = |state: &&LibraryDatState| **state == LibraryDatState::Verified;
+    states.values().filter(verified).count()
+}
+
+/// A list that got new contents takes no game out of the verified ones: each
+/// stands by the older revision, and is planned, until its check is saved.
 #[test]
-fn a_catalogue_changed_after_the_save_makes_the_evidence_stale() {
+fn a_changed_catalogue_keeps_its_verified_games_until_their_new_check_is_saved() {
+    let f = Fixture::legacy_library(3);
+    f.reaudit(10);
+    // The third game is not in the new revision.
+    f.write_games_dat(2, "v2");
+    let older = |f: &Fixture| {
+        let statuses = f.statuses();
+        statuses
+            .values()
+            .filter(|s| **s == Status::OlderRevision)
+            .count()
+    };
+    assert_eq!((older(&f), verified_now(&f)), (3, 3));
+    let plan = f.plan();
+    assert_eq!(plan.by_status().get(&Status::OlderRevision), Some(&3));
+    assert_eq!(plan.current, 0);
+
+    // A stopped check has no answer.
+    let stopped = f
+        .reaudit_with(&plan, 10, &AtomicBool::new(true), &|_| {})
+        .unwrap();
+    assert_eq!((stopped.saved, older(&f), verified_now(&f)), (0, 3, 3));
+    // Nor has one whose save fails.
+    let sql = |text: &str| {
+        rusqlite::Connection::open(&f.db)
+            .unwrap()
+            .execute_batch(text)
+            .unwrap();
+    };
+    sql(
+        "CREATE TRIGGER no_save BEFORE UPDATE ON library_dat_identities \
+         BEGIN SELECT RAISE(ABORT, 'no space'); END;",
+    );
+    let failed = f.reaudit_with(&f.plan(), 10, &AtomicBool::new(false), &|_| {});
+    assert!(failed.is_err() || failed.unwrap().saved == 0);
+    assert_eq!((older(&f), verified_now(&f)), (3, 3));
+    sql("DROP TRIGGER no_save;");
+
+    let report = f.reaudit(10);
+    assert_eq!((report.verified, report.no_match), (2, 1));
+    assert!(f.statuses().values().all(|s| *s == Status::Current));
+    let states = f.evidence().states;
+    assert_eq!(states.get(&3), Some(&LibraryDatState::NoMatch));
+    assert_eq!(verified_now(&f), 2);
+}
+
+/// A game's own change, and a list the person took off, end the result as
+/// before.
+#[test]
+fn an_older_revision_says_nothing_about_a_changed_file_or_a_removed_list() {
     let f = Fixture::legacy_library(2);
     f.reaudit(10);
     f.write_games_dat(2, "v2");
-    assert!(
-        f.statuses()
-            .values()
-            .all(|s| *s == Status::CatalogueChanged)
-    );
-    assert!(f.evidence().states.is_empty());
-    let plan = f.plan();
-    assert_eq!(plan.by_status().get(&Status::CatalogueChanged), Some(&2));
-    let report = f.reaudit(10);
-    assert_eq!(report.verified, 2);
+    std::fs::write(f.root.join("g0000.tap"), b"rewritten after the check!!").unwrap();
+    assert_eq!(f.statuses()[&1], Status::FileChanged);
+    assert_eq!(verified_now(&f), 1);
+    let without = Database::open_read_only(&f.db)
+        .unwrap()
+        .current_library_dat_evidence(&Default::default())
+        .unwrap();
+    assert!(without.states.is_empty());
+}
+
+/// An import let a list go that no list in use replaces: its results stand,
+/// under an id of their own, until a check finds the game in none of the lists.
+#[test]
+fn results_of_a_list_an_import_let_go_stand_until_the_next_answer() {
+    use crate::dat::reaudit::carry_over_then_mark;
+    let f = Fixture::legacy_library(2);
+    f.reaudit(10);
+    let none = std::collections::HashMap::new();
+    let lists = std::collections::HashMap::new();
+    let gone = ["synthetic".to_string()];
+    for _ in 0..2 {
+        carry_over_then_mark(&f.db, &lists, &none, &[], &gone, &Default::default()).unwrap();
+    }
+    let verified = || {
+        Database::open_read_only(&f.db)
+            .unwrap()
+            .current_library_dat_evidence(&lists)
+            .unwrap()
+            .exact
+            .len()
+    };
+    assert_eq!(verified(), 2);
+    rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .execute(
+            "INSERT INTO dat_catalogue_set_no_matches \
+             VALUES (1, X'00', 'ZX Spectrum', 's', 1, '9999-01-01T00:00:00Z', X'7B7D')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(verified(), 1, "the first game has its new answer");
+
+    // The list is back: its results are its own again.
+    carry_over_then_mark(
+        &f.db,
+        &f.configured(),
+        &none,
+        &gone,
+        &[],
+        &Default::default(),
+    )
+    .unwrap();
     assert!(f.statuses().values().all(|s| *s == Status::Current));
+}
+
+/// Undo of an import puts an earlier list back: what only the newer one had is
+/// not verified by it any more.
+#[test]
+fn a_list_taken_back_leaves_no_game_verified_by_what_it_was_meanwhile() {
+    use crate::dat::reaudit::carry_over_then_mark;
+    let f = Fixture::legacy_library(3);
+    f.reaudit(10);
+    f.write_games_dat(2, "v0");
+    let changed = ["synthetic".to_string()];
+    let back = std::collections::BTreeSet::from(changed.clone());
+    let none = std::collections::HashMap::new();
+    carry_over_then_mark(&f.db, &f.configured(), &none, &changed, &[], &back).unwrap();
+    assert_eq!(verified_now(&f), 2);
+    assert_eq!(f.statuses()[&3], Status::CatalogueChanged);
 }
 
 #[test]

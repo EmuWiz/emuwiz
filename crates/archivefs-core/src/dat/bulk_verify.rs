@@ -554,6 +554,10 @@ fn outdated_reason(rows: &[crate::database::SavedDatEvidenceRow]) -> Option<Stri
         S::CatalogueChanged => {
             Some("the catalogue has changed since the game was checked".to_string())
         }
+        S::OlderRevision | S::OlderRevisionUnconfirmed => Some(
+            "it is verified by an earlier revision of its catalogue, and is checked again with the one in use now"
+                .to_string(),
+        ),
         S::Current | S::FileUnavailable | S::CatalogueUnavailable | S::DoesNotApply => None,
     })
 }

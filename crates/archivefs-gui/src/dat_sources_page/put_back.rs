@@ -223,7 +223,10 @@ impl DatSourcesPageState {
         }
         self.action_error = None;
         self.put_back.clear();
-        if self.save_registry(saved, unchanged) {
+        self.taking_back = true;
+        let put_back = self.save_registry(saved, unchanged);
+        self.taking_back = false;
+        if put_back {
             for item in &items {
                 self.validations.remove(&item.before.id);
                 self.diagnostic_groups.remove(&item.before.id);

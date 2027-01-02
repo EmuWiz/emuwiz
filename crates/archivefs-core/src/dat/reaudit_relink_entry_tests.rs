@@ -463,15 +463,31 @@ fn only_what_cannot_be_carried_over_is_marked_and_nothing_is_moved_twice() {
     };
     let mut kept = None;
     for _ in 0..2 {
-        carry_over_then_mark(&run.db, &lists, &HashMap::new(), &changed).unwrap();
+        carry_over_then_mark(
+            &run.db,
+            &lists,
+            &HashMap::new(),
+            &changed,
+            &[],
+            &BTreeSet::new(),
+        )
+        .unwrap();
         assert_eq!(
             list_digest_of(&run.db, run.ids[0]),
             (sha256.clone(), false),
             "Alpha stays verified"
         );
-        for waits in [1, 2] {
-            assert!(list_digest_of(&run.db, run.ids[waits]).1);
-        }
+        assert_eq!(
+            list_digest_of(&run.db, run.ids[1]),
+            ("9".repeat(64), false),
+            "Beta stands by the older revision"
+        );
+        assert_eq!(
+            source_of(&run.db, run.ids[1]),
+            "tosec-pack-new",
+            "and its next answer is saved in its place"
+        );
+        assert!(list_digest_of(&run.db, run.ids[2]).1);
         assert_eq!(*kept.get_or_insert_with(history), history());
     }
 }
@@ -512,10 +528,26 @@ fn a_moved_list_keeps_its_results_and_they_name_the_new_place() {
     };
     assert_ne!(row().0, path.to_string_lossy());
     let changed = ["tosec-pack-new".to_string()];
-    carry_over_then_mark(&run.db, &lists, &HashMap::new(), &changed).unwrap();
+    carry_over_then_mark(
+        &run.db,
+        &lists,
+        &HashMap::new(),
+        &changed,
+        &[],
+        &BTreeSet::new(),
+    )
+    .unwrap();
     let once = row();
     assert_eq!((once.0.as_str(), once.1), (&*path.to_string_lossy(), false));
-    carry_over_then_mark(&run.db, &lists, &HashMap::new(), &changed).unwrap();
+    carry_over_then_mark(
+        &run.db,
+        &lists,
+        &HashMap::new(),
+        &changed,
+        &[],
+        &BTreeSet::new(),
+    )
+    .unwrap();
     assert_eq!(row(), once);
 }
 
@@ -558,4 +590,231 @@ fn results_are_moved_in_portions_and_none_is_left() {
         }])
         .unwrap();
     assert_eq!(report.relinked, many as usize);
+}
+
+/// Changes the saved facts of one game.
+fn set(run: &Run, game: usize, path: &str, value: &str) {
+    rusqlite::Connection::open(&run.db)
+        .unwrap()
+        .execute(
+            "UPDATE library_dat_identities SET facts_json = \
+             CAST(json_set(CAST(facts_json AS TEXT), ?2, json(?3)) AS BLOB) WHERE archive_id = ?1",
+            rusqlite::params![run.ids[game], path, value],
+        )
+        .unwrap();
+}
+
+fn listed(run: &Run, id: &str, display: &str, text: &str) -> (String, ConfiguredCatalogue) {
+    let path = run._root.path().join(format!("{id}-list.dat"));
+    fs::write(&path, text).unwrap();
+    let list = ConfiguredCatalogue {
+        reference: CatalogueRef::local(id),
+        source_id: id.into(),
+        display_name: display.into(),
+        path,
+        kind: DatSourceKind::File,
+        sha256: Some(crate::save_continuity::sha256_hex(text.as_bytes())),
+        revision: None,
+        needs_system: false,
+        older_part: false,
+        naming: Default::default(),
+    };
+    (id.to_string(), list)
+}
+
+fn title_of(run: &Run, game: usize) -> String {
+    rusqlite::Connection::open(&run.db)
+        .unwrap()
+        .query_row(
+            "SELECT json_extract(CAST(facts_json AS TEXT), '$.matched_entries[0].game_name') \
+             FROM library_dat_identities WHERE archive_id = ?1",
+            [run.ids[game]],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
+/// The size saved with a zipped game is the ZIP's. A full checksum needs none;
+/// a CRC32 proves nothing without it.
+#[test]
+fn a_zipped_game_is_carried_over_by_its_full_checksum() {
+    let run = run_installed_as(dat(BETA_NOW).replace(NAME, "Another"), "other");
+    for game in [0, 1] {
+        set(&run, game, "$.audited_hashes.size_bytes", "9999");
+    }
+    set(&run, 1, "$.hash_evidence.matched_algorithm", "\"CRC32\"");
+    set(&run, 1, "$.hash_evidence.matched_value", "\"0000000b\"");
+    let lists = [listed(&run, "new", NAME, &dat(BETA_THEN))].into();
+    relink_saved_results(&run.db, &lists, &HashMap::new()).unwrap();
+    assert_eq!(source_of(&run.db, run.ids[0]), "new");
+    assert_eq!(source_of(&run.db, run.ids[1]), "tosec-pack-old");
+}
+
+/// The dated and the numbered form of one list name every game differently. A
+/// result stays with its own form, whatever their ids are now.
+#[test]
+fn a_result_stays_with_the_numbered_or_the_dated_form_of_its_list() {
+    let run = run_installed_as(dat(BETA_NOW).replace(NAME, "Another"), "other");
+    let numbered = dat(BETA_THEN)
+        .replace("2026-12-29", "#4100")
+        .replace("\"Alpha", "\"0001 - Alpha")
+        .replace("\"Beta", "\"0002 - Beta");
+    set(&run, 0, "$.source.source_revision", "\"2026-12-01\"");
+    set(&run, 1, "$.source.source_revision", "\"#4000\"");
+    set(&run, 1, "$.matched_entries[0].game_name", "\"0002 - Beta\"");
+    set(
+        &run,
+        1,
+        "$.matched_entries[0].rom_name",
+        "\"0002 - Beta.tap\"",
+    );
+    let lists = [
+        listed(&run, "a", NAME, &numbered),
+        listed(&run, "b", NAME, &dat(BETA_THEN)),
+    ]
+    .into();
+    relink_saved_results(&run.db, &lists, &HashMap::new()).unwrap();
+    assert_eq!(source_of(&run.db, run.ids[0]), "b");
+    assert_eq!(title_of(&run, 0), "Alpha", "no number it did not have");
+    assert_eq!(source_of(&run.db, run.ids[1]), "a");
+    assert_eq!(title_of(&run, 1), "0002 - Beta");
+}
+
+/// The same dump under a corrected name stays verified and has the new name.
+#[test]
+fn a_corrected_name_for_the_same_dump_keeps_the_result() {
+    let run = run_installed_as(dat(BETA_NOW).replace(NAME, "Another"), "other");
+    let corrected = dat(BETA_THEN).replace("\"Alpha", "\"Alpha One");
+    let lists = [listed(&run, "new", NAME, &corrected)].into();
+    relink_saved_results(&run.db, &lists, &HashMap::new()).unwrap();
+    assert_eq!(source_of(&run.db, run.ids[0]), "new");
+    assert_eq!(title_of(&run, 0), "Alpha One");
+}
+
+/// A disc is carried over only when every track is what it was: by the tracks
+/// saved with a loose disc, otherwise by its earlier list.
+#[test]
+fn a_game_of_several_files_is_carried_over_only_as_a_whole() {
+    let with_track = |track: &str| {
+        dat(BETA_THEN).replace(
+            "</game>\n  <game name=\"Beta\"",
+            &format!(
+                "<rom name=\"Alpha 2.tap\" size=\"9\" sha1=\"{track}\"/></game>\n  <game name=\"Beta\""
+            ),
+        )
+    };
+    let (then, now) = ("4".repeat(40), "5".repeat(40));
+    for (track, earlier_list, saved_tracks, carried) in [
+        (&then, true, false, true),
+        (&then, false, false, false),
+        (&then, false, true, true),
+        (&now, true, false, false),
+        (&now, false, true, false),
+    ] {
+        let run = run_installed_as(dat(BETA_NOW).replace(NAME, "Another"), "other");
+        if earlier_list {
+            let (_, list) = listed(&run, "earlier", NAME, &with_track(&then));
+            let text = |text: &str| serde_json::to_string(text).unwrap();
+            set(
+                &run,
+                0,
+                "$.source.dat_path",
+                &text(&list.path.to_string_lossy()),
+            );
+            set(
+                &run,
+                0,
+                "$.source.catalogue_sha256",
+                &text(&list.sha256.unwrap()),
+            );
+        }
+        if saved_tracks {
+            let file = |name: &str| format!(r#"{{"path":"/games/{name}","size_bytes":1}}"#);
+            let files = format!("[{},{},{}]", file("a.cue"), file("1.bin"), file("2.bin"));
+            set(&run, 0, "$.disc_members", &files);
+            let hashes = format!(
+                r#"[{{"sha1":"{}"}},{{"sha1":"{ALPHA}"}},{{"sha1":"{then}"}}]"#,
+                "6".repeat(40)
+            );
+            set(&run, 0, "$.disc_member_hashes", &hashes);
+        }
+        let text = with_track(track).replace("2026-12-29", "2026-12-30");
+        let lists = [listed(&run, "new", NAME, &text)].into();
+        relink_saved_results(&run.db, &lists, &HashMap::new()).unwrap();
+        let found = source_of(&run.db, run.ids[0]) == "new";
+        assert_eq!(found, carried, "{earlier_list} {saved_tracks}");
+    }
+}
+
+/// Found after the file's header was taken off: saved without the checksum,
+/// which only the earlier list still gives.
+#[test]
+fn a_result_without_its_checksum_is_carried_over_by_its_earlier_list_only() {
+    for earlier_list in [true, false] {
+        let run = run_installed_as(dat(BETA_NOW).replace(NAME, "Another"), "other");
+        let found = format!(
+            "\"{}\"",
+            super::super::header_match::FULL_HASHES_AFTER_HEADER_REMOVAL[0]
+        );
+        set(&run, 0, "$.hash_evidence.matched_algorithm", &found);
+        set(&run, 0, "$.hash_evidence.matched_value", "null");
+        if earlier_list {
+            let (_, list) = listed(&run, "earlier", NAME, &dat(BETA_THEN));
+            let text = |text: &str| serde_json::to_string(text).unwrap();
+            set(
+                &run,
+                0,
+                "$.source.dat_path",
+                &text(&list.path.to_string_lossy()),
+            );
+            set(
+                &run,
+                0,
+                "$.source.catalogue_sha256",
+                &text(&list.sha256.unwrap()),
+            );
+        }
+        let newer = dat(BETA_THEN).replace("2026-12-29", "2026-12-30");
+        let lists = [listed(&run, "new", NAME, &newer)].into();
+        relink_saved_results(&run.db, &lists, &HashMap::new()).unwrap();
+        assert_eq!(source_of(&run.db, run.ids[0]) == "new", earlier_list);
+    }
+}
+
+/// Which list in use a replaced one is now, by name, form and content.
+#[test]
+fn a_replaced_list_is_found_by_its_name_and_never_by_its_id_alone() {
+    let run = run(dat(BETA_NOW));
+    let was = |id: &str, name: &str, revision: &str| crate::database::ReplacedList {
+        source_id: id.into(),
+        sha256: "9".repeat(64),
+        name: Some(name.into()),
+        revision: Some(revision.into()),
+    };
+    let handheld = "Maker - Handheld";
+    let lists = [
+        listed(&run, "0", "No-Intro: Maker - Handheld Plus", "a"),
+        listed(
+            &run,
+            "1",
+            "No-Intro: Maker - Handheld \u{b7} release #41",
+            "b",
+        ),
+        listed(
+            &run,
+            "2",
+            "No-Intro: Maker - Handheld \u{b7} release 2026-12-30",
+            "c",
+        ),
+        listed(&run, "mine", "My own title", "d"),
+    ]
+    .into();
+    let now = |list| list_now(&list, &lists).map(str::to_string);
+    assert_eq!(now(was("0", handheld, "2026-12-01")).as_deref(), Some("2"));
+    assert_eq!(now(was("0", handheld, "#40")).as_deref(), Some("1"));
+    assert_eq!(now(was("0", "Maker - Gone", "2026-12-01")), None);
+    assert_eq!(now(was("mine", "Whatever", "1")).as_deref(), Some("mine"));
+    let mut same = was("9", "Maker - Gone", "1");
+    same.sha256 = crate::save_continuity::sha256_hex(b"a");
+    assert_eq!(now(same).as_deref(), Some("0"), "the very same content");
 }

@@ -46,6 +46,10 @@ fn status_text(status: SavedDatEvidenceStatus) -> &'static str {
         SavedDatEvidenceStatus::CatalogueChanged => "catalogue changed since it was checked",
         SavedDatEvidenceStatus::CatalogueUnavailable => "catalogue not available",
         SavedDatEvidenceStatus::DoesNotApply => "saved result does not apply",
+        SavedDatEvidenceStatus::OlderRevision => "verified by an earlier revision of its catalogue",
+        SavedDatEvidenceStatus::OlderRevisionUnconfirmed => {
+            "matched before, by an earlier revision of its catalogue"
+        }
     }
 }
 

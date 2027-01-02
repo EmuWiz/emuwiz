@@ -510,7 +510,18 @@ fn plan_from_rows(
             S::DoesNotApply => Some(ReauditBlock::DoesNotApply),
             S::FileUnavailable => Some(ReauditBlock::FileUnavailable),
             S::CatalogueUnavailable => Some(ReauditBlock::CatalogueUnavailable),
-            S::ContentUnconfirmed | S::MissingProof | S::FileChanged | S::CatalogueChanged => None,
+            // A check with a list that has no system would be refused.
+            S::OlderRevision | S::OlderRevisionUnconfirmed
+                if catalogue.is_some_and(|c| c.needs_system) =>
+            {
+                Some(ReauditBlock::CatalogueUnavailable)
+            }
+            S::ContentUnconfirmed
+            | S::MissingProof
+            | S::FileChanged
+            | S::CatalogueChanged
+            | S::OlderRevision
+            | S::OlderRevisionUnconfirmed => None,
         };
         let block = block.or_else(|| {
             catalogue
@@ -1780,9 +1791,55 @@ pub fn relink_saved_results(
     Ok(report)
 }
 
+/// Whether a list shown as `display` is the one that calls itself `name`.
+fn is_list_named(display: &str, name: &str) -> bool {
+    let shown = display.split(" \u{b7} release ").next().unwrap_or(display);
+    let shown = shown.split(" (older revision").next().unwrap_or(shown);
+    shown.trim() == name || (shown.split_once(": ")).is_some_and(|(_, shown)| shown.trim() == name)
+}
+
+/// The list in use that a replaced one is now: the one with the very same
+/// content, or its newer form. `None`: no list in use is that one.
+fn list_now<'a>(
+    replaced: &crate::database::ReplacedList,
+    configured: &'a HashMap<String, ConfiguredCatalogue>,
+) -> Option<&'a str> {
+    let in_use = || configured.values().filter(|list| list.sha256.is_some());
+    let mut same = in_use().filter(|list| list.sha256.as_ref() == Some(&replaced.sha256));
+    if let (Some(one), None) = (same.next(), same.next()) {
+        return Some(&one.source_id);
+    }
+    let named = |list: &ConfiguredCatalogue| {
+        (replaced.name.as_deref()).is_some_and(|name| is_list_named(&list.display_name, name))
+    };
+    let at_its_id = in_use().find(|list| list.source_id == replaced.source_id);
+    if let Some(list) = at_its_id
+        && named(list)
+    {
+        return Some(&list.source_id);
+    }
+    // The dated and the numbered form have the same name.
+    let numbered = is_numbered(replaced.revision.as_deref());
+    let other_form = |list: &ConfiguredCatalogue| {
+        let label = list.display_name.split(" \u{b7} release ").nth(1);
+        label.is_some_and(|label| is_numbered(Some(label)) != numbered)
+    };
+    let newer = in_use()
+        .filter(|list| named(list))
+        .min_by_key(|list| (other_form(list), list.older_part, &list.source_id));
+    // A list of a pack shows its own name, so this id is another list now. One
+    // the person named is taken by its id.
+    let a_packs = |list: &&ConfiguredCatalogue| list.display_name.starts_with("No-Intro: ");
+    newer
+        .or_else(|| at_its_id.filter(|list| !a_packs(list)))
+        .map(|list| list.source_id.as_str())
+}
+
 /// For lists that were just saved: first every result that still holds is
-/// carried over ([`relink_saved_results`]), and only then are the others of
-/// the `changed` lists marked for another check. So the library never shows a
+/// carried over ([`relink_saved_results`]). Of the others of the `changed`
+/// lists and of those an import let go (`gone`), the verified ones stand by
+/// the older revision until their next check, and the rest is marked for it.
+/// Of lists that were `taken_back` (Undo) none stands by them. So the library never shows a
 /// game as unverified that is only waiting to be carried over, and when this is
 /// cut off, doing it again finishes it.
 pub fn carry_over_then_mark(
@@ -1790,6 +1847,8 @@ pub fn carry_over_then_mark(
     configured: &HashMap<String, ConfiguredCatalogue>,
     systems: &HashMap<String, String>,
     changed: &[String],
+    gone: &[String],
+    taken_back: &BTreeSet<String>,
 ) -> Result<crate::database::RelinkReport, String> {
     use crate::database::InstalledList;
     let report = relink_saved_results(database_path, configured, systems)?;
@@ -1819,7 +1878,26 @@ pub fn carry_over_then_mark(
     let mut database = Database::open_or_create(database_path).map_err(|e| e.to_string())?;
     database
         .name_the_place_of_moved_lists(&places)
-        .and_then(|_| database.mark_results_of_other_content(&lists))
+        .and_then(|_| {
+            let content: HashMap<&str, &str> = configured
+                .values()
+                .filter_map(|list| Some((list.source_id.as_str(), list.sha256.as_deref()?)))
+                .collect();
+            let ids: Vec<String> = (changed.iter().chain(gone))
+                .filter(|id| !taken_back.contains(*id))
+                .cloned()
+                .collect();
+            let moves: Vec<_> = database
+                .lists_replaced(&ids, &content)?
+                .into_iter()
+                .filter_map(|list| {
+                    let now = list_now(&list, configured).map(str::to_string);
+                    (now.as_ref() != Some(&list.source_id)).then_some((list, now))
+                })
+                .collect();
+            database.let_results_follow(&moves)
+        })
+        .and_then(|_| database.mark_results_of_other_content(&lists, taken_back))
         .map_err(|e| e.to_string())?;
     Ok(report)
 }
@@ -2118,7 +2196,7 @@ impl ListsBefore {
 /// Whether `entries` still gives the dump exactly the entry the result matched,
 /// and no other: a second game with the same dump would make a new check say
 /// "several matches", never one. Of a game with several files (a disc with its
-/// tracks) all must be as they were, and that only its earlier list can say.
+/// tracks) all must be as they were: its saved tracks or its earlier list say.
 fn still_the_only_entry(
     entries: &Entries,
     key: &Dump,
@@ -2131,9 +2209,20 @@ fn still_the_only_entry(
     }
     match entries.sets.get(&entry.game) {
         None => true,
-        Some(files) => before
-            .list_of(result)
-            .is_some_and(|then| then.sets.get(&entry.game) == Some(files)),
+        Some(files) => match &result.tracks {
+            // A loose disc was saved with what every track of it is.
+            Some(tracks) => {
+                let listed = files
+                    .iter()
+                    .filter(|(name, ..)| !name.to_ascii_lowercase().ends_with(".cue"));
+                let mut listed: Vec<_> = listed.map(|(_, _, sha1, ..)| sha1.as_ref()).collect();
+                listed.sort();
+                listed == tracks.iter().map(Some).collect::<Vec<_>>()
+            }
+            None => before
+                .list_of(result)
+                .is_some_and(|then| then.sets.get(&entry.game) == Some(files)),
+        },
     }
 }
 

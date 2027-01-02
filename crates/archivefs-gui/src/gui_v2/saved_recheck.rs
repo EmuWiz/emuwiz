@@ -108,6 +108,10 @@ pub(super) fn reason_text(status: SavedDatEvidenceStatus) -> &'static str {
         SavedDatEvidenceStatus::CatalogueChanged => "the catalogue changed after the check",
         SavedDatEvidenceStatus::CatalogueUnavailable => "the catalogue is not available",
         SavedDatEvidenceStatus::DoesNotApply => "the saved result is not about this game",
+        SavedDatEvidenceStatus::OlderRevision => "verified by an earlier revision of its catalogue",
+        SavedDatEvidenceStatus::OlderRevisionUnconfirmed => {
+            "matched before, by an earlier revision of its catalogue"
+        }
     }
 }
 

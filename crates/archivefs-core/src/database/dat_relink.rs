@@ -19,6 +19,15 @@ pub struct InstalledList {
     pub path: PathBuf,
 }
 
+/// A list as verified results name it that is not in use with that content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ReplacedList {
+    pub source_id: String,
+    pub sha256: String,
+    pub name: Option<String>,
+    pub revision: Option<String>,
+}
+
 /// What a relink did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct RelinkReport {
@@ -384,7 +393,9 @@ impl Database {
                    json_array_length(f, '$.matched_entries'), updated_at, \
                    json_extract(f, '$.source.source_revision'), \
                    json_extract(f, '$.source.dat_path'), \
-                   json_extract(f, '$.source.catalogue_sha256') \
+                   json_extract(f, '$.source.catalogue_sha256'), \
+                   json_extract(f, '$.disc_members'), \
+                   json_extract(f, '$.disc_member_hashes') \
                  FROM (SELECT id, archive_id, updated_at, CAST(facts_json AS TEXT) AS f \
                        FROM library_dat_identities \
                        WHERE dat_source_id = ?1 \
@@ -414,6 +425,10 @@ impl Database {
                         row.get::<_, Option<String>>(11)?,
                         row.get::<_, Option<String>>(12)?,
                         row.get::<_, Option<String>>(13)?,
+                        tracks_of(
+                            row.get::<_, Option<String>>(14)?.as_deref(),
+                            row.get::<_, Option<String>>(15)?.as_deref(),
+                        ),
                     ),
                 ))
             })
@@ -436,7 +451,7 @@ impl Database {
                 value,
                 entries,
                 updated_at,
-                (revision, path, digest),
+                (revision, path, digest, tracks),
             ) = row.map_err(|error| db_error("failed to read a result", error))?;
             // Found without the file's header: saved without a checksum.
             let value = value.or_else(|| {
@@ -473,6 +488,7 @@ impl Database {
                 },
                 revision,
                 its_list: path.map(PathBuf::from).zip(digest),
+                tracks,
             });
         }
         Ok(())
@@ -590,12 +606,116 @@ impl Database {
         Ok(named)
     }
 
+    /// The verified, unmarked results of these lists that were found in other
+    /// content than the list has now (by list id; none: it is not in use), by
+    /// that content, each once.
+    pub(crate) fn lists_replaced(
+        &self,
+        ids: &[String],
+        content: &HashMap<&str, &str>,
+    ) -> Result<Vec<ReplacedList>> {
+        let failed = |error| db_error("failed to read results of a replaced list", error);
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT DISTINCT json_extract(f, '$.source.catalogue_sha256'), \
+                   json_extract(f, '$.source.catalogue_names[0]'), \
+                   json_extract(f, '$.source.source_revision') \
+                 FROM (SELECT CAST(facts_json AS TEXT) AS f FROM library_dat_identities \
+                       WHERE dat_source_id = ?1 AND revision_marked_stale = 0 \
+                         AND verification_state = 'verified_single_match')",
+            )
+            .map_err(failed)?;
+        let mut out = Vec::new();
+        for id in ids {
+            let found: Vec<(Option<String>, Option<String>, Option<String>)> = statement
+                .query_map([id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .and_then(Iterator::collect)
+                .map_err(failed)?;
+            for (sha256, name, revision) in found {
+                let Some(sha256) = sha256 else { continue };
+                if content.get(id.as_str()) != Some(&sha256.as_str()) {
+                    out.push(ReplacedList {
+                        source_id: id.clone(),
+                        sha256,
+                        name,
+                        revision,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Gives the results of each replaced list the id its list has now, where
+    /// the next check of the game saves its answer over them. They go on naming
+    /// the content, place and revision they were found in. One that finds
+    /// another result of its game there, and those of a list that has no id any
+    /// more (`None`), get an id of their own ([`dat_current::KEPT_LIST`]).
+    pub(crate) fn let_results_follow(
+        &mut self,
+        moves: &[(ReplacedList, Option<String>)],
+    ) -> Result<usize> {
+        let mut moved = 0;
+        // Two lists may have changed places: the first round frees them.
+        for round in 0..3 {
+            for (list, now) in moves {
+                let own = format!("{}{}", dat_current::KEPT_LIST, list.sha256);
+                let target = match now {
+                    Some(now) if round < 2 => now,
+                    _ => &own,
+                };
+                loop {
+                    let transaction = self.portion("failed to keep results of a replaced list")?;
+                    let now = transaction
+                        .execute(
+                            "UPDATE library_dat_identities SET dat_source_id = ?3, \
+                               updated_at = ?4, facts_json = CAST(json_set( \
+                                 CAST(facts_json AS TEXT), '$.source.source_id', ?3, \
+                                 '$.matched_entries[0].source_id', ?3) AS BLOB) \
+                             WHERE id IN (SELECT d.id FROM library_dat_identities d \
+                               WHERE d.dat_source_id = ?1 AND d.revision_marked_stale = 0 \
+                                 AND d.verification_state = 'verified_single_match' \
+                                 AND json_extract(CAST(d.facts_json AS TEXT), \
+                                       '$.source.catalogue_sha256') = ?2 \
+                                 AND NOT EXISTS (SELECT 1 FROM library_dat_identities other \
+                                       WHERE other.archive_id = d.archive_id \
+                                         AND other.dat_source_id = ?3) \
+                               LIMIT ?5)",
+                            params![
+                                list.source_id,
+                                list.sha256,
+                                target,
+                                now_utc_string(),
+                                PORTION as i64
+                            ],
+                        )
+                        .map_err(|error| {
+                            db_error("failed to keep results of a replaced list", error)
+                        })?;
+                    transaction.commit().map_err(|error| {
+                        db_error("failed to keep results of a replaced list", error)
+                    })?;
+                    moved += now;
+                    if now < PORTION {
+                        break;
+                    }
+                    between_portions();
+                }
+            }
+        }
+        Ok(moved)
+    }
+
     /// Marks for another check the results of these lists that were found in
     /// other content than the list has now; all of a list without a known
-    /// content. What was carried over names the new content and stays as it is.
+    /// content. What was carried over names the new content and stays as it is,
+    /// and a verified one stands by its older revision, except for the lists in
+    /// `taken_back`.
     pub fn mark_results_of_other_content(
         &mut self,
         lists: &[(String, Option<String>)],
+        taken_back: &std::collections::BTreeSet<String>,
     ) -> Result<usize> {
         let failed = |error| db_error("failed to mark results for another check", error);
         let now = now_utc_string();
@@ -611,10 +731,11 @@ impl Database {
                         "UPDATE library_dat_identities \
                          SET revision_marked_stale = 1, updated_at = ?2 \
                          WHERE dat_source_id = ?1 AND revision_marked_stale = 0 \
+                           AND (?4 OR verification_state <> 'verified_single_match') \
                            AND (?3 IS NULL \
                              OR json_extract(CAST(facts_json AS TEXT), \
                                   '$.source.catalogue_sha256') IS NOT ?3)",
-                        params![source_id, now, sha256],
+                        params![source_id, now, sha256, taken_back.contains(source_id)],
                     )
                     .map_err(failed)?;
                 transaction
@@ -787,6 +908,31 @@ pub struct GoneResult {
     pub revision: Option<String>,
     /// That list's file then, and its digest.
     pub its_list: Option<(PathBuf, String)>,
+    /// For a loose disc: the SHA-1 each track had at the check, sorted.
+    pub tracks: Option<Vec<String>>,
+}
+
+/// The tracks of a loose disc as its check saved them; the sheet is no track.
+fn tracks_of(files: Option<&str>, hashes: Option<&str>) -> Option<Vec<String>> {
+    let files: Vec<crate::identity_source::hashing::FileFingerprint> =
+        serde_json::from_str(files?).ok()?;
+    let hashes: Vec<crate::dat::library_identity_summary::LibraryItemHashes> =
+        serde_json::from_str(hashes?).ok()?;
+    if files.len() != hashes.len() {
+        return None;
+    }
+    let is_sheet = |path: &Path| {
+        path.extension()
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("cue"))
+    };
+    let mut tracks = files
+        .iter()
+        .zip(hashes)
+        .filter(|(file, _)| !is_sheet(&file.path))
+        .map(|(_, hashes)| Some(hashes.sha1?.to_ascii_lowercase()))
+        .collect::<Option<Vec<_>>>()?;
+    tracks.sort();
+    (!tracks.is_empty()).then_some(tracks)
 }
 
 /// Where a result goes: its list, that list's version, and the (game, file) the

@@ -213,7 +213,8 @@ pub(crate) fn present_summary(summary: &LibraryDatIdentitySummary) -> DatIdentit
         DatVerificationState::VerifiedSingleMatch { .. } if stale => (
             DatIdentityStatus::VerifiedNeedsRecheck,
             "This game matched a catalogue entry, but the file or catalogue has changed since \
-             that check. Run Verify Games again to confirm it still matches."
+             that check. A match by an earlier revision of the catalogue counts until the next \
+             check. Run Verify Games again to confirm it still matches."
                 .to_string(),
         ),
         DatVerificationState::VerifiedSingleMatch { .. } => (

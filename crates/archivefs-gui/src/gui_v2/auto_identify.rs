@@ -1948,6 +1948,12 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
             count(a.verified_unconfirmed)
         ));
     }
+    if a.verified_by_older > 0 {
+        parts.push(format!(
+            "{} of these by an earlier revision of their catalogue, to be checked again",
+            count(a.verified_by_older)
+        ));
+    }
     if a.arcade_sets_checked > 0 {
         parts.push(format!(
             "{} arcade sets checked",

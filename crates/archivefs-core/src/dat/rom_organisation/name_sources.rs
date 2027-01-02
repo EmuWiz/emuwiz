@@ -741,9 +741,43 @@ pub fn is_checked_before_verified(reason: &str) -> bool {
     })
 }
 
+/// Starts the reason for a game that is verified by an older revision of its
+/// list. It keeps its name until the check with the list in use now: new names
+/// come only from lists in use.
+pub const VERIFIED_BY_OLDER: &str = "Verified by an earlier revision of its catalogue";
+
 /// Whether a check is what this game waits for: its first, or the next one.
 pub fn waits_for_a_check(reason: &str) -> bool {
     reason == NO_VERIFIED_NAME || is_checked_before(reason)
+}
+
+/// What a game verified by an older revision of its list is told.
+fn verified_by_older(
+    saved: Option<&crate::dat::library_identity_summary::PersistedLibraryDatIdentity>,
+    game: &RuleGame,
+    date: &str,
+) -> String {
+    let named = saved.and_then(|saved| {
+        let whole = saved.archive_member.is_some() || !saved.disc_members.is_empty();
+        let rom = saved.canonical.canonical_rom_name.as_deref();
+        let title = saved.canonical.canonical_dat_name.as_deref()?;
+        Some(crate::dat::release_names::file_stem_for(
+            title,
+            rom.filter(|_| !whole),
+        ))
+    });
+    // It already has the name that revision gives it.
+    if named.is_some() && named.as_deref() == game.path.file_stem().and_then(|stem| stem.to_str()) {
+        return NAME_UNCHANGED.into();
+    }
+    let list = saved.map_or_else(String::new, |saved| {
+        let revision = (saved.source.source_revision.as_deref())
+            .map_or_else(String::new, |revision| format!(", {revision}"));
+        format!(" ({}{revision})", saved.source.source_name)
+    });
+    format!(
+        "{VERIFIED_BY_OLDER}{list}, checked {date}. It is checked again with the catalogue in use now, and keeps its name until then."
+    )
 }
 
 /// What the game's saved checks say when none of them names it: the current
@@ -767,9 +801,24 @@ fn saved_answer(
         .ok()?;
     let verified =
         |row: &crate::database::SavedDatEvidenceRow| row.saved_verdict == "verified_single_match";
-    if !rows
+    let current_match = rows
         .iter()
-        .any(|row| row.status == S::Current && verified(row))
+        .any(|row| row.status == S::Current && verified(row));
+    let by_older = rows.iter().find(|row| {
+        matches!(row.status, S::OlderRevision | S::OlderRevisionUnconfirmed) && verified(row)
+    });
+    if !current_match && let Some(row) = by_older {
+        let saved = database
+            .library_dat_identity_for_item(archive_id, &row.dat_source_id)
+            .ok()
+            .flatten();
+        return Some(verified_by_older(
+            saved.as_ref(),
+            game,
+            &day(&row.audited_at),
+        ));
+    }
+    if !current_match
         && let Some(date) = rows
             .iter()
             .filter(|row| row.status == S::Current && row.saved_verdict == "no_match")
@@ -1028,7 +1077,8 @@ impl SkipKind {
             SkipKind::NameOpen
         } else if reason.starts_with(SAME_NAME_IN_LIST) {
             SkipKind::SameNameInList
-        } else if reason.starts_with(KEEPS_ITS_NAME_ROW)
+        } else if reason.starts_with(VERIFIED_BY_OLDER)
+            || reason.starts_with(KEEPS_ITS_NAME_ROW)
             || reason.contains(crate::dat::rename_policy::KEEPS_ITS_NAME_WHY)
         {
             SkipKind::ArchiveTitleOnly

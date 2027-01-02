@@ -1367,6 +1367,7 @@ fn carry_over_then_mark(
     managed_config: &std::path::Path,
     managed_root: &std::path::Path,
     source_ids: &[String],
+    taken_back: &std::collections::BTreeSet<String>,
 ) -> Result<(), String> {
     use archivefs_core::dat::reaudit;
     let managed = load_managed_dat_sources_from(managed_config).map_err(|e| e.to_string())?;
@@ -1379,10 +1380,21 @@ fn carry_over_then_mark(
         },
     );
     let systems = reaudit::systems_of_lists(lists);
+    let (there, gone): (Vec<String>, Vec<String>) = source_ids
+        .iter()
+        .cloned()
+        .partition(|id| lists.get(id).is_some());
     let mut tries = 0;
     loop {
         tries += 1;
-        match reaudit::carry_over_then_mark(database_path, &configured, &systems, source_ids) {
+        match reaudit::carry_over_then_mark(
+            database_path,
+            &configured,
+            &systems,
+            &there,
+            &gone,
+            taken_back,
+        ) {
             Ok(report) => {
                 log::info!("saved results with the lists just saved: {}", report.line());
                 return Ok(());
@@ -4010,6 +4022,8 @@ pub(crate) struct DatSourcesPageState {
     /// `carry_next` were saved meanwhile.
     carrying: Option<MarkingStale>,
     carry_next: std::collections::BTreeSet<String>,
+    /// The list being saved is an earlier one put back.
+    taking_back: bool,
     /// To be marked when that is done: carrying over takes marks off.
     mark_next: std::collections::BTreeSet<String>,
     /// Whether EmuWiz was told not to set a system by itself, for each
@@ -4423,6 +4437,7 @@ impl DatSourcesPageState {
             marking_stale: Vec::new(),
             carrying: None,
             carry_next: Default::default(),
+            taking_back: false,
             mark_next: Default::default(),
             save_results: BTreeMap::new(),
             validated_awaiting_audit: Default::default(),
@@ -6845,7 +6860,9 @@ impl DatSourcesPageState {
                         break;
                     }
                 }
+                self.taking_back = true;
                 self.save();
+                self.taking_back = false;
             }
             Err(error) => self.no_intro_action_error = Some(error),
         }
@@ -8183,6 +8200,21 @@ impl DatSourcesPageState {
             })
             .cloned()
             .collect();
+        // Lists an import replaced and gave no place of their own. One the
+        // person took off is recorded as that; its results end with it.
+        let by_person = |id: &String| {
+            next.removals()
+                .iter()
+                .any(|removal| next.removal_took(&removal.batch, id))
+        };
+        let let_go: Vec<String> = self
+            .saved
+            .entries()
+            .iter()
+            .filter(|entry| entry.enabled && next.get(&entry.id).is_none())
+            .map(|entry| entry.id.clone())
+            .filter(|id| !by_person(id))
+            .collect();
         let signalled = self.identity_enrichment_generation;
         match self.save_checked(&next) {
             Ok(()) => {
@@ -8194,7 +8226,9 @@ impl DatSourcesPageState {
                     // The same list with new contents.
                     self.signal_identification_since(signalled);
                 }
-                self.mark_results_stale(&stale_sources);
+                let replaced: Vec<String> = stale_sources.into_iter().chain(let_go).collect();
+                self.suggested.takes_back(&replaced, self.taking_back);
+                self.mark_results_stale(&replaced);
                 if !other_system.is_empty() {
                     self.mark_results_stale_in_background(other_system);
                 }
@@ -8231,6 +8265,7 @@ impl DatSourcesPageState {
                 &self.managed_config_path,
                 &self.managed_root,
                 source_ids,
+                &self.suggested.taken_back(),
             );
             return self.results_marked(result);
         }
@@ -8253,8 +8288,9 @@ impl DatSourcesPageState {
         let lists = self.saved.clone();
         let (managed, root) = (self.managed_config_path.clone(), self.managed_root.clone());
         let ids = source_ids.clone();
+        let taken_back = self.suggested.taken_back();
         self.carrying = self.work_on_results(source_ids, move || {
-            carry_over_then_mark(&database_path, &lists, &managed, &root, &ids)
+            carry_over_then_mark(&database_path, &lists, &managed, &root, &ids, &taken_back)
         });
     }
 

@@ -51,6 +51,10 @@ struct Record {
     /// Lists that were saved and whose results are not carried over yet.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     still_to_carry: BTreeSet<String>,
+    /// Of those: an earlier list was put back in their place (Undo), so no
+    /// result stands by what they were before.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    taken_back: BTreeSet<String>,
 }
 
 /// What was last set for all at once. Kept beside the catalogue list, so that
@@ -163,6 +167,22 @@ impl Suggested {
         self.record.still_to_carry.iter().cloned().collect()
     }
 
+    pub(super) fn taken_back(&self) -> BTreeSet<String> {
+        self.record.taken_back.clone()
+    }
+
+    /// Whether the save that is being finished puts earlier lists back. It is
+    /// written down with [`Self::carrying`].
+    pub(super) fn takes_back(&mut self, ids: &[String], back: bool) {
+        for id in ids {
+            if back {
+                self.record.taken_back.insert(id.clone());
+            } else {
+                self.record.taken_back.remove(id);
+            }
+        }
+    }
+
     /// As [`Self::marking`], for lists whose results are carried over first.
     pub(super) fn carrying(&mut self, config_path: &Path, ids: &[String]) {
         let before = self.record.still_to_carry.len();
@@ -175,6 +195,7 @@ impl Suggested {
     pub(super) fn marked(&mut self, config_path: &Path, done: impl Fn(&String) -> bool) {
         self.record.still_to_mark.retain(|id| !done(id));
         self.record.still_to_carry.retain(|id| !done(id));
+        self.record.taken_back.retain(|id| !done(id));
         // Left behind it would only have those games checked once more.
         let _ = self.write(config_path, &self.record);
     }
@@ -396,6 +417,7 @@ impl DatSourcesPageState {
                 .collect(),
             still_to_mark: self.suggested.record.still_to_mark.clone(),
             still_to_carry: self.suggested.record.still_to_carry.clone(),
+            taken_back: self.suggested.record.taken_back.clone(),
         };
         let before = record.catalogues.len();
         let batch = record
@@ -518,6 +540,7 @@ impl DatSourcesPageState {
             catalogues: self.suggested.record.catalogues.clone(),
             still_to_mark: self.suggested.record.still_to_mark.clone(),
             still_to_carry: self.suggested.record.still_to_carry.clone(),
+            taken_back: self.suggested.record.taken_back.clone(),
         };
         if self.database_path.is_some() {
             record.still_to_mark.extend(ids.iter().cloned());

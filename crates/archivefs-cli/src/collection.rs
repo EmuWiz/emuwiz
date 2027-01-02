@@ -469,6 +469,7 @@ fn breakdown(args: Vec<String>) -> Outcome {
             add("total", 1);
             add("verified", one.verified);
             add("verified_unconfirmed", one.verified_unconfirmed);
+            add("verified_by_older", one.verified_by_older);
             add("checked_no_match", one.checked_no_match);
             add("checked_unsettled", one.checked_unsettled);
             add("needs_choice", one.needs_choice);
