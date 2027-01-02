@@ -4157,6 +4157,9 @@ impl App {
         if let Some(record) = game.dat_exact_label() {
             ui.label(format!("Saved catalogue record: {record}"));
         }
+        if let Some(note) = game.title_without_read_note() {
+            ui.label(note);
+        }
         ui.monospace(format!("Source: {}", game.archive.relative_path.display()));
         ui.monospace(format!("Media kind: {}", game.archive.archive_kind));
         for old in library.historical_for(id) {

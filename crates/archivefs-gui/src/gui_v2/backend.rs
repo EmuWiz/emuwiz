@@ -3481,6 +3481,21 @@ pub(super) fn library_add_the_rest(
             library.games[index].dat_state = Some(state);
         }
     }
+    // Titles only, and the last thing added: the rest never waits for them.
+    match archivefs_core::dat::title_without_read::titles_without_read_here(
+        &database, sources, &gate,
+    ) {
+        Ok(known) => {
+            for (archive_id, known) in known {
+                if let Some(index) = library.by_id.get(&archive_id).copied()
+                    && library.games[index].dat_exact.is_none()
+                {
+                    library.games[index].know_title_without_read(known);
+                }
+            }
+        }
+        Err(error) => log::warn!("gui_v2 library: known titles were not read: {error}"),
+    }
     for enrichment in enrichments {
         if let Some(index) = library.by_id.get(&enrichment.archive_id).copied() {
             library.games[index].screenscraper = Some(enrichment);

@@ -2708,6 +2708,117 @@ mod first_matching {
             assert!(!evidence.verified_systems.contains_key(&1));
         }
 
+        /// What [`titles_without_read`] gives, as (game, title, made for),
+        /// with how many files were read for it.
+        fn known(f: &Fixture, lists: &DatSourceRegistry) -> (Vec<(i64, String, String)>, usize) {
+            use crate::dat::configured_catalogues as configured;
+            let inputs = inputs_for(lists, f);
+            let rows = configured::configured_catalogues(inputs);
+            let resolve =
+                |source: &str| configured::resolve_configured_catalogue_in(&rows, source, inputs);
+            crate::identity_source::hashing::FILES_HASHED.with_borrow_mut(Vec::clear);
+            let mut found: Vec<_> = crate::dat::title_without_read::titles_without_read(
+                &Database::open_read_only(&f.db).unwrap(),
+                &rows,
+                &resolve,
+                &Default::default(),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|(id, known)| {
+                let made_for = known.made_for.unwrap_or_default();
+                (id, known.title, made_for.to_string())
+            })
+            .collect();
+            found.sort();
+            let read = crate::identity_source::hashing::FILES_HASHED.with_borrow(Vec::len);
+            (found, read)
+        }
+
+        /// Owner: "Resolve the 53 proven package titles without rereading
+        /// their files." The title is known at once, as no more than a title,
+        /// until the one dated read.
+        #[test]
+        fn an_undated_checksum_gives_a_package_its_title_and_nothing_else() {
+            use crate::dat::sources::archive_reads::let_files_settle;
+            use crate::identity_source::hashing::FILESYSTEM_TYPE;
+            FILESYSTEM_TYPE.set(Some(0xef53));
+            let f = Fixture::new();
+            let (classic, changed, dated) = (b"a PSP package", b"a second one", b"a third one");
+            let two_names = b"two names for it";
+            f.add(1, "EP0000-NPEH00000.pkg", Some(classic), Some("PS3"));
+            f.add(2, "changed.pkg", Some(changed), Some("PS3"));
+            f.add(3, "dated.pkg", Some(dated), Some("PS3"));
+            f.add(4, "two.pkg", Some(two_names), Some("PS3"));
+            f.add(5, "no package.iso", Some(b"a disc image"), Some("PS3"));
+            f.add(6, "unlisted.pkg", Some(b"in no list"), Some("PS3"));
+            let_files_settle();
+            let own: List<'_> = (
+                PS3_LIST,
+                Some("PS3"),
+                &[("Something Else (Europe)", "pkg", b"never here")],
+            );
+            check(&f, &registry(&f, &[own]));
+            let conn = rusqlite::Connection::open(&f.db).unwrap();
+            let undated = conn
+                .execute(
+                    "UPDATE dat_catalogue_set_no_matches SET facts_json = \
+                     CAST(json_set(CAST(facts_json AS TEXT), '$.audited_at', 'preview') AS BLOB) \
+                     WHERE archive_id <> 3",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(undated, 5, "all six were listed in none");
+            let lists = registry(
+                &f,
+                &[
+                    own,
+                    (
+                        PSP_LIST,
+                        Some("PSP"),
+                        &[
+                            ("Fighter, The (Europe)", "pkg", classic),
+                            ("Changed (Europe)", "pkg", changed),
+                            ("Dated (Europe)", "pkg", dated),
+                            ("One Game (Europe)", "pkg", two_names),
+                            ("Another Game (Europe)", "pkg", two_names),
+                            ("A Disc (Europe)", "iso", b"a disc image"),
+                        ],
+                    ),
+                ],
+            );
+            // The same size, another content.
+            std::fs::write(f.root.join("changed.pkg"), b"A SECOND ONE").unwrap();
+            let saved = results(&f);
+            let (titles, read) = known(&f, &lists);
+            assert_eq!(
+                titles,
+                [(1, "Fighter, The (Europe)".to_string(), "PSP".to_string())],
+                "not a changed file, a dated record, a doubtful name or a disc"
+            );
+            assert_eq!(read, 0, "no file is read for a title");
+            assert_eq!(results(&f), saved, "nothing is saved");
+            let evidence = Database::open_read_only(&f.db)
+                .unwrap()
+                .current_library_dat_evidence(
+                    &crate::dat::configured_catalogues::configured_catalogues(inputs_for(
+                        &lists, &f,
+                    )),
+                )
+                .unwrap();
+            assert!(!evidence.exact.contains_key(&1), "never verified by it");
+            // The normal check reads it once; then it has a result of its own.
+            check(&f, &lists);
+            assert!(results(&f).contains(&(
+                1,
+                "list-1".to_string(),
+                "verified_single_match".to_string(),
+                "Fighter, The (Europe)".to_string(),
+            )));
+            assert!(known(&f, &lists).0.iter().all(|(id, ..)| *id != 1));
+            FILESYSTEM_TYPE.set(None);
+        }
+
         #[test]
         fn a_playstation_with_no_list_of_its_own_still_has_its_packages_named() {
             let f = Fixture::new();

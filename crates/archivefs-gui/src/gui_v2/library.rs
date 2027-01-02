@@ -377,6 +377,9 @@ pub(super) struct Game {
     /// The PlayStation a package behind that match was made for, where it is
     /// not the one it is kept under. Pictures and cheats are listed there.
     pub made_for: Option<&'static str>,
+    /// A title known for this game by a checksum saved without its date. To
+    /// be read only: never a verification, a file name or a comparison.
+    pub title_without_read: Option<Box<archivefs_core::dat::title_without_read::TitleWithoutRead>>,
     /// Hashes from this game's current saved catalogue checks, whatever they
     /// found. Used only for optional online lookups; never proof.
     pub saved_hashes: Option<archivefs_core::dat::library_identity_summary::LibraryItemHashes>,
@@ -551,7 +554,42 @@ impl Game {
     }
 
     pub fn shown_title(&self) -> String {
-        self.marked(clean_title(&self.title, &self.platform))
+        self.marked(clean_title(self.title_to_read(), &self.platform))
+    }
+
+    /// The stored title, or the known one while the stored one is only the
+    /// file's name: a title somebody chose always stays.
+    fn title_to_read(&self) -> &str {
+        match &self.title_without_read {
+            Some(known) if self.dat_exact.is_none() && self.titled_by_its_file() => &known.title,
+            _ => &self.title,
+        }
+    }
+
+    fn titled_by_its_file(&self) -> bool {
+        let path = &self.archive.absolute_path;
+        [path.file_stem(), path.file_name()]
+            .into_iter()
+            .flatten()
+            .any(|name| name.to_str() == Some(self.title.as_str()))
+    }
+
+    /// What is said about the known title, while it counts.
+    pub fn title_without_read_note(&self) -> Option<String> {
+        let known = self.title_without_read.as_deref()?;
+        self.dat_exact
+            .is_none()
+            .then(|| format!("{}. {}", known.title, known.words()))
+    }
+
+    /// Takes a known title; the game is found by it too.
+    pub fn know_title_without_read(
+        &mut self,
+        known: archivefs_core::dat::title_without_read::TitleWithoutRead,
+    ) {
+        self.search.push(' ');
+        self.search.push_str(&known.title.to_lowercase());
+        self.title_without_read = Some(Box::new(known));
     }
 
     /// Whether it is counted as a game: not a Switch or Wii U update or DLC (by the
@@ -576,7 +614,7 @@ impl Game {
     /// The full title (tags kept) for list rows, links and headings, without a
     /// leading 3DS title ID. Never for a file name or a comparison: `title`.
     pub fn list_title(&self) -> String {
-        self.marked(without_leading_3ds_title_id(&self.title, &self.platform).to_owned())
+        self.marked(without_leading_3ds_title_id(self.title_to_read(), &self.platform).to_owned())
     }
 
     pub fn from_archive(archive: PersistedArchive) -> Self {
@@ -610,6 +648,7 @@ impl Game {
             copies: 0,
             verified_content: None,
             made_for: None,
+            title_without_read: None,
             saved_hashes: None,
             dat_state: None,
             dat_proof_invalidated: false,
@@ -803,6 +842,8 @@ impl Game {
             Some(LibraryDatState::NoMatch) => "No catalogue match",
             None => match &self.weak_storage {
                 Some(found) => weak_storage_label(found.outcome),
+                // Never "Verified": see `title_without_read_note`.
+                None if self.title_without_read.is_some() => "Title known",
                 None => "Not checked",
             },
         }
@@ -872,6 +913,7 @@ impl Game {
             || self.dat_state.is_some()
             || self.dat_proof_invalidated
             || self.weak_storage.is_some()
+            || self.title_without_read.is_some()
         {
             if self.dat_exact.is_none()
                 && !self.dat_proof_invalidated
@@ -2542,6 +2584,49 @@ mod tests {
             game.status(),
             "Platform recognised · Game not yet identified"
         );
+    }
+
+    /// Owner: show the titles found by saved checksums; never as verified,
+    /// never over a title the person chose.
+    #[test]
+    fn a_title_known_without_a_read_is_shown_and_searched_and_never_verified() {
+        let known = archivefs_core::dat::title_without_read::TitleWithoutRead {
+            title: "Fighter, The (Europe)".into(),
+            list: "Sony - PlayStation Portable (PSN) (Encrypted)".into(),
+            made_for: Some("PSP"),
+        };
+        let mut package = game(1, "ok");
+        package.archive.absolute_path = "/library/ps3/EP0000-NPEH00000.pkg".into();
+        package.title = "EP0000-NPEH00000".into();
+        assert!(package.shown_title().contains("NPEH00000"));
+        package.know_title_without_read(known.clone());
+        assert!(package.shown_title().contains("Fighter"));
+        assert!(package.list_title().contains("(Europe)"));
+        assert!(package.search.contains("fighter"));
+        assert_eq!(package.title, "EP0000-NPEH00000", "the stored title stays");
+        assert_eq!(package.made_for, None, "nothing is looked up by it");
+        assert_eq!(package.dat_identity_summary(), "Title known");
+        assert!(!package.has_current_dat_verification());
+        let note = package.title_without_read_note().unwrap();
+        assert!(note.contains("not yet verified"), "{note}");
+        let counts = VerificationCounts::of(std::slice::from_ref(&package));
+        let mut unknown = package.clone();
+        unknown.title_without_read = None;
+        assert_eq!(
+            format!("{counts:?}"),
+            format!(
+                "{:?}",
+                VerificationCounts::of(std::slice::from_ref(&unknown))
+            ),
+            "it counts as it did before"
+        );
+
+        let mut chosen = package.clone();
+        chosen.title = "My own title".into();
+        assert!(chosen.shown_title().contains("My own title"));
+        package.mark_dat_exact(None);
+        assert_eq!(package.title_without_read_note(), None);
+        assert_eq!(package.dat_identity_summary(), "Verified");
     }
 
     #[test]

@@ -111,6 +111,7 @@ pub mod set;
 pub mod single_archive_rename;
 pub mod sources;
 pub mod title_choice;
+pub mod title_without_read;
 pub mod tosec_disk_identity;
 pub mod tosec_release_pack;
 pub mod tosec_system_projection;

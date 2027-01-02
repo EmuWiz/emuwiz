@@ -757,6 +757,9 @@ pub(super) fn explain(
     if let Some(note) = game.weak_storage_note() {
         return guidance(game.dat_identity_summary(), note, Action::Recheck);
     }
+    if let Some(note) = game.title_without_read_note() {
+        return guidance("Title known, not verified", note, Action::Recheck);
+    }
     match game.dat_state {
         Some(LibraryDatState::NoMatch) => guidance(
             "No catalogue match",
