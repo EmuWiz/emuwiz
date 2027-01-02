@@ -1360,6 +1360,43 @@ fn results_stale_for(database_path: &std::path::Path, source_ids: &[String]) -> 
     Ok(())
 }
 
+/// The results of lists just saved, in one step of a worker: what still holds
+/// is carried over to them, and only the rest is marked for another check.
+fn carry_over_then_mark(
+    database_path: &std::path::Path,
+    lists: &DatSourceRegistry,
+    managed_config: &std::path::Path,
+    managed_root: &std::path::Path,
+    source_ids: &[String],
+) -> Result<(), String> {
+    use archivefs_core::dat::reaudit;
+    let managed = load_managed_dat_sources_from(managed_config).map_err(|e| e.to_string())?;
+    let configured = archivefs_core::dat::configured_catalogues::configured_catalogues(
+        archivefs_core::dat::catalogue_selection::CatalogueInventoryInputs {
+            local_registry: lists,
+            managed_sources: &managed,
+            managed_root,
+            limits: DatLimits::default(),
+        },
+    );
+    let systems = reaudit::systems_of_lists(lists);
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match reaudit::carry_over_then_mark(database_path, &configured, &systems, source_ids) {
+            Ok(report) => {
+                log::info!("saved results with the lists just saved: {}", report.line());
+                return Ok(());
+            }
+            Err(error) if tries < 3 => {
+                log::info!("saved results were not carried over yet ({error}); asking again");
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn source_requires_dat_identity_stale_mark(
     before: &DatSourceEntry,
     after: &DatSourceEntry,
@@ -3968,6 +4005,10 @@ pub(crate) struct DatSourcesPageState {
         Option<std::sync::Arc<std::collections::BTreeMap<String, crate::gui_v2::Tally>>>,
     /// Results of catalogues taken back, being marked for another check.
     marking_stale: Vec<MarkingStale>,
+    /// The results of these are being carried over to the lists just saved;
+    /// `carry_next` were saved meanwhile.
+    carrying: Option<MarkingStale>,
+    carry_next: std::collections::BTreeSet<String>,
     /// Whether EmuWiz was told not to set a system by itself, for each
     /// catalogue the person chose one for. Undo puts it back.
     declined_before_choice: BTreeMap<String, bool>,
@@ -4376,6 +4417,8 @@ impl DatSourcesPageState {
             suggested,
             system_tallies: None,
             marking_stale: Vec::new(),
+            carrying: None,
+            carry_next: Default::default(),
             save_results: BTreeMap::new(),
             validated_awaiting_audit: Default::default(),
             action_error: None,
@@ -4469,6 +4512,10 @@ impl DatSourcesPageState {
         let left = self.suggested.still_to_mark();
         if !left.is_empty() {
             self.mark_results_stale_in_background(left);
+        }
+        let left = self.suggested.still_to_carry();
+        if !left.is_empty() {
+            self.carry_results_over_in_background(left);
         }
         self
     }
@@ -4634,6 +4681,12 @@ impl DatSourcesPageState {
         }
     }
 
+    /// Results are being carried over to lists just saved, or marked: until
+    /// then a check would read games again whose results still hold.
+    pub(crate) fn results_are_moving(&self) -> bool {
+        self.carrying.is_some() || !self.carry_next.is_empty() || !self.marking_stale.is_empty()
+    }
+
     pub(crate) fn is_busy(&self) -> bool {
         self.job.is_some()
             || self.native_verification_busy
@@ -4705,6 +4758,14 @@ impl DatSourcesPageState {
                     "Checking verification data"
                 },
                 detail: job.source_id.to_string(),
+                cancel: None,
+            });
+        }
+        if self.results_are_moving() {
+            return Some(DatBackgroundActivity {
+                title: "Keeping your verified games",
+                detail: "Carrying saved results over to the new catalogues. No game is read."
+                    .into(),
                 cancel: None,
             });
         }
@@ -8124,8 +8185,60 @@ impl DatSourcesPageState {
         if source_ids.is_empty() {
             return;
         }
-        let result = results_stale_for(&database_path, source_ids);
-        self.results_marked(result);
+        // A test sees the library as it is once the worker is through.
+        if cfg!(test) {
+            let result = carry_over_then_mark(
+                &database_path,
+                &self.saved,
+                &self.managed_config_path,
+                &self.managed_root,
+                source_ids,
+            );
+            return self.results_marked(result);
+        }
+        self.carry_results_over_in_background(source_ids.to_vec());
+    }
+
+    /// Carries the saved results over to the lists just saved, then marks the
+    /// rest, on a worker. If EmuWiz ends meanwhile, the next start finishes it.
+    fn carry_results_over_in_background(&mut self, source_ids: Vec<String>) {
+        let Some(database_path) = self.database_path.clone() else {
+            return;
+        };
+        self.suggested.carrying(&self.config_path, &source_ids);
+        // One at a time, each with the lists as they are then: an earlier one
+        // that ended last would carry results over to lists already replaced.
+        if self.carrying.is_some() {
+            self.carry_next.extend(source_ids);
+            return;
+        }
+        let lists = self.saved.clone();
+        let (managed, root) = (self.managed_config_path.clone(), self.managed_root.clone());
+        let ids = source_ids.clone();
+        self.carrying = self.work_on_results(source_ids, move || {
+            carry_over_then_mark(&database_path, &lists, &managed, &root, &ids)
+        });
+    }
+
+    fn work_on_results(
+        &mut self,
+        source_ids: Vec<String>,
+        work: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) -> Option<MarkingStale> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("catalogue-results".to_string())
+            .spawn(move || {
+                let _ = sender.send(work());
+            });
+        match spawned {
+            Ok(_) => Some((source_ids, receiver)),
+            // Left for the next start.
+            Err(error) => {
+                self.results_marked(Err(error.to_string()));
+                None
+            }
+        }
     }
 
     /// The same on a worker: the library may be busy with a check, and the
@@ -8136,24 +8249,16 @@ impl DatSourcesPageState {
         };
         // If EmuWiz is closed meanwhile, the next start finishes it.
         self.suggested.marking(&self.config_path, &source_ids);
-        let (sender, receiver) = std::sync::mpsc::channel();
         let ids = source_ids.clone();
-        let spawned = std::thread::Builder::new()
-            .name("catalogue-results-stale".to_string())
-            .spawn(move || {
-                let _ = sender.send(results_stale_for(&database_path, &ids));
-            });
-        match spawned {
-            Ok(_) => self.marking_stale.push((source_ids, receiver)),
-            // Left for the next start.
-            Err(error) => self.results_marked(Err(error.to_string())),
-        }
+        let work =
+            self.work_on_results(source_ids, move || results_stale_for(&database_path, &ids));
+        self.marking_stale.extend(work);
     }
 
     fn poll_marking_stale(&mut self) -> bool {
         use std::sync::mpsc::TryRecvError;
         let mut answers = Vec::new();
-        self.marking_stale.retain_mut(|(ids, receiver)| {
+        let mut still_runs = |(ids, receiver): &mut MarkingStale| {
             let answer = match receiver.try_recv() {
                 Err(TryRecvError::Empty) => return true,
                 Ok(answer) => answer,
@@ -8161,18 +8266,29 @@ impl DatSourcesPageState {
             };
             answers.push((std::mem::take(ids), answer));
             false
-        });
+        };
+        self.marking_stale.retain_mut(&mut still_runs);
+        if self.carrying.as_mut().is_some_and(|work| !still_runs(work)) {
+            self.carrying = None;
+        }
         let changed = !answers.is_empty();
         for (ids, answer) in answers {
             if answer.is_ok() {
                 let running = &self.marking_stale;
+                let next = &self.carry_next;
                 let done = |id: &String| {
-                    ids.contains(id) && !running.iter().any(|(more, _)| more.contains(id))
+                    ids.contains(id)
+                        && !next.contains(id)
+                        && !running.iter().any(|(more, _)| more.contains(id))
                 };
                 self.suggested.marked(&self.config_path, done);
             }
             self.results_marked(answer);
             self.identity_enrichment_generation += 1;
+        }
+        if self.carrying.is_none() && !self.carry_next.is_empty() {
+            let next = std::mem::take(&mut self.carry_next);
+            self.carry_results_over_in_background(next.into_iter().collect());
         }
         changed
     }

@@ -48,6 +48,9 @@ struct Record {
     /// check yet.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     still_to_mark: BTreeSet<String>,
+    /// Lists that were saved and whose results are not carried over yet.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    still_to_carry: BTreeSet<String>,
 }
 
 /// What was last set for all at once. Kept beside the catalogue list, so that
@@ -156,8 +159,22 @@ impl Suggested {
         }
     }
 
+    pub(super) fn still_to_carry(&self) -> Vec<String> {
+        self.record.still_to_carry.iter().cloned().collect()
+    }
+
+    /// As [`Self::marking`], for lists whose results are carried over first.
+    pub(super) fn carrying(&mut self, config_path: &Path, ids: &[String]) {
+        let before = self.record.still_to_carry.len();
+        self.record.still_to_carry.extend(ids.iter().cloned());
+        if self.record.still_to_carry.len() != before {
+            self.not_noted = self.write(config_path, &self.record).is_err();
+        }
+    }
+
     pub(super) fn marked(&mut self, config_path: &Path, done: impl Fn(&String) -> bool) {
         self.record.still_to_mark.retain(|id| !done(id));
+        self.record.still_to_carry.retain(|id| !done(id));
         // Left behind it would only have those games checked once more.
         let _ = self.write(config_path, &self.record);
     }
@@ -378,6 +395,7 @@ impl DatSourcesPageState {
                 .cloned()
                 .collect(),
             still_to_mark: self.suggested.record.still_to_mark.clone(),
+            still_to_carry: self.suggested.record.still_to_carry.clone(),
         };
         let before = record.catalogues.len();
         let batch = record
@@ -499,6 +517,7 @@ impl DatSourcesPageState {
         let mut record = Record {
             catalogues: self.suggested.record.catalogues.clone(),
             still_to_mark: self.suggested.record.still_to_mark.clone(),
+            still_to_carry: self.suggested.record.still_to_carry.clone(),
         };
         if self.database_path.is_some() {
             record.still_to_mark.extend(ids.iter().cloned());

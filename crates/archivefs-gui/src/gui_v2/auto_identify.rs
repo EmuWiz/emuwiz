@@ -2459,6 +2459,15 @@ impl super::App {
         self.activity.library_work_active() || self.library_work_beside_activity()
     }
 
+    /// Lists were just saved, and what was verified is being carried over to
+    /// them: a check now would read those games again for nothing.
+    fn results_follow_new_lists(&self) -> bool {
+        self.native_workflows
+            .as_ref()
+            .and_then(|workflows| workflows.app.sources_ui.dat_sources_page.as_ref())
+            .is_some_and(|page| page.results_are_moving())
+    }
+
     /// Library work that Activity does not list, or not at once.
     fn library_work_beside_activity(&self) -> bool {
         self.load_job.is_some()
@@ -2633,7 +2642,9 @@ impl super::App {
             ready: self.loaded && self.preferences_restored,
             loading: self.load_job.is_some(),
             // It would save by itself, and a repair could no longer be undone.
-            others_busy: self.other_library_work() || self.library_repair.holds_automatic_changes(),
+            others_busy: self.other_library_work()
+                || self.library_repair.holds_automatic_changes()
+                || self.results_follow_new_lists(),
             gaming: self.auto_identify.gaming.is_some(),
         };
         // A person's own check of games is not made to wait for a count of the

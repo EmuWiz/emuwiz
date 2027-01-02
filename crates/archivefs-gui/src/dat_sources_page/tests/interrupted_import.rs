@@ -580,12 +580,13 @@ fn what_waits_to_be_taken_in_is_known_without_the_page() {
 
     let mut zip =
         zip::ZipWriter::new(std::fs::File::create(downloads.join("No-Intro Pack.zip")).unwrap());
-    for list in [
-        "No-Intro/One (20270101-000000).dat",
-        "No-Intro/Two (20270101-000000).dat",
-    ] {
-        zip.start_file(list, zip::write::SimpleFileOptions::default())
-            .unwrap();
+    // As large as a real one: a small ZIP is never taken for a pack.
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for number in 0..60 {
+        let list = format!("No-Intro/List {number} (20270101-000000).dat");
+        zip.start_file(list, stored).unwrap();
+        std::io::Write::write_all(&mut zip, &[b' '; 20 * 1024]).unwrap();
     }
     zip.finish().unwrap();
     let found = detect_packs(&downloads);

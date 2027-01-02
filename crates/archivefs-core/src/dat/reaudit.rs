@@ -1746,6 +1746,7 @@ pub fn relink_saved_results(
     match keep_results_of_updated_lists(&mut database, configured, &installed) {
         Ok((kept, others)) => {
             report.relinked += kept.relinked;
+            report.changed_meanwhile += kept.changed_meanwhile;
             left = others;
         }
         Err(error) => {
@@ -1755,11 +1756,37 @@ pub fn relink_saved_results(
     match relink_by_matched_entry(&mut database, configured, &installed, left) {
         Ok(by_entry) => {
             report.relinked += by_entry.relinked;
+            report.changed_meanwhile += by_entry.changed_meanwhile;
             report.already_there += by_entry.already_there;
             report.no_equal_list = report.no_equal_list.saturating_sub(by_entry.relinked);
         }
         Err(error) => log::warn!("results were not carried over by their entries: {error}"),
     }
+    Ok(report)
+}
+
+/// For lists that were just saved: first every result that still holds is
+/// carried over ([`relink_saved_results`]), and only then are the others of
+/// the `changed` lists marked for another check. So the library never shows a
+/// game as unverified that is only waiting to be carried over, and when this is
+/// cut off, doing it again finishes it.
+pub fn carry_over_then_mark(
+    database_path: &Path,
+    configured: &HashMap<String, ConfiguredCatalogue>,
+    systems: &HashMap<String, String>,
+    changed: &[String],
+) -> Result<crate::database::RelinkReport, String> {
+    let report = relink_saved_results(database_path, configured, systems)?;
+    let lists: Vec<(String, Option<String>)> = changed
+        .iter()
+        .map(|id| {
+            let content = configured.get(id).and_then(|list| list.sha256.clone());
+            (id.clone(), content)
+        })
+        .collect();
+    Database::open_or_create(database_path)
+        .and_then(|mut database| database.mark_results_of_other_content(&lists))
+        .map_err(|e| e.to_string())?;
     Ok(report)
 }
 
@@ -1798,7 +1825,11 @@ fn relink_by_matched_entry(
             .or_default()
             .push(result);
     }
-    let mut moves: Vec<(i64, i64, &crate::database::InstalledList, Option<String>)> = Vec::new();
+    let mut moves: Vec<(
+        &crate::database::GoneResult,
+        &crate::database::InstalledList,
+        Option<String>,
+    )> = Vec::new();
     for ((ecosystem, name), results) in by_list {
         let lower = name.to_ascii_lowercase();
         // Only lists whose name or file says they are this list are read.
@@ -1853,7 +1884,7 @@ fn relink_by_matched_entry(
                 .map(|(list, version, _)| (*list, version.clone()))
                 .reduce(|best, one| if is_newer(&one, &best) { one } else { best });
             if let Some((list, revision)) = newest {
-                moves.push((result.id, result.archive_id, list, revision));
+                moves.push((result, list, revision));
             }
         }
     }
@@ -1965,7 +1996,11 @@ fn keep_results_of_updated_lists(
             .or_default()
             .push(result);
     }
-    let mut keeps: Vec<(i64, &crate::database::InstalledList, Option<String>)> = Vec::new();
+    let mut keeps: Vec<(
+        &crate::database::GoneResult,
+        &crate::database::InstalledList,
+        Option<String>,
+    )> = Vec::new();
     for (id, results) in by_list {
         let Some(list) = installed.iter().find(|list| list.source_id == id) else {
             continue;
@@ -1987,7 +2022,7 @@ fn keep_results_of_updated_lists(
                 && its_ecosystem.as_deref() == Some(result.ecosystem.as_str())
                 && still_the_only_entry(&entries, result)
             {
-                keeps.push((result.id, list, revision.clone()));
+                keeps.push((result, list, revision.clone()));
             }
         }
     }
@@ -1999,7 +2034,7 @@ fn keep_results_of_updated_lists(
         report.relinked,
         outdated.len()
     );
-    let kept: std::collections::HashSet<i64> = keeps.iter().map(|(id, ..)| *id).collect();
+    let kept: std::collections::HashSet<i64> = keeps.iter().map(|(result, ..)| result.id).collect();
     let left = outdated
         .into_iter()
         .filter(|result| !kept.contains(&result.id))
