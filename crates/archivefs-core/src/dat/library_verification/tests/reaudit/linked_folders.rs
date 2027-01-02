@@ -16,7 +16,7 @@ fn link_the_folder(f: &Fixture) -> PathBuf {
     elsewhere
 }
 
-fn sevenz(path: &Path, member: &str, body: &[u8]) {
+pub(super) fn sevenz(path: &Path, member: &str, body: &[u8]) {
     use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
     let mut writer = ArchiveWriter::new(std::fs::File::create(path).unwrap()).unwrap();
     let mut entry = ArchiveEntry::new_file(member);
