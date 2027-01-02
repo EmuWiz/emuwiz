@@ -982,7 +982,8 @@ impl super::App {
                     .and_then(|counts| counts.by_game.get(&game.archive.id));
                 match check {
                     // The card already says what the last check found.
-                    _ if said => {}
+                    // A count from before it was verified says nothing now.
+                    _ if said || answered_since => {}
                     // A reason with nothing to press (old location, no match).
                     Some(check) => {
                         ui.add(eframe::egui::Label::new(no_match_or(check, game)).wrap());

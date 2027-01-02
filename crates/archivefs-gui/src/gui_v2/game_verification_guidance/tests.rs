@@ -1430,6 +1430,50 @@ fn an_older_count_never_hides_what_the_last_check_said() {
     }
 }
 
+/// What the page draws for a verified game while the counts are from before
+/// its check: when the file was read, and nothing of a check still to come.
+#[test]
+fn a_verified_games_card_shows_nothing_of_an_older_count() {
+    use archivefs_core::dat::game_check::{CheckWhy, GameCheck};
+    let game = fixture("Amiga", "lha").game;
+    let context = egui::Context::default();
+    let mut app = super::super::tests::fixture(&context);
+    app.review.verification_guidance = State {
+        game: Some(game.archive.id),
+        result: Some(Guidance {
+            checked: Some("EmuWiz read this file on 2026-12-22.".into()),
+            ..guidance("Verified", "the saved words", Action::Review)
+        }),
+        ..State::default()
+    };
+    let mut counts = archivefs_core::dat::collection_counts::CollectionCounts::default();
+    let why = CheckWhy::Ready;
+    counts.by_game.insert(game.archive.id, GameCheck { why });
+    app.auto_identify.counts = Some(counts);
+    let output = context.run(egui::RawInput::default(), |context| {
+        egui::CentralPanel::default().show(context, |ui| {
+            app.detail_verification_guidance(ui, &game);
+        });
+    });
+    let mut texts = Vec::new();
+    for clipped in &output.shapes {
+        collect_text(&clipped.shape, &mut texts);
+    }
+    let all = texts.join(" ");
+    assert!(
+        all.contains("EmuWiz read this file on 2026-12-22."),
+        "{all}"
+    );
+    for untrue in [
+        "settled nothing",
+        "Not checked yet",
+        "can be checked now",
+        "Check now",
+    ] {
+        assert!(!all.contains(untrue), "{untrue}: {all}");
+    }
+}
+
 /// Everything the card puts on screen for one answer.
 fn card_text(guidance: &Guidance, identity_verified: bool) -> Vec<String> {
     let context = egui::Context::default();
