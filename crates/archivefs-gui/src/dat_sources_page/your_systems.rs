@@ -8,6 +8,7 @@ use super::*;
 use archivefs_core::dat::catalogue_recognition::same_platform;
 use archivefs_core::dat::catalogue_support::{CatalogueSupport, arcade_machine};
 use archivefs_core::dat::collection_counts::{Buckets, WaitingFor};
+use archivefs_core::dat::consulted_lists::{LeftOut, SystemLists};
 use std::collections::BTreeMap;
 
 const NO_SYSTEM: &str = "(no system)";
@@ -54,6 +55,7 @@ pub(super) struct SystemRow {
     pub(super) standing: Option<Standing>,
     /// Why games were never checked, and what "Other" is made of.
     pub(super) detail: String,
+    pub(super) lists: SystemLists,
 }
 
 fn state_words(state: CatalogueSupport) -> &'static str {
@@ -175,6 +177,7 @@ pub(super) fn rows(
                 .map_or(system.support.source_link, |needed| needed.source_link),
             standing: by_system.map(|_| Standing::of(&parts)),
             detail: detail(&parts),
+            lists: system.lists.clone(),
         });
     }
     // Counted games the coverage has no system for are shown too, so the rows
@@ -192,6 +195,7 @@ pub(super) fn rows(
             link: None,
             standing: Some(Standing::of(parts)),
             detail: detail(parts),
+            lists: SystemLists::default(),
         });
     }
     rows.sort_by_key(|row| row.name.to_lowercase());
@@ -282,11 +286,12 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut 
             .show(ui, |ui| {
                 egui::Grid::new("your-systems-grid")
                     .striped(true)
-                    .num_columns(8)
+                    .num_columns(9)
                     .show(ui, |ui| {
                         for heading in [
                             "System",
                             "Catalogue",
+                            "Lists used",
                             "Games",
                             "Verified",
                             "No match",
@@ -307,6 +312,22 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut 
                             };
                             if !row.explanation.is_empty() {
                                 catalogue.on_hover_text(&row.explanation);
+                            }
+                            let installed = row.lists.asked.len() + row.lists.left_out.len();
+                            if installed == 0 {
+                                ui.weak("—");
+                            } else {
+                                let open = ui_state.system_lists.as_ref() == Some(&row.name);
+                                let words = format!("{} of {installed}", row.lists.asked.len());
+                                if ui
+                                    .selectable_label(open, words)
+                                    .on_hover_text(
+                                        "Show which lists are used, and why others are not",
+                                    )
+                                    .clicked()
+                                {
+                                    ui_state.system_lists = (!open).then(|| row.name.clone());
+                                }
                             }
                             match row.standing {
                                 Some(standing) => {
@@ -334,8 +355,62 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut 
                         }
                     });
             });
+        if let Some(row) = rows
+            .iter()
+            .find(|row| ui_state.system_lists.as_ref() == Some(&row.name))
+        {
+            show_lists(ui, row);
+        }
     });
     ui.add_space(8.0);
+}
+
+/// The lists a system's games are checked against, and the others by reason.
+fn show_lists(ui: &mut egui::Ui, row: &SystemRow) {
+    ui.separator();
+    ui.strong(format!("Lists for {}", row.name));
+    egui::ScrollArea::vertical()
+        .id_salt("your-systems-lists")
+        .max_height(260.0)
+        .show(ui, |ui| {
+            let names = |ui: &mut egui::Ui, heading: String, names: Vec<String>| {
+                egui::CollapsingHeader::new(heading)
+                    .id_salt((&row.name, names.first()))
+                    .default_open(names.len() <= 8)
+                    .show(ui, |ui| {
+                        for name in names {
+                            ui.label(name);
+                        }
+                    });
+            };
+            if row.lists.asked.is_empty() {
+                ui.label("No list is used for these games.");
+            } else {
+                let asked = row.lists.asked.iter().map(|list| {
+                    if list.extras {
+                        format!("{} (extras)", list.name)
+                    } else {
+                        list.name.clone()
+                    }
+                });
+                names(
+                    ui,
+                    format!("Used when games are checked ({})", row.lists.asked.len()),
+                    asked.collect(),
+                );
+            }
+            let mut by_reason: BTreeMap<&LeftOut, Vec<String>> = BTreeMap::new();
+            for (why, name) in &row.lists.left_out {
+                by_reason.entry(why).or_default().push(name.clone());
+            }
+            for (why, lists) in by_reason {
+                names(
+                    ui,
+                    format!("Not used ({}): {}", lists.len(), why.words()),
+                    lists,
+                );
+            }
+        });
 }
 
 #[cfg(test)]
@@ -348,6 +423,7 @@ mod tests {
             games: 1,
             support: platform_catalogue_support(system, &Default::default(), &Default::default()),
             needed: None,
+            lists: Default::default(),
         }
     }
 
@@ -419,6 +495,28 @@ mod tests {
         let rows = rows(&[covered("ScummVM")], None);
         assert_eq!(rows[0].catalogue, NOT_NEEDED);
         assert!(!matches(&rows[0], "", Filter::NeedsCatalogue));
+    }
+
+    #[test]
+    fn a_systems_lists_open_with_the_reason_for_each_left_out() {
+        use archivefs_core::dat::consulted_lists::AskedList;
+        let mut row = covered("NES");
+        row.lists = SystemLists {
+            asked: vec![AskedList {
+                name: "Main list".into(),
+                extras: false,
+            }],
+            left_out: vec![(LeftOut::Off, "Other list".into())],
+        };
+        let rows = rows(&[row], None);
+        let context = egui::Context::default();
+        let output = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| show_lists(ui, &rows[0]));
+        });
+        let drawn = format!("{:?}", output.shapes);
+        for wanted in ["Main list", "Other list", "Turned off"] {
+            assert!(drawn.contains(wanted), "{wanted}");
+        }
     }
 
     #[test]

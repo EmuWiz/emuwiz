@@ -53,6 +53,7 @@ pub mod chd_evidence_cache;
 pub mod chd_track_audit;
 pub mod classification;
 pub mod collection_counts;
+pub mod consulted_lists;
 pub mod coverage;
 pub mod coverage_expectations;
 pub mod custom_dat;

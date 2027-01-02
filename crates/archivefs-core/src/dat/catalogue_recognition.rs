@@ -493,7 +493,7 @@ const TOSEC_GAME_REGIONS: &[&str] = &["JP", "PAL", "US", "NTSC"];
 const TOSEC_FILE_SPLITS: &[&str] = &["Singlepart", "Multipart"];
 
 /// The platform of a TOSEC system name such as `Sega Mark III & Master System`.
-fn tosec_system_platform(system: &str) -> Result<&'static str, CatalogueRecognition> {
+pub(super) fn tosec_system_platform(system: &str) -> Result<&'static str, CatalogueRecognition> {
     if let PlatformForTosecSystem::Platform(platform) = platform_for_tosec_system(system) {
         return Ok(platform);
     }

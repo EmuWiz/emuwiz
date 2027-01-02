@@ -10838,6 +10838,8 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
 pub(crate) struct DatSourcesPageUi {
     pub(crate) system_search: String,
     pub(crate) system_filter: your_systems::Filter,
+    /// The system whose lists are shown under the table.
+    pub(crate) system_lists: Option<String>,
     /// `None`: the Advanced catalogue section starts closed (open in tests).
     pub(crate) advanced_open: Option<bool>,
     /// "Details" on the one-line outcome of the last folder check asked for
