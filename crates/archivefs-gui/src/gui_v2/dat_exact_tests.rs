@@ -863,59 +863,74 @@ fn a_changed_catalogue_keeps_its_verified_games_until_they_are_asked_again() {
     let both = ["Game 00 (USA).gbc", "Game 01 (USA) (Beta).gbc"];
     assert_eq!(verified(), both);
 
-    // The same revision by name, and the first game's dump is another one.
+    // The same revision by name, and the first game's dump is another one. One
+    // entry of this list has no checksum that could rule a file out, so it
+    // cannot say of a game that it is not in it.
     let first = hashes(&fixture.roms.join(both[0])).sha1;
+    let weak = format!(
+        "crc=\"{}\"",
+        hashes(&fixture.roms.join("probable.gbc")).crc32
+    );
     let body = std::fs::read_to_string(&fixture.dat).unwrap();
-    assert!(body.contains(&first));
-    std::fs::write(&fixture.dat, body.replace(&first, &"7".repeat(40))).unwrap();
-    let lists = register();
-    assert_eq!(verified(), both, "nobody has asked the new list yet");
-    let now = catalogues(&fixture.db).unwrap();
-    let status = |id: i64| {
-        let database = Database::open_read_only(&fixture.db).unwrap();
-        let rows = database.saved_dat_evidence_status_for(&now, id).unwrap();
-        rows.iter().map(|row| row.status).collect::<Vec<_>>()
-    };
-    for id in [1, 2] {
-        assert_eq!(status(id), [S::OlderRevision], "named as what it is");
-    }
-
+    assert!(body.contains(&first) && body.contains(&weak));
+    let unsure = body.replace(&first, &"7".repeat(40));
+    // The same list with a checksum for every entry.
+    let sure = unsure.replace(&weak, &format!("sha1=\"{}\"", "8".repeat(40)));
     let managed = fixture.db.with_file_name("managed-dats");
     let none = Default::default();
-    let inputs = || choose::CatalogueInventoryInputs {
-        local_registry: &lists,
-        managed_sources: &none,
-        managed_root: &managed,
-        limits: Default::default(),
-    };
-    let plan = re::plan_first_matching(
-        &fixture.db,
-        &now,
-        &|platform| choose::resolve_catalogue_for_platform(platform, inputs()),
-        &|id| resolve_configured_catalogue(id, inputs()),
-    )
-    .unwrap();
-    let asked = |id: i64| {
-        let mut items = plan.plan.groups.iter().flat_map(|group| &group.items);
-        items.any(|item| item.archive_id == id)
-    };
-    assert!(asked(1) && asked(2), "both are asked again");
-    let run = |stopped: bool| {
-        re::run_reaudit(
+    for (list, settles) in [(unsure, false), (sure, true)] {
+        std::fs::write(&fixture.dat, list).unwrap();
+        let lists = register();
+        let inputs = || choose::CatalogueInventoryInputs {
+            local_registry: &lists,
+            managed_sources: &none,
+            managed_root: &managed,
+            limits: Default::default(),
+        };
+        let now = catalogues(&fixture.db).unwrap();
+        let status = |id: i64| {
+            let database = Database::open_read_only(&fixture.db).unwrap();
+            let rows = database.saved_dat_evidence_status_for(&now, id).unwrap();
+            rows.iter().map(|row| row.status).collect::<Vec<_>>()
+        };
+        assert_eq!(verified(), both, "nobody has asked the new list yet");
+        for id in [1, 2] {
+            assert_eq!(status(id), [S::OlderRevision], "named as what it is");
+        }
+        let plan = re::plan_first_matching(
             &fixture.db,
-            &plan.plan,
+            &now,
+            &|platform| choose::resolve_catalogue_for_platform(platform, inputs()),
             &|id| resolve_configured_catalogue(id, inputs()),
-            &TrustedRoots::none(),
-            &AtomicBool::new(stopped),
-            Default::default(),
-            &|_| {},
         )
-    };
-    let _ = run(true);
-    assert_eq!(verified(), both, "a stopped check has no answer");
-    run(false).unwrap();
-    assert_eq!(verified(), both[1..], "the answer ends one of them");
-    assert_eq!(status(2), [S::Current], "the other has its new answer");
+        .unwrap();
+        let asked = |id: i64| {
+            let mut items = plan.plan.groups.iter().flat_map(|group| &group.items);
+            items.any(|item| item.archive_id == id)
+        };
+        assert!(asked(1) && asked(2), "both are asked again");
+        let run = |stopped: bool| {
+            re::run_reaudit(
+                &fixture.db,
+                &plan.plan,
+                &|id| resolve_configured_catalogue(id, inputs()),
+                &TrustedRoots::none(),
+                &AtomicBool::new(stopped),
+                Default::default(),
+                &|_| {},
+            )
+        };
+        let _ = run(true);
+        assert_eq!(verified(), both, "a stopped check has no answer");
+        let report = run(false).unwrap();
+        assert_eq!(status(2), [S::Current], "it has its new answer: {report:?}");
+        if settles {
+            assert_eq!(verified(), both[1..], "the answer ends it: {report:?}");
+        } else {
+            assert_eq!(verified(), both, "no answer ends nothing: {report:?}");
+            assert_eq!(status(1), [S::OlderRevision], "and it is named so");
+        }
+    }
 }
 
 fn assert_saved_summary_is_not_current(fixture: &Fixture) {
