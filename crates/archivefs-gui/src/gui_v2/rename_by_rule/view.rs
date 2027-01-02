@@ -431,6 +431,7 @@ pub(super) fn count_now(state: &RuleState, filter: RowFilter) -> usize {
             RowFilter::Suggested => !row.candidates.is_empty(),
             RowFilter::Guessed => state.suggestions.any(&row.source),
             RowFilter::Titles => state.title_ready(row),
+            RowFilter::TitlesToCheck => super::titles::open_offer(state, row).is_some(),
             part => unchanged_rows
                 .as_ref()
                 .is_some_and(|index| super::part_of(state, row, index) == part),
@@ -532,6 +533,7 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
             (RowFilter::Unchanged, "No change needed"),
             (RowFilter::Other, "Not renamed: see the row"),
             (RowFilter::Titles, "Also: title changes"),
+            (RowFilter::TitlesToCheck, "Also: titles to check"),
         ] {
             let some = count(state, filter);
             if some > 0 && pill(ui, format!("{word} ({some})"), state.filter == filter) {
@@ -1839,6 +1841,11 @@ fn row(
     let inside = (!kept)
         .then(|| super::titles::inside_to_offer(row, state.effective_kind(), &state.titles))
         .flatten();
+    let waits = (!kept)
+        .then(|| super::titles::open_offer(state, row))
+        .flatten()
+        .map(|offer| super::titles::why_it_waits(row, offer))
+        .filter(|why| !why.is_empty());
     let new_name = |ui: &mut egui::Ui, asks: &mut RowAsks| {
         if kept {
             // Answered: nothing is open, so no reason and no warning colour.
@@ -1863,6 +1870,13 @@ fn row(
             && super::titles::offer_inside(ui, inside)
         {
             asks.use_inside = Some(row.source.clone());
+        }
+        if let Some(why) = waits {
+            ui.label(
+                egui::RichText::new(why)
+                    .size(page_kit::SMALL)
+                    .color(blue::SECONDARY_TEXT),
+            );
         }
     };
     // Worked out before the row borrows the page state for its own use.
@@ -2168,12 +2182,8 @@ fn more_button(ui: &mut egui::Ui, facts: &[String]) -> bool {
 /// base game, update or DLC.
 fn under_name(path: &std::path::Path, size: Option<u64>, platform: &str) -> Option<String> {
     let kind = archivefs_core::dat::rom_organisation::switch_kind::kind_words(path, platform)
-        .or_else(|| super::titles::package_kind_words(path));
-    let words: Vec<String> = size
-        .map(size_words)
-        .into_iter()
-        .chain(kind.map(str::to_owned))
-        .collect();
+        .or_else(|| super::titles::package_kind_words(path).map(str::to_owned));
+    let words: Vec<String> = size.map(size_words).into_iter().chain(kind).collect();
     (!words.is_empty()).then(|| words.join(" \u{b7} "))
 }
 

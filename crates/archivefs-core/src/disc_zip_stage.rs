@@ -1,4 +1,4 @@
-//! An Xbox or Xbox 360 disc image kept in a ZIP, made openable for one play.
+//! A disc image kept in a ZIP, made openable for one play.
 //!
 //! An uncompressed member is mounted read-only with the existing Ratarmount
 //! route. A compressed one cannot be: Ratarmount reads ZIP members through
@@ -12,9 +12,10 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::disc_archive_stage::{HEAD_BYTES, HeadCheck, nintendo_disc_head_ok};
 use crate::disc_keep::{DiscPlayMode, DiscPlaySettings, KEPT_PREFIX, KeptSource};
 use crate::game_identity::{StableFileMetadata, open_read_only_regular, still_same_file};
-use crate::safe_read::TrustedRoots;
+use crate::scan_links::library_link_roots;
 use crate::zip_cartridge_stage::StagedCartridge;
 
 /// Prefix of the unpacked copies' folders, `<prefix><owner pid>-<random>`.
@@ -64,9 +65,24 @@ impl DiscInZip {
     }
 }
 
-/// The one `.iso` inside `zip`. Reads only the ZIP's directory.
+/// The disc image forms taken out of a ZIP for this system: what its emulator
+/// is started with.
+pub fn disc_forms(platform_id: &str) -> &'static [&'static str] {
+    if is_nintendo(platform_id) {
+        &["iso", "gcm", "rvz", "ciso", "wbfs"]
+    } else {
+        &["iso"]
+    }
+}
+
+fn is_nintendo(platform_id: &str) -> bool {
+    matches!(platform_id, "GameCube" | "Wii")
+}
+
+/// The one disc image inside `zip`, in a form this system's emulator is
+/// started with. Reads only the ZIP's directory.
 pub fn disc_in_zip(zip: &Path, platform_id: &str) -> Result<DiscInZip, String> {
-    let file = open_read_only_regular(zip, &TrustedRoots::none())?;
+    let file = open_read_only_regular(zip, &library_link_roots(zip))?;
     disc_in(file, platform_id)
 }
 
@@ -80,7 +96,15 @@ fn disc_in(file: File, platform_id: &str) -> Result<DiscInZip, String> {
             .map_err(|error| format!("the ZIP could not be read: {error}"))?;
         let name = crate::zip_member_name::owned(member.name())
             .map_err(|_| "a file name in this ZIP cannot be read")?;
-        if !name.to_ascii_lowercase().ends_with(".iso") {
+        let fits = Path::new(&name)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                disc_forms(platform_id)
+                    .iter()
+                    .any(|form| extension.eq_ignore_ascii_case(form))
+            });
+        if !fits {
             continue;
         }
         if found.is_some() {
@@ -99,7 +123,10 @@ fn disc_in(file: File, platform_id: &str) -> Result<DiscInZip, String> {
             skip,
         });
     }
-    let disc = found.ok_or("the ZIP holds no .iso disc image")?;
+    let disc = found.ok_or_else(|| {
+        let forms = disc_forms(platform_id).join(", .");
+        format!("the ZIP holds no .{forms} disc image")
+    })?;
     let plain = Path::new(&disc.member)
         .components()
         .all(|part| matches!(part, std::path::Component::Normal(_)));
@@ -143,7 +170,7 @@ pub fn stage_disc_for_play(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<StagedCartridge, String> {
-    let file = open_read_only_regular(zip, &TrustedRoots::none())?;
+    let file = open_read_only_regular(zip, &library_link_roots(zip))?;
     let before = StableFileMetadata::from_file(&file).map_err(|error| error.to_string())?;
     let disc = disc_in(file, platform_id)?;
     if cancel.load(Ordering::Relaxed) {
@@ -176,6 +203,13 @@ pub fn stage_disc_for_play(
         if !shown {
             return Err("the mounted ZIP does not show the disc image it listed".into());
         }
+        if is_nintendo(platform_id) {
+            let mut head = Vec::new();
+            File::open(&path)
+                .and_then(|file| file.take(HEAD_BYTES as u64).read_to_end(&mut head))
+                .map_err(|error| format!("the disc image could not be read: {error}"))?;
+            nintendo_disc_head_ok(&head)?;
+        }
         // Cancelled while mounting: dropping the mount takes it down.
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
@@ -183,12 +217,14 @@ pub fn stage_disc_for_play(
         return Ok(StagedCartridge::mounted(mount, path));
     }
     if mode == DiscPlayMode::Keep {
-        return keep(zip, &before, &disc, settings, cancel, progress);
+        let check = is_nintendo(platform_id).then_some(nintendo_disc_head_ok as HeadCheck);
+        return keep(zip, &before, &disc, settings, check, cancel, progress);
     }
     sweep(folder, PREFIX);
     let dir = private_folder(folder, PREFIX)?;
     let path = dir.path().join(disc.file_name());
-    unpack(zip, &before, &disc, &path, cancel, progress)?;
+    let check = is_nintendo(platform_id).then_some(nintendo_disc_head_ok as HeadCheck);
+    unpack(zip, &before, &disc, &path, check, cancel, progress)?;
     Ok(StagedCartridge::copied(dir, path))
 }
 
@@ -198,6 +234,7 @@ fn keep(
     before: &StableFileMetadata,
     disc: &DiscInZip,
     settings: &DiscPlaySettings,
+    check: Option<HeadCheck>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<StagedCartridge, String> {
@@ -223,7 +260,7 @@ fn keep(
     let folder = private_folder(&kept, KEPT_PREFIX)?.keep();
     let path = folder.join(disc.file_name());
     let made = crate::disc_keep::begin(&path)
-        .and_then(|()| unpack(zip, before, disc, &path, cancel, progress))
+        .and_then(|()| unpack(zip, before, disc, &path, check, cancel, progress))
         .and_then(|()| {
             crate::disc_keep::finish(&path, KeptSource::read(zip, &disc.member, disc.skip)?)
         });
@@ -258,6 +295,7 @@ fn unpack(
     before: &StableFileMetadata,
     disc: &DiscInZip,
     path: &Path,
+    mut check: Option<HeadCheck>,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(), String> {
@@ -277,7 +315,7 @@ fn unpack(
         .create_new(true)
         .open(path)
         .map_err(|error| format!("the copy could not be created: {error}"))?;
-    let file = open_read_only_regular(zip, &TrustedRoots::none())?;
+    let file = open_read_only_regular(zip, &library_link_roots(zip))?;
     let mut archive = crate::zip_open::open_zip_for_use(file)
         .map_err(|error| format!("the ZIP could not be read: {error}"))?;
     let mut member = archive
@@ -285,6 +323,7 @@ fn unpack(
         .map_err(|error| format!("the disc image could not be opened: {error}"))?;
     let mut buffer = vec![0_u8; 1024 * 1024];
     let mut read_total = 0_u64;
+    let mut head = Vec::new();
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err("cancelled".into());
@@ -293,6 +332,15 @@ fn unpack(
         let read = member
             .read(&mut buffer)
             .map_err(|error| format!("the ZIP is damaged: {error}"))?;
+        // A file that is no disc of this system is refused at its first bytes.
+        if let Some(head_ok) = check {
+            head.extend(&buffer[..read.min(HEAD_BYTES - head.len())]);
+            let whole = read_total + read as u64 >= disc.size;
+            if head.len() == HEAD_BYTES || whole || read == 0 {
+                head_ok(&head)?;
+                check = None;
+            }
+        }
         if read == 0 {
             break;
         }
@@ -308,7 +356,7 @@ fn unpack(
     if read_total != disc.size {
         return Err("the disc image is shorter than the ZIP says".into());
     }
-    if !still_same_file(zip, &TrustedRoots::none(), before) {
+    if !still_same_file(zip, &library_link_roots(zip), before) {
         return Err("the ZIP changed while it was unpacked".into());
     }
     Ok(())
@@ -421,6 +469,75 @@ mod tests {
         assert!(disc_in_zip(&zip, "Xbox360").is_err());
     }
 
+    /// A made-up disc that starts like a GameCube one.
+    fn gamecube_disc() -> Vec<u8> {
+        let mut disc = vec![3_u8; 2 * 1024 * 1024 + 7];
+        disc[0x1C..0x20].copy_from_slice(&[0xC2, 0x33, 0x9F, 0x3D]);
+        disc
+    }
+
+    #[test]
+    fn a_gamecube_or_wii_disc_is_unpacked_in_every_form_dolphin_starts() {
+        let mut container = vec![9_u8; 4096];
+        container[..4].copy_from_slice(b"RVZ\x01");
+        for (platform, name, body) in [
+            ("GameCube", "Game.iso", gamecube_disc()),
+            ("GameCube", "Game.GCM", gamecube_disc()),
+            ("GameCube", "folder/Game.rvz", container.clone()),
+            ("Wii", "Game.rvz", container),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let zip = zip_with(temp.path(), &[name], &body);
+            let original = std::fs::read(&zip).unwrap();
+            let staged = stage_disc_for_play(
+                &zip,
+                platform,
+                temp.path(),
+                &settings(temp.path(), DiscPlayMode::Temporary),
+                &AtomicBool::new(false),
+                &mut |_, _| {},
+            )
+            .unwrap();
+            let copy = staged.path().to_path_buf();
+            assert!(name.ends_with(copy.file_name().unwrap().to_str().unwrap()));
+            assert_eq!(std::fs::read(&copy).unwrap(), body, "{name}");
+            drop(staged);
+            assert!(!copy.exists());
+            assert_eq!(std::fs::read(&zip).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_no_gamecube_disc_is_refused_and_other_systems_take_only_iso() {
+        let temp = tempfile::tempdir().unwrap();
+        let play = temp.path().join("play");
+        std::fs::create_dir(&play).unwrap();
+        // Three megabytes, and ten bytes: shorter than what is looked at.
+        for body in [vec![1_u8; 3 * 1024 * 1024], vec![1_u8; 10]] {
+            let zip = zip_with(temp.path(), &["Game.iso"], &body);
+            let mut done = 0;
+            let refused = stage_disc_for_play(
+                &zip,
+                "GameCube",
+                &play,
+                &settings(temp.path(), DiscPlayMode::Temporary),
+                &AtomicBool::new(false),
+                &mut |now, _| done = now,
+            );
+            assert!(refused.unwrap_err().contains("GameCube or Wii disc"));
+            assert_eq!(done, 0, "refused at its first bytes");
+            assert_eq!(std::fs::read_dir(&play).unwrap().count(), 0);
+        }
+        let zip = zip_with(temp.path(), &["Game.rvz"], &[1_u8; 16]);
+        for platform in ["PS2", "PSP", "Xbox", "Xbox360"] {
+            let refused = disc_in_zip(&zip, platform).unwrap_err();
+            assert_eq!(refused, "the ZIP holds no .iso disc image");
+        }
+        let zip = zip_with(temp.path(), &["Disc 1.iso", "Disc 2.rvz"], &[1_u8; 16]);
+        assert!(disc_in_zip(&zip, "GameCube").is_err(), "never a guess");
+        assert!(disc_in_zip(&zip, "PS2").is_ok());
+    }
+
     fn settings(dir: &Path, mode: DiscPlayMode) -> DiscPlaySettings {
         DiscPlaySettings {
             mode,
@@ -443,6 +560,35 @@ mod tests {
             &AtomicBool::new(false),
             &mut |_, _| {},
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_zip_that_is_a_link_is_unpacked_from_its_real_file() {
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["store", "library", "play"] {
+            std::fs::create_dir(temp.path().join(name)).unwrap();
+        }
+        let body = vec![5_u8; 4096];
+        let real = zip_with(&temp.path().join("store"), &["Game.iso"], &body);
+        let original = std::fs::read(&real).unwrap();
+        let link = temp.path().join("library/Game.zip");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(disc_in_zip(&link, "Xbox360").unwrap().size, 4096);
+        for mode in [DiscPlayMode::Temporary, DiscPlayMode::Keep] {
+            let play = temp.path().join("play");
+            let staged = stage(&link, &play, &settings(temp.path(), mode)).unwrap();
+            assert_eq!(std::fs::read(staged.path()).unwrap(), body);
+        }
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&real).unwrap(), original);
+        std::fs::remove_file(&real).unwrap();
+        assert!(disc_in_zip(&link, "Xbox360").is_err(), "its target is gone");
     }
 
     #[test]

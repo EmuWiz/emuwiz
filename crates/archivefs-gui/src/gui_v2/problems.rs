@@ -824,6 +824,7 @@ pub(in crate::gui_v2) mod tests {
             verified_content: None,
             made_for: None,
             title_without_read: None,
+            title_doubt: None,
             saved_hashes: None,
             dat_state: None,
             dat_proof_invalidated: false,

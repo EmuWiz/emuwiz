@@ -100,6 +100,9 @@ pub(super) struct State {
     error_inputs: Option<Inputs>,
     stale_reason: Option<&'static str>,
     next_freshness: Option<Instant>,
+    /// A look at the result's files that is under way, and for which result.
+    /// One that never comes back is not started again.
+    looking: Option<(Arc<ArcadeCheckReport>, Receiver<bool>)>,
     fbneo_core: String,
     fbneo_version: String,
     mame_exe: String,
@@ -259,6 +262,8 @@ impl State {
         });
         if self.running.is_some() {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
+        } else if self.looking.is_some() {
+            ui.ctx().request_repaint_after(FRESHNESS_INTERVAL);
         }
     }
 
@@ -441,7 +446,38 @@ impl State {
         self.next_freshness = None;
     }
 
-    /// Discard a result whose evidence moved. Stat-only, at most every 2 s.
+    /// Whether the last look at the result's files found them changed. The look
+    /// is stat-only, at most every 2 s, and on a worker: a set can be a link
+    /// to storage that stopped answering, which must not stop the window.
+    fn files_changed(&mut self) -> bool {
+        let Some(stored) = &self.stored else {
+            return false;
+        };
+        if let Some((report, answer)) = &self.looking
+            && Arc::ptr_eq(report, &stored.report)
+        {
+            let current = match answer.try_recv() {
+                Ok(current) => current,
+                Err(TryRecvError::Empty) => return false,
+                // The look itself failed: nothing is known, look again later.
+                Err(TryRecvError::Disconnected) => true,
+            };
+            self.looking = None;
+            self.next_freshness = Some(Instant::now() + FRESHNESS_INTERVAL);
+            return !current;
+        }
+        if self.next_freshness.is_none_or(|at| Instant::now() >= at) {
+            let (sender, receiver) = mpsc::channel();
+            let report = Arc::clone(&stored.report);
+            self.looking = Some((Arc::clone(&report), receiver));
+            crate::gui_v2::backend::spawn_worker(move || {
+                let _ = sender.send(report.provenance.is_current());
+            });
+        }
+        false
+    }
+
+    /// Discard a result whose evidence moved.
     fn check_freshness(&mut self, current: Option<&Inputs>) {
         if current.is_none() {
             self.running = None;
@@ -450,18 +486,15 @@ impl State {
             self.error = None;
             self.error_inputs = None;
         }
+        let files_changed = self.files_changed();
         let Some(stored) = &self.stored else { return };
         let reason = match current {
             Some(c) if *c != stored.inputs => Some("the catalogue or entered evidence changed"),
             None => Some("this game's identity is no longer verified"),
-            _ if self.next_freshness.is_some_and(|t| Instant::now() < t) => None,
-            _ if !stored.report.provenance.is_current() => {
+            _ if files_changed => {
                 Some("the archive, a catalogue or an emulator file changed on disk")
             }
-            _ => {
-                self.next_freshness = Some(Instant::now() + FRESHNESS_INTERVAL);
-                None
-            }
+            _ => None,
         };
         if let Some(reason) = reason {
             self.stored = None;

@@ -234,6 +234,8 @@ fn can_be_checked(platform: &str, tally: &Tally) -> bool {
         && (!tally.counted || tally.not_checked > tally.out_of_reach)
 }
 
+pub(super) const NUMBERS_FOLLOW: &str = "The numbers follow when this check is done.";
+
 /// Whether setting up a catalogue helps this system. Arcade sets always start
 /// from there.
 fn needs_a_list(platform: &str, tally: &Tally) -> bool {
@@ -714,6 +716,11 @@ impl App {
         };
         if !words.is_empty() {
             ui.label(words);
+        }
+        if matches!(check, Some(SystemCheck::Running { .. })) && self.auto_identify.counts.is_none()
+        {
+            // The first count of the collection waits for this check.
+            ui.weak(NUMBERS_FOLLOW);
         }
         let away = out_of_reach_words(tally.out_of_reach);
         if !away.is_empty() {

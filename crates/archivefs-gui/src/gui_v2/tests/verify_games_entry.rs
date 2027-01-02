@@ -317,4 +317,18 @@ fn identify_these_games_checks_them_where_it_is_pressed() {
             .iter()
             .any(|line| line == super::super::identify_games_page::IDENTIFY)
     );
+    // It runs before the first count has ended: the page says why there are
+    // no numbers yet.
+    let follow = super::super::identify_games_page::NUMBERS_FOLLOW;
+    assert!(!strings.iter().any(|line| line == follow), "{strings:?}");
+    app.auto_identify.begin_system();
+    app.auto_identify.start_with(|cancel, _, _| {
+        while !cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        Ok(Default::default())
+    });
+    let strings = shown(&context, &mut app, DESKTOP);
+    app.auto_identify.stop_system_check();
+    assert!(strings.iter().any(|line| line == follow), "{strings:?}");
 }

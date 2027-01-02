@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use super::Database;
 
 /// Folder beside the rename journals that holds the title receipts.
-const RECEIPT_FOLDER: &str = "title-changes";
+pub(super) const RECEIPT_FOLDER: &str = "title-changes";
 const MAX_TITLE_CHARS: usize = 200;
 
 /// Where receipts are kept in the app's data folder.
@@ -74,6 +74,14 @@ pub struct TitleReceipt {
     pub id: String,
     pub created_at_unix: u64,
     pub state: TitleState,
+    /// The system whose titles EmuWiz set here by itself; none for a change
+    /// the person asked for. Earlier versions pass over this field and undo
+    /// such a change like any other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic: Option<String>,
+    /// An Undo that was noted and whose old titles may not be saved yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unfinished: bool,
     pub changes: Vec<TitleChange>,
 }
 
@@ -125,17 +133,78 @@ fn save_receipt(dir: &Path, receipt: &TitleReceipt) -> Result<(), String> {
 
 /// Every readable receipt, newest first.
 pub fn title_receipts(dir: &Path) -> Vec<TitleReceipt> {
+    all_title_receipts(dir).0
+}
+
+/// [`title_receipts`], and whether these are all there are: `false` when one
+/// of them, or the folder, could not be read.
+pub(super) fn all_title_receipts(dir: &Path) -> (Vec<TitleReceipt>, bool) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) => return (Vec::new(), error.kind() == std::io::ErrorKind::NotFound),
+    };
+    let mut all = true;
+    let mut receipts: Vec<TitleReceipt> = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            all = false;
+            continue;
+        };
+        if entry.path().extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let read = std::fs::read_to_string(entry.path())
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok());
+        match read {
+            Some(receipt) => receipts.push(receipt),
+            None => all = false,
+        }
+    }
+    receipts.sort_by(|a, b| (b.created_at_unix, &b.id).cmp(&(a.created_at_unix, &a.id)));
+    (receipts, all)
+}
+
+/// The records in `dir` that can be read and make no sense: damaged, and not
+/// merely out of reach for the moment.
+pub fn damaged_title_records(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut receipts: Vec<TitleReceipt> = entries
+    let mut damaged: Vec<PathBuf> = entries
         .flatten()
-        .filter(|entry| entry.path().extension().is_some_and(|e| e == "json"))
-        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
-        .filter_map(|text| serde_json::from_str(&text).ok())
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .filter(|path| {
+            std::fs::read(path)
+                .is_ok_and(|bytes| serde_json::from_slice::<TitleReceipt>(&bytes).is_err())
+        })
         .collect();
-    receipts.sort_by(|a, b| (b.created_at_unix, &b.id).cmp(&(a.created_at_unix, &a.id)));
-    receipts
+    damaged.sort();
+    damaged
+}
+
+/// Puts the damaged records aside under another name in the same folder.
+/// Nothing is deleted. How many there were.
+pub fn set_damaged_title_records_aside(dir: &Path) -> Result<usize, String> {
+    let damaged = damaged_title_records(dir);
+    for path in &damaged {
+        let aside = (0..)
+            .map(|n| {
+                let mut name = path.as_os_str().to_os_string();
+                name.push(if n == 0 {
+                    ".damaged".to_string()
+                } else {
+                    format!(".damaged-{n}")
+                });
+                PathBuf::from(name)
+            })
+            .find(|free| std::fs::symlink_metadata(free).is_err())
+            .unwrap_or_default();
+        std::fs::rename(path, aside)
+            .map_err(|error| format!("The record could not be set aside: {error}"))?;
+    }
+    Ok(damaged.len())
 }
 
 /// The titles the person set that have not been undone, read from the title
@@ -149,7 +218,8 @@ pub(crate) fn titles_set_by_the_person(database: &Path) -> std::collections::Has
     };
     // Oldest first, so a later title replaces an earlier one.
     for receipt in title_receipts(&dir).into_iter().rev() {
-        if receipt.state != TitleState::Applied {
+        // A title EmuWiz set by itself is nobody's choice.
+        if receipt.state != TitleState::Applied || receipt.automatic.is_some() {
             continue;
         }
         for change in receipt.changes {
@@ -193,11 +263,28 @@ impl Database {
     /// library change) is shown as done only once the library shows the
     /// change: then it is marked applied, so its Undo is offered. Otherwise
     /// it stays as it is and the page does not list it.
-    fn settle_applying_title_receipts(&self, dir: &Path) {
-        for mut receipt in title_receipts(dir)
-            .into_iter()
-            .filter(|receipt| receipt.state == TitleState::Applying)
-        {
+    ///
+    /// An Undo that was noted and cut off before the old titles were saved is
+    /// finished: each title only where it is still the undone one, and not
+    /// where a later change is about the same game. How many were put back.
+    pub(super) fn settle_title_receipts(&mut self, dir: &Path) -> usize {
+        let mut put_back = 0;
+        let mut later = std::collections::HashSet::new();
+        for mut receipt in title_receipts(dir) {
+            if receipt.unfinished {
+                match self.put_old_titles_back(&receipt, &later) {
+                    Ok(restored) => {
+                        put_back += restored;
+                        receipt.unfinished = false;
+                        let _ = save_receipt(dir, &receipt);
+                    }
+                    Err(why) => log::warn!("an Undo of titles is still unfinished: {why}"),
+                }
+            }
+            later.extend(receipt.changes.iter().map(|change| change.archive_id));
+            if receipt.state != TitleState::Applying {
+                continue;
+            }
             match self.where_titles_are(&receipt) {
                 TitlesAre::AllNew => {
                     receipt.state = TitleState::Applied;
@@ -210,6 +297,29 @@ impl Database {
                 TitlesAre::Mixed => {}
             }
         }
+        put_back
+    }
+
+    fn put_old_titles_back(
+        &mut self,
+        receipt: &TitleReceipt,
+        later: &std::collections::HashSet<i64>,
+    ) -> Result<usize, String> {
+        let transaction = self.connection.savepoint().map_err(|e| e.to_string())?;
+        let mut restored = 0;
+        for change in &receipt.changes {
+            if !later.contains(&change.archive_id) {
+                restored += set_title(
+                    &transaction,
+                    change.archive_id,
+                    &change.new_title,
+                    &change.old_title,
+                    &change.old_search,
+                )?;
+            }
+        }
+        transaction.commit().map_err(|e| e.to_string())?;
+        Ok(restored)
     }
 
     /// Reads back every title a receipt changes (ORACLE 2026-12-25: what is
@@ -245,8 +355,17 @@ impl Database {
         dir: &Path,
         requests: &[TitleRequest],
     ) -> Result<TitleApplied, String> {
+        self.change_titles(dir, requests, None)
+    }
+
+    pub(super) fn change_titles(
+        &mut self,
+        dir: &Path,
+        requests: &[TitleRequest],
+        automatic: Option<&str>,
+    ) -> Result<TitleApplied, String> {
         let mut done = TitleApplied::default();
-        self.settle_applying_title_receipts(dir);
+        self.settle_title_receipts(dir);
         let mut changes = Vec::new();
         for request in requests {
             let skip = |why: &str| (request.path.clone(), why.to_string());
@@ -314,6 +433,8 @@ impl Database {
             id: format!("titles-{}-{}", now.as_nanos(), std::process::id()),
             created_at_unix: now.as_secs(),
             state: TitleState::Applying,
+            automatic: automatic.map(str::to_owned),
+            unfinished: false,
             changes,
         };
         save_receipt(dir, &receipt)?;
@@ -359,7 +480,7 @@ impl Database {
 
     /// Puts back the titles one receipt changed.
     pub fn undo_title_changes(&mut self, dir: &Path, id: &str) -> Result<TitleUndone, String> {
-        self.settle_applying_title_receipts(dir);
+        self.settle_title_receipts(dir);
         let mut receipt = title_receipts(dir)
             .into_iter()
             .find(|receipt| receipt.id == id)
@@ -380,9 +501,20 @@ impl Database {
             undone.restored += restored;
             undone.kept += 1 - restored.min(1);
         }
-        transaction.commit().map_err(|e| e.to_string())?;
-        receipt.state = TitleState::Undone;
-        save_receipt(dir, &receipt)?;
+        // Noted before the titles are saved: an Undo that is not remembered
+        // would not last, so without the note nothing is put back.
+        let before = std::mem::replace(&mut receipt.state, TitleState::Undone);
+        receipt.unfinished = true;
+        save_receipt(dir, &receipt).map_err(|why| format!("Nothing was put back. {why}"))?;
+        if let Err(error) = transaction.commit() {
+            receipt.state = before;
+            receipt.unfinished = false;
+            let _ = save_receipt(dir, &receipt);
+            return Err(library_busy_words(&error.to_string(), true));
+        }
+        receipt.unfinished = false;
+        // When this fails, the next look finds the old titles in place.
+        let _ = save_receipt(dir, &receipt);
         Ok(undone)
     }
 }
