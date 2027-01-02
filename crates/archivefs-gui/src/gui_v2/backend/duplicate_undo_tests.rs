@@ -1279,7 +1279,7 @@ fn history_page_shows_pending_undo_only_on_the_matching_receipt() {
     let (requests, rx) = mpsc::channel();
     let (_answers, events) = mpsc::channel();
     app.backend = Backend::with_channels(requests, events);
-    app.repair_history = vec![other.record.clone(), fx.record.clone()];
+    app.repair_history = vec![other.record.clone(), fx.record.clone()].into();
     app.undo_history_entry(&fx.record.transaction.transaction_id);
     let (id, _) = rx.recv().unwrap();
     app.activity.jobs.get_mut(&id).unwrap().summary =

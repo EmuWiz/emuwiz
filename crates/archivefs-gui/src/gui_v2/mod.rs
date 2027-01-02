@@ -897,7 +897,7 @@ pub(super) struct App {
     repair_preview: Option<DuplicateRepairPreview>,
     repair_confirm: bool,
     repair_job: Option<u64>,
-    repair_history: Vec<DuplicateRepairRecord>,
+    repair_history: history_build::Shared<DuplicateRepairRecord>,
     /// The rename history has been read once: until then History shows
     /// [`history_view::CHECKING_RENAME_HISTORY`] and offers no Undo.
     repair_history_read: bool,
@@ -913,10 +913,12 @@ pub(super) struct App {
     undo_generation: u64,
     repair_result: Option<String>,
     playing_library: PlayingLibraryPageState,
-    playing_library_history: Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
+    playing_library_history:
+        history_build::Shared<archivefs_core::dat::rename_apply::model::RenameTransaction>,
     /// History records that are shown but never undone (legacy, unsealed,
     /// changed or unreadable).
-    journal_evidence: Vec<archivefs_core::dat::rename_apply::seal::JournalEvidence>,
+    journal_evidence:
+        history_build::Shared<archivefs_core::dat::rename_apply::seal::JournalEvidence>,
     playing_library_job: Option<PlayingLibraryJob>,
     playing_library_generation: u64,
     organisation: organisation::OrganisationState,
@@ -1172,7 +1174,7 @@ impl App {
             repair_preview: None,
             repair_confirm: false,
             repair_job: None,
-            repair_history: Vec::new(),
+            repair_history: Default::default(),
             repair_history_read: false,
             history_looked_again: None,
             history_asked_again: false,
@@ -1182,8 +1184,8 @@ impl App {
             undo_generation: 0,
             repair_result: None,
             playing_library: PlayingLibraryPageState::load(),
-            playing_library_history: Vec::new(),
-            journal_evidence: Vec::new(),
+            playing_library_history: Default::default(),
+            journal_evidence: Default::default(),
             playing_library_job: None,
             playing_library_generation: 0,
             organisation: organisation::OrganisationState::default(),
@@ -4544,9 +4546,9 @@ impl App {
                                     self.repair_history_read = true;
                                     self.history_asked_again = false;
                                     self.repair_history_failed = None;
-                                    self.journal_evidence = evidence;
-                                    self.repair_history = duplicates;
-                                    self.playing_library_history = playing_libraries;
+                                    self.journal_evidence = evidence.into();
+                                    self.repair_history = duplicates.into();
+                                    self.playing_library_history = playing_libraries.into();
                                     self.canonical_organisation_history = organisations.into();
                                     self.organisation.mame_reconstruction.history =
                                         mame_reconstructions;

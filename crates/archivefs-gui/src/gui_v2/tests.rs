@@ -204,7 +204,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         repair_preview: None,
         repair_confirm: false,
         repair_job: None,
-        repair_history: Vec::new(),
+        repair_history: Default::default(),
         // Tests start with the rename history read, as after the first answer.
         repair_history_read: true,
         history_looked_again: None,
@@ -215,8 +215,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         undo_generation: 0,
         repair_result: None,
         playing_library: crate::playing_library_page::PlayingLibraryPageState::load(),
-        playing_library_history: Vec::new(),
-        journal_evidence: Vec::new(),
+        playing_library_history: Default::default(),
+        journal_evidence: Default::default(),
         playing_library_job: None,
         playing_library_generation: 0,
         organisation: super::organisation::OrganisationState::default(),
@@ -2778,7 +2778,8 @@ fn equivalent_duplicate_undo_follows_its_own_record_when_history_reorders() {
             TransactionState::RolledBack,
             EntryState::RolledBack,
         ),
-    ];
+    ]
+    .into();
     app.router.current = Route::Section(Section::Duplicates);
     let _ = frame(&context, &mut app, [1280.0, 1400.0]);
     let strings = text(&frame(&context, &mut app, [1280.0, 1400.0]));

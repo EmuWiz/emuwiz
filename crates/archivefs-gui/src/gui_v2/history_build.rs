@@ -55,11 +55,11 @@ impl<T: Clone> DerefMut for Shared<T> {
 
 /// What a list is made from.
 pub(super) struct Inputs {
-    quarantine: Vec<DuplicateRepairRecord>,
-    playing_library: Vec<RenameTransaction>,
+    quarantine: Shared<DuplicateRepairRecord>,
+    playing_library: Shared<RenameTransaction>,
     organisation: Shared<RenameTransaction>,
     mame: Vec<RenameTransaction>,
-    evidence: Vec<JournalEvidence>,
+    evidence: Shared<JournalEvidence>,
     library: Arc<Library>,
 }
 
@@ -95,7 +95,9 @@ impl super::App {
     pub(super) fn refresh_history_model(&mut self) {
         if let Some(building) = self.history_building.take() {
             match building.answer.try_recv() {
-                Ok(entries) => self.history_built(entries, building.key, building.library),
+                Ok(entries) => super::frame_watch::timed("history: take the list", || {
+                    self.history_built(entries, building.key, building.library);
+                }),
                 // One at a time: what changed since is made after it.
                 Err(TryRecvError::Empty) => {
                     self.history_building = Some(building);
@@ -140,7 +142,7 @@ impl super::App {
     }
 
     pub(super) fn start_history_build(&mut self, key: u64) {
-        let inputs = self.history_inputs();
+        let inputs = super::frame_watch::timed("history: hand over", || self.history_inputs());
         let library = self.library.clone();
         let (sender, answer) = channel();
         let started = std::thread::Builder::new()
