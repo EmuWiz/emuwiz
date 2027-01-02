@@ -764,9 +764,63 @@ fn games_known_by_title_are_said_beside_the_result_and_never_as_verified() {
     assert!(with.starts_with(&without), "{with}");
     assert!(with.contains("4 games content-verified"), "{with}");
     assert!(
-        with.ends_with("Of those not verified, 5 are known by title."),
+        with.ends_with("Of those not verified, 5 are known by title only."),
         "{with}"
     );
     tally.counted = false;
     assert!(!plain_result(&tally).contains("by title"));
+}
+
+/// A game is in one part only: what the count has as verified or as
+/// recognised by ScummVM itself (neither is in its list of open games), and a
+/// file that has gone, is not counted as known by title.
+#[test]
+fn only_a_game_still_open_in_the_count_is_known_by_title() {
+    let check = |why| GameCheck { why };
+    let counts = CollectionCounts {
+        by_game: [
+            (1, check(CheckWhy::NoMatch)),
+            (2, check(CheckWhy::Ready)),
+            (3, check(CheckWhy::FileMoved)),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let open = |id| still_open(Some(&counts), id);
+    assert!(open(1) && open(2));
+    assert!(!open(3), "gone from its place");
+    assert!(!open(4), "verified, or recognised by ScummVM itself");
+    assert!(still_open(None, 4), "before the count");
+}
+
+/// DAT Catalogues gets the very number of the card, once per library and count.
+#[test]
+fn dat_catalogues_gets_the_titles_the_cards_have() {
+    use crate::gui_v2::tests::{archive, fixture};
+    use archivefs_core::dat::title_without_read::{SAVED_CHECKSUM_UNDATED, TitleWithoutRead};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let game = |id: i64| archive(id, &format!("Game {id}"), Some("SNES"));
+    let mut library = super::super::library::Library::new(vec![game(1), game(2)]);
+    let platform = library.games[0].platform.clone();
+    for game in &mut library.games {
+        game.know_title_without_read(TitleWithoutRead {
+            title: "Known Title".into(),
+            list: "A list".into(),
+            made_for: None,
+            source: SAVED_CHECKSUM_UNDATED,
+        });
+    }
+    app.library = std::sync::Arc::new(library);
+    // The second one is verified or recognised: not open in the count.
+    let why = CheckWhy::NoMatch;
+    app.auto_identify.counts = Some(CollectionCounts {
+        by_game: [(1, GameCheck { why })].into(),
+        ..Default::default()
+    });
+    let tallies = BTreeMap::from([(platform.clone(), Tally::default())]);
+    app.auto_identify.tallies = Some(std::sync::Arc::new(tallies));
+    app.titles_for_dat_catalogues();
+    let shown = app.auto_identify.tallies.as_ref().unwrap();
+    assert_eq!(shown[&platform].title_known, 1);
 }

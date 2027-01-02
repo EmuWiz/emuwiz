@@ -183,13 +183,25 @@ struct Card {
     installed: usize,
 }
 
+/// Whether the collection count has the game among those of a card that are
+/// not identified: not a verified one, not one ScummVM recognised, not one
+/// whose file has gone. Before the count, the Library's own word is all there is.
+fn still_open(counts: Option<&CollectionCounts>, id: i64) -> bool {
+    use archivefs_core::dat::game_check::CheckWhy;
+    counts.is_none_or(|counts| {
+        counts
+            .by_game
+            .get(&id)
+            .is_some_and(|check| check.why != CheckWhy::FileMoved)
+    })
+}
+
 fn know_titles(
     cards: &mut [Card],
     library: &super::library::Library,
     counts: Option<&CollectionCounts>,
 ) {
-    let known =
-        library.titles_known(|id| counts.is_none_or(|counts| counts.by_game.contains_key(&id)));
+    let known = library.titles_known(|id| still_open(counts, id));
     for card in cards {
         card.tally.title_known = known.get(card.platform.as_str()).copied().unwrap_or(0);
     }
@@ -218,7 +230,7 @@ pub(super) fn plain_result(tally: &Tally) -> String {
         return result;
     }
     format!(
-        "{result} Of those not verified, {} known by title.",
+        "{result} Of those not verified, {} known by title only.",
         match tally.title_known {
             1 => "1 is".to_owned(),
             n => format!("{} are", super::job_card::count(n as u64)),
@@ -315,9 +327,7 @@ impl App {
             return;
         };
         let counts = self.auto_identify.counts.as_ref();
-        let known = self
-            .library
-            .titles_known(|id| counts.is_none_or(|counts| counts.by_game.contains_key(&id)));
+        let known = self.library.titles_known(|id| still_open(counts, id));
         for (system, tally) in std::sync::Arc::make_mut(tallies) {
             tally.title_known = known.get(system.as_str()).copied().unwrap_or(0);
         }
@@ -571,11 +581,6 @@ impl App {
                 for (n, words, tone) in [
                     (tally.identified, "content-verified", Chip::Good),
                     (tally.by_scummvm, "identified by ScummVM", Chip::Good),
-                    (
-                        tally.title_known,
-                        "title known, not verified",
-                        Chip::Neutral,
-                    ),
                     (tally.choose, "need you", Chip::Attention),
                     (tally.first_check(), "awaiting first check", Chip::Neutral),
                     (tally.check_again, "to be checked again", Chip::Neutral),
@@ -591,6 +596,13 @@ impl App {
                     if n > 0 {
                         page_kit::status_chip(ui, &format!("{} {words}", count(n)), tone);
                     }
+                }
+                // Last, and "including": the chips before it add up to the
+                // games, and these are among them.
+                if tally.title_known > 0 {
+                    let words =
+                        format!("including {} known by title only", count(tally.title_known));
+                    page_kit::status_chip(ui, &words, Chip::Neutral);
                 }
                 let arcade_needs = arcade_state
                     .filter(|_| card.platform.eq_ignore_ascii_case("Arcade"))
