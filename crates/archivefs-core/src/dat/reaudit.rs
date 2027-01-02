@@ -1425,6 +1425,17 @@ fn with_package_lists(
     })
 }
 
+/// [`super::release_names::naming_rank`], after every other list where it is
+/// only what is left of an older revision.
+fn rank_of(ecosystem: super::model::DatEcosystem, name: &str, older_part: bool) -> u8 {
+    let rank = super::release_names::naming_rank(ecosystem, name);
+    if older_part {
+        super::release_names::rank_of_older_part(rank)
+    } else {
+        rank
+    }
+}
+
 /// The installed lists of PlayStation packages that are none of `platform`'s
 /// own. One that cannot be used now is left out: the system's own lists work
 /// without it.
@@ -1463,7 +1474,7 @@ fn package_lists(
             continue;
         }
         lists.push(PoolCatalogue {
-            rank: super::release_names::naming_rank(resolved.ecosystem, &display_name),
+            rank: rank_of(resolved.ecosystem, &display_name, one.older_part),
             kinds: rom_kinds(&resolved, platform),
             source_id,
             display_name,
@@ -1542,7 +1553,17 @@ fn catalogues_for(
         Err(CatalogueResolveError::NoCatalogueForPlatform { .. }) => {
             return Err(FirstMatchWait::NoCatalogue);
         }
-        Err(CatalogueResolveError::MultipleCandidates { candidates, .. }) => candidates,
+        Err(CatalogueResolveError::MultipleCandidates { mut candidates, .. }) => {
+            // What is left of older revisions is never what makes them too many.
+            if candidates.len() > MAX_CATALOGUES_PER_SYSTEM {
+                candidates.retain(|candidate| {
+                    !catalogues
+                        .values()
+                        .any(|one| one.older_part && one.reference == candidate.reference)
+                });
+            }
+            candidates
+        }
         Err(CatalogueResolveError::PlatformAmbiguity { candidates }) => {
             return Err(FirstMatchWait::CatalogueUnusable(format!(
                 "the catalogue names several systems ({}); choose its system first",
@@ -1595,7 +1616,8 @@ fn catalogues_for(
             not_eligible.push((platform.to_string(), name, why));
             continue;
         }
-        let rank = super::release_names::naming_rank(resolved.ecosystem, &name);
+        let older = configured.is_some_and(|one| one.older_part);
+        let rank = rank_of(resolved.ecosystem, &name, older);
         let kinds = rom_kinds(&resolved, platform);
         game_lists += usize::from(!super::library_verification::is_extras_list(
             &resolved.parsed,
@@ -2574,6 +2596,9 @@ enum Seen {
     Probable(Option<String>),
     /// Several entries fit, or the evidence conflicts.
     Ambiguous,
+    /// Like [`Self::Ambiguous`], because only some of its tracks or files
+    /// match: another revision of the same disc does that too.
+    SomeOfIt,
     /// Some of the game's disks match, and which; not the whole game.
     Partly(String),
     /// Exact matches only, but maybe not the whole game.
@@ -2602,6 +2627,11 @@ impl Seen {
                 if detail.starts_with(super::dim_contents::PARTLY) =>
             {
                 Self::Partly(detail)
+            }
+            DatVerificationState::Conflicting { detail }
+                if detail == super::chd_track_audit::FIRST_TRACK_ONLY =>
+            {
+                Self::SomeOfIt
             }
             DatVerificationState::AmbiguousMultipleCandidates { .. }
             | DatVerificationState::Conflicting { .. } => Self::Ambiguous,
@@ -3397,9 +3427,12 @@ fn own_lists_first(seen: &[Seen], pool: &[PoolCatalogue]) -> Vec<Seen> {
 /// and among the saved rows. Alone, a list decides as it always did. One
 /// helper for the one place the answers are judged.
 fn settle(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
-    let Some(official) = without_unofficial_doubts(seen, ranks) else {
+    let newest = newest_revisions_first(seen, ranks);
+    let asked = newest.as_deref().unwrap_or(seen);
+    let official = without_unofficial_doubts(asked, ranks);
+    if newest.is_none() && official.is_none() {
         return settle_official_first(seen, names, ranks);
-    };
+    }
     // Set aside or not, every match must be about the same read.
     let mut proofs = seen.iter().filter_map(|answer| match answer {
         Seen::Verified(identity) => Some(identity),
@@ -3410,7 +3443,69 @@ fn settle(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
     {
         return Settled::Unsettled("The file changed while it was being checked".into());
     }
-    settle_official_first(&official, names, ranks)
+    settle_official_first(official.as_deref().unwrap_or(asked), names, ranks)
+}
+
+/// Whether a list matched the file by a full checksum.
+fn proven(answer: &Seen) -> bool {
+    matches!(answer, Seen::Verified(identity) if matches!(
+        &identity.verification_state,
+        DatVerificationState::VerifiedSingleMatch { algorithm }
+            if exact_by_full_hash(algorithm)
+                || super::header_match::FULL_HASHES_AFTER_HEADER_REMOVAL
+                    .contains(&algorithm.as_str())
+    ))
+}
+
+/// What is left of an older revision speaks only where no newer list proves
+/// the file: a disc whose second track was corrected shares its first with
+/// the old one, and is not doubtful for that. The other way round, a file the
+/// older revision proves is not doubtful because the newer list knows some of
+/// its tracks. `None` when there is nothing to set aside.
+fn newest_revisions_first(seen: &[Seen], ranks: &[u8]) -> Option<Vec<Seen>> {
+    use super::release_names::{ranks_as_older_part, ranks_as_unofficial};
+    let is = |index: usize, kind: fn(u8) -> bool| ranks.get(index).is_some_and(|rank| kind(*rank));
+    let older = |index: usize| is(index, ranks_as_older_part);
+    if !(0..seen.len()).any(older) {
+        return None;
+    }
+    let name = |answer: &Seen| match answer {
+        Seen::Verified(identity) => identity.canonical.canonical_dat_name.clone(),
+        _ => None,
+    };
+    let by = |wanted: &dyn Fn(usize) -> bool| -> Vec<Option<String>> {
+        seen.iter()
+            .enumerate()
+            .filter(|(index, answer)| {
+                wanted(*index) && ranks.get(*index) != Some(&u8::MAX) && proven(answer)
+            })
+            .map(|(_, answer)| name(answer))
+            .collect()
+    };
+    let official = by(&|index| !older(index) && !is(index, ranks_as_unofficial));
+    let newer = by(&|index| !older(index));
+    let by_older = official.is_empty() && !by(&older).is_empty();
+    Some(
+        seen.iter()
+            .enumerate()
+            .map(|(index, answer)| {
+                // An unofficial list does not overrule an official one's past.
+                let above = if is(index, ranks_as_unofficial) {
+                    &newer
+                } else {
+                    &official
+                };
+                let agrees = name(answer).is_some_and(|own| above.contains(&Some(own)));
+                if (older(index) && !above.is_empty() && !agrees)
+                    || (by_older && matches!(answer, Seen::SomeOfIt))
+                {
+                    Seen::NoEntry
+                } else {
+                    answer.clone()
+                }
+            })
+            .collect(),
+    )
 }
 
 /// The answers with those of unofficial lists set aside, when an official list
@@ -3434,15 +3529,7 @@ fn without_unofficial_doubts(seen: &[Seen], ranks: &[u8]) -> Option<Vec<Seen>> {
         .iter()
         .enumerate()
         .filter(|(index, answer)| {
-            !unofficial(*index)
-                && ranks.get(*index) != Some(&u8::MAX)
-                && matches!(answer, Seen::Verified(identity) if matches!(
-                    &identity.verification_state,
-                    DatVerificationState::VerifiedSingleMatch { algorithm }
-                        if exact_by_full_hash(algorithm)
-                            || super::header_match::FULL_HASHES_AFTER_HEADER_REMOVAL
-                                .contains(&algorithm.as_str())
-                ))
+            !unofficial(*index) && ranks.get(*index) != Some(&u8::MAX) && proven(answer)
         })
         .map(|(_, answer)| name(answer))
         .collect();
@@ -3533,7 +3620,10 @@ fn settle_among(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
         }
         return Settled::Unsettled(format!("Not settled by {}: {why}", names[index]));
     }
-    if let Some(index) = seen.iter().position(|s| matches!(s, Seen::Ambiguous)) {
+    if let Some(index) = seen
+        .iter()
+        .position(|s| matches!(s, Seen::Ambiguous | Seen::SomeOfIt))
+    {
         return Settled::Ambiguous(format!("{}{LISTED_MORE_THAN_ONCE}", names[index]));
     }
     // Like the above, another list's match does not settle it.
@@ -3720,8 +3810,8 @@ fn same_result(
 /// verified or ambiguous (#501).
 fn seen_for_finding(identity: PersistedLibraryDatIdentity, member_hit: bool) -> Seen {
     match Seen::of(identity) {
-        seen @ (Seen::Verified(_) | Seen::Ambiguous | Seen::Partly(_)) => seen,
-        _ if member_hit => Seen::Ambiguous,
+        seen @ (Seen::Verified(_) | Seen::Ambiguous | Seen::SomeOfIt | Seen::Partly(_)) => seen,
+        _ if member_hit => Seen::SomeOfIt,
         seen => seen,
     }
 }
@@ -3886,7 +3976,7 @@ fn screen_pool(
                 // never "not listed".
                 let seen = match Seen::of_reason(&exclusion.reason) {
                     Seen::NotWhole => Seen::NotWhole,
-                    _ if screened.member_hits.contains(&exclusion.path) => Seen::Ambiguous,
+                    _ if screened.member_hits.contains(&exclusion.path) => Seen::SomeOfIt,
                     seen => seen,
                 };
                 this.insert(*id, seen);

@@ -2805,6 +2805,7 @@ mod carry_over_once_tests {
                 sha256: Some(sha.to_string()),
                 revision: None,
                 needs_system: false,
+                older_part: false,
                 naming: Default::default(),
             },
         )

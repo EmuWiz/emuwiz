@@ -563,3 +563,60 @@ fn an_unofficial_list_never_makes_an_official_match_doubtful() {
         describe(&unsure)
     );
 }
+
+/// What is left of an older revision speaks where the newest lists prove
+/// nothing. A disc whose second track was corrected shares its first with the
+/// old one: each is verified by the revision that has it.
+#[test]
+fn an_older_revision_and_a_newer_one_never_make_each_others_discs_doubtful() {
+    use super::super::release_names::rank_of_older_part;
+    let newest = naming_rank(DatEcosystem::Redump, "Synthetic System");
+    let low = naming_rank(DatEcosystem::NoIntro, "Synthetic System (Aftermarket)");
+    let older = rank_of_older_part(newest);
+    let names = ["newest".to_string(), "older".to_string()];
+    let disc = || verified(DatEcosystem::Redump, "Disc (Europe)");
+    let other = || verified(DatEcosystem::Redump, "Other Name (Europe)");
+    let verified_by = |seen: &[Seen], ranks: &[u8]| match settle(seen, &names, ranks) {
+        Settled::Match(indexes) => indexes,
+        settled => panic!("{}", describe(&settled)),
+    };
+    for doubt in [Seen::SomeOfIt, Seen::Ambiguous, Seen::NotWhole, other()] {
+        assert_eq!(verified_by(&[disc(), doubt], &[newest, older]), [0]);
+    }
+    assert_eq!(
+        verified_by(&[Seen::SomeOfIt, disc()], &[newest, older]),
+        [1]
+    );
+    assert_eq!(verified_by(&[Seen::NoEntry, disc()], &[newest, older]), [1]);
+    // An unofficial list does not take the name from an official one's past.
+    assert_eq!(verified_by(&[other(), disc()], &[low, older]), [1]);
+    // Between two lists in their newest form nothing changes, and a newer list
+    // that has the file twice still says so.
+    for (seen, ranks) in [
+        ([disc(), Seen::SomeOfIt], [newest, newest]),
+        ([Seen::SomeOfIt, disc()], [newest, newest]),
+        ([Seen::Ambiguous, disc()], [newest, older]),
+        ([Seen::SomeOfIt, Seen::SomeOfIt], [newest, older]),
+    ] {
+        let settled = settle(&seen, &names, &ranks);
+        assert!(
+            !matches!(settled, Settled::Match(_)),
+            "{}",
+            describe(&settled)
+        );
+    }
+}
+
+/// How an entry of the catalogue list is known to be such a part.
+#[test]
+fn what_is_left_of_an_older_revision_is_told_by_its_origin() {
+    use super::super::older_entries::{is_from_pack, is_older_part, pack_origin};
+    for older in [true, false] {
+        let origin = pack_origin(older);
+        assert!(is_from_pack(Some(&origin)));
+        assert_eq!(is_older_part(Some(&origin)), older);
+    }
+    let beside = super::super::catalogue_import::older_origin("some-list", "1");
+    assert!(is_older_part(Some(&beside)) && !is_from_pack(Some(&beside)));
+    assert!(!is_older_part(None) && !is_from_pack(Some("added via GUI")));
+}

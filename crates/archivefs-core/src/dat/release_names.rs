@@ -90,10 +90,24 @@ pub fn naming_rank(ecosystem: super::model::DatEcosystem, list: &str) -> u8 {
 /// official list can have.
 const UNOFFICIAL: u8 = 4;
 
+/// What is added for what is left of an older revision: every list in its
+/// newest form names a game before it.
+const OLDER: u8 = 8;
+
+/// `rank` for what is left of an older revision.
+pub(crate) fn rank_of_older_part(rank: u8) -> u8 {
+    if rank == u8::MAX { rank } else { rank | OLDER }
+}
+
+/// Whether `rank` is that of what is left of an older revision.
+pub(crate) fn ranks_as_older_part(rank: u8) -> bool {
+    rank != u8::MAX && rank & OLDER != 0
+}
+
 /// Whether `rank`, from [`naming_rank`], is that of a list of unofficial
 /// releases. A MAME software list is none.
 pub fn ranks_as_unofficial(rank: u8) -> bool {
-    (UNOFFICIAL..u8::MAX).contains(&rank)
+    rank != u8::MAX && rank & UNOFFICIAL != 0
 }
 
 /// Whether a list, by its own name, holds aftermarket, homebrew, translated or

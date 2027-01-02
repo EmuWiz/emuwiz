@@ -6637,7 +6637,11 @@ impl DatSourcesPageState {
                         );
                     let entry = DatSourceEntry {
                         display_name: name.clone(),
-                        origin: Some("browser-assisted No-Intro pack import".to_string()),
+                        origin: Some(archivefs_core::dat::older_entries::pack_origin(
+                            source.artifact_name.starts_with(
+                                archivefs_core::identity_source::no_intro::OLDER_ENTRIES,
+                            ),
+                        )),
                         ..DatSourceEntry::new(
                             self.draft.suggest_id(&source.artifact_path),
                             name,
@@ -6693,7 +6697,7 @@ impl DatSourcesPageState {
             .entries()
             .iter()
             .filter(|entry| {
-                entry.origin.as_deref() == Some("browser-assisted No-Intro pack import")
+                archivefs_core::dat::older_entries::is_from_pack(entry.origin.as_deref())
             })
             .cloned()
             .collect();
@@ -6744,7 +6748,11 @@ impl DatSourcesPageState {
                         );
                     let entry = DatSourceEntry {
                         display_name: name.clone(),
-                        origin: Some("browser-assisted No-Intro pack import".to_string()),
+                        origin: Some(archivefs_core::dat::older_entries::pack_origin(
+                            source.artifact_name.starts_with(
+                                archivefs_core::identity_source::no_intro::OLDER_ENTRIES,
+                            ),
+                        )),
                         ..DatSourceEntry::new(
                             self.draft.suggest_id(&source.artifact_path),
                             name,

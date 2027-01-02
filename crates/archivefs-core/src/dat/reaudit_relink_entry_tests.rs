@@ -139,6 +139,7 @@ fn run_beside(list_text: String, installed_id: &str, older: Option<String>) -> R
             sha256: Some(digest),
             revision: Some("2026-12-29".into()),
             needs_system: false,
+            older_part: false,
             naming: Default::default(),
         },
     )]
@@ -298,6 +299,7 @@ fn results_find_their_list_when_its_id_is_another_lists_now() {
                 // As in real use: a list file has its version inside only.
                 revision: None,
                 needs_system: false,
+                older_part: false,
                 naming: Default::default(),
             },
         )
@@ -395,6 +397,7 @@ fn a_list_that_only_moved_keeps_its_results_current() {
             sha256: Some(crate::save_continuity::sha256_hex(&fs::read(path).unwrap())),
             revision: Some("2026-12-29".into()),
             needs_system: false,
+            older_part: false,
             naming: Default::default(),
         };
         [("pack-1".to_string(), list)].into()

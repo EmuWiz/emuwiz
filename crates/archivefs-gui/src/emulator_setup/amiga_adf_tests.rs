@@ -324,6 +324,7 @@ fn preflight_local(
             sha256: None,
             revision: None,
             needs_system: false,
+            older_part: false,
             naming: Default::default(),
         },
     );
@@ -542,6 +543,7 @@ fn a_file_that_left_the_library_is_refused_at_click_time() {
             sha256: None,
             revision: None,
             needs_system: false,
+            older_part: false,
             naming: Default::default(),
         },
     );

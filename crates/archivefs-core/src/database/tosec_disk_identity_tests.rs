@@ -184,6 +184,7 @@ impl Lab {
                 sha256: Some(hex(&Sha256::digest(fs::read(&dat).unwrap()))),
                 revision: Some(VERSION.into()),
                 needs_system: false,
+                older_part: false,
                 naming: Default::default(),
             },
         );

@@ -19,10 +19,10 @@ use super::catalogue_selection::CatalogueInventoryInputs;
 use super::consulted_lists::consulted_lists;
 use super::limits::DatLimits;
 use super::model::{DatEcosystem, DatSource};
-use super::older_entries::{Names, OLDER_ENTRIES, OnlyThere};
+use super::older_entries::{Names, OLDER_ENTRIES, OLDER_ORIGIN, OnlyThere};
 use super::sources::{
-    DatSourceEntry, DatSourceHealth, DatSourceKind, DatSourceRegistry, sniff_dat_format,
-    validate_dat_source,
+    DatSourceEntry, DatSourceHealth, DatSourceKind, DatSourceRegistry, MAX_DISPLAY_NAME_BYTES,
+    sniff_dat_format, validate_dat_source,
 };
 use crate::identity_source::managed_snapshot::{
     ManagedSourceDescriptor, ManagedSourceKind, ManagedSourceMetadata, ManagedSourceReference,
@@ -32,9 +32,6 @@ use crate::identity_source::no_intro::each_list;
 
 /// How the origin of an imported list begins; where it was follows.
 pub const IMPORT_ORIGIN: &str = "imported from ";
-/// How the origin of what stays of an older revision begins: which entry has
-/// the newer one follows, and which import it was.
-const OLDER_ORIGIN: &str = "older revision beside ";
 /// The folder of the managed store the lists are kept in.
 pub const STORE_FOLDER: &str = "lists";
 const MAX_LIST_BYTES: u64 = 256 * 1024 * 1024;
@@ -81,6 +78,8 @@ pub struct OlderList {
     pub name: String,
     pub path: PathBuf,
     pub health: DatSourceHealth,
+    /// It is cut from one the person switched off.
+    pub off: bool,
 }
 
 /// What is left of older revisions beside the entry `id`.
@@ -573,7 +572,14 @@ fn keep_what_it_lacks(
             file,
         };
         let path = keep(root, &found).map_err(|error| error.to_string())?;
-        let shown = format!("{} (older revision, {version})", list.name);
+        let end = format!(" (older revision, {version})");
+        let room = MAX_DISPLAY_NAME_BYTES.saturating_sub(end.len());
+        let mut front = list.name.clone();
+        while front.len() > room {
+            front.pop();
+        }
+        let shown = front + &end;
+        let off = !entry.enabled;
         let entry = DatSourceEntry::new(
             "older".into(),
             shown.clone(),
@@ -592,6 +598,7 @@ fn keep_what_it_lacks(
             name: shown,
             health: checked.to_health(&path, DatSourceKind::File),
             path,
+            off,
         });
     }
     let list = &mut done.lists[at];
@@ -778,6 +785,7 @@ pub fn enter(
                     origin: Some(older_origin(id, batch)),
                     ..was
                 };
+                entry.enabled &= !older.off;
                 entry.set_health(older.health.clone());
                 registry.add(entry).map_err(|error| error.to_string())?;
             }

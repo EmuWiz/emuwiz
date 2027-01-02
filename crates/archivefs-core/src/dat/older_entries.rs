@@ -11,6 +11,34 @@ use super::model::{DatGameEntry, DatRomEntry};
 /// How such a list is told apart from the others.
 pub const OLDER_ENTRIES: &str = "older revision: ";
 
+/// How the origin of what stays of an older revision begins: which entry has
+/// the newer one follows, and which import it was.
+pub(crate) const OLDER_ORIGIN: &str = "older revision beside ";
+/// The origin of every list from a No-Intro pack.
+pub const PACK_ORIGIN: &str = "browser-assisted No-Intro pack import";
+/// Follows it where only an older revision's entries are left.
+const OF_OLDER: &str = ", older revision";
+
+/// The origin of a list from a No-Intro pack; `older`, one of what is left of
+/// an older revision.
+pub fn pack_origin(older: bool) -> String {
+    format!("{PACK_ORIGIN}{}", if older { OF_OLDER } else { "" })
+}
+
+/// Whether a list is from a No-Intro pack.
+pub fn is_from_pack(origin: Option<&str>) -> bool {
+    origin
+        .and_then(|origin| origin.strip_prefix(PACK_ORIGIN))
+        .is_some_and(|rest| rest.is_empty() || rest == OF_OLDER)
+}
+
+/// Whether a list is what is left of an older revision beside a newer one.
+pub fn is_older_part(origin: Option<&str>) -> bool {
+    origin.is_some_and(|origin| {
+        origin.starts_with(OLDER_ORIGIN) || origin.strip_prefix(PACK_ORIGIN) == Some(OF_OLDER)
+    })
+}
+
 /// What lists name, by checksum and by game.
 #[derive(Default)]
 pub(crate) struct Names {

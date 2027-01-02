@@ -160,6 +160,7 @@ fn configure_at(content: &mut RommVerifiedContent, dat: &Path) {
             sha256: Some(CATALOGUE_SHA256.into()),
             revision: Some("v1".into()),
             needs_system: false,
+            older_part: false,
             naming: Default::default(),
         },
     );
@@ -507,6 +508,7 @@ fn a_managed_catalogue_updated_to_a_new_snapshot_is_a_change() {
             sha256: Some(CATALOGUE_SHA256.into()),
             revision: Some("v1".into()),
             needs_system: false,
+            older_part: false,
             naming: Default::default(),
         },
     );

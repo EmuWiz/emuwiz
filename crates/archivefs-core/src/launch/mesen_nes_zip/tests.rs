@@ -244,6 +244,7 @@ fn catalogue(path: &Path) -> ConfiguredCatalogue {
         sha256: Some(sha256_hex(&fs::read(path).unwrap())),
         revision: None,
         needs_system: false,
+        older_part: false,
         naming: Default::default(),
     }
 }
