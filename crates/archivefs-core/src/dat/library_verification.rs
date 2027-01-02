@@ -225,6 +225,9 @@ pub struct VerificationPreview {
     /// Library rows that are links read through to a game file on this
     /// computer (results are saved under the link).
     links_followed: BTreeSet<PathBuf>,
+    /// The network mounts those links may lead into: only where the person
+    /// asked for the game, and the mount answered.
+    link_mounts_allowed: BTreeSet<PathBuf>,
     // Frozen physical audit population, including descriptor companions that
     // are not Library rows. Only scope.eligible may receive saved identities.
     targets: CatalogueAuditTargets,
@@ -959,6 +962,7 @@ fn preview_verification(
             .flatten(),
         fingerprints: BTreeMap::new(),
         links_followed: BTreeSet::new(),
+        link_mounts_allowed: BTreeSet::new(),
         targets: CatalogueAuditTargets::default(),
         _snapshot: snapshot,
         single_game: single.is_some() || chosen_rows.is_some(),
@@ -1057,6 +1061,7 @@ fn preview_verification(
         // A link to a game file on this computer is read through it; the
         // library row (the link) stays what results are saved under.
         let mut link_into_archive = false;
+        let mut link_into_remote = false;
         if metadata
             .as_ref()
             .is_ok_and(|metadata| metadata.file_type().is_symlink())
@@ -1094,15 +1099,29 @@ fn preview_verification(
                     link_into_archive = class == StorageClass::LocalArchiveMount;
                     metadata = std::fs::metadata(&path);
                 }
+                // On network storage: like a game file kept there itself, read
+                // only when the person asked, and only where it answers.
                 Resolved::File { target, .. } => {
-                    preview.exclusions.push(VerificationExclusion {
-                        path,
-                        reason: format!(
-                            "A link to a game on network storage or a drive that is not answering ({}): not read",
-                            target.display()
-                        ),
-                    });
-                    continue;
+                    if !reads_remote(row.id) {
+                        preview.remote_skipped.add(0);
+                        preview.exclusions.push(VerificationExclusion {
+                            path,
+                            reason: REMOTE_NOT_READ.into(),
+                        });
+                        continue;
+                    }
+                    if let Err(why) = preview.allow_remote_link(&path) {
+                        preview.exclusions.push(VerificationExclusion {
+                            path,
+                            reason: format!(
+                                "A link to a game that cannot be read now ({}): {why}",
+                                target.display()
+                            ),
+                        });
+                        continue;
+                    }
+                    link_into_remote = true;
+                    metadata = std::fs::metadata(&path);
                 }
                 Resolved::Unsupported(why) => {
                     preview
@@ -1168,6 +1187,11 @@ fn preview_verification(
         if link_into_archive {
             preview
                 .local_archive_included
+                .add(read_volume(&path, metadata.len()));
+            remote_files.insert(path.clone());
+        } else if link_into_remote {
+            preview
+                .remote_included
                 .add(read_volume(&path, metadata.len()));
             remote_files.insert(path.clone());
         } else if preview.links_followed.contains(&path) {
@@ -1467,6 +1491,28 @@ impl VerificationPreview {
                             | LOCAL_ARCHIVE_NOT_READ
                     )
                 }))
+    }
+
+    /// Lets this check read the game the library link at `path` leads to on
+    /// network storage the person asked to have read, or says in plain words
+    /// why it cannot be. Asks the mount within a bounded time, never the game.
+    fn allow_remote_link(&mut self, path: &Path) -> Result<(), String> {
+        use crate::safe_read::library_link_cause;
+        use crate::scan_links::{BrokenLinkCause, library_link_roots};
+        match library_link_cause(path, &library_link_roots(path)) {
+            None => Ok(()),
+            Some(BrokenLinkCause::NotChecked { mount }) => {
+                let asked = library_link_roots(path).with_remote_mounts_allowed([&mount]);
+                match library_link_cause(path, &asked) {
+                    None => {
+                        self.link_mounts_allowed.insert(mount);
+                        Ok(())
+                    }
+                    Some(cause) => Err(cause.label()),
+                }
+            }
+            Some(cause) => Err(cause.label()),
+        }
     }
 
     /// The honest result of [`Self::reads_nothing`]: the
@@ -1776,8 +1822,9 @@ impl VerificationPreview {
         let targets = AuditTargets::Catalogue(population);
         // A followed game link is opened by the reading rules the scanner and
         // launching use for library links ([`TrustedRoots::with_library_links`]):
-        // a regular file anywhere except the refused places, never through an
-        // unchecked remote mount. Nothing is ever written through it.
+        // a regular file anywhere except the refused places, through a remote
+        // mount only where the person asked for the game and it still answers.
+        // Nothing is ever written through it.
         let with_links;
         let trusted = if self.links_followed.is_empty() {
             trusted
@@ -1789,7 +1836,7 @@ impl VerificationPreview {
                         .filter_map(|link| link.parent().map(Path::to_path_buf)),
                 ),
             )
-            .with_library_links();
+            .with_remote_mounts_allowed(&self.link_mounts_allowed);
             &with_links
         };
         let mut outcome =
