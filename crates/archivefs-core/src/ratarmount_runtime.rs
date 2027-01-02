@@ -166,8 +166,8 @@ fn choose_with(
     ))
 }
 
-/// Every Ratarmount in the places programs are kept: the search path, the
-/// usual `bin` folders, and a folder of its own under `/opt`.
+/// Every Ratarmount in the places programs are kept: the search path and the
+/// usual `bin` folders. One kept elsewhere is chosen in Settings.
 fn on_this_computer() -> Vec<String> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).collect())
@@ -176,25 +176,12 @@ fn on_this_computer() -> Vec<String> {
     if let Some(home) = std::env::var_os("HOME") {
         dirs.push(Path::new(&home).join(".local/bin"));
     }
-    ratarmounts_in(&dirs, Path::new("/opt"))
+    ratarmounts_in(&dirs)
 }
 
-fn ratarmounts_in(dirs: &[PathBuf], opt: &Path) -> Vec<String> {
-    let mut own_folders: Vec<PathBuf> = std::fs::read_dir(opt)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| {
-            let name = entry.file_name();
-            name.to_string_lossy()
-                .to_lowercase()
-                .starts_with("ratarmount")
-        })
-        .flat_map(|entry| [entry.path(), entry.path().join("bin")])
-        .collect();
-    own_folders.sort();
+fn ratarmounts_in(dirs: &[PathBuf]) -> Vec<String> {
     let mut programs: Vec<String> = Vec::new();
-    for dir in dirs.iter().chain(&own_folders) {
+    for dir in dirs {
         let program = dir.join("ratarmount");
         if let Some(name) = program.to_str()
             && program.is_absolute()
@@ -802,27 +789,62 @@ mod tests {
     }
 
     #[test]
-    fn a_ratarmount_in_a_folder_of_its_own_is_found() {
+    fn every_ratarmount_where_programs_are_kept_is_found_once() {
         let dir = tempfile::tempdir().unwrap();
-        let usual = dir.path().join("bin");
-        let opt = dir.path().join("opt");
-        for made in [
-            "bin/ratarmount",
-            "opt/Ratarmount-new/ratarmount",
-            "opt/ratarmount2/bin/ratarmount",
-            "opt/other/ratarmount",
-        ] {
-            let path = dir.path().join(made);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, "").unwrap();
+        let [first, second, without] = ["first", "second", "without"].map(|d| dir.path().join(d));
+        for made in [&first, &second, &without] {
+            std::fs::create_dir(made).unwrap();
         }
-        let found = ratarmounts_in(&[usual.clone(), usual.clone()], &opt);
-        let names = [
-            "bin/ratarmount",
-            "opt/Ratarmount-new/ratarmount",
-            "opt/ratarmount2/bin/ratarmount",
-        ]
-        .map(|name| dir.path().join(name).display().to_string());
-        assert_eq!(found, names);
+        let programs = [&first, &second].map(|d| d.join("ratarmount"));
+        for program in &programs {
+            std::fs::write(program, "").unwrap();
+        }
+        let found = ratarmounts_in(&[first.clone(), without, second, first, "bin".into()]);
+        assert_eq!(found, programs.map(|path| path.display().to_string()));
+    }
+
+    /// No corrected Ratarmount anywhere: every archive but the ZIP that the
+    /// usual one could misread is opened with the usual one, as before.
+    #[test]
+    fn without_a_corrected_ratarmount_all_other_archives_open_as_before() {
+        use zip::CompressionMethod::{Deflated, Stored};
+        let dir = tempfile::tempdir().unwrap();
+        let zip_of = |name: &str, methods: &[zip::CompressionMethod]| {
+            let path = dir.path().join(name);
+            let mut writer = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+            for (index, method) in methods.iter().enumerate() {
+                let options = zip::write::SimpleFileOptions::default().compression_method(*method);
+                writer.start_file(format!("{index}.bin"), options).unwrap();
+                writer.write_all(&[5; 300]).unwrap();
+            }
+            writer.finish().unwrap();
+            path
+        };
+        let other = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let judge = |_: &str| {
+            Some(Judged {
+                faulty: true,
+                tried: true,
+                python: Some((3, 12, 3)),
+            })
+        };
+        let nothing_else = Vec::new;
+        let choose = |archive: &Path| {
+            choose_with("usual", None, &nothing_else, &|| exposed(archive), &judge)
+        };
+        for archive in [
+            zip_of("one.zip", &[Stored]),
+            zip_of("packed.zip", &[Deflated, Deflated]),
+            other("game.7z", b"7z\xbc\xaf\x27\x1c"),
+            other("game.rar", b"Rar!\x1a\x07\x01\x00"),
+            other("game.tar.gz", b"\x1f\x8b\x08"),
+        ] {
+            assert_eq!(choose(&archive), Ok("usual".to_string()), "{archive:?}");
+        }
+        assert!(choose(&zip_of("tracks.zip", &[Stored, Stored])).is_err());
     }
 }
