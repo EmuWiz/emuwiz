@@ -81,8 +81,9 @@ pub(super) struct Tally {
     /// since. Only these are ever told to be checked "again"; the rest of
     /// `not_checked` wait for their first check.
     pub check_again: usize,
-    /// Of `not_checked`: the file cannot be read now, or is on network
-    /// storage that is read only when asked. Not a game awaiting its turn.
+    /// Of `not_checked`: the file cannot be reached now
+    /// (`CheckState::StorageUnavailable`), so no check can start. A game on
+    /// network storage can be checked when asked: it awaits its first check.
     pub out_of_reach: usize,
     /// No catalogue that could check them is installed.
     pub no_catalogue: usize,
@@ -115,7 +116,7 @@ impl Tally {
             + waiting(WaitingFor::FileAccess)
             + waiting(WaitingFor::NetworkStorage);
         self.check_again += part.needs_checking_again;
-        self.out_of_reach += waiting(WaitingFor::FileAccess) + waiting(WaitingFor::NetworkStorage);
+        self.out_of_reach += waiting(WaitingFor::FileAccess);
         self.no_catalogue += waiting(WaitingFor::Catalogue);
         self.no_system += waiting(WaitingFor::SystemKnown);
         self.counted = true;
@@ -215,7 +216,7 @@ pub(super) fn plain_result(tally: &Tally) -> String {
         (tally.choose, "need you to say which title is yours"),
         (tally.first_check(), "awaiting first check"),
         (tally.check_again, "to be checked again"),
-        (tally.out_of_reach, "out of reach or on network storage"),
+        (tally.out_of_reach, "on storage that cannot be reached"),
         (tally.no_catalogue, "without a suitable catalogue"),
         (tally.not_listed, "checked, no catalogue match"),
         (tally.not_confirmed, "checked but not confirmed"),
@@ -498,7 +499,7 @@ impl App {
                     (tally.choose, "need you", Chip::Attention),
                     (tally.first_check(), "awaiting first check", Chip::Neutral),
                     (tally.check_again, "to be checked again", Chip::Neutral),
-                    (tally.out_of_reach, "out of reach", Chip::Neutral),
+                    (tally.out_of_reach, "cannot be reached", Chip::Neutral),
                     (
                         tally.no_catalogue,
                         "without a suitable catalogue",
@@ -686,7 +687,7 @@ fn out_of_reach_words(games: usize) -> String {
         return String::new();
     }
     format!(
-        " {} {} out of reach or on network storage, which I read only when you ask.",
+        " {} {} on storage that cannot be reached now. Reconnect it to check them.",
         lists::games(games),
         if games == 1 { "is" } else { "are" },
     )
