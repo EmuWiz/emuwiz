@@ -30136,6 +30136,39 @@ echo "$out"
                 CoverageSourceScope::assigned_to(platform, Some("v1"))
             }
 
+            /// The No-Intro list registered twice gives one file two saved
+            /// results; it is still one file of the collection.
+            #[test]
+            fn a_file_counts_once_for_each_provider_that_verified_it() {
+                let (root, mut database) = open("cov-by-provider");
+                let a = on_platform(&mut database, "A.gba", "Game Boy Advance");
+                let b = on_platform(&mut database, "B.gba", "Game Boy Advance");
+                on_platform(&mut database, "C.gba", "Game Boy Advance");
+                persist_verified(&mut database, a, "no-intro-gba", "Game A");
+                persist_verified(&mut database, a, "no-intro-gba-again", "Game A");
+                persist_verified(&mut database, b, "no-intro-gba", "Game B");
+                database
+                    .persist_library_dat_identity(
+                        a,
+                        &verified(
+                            "tosec-gba",
+                            DatEcosystem::Tosec,
+                            Some("v1"),
+                            "Game A",
+                            DatAuditCompleteness::Exhaustive,
+                        ),
+                    )
+                    .unwrap();
+
+                let counts = database.verified_files_by_ecosystem().unwrap();
+                let mut gba = counts["Game Boy Advance"].clone();
+                gba.sort();
+                assert_eq!(gba, [(DatEcosystem::NoIntro, 2), (DatEcosystem::Tosec, 1)]);
+
+                database.close().unwrap();
+                let _ = fs::remove_dir_all(&root);
+            }
+
             // --- explicit-platform scope (items 7-11, 15) --------------
 
             #[test]
