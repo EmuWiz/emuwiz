@@ -313,10 +313,17 @@ fn observe_zip_platform_in_temp_dir(path: &Path, temp_dir: &Path) -> MemberPlatf
     let file = archive.into_inner();
     // Through a link: it still leads to the same place, and the file there is
     // still the one that was read.
-    let unchanged_target = linked.as_ref().map(|opened| {
-        opened.still_matches(&file)
-            && open_row(path).is_ok_and(|(_, now)| now.as_ref() == Some(opened))
-    });
+    let mut unchanged_target = None;
+    if let Some(opened) = &linked {
+        let now = match open_row(path) {
+            // The storage went away after the last read: not a changed file.
+            Err(refusal) if is_about_the_way(&refusal) => {
+                return MemberPlatformObservation::NotReached(refusal.detail());
+            }
+            now => now.ok().and_then(|(_, now)| now),
+        };
+        unchanged_target = Some(opened.still_matches(&file) && now.as_ref() == Some(opened));
+    }
     let same_file = unchanged_target.unwrap_or_else(|| {
         file.metadata()
             .ok()
