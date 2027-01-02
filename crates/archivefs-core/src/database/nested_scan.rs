@@ -343,6 +343,20 @@ pub(super) fn unchanged_parts(plans: &[AreaPlan]) -> HashSet<PathBuf> {
         .collect()
 }
 
+/// The games in what is not entered: still listed, without being found again.
+pub(super) fn unentered_games(plans: &[AreaPlan]) -> Vec<PathBuf> {
+    plans
+        .iter()
+        .filter_map(|plan| Some((plan, plan.known()?)))
+        .flat_map(|(plan, (look, behind))| {
+            plan.rows
+                .iter()
+                .filter(|row| look.is_kept(&row.at, &behind.parts))
+                .map(|row| plan.path.join(&row.at))
+        })
+        .collect()
+}
+
 /// Whether nothing saved about the file at `path` counts any more: its archive
 /// changed.
 pub(super) fn is_fresh(plans: &[AreaPlan], path: &Path) -> bool {

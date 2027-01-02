@@ -174,6 +174,22 @@ fn is_archive_name(path: &Path) -> bool {
         })
 }
 
+/// Whether `path` is one volume of an archive in several files: a change in it
+/// changes what the first one shows.
+fn is_a_volume(path: &Path) -> bool {
+    let (Some(stem), Some(ending)) = (
+        path.file_stem().and_then(|stem| stem.to_str()),
+        path.extension().and_then(|ending| ending.to_str()),
+    ) else {
+        return false;
+    };
+    let digits = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    let ending = ending.to_ascii_lowercase();
+    let stem = stem.to_ascii_lowercase();
+    (ending.len() == 3 && digits(ending.trim_start_matches(['r', 'z'])))
+        || (ending == "rar" && stem.rsplit_once(".part").is_some_and(|(_, n)| digits(n)))
+}
+
 /// A file or folder behind a mount.
 struct Shown {
     /// Where the mount shows it.
@@ -638,7 +654,10 @@ impl ArchiveMounts {
                     .is_some_and(|above| parts.contains_key(above))
             })
         });
-        if nested || parts.len() > MAX_PARTS {
+        let volumes = found
+            .iter()
+            .any(|shown| !shown.is_dir && is_a_volume(&shown.at));
+        if nested || volumes || parts.len() > MAX_PARTS {
             parts.clear();
         }
         let (mut whole, mut rest) = (Sign::default(), Sign::default());
@@ -959,11 +978,7 @@ impl ArchiveMounts {
 
 /// Whether `args` started the program that made the mount at `point`.
 fn mounts_at(args: &[String], point: &Path) -> bool {
-    args.last().is_some_and(|last| Path::new(last) == point)
-        && args
-            .iter()
-            .take(3)
-            .any(|arg| arg.rsplit('/').next() == Some("ratarmount"))
+    args.last().is_some_and(|last| Path::new(last) == point) && program_at(args).is_some()
 }
 
 /// When a process started, in Unix seconds, from its `stat` line.
@@ -1105,13 +1120,19 @@ fn archives_served(point: &Path, processes: &[Vec<String>]) -> Vec<PathBuf> {
 fn mounted_with(point: &Path, processes: &[Vec<String>]) -> Option<Vec<String>> {
     let args = processes.iter().find(|args| mounts_at(args, point))?;
     let mut kept = Vec::new();
-    let mut secret = false;
-    for arg in args {
-        if std::mem::take(&mut secret) {
+    let mut skip_value = false;
+    // How its Python was started, and where it keeps its indexes and its log,
+    // change nothing about what it shows.
+    for arg in &args[program_at(args)? + 1..] {
+        if std::mem::take(&mut skip_value) {
             continue;
         }
-        if arg.starts_with("--password") {
-            secret = !arg.contains('=');
+        if arg.starts_with("--password")
+            || arg == "-p"
+            || arg.starts_with("--index-f")
+            || arg.starts_with("--log-file")
+        {
+            skip_value = !arg.contains('=');
         } else if arg == "-w" || arg.starts_with("--write-overlay") || arg.contains("strip") {
             return None;
         } else {

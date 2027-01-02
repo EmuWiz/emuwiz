@@ -7270,6 +7270,8 @@ pub struct ArchiveScanner<'a> {
     unchanged_areas: Vec<PathBuf>,
     /// Archives in other nested mounts that are not entered (see the same).
     unchanged_parts: HashSet<PathBuf>,
+    /// The games listed in them.
+    unentered_games: Vec<PathBuf>,
     /// The disc sheets and ISOs already in the library, and whether each is
     /// present (see
     /// [`ArchiveScanner::with_listed_discs`]).
@@ -7718,6 +7720,7 @@ impl<'a> ArchiveScanner<'a> {
             trusted_nested_areas: Vec::new(),
             unchanged_areas: Vec::new(),
             unchanged_parts: HashSet::new(),
+            unentered_games: Vec::new(),
             listed_discs: HashMap::new(),
             links: std::sync::Mutex::new(scan_links::LinkResolver::live(None)),
             follow_folder_links: scan_links::ScanLinkSettings::load().follow_folder_links,
@@ -7773,14 +7776,17 @@ impl<'a> ArchiveScanner<'a> {
 
     /// Nested mounts that show exactly what they showed at the last complete
     /// look, by the archives behind them: met, reported, and not entered; and
-    /// single archives (`parts`) like that in the other mounts.
+    /// single archives (`parts`) like that in the other mounts. `games` are
+    /// those the library lists in them: a link to one is still that game.
     pub(crate) fn with_unchanged_areas(
         mut self,
         areas: Vec<PathBuf>,
         parts: HashSet<PathBuf>,
+        games: Vec<PathBuf>,
     ) -> Self {
         self.unchanged_areas = areas;
         self.unchanged_parts = parts;
+        self.unentered_games = games;
         self
     }
 
@@ -8818,9 +8824,11 @@ impl<'a> ArchiveScanner<'a> {
         let listed: HashSet<PathBuf> = discovery
             .archives
             .iter()
-            .flat_map(|archive| {
+            .map(|archive| &archive.path)
+            .chain(&self.unentered_games)
+            .flat_map(|path| {
                 source_pairs.iter().filter_map(|(source, resolved)| {
-                    let rest = archive.path.strip_prefix(source).ok()?;
+                    let rest = path.strip_prefix(source).ok()?;
                     Some(resolved.join(rest))
                 })
             })

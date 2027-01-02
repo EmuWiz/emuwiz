@@ -13159,6 +13159,9 @@ pub(crate) fn scan_and_persist_folders_controlled(
     // not end the process once this transaction has written into the
     // library file (see `exit_hold`).
     let unfinished = crate::exit_hold::unfinished_write(database.path());
+    let looks_store = mount_looks::store_path(database.path());
+    let mut looks = mount_looks::load(&looks_store);
+    let looks_before = looks.clone();
     let result = scan_and_persist_folders_transaction(
         database,
         folders,
@@ -13166,6 +13169,7 @@ pub(crate) fn scan_and_persist_folders_controlled(
         skipped,
         mount_root,
         control,
+        &mut looks,
     );
     if result.is_ok() {
         control.report(crate::job_progress::JobProgress::new(
@@ -13182,6 +13186,10 @@ pub(crate) fn scan_and_persist_folders_controlled(
             if let Err(error) = database.commit_catalogue_refresh() {
                 database.rollback_catalogue_refresh();
                 return Err(error);
+            }
+            // Only now: it must never know more than the library does.
+            if looks != looks_before {
+                mount_looks::save(&looks_store, &looks);
             }
             // Manual system choices outlive the database: restore any the
             // catalogue lost (rebuild, restore, re-added folder). Best effort;
@@ -13229,6 +13237,7 @@ fn scan_and_persist_folders_transaction(
     skipped: &[PathBuf],
     mount_root: &Path,
     control: &mut crate::ScanControl<'_>,
+    mount_looks: &mut mount_looks::Looks,
 ) -> Result<ScanPersistSummary> {
     database.mark_interrupted_scan_runs()?;
     let scan_run_id = database.start_scan_run(triggered_by, None)?;
@@ -13272,8 +13281,6 @@ fn scan_and_persist_folders_transaction(
     let mut stopped = false;
     // Which archives are behind each mount, and whether it answers.
     let archive_mounts = crate::dat::archive_mounts::ArchiveMounts::for_scan();
-    let looks_store = mount_looks::store_path(database.path());
-    let mut mount_looks = mount_looks::load(&looks_store);
     let read_again = control.read_again.clone();
     let asked_again =
         |path: &Path| -> bool { read_again.iter().any(|asked| path.starts_with(asked)) };
@@ -13429,7 +13436,7 @@ fn scan_and_persist_folders_transaction(
                 &root,
                 &nested_scan::Now {
                     mounts: &archive_mounts,
-                    looks: &mount_looks,
+                    looks: mount_looks,
                     how: &how,
                     read_again: &read_again,
                     scan_run_id,
@@ -13455,6 +13462,7 @@ fn scan_and_persist_folders_transaction(
             .with_unchanged_areas(
                 nested_scan::unchanged_paths(&area_plans),
                 nested_scan::unchanged_parts(&area_plans),
+                nested_scan::unentered_games(&area_plans),
             )
             .with_listed_discs(database.listed_disc_paths(folder)?)
             .with_stop(control.cancel)
@@ -14343,7 +14351,7 @@ fn scan_and_persist_folders_transaction(
             ),
         };
         // Once the games are saved: what each mount looks like now, so that the
-        // next scan enters only what changes from here on. Kept once the folder
+        // next scan enters only what changes from here on. Kept once the scan
         // is committed.
         let mut looks_now = mount_looks::Looks::new();
         let kept_games: i64 = settled_areas.kept.iter().map(|kept| kept.games).sum();
@@ -14450,10 +14458,7 @@ fn scan_and_persist_folders_transaction(
                     )?;
                 }
                 database.commit_folder_refresh()?;
-                if !looks_now.is_empty() {
-                    mount_looks.append(&mut looks_now);
-                    mount_looks::save(&looks_store, &mount_looks);
-                }
+                mount_looks.append(&mut looks_now);
                 database.remember_linked_storage(
                     &folder.path,
                     archives.iter().map(|archive| archive.path.as_path()),

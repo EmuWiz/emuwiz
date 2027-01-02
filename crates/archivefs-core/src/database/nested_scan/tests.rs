@@ -741,6 +741,42 @@ fn only_the_archive_that_changed_is_looked_at_again() {
     let _ = fs::remove_dir_all(&fx.root);
 }
 
+/// A link to a game in an archive that is not entered is still that game.
+#[test]
+fn a_link_into_an_unchanged_archive_is_no_second_game() {
+    let (mut fx, archives) = several_archives("link-into-unchanged");
+    fx.scan();
+    assert!(not_read_again(&fx.scan()));
+    let link = |name: &str| {
+        let beside = fx.mount_point.parent().unwrap().join(name);
+        std::os::unix::fs::symlink(fx.mount_point.join("A.zip/Ant.gba"), beside).unwrap();
+    };
+    link("Nothing entered.gba");
+    fx.scan();
+    assert!(fx.row("gba/Nothing entered.gba").is_none());
+    write(&archives.join("B.zip"), b"a newer archive");
+    link("One entered.gba");
+    fx.scan();
+    assert!(fx.row("gba/One entered.gba").is_none());
+    assert!(!fx.missing("gba/ratarmount/A.zip/Ant.gba"));
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
+/// An archive in several files is not told apart from the others: any change
+/// has the whole mount looked at.
+#[test]
+fn a_changed_volume_has_its_archive_looked_at_again() {
+    let (mut fx, archives) = several_archives("volumes");
+    write(&archives.join("A.z01"), b"one volume");
+    fx.scan();
+    assert!(not_read_again(&fx.scan()));
+    write(&archives.join("A.z01"), b"another volume");
+    write(&fx.mount_point.join("A.zip/Aphid.gba"), b"aphid");
+    fx.scan();
+    assert!(fx.row("gba/ratarmount/A.zip/Aphid.gba").is_some());
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
 /// The forced look: one archive, and then the whole collection.
 #[test]
 fn what_a_person_asks_to_have_read_again_is_read_although_nothing_changed() {
@@ -936,6 +972,19 @@ fn what_is_behind_a_mount_is_said_only_when_it_answers_and_can_be_told() {
     let mut other = processes.clone();
     other[0].insert(1, "--recursive".into());
     assert_ne!(behind(&other, true).unwrap().sign, now.sign);
+    // However its Python is started, and wherever it keeps its indexes.
+    let args = &processes[0];
+    let at = args.iter().position(|arg| arg == "ratarmount").unwrap();
+    for start in [
+        "/opt/x/env/bin/python -I -m ratarmount",
+        "/opt/x/env/bin/python -I /opt/x/env/bin/ratarmount",
+        "/usr/bin/ratarmount --index-folders /var/x --log-file=/var/y",
+    ] {
+        let words = start.split(' ').map(str::to_string);
+        let line: Vec<String> = words.chain(args[at + 1..].iter().cloned()).collect();
+        let found = behind(&[line], true).expect(start);
+        assert_eq!(found.sign, now.sign, "{start}");
+    }
     simulate_archive(point, &archive, 2);
     let restarted = behind(&processes, true).unwrap();
     assert_eq!(restarted.sign, now.sign);
