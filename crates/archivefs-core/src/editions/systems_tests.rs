@@ -1053,9 +1053,15 @@ fn the_same_verified_title_on_other_systems_is_offered_without_romm() {
         ]
     );
     assert!(found[0].group.is_some());
-    for id in [3, 4, 5, 6, 7, 8, 9] {
+    assert!(!found[0].romm_differs);
+    for id in [3, 4, 5, 6] {
         assert_eq!(view.same_title(lib.entry(id)).count(), 0, "file {id}");
     }
+    // RomM's id differs for each system's version of many games: said, and
+    // still only for the person to decide.
+    let tetris: Vec<&SameTitle> = view.same_title(lib.entry(9)).collect();
+    assert_eq!(tetris[0].members.len(), 3);
+    assert!(tetris[0].romm_differs && tetris[0].group.is_some());
 }
 
 /// Grouping the same title is the person's own group: kept through a
@@ -1132,4 +1138,31 @@ fn not_the_same_game_holds_for_a_title_and_for_romms_id() {
     let view = lib.view(&saved(&path));
     assert_eq!(view.same_title(lib.entry(1)).count(), 1);
     assert_eq!(view.suggestions.len(), 1);
+}
+
+/// Each saved member is looked up, not searched for: with thousands of
+/// suggestions in a large library a search for each took over a minute.
+#[test]
+fn a_large_library_with_many_suggestions_is_grouped_quickly() {
+    let titles: Vec<String> = (0..20_000).map(|n| format!("Game {n}")).collect();
+    let games: Vec<(i64, &str, &str, bool)> = titles
+        .iter()
+        .enumerate()
+        .flat_map(|(n, title)| {
+            let id = n as i64 * 2;
+            [
+                (id, "NES", title.as_str(), true),
+                (id + 1, "SNES", title.as_str(), true),
+            ]
+        })
+        .collect();
+    let mut lib = Library::new(&games);
+    for (id, ..) in &games {
+        lib = lib.romm(*id, &(id / 2).to_string(), HASH);
+    }
+    let started = std::time::Instant::now();
+    let view = lib.view(&Decisions::default());
+    assert_eq!(view.suggestions.len(), titles.len());
+    // Searching needed 40,000 times 40,000 comparisons, minutes in a test build.
+    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
 }

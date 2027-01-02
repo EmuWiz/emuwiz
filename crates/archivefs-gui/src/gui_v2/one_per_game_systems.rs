@@ -290,6 +290,8 @@ pub(super) const ORIGINAL_UNKNOWN: &str = "Which system had the original release
      Choose a system for this game, or set your order of systems.";
 
 /// Said under the same verified title on other systems.
+const ROMM_DIFFERS: &str = "RomM lists them as separate games. It often does that for \
+one game's versions on different systems, so please check.";
 pub(super) const SAME_TITLE_ONLY: &str = "Your catalogues verified these under the same title. \
      Two different games can share a title, so nothing is grouped unless you say so.";
 
@@ -565,6 +567,9 @@ impl App {
                         });
                     }
                     ui.small(SAME_TITLE_ONLY);
+                    if same.romm_differs {
+                        ui.small(ROMM_DIFFERS);
+                    }
                     if let Some(suggestion) = same.group.as_ref().filter(|_| !asked) {
                         ui.horizontal_wrapped(|ui| {
                             let text = match &suggestion.extends {
