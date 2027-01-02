@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::{Arc, Weak};
 
-use archivefs_core::research_results::{ResultsScan, RunSummary, Trust, scan};
+use archivefs_core::research_results::{ResultsScan, RunSummary, Trust, scan, stopped_runs_text};
 use eframe::egui;
 
 use super::{
@@ -59,11 +59,6 @@ struct Look {
     /// Runs that stopped before writing a report: never "nothing found".
     unfinished: usize,
     unavailable: Vec<(String, String)>,
-}
-
-/// A run that left neither a report nor a finding says nothing about its game.
-fn finished(run: &RunSummary) -> bool {
-    run.has_report || !run.findings.is_empty()
 }
 
 /// One row per game. Runs come newest first, so the first one names the game.
@@ -147,7 +142,7 @@ fn look(collection: &std::path::Path, library: &Library) -> Look {
         }
     }
     let all = runs.len();
-    runs.retain(finished);
+    runs.retain(RunSummary::left_a_result);
     Look {
         unfinished: all - runs.len(),
         games: join(per_game(runs), library),
@@ -172,19 +167,6 @@ fn row_words(game: &Researched) -> String {
         (n, c) => format!("{n} findings: {c} confirmed by you, {} experimental", n - c),
     };
     format!("{runs}, last {}: {found}", when_text(&game.when))
-}
-
-fn unfinished_words(runs: usize) -> String {
-    if runs == 1 {
-        "1 research run stopped before it wrote a report, so it says nothing about its game. It \
-         is not listed here."
-            .into()
-    } else {
-        format!(
-            "{runs} research runs stopped before they wrote a report, so they say nothing about \
-             their games. They are not listed here."
-        )
-    }
 }
 
 /// The Museum's memory of the last look.
@@ -332,7 +314,7 @@ impl App {
             );
         }
         if look.unfinished > 0 && open_game.is_none() {
-            small(ui, unfinished_words(look.unfinished));
+            small(ui, stopped_runs_text(look.unfinished));
         }
         let mut open = None;
         for game in games.iter().take(MAX_ROWS) {

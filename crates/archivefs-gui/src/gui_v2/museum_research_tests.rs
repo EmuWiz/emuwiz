@@ -134,7 +134,7 @@ fn a_run_that_stopped_early_is_not_called_nothing_found() {
     let look = look(folder.path(), &Library::default());
     assert_eq!((look.games.len(), look.unfinished), (1, 1));
     assert!(row_words(&look.games[0]).ends_with("nothing found"));
-    assert!(unfinished_words(look.unfinished).starts_with("1 research run stopped"));
+    assert!(stopped_runs_text(look.unfinished).starts_with("1 research run stopped"));
 }
 
 /// Tools that do not work must not make results that are there disappear:
