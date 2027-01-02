@@ -38,6 +38,8 @@ pub(crate) struct CoverageRow {
     pub(crate) lists: archivefs_core::dat::consulted_lists::SystemLists,
     /// How many of its files each provider's lists verified, each file once.
     pub(crate) matched: BTreeMap<ListProvider, usize>,
+    /// Arcade sets each provider's lists recognised that lack something.
+    pub(crate) incomplete: BTreeMap<ListProvider, usize>,
 }
 
 #[derive(Default)]
@@ -73,6 +75,15 @@ fn read_coverage(database: &Path, failed_sources: &[String]) -> Option<Vec<Cover
     let library = archivefs_core::Database::open_read_only(database).ok()?;
     let counts = library.library_platform_counts().ok()?;
     let verified = library.verified_files_by_ecosystem().ok()?;
+    let lacking = library.incomplete_sets_by_ecosystem().ok()?;
+    let by_provider = |counts: &archivefs_core::FilesByProvider, platform: &str| {
+        counts
+            .get(platform)
+            .into_iter()
+            .flatten()
+            .map(|(ecosystem, files)| (ListProvider::of_ecosystem(*ecosystem), *files))
+            .collect()
+    };
     let inventory = crate::dat_catalogue_picker::reference_inventory().unwrap_or_default();
     let lists = archivefs_core::dat::reaudit::ReauditCatalogues::load_default()
         .map(|own| archivefs_core::dat::consulted_lists::consulted_lists(own.inputs()))
@@ -94,12 +105,8 @@ fn read_coverage(database: &Path, failed_sources: &[String]) -> Option<Vec<Cover
             support: platform_catalogue_support(&platform, &inventory, &failed),
             needed: needed_catalogue(&platform, &inventory),
             lists: lists.of(&platform),
-            matched: verified
-                .get(&platform)
-                .into_iter()
-                .flatten()
-                .map(|(ecosystem, files)| (ListProvider::of_ecosystem(*ecosystem), *files))
-                .collect(),
+            matched: by_provider(&verified, &platform),
+            incomplete: by_provider(&lacking, &platform),
         })
         .collect();
     rows.sort_by(|a, b| {

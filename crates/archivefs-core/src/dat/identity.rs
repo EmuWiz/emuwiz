@@ -720,9 +720,16 @@ fn evidence_from_text(
     // A reviewed TOSEC system may hold a separator itself ("Nintendo Super
     // Famicom & Super Entertainment System"), so it is also tried unsplit.
     let system = text.split(" - ").next().unwrap_or(text).trim();
+    // It names one machine: its halves are not read as systems of their own
+    // ("PC-Engine CD & TurboGrafx-16 CD" is not also the PC Engine).
     let reviewed = crate::dat::catalogue_recognition::reviewed_tosec_system(system)
         .map(|_| system.to_string());
-    for segment in reviewed.into_iter().chain(header_segments(text)) {
+    let rest = match (&reviewed, text.split_once(" - ")) {
+        (None, _) => text,
+        (Some(_), Some((_, rest))) => rest,
+        (Some(_), None) => "",
+    };
+    for segment in reviewed.into_iter().chain(header_segments(rest)) {
         let Some(platform) = resolve_segment(&segment) else {
             continue;
         };

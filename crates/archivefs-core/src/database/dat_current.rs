@@ -2306,6 +2306,31 @@ impl Database {
         Ok(found.remove(&archive_id))
     }
 
+    /// The lists of a set some answer was given for. `None` when it is not
+    /// saved, or its digest is not the one this EmuWiz gives those lists (an
+    /// answer that compared games in another way).
+    pub(crate) fn catalogue_set(&self, set_sha256: &str) -> Result<Option<CatalogueSet>> {
+        #[derive(serde::Deserialize)]
+        struct Saved {
+            platform: String,
+            catalogues: Vec<(String, String)>,
+        }
+        let saved: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT CAST(catalogues_json AS BLOB) FROM dat_catalogue_sets \
+                 WHERE set_sha256 = ?1",
+                [set_sha256],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| db_error("failed to read a catalogue set", error))?;
+        Ok(saved
+            .and_then(|json| serde_json::from_slice::<Saved>(&json).ok())
+            .map(|saved| CatalogueSet::new(&saved.platform, saved.catalogues))
+            .filter(|set| set.sha256() == set_sha256))
+    }
+
     fn catalogue_set_no_matches_where(
         &self,
         archive_id: Option<i64>,
