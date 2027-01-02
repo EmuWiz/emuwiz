@@ -144,7 +144,7 @@ mod cue_bin_tests;
 mod dat_current;
 pub(crate) use dat_current::{FileStamp, file_stamp};
 pub(crate) mod name_candidates;
-pub use name_candidates::SavedNameCandidates;
+pub use name_candidates::{CHOICES_DAMAGED, SavedNameCandidates};
 mod dat_relink;
 #[cfg(test)]
 pub(crate) use dat_relink::ListedEntry;
@@ -10684,6 +10684,12 @@ impl Database {
                 _ => continue,
             };
             if let Some((_, current, source)) = &before {
+                if crate::dat::identity::names_package_of_another_playstation(
+                    &item.identity,
+                    Some(current),
+                ) {
+                    continue;
+                }
                 let current_id = crate::canonical_platform_for_alias(current);
                 if current_id.is_some_and(|current| {
                     current == platform

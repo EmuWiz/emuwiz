@@ -7,7 +7,11 @@
 //! their systems, their folders, the recorded renames, the installed games or
 //! the catalogue lists are not the ones the library on screen was read with.
 
-use super::{backend, library::Library, start_page};
+use super::{
+    backend,
+    library::{Game, Library},
+    start_page,
+};
 use archivefs_core::{Database, bounded_paths::PathGate};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -27,7 +31,32 @@ pub(super) fn renewed_now(held: &Library, games: &[i64]) -> Option<Library> {
                     archivefs_core::dat::configured_catalogues::load_configured_catalogues(&path)
                 })
                 .unwrap_or_default();
-            renewed(held, games, &path, &catalogues)
+            renewed(
+                held,
+                games,
+                &path,
+                &catalogues,
+                &|database, unnamed, gate| {
+                    // Only PlayStation packages have such a title, and finding
+                    // them reads every "not in this list" result.
+                    if !unnamed.iter().any(|game| {
+                        archivefs_core::dat::catalogue_recognition::is_package(
+                            &game.archive.absolute_path,
+                        )
+                    }) {
+                        return HashMap::new();
+                    }
+                    archivefs_core::dat::title_without_read::titles_without_read_here(
+                        database,
+                        &catalogues,
+                        gate,
+                    )
+                    .unwrap_or_else(|error| {
+                        log::warn!("gui_v2 library: known titles were not read: {error}");
+                        HashMap::new()
+                    })
+                },
+            )
         });
     match renewed {
         Ok(library) => {
@@ -45,6 +74,15 @@ pub(super) fn renewed_now(held: &Library, games: &[i64]) -> Option<Library> {
     }
 }
 
+/// Finds the titles known without a read, when one of these games (judged
+/// again, not verified) can have one.
+type KnownTitles<'a> =
+    &'a dyn Fn(
+        &Database,
+        &[&Game],
+        &PathGate,
+    ) -> HashMap<i64, archivefs_core::dat::title_without_read::TitleWithoutRead>;
+
 /// The library a whole read would give now, when only the saved results of
 /// `games` have changed since `held` was read. Says why when that is not so.
 pub(super) fn renewed(
@@ -52,6 +90,7 @@ pub(super) fn renewed(
     games: &[i64],
     path: &Path,
     catalogues: &Catalogues,
+    known_titles: KnownTitles<'_>,
 ) -> Result<Library, &'static str> {
     let unreadable = "the library could not be read";
     if !held.settled() || held.results_failed() || held.upgrade.is_some() {
@@ -103,6 +142,14 @@ pub(super) fn renewed(
     sources.verified.retain(|id, _| !asked.contains(id));
     sources.verified.extend(verified);
     library.edition_sources = Some(std::sync::Arc::new(sources));
+    let unnamed: Vec<&Game> = (ids.iter())
+        .filter_map(|id| library.by_id.get(id))
+        .map(|&index| &library.games[index])
+        .filter(|game| game.dat_exact.is_none())
+        .collect();
+    let mut known = known_titles(&database, &unnamed, &gate);
+    known.retain(|id, _| asked.contains(id));
+    backend::show_known_titles(&mut library, known);
     backend::read_disc_sets(&mut library, &database, path, catalogues, &gate);
     library.verification = super::library::VerificationCounts::of(&library.games);
     if !unchanged() {
@@ -125,6 +172,15 @@ mod tests {
         library.start_stamp = start_page::stamp(&at.db, &database);
         assert!(library.start_stamp.is_some());
         library
+    }
+
+    fn renewed(
+        held: &Library,
+        games: &[i64],
+        path: &Path,
+        lists: &Catalogues,
+    ) -> Result<Library, &'static str> {
+        super::renewed(held, games, path, lists, &|_, _, _| HashMap::new())
     }
 
     fn ids(library: &Library) -> Vec<i64> {
@@ -165,6 +221,44 @@ mod tests {
         assert_eq!(renewed.copy_group, whole.copy_group);
         assert_eq!(renewed.copy_of, whole.copy_of);
         assert!(renewed.settled() && renewed.same_games_as(&held));
+    }
+
+    #[test]
+    fn a_title_known_without_a_read_stays_as_a_whole_read_shows_it() {
+        use archivefs_core::dat::title_without_read::{SAVED_CHECKSUM_UNDATED, TitleWithoutRead};
+        let at = fixture(&names(2));
+        let mut held = read(&at);
+        let id = |title: &str| {
+            let found = held.games.iter().find(|game| game.title.starts_with(title));
+            found.unwrap().archive.id
+        };
+        let (named, unnamed) = (id("Game 00"), id("unlisted"));
+        // One title for a game the check then verifies, one that stays.
+        let titles: HashMap<i64, TitleWithoutRead> = [named, unnamed]
+            .map(|id| {
+                let known = TitleWithoutRead {
+                    title: format!("Known Title {id}"),
+                    list: "A list".into(),
+                    made_for: None,
+                    source: SAVED_CHECKSUM_UNDATED,
+                };
+                (id, known)
+            })
+            .into();
+        backend::show_known_titles(&mut held, titles.clone());
+        audit_and_save(&at);
+        let all = ids(&held);
+        let lists = catalogues(&at.db).unwrap();
+        let renewed =
+            super::renewed(&held, &all, &at.db, &lists, &|_, _, _| titles.clone()).unwrap();
+        let mut whole = read(&at);
+        backend::show_known_titles(&mut whole, titles.clone());
+        assert_eq!(shown(&renewed), shown(&whole));
+        let game = |id: i64| &renewed.games[renewed.by_id[&id]];
+        assert!(game(named).title_without_read.is_none());
+        assert!(!game(named).search.contains("known title"));
+        assert!(game(unnamed).title_without_read.is_some());
+        assert_eq!(game(unnamed).search.matches("known title").count(), 1);
     }
 
     #[test]

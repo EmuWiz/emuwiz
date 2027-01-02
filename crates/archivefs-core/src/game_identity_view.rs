@@ -99,6 +99,8 @@ pub struct ViewDatMatch {
     /// The `(algorithm, value)` this match was made on, as the audit recorded
     /// it. Lookup input only.
     pub matched_hash: Option<(String, String)>,
+    /// The names of the lists that gave this match.
+    pub lists: Vec<String>,
 }
 
 /// What a set of lookup hashes describes.
@@ -259,6 +261,7 @@ impl GameIdentityView {
                     .matched_algorithm
                     .clone()
                     .zip(summary.hash_evidence.matched_value.clone()),
+                lists: summary.source.catalogue_names.clone(),
             })
             .collect();
 

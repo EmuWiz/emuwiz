@@ -3437,6 +3437,13 @@ pub(super) fn library_add_the_rest(
         catalogues: sources.clone(),
         verified,
     }));
+    // Titles only, and the last thing added: the rest never waits for them.
+    match archivefs_core::dat::title_without_read::titles_without_read_here(
+        &database, sources, &gate,
+    ) {
+        Ok(known) => show_known_titles(library, known),
+        Err(error) => log::warn!("gui_v2 library: known titles were not read: {error}"),
+    }
     for enrichment in enrichments {
         if let Some(index) = library.by_id.get(&enrichment.archive_id).copied() {
             library.games[index].screenscraper = Some(enrichment);
@@ -3499,6 +3506,23 @@ pub(super) fn read_disc_sets(
     library.confirmed_orders_problem = confirmed_orders_problem;
 }
 
+/// The titles known without a read, onto the games no check has verified.
+pub(super) fn show_known_titles(
+    library: &mut Library,
+    known: std::collections::HashMap<
+        i64,
+        archivefs_core::dat::title_without_read::TitleWithoutRead,
+    >,
+) {
+    for (archive_id, known) in known {
+        if let Some(index) = library.by_id.get(&archive_id).copied()
+            && library.games[index].dat_exact.is_none()
+        {
+            library.games[index].know_title_without_read(known);
+        }
+    }
+}
+
 /// What the saved catalogue results say, onto the games they are about: the
 /// whole library, or the few games a check has just saved. Gives back the
 /// entries each verified game matched.
@@ -3510,6 +3534,7 @@ pub(super) fn show_dat_evidence(
     for (archive_id, ecosystem) in dat_evidence.exact {
         if let Some(index) = library.by_id.get(&archive_id).copied() {
             library.games[index].mark_dat_exact(ecosystem);
+            library.games[index].made_for = dat_evidence.made_for.get(&archive_id).copied();
             library.games[index].dat_exact_hashes =
                 dat_evidence.exact_hashes.get(&archive_id).cloned();
             let entries = dat_evidence.exact_entries.get(&archive_id);

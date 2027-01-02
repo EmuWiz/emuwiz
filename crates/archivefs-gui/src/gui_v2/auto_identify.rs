@@ -1177,12 +1177,24 @@ impl State {
             if self.stopped_for_session && self.counts_stale {
                 text.push_str(" Counted before you paused; Resume counts again.");
             }
+            if let Some(damaged) = self.choices_damaged() {
+                text = format!("{damaged} Counted before that: {text}");
+            }
             return Some(text);
         }
         if self.counts_receiver.is_some() && !self.stopped_for_session {
             return Some("Counting your collection…".into());
         }
-        self.counts_error.as_ref().map(|_| LIBRARY_AWAY.to_string())
+        self.counts_error.as_ref()?;
+        Some(self.choices_damaged().unwrap_or(LIBRARY_AWAY).to_string())
+    }
+
+    /// The library is there, but the small file with the choices of name is
+    /// damaged: what it says itself, with what to do.
+    fn choices_damaged(&self) -> Option<&str> {
+        use archivefs_core::CHOICES_DAMAGED;
+        let error = self.counts_error.as_deref()?;
+        error.find(CHOICES_DAMAGED).map(|at| &error[at..])
     }
 
     /// The collection is being counted right now (the first count or a fresh one). The status bar
@@ -1872,13 +1884,13 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
     }
     if a.ready_to_check > 0 {
         parts.push(format!(
-            "{} not checked yet and ready",
+            "{} awaiting first check, ready",
             count(a.ready_to_check)
         ));
     }
     if a.tried_again_later > 0 {
         parts.push(format!(
-            "{} not checked yet, tried again by itself",
+            "{} awaiting first check, tried again by itself",
             count(a.tried_again_later)
         ));
     }
@@ -1947,7 +1959,7 @@ pub(super) fn system_lines(c: &CollectionCounts) -> Vec<String> {
         }
         if b.tried_again_later > 0 {
             why.push(format!(
-                "{} not checked yet, tried again by itself",
+                "{} awaiting first check, tried again by itself",
                 count(b.tried_again_later)
             ));
         }

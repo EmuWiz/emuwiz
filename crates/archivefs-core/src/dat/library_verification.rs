@@ -458,6 +458,38 @@ pub(crate) fn is_extras_list(parsed: &ParsedDat, assigned: Option<&str>) -> bool
     matches!(recognition, CatalogueRecognition::Extras { .. })
 }
 
+/// Whether the catalogue counts for `platform` only as a list of PlayStation
+/// packages: it is no list of that system, but a package kept there may be in
+/// it. Its match names the package; the system stays the one it is kept under.
+pub(crate) fn is_for_packages_only(
+    parsed: &ParsedDat,
+    assigned: Option<&str>,
+    chosen: Option<&str>,
+    platform: &str,
+) -> bool {
+    use super::catalogue_recognition::{is_playstation, playstation_package_list};
+    is_playstation(platform)
+        && parsed
+            .source
+            .name
+            .as_deref()
+            .is_some_and(|name| playstation_package_list(name).is_some())
+        && (!catalogue_is_for(parsed, platform, chosen) || assigned_elsewhere(assigned, platform))
+}
+
+/// Whether the catalogue is set to another system than `platform`.
+fn assigned_elsewhere(assigned: Option<&str>, platform: &str) -> bool {
+    assigned
+        .and_then(crate::canonical_platform_for_alias)
+        // The same rule as recognition: equivalent ids (PC Engine and
+        // TurboGrafx-16) name one system.
+        .is_some_and(|p| !super::catalogue_recognition::same_platform(p, platform))
+}
+
+/// Why a file that is no package is not compared with a list that counts for
+/// its system only as a list of packages.
+pub(crate) const ONLY_FOR_PACKAGES: &str = "This list holds PlayStation packages of another system";
+
 /// Whether a verification of `platform` against this catalogue would be
 /// refused before any game is looked at, by the rules the preview applies
 /// to the frozen bytes (`parsed`). Reads nothing.
@@ -469,7 +501,13 @@ fn catalogue_fits(
     if resolved.kind != DatSourceKind::File {
         return Err("Choose one installed DAT file, not an aggregate folder.".into());
     }
-    if !catalogue_is_for(parsed, platform, resolved.chosen_platform()) {
+    let packages_only = is_for_packages_only(
+        parsed,
+        resolved.assigned_platform.as_deref(),
+        resolved.chosen_platform(),
+        platform,
+    );
+    if !packages_only && !catalogue_is_for(parsed, platform, resolved.chosen_platform()) {
         // Says where it is fixed too: the preview has no control for it
         // (#753 acceptance, Amiberry B1).
         return Err(
@@ -477,13 +515,8 @@ fn catalogue_fits(
                 .into(),
         );
     }
-    if resolved
-        .assigned_platform
-        .as_deref()
-        .and_then(crate::canonical_platform_for_alias)
-        // The same rule as recognition: equivalent ids (PC Engine and
-        // TurboGrafx-16) name one system.
-        .is_some_and(|p| !super::catalogue_recognition::same_platform(p, platform))
+    if !packages_only
+        && assigned_elsewhere(resolved.assigned_platform.as_deref(), platform)
         // A MAME arcade list assigned to one arcade-machine system serves
         // every arcade-machine system.
         && !(parsed.source.ecosystem == DatEcosystem::MAMEArcade
@@ -695,6 +728,10 @@ pub struct FrozenCatalogue {
 }
 
 impl FrozenCatalogue {
+    pub(crate) fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
     /// Reads `resolved`'s file once, refusing one that changed meanwhile.
     pub fn freeze(resolved: &ResolvedCatalogue) -> Result<Self, String> {
         let limits = DatLimits::default();
@@ -809,6 +846,12 @@ fn preview_verification(
     let frozen = cat.frozen.clone();
     let snapshot = cat.snapshot.clone();
     catalogue_fits(resolved, parsed, &platform)?;
+    let packages_only = is_for_packages_only(
+        parsed,
+        resolved.assigned_platform.as_deref(),
+        resolved.chosen_platform(),
+        &platform,
+    );
     let formats: BTreeSet<_> = parsed
         .games
         .iter()
@@ -999,6 +1042,13 @@ fn preview_verification(
         }
         preview.selected_games += 1;
         let path = row.absolute_path.clone();
+        if packages_only && !super::catalogue_recognition::is_package(&path) {
+            preview.exclusions.push(VerificationExclusion {
+                path,
+                reason: ONLY_FOR_PACKAGES.into(),
+            });
+            continue;
+        }
         let mut metadata = std::fs::symlink_metadata(&path);
         // A link to a game file on this computer is read through it; the
         // library row (the link) stays what results are saved under.
