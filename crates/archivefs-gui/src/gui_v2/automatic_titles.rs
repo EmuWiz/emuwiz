@@ -56,11 +56,14 @@ pub(super) enum Left {
     Failed(String),
 }
 
+type TitlesBySystem = HashMap<String, Arc<ArcadeTitles>>;
+
 /// What a pass needs from outside; its own in a test.
 pub(super) struct Around<'a> {
     pub database: &'a Path,
     pub receipts: &'a Path,
-    pub arcade: &'a dyn Fn(&BTreeSet<String>) -> HashMap<String, Arc<ArcadeTitles>>,
+    /// The titles each of these systems' list gives its sets.
+    pub arcade: &'a dyn Fn(&BTreeSet<String>) -> TitlesBySystem,
     /// The lists in use, as one text.
     pub lists: &'a dyn Fn() -> String,
     pub may_save: &'a dyn Fn() -> Result<(), String>,
