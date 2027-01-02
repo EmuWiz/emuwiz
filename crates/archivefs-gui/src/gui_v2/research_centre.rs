@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use archivefs_core::cheat_finder::assistant_goals::Goal;
-use archivefs_core::research_job::{JobObjective, MAX_QUESTION};
+use archivefs_core::research_job::{JobObjective, MAX_QUESTION, Standing};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1058,6 +1058,39 @@ fn retry_minutes(rec: &archivefs_core::research_job::JobRecord) -> Option<u32> {
     (rec.end_state() == Some(Outcome::BudgetUsed) && used < 120).then(|| (used * 2).min(120))
 }
 
+/// The label of one finding. The three are never mixed: proven says what the emulator showed, verified needs all four criteria.
+fn standing_words(standing: Standing) -> (&'static str, Chip) {
+    match standing {
+        Standing::Experimental => ("Experimental (not verified)", Chip::Attention),
+        Standing::ProvenInEmulator => ("Proven in the emulator", Chip::Neutral),
+        Standing::Verified => ("Verified", Chip::Good),
+    }
+}
+
+/// What a verified finding needs, each met or missing, with what was done and seen.
+fn criteria_lines(
+    rec: &archivefs_core::research_job::JobRecord,
+    finding: &archivefs_core::research_job::RecordFinding,
+) -> Vec<String> {
+    const NAMES: [&str; 4] = [
+        "Tested on exactly this game file",
+        "Shows the effect you asked for",
+        "Works every time it is repeated",
+        "Nothing else causes it",
+    ];
+    NAMES
+        .iter()
+        .zip(rec.criteria(finding))
+        .map(|(name, (met, text))| {
+            let mark = if met { "Met" } else { "Missing" };
+            match text {
+                "" => format!("{mark}: {name}."),
+                text => format!("{mark}: {name}. {text}"),
+            }
+        })
+        .collect()
+}
+
 /// The chip for where a job stands, in the person's words.
 fn end_words(rec: &archivefs_core::research_job::JobRecord) -> (&'static str, Chip) {
     use archivefs_core::research_job::Outcome;
@@ -1069,6 +1102,7 @@ fn end_words(rec: &archivefs_core::research_job::JobRecord) -> (&'static str, Ch
         }
         Some(Outcome::NothingFound) => ("Finished: nothing found", Chip::Neutral),
         Some(Outcome::Failed) => ("Did not finish: something went wrong", Chip::Attention),
+        Some(Outcome::FoundProven) => ("Found: proven in the emulator", Chip::Neutral),
         Some(Outcome::FoundVerified) => ("Found and verified", Chip::Good),
         None => (job_state_text(&rec.state), Chip::Neutral),
     }
@@ -1097,6 +1131,7 @@ fn end_explanation(rec: &archivefs_core::research_job::JobRecord) -> Option<Stri
             let cause = if rec.reason.is_empty() { "did not work" } else { rec.reason.as_str() };
             format!("{kind} failed: {cause}. What it had already tried is kept.")
         }
+        Outcome::FoundProven => "The emulator proved something below, but not yet everything a verified result needs. What is still missing is kept with it.".into(),
         Outcome::FoundVerified => "A result was found and checked in the emulator. Look at the evidence, then add it to your cheats if you want it.".into(),
     })
 }
@@ -1181,6 +1216,8 @@ impl App {
         let running = matches!(self.rosetta.status.state.as_str(), "running" | "paused");
         let library = self.library.clone();
         let mut go: Option<(i64, archivefs_core::research_job::JobRecord)> = None;
+        let mut confirm: Option<(String, String, bool)> = None;
+        let mut evidence: Option<String> = None;
         match scan {
             None => wrapped(ui, "Looking at your investigations…", kit::BODY),
             Some(RecordsScan::Unavailable(why)) => {
@@ -1252,17 +1289,53 @@ impl App {
                         }
                         for f in &rec.findings {
                             ui.horizontal_wrapped(|ui| {
-                                if f.proof == "verified" {
-                                    kit::status_chip(ui, "Verified", Chip::Good);
-                                } else {
-                                    kit::status_chip(
-                                        ui,
-                                        "Experimental (not verified)",
-                                        Chip::Attention,
-                                    );
-                                }
+                                let (label, tone) = standing_words(rec.standing(f));
+                                kit::status_chip(ui, label, tone);
                                 wrapped(ui, &f.title, kit::BODY);
                             });
+                            if let Some(date) = &f.confirmed_by_owner {
+                                kit::status_chip(
+                                    ui,
+                                    &format!("Confirmed by you, {date}"),
+                                    Chip::Good,
+                                );
+                            }
+                            if rec.standing(f) != Standing::Experimental {
+                                if !f.verification.is_empty() {
+                                    wrapped(ui, &f.verification, kit::SMALL);
+                                }
+                                for line in criteria_lines(rec, f) {
+                                    wrapped(ui, line, kit::SMALL);
+                                }
+                                let label = if rec.standing(f) == Standing::Verified {
+                                    "How it was verified"
+                                } else {
+                                    "Open the evidence"
+                                };
+                                if kit::secondary_button(ui, label).clicked() {
+                                    evidence = Some(rec.job_key.clone());
+                                }
+                            }
+                            if let Some((_, _, text)) = self
+                                .rosetta
+                                .confirm_answer
+                                .as_ref()
+                                .filter(|(key, id, _)| *key == rec.job_key && *id == f.id)
+                            {
+                                wrapped(ui, text, kit::SMALL);
+                            }
+                            // The record is being written while research runs.
+                            if !running {
+                                let yes = f.confirmed_by_owner.is_none();
+                                let label = if yes {
+                                    "I have seen this work in my game"
+                                } else {
+                                    "Take back my confirmation"
+                                };
+                                if kit::secondary_button(ui, label).clicked() {
+                                    confirm = Some((rec.job_key.clone(), f.id.clone(), yes));
+                                }
+                            }
                         }
                         if let Some((_, before)) = self
                             .rosetta
@@ -1325,6 +1398,24 @@ impl App {
                     ui.add_space(6.0);
                 }
             }
+        }
+        if let Some((key, id, yes)) = confirm {
+            self.rosetta.confirm_finding(ctx, key, id, yes);
+        }
+        if let Some(key) = evidence
+            && let Some(root) = self
+                .rosetta
+                .bridge
+                .as_ref()
+                .ok()
+                .and_then(|b| b.collection_root())
+        {
+            // The numbers and pictures lie beside the record. A file manager is started off the window's thread.
+            std::thread::spawn(move || {
+                let _ = crate::open_folder_in_file_manager(
+                    &root.join("research").join("jobs").join(key),
+                );
+            });
         }
         if let Some((id, rec)) = go {
             self.repeat_investigation(ctx, id, &rec);
@@ -1596,6 +1687,50 @@ mod bridge_text_tests {
                 .unwrap()
                 .contains("found nothing")
         );
+    }
+
+    #[test]
+    fn the_three_standings_of_a_finding_have_their_own_words() {
+        use super::{Chip, Standing, standing_words};
+        let words = |s| standing_words(s).0;
+        assert_eq!(words(Standing::Experimental), "Experimental (not verified)");
+        assert_eq!(words(Standing::ProvenInEmulator), "Proven in the emulator");
+        assert_eq!(words(Standing::Verified), "Verified");
+        assert!(matches!(
+            standing_words(Standing::ProvenInEmulator).1,
+            Chip::Neutral
+        ));
+        let rec = serde_json::from_str::<archivefs_core::research_job::JobRecord>(
+            r#"{"job_key":"k","state":"done","outcome":"found_proven","findings":[{"id":"r1","title":"t","proof":"proven_in_emulator","verification":"seen","evidence":"v.json","check_version":3}]}"#,
+        )
+        .unwrap();
+        assert_eq!(super::end_words(&rec).0, "Found: proven in the emulator");
+    }
+
+    #[test]
+    fn what_to_look_for_a_proven_finding_says_which_requirement_is_missing() {
+        let rec: archivefs_core::research_job::JobRecord = serde_json::from_str(
+            r#"{"job_key":"k","state":"done","game_sha1":"AA","findings":[{"id":"r1","criteria":{
+                "game_version":{"met":true,"text":"Tested on this file.","sha1":"aa"},
+                "intended_effect":{"met":false,"text":"Not seen yet."},
+                "repeatability":{"met":true,"text":""}}}]}"#,
+        )
+        .unwrap();
+        let lines = super::criteria_lines(&rec, &rec.findings[0]);
+        assert_eq!(
+            lines[0],
+            "Met: Tested on exactly this game file. Tested on this file."
+        );
+        assert_eq!(
+            lines[1],
+            "Missing: Shows the effect you asked for. Not seen yet."
+        );
+        // Without a word of what was seen, or not in the record at all, a requirement is missing.
+        assert_eq!(lines[2], "Missing: Works every time it is repeated.");
+        assert_eq!(lines[3], "Missing: Nothing else causes it.");
+        let mut other = rec.clone();
+        other.game_sha1 = Some("bb".into());
+        assert!(super::criteria_lines(&other, &rec.findings[0])[0].starts_with("Missing"));
     }
 
     #[test]

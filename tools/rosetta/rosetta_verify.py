@@ -10,7 +10,9 @@ import json, os
 
 # A value that holds is evidence, never proof. Seen with a real game (Sonic, 14 candidate addresses): a code that writes the byte every
 # frame makes it hold whether or not the game uses it, so 10 of 11 passes were not the lives at all (sprite data, unused bytes).
-# Until a test shows that the game itself counts from a changed value, a passed check leaves the finding experimental.
+# So a passed check() alone leaves the finding experimental. 'Proven in the emulator' needs check_counts() as well: the game itself goes on
+# from a number written a single time (rosetta_value_job.py does both). Even that does not say WHAT the game counts there: a timer or another
+# counter that falls at the same moment passes too, so no title may name lives, health or money as proven.
 HOLDING_PROVES = False
 ONLY_HELD = 'the value holds with the code on, but that does not show that the game uses this value; it stays experimental until a person confirms it'
 
@@ -70,6 +72,46 @@ def judge(runs, alive=None, same_start=None):
     c, t = runs[0]['control'], runs[0]['test']
     return {'passed': True, 'runs': runs,
             'why': f'without the code the value fell from {c[0]} to {c[-1]}; with the code it stayed at {t[0]} or above; the same in {len(runs)} tries'}
+
+NOT_ITS_OWN = 'the game did not go on from the number that was written, so it does not keep the value here'
+
+def judge_counts(runs, written, alive=None, same_start=None, point=0):
+    """Does the game itself use this memory? runs: one {'control', 'test'} per repetition; in repetition i the number written[i] was put
+    there ONCE, right after the first checkpoint, and never again. Passes only when the game went on from that number: at every later
+    checkpoint the value is exactly as much higher (or lower) as the written number was, for at least two different numbers. Memory the
+    game merely copies something into goes back to the game's own number, which is what a held value can never show. `point` is the
+    checkpoint after which the number was written: 0 = the first, a later one = the same proof from another moment of the game."""
+    no = lambda why: {'passed': False, 'why': why, 'runs': runs, 'written': list(written)}
+    if len(runs) < MIN_RUNS or len(runs) != len(written) or len(set(written)) != len(written): return no('it needs at least two tries with different numbers')
+    each = [judge_session(r, n, alive[i] if alive is not None and len(alive) == len(runs) else alive is None, same_start[i] if same_start is not None and len(same_start) == len(runs) else same_start is None, point)
+            for i, (r, n) in enumerate(zip(runs, written))]
+    bad = next((e for e in each if not e['passed']), None)
+    if bad: return no(bad['why'])
+    if any(r['control'] != runs[0]['control'] for r in runs[1:]): return no('the repetitions gave different numbers')
+    return {'passed': True, 'runs': runs, 'written': list(written),
+            'why': f"the game counts {_show(runs[0]['control'])} on its own; " + ' and '.join(f"changed once to {n} it went on with {_show(r['test'][point + 1:])}" for r, n in zip(runs, written))}
+
+def _show(v): return ', '.join(map(str, v))
+
+def judge_session(run, n, alive, same_start, point=0):
+    """One session of the proof above: the number `n` was written once, after checkpoint `point`."""
+    no = lambda why: {'passed': False, 'why': why, 'run': run}
+    c, t = run.get('control') or [], run.get('test') or []
+    if len(c) < 2 or len(t) != len(c): return no('the value was not read at two or more checkpoints on both sides')
+    if any(v is None for v in c + t): return no('the watched address is outside the saved memory')
+    if not 0 <= point < len(c) - 1: return no('nothing was seen after the number was written')
+    if t[:point + 1] != c[:point + 1] or n == c[point]: return no('the two games did not start from the same value, or nothing was changed')
+    if not c[-1] < c[point]: return no('without a change the value did not fall, so these button presses do not test it')
+    if any(t[i] - c[i] != n - c[point] for i in range(point + 1, len(c))): return no(NOT_ITS_OWN)
+    if alive is not True: return no('the game did not keep running after the change')
+    if same_start is not True: return no('the game already looked different before the change, so it was not the same test')
+    return {'passed': True, 'run': run, 'why': f'changed once to {n} at the number {c[point]}, the game went on with {_show(t[point + 1:])} instead of {_show(c[point + 1:])}'}
+
+def check_counts(prefixes, written, addr, size=1, mask=0xffff, alive=None, same_start=None, point=0):
+    """judge_counts for the experiments whose files start with each of `prefixes`."""
+    verdict = judge_counts([read_run(p, addr, size, mask) for p in prefixes], written, alive, same_start, point)
+    verdict.update(address=addr, size=size, point=point, experiments=[os.path.basename(p) for p in prefixes])
+    return verdict
 
 def check(prefixes, addr, size=1, mask=0xffff, alive=None, same_start=None, save_to=None):
     """Judges the experiments whose files start with each of `prefixes`. The verdict, with every number it rests on, is written to

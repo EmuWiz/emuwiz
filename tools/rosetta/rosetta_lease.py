@@ -75,6 +75,11 @@ class Lease:
             if stopped(): self.release(); return False, 'stopped'
             if time.time() >= end: self.release(); return False, why_not(answer)
 
+    def again(self, seconds):
+        """Asks once more for the model after it stopped answering. True when it answers again."""
+        left = max(1, int(seconds))
+        return _run(['request', self.name, str(self.minutes), '--wait', str(left), '--json'], left + 30)[0] == 0
+
     def _keep(self):
         while not self._stop.wait(self.every): _run(['renew', self.name, str(self.minutes)], 20)
 
