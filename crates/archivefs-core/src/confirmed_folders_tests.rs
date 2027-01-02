@@ -925,6 +925,57 @@ fn a_folder_that_is_a_link_is_confirmed_once_and_only_for_where_it_leads() {
     assert!(still_applies(&lib.store, &plain.join("Ant.d64"), C64));
 }
 
+fn listed_in_a_catalogue(lib: &Lib, id: i64, system: Option<&str>) {
+    let facts = match system {
+        Some(system) => format!(r#"{{"source":{{"configured_platform":"{system}"}}}}"#),
+        None => "{}".to_string(),
+    };
+    rusqlite::Connection::open(lib.db.path())
+        .unwrap()
+        .execute(
+            "INSERT INTO library_dat_identities (archive_id, dat_source_id, \
+             verification_state, completeness, audited_at, facts_json, created_at, \
+             updated_at) VALUES (?1, 'a-list', 'verified_single_match', 'exhaustive', \
+             'now', ?2, 'now', 'now')",
+            rusqlite::params![id, facts.as_bytes()],
+        )
+        .unwrap();
+}
+
+/// A folder moved the game off the system its catalogue match is of: the old
+/// match does not hold it there, and confirming the right system works.
+#[test]
+fn a_match_of_another_system_never_holds_a_game_on_the_wrong_one() {
+    let mut lib = Lib::new();
+    let id = lib.game("C64/Moved.tap", Some((C128, "confirmed_folder")));
+    listed_in_a_catalogue(&lib, id, Some(C64));
+    assert!(!lib.db.games_in_folder(&lib.root).unwrap()[0].in_catalogue);
+    assert_eq!(
+        lib.db.confirm_folder_platform(id, C64, false).unwrap(),
+        ConfirmOutcome::Confirmed
+    );
+    // Now the match is of its system: no folder takes it away.
+    assert!(lib.db.games_in_folder(&lib.root).unwrap()[0].in_catalogue);
+    assert!(matches!(
+        lib.db.confirm_folder_platform(id, C128, false).unwrap(),
+        ConfirmOutcome::Conflict { .. }
+    ));
+}
+
+/// The same for a changed table of folder names, which acts by itself.
+#[test]
+fn a_folder_name_never_takes_a_game_from_its_catalogue_match() {
+    let mut lib = Lib::new();
+    let listed = lib.game("C64/Listed.tap", Some((C64, "folder_alias")));
+    let unlisted = lib.game("C64/Unlisted.tap", Some((C64, "folder_alias")));
+    listed_in_a_catalogue(&lib, listed, Some(C64));
+    let names = [(listed, C128.to_string()), (unlisted, C128.to_string())];
+    assert_eq!(lib.db.plan_from_folder_names(&names).unwrap().len(), 1);
+    lib.db.set_from_folder_names(&names).unwrap();
+    assert_eq!(lib.current(listed), pair(C64, "folder_alias"));
+    assert_eq!(lib.current(unlisted), pair(C128, "folder_alias"));
+}
+
 /// A game whose system was saved from a folder's name, and which a catalogue
 /// of that system lists exactly: confirming the folder as another system
 /// leaves it, by the person or by name, and the page says why.
@@ -935,16 +986,7 @@ fn a_folder_never_takes_a_game_from_the_system_its_catalogue_match_is_of() {
         lib.game("C64/Plain.tap", Some((C64, "folder_alias")));
         let listed = lib.game("C64/Listed.tap", Some(("ZX Spectrum", source)));
         let unlisted = lib.game("C64/Unlisted.tap", Some(("ZX Spectrum", source)));
-        rusqlite::Connection::open(lib.db.path())
-            .unwrap()
-            .execute(
-                "INSERT INTO library_dat_identities (archive_id, dat_source_id, \
-                 verification_state, completeness, audited_at, facts_json, created_at, \
-                 updated_at) VALUES (?1, 'a-list', 'verified_single_match', 'exhaustive', \
-                 'now', ?2, 'now', 'now')",
-                rusqlite::params![listed, b"{}".as_slice()],
-            )
-            .unwrap();
+        listed_in_a_catalogue(&lib, listed, None);
         let folder = lib.root.join("C64");
 
         assert!(

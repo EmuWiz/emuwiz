@@ -349,7 +349,12 @@ pub fn from_folder_names(
         };
         // One rule for what a folder name may change, shared with the write.
         let open =
-            crate::database::confirmed_folders::folder_name_may_set(&game.current, &platform);
+            crate::database::confirmed_folders::folder_name_may_set(&game.current, &platform)
+                && !(game.in_catalogue
+                    && game
+                        .current
+                        .as_ref()
+                        .is_some_and(|(now, _)| *now != platform));
         // A detector guess gives way only for a file whose ending belongs to
         // that system alone (owner, 31 Dec 2026); a `.bin` or `.md`, a
         // misfiled file, or a system with no such ending (Aleck 64, a
