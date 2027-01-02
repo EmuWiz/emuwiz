@@ -104,11 +104,10 @@ use archivefs_core::dat::updates::{
 use archivefs_core::identity_source::no_intro::{
     NoIntroPackActivationReport, NoIntroPackClassification, NoIntroPackComparison,
     NoIntroPackDelta, NoIntroPackImportReport, NoIntroPackImportStatus, NoIntroPackInspection,
-    activate_staged_no_intro_pack_at, compare_no_intro_sources, compare_staged_no_intro_pack_at,
-    load_current_no_intro_pack, load_current_no_intro_pack_summary,
-    load_no_intro_snapshots_in_use_at, load_staged_no_intro_pack_at,
-    load_staged_no_intro_pack_summary_at, report_no_intro_lifecycle, rollback_no_intro_pack_at,
-    stage_no_intro_pack,
+    activate_staged_no_intro_pack_at, compare_staged_no_intro_entries_at,
+    compare_staged_no_intro_pack_at, load_current_no_intro_pack_summary,
+    load_no_intro_snapshots_in_use_at, load_staged_no_intro_pack_summary_at,
+    report_no_intro_lifecycle, rollback_no_intro_pack_at, stage_no_intro_pack,
 };
 use archivefs_core::safe_read::TrustedRoots;
 use archivefs_core::source_availability::Bounded;
@@ -6536,11 +6535,9 @@ impl DatSourcesPageState {
                     let comparison = root
                         .as_deref()
                         .and_then(|root| compare_staged_no_intro_pack_at(root).ok().flatten());
-                    let delta = root.as_deref().and_then(|root| {
-                        let active = load_current_no_intro_pack().ok().flatten()?;
-                        let candidate = load_staged_no_intro_pack_at(root).ok().flatten()?;
-                        Some(compare_no_intro_sources(&active, &candidate))
-                    });
+                    let delta = root
+                        .as_deref()
+                        .and_then(|root| compare_staged_no_intro_entries_at(root).ok().flatten());
                     (report, comparison, delta)
                 });
                 tosec_job::TosecJobResult::NoIntroStaged(Box::new(result))
@@ -6716,8 +6713,14 @@ impl DatSourcesPageState {
                 return;
             }
         };
-        let result = rollback_no_intro_pack_at(&root).map_err(|error| error.to_string());
-        self.finish_no_intro_rollback(result);
+        self.start_tosec_worker(
+            "Putting the earlier No-Intro pack back. The window stays usable.",
+            move || {
+                tosec_job::TosecJobResult::NoIntroRolledBack(Box::new(
+                    rollback_no_intro_pack_at(&root).map_err(|error| error.to_string()),
+                ))
+            },
+        );
     }
 
     fn finish_no_intro_rollback(&mut self, result: Result<NoIntroPackActivationReport, String>) {

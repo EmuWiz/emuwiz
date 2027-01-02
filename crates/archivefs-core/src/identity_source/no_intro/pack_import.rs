@@ -15,7 +15,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use zip::ZipArchive;
 
+mod compare;
 mod older_entries;
+pub use compare::{compare_no_intro_sources, compare_staged_no_intro_entries_at};
 pub use older_entries::OLDER_ENTRIES;
 
 use super::import::{ImportedNoIntroSource, NoIntroImportError, import_no_intro_dat};
@@ -110,12 +112,42 @@ pub struct RejectedNoIntroPackMember {
     pub yours_stays: bool,
 }
 
+/// One list of a stored pack, without its entries: a whole pack read at once
+/// takes many gigabytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoIntroPackList {
+    pub system_name: String,
+    pub variant: super::import::NoIntroVariant,
+    pub upstream_version: Option<String>,
+    pub artifact_sha256: String,
+    /// Its name in the pack.
+    pub artifact_name: String,
+    pub artifact_path: PathBuf,
+    pub entry_count: usize,
+    pub rom_count: usize,
+}
+
+impl From<ImportedNoIntroSource> for NoIntroPackList {
+    fn from(source: ImportedNoIntroSource) -> Self {
+        Self {
+            system_name: source.system_name,
+            variant: source.variant,
+            upstream_version: source.upstream_version,
+            artifact_sha256: source.artifact_sha256,
+            artifact_name: source.artifact_name,
+            artifact_path: source.artifact_path,
+            entry_count: source.entry_count,
+            rom_count: source.rom_count,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct NoIntroPackImportReport {
     pub status: NoIntroPackImportStatus,
     pub pack_sha256: String,
     pub snapshot_path: PathBuf,
-    pub accepted: Vec<ImportedNoIntroSource>,
+    pub accepted: Vec<NoIntroPackList>,
     pub rejected: Vec<RejectedNoIntroPackMember>,
 }
 
@@ -409,7 +441,7 @@ fn publish_no_intro_pack_at(
                 .unwrap_or(&state.pack_sha256),
         );
         if snapshot_is_complete(&snapshot_path, &state.accepted_members) {
-            let accepted = load_sources(&snapshot_path, &state.accepted_members)?;
+            let accepted = stored_lists(&snapshot_path, &state.accepted_members)?;
             let report = NoIntroPackImportReport {
                 status: NoIntroPackImportStatus::Unchanged,
                 pack_sha256,
@@ -520,7 +552,7 @@ fn publish_no_intro_pack_at(
         snapshot_sha256: Some(snapshot_id.clone()),
         accepted_members: accepted_members.clone(),
     };
-    let accepted = load_sources(&snapshot_path, &state.accepted_members)?;
+    let accepted = stored_lists(&snapshot_path, &state.accepted_members)?;
     let report = NoIntroPackImportReport {
         status: NoIntroPackImportStatus::Updated,
         pack_sha256: pack_sha256.clone(),
@@ -740,7 +772,7 @@ pub fn activate_staged_no_intro_pack_at(
     activate_managed_state(storage_root, &state, expected_active)?;
     // Migration mirror; authoritative active/history state is managed/.
     write_active_state(storage_root, &state)?;
-    let accepted = load_sources(&snapshot_path, &state.accepted_members)?;
+    let accepted = stored_lists(&snapshot_path, &state.accepted_members)?;
     let _ = super::managed_lifecycle::register_no_intro_pack_at(
         storage_root,
         &staged.pack_sha256,
@@ -816,7 +848,7 @@ pub fn rollback_no_intro_pack_at(
     };
     activate_managed_state(storage_root, &state, Some(current.1.as_str()))?;
     write_active_state(storage_root, &state)?;
-    let accepted = load_sources(&snapshot_path, &state.accepted_members)?;
+    let accepted = stored_lists(&snapshot_path, &state.accepted_members)?;
     let rejected = super::managed_lifecycle::load_no_intro_pack_snapshots_at(storage_root)
         .map_err(|error| NoIntroPackImportError::State(error.to_string()))?
         .into_iter()
@@ -925,6 +957,16 @@ pub fn compare_staged_no_intro_pack_at(
 pub fn load_staged_no_intro_pack_at(
     storage_root: &Path,
 ) -> Result<Option<Vec<ImportedNoIntroSource>>, NoIntroPackImportError> {
+    match staged_snapshot(storage_root)? {
+        Some((snapshot, members)) => load_sources(&snapshot, &members).map(Some),
+        None => Ok(None),
+    }
+}
+
+type StoredPack = (PathBuf, Vec<NoIntroPackStateMember>);
+
+/// Where the staged lists are, each with the checksum it was stored under.
+fn staged_snapshot(storage_root: &Path) -> Result<Option<StoredPack>, NoIntroPackImportError> {
     let staged_path = storage_root.join("staged.json");
     let staged: NoIntroPackStagedState = match fs::read_to_string(&staged_path) {
         Ok(body) => serde_json::from_str(&body)
@@ -938,124 +980,7 @@ pub fn load_staged_no_intro_pack_at(
             "staged No-Intro snapshot is incomplete".into(),
         ));
     }
-    Ok(Some(load_sources(
-        &snapshot_path,
-        &staged.accepted_members,
-    )?))
-}
-
-/// Compares two already validated No-Intro source sets. This function never
-/// reads ROMs and never uses filenames as identity when a DAT checksum exists.
-pub fn compare_no_intro_sources(
-    active: &[ImportedNoIntroSource],
-    candidate: &[ImportedNoIntroSource],
-) -> NoIntroPackDelta {
-    let active_entries = entry_map(active);
-    let candidate_entries = entry_map(candidate);
-    let active_keys: BTreeSet<_> = active_entries.keys().cloned().collect();
-    let candidate_keys: BTreeSet<_> = candidate_entries.keys().cloned().collect();
-    let mut delta = NoIntroPackDelta {
-        entries_added: candidate_keys.difference(&active_keys).count(),
-        entries_removed: active_keys.difference(&candidate_keys).count(),
-        ..NoIntroPackDelta::default()
-    };
-    let mut renamed_hashes = BTreeSet::new();
-    for key in active_keys.intersection(&candidate_keys) {
-        let (active_name, active_hash) = &active_entries[key];
-        let (candidate_name, candidate_hash) = &candidate_entries[key];
-        if active_hash != candidate_hash {
-            delta.entries_changed += 1;
-            delta.hash_changes += 1;
-        } else if active_name != candidate_name {
-            delta.renamed_canonical_entries += 1;
-            renamed_hashes.insert(active_hash.clone());
-        }
-    }
-    let active_by_hash = hash_to_names(&active_entries);
-    let candidate_by_hash = hash_to_names(&candidate_entries);
-    for hash in active_by_hash
-        .keys()
-        .filter(|hash| candidate_by_hash.contains_key(*hash))
-    {
-        if active_by_hash[hash] != candidate_by_hash[hash] && !renamed_hashes.contains(hash) {
-            delta.renamed_canonical_entries += 1;
-        }
-    }
-    let active_metadata = metadata_map(active);
-    let candidate_metadata = metadata_map(candidate);
-    for scope in active_metadata.keys().chain(candidate_metadata.keys()) {
-        if active_metadata.get(scope) != candidate_metadata.get(scope)
-            && !delta.metadata_changes.contains(scope)
-        {
-            delta.metadata_changes.push(scope.clone());
-        }
-    }
-    delta.metadata_changes.sort();
-    delta
-}
-
-fn entry_map(sources: &[ImportedNoIntroSource]) -> BTreeMap<String, (String, String)> {
-    let mut entries = BTreeMap::new();
-    for source in sources {
-        for refs in [
-            &source.index.by_sha1,
-            &source.index.by_md5,
-            &source.index.by_crc32,
-            &source.index.by_sha256,
-        ] {
-            for values in refs.values() {
-                for entry in values {
-                    let key = format!(
-                        "{}|{:?}|{:?}",
-                        source.system_name, source.variant, entry.member_key
-                    );
-                    let hash = entry
-                        .checksums
-                        .iter()
-                        .max_by_key(|checksum| checksum.algorithm)
-                        .map(|checksum| {
-                            format!("{}:{}", checksum.algorithm.label(), checksum.value)
-                        })
-                        .unwrap_or_else(|| "no-checksum".into());
-                    entries.entry(key).or_insert_with(|| {
-                        (format!("{}::{}", entry.game_name, entry.rom_name), hash)
-                    });
-                }
-            }
-        }
-    }
-    entries
-}
-
-fn hash_to_names(
-    entries: &BTreeMap<String, (String, String)>,
-) -> BTreeMap<String, BTreeSet<String>> {
-    let mut result = BTreeMap::new();
-    for (name, hash) in entries.values() {
-        result
-            .entry(hash.clone())
-            .or_insert_with(BTreeSet::new)
-            .insert(name.clone());
-    }
-    result
-}
-
-fn metadata_map(
-    sources: &[ImportedNoIntroSource],
-) -> BTreeMap<String, (Option<String>, usize, usize)> {
-    sources
-        .iter()
-        .map(|source| {
-            (
-                format!("{}|{:?}", source.system_name, source.variant),
-                (
-                    source.upstream_version.clone(),
-                    source.entry_count,
-                    source.rom_count,
-                ),
-            )
-        })
-        .collect()
+    Ok(Some((snapshot_path, staged.accepted_members)))
 }
 
 /// Compare only the conservative release signals emitted by No-Intro DATs.
@@ -1217,6 +1142,14 @@ pub fn load_current_no_intro_pack_summary()
 pub fn load_current_no_intro_pack_at(
     storage_root: &Path,
 ) -> Result<Option<Vec<ImportedNoIntroSource>>, NoIntroPackImportError> {
+    match active_snapshot(storage_root)? {
+        Some((snapshot, members)) => load_sources(&snapshot, &members).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Where the lists in use are, each with the checksum it was stored under.
+fn active_snapshot(storage_root: &Path) -> Result<Option<StoredPack>, NoIntroPackImportError> {
     let state = match active_managed_state(storage_root)? {
         Some((state, _)) => state,
         None => match load_state(&storage_root.join("state.json")) {
@@ -1246,7 +1179,7 @@ pub fn load_current_no_intro_pack_at(
             "published No-Intro pack snapshot is incomplete".to_string(),
         ));
     }
-    Ok(Some(load_sources(&snapshot, &state.accepted_members)?))
+    Ok(Some((snapshot, state.accepted_members)))
 }
 
 pub fn load_current_no_intro_pack()
@@ -1558,19 +1491,50 @@ fn load_sources(
     snapshot: &Path,
     members: &[NoIntroPackStateMember],
 ) -> Result<Vec<ImportedNoIntroSource>, NoIntroPackImportError> {
-    let mut sources = Vec::new();
-    for (index, member) in members.iter().enumerate() {
-        let path = snapshot.join("dats").join(format!("{index}.dat"));
-        let mut source =
-            import_no_intro_dat(&path).map_err(|error| NoIntroPackImportError::CorruptDat {
-                member: member.member.clone(),
-                error,
-            })?;
-        source.artifact_name = member.member.clone();
-        source.artifact_path = path;
-        sources.push(source);
-    }
-    Ok(sources)
+    (members.iter().enumerate())
+        .map(|(index, member)| load_source(snapshot, index, member))
+        .collect()
+}
+
+fn load_source(
+    snapshot: &Path,
+    index: usize,
+    member: &NoIntroPackStateMember,
+) -> Result<ImportedNoIntroSource, NoIntroPackImportError> {
+    let path = snapshot.join("dats").join(format!("{index}.dat"));
+    let mut source =
+        import_no_intro_dat(&path).map_err(|error| NoIntroPackImportError::CorruptDat {
+            member: member.member.clone(),
+            error,
+        })?;
+    source.artifact_name = member.member.clone();
+    Ok(source)
+}
+
+/// The lists of a snapshot as its record describes them. Each was read whole
+/// when it was put there, and the callers have compared the checksums.
+fn stored_lists(
+    snapshot: &Path,
+    members: &[NoIntroPackStateMember],
+) -> Result<Vec<NoIntroPackList>, NoIntroPackImportError> {
+    (members.iter().enumerate())
+        .map(|(index, member)| {
+            // Records of an older EmuWiz have no counts.
+            if member.entry_count == 0 && member.rom_count == 0 {
+                return load_source(snapshot, index, member).map(NoIntroPackList::from);
+            }
+            Ok(NoIntroPackList {
+                system_name: member.system_name.clone(),
+                variant: member.variant,
+                upstream_version: member.upstream_version.clone(),
+                artifact_sha256: member.artifact_sha256.clone(),
+                artifact_name: member.member.clone(),
+                artifact_path: snapshot.join("dats").join(format!("{index}.dat")),
+                entry_count: member.entry_count,
+                rom_count: member.rom_count,
+            })
+        })
+        .collect()
 }
 
 fn snapshot_is_complete(snapshot: &Path, members: &[NoIntroPackStateMember]) -> bool {

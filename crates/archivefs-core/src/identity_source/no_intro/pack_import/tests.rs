@@ -67,8 +67,7 @@ fn valid_pack_imports_multiple_dat_members_and_ignores_noise() {
     assert_eq!(report.accepted.len(), 2);
     assert!(report.rejected.is_empty());
     assert!(report.accepted.iter().all(|source| {
-        source.dat.source.ecosystem == crate::dat::model::DatEcosystem::NoIntro
-            && source.artifact_path.is_file()
+        import_no_intro_dat(&source.artifact_path).is_ok() && source.entry_count > 0
     }));
     assert!(storage.join("state.json").is_file());
 }
@@ -154,6 +153,11 @@ fn delta_is_hash_led_and_reports_metadata_and_renames_deterministically() {
     let active = load_current_no_intro_pack_at(&storage).unwrap().unwrap();
     let candidate = load_staged_no_intro_pack_at(&storage).unwrap().unwrap();
     let delta = compare_no_intro_sources(&active, &candidate);
+    assert_eq!(
+        compare_staged_no_intro_entries_at(&storage).unwrap(),
+        Some(delta.clone()),
+        "read one list at a time it counts the same"
+    );
     assert_eq!(delta.entries_added, 0);
     assert_eq!(delta.entries_removed, 0);
     assert_eq!(delta.hash_changes, 0);
@@ -162,6 +166,80 @@ fn delta_is_hash_led_and_reports_metadata_and_renames_deterministically() {
         delta.metadata_changes,
         vec!["Nintendo - Game Boy|Unknown".to_string()]
     );
+}
+
+/// Two systems, one list in both packs, one only in the new one, and an entry
+/// that left and one that came.
+#[test]
+fn the_staged_lists_read_one_by_one_count_like_the_whole_packs() {
+    let dir = tempdir().unwrap();
+    let storage = dir.path().join("store");
+    let list = |version: &str, games: &[(&str, &str)]| {
+        let games: String = games
+            .iter()
+            .map(|(name, crc)| {
+                format!(
+                    "<game name=\"{name}\"><description>{name}</description>\
+                     <rom name=\"{name}.gb\" size=\"1\" crc=\"{crc}\"/></game>"
+                )
+            })
+            .collect();
+        format!(
+            "<?xml version=\"1.0\"?><datafile><header><name>Nintendo - Game Boy</name>\
+             <description>Nintendo - Game Boy</description><version>{version}</version>\
+             <author>No-Intro</author><homepage>No-Intro</homepage></header>{games}</datafile>"
+        )
+    };
+    let old = list(
+        "20260101-000000",
+        &[("A", "0000000A"), ("B", "0000000B"), ("C", "0000000C")],
+    );
+    let new = list("20260201-000000", &[("A2", "0000000A"), ("B", "000000BB")]);
+    let first = write_zip(
+        &dir.path().join("first.zip"),
+        &[("gb.dat", old.as_bytes()), ("gba.dat", GBA_DAT.as_bytes())],
+    );
+    import_no_intro_pack_at(&first, &storage).unwrap();
+    assert_eq!(compare_staged_no_intro_entries_at(&storage).unwrap(), None);
+    let second = write_zip(
+        &dir.path().join("second.zip"),
+        &[
+            ("gb.dat", new.as_bytes()),
+            ("gba.dat", GBA_DAT.as_bytes()),
+            ("love.dat", AFTERMARKET_DAT.as_bytes()),
+        ],
+    );
+    stage_no_intro_pack_at(&second, &storage).unwrap();
+    let whole = compare_no_intro_sources(
+        &load_current_no_intro_pack_at(&storage).unwrap().unwrap(),
+        &load_staged_no_intro_pack_at(&storage).unwrap().unwrap(),
+    );
+    assert!(whole.renamed_canonical_entries > 0 && whole.entries_added > 0);
+    assert_eq!(
+        compare_staged_no_intro_entries_at(&storage).unwrap(),
+        Some(whole)
+    );
+}
+
+/// Records of an older EmuWiz have no counts of games and files.
+#[test]
+fn a_record_without_counts_still_gives_them() {
+    let dir = tempdir().unwrap();
+    let storage = dir.path().join("store");
+    let pack = write_zip(
+        &dir.path().join("pack.zip"),
+        &[("gb.dat", GB_DAT.as_bytes())],
+    );
+    let staged = stage_no_intro_pack_at(&pack, &storage).unwrap();
+    let record = storage.join("staged.json");
+    let mut body: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&record).unwrap()).unwrap();
+    let member = body["accepted_members"][0].as_object_mut().unwrap();
+    assert!(member.remove("entry_count").is_some() && member.remove("rom_count").is_some());
+    fs::write(&record, body.to_string()).unwrap();
+    let used = activate_staged_no_intro_pack_at(&storage).unwrap();
+    assert!(used.import.accepted[0].entry_count > 0);
+    assert_eq!(used.import.accepted, staged.accepted);
 }
 
 #[test]
@@ -583,7 +661,10 @@ fn manual_real_love_pack_verification() {
     let non_standard: Vec<_> = report2
         .accepted
         .iter()
-        .filter(|s| s.dat.source.packing_policy != crate::dat::model::DatPackingPolicy::Standard)
+        .filter(|s| {
+            let list = import_no_intro_dat(&s.artifact_path).unwrap();
+            list.dat.source.packing_policy != crate::dat::model::DatPackingPolicy::Standard
+        })
         .map(|s| s.system_name.clone())
         .collect();
     eprintln!("NON-STANDARD PACKING POLICY MEMBERS: {non_standard:?}");

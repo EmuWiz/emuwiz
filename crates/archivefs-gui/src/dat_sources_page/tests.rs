@@ -2138,7 +2138,7 @@ fn a_no_intro_pack_import_or_rollback_offers_no_list_by_list_way_back() {
                             .replace("Test No-Intro Collection", system)
                             .replace("</header>", "<author>No-Intro</author></header>"),
                     );
-                    import_no_intro_dat(&path).unwrap()
+                    import_no_intro_dat(&path).unwrap().into()
                 })
                 .collect(),
             rejected: Vec::new(),
