@@ -30,6 +30,21 @@ pub(super) fn cut_off_now() -> Option<String> {
     archivefs_core::dat::unfinished_check::cut_off(&database).map(str::to_owned)
 }
 
+pub(super) fn note_cut_off(system: Option<&str>) {
+    if cfg!(test) {
+        return;
+    }
+    use archivefs_core::dat::unfinished_check::{forget, note};
+    if let Ok(database) = archivefs_core::default_database_path() {
+        match system {
+            Some(system) => note(&database, system),
+            // Closing cuts a check off; it does not end it.
+            None if archivefs_core::dat::reaudit::closing() => {}
+            None => forget(&database),
+        }
+    }
+}
+
 impl State {
     /// Asks for the games of `platform` to be checked. Work of the automatic
     /// pass gives way; another system asked for before is replaced.
@@ -70,12 +85,7 @@ impl State {
     /// cuts it off again.
     fn no_longer_going_on(&mut self) {
         self.going_on = false;
-        if !cfg!(test)
-            && !archivefs_core::dat::reaudit::closing()
-            && let Ok(database) = archivefs_core::default_database_path()
-        {
-            archivefs_core::dat::unfinished_check::forget(&database);
-        }
+        (self.note_cut_off)(None);
     }
 
     /// The person's Stop: sets already saved are kept.
@@ -96,6 +106,12 @@ impl State {
     /// The system the pass about to start is for; `None` for an automatic one.
     pub(in crate::gui_v2) fn begin_system(&mut self) -> Option<String> {
         self.system_now = self.wanted.clone();
+        if self.going_on {
+            // Before anything is read. The check notes it again once it has
+            // saved something: should it bring EmuWiz down before that, the
+            // next start takes the usual order.
+            (self.note_cut_off)(None);
+        }
         self.system_now.clone()
     }
 
@@ -202,11 +218,8 @@ impl State {
                     Some(AutoPassHeld::Busy | AutoPassHeld::Cancelled) => {
                         // Other work or a game came first: it goes on by itself.
                         self.wanted_from = Some(now + AFTER_OTHER_WORK);
-                        if !cfg!(test)
-                            && !replaced
-                            && let Ok(database) = archivefs_core::default_database_path()
-                        {
-                            archivefs_core::dat::unfinished_check::note(&database, &system);
+                        if !replaced {
+                            (self.note_cut_off)(Some(&system));
                         }
                         return;
                     }

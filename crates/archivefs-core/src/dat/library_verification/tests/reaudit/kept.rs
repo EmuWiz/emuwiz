@@ -214,3 +214,47 @@ fn lists_that_cannot_be_kept_are_read_for_few_blocks() {
     assert_eq!(report.verified, 120);
     assert!((1..=3).contains(&read.get()), "read {} times", read.get());
 }
+
+/// The library is read once for a check. Two games that exchange their names
+/// while it runs, each now lying where the plan has the other, never get each
+/// other's result: they keep what they had and are checked again.
+#[test]
+fn games_renamed_between_two_blocks_never_get_each_others_result() {
+    let f = Fixture::legacy_library(60);
+    let (one, two, third) = (f.root.join("g0050.tap"), f.root.join("g0051.tap"), "x.tap");
+    let place = |id: i64, name: &str| {
+        rusqlite::Connection::open(&f.db)
+            .unwrap()
+            .execute(
+                "UPDATE archives SET relative_path=?1, file_name_cached=?1, absolute_path_cached=?2 WHERE id=?3",
+                rusqlite::params![name.as_bytes(), f.root.join(name).as_os_str().as_bytes(), id],
+            )
+            .unwrap();
+    };
+    let before = [f.facts(51), f.facts(52)];
+    let renamed = Cell::new(false);
+    run(&f, &f.plan(), &AtomicBool::new(false), &|p| {
+        if matches!(p, ReauditProgress::SetSaved { .. }) && !renamed.replace(true) {
+            std::fs::rename(&one, f.root.join(third)).unwrap();
+            std::fs::rename(&two, &one).unwrap();
+            std::fs::rename(f.root.join(third), &two).unwrap();
+            place(51, third);
+            place(52, "g0050.tap");
+            place(51, "g0051.tap");
+        }
+    });
+    assert!(renamed.get());
+    assert_eq!(
+        [f.facts(51), f.facts(52)],
+        before,
+        "nothing was saved for them"
+    );
+    for id in [51, 52] {
+        assert_ne!(f.statuses()[&id], Status::Current);
+    }
+    run(&f, &f.plan(), &AtomicBool::new(false), &|_| {});
+    assert_eq!(current(&f), 60);
+    for (id, game) in [(51, "Game 0050"), (52, "Game 0051")] {
+        assert!(f.facts(id).to_string().contains(game), "{id}");
+    }
+}

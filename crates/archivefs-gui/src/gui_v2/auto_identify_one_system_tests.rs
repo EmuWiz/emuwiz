@@ -417,3 +417,87 @@ fn pressing_identify_for_the_same_system_makes_it_the_persons_own() {
     assert!(!state.going_on);
     assert!(state.tick(now, ready()), "at once, as for any press");
 }
+
+thread_local! {
+    /// The note beside the library, as these tests keep it.
+    static NOTE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// EmuWiz as it opens, with what the last session left.
+fn opened() -> State {
+    State {
+        cut_off: || NOTE.with_borrow(|note| note.clone()),
+        note_cut_off: |system| NOTE.set(system.map(str::to_owned)),
+        ..Default::default()
+    }
+}
+
+/// A game that brings EmuWiz down must not be gone back to at every start.
+#[test]
+fn a_check_that_saved_nothing_before_a_crash_is_not_first_a_second_time() {
+    NOTE.set(Some("ZX Spectrum".into()));
+    let now = Instant::now();
+    let later = now + FIRST_DELAY;
+    let mut state = opened();
+    state.tick(now, ready());
+    assert!(state.tick(later, ready()));
+    assert_eq!(state.begin_system().as_deref(), Some("ZX Spectrum"));
+    // It ends here, without a word: nothing was saved.
+    drop(state);
+    let mut state = opened();
+    state.tick(now, ready());
+    assert!(!state.going_on && state.wanted.is_none());
+    assert!(state.tick(later, ready()), "the usual order");
+    assert_eq!(state.begin_system(), None);
+}
+
+#[test]
+fn a_check_that_gives_way_is_noted_again_and_one_that_ends_is_not() {
+    NOTE.set(Some("ZX Spectrum".into()));
+    let now = Instant::now();
+    let later = now + FIRST_DELAY;
+    let mut state = opened();
+    state.tick(now, ready());
+    assert!(state.tick(later, ready()));
+    run(
+        &mut state,
+        later,
+        Ok(report(10, 10, Some(AutoPassHeld::Busy))),
+    );
+    assert_eq!(NOTE.take().as_deref(), Some("ZX Spectrum"));
+    NOTE.set(Some("ZX Spectrum".into()));
+    let again = later + AFTER_OTHER_WORK;
+    assert!(state.tick(again, ready()));
+    run(&mut state, again, Ok(report(10, 10, None)));
+    assert_eq!(NOTE.take(), None);
+}
+
+/// Going on with a large system takes hours: the first count of the library,
+/// which the pages wait for, runs beside it. A check the person asks for
+/// still comes before the count.
+#[test]
+fn the_count_goes_on_beside_a_check_that_was_cut_off() {
+    let mut state = cut_off_state(true);
+    let now = Instant::now();
+    state.tick(now, ready());
+    assert!(state.tick(now + FIRST_DELAY, ready()));
+    state.begin_system();
+    assert!(state.counts_wanted(ready()), "the first count");
+    let (let_go, held) = mpsc::channel::<()>();
+    state.start_counts(move |_| {
+        let _ = held.recv();
+        Err("not needed".into())
+    });
+    let given_up = |state: &State| {
+        state
+            .counts_cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+    };
+    state.count_gives_way(false);
+    assert!(!given_up(&state));
+    state.check_system("ZX Spectrum");
+    state.count_gives_way(false);
+    assert!(given_up(&state), "now the person asked for it");
+    drop(let_go);
+}

@@ -4778,9 +4778,6 @@ fn run_locked(
             }
             let (set, after) = rest.split_at(next_set(rest, pace.limits(group_limits)));
             rest = after;
-            if !rest.is_empty() {
-                underway.more_to_come();
-            }
             let began = std::time::Instant::now();
             crate::phase_log::mark(&format!(
                 "set before this one ({}: {} games next)",
@@ -4875,6 +4872,11 @@ fn run_locked(
                         let reason = counting_timeouts(unchecked.reason.clone(), before);
                         notes.push((item.archive_id, item.path.clone(), reason));
                     }
+                }
+                // Only now: a check that brings EmuWiz down before it has saved
+                // anything must not be what every start goes back to.
+                if !rest.is_empty() {
+                    underway.more_to_come();
                 }
                 progress(ReauditProgress::SetSaved {
                     verified: totals.verified,

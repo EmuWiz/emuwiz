@@ -6,9 +6,11 @@
 //! pass counts every game first and then begins where it expects the most
 //! names, which can be any other system.
 //!
-//! One line beside the library, written when a check goes on past its first
-//! block and removed when the system is done or a person stops it. Closing
-//! EmuWiz and a crash leave it. It is a hint about what comes first and never
+//! One line beside the library, written when a check has saved a block and
+//! has more to read, and removed when the system is done or a person stops it.
+//! Closing EmuWiz and a crash leave it. A start that takes it up removes it
+//! first, so a game that brings EmuWiz down is not gone back to again and
+//! again. It is a hint about what comes first and never
 //! evidence: a missing, old or unreadable one means nothing was cut off.
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -79,7 +81,7 @@ impl<'a> Underway<'a> {
         }
     }
 
-    /// Games are left after the block that is about to be read.
+    /// A block was saved, and games are left.
     pub(super) fn more_to_come(&mut self) {
         if self.noted {
             return;

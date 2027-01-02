@@ -349,6 +349,9 @@ pub(super) struct State {
     going_on: bool,
     /// The system such a check was cut off in; replaced by tests.
     cut_off: fn() -> Option<String>,
+    /// Notes that system for the next start, or that there is none; replaced
+    /// by tests.
+    note_cut_off: fn(Option<&str>),
     /// The system the running pass is for; `None`: an automatic pass.
     system_now: Option<String>,
     /// What the check of `wanted` has read so far, over all its passes.
@@ -440,6 +443,7 @@ impl Default for State {
             wanted_from: None,
             going_on: false,
             cut_off: one_system::cut_off_now,
+            note_cut_off: one_system::note_cut_off,
             system_now: None,
             system_read: Totals::default(),
             system_result: None,
@@ -844,9 +848,14 @@ impl State {
     /// Gives a count up while a person's check saves: one of the other pages',
     /// or the check of one system once it runs (not while it still waits).
     pub(super) fn count_gives_way(&mut self, person_is_saving: bool) {
-        if person_is_saving || self.system_now.is_some() {
+        if person_is_saving || self.person_checks_a_system() {
             self.give_up_the_count_for_a_check();
         }
+    }
+
+    /// The running pass is for a system the person asked for just now.
+    fn person_checks_a_system(&self) -> bool {
+        self.system_now.is_some() && !self.going_on
     }
 
     /// A person's check has started: a count under way stops at its next
@@ -1125,8 +1134,9 @@ impl State {
             // take hours; later ones do.
             && (!self.busy() || self.counts.is_none())
             // A check the person asked for is not held up by a count, the
-            // first one included.
-            && self.system_now.is_none()
+            // first one included. One that only goes on by itself can take
+            // hours and must not leave the pages without their numbers.
+            && !self.person_checks_a_system()
             && self.counts_receiver.is_none()
             // Paused means nothing is read: Resume counts again.
             && !self.counting_paused()
