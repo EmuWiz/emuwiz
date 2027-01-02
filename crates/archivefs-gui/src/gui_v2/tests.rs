@@ -2843,6 +2843,26 @@ fn a_finished_upgrade_reload_waits_for_a_load_already_in_flight() {
     );
 }
 
+/// The library was read while results of an updated list were still being
+/// carried over: it is read again, or the page says "0 verified" beside a
+/// count that knows better.
+#[test]
+fn the_library_is_read_again_once_results_were_carried_over() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.backend = super::backend::Backend::disconnected();
+    app.load_job = Some(99);
+    app.auto_identify
+        .results_moved_flag()
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = frame(&context, &mut app, [1280.0, 900.0]);
+    assert!(app.library_reload_wanted, "kept until the first read ends");
+    app.load_job = None;
+    let _ = frame(&context, &mut app, [1280.0, 900.0]);
+    assert!(app.load_job.is_some(), "read again");
+    assert!(!app.library_reload_wanted, "once");
+}
+
 #[test]
 fn gui_v2_every_sidebar_route_has_a_purpose_and_action() {
     let mut unique = std::collections::HashSet::new();

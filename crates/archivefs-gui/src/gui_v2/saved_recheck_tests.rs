@@ -581,3 +581,25 @@ fn a_library_that_cannot_be_read_is_said_plainly_and_listed_again_when_it_loads(
     );
     assert!(state.waits_for_library());
 }
+
+/// A list made before (or while) earlier results were carried over to an
+/// updated list would offer to check games whose results hold.
+#[test]
+fn a_list_from_before_results_were_carried_over_is_made_again() {
+    let mut state = listed(4, 0, 0);
+    state.results_carried_over();
+    assert!(matches!(state.stage, Stage::NotLoaded));
+
+    let (sender, receiver) = mpsc::channel();
+    state.stage = Stage::Listing;
+    state.receiver = Some(receiver);
+    state.results_carried_over();
+    sender.send(Message::Plan(Ok(plan(4, 0, 0)))).unwrap();
+    state.poll();
+    assert!(matches!(state.stage, Stage::NotLoaded), "not the old list");
+
+    // A check that runs or has ended keeps what it says.
+    state.stage = Stage::CouldNotComplete("why".into());
+    state.results_carried_over();
+    assert!(matches!(state.stage, Stage::CouldNotComplete(_)));
+}

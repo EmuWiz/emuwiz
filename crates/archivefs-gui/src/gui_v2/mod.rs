@@ -1792,6 +1792,18 @@ impl App {
             && std::mem::take(&mut self.library_reload_wanted)
     }
 
+    /// Results were carried over to the installed lists: the library is read
+    /// again, as it may have read them before, and the list of games that need
+    /// checking again is made again. No check is offered until the rows follow.
+    fn take_results_carried_over(&mut self) -> bool {
+        let moved = self.auto_identify.take_results_moved();
+        if moved {
+            self.rename_rule.hold_checks_until_rows_follow();
+            self.saved_recheck.results_carried_over();
+        }
+        moved
+    }
+
     /// The start-up check gave catalogues a new verdict after the library
     /// read the list (it is never waited for long): read it again, once,
     /// when no load is running and nothing the person is looking through
@@ -5341,6 +5353,9 @@ impl eframe::App for App {
         if optical_patch_apply::take_reload_request(ui.ctx()) {
             reasons.push("disc patch applied");
         }
+        if self.take_results_carried_over() {
+            reasons.push("saved results carried over to updated lists");
+        }
         frame_watch::checkpoint("loop: library changes");
         // Why the library is read again (r4 could not tell; a log line only).
         if !reasons.is_empty() {
@@ -5351,14 +5366,9 @@ impl eframe::App for App {
         if self.auto_identify.take_set_saved() || reload_library {
             self.rename_rule.saved_checks_changed();
         }
-        // Results moved to the installed lists: the rows are made again from
-        // them, and no check is offered until that has happened.
         // A preview made before the count finished judges its unnamed games again.
         if self.auto_identify.take_count_arrived() {
             self.rename_rule.count_arrived();
-        }
-        if self.auto_identify.take_results_moved() {
-            self.rename_rule.hold_checks_until_rows_follow();
         }
         // Until the start has carried the earlier checks over, a check would
         // only repeat saved work: none is offered.
