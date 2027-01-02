@@ -1005,11 +1005,8 @@ pub(crate) struct DatSourcesPageView {
     pub(crate) catalogue_coverage: Vec<update_all::CoverageRow>,
     pub(crate) coverage_loading: bool,
     /// Every system as Identify Games counts it.
-    pub(crate) system_tallies: Option<
-        std::sync::Arc<
-            std::collections::BTreeMap<String, crate::gui_v2::Tally>,
-        >,
-    >,
+    pub(crate) system_tallies:
+        Option<std::sync::Arc<std::collections::BTreeMap<String, crate::gui_v2::Tally>>>,
     pub(crate) coverage_unreadable: bool,
     pub(crate) pack_notice: Option<String>,
     pub(crate) unfinished_imports:
@@ -3914,11 +3911,8 @@ pub(crate) struct DatSourcesPageState {
     platform_assignment: Option<Result<String, String>>,
     /// The systems last set for many catalogues at once, with their Undo.
     suggested: suggested::Suggested,
-    system_tallies: Option<
-        std::sync::Arc<
-            std::collections::BTreeMap<String, crate::gui_v2::Tally>,
-        >,
-    >,
+    system_tallies:
+        Option<std::sync::Arc<std::collections::BTreeMap<String, crate::gui_v2::Tally>>>,
     /// Results of catalogues taken back, being marked for another check.
     marking_stale: Vec<MarkingStale>,
     /// Whether EmuWiz was told not to set a system by itself, for each

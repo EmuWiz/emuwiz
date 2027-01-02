@@ -10704,10 +10704,7 @@ fn identify_games_opens_exactly_the_titles_it_counts() {
         &strings,
         "1 game needs you to say which title is yours"
     ));
-    assert!(shows(
-        &strings,
-        "1 game checked, no catalogue match"
-    ));
+    assert!(shows(&strings, "1 game checked, no catalogue match"));
     assert!(!shows(&strings, "need your decision"), "{strings:?}");
     app.identify_games.listed = Some(super::identify_games_page::Listed::Titles);
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
