@@ -1230,6 +1230,7 @@ impl State {
                 self.counts_receiver = None;
             }
             Err(TryRecvError::Disconnected) => {
+                self.count_once &= self.counts_stale;
                 self.counts_receiver = None;
             }
         }
