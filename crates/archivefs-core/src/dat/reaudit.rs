@@ -28,6 +28,7 @@ use super::library_verification::{
     FrozenCatalogue, LibraryView, VerificationExclusion, VerificationFindingKind,
     VerificationTotals, preview_rows_verification, preview_rows_verification_frozen,
 };
+use super::rule_changes::{Answer, Earlier, RuleDates, answered_under_an_earlier_rule};
 use super::sources::DatSourceKind;
 use super::sources::audit_run::DatAuditProgress;
 use super::sources::audit_targets::{RemoteCount, remote_cost};
@@ -350,7 +351,8 @@ impl ReauditPlan {
                 .into_iter()
                 .map(|note| ((note.archive_id, note.dat_source_id.clone()), note))
                 .collect();
-        let now_unix = crate::retroachievements::now_unix_seconds();
+        let now_unix = planning_now();
+        let rules = RuleDates::read(database_path);
         let (mut settled, mut later) = (0, 0);
         let mut again = BTreeSet::new();
         for group in &mut self.groups {
@@ -360,10 +362,17 @@ impl ReauditPlan {
                 .map(|sha| super::dim_contents::answer_digest(&group.platform, sha));
             let source_id = group.source_id.clone();
             group.items.retain(|item| {
-                match notes
+                let note = notes
                     .get(&(item.archive_id, source_id.clone()))
+                    .filter(|note| !rules.outdated_note(&group.platform, note));
+                match note
                     .and_then(|note| prior_attempt(note, sha.as_deref(), &item.path, now_unix))
                 {
+                    Some(PriorAttempt::RetryDue)
+                        if note.is_some_and(answered_under_an_earlier_rule) =>
+                    {
+                        return true;
+                    }
                     Some(PriorAttempt::Settled) => settled += 1,
                     Some(PriorAttempt::RetryLater) => later += 1,
                     Some(PriorAttempt::RetryDue) => {
@@ -677,6 +686,11 @@ pub struct FirstMatchPlan {
     /// that would be used (or that cannot be planned now and have any saved
     /// result). Left alone here; [`plan_reaudit`] is what checks those again.
     pub already_checked: usize,
+    /// Planned games that a check against several lists can settle without
+    /// reading them: EmuWiz's own checksum of the unchanged file is saved
+    /// ([`super::saved_checksum`]). They are looked up first
+    /// ([`Self::saved_checksums_first`]).
+    pub checksum_saved: BTreeSet<i64>,
     /// Planned games whose only saved results are from other catalogues
     /// (another system's, or one since removed). Those rows are kept as they
     /// are; the game is matched against its own system's catalogue.
@@ -724,6 +738,21 @@ pub struct FirstMatchPlan {
 impl FirstMatchPlan {
     pub fn waiting_games(&self) -> usize {
         self.waiting.iter().map(|waiting| waiting.games).sum()
+    }
+
+    /// Puts the games before all others that are only looked up, not read: when
+    /// lists were added or replaced, every game the earlier lists did not name
+    /// gets its answer at once, for the cost of a look. Nothing has to ask for
+    /// it: a changed set of lists makes the earlier answers lapse, and the
+    /// next plan has those games again.
+    pub fn saved_checksums_first(&mut self) {
+        let mut rest = ReauditPlan {
+            groups: std::mem::take(&mut self.plan.groups),
+            ..Default::default()
+        };
+        let saved = &self.checksum_saved;
+        rest.last(|_, id| !saved.contains(&id));
+        self.plan.groups = rest.groups;
     }
 
     /// Keeps at most `limit` games to check; the rest wait for a later run
@@ -778,6 +807,7 @@ impl FirstMatchPlan {
         self.checked_before_catalogues_changed
             .retain(|id| planned.contains(id));
         self.retry_later.retain(|id| planned.contains(id));
+        self.checksum_saved.retain(|id| planned.contains(id));
         self
     }
 
@@ -904,7 +934,9 @@ pub fn plan_first_matching_in(
         .into_iter()
         .map(|note| ((note.archive_id, note.dat_source_id.clone()), note))
         .collect();
-    let now_unix = crate::retroachievements::now_unix_seconds();
+    let now_unix = planning_now();
+    // What EmuWiz learned since makes some of those answers say nothing now.
+    let rules = RuleDates::read_and_add(database_path);
     let not_listed = db.catalogue_set_no_matches().map_err(|e| e.to_string())?;
     spent.saved_rows = began.elapsed();
     let at = std::time::Instant::now();
@@ -1124,6 +1156,13 @@ pub fn plan_first_matching_in(
                     platform,
                     catalogue_sha,
                     archive.last_verified_missing_at.is_some(),
+                ) && !rules.outdated(
+                    &Earlier {
+                        platform,
+                        path: &archive.absolute_path,
+                        answer: Answer::InNoList,
+                    },
+                    &record.checked_at,
                 )
             })
         {
@@ -1151,7 +1190,36 @@ pub fn plan_first_matching_in(
         if saved_here.is_some() {
             first.checked_elsewhere += 1;
         }
+        // Only a check against several lists looks a saved checksum up. What is
+        // compared of a CHD or an RVZ is the disc inside, not the file, so the
+        // file's own checksum does not answer for them.
+        let disc_inside = archive.absolute_path.extension().is_some_and(|ext| {
+            ["chd", "rvz"]
+                .iter()
+                .any(|packed| ext.eq_ignore_ascii_case(packed))
+        });
+        if !pool.is_empty() && !disc_inside {
+            let usable = |saved: &PersistedLibraryDatIdentity| {
+                super::saved_checksum::reason_to_read(&archive.absolute_path, saved).is_none()
+            };
+            let in_no_list = not_listed.get(&archive.id);
+            if in_no_list.is_some_and(|record| usable(&record.facts))
+                || (saved_here.is_some()
+                    && db
+                        .library_dat_identities_for_item(archive.id)
+                        .is_ok_and(|saved| saved.iter().any(usable)))
+            {
+                first.checksum_saved.insert(archive.id);
+            }
+        }
         let note = tried.get(&(archive.id, source_id.clone()));
+        let note = if note.is_some_and(|note| rules.outdated_note(platform, note)) {
+            // Checked before, and asked again in the usual order.
+            first.checked_before_catalogues_changed.insert(archive.id);
+            None
+        } else {
+            note
+        };
         let digest = note.map(|_| {
             if pool.is_empty() {
                 super::dim_contents::answer_digest(platform, catalogue_sha)
@@ -1169,7 +1237,10 @@ pub fn plan_first_matching_in(
             first.checked_before_catalogues_changed.insert(archive.id);
         }
         if let Some(prior) = prior {
-            first.retry.insert(archive.id);
+            let earlier_rule = note.is_some_and(answered_under_an_earlier_rule);
+            if prior != PriorAttempt::RetryDue || !earlier_rule {
+                first.retry.insert(archive.id);
+            }
             match prior {
                 PriorAttempt::Settled => first.settled_before.insert(archive.id),
                 PriorAttempt::RetryLater => first.retry_later.insert(archive.id),
@@ -2599,6 +2670,20 @@ fn note_long_reads(
     )
 }
 
+#[cfg(test)]
+std::thread_local! {
+    /// How much later than now a test plans.
+    pub(crate) static PLANNED_LATER_BY: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
+}
+
+/// The time a plan is made at, which decides what is due again.
+fn planning_now() -> i64 {
+    let now = crate::retroachievements::now_unix_seconds();
+    #[cfg(test)]
+    let now = now + PLANNED_LATER_BY.with(std::cell::Cell::get);
+    now
+}
+
 /// What an earlier check that saved nothing means for reading a game again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PriorAttempt {
@@ -2672,7 +2757,7 @@ const DIM_IMAGES_COMPARED: &str = " (disk images compared)";
 /// [`DIM_IMAGES_COMPARED`]): asked again, as a failure that can pass is
 /// (after the usual wait), then settled by the marked note it leaves. Only
 /// those notes: no other X68000 answer and no other system is touched.
-fn disagreement_before_dim_naming(note: &crate::database::DatRecheckAttempt) -> bool {
+pub(super) fn disagreement_before_dim_naming(note: &crate::database::DatRecheckAttempt) -> bool {
     note.dat_source_id == catalogue_set_key(super::dim_contents::PLATFORM)
         && note.reason.starts_with(CATALOGUES_DISAGREE)
         && !note.reason.ends_with(DIM_IMAGES_COMPARED)
@@ -2688,7 +2773,9 @@ const NAMES_NOTED: &str = " (names noted)";
 /// (the screen takes the checksums saved by the earlier read where the
 /// storage allows, so an unchanged file is not read), then settled by the
 /// marked note that leaves.
-fn disagreement_before_names_were_noted(note: &crate::database::DatRecheckAttempt) -> bool {
+pub(super) fn disagreement_before_names_were_noted(
+    note: &crate::database::DatRecheckAttempt,
+) -> bool {
     note.reason.starts_with(CATALOGUES_DISAGREE) && !note.reason.contains(NAMES_NOTED)
 }
 
@@ -2699,6 +2786,32 @@ const EARLIER_DISAGREEMENT_WORDINGS: [&str; 2] = [
     "The catalogues disagree: ",
     "The catalogues name it differently: ",
 ];
+
+/// See [`super::rule_changes`].
+pub(super) fn disagreement_in_earlier_words(note: &crate::database::DatRecheckAttempt) -> bool {
+    EARLIER_DISAGREEMENT_WORDINGS
+        .iter()
+        .any(|wording| note.reason.starts_with(wording))
+}
+
+/// Whether `reason` is the doubt of a list of unofficial releases: it has the
+/// game more than once, or names it differently. Before 2027-01-02 that kept
+/// an official match from counting (see [`without_unofficial_doubts`]).
+pub(super) fn an_unofficial_list_was_in_doubt(reason: &str) -> bool {
+    use super::release_names::lists_unofficial_releases;
+    reason
+        .strip_suffix(LISTED_MORE_THAN_ONCE)
+        .is_some_and(lists_unofficial_releases)
+        || reason
+            .strip_prefix(CATALOGUES_DISAGREE)
+            .is_some_and(|said| {
+                // "List says Game; List says Game": the list's name decides.
+                // An official list has games with "(Aftermarket)" in theirs.
+                said.split("; ")
+                    .filter_map(|one| one.split_once(" says "))
+                    .any(|(list, _)| lists_unofficial_releases(list))
+            })
+}
 
 /// Whether `note` gave a definitive answer for the file at `path` as it is
 /// now, but against other catalogue bytes than `catalogue_sha256`: the game
@@ -2713,12 +2826,7 @@ fn checked_before_other_catalogues(
         .as_deref()
         .is_some_and(|then| then != catalogue_sha256)
         && reason_is_definitive(&note.reason);
-    let earlier_disagreement = EARLIER_DISAGREEMENT_WORDINGS
-        .iter()
-        .any(|wording| note.reason.starts_with(wording))
-        || disagreement_before_dim_naming(note)
-        || disagreement_before_names_were_noted(note);
-    (outdated_answer || earlier_disagreement)
+    (outdated_answer || answered_under_an_earlier_rule(note))
         && !note_predates_chd_file_rules(path, &note.attempted_at)
         && !changed_since(path, &note.attempted_at)
 }
@@ -2742,8 +2850,7 @@ pub fn prior_attempt(
     }
     if catalogue_sha256 == Some(then)
         && reason_is_definitive(&note.reason)
-        && !disagreement_before_dim_naming(note)
-        && !disagreement_before_names_were_noted(note)
+        && !answered_under_an_earlier_rule(note)
     {
         return Some(PriorAttempt::Settled);
     }
@@ -2767,7 +2874,7 @@ pub(super) fn next_try_waits(
     rows_by_game: &HashMap<i64, Vec<crate::database::SavedDatEvidenceRow>>,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
 ) -> std::collections::HashSet<i64> {
-    let now_unix = crate::retroachievements::now_unix_seconds();
+    let now_unix = planning_now();
     let waiting = attempts.iter().filter_map(|note| {
         let row = rows_by_game
             .get(&note.archive_id)?
@@ -3206,6 +3313,75 @@ fn own_lists_first(seen: &[Seen], pool: &[PoolCatalogue]) -> Vec<Seen> {
 /// and among the saved rows. Alone, a list decides as it always did. One
 /// helper for the one place the answers are judged.
 fn settle(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
+    let Some(official) = without_unofficial_doubts(seen, ranks) else {
+        return settle_official_first(seen, names, ranks);
+    };
+    // Set aside or not, every match must be about the same read.
+    let mut proofs = seen.iter().filter_map(|answer| match answer {
+        Seen::Verified(identity) => Some(identity),
+        _ => None,
+    });
+    if let Some(first) = proofs.next()
+        && proofs.any(|other| !same_read(other, first))
+    {
+        return Settled::Unsettled("The file changed while it was being checked".into());
+    }
+    settle_official_first(&official, names, ranks)
+}
+
+/// The answers with those of unofficial lists set aside, when an official list
+/// verified the file by a full checksum (owner, 2027-01-02: "official matches
+/// protected"): an aftermarket or homebrew list that has the game twice, only
+/// in part, by CRC alone or under another name does not make an official match
+/// doubtful. One that verified it under the same name stays. What an
+/// unofficial list calls the file is still kept beside the match
+/// ([`listed_elsewhere`]). `None` when there is nothing to set aside.
+fn without_unofficial_doubts(seen: &[Seen], ranks: &[u8]) -> Option<Vec<Seen>> {
+    let unofficial = |index: usize| {
+        ranks
+            .get(index)
+            .is_some_and(|rank| super::release_names::ranks_as_unofficial(*rank))
+    };
+    let name = |answer: &Seen| match answer {
+        Seen::Verified(identity) => identity.canonical.canonical_dat_name.clone(),
+        _ => None,
+    };
+    let official: Vec<Option<String>> = seen
+        .iter()
+        .enumerate()
+        .filter(|(index, answer)| {
+            !unofficial(*index)
+                && ranks.get(*index) != Some(&u8::MAX)
+                && matches!(answer, Seen::Verified(identity) if matches!(
+                    &identity.verification_state,
+                    DatVerificationState::VerifiedSingleMatch { algorithm }
+                        if exact_by_full_hash(algorithm)
+                            || super::header_match::FULL_HASHES_AFTER_HEADER_REMOVAL
+                                .contains(&algorithm.as_str())
+                ))
+        })
+        .map(|(_, answer)| name(answer))
+        .collect();
+    if official.is_empty() || !(0..seen.len()).any(unofficial) {
+        return None;
+    }
+    Some(
+        seen.iter()
+            .enumerate()
+            .map(|(index, answer)| {
+                let agrees = name(answer).is_some_and(|own| official.contains(&Some(own)));
+                if unofficial(index) && !agrees {
+                    Seen::NoEntry
+                } else {
+                    answer.clone()
+                }
+            })
+            .collect(),
+    )
+}
+
+/// [`settle`], once the doubts of unofficial lists are set aside.
+fn settle_official_first(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
     let is_list = |index: usize| ranks.get(index) == Some(&u8::MAX);
     if !(0..seen.len()).any(is_list) {
         return settle_among(seen, names, ranks);

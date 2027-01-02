@@ -110,6 +110,7 @@ pub mod rename_apply;
 pub mod rename_plan;
 pub mod rename_policy;
 pub mod rom_organisation;
+pub(crate) mod rule_changes;
 pub mod rvz_disc;
 pub mod saved_checksum;
 pub mod set;

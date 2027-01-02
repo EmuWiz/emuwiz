@@ -23,7 +23,7 @@
 //! at the next set through `cancel` when other work begins. The worker thread
 //! lowers its own CPU and disk priority first, so games and the interface keep
 //! theirs.
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -349,6 +349,9 @@ pub struct AutoPassPlans {
     retry_later: usize,
     /// The catalogues it was planned with.
     catalogues: HashMap<String, ConfiguredCatalogue>,
+    /// Once asked: the planned packages a list names by their saved checksum
+    /// ([`super::title_without_read`]), which lack only a dated read.
+    sure: Option<BTreeSet<i64>>,
 }
 
 /// The games without a result that a count of the collection planned for, on
@@ -435,6 +438,7 @@ impl AutoPassPlans {
             settled_before: settled + first_settled,
             retry_later: later + first_later,
             catalogues: configured.clone(),
+            sure: None,
         })
     }
 
@@ -632,7 +636,12 @@ pub fn run_background_pass_reusing(
                 .collect::<HashMap<_, _>>()
         })
         .unwrap_or_default();
-    order_by_yield(&mut all.first.plan, &yields);
+    let sure = all
+        .sure
+        .get_or_insert_with(|| named_but_for_a_read(database_path, inputs, &all.first.plan));
+    apart(&mut all.first.plan, sure);
+    order_by_yield(&mut all.first.plan, &yields, sure);
+    all.first.saved_checksums_first();
     log::info!(
         "pass: systems in order of expected names per GB read: {}",
         all.first
@@ -740,11 +749,67 @@ pub fn expected_rate((verified, checked): (u64, u64)) -> f64 {
     (verified as f64 + 1.0) / (checked as f64 + 2.0)
 }
 
+/// The packages in `plan` that a list names by a checksum saved without its
+/// date: one read settles them, as good as certainly. Reads no game.
+fn named_but_for_a_read(
+    database_path: &Path,
+    inputs: &AutoPassInputs<'_>,
+    plan: &ReauditPlan,
+) -> BTreeSet<i64> {
+    let has_packages = plan.groups.iter().any(|group| {
+        (group.items.iter())
+            .any(|item| super::reaudit::asks_package_lists(&group.platform, &item.path))
+    });
+    if !has_packages {
+        return BTreeSet::new();
+    }
+    let gate = crate::bounded_paths::PathGate::new();
+    crate::Database::open_read_only(database_path)
+        .and_then(|db| {
+            super::title_without_read::titles_without_read(
+                &db,
+                inputs.configured,
+                inputs.resolve,
+                &gate,
+            )
+        })
+        .map(|titles| titles.into_keys().collect())
+        .unwrap_or_default()
+}
+
+/// Puts the `sure` games in groups of their own, so that they are ordered by
+/// what they give and not by what their system gave so far.
+fn apart(plan: &mut ReauditPlan, sure: &BTreeSet<i64>) {
+    if sure.is_empty() {
+        return;
+    }
+    let mut groups = Vec::new();
+    for mut group in std::mem::take(&mut plan.groups) {
+        let (named, others): (Vec<_>, Vec<_>) = std::mem::take(&mut group.items)
+            .into_iter()
+            .partition(|item| sure.contains(&item.archive_id));
+        for items in [named, others] {
+            if !items.is_empty() {
+                groups.push(super::reaudit::ReauditGroup {
+                    items,
+                    ..group.clone()
+                });
+            }
+        }
+    }
+    plan.groups = groups;
+}
+
 /// Orders the systems of a plan by the names they are expected to give per
 /// gigabyte read (their own [`expected_rate`] times their games, over the
 /// size the library recorded), and within a system the small files first.
-/// Nothing is added or left out.
-pub fn order_by_yield(plan: &mut ReauditPlan, yields: &HashMap<String, (u64, u64)>) {
+/// Nothing is added or left out. A group of `sure` games ([`apart`]) is
+/// expected to give a name for each.
+pub fn order_by_yield(
+    plan: &mut ReauditPlan,
+    yields: &HashMap<String, (u64, u64)>,
+    sure: &BTreeSet<i64>,
+) {
     /// A file smaller than this costs about as much to open as to read.
     const SMALLEST: u64 = 64 * 1024;
     let mut scored: Vec<(f64, super::reaudit::ReauditGroup)> = std::mem::take(&mut plan.groups)
@@ -758,7 +823,11 @@ pub fn order_by_yield(plan: &mut ReauditPlan, yields: &HashMap<String, (u64, u64
                 .iter()
                 .map(|item| item.size_bytes.unwrap_or(1 << 30).max(SMALLEST))
                 .sum();
-            let rate = expected_rate(yields.get(&group.platform).copied().unwrap_or((0, 0)));
+            let rate = if (group.items.iter()).all(|item| sure.contains(&item.archive_id)) {
+                1.0
+            } else {
+                expected_rate(yields.get(&group.platform).copied().unwrap_or((0, 0)))
+            };
             let per_gigabyte = rate * group.items.len() as f64 / (bytes.max(1) as f64 / 1e9);
             (per_gigabyte, group)
         })
@@ -1264,7 +1333,7 @@ mod order_by_yield_tests {
         ]
         .into();
         let mut first = plan();
-        order_by_yield(&mut first, &yields);
+        order_by_yield(&mut first, &yields, &BTreeSet::new());
         assert_eq!(order(&first), ["NES", "PC-8801", "GBA", "GameCube"]);
         let sizes: Vec<_> = first.groups[0].items.iter().map(|i| i.size_bytes).collect();
         assert_eq!(sizes, [Some(30_000), Some(40_000), Some(200_000)]);
@@ -1272,14 +1341,30 @@ mod order_by_yield_tests {
         // PC-8801 reads find nothing for a while: it drops below GBA.
         yields.insert("PC-8801".to_string(), (800, 60_000));
         let mut later = plan();
-        order_by_yield(&mut later, &yields);
+        order_by_yield(&mut later, &yields, &BTreeSet::new());
         assert_eq!(order(&later), ["NES", "GBA", "PC-8801", "GameCube"]);
         // A system whose checks found nothing at all is read last, never dropped.
         assert!(expected_rate((0, 300)) > 0.0);
         yields.insert("GBA".to_string(), (0, 3000));
         let mut none = plan();
-        order_by_yield(&mut none, &yields);
+        order_by_yield(&mut none, &yields, &BTreeSet::new());
         assert_eq!(order(&none).last(), Some(&"GBA"));
+        // Games of it that a list names already, but for a read, do not wait
+        // behind it: they go by what they give.
+        let mut named = plan();
+        let gba = |plan: &ReauditPlan| {
+            let groups = plan.groups.iter().filter(|group| group.platform == "GBA");
+            groups.map(|group| group.items.len()).collect::<Vec<_>>()
+        };
+        let whole = gba(&named)[0];
+        // (The other systems here use the same small numbers.)
+        named.groups[3].items[0].archive_id = 99;
+        let sure = BTreeSet::from([99]);
+        apart(&mut named, &sure);
+        order_by_yield(&mut named, &yields, &sure);
+        assert_eq!(named.games(), plan().games(), "nothing is left out");
+        assert_eq!(gba(&named), [1, whole - 1], "the named one first");
+        assert_eq!(order(&named).last(), Some(&"GBA"));
     }
 
     /// r15 (owner: "Measure actual disk reads, CPU usage and identification
