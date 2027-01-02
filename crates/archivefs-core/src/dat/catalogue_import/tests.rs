@@ -1,0 +1,305 @@
+use super::*;
+use std::fs;
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+fn list(name: &str, version: &str, author: &str, games: usize) -> String {
+    let games: String = (0..games)
+        .map(|n| {
+            format!(
+                "<game name=\"G{n}\"><rom name=\"g{n}.bin\" size=\"4\" crc=\"0000000{n}\"/></game>"
+            )
+        })
+        .collect();
+    format!(
+        "<?xml version=\"1.0\"?><datafile><header><name>{name}</name><version>{version}</version>\
+         <author>{author}</author></header>{games}</datafile>"
+    )
+}
+
+fn redump(name: &str, version: &str) -> String {
+    list(name, version, "redump.info", 2)
+}
+
+struct Bench {
+    folder: tempfile::TempDir,
+    registry: DatSourceRegistry,
+    owned: BTreeSet<String>,
+}
+
+impl Bench {
+    fn new() -> Self {
+        Self {
+            folder: tempfile::tempdir().unwrap(),
+            registry: DatSourceRegistry::default(),
+            owned: BTreeSet::new(),
+        }
+    }
+
+    fn folder_of(&self, name: &str, files: &[(&str, String)]) -> PathBuf {
+        let folder = self.folder.path().join(name);
+        for (file, text) in files {
+            let path = folder.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        folder
+    }
+
+    fn zip_of(&self, name: &str, files: &[(&str, String)]) -> PathBuf {
+        let path = self.folder.path().join(name);
+        let mut zip = ZipWriter::new(fs::File::create(&path).unwrap());
+        for (file, text) in files {
+            zip.start_file(*file, SimpleFileOptions::default()).unwrap();
+            zip.write_all(text.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        path
+    }
+
+    fn read(&self, source: &Path) -> ListsRead {
+        let root = self.folder.path().join("store");
+        read_lists(source, &root, &self.registry, &self.owned).unwrap()
+    }
+
+    fn import(&mut self, batch: &str, source: &Path) -> ListsRead {
+        let read = self.read(source);
+        enter(&mut self.registry, &read.lists, batch, 1, source).unwrap();
+        read
+    }
+}
+
+#[test]
+fn a_folder_and_a_zip_give_each_list_its_own_entry() {
+    let files = [
+        (
+            "Discs/a.dat",
+            redump("Sony - PlayStation", "2026-12-01 01-02-03"),
+        ),
+        ("b.dat", redump("Sega - Dreamcast", "2026-12-01 01-02-03")),
+        ("notes.txt", "nothing".to_string()),
+    ];
+    for zipped in [false, true] {
+        let mut bench = Bench::new();
+        let source = if zipped {
+            bench.zip_of("Some other name.zip", &files)
+        } else {
+            bench.folder_of("Some other name", &files)
+        };
+        let read = bench.import("1", &source);
+        assert_eq!(read.report.imported.len(), 2, "{:?}", read.report);
+        assert_eq!(bench.registry.entries().len(), 2);
+        for entry in bench.registry.entries() {
+            assert_eq!(entry.kind, DatSourceKind::File);
+            assert!(entry.enabled && entry.path.is_file());
+            assert!(entry.display_name.starts_with("Redump: S"));
+            assert!(!entry.display_name.contains("other name"));
+        }
+        let origins: Vec<_> = bench
+            .registry
+            .entries()
+            .iter()
+            .filter_map(|entry| entry.origin.clone())
+            .collect();
+        assert!(
+            origins.iter().any(|from| from.ends_with("Discs/a.dat")),
+            "{origins:?}"
+        );
+        // What was chosen is as it was.
+        assert!(source.exists());
+    }
+}
+
+#[test]
+fn the_same_again_is_unchanged_and_a_newer_one_takes_over_with_a_way_back() {
+    let mut bench = Bench::new();
+    let old = bench.folder_of(
+        "old",
+        &[("a.dat", redump("Sony - PlayStation", "2026-12-01 01-02-03"))],
+    );
+    bench.import("1", &old);
+    let id = bench.registry.entries()[0].id.clone();
+    let before = bench.registry.entries()[0].path.clone();
+    let again = bench.import("2", &old);
+    assert_eq!(again.report.unchanged, ["Sony - PlayStation"]);
+    assert!(again.lists.is_empty());
+
+    let entry = bench.registry.get_mut(&id).unwrap();
+    entry.enabled = false;
+    entry.set_platform_by_person(Some("psx".into()));
+    let new = bench.zip_of(
+        "new.zip",
+        &[("x.dat", redump("Sony - PlayStation", "2027-01-01 21-40-57"))],
+    );
+    let read = bench.import("3", &new);
+    assert_eq!(read.report.updated, ["Sony - PlayStation"]);
+    assert_eq!(bench.registry.entries().len(), 1);
+    let entry = &bench.registry.entries()[0];
+    assert_ne!(entry.path, before);
+    assert!(!entry.enabled, "switched off by the person, and stays so");
+    assert!(entry.platform_chosen_by_person);
+    assert!(before.is_file(), "the earlier revision is kept");
+
+    let older = bench.import("4", &old);
+    assert_eq!(older.report.kept.len(), 1, "{:?}", older.report);
+
+    let removals = bench.registry.removals();
+    assert!(removals[0].is_replacement());
+    assert_eq!(bench.registry.undo_removal(&removals[0].batch), 1);
+    assert_eq!(bench.registry.entries().len(), 1);
+    assert_eq!(bench.registry.entries()[0].path, before);
+}
+
+#[test]
+fn a_damaged_an_empty_and_an_unknown_list_are_named_and_the_rest_goes_in() {
+    let mut bench = Bench::new();
+    let good = redump("Sony - PlayStation", "2026-12-01 01-02-03");
+    let files = [
+        ("broken.dat", good[..good.len() / 2].to_string()),
+        ("text.dat", "not a catalogue".to_string()),
+        ("empty.dat", list("Sega - Dreamcast", "1", "redump.info", 0)),
+        ("odd.dat", redump("Quibblefax Z9", "2026-12-01 01-02-03")),
+        ("good.dat", good.clone()),
+        ("other.xml", "<settings/>".to_string()),
+    ];
+    let source = bench.zip_of("mixed.zip", &files);
+    let report = bench.import("1", &source).report;
+    assert_eq!(report.imported, ["Sony - PlayStation"]);
+    assert_eq!(report.invalid.len(), 3, "{report:?}");
+    assert_eq!(
+        report.not_supported,
+        [("Quibblefax Z9".to_string(), "no system known".to_string())]
+    );
+}
+
+#[test]
+fn a_list_of_a_system_the_library_lacks_is_left_off() {
+    let mut bench = Bench::new();
+    bench.owned = ["psx".to_string()].into();
+    let source = bench.folder_of(
+        "lists",
+        &[
+            ("a.dat", redump("Sony - PlayStation", "2026-12-01 01-02-03")),
+            ("b.dat", redump("Sega - Dreamcast", "2026-12-01 01-02-03")),
+        ],
+    );
+    let read = bench.import("1", &source);
+    let on: Vec<_> = read
+        .lists
+        .iter()
+        .map(|one| (&*one.name, one.wanted))
+        .collect();
+    assert_eq!(
+        on,
+        [
+            ("Redump: Sega - Dreamcast", false),
+            ("Redump: Sony - PlayStation", true)
+        ]
+    );
+    assert!(wanted_by_name(
+        "Redump: Sega - Dreamcast",
+        &["dreamcast".to_string()].into()
+    ));
+}
+
+#[test]
+fn no_intro_lists_are_left_to_their_own_import() {
+    let bench = Bench::new();
+    let source = bench.folder_of(
+        "lists",
+        &[
+            (
+                "a.dat",
+                list("Nintendo - Game Boy", "20260101-000000", "No-Intro", 1),
+            ),
+            ("b.dat", redump("Sony - PlayStation", "2026-12-01 01-02-03")),
+        ],
+    );
+    let read = bench.read(&source);
+    assert_eq!(
+        (read.no_intro, read.lists.len()),
+        (1, 1),
+        "{:?}",
+        read.report
+    );
+}
+
+#[test]
+fn a_path_that_leads_out_of_the_zip_refuses_it() {
+    let bench = Bench::new();
+    let source = bench.zip_of(
+        "bad.zip",
+        &[(
+            "../a.dat",
+            redump("Sony - PlayStation", "2026-12-01 01-02-03"),
+        )],
+    );
+    let root = bench.folder.path().join("store");
+    assert!(read_lists(&source, &root, &bench.registry, &bench.owned).is_err());
+    assert!(!root.exists());
+}
+
+#[test]
+fn dates_are_compared_with_dates_only() {
+    use Ordering::*;
+    for (one, other, is) in [
+        ("2027-01-01 21-40-57", "2026.11.14", Some(Greater)),
+        ("2026.11.14", "2026-11-14 01-02-03", Some(Equal)),
+        ("20261231-024217", "20261230-024217", Some(Greater)),
+        ("20261231-024217", "#408 + x002", None),
+        ("0.9", "0.10", Some(Less)),
+        ("final", "draft", None),
+    ] {
+        assert_eq!(compare_revisions(one, other), is, "{one} / {other}");
+    }
+}
+
+/// The mirror's copy does not say it is Redump's. The person's own list takes
+/// its place, and the mirror's only comes back when it is really newer.
+#[test]
+fn the_mirrors_list_is_replaced_and_returns_only_when_newer() {
+    let mut bench = Bench::new();
+    let mirror = |name: &str, version: &str| {
+        let text = format!(
+            "clrmamepro (\n\tname \"Sony - PlayStation\"\n\tversion \"{version}\"\n)\n\ngame (\n\
+             \tname \"One\"\n\trom ( name \"one.bin\" size 4 crc 11111111 )\n)\n"
+        );
+        let path = bench.folder.path().join(name);
+        fs::write(&path, text).unwrap();
+        path
+    };
+    let (old, newer) = (
+        mirror("old.dat", "2026.11.14"),
+        mirror("new.dat", "2027.02.01"),
+    );
+    let mut entry = DatSourceEntry::new(
+        "mirror".into(),
+        "Sony - PlayStation".into(),
+        old.clone(),
+        DatSourceKind::File,
+    );
+    entry.origin = Some("Redump, from libretro-database".into());
+    let (report, _) = crate::dat::sources::validate_dat_source(&entry, DatLimits::default());
+    entry.set_health(report.to_health(&old, DatSourceKind::File));
+    bench.registry.add(entry).unwrap();
+    let source = bench.folder_of(
+        "lists",
+        &[("a.dat", redump("Sony - PlayStation", "2027-01-01 21-40-57"))],
+    );
+    let read = bench.import("1", &source);
+    assert_eq!(read.report.updated.len(), 1, "{:?}", read.report);
+    assert_eq!(bench.registry.entries().len(), 1);
+    assert!(has_it_as_new(&bench.registry, &old));
+    assert!(!has_it_as_new(&bench.registry, &newer));
+}
+
+/// The names of all the lists Redump publishes, and the ones that are for no
+/// system EmuWiz knows: they are reported by name.
+#[test]
+fn redumps_lists_are_recognised_by_their_names() {
+    let unknown: Vec<_> = include_str!("redump_names.txt")
+        .lines()
+        .filter_map(|name| Some((name, why_not_supported(name, Some(DatEcosystem::Redump))?)))
+        .collect();
+    assert_eq!(unknown, []);
+}

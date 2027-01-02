@@ -139,6 +139,7 @@ mod custom;
 mod family_status_panel;
 mod file_looks;
 pub(crate) mod front;
+mod import_lists;
 pub(crate) mod in_place;
 mod kept;
 mod libretro_card;
@@ -1009,6 +1010,8 @@ pub(crate) struct DatSourcesPageView {
         Option<std::sync::Arc<std::collections::BTreeMap<String, crate::gui_v2::Tally>>>,
     pub(crate) coverage_unreadable: bool,
     pub(crate) pack_notice: Option<String>,
+    /// What the last folder or ZIP of lists brought.
+    pub(crate) lists_import: Option<std::sync::Arc<import_lists::ListsImport>>,
     pub(crate) unfinished_imports:
         Vec<archivefs_core::dat::tosec_release_pack::attempts::ImportAttempt>,
     /// A replace-in-place update can be undone in one step.
@@ -5577,7 +5580,11 @@ impl DatSourcesPageState {
                 self.no_intro_import_status = None;
             }
             DatSourcesPageAction::AddCatalogues { path } => self.add_catalogues(path),
-            DatSourcesPageAction::UseChosenNoIntroPack => self.use_chosen_no_intro_pack(),
+            DatSourcesPageAction::UseChosenNoIntroPack => {
+                if let Some(path) = self.no_intro_selected_pack.take() {
+                    self.import_lists(path);
+                }
+            }
             DatSourcesPageAction::KeepNoIntroPack => {
                 self.no_intro_question = None;
                 self.no_intro_staged = None;
@@ -6588,6 +6595,7 @@ impl DatSourcesPageState {
     ) {
         match result {
             Ok((report, owned)) => {
+                self.report_no_intro_lists(&add_any::PackVerdict::Use);
                 self.no_intro_import_status = Some(report.import.status);
                 self.no_intro_replaced = self.no_intro_installed.is_some();
                 self.no_intro_staged = None;
@@ -9116,6 +9124,7 @@ impl DatSourcesPageState {
             system_tallies: self.system_tallies.clone(),
             coverage_unreadable: self.update_all.coverage_unreadable,
             pack_notice: self.update_all.pack_notice.clone(),
+            lists_import: self.update_all.lists_import.clone(),
             unfinished_imports: self.unfinished_imports(),
             pack_undo_available: self.update_all.pack_undo_available,
             recommended_preview: self.update_all.confirm_recommended,

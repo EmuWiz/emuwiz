@@ -51,6 +51,7 @@ pub use managed_lifecycle::{
     load_no_intro_pack_snapshots_at, load_no_intro_snapshots_in_use_at, no_intro_staleness,
     plan_no_intro_rollback, register_no_intro_pack_at, resolve_no_intro_current,
 };
+pub(crate) use pack_import::each_list;
 pub use pack_import::{
     NO_INTRO_DATOMATIC_DOWNLOAD_PAGE, NoIntroPackActivationReport, NoIntroPackClassification,
     NoIntroPackComparison, NoIntroPackDelta, NoIntroPackImportError, NoIntroPackImportReport,

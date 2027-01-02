@@ -41,6 +41,8 @@ pub(super) struct Coordinator {
     /// What the last one-step pack import did, in plain English.
     pub(super) pack_notice: Option<String>,
     pub(super) pack_undo_available: bool,
+    /// What the last folder or ZIP of lists brought.
+    pub(super) lists_import: Option<std::sync::Arc<import_lists::ListsImport>>,
     /// The download being imported by itself; noted as done when it is.
     pub(super) importing_download: Option<String>,
     /// The ZIP or folder being imported.
@@ -1094,6 +1096,9 @@ pub(super) fn show_outcome(
     }
     if view.update_all_report.iter().any(|line| line.failed) {
         ui.weak("Other catalogues were not affected. No Internet route? Download the catalogue from the provider's site and add it here.");
+    }
+    if let Some(import) = &view.lists_import {
+        import_lists::show(ui, import);
     }
     if let Some(notice) = &view.pack_notice {
         ui.label(notice);

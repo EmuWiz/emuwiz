@@ -28,7 +28,8 @@ pub const NO_INTRO_PACK_SCHEMA_VERSION: u32 = 1;
 pub const NO_INTRO_PACK_MAX_BYTES: u64 = 512 * 1024 * 1024;
 pub const NO_INTRO_PACK_MAX_MEMBERS: usize = 10_000;
 pub const NO_INTRO_PACK_MAX_MEMBER_NAME_BYTES: usize = 4 * 1024;
-pub const NO_INTRO_PACK_MAX_DAT_BYTES: u64 = 64 * 1024 * 1024;
+/// No-Intro's largest list (PlayStation Vita) has 80 MB.
+pub const NO_INTRO_PACK_MAX_DAT_BYTES: u64 = 160 * 1024 * 1024;
 /// Aggregate decompressed DAT budget.  The official 2026 packs observed in
 /// live QA are about 460--466 MiB; 640 MiB leaves bounded headroom while the
 /// compressed archive and per-member limits remain unchanged.
@@ -69,8 +70,8 @@ impl fmt::Display for NoIntroPackImportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Io { path, error } => write!(f, "{}: {error}", path.display()),
-            Self::InvalidArchive { detail } => write!(f, "invalid No-Intro pack ZIP: {detail}"),
-            Self::LimitExceeded { detail } => write!(f, "No-Intro pack limit exceeded: {detail}"),
+            Self::InvalidArchive { detail } => write!(f, "the ZIP file cannot be used: {detail}"),
+            Self::LimitExceeded { detail } => write!(f, "too large to import: {detail}"),
             Self::Traversal { member } => write!(f, "unsafe ZIP member path: {member}"),
             Self::CorruptDat { member, error } => {
                 write!(
@@ -98,6 +99,9 @@ pub enum NoIntroPackImportStatus {
 pub struct RejectedNoIntroPackMember {
     pub member: String,
     pub reason: String,
+    /// It could not be read, and is not merely another provider's.
+    #[serde(default)]
+    pub damaged: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -730,13 +734,33 @@ pub fn compare_staged_no_intro_pack_at(
         return Ok(Some(NoIntroPackComparison::SameSnapshot));
     }
 
+    // Some packs hold a list twice, by its date and by its release numbers
+    // ("#408"). Those cannot be compared with each other: the date decides.
+    let numbered = |member: &NoIntroPackStateMember| {
+        member
+            .upstream_version
+            .as_deref()
+            .is_some_and(|version| version.starts_with('#'))
+    };
+    let same = |one: &NoIntroPackStateMember, other: &NoIntroPackStateMember| {
+        one.system_name == other.system_name && one.variant == other.variant
+    };
     let comparable = staged
         .accepted_members
         .iter()
+        .filter(|candidate| {
+            !numbered(candidate)
+                || !staged
+                    .accepted_members
+                    .iter()
+                    .any(|other| same(other, candidate) && !numbered(other))
+        })
         .filter_map(|candidate| {
-            let installed = active.accepted_members.iter().find(|member| {
-                member.system_name == candidate.system_name && member.variant == candidate.variant
-            })?;
+            let installed = active
+                .accepted_members
+                .iter()
+                .filter(|member| same(member, candidate))
+                .min_by_key(|member| numbered(member) != numbered(candidate))?;
             Some((
                 candidate.upstream_version.as_deref()?,
                 installed.upstream_version.as_deref()?,
@@ -751,7 +775,7 @@ pub fn compare_staged_no_intro_pack_at(
     let mut older = false;
     let mut unknown = false;
     for (candidate, installed) in comparable {
-        match compare_no_intro_revision(candidate, installed) {
+        match crate::dat::catalogue_import::compare_revisions(candidate, installed) {
             Some(std::cmp::Ordering::Greater) => newer = true,
             Some(std::cmp::Ordering::Less) => older = true,
             Some(std::cmp::Ordering::Equal) => {}
@@ -908,25 +932,6 @@ fn metadata_map(
 /// Numeric versions are compared numerically (not lexically); other values
 /// are comparable only when identical. Unknown or mixed signals never claim
 /// that a downloaded pack is newer or current.
-fn compare_no_intro_revision(candidate: &str, installed: &str) -> Option<std::cmp::Ordering> {
-    if candidate == installed {
-        return Some(std::cmp::Ordering::Equal);
-    }
-    if candidate.bytes().all(|byte| byte.is_ascii_digit())
-        && installed.bytes().all(|byte| byte.is_ascii_digit())
-    {
-        let candidate = candidate.trim_start_matches('0');
-        let installed = installed.trim_start_matches('0');
-        return Some(
-            candidate
-                .len()
-                .cmp(&installed.len())
-                .then_with(|| candidate.cmp(installed)),
-        );
-    }
-    None
-}
-
 /// Loads a persisted staged candidate without activating or reparsing the
 /// active source. A damaged candidate is reported rather than shown as ready.
 pub fn load_staged_no_intro_pack_summary_at(
@@ -1127,7 +1132,185 @@ fn build_staged_snapshot(
     staging: &Path,
 ) -> Result<(Vec<NoIntroPackStateMember>, Vec<RejectedNoIntroPackMember>), NoIntroPackImportError> {
     fs::create_dir_all(staging.join("dats")).map_err(|error| io_error(staging, error))?;
-    let file = File::open(pack_path).map_err(|error| io_error(pack_path, error))?;
+    let mut accepted = Vec::new();
+    let mut rejected = Vec::new();
+    let mut unreadable = None;
+    each_list(pack_path, &mut |member, bytes| {
+        if !is_dat_name(&member) {
+            return Ok(());
+        }
+        let damaged = |member: &str, reason: String| RejectedNoIntroPackMember {
+            member: member.to_string(),
+            reason,
+            damaged: true,
+        };
+        let bytes = match bytes {
+            Ok(bytes) => bytes,
+            Err(reason) => {
+                rejected.push(damaged(&member, reason));
+                return Ok(());
+            }
+        };
+        // Accepted members are stored contiguously: the ones left out have no
+        // number in the snapshot.
+        let output_path = staging.join("dats").join(format!("{}.dat", accepted.len()));
+        let written = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&output_path)
+            .and_then(|mut output| {
+                output.write_all(&bytes)?;
+                output.sync_all()
+            });
+        written.map_err(|error| io_error(&output_path, error))?;
+        drop(bytes);
+        let problem = match import_no_intro_dat(&output_path) {
+            Ok(source)
+                if source
+                    .dat
+                    .source
+                    .parse_warnings
+                    .iter()
+                    .any(|warning| warning.to_ascii_lowercase().contains("truncated")) =>
+            {
+                NoIntroPackImportError::IncompleteDat {
+                    member: member.clone(),
+                    detail: "parser reported a truncated document".to_string(),
+                }
+            }
+            Ok(source) => {
+                accepted.push(NoIntroPackStateMember {
+                    member,
+                    artifact_sha256: source.artifact_sha256,
+                    system_name: source.system_name,
+                    variant: source.variant,
+                    upstream_version: source.upstream_version,
+                    entry_count: source.entry_count,
+                    rom_count: source.rom_count,
+                });
+                return Ok(());
+            }
+            Err(NoIntroImportError::NotNoIntro {
+                detected_ecosystem, ..
+            }) => {
+                fs::remove_file(&output_path).map_err(|error| io_error(&output_path, error))?;
+                rejected.push(RejectedNoIntroPackMember {
+                    member,
+                    reason: format!(
+                        "content identifies as {}, not No-Intro",
+                        detected_ecosystem.label()
+                    ),
+                    damaged: false,
+                });
+                return Ok(());
+            }
+            Err(error) => NoIntroPackImportError::CorruptDat {
+                member: member.clone(),
+                error,
+            },
+        };
+        // One damaged list is left out and named; the others are good.
+        fs::remove_file(&output_path).map_err(|error| io_error(&output_path, error))?;
+        let reason = match &problem {
+            NoIntroPackImportError::CorruptDat { error, .. } => error.to_string(),
+            _ => "it ends in the middle".to_string(),
+        };
+        rejected.push(damaged(&member, reason));
+        unreadable.get_or_insert(problem);
+        Ok(())
+    })?;
+    match unreadable {
+        Some(problem) if accepted.is_empty() => Err(problem),
+        _ => Ok((accepted, rejected)),
+    }
+}
+
+/// How deep below a chosen folder lists are looked for.
+const FOLDER_DEPTH: usize = 6;
+
+/// The .dat and .xml files below `folder`, by their path in it. Links are not
+/// followed.
+fn files_in_folder(folder: &Path) -> Result<Vec<(String, PathBuf)>, NoIntroPackImportError> {
+    let mut files = Vec::new();
+    let mut looked_at = 0;
+    let mut folders = vec![(folder.to_path_buf(), 0)];
+    while let Some((here, depth)) = folders.pop() {
+        for entry in fs::read_dir(&here).map_err(|error| io_error(&here, error))? {
+            let entry = entry.map_err(|error| io_error(&here, error))?;
+            looked_at += 1;
+            if looked_at > NO_INTRO_PACK_MAX_MEMBERS {
+                return Err(NoIntroPackImportError::LimitExceeded {
+                    detail: format!("the folder holds more than {NO_INTRO_PACK_MAX_MEMBERS} files"),
+                });
+            }
+            let path = entry.path();
+            let kind = entry.file_type().map_err(|error| io_error(&path, error))?;
+            if kind.is_dir() && depth < FOLDER_DEPTH {
+                folders.push((path, depth + 1));
+            } else if kind.is_file() && is_list_name(&path.to_string_lossy()) {
+                let member = path.strip_prefix(folder).unwrap_or(&path);
+                files.push((member.to_string_lossy().into_owned(), path.clone()));
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn is_list_name(member: &str) -> bool {
+    is_dat_name(member) || member.to_ascii_lowercase().ends_with(".xml")
+}
+
+/// Reads one list whole, whatever size it says it has.
+fn read_list(size: u64, input: io::Result<impl Read>) -> Result<Vec<u8>, String> {
+    let too_large = || {
+        format!(
+            "it is larger than {} MB",
+            NO_INTRO_PACK_MAX_DAT_BYTES / (1024 * 1024)
+        )
+    };
+    if size > NO_INTRO_PACK_MAX_DAT_BYTES {
+        return Err(too_large());
+    }
+    let mut bytes = Vec::new();
+    input
+        .and_then(|input| {
+            input
+                .take(NO_INTRO_PACK_MAX_DAT_BYTES + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|error| format!("it cannot be read: {error}"))?;
+    if bytes.len() as u64 > NO_INTRO_PACK_MAX_DAT_BYTES {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+/// Hands over every .dat and .xml file in `source`, a folder or a ZIP, with
+/// its path in there. What a file says about its size is not believed, a path
+/// that leads out of a ZIP refuses it all, and nothing is written. One that
+/// cannot be read comes with the reason, and the rest follows.
+pub(crate) fn each_list(
+    source: &Path,
+    visit: &mut dyn FnMut(String, Result<Vec<u8>, String>) -> Result<(), NoIntroPackImportError>,
+) -> Result<(), NoIntroPackImportError> {
+    let mut total = 0_u64;
+    let mut take = |member: String, list: Result<Vec<u8>, String>| {
+        total = total.saturating_add(list.as_ref().map_or(0, |list| list.len() as u64));
+        validate_total_dat_bytes(total)?;
+        visit(member, list)
+    };
+    let metadata = fs::symlink_metadata(source).map_err(|error| io_error(source, error))?;
+    if metadata.is_dir() {
+        for (member, path) in files_in_folder(source)? {
+            let file = crate::launch::process_spawn::open_regular_file_nonblocking(&path);
+            let size = fs::symlink_metadata(&path).map_or(0, |file| file.len());
+            take(member, read_list(size, file))?;
+        }
+        return Ok(());
+    }
+    PackLimits.validate_archive(source, metadata.len())?;
+    let file = File::open(source).map_err(|error| io_error(source, error))?;
     let mut archive =
         ZipArchive::new(file).map_err(|error| NoIntroPackImportError::InvalidArchive {
             detail: error.to_string(),
@@ -1140,10 +1323,6 @@ fn build_staged_snapshot(
             ),
         });
     }
-
-    let mut total_dat_bytes = 0_u64;
-    let mut accepted = Vec::new();
-    let mut rejected = Vec::new();
     for index in 0..archive.len() {
         let (member, is_dir, size) = {
             let raw = archive.by_index_raw(index).map_err(|error| {
@@ -1159,89 +1338,30 @@ fn build_staged_snapshot(
             (member, raw.is_dir(), raw.size())
         };
         validate_member_name(&member)?;
-        if is_dir || !is_dat_name(&member) {
+        if is_dir || !is_list_name(&member) {
             continue;
         }
-        if size > NO_INTRO_PACK_MAX_DAT_BYTES {
-            rejected.push(RejectedNoIntroPackMember {
-                member,
-                reason: format!(
-                    "DAT member is {size} bytes; maximum is {NO_INTRO_PACK_MAX_DAT_BYTES}"
-                ),
-            });
-            continue;
-        }
-        total_dat_bytes = total_dat_bytes.saturating_add(size);
-        validate_total_dat_bytes(total_dat_bytes)?;
-        // Accepted members are stored contiguously. ZIP indices include
-        // ignored/rejected members and therefore cannot be used as snapshot
-        // ordinals for restart/reload.
-        let output_name = format!("{}.dat", accepted.len());
-        let output_path = staging.join("dats").join(&output_name);
-        let mut input =
-            archive
-                .by_index(index)
-                .map_err(|error| NoIntroPackImportError::InvalidArchive {
-                    detail: error.to_string(),
-                })?;
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&output_path)
-            .map_err(|error| io_error(&output_path, error))?;
-        let mut limited = (&mut input).take(NO_INTRO_PACK_MAX_DAT_BYTES + 1);
-        io::copy(&mut limited, &mut output).map_err(|error| io_error(&output_path, error))?;
-        output
-            .flush()
-            .map_err(|error| io_error(&output_path, error))?;
-        output
-            .sync_all()
-            .map_err(|error| io_error(&output_path, error))?;
-
-        match import_no_intro_dat(&output_path) {
-            Ok(mut source) => {
-                if source
-                    .dat
-                    .source
-                    .parse_warnings
-                    .iter()
-                    .any(|warning| warning.to_ascii_lowercase().contains("truncated"))
-                {
-                    return Err(NoIntroPackImportError::IncompleteDat {
-                        member,
-                        detail: "parser reported a truncated document".to_string(),
-                    });
-                }
-                source.artifact_name = member.clone();
-                source.artifact_path = output_path;
-                accepted.push(NoIntroPackStateMember {
-                    member,
-                    artifact_sha256: source.artifact_sha256,
-                    system_name: source.system_name,
-                    variant: source.variant,
-                    upstream_version: source.upstream_version,
-                    entry_count: source.entry_count,
-                    rom_count: source.rom_count,
-                });
-            }
-            Err(NoIntroImportError::NotNoIntro {
-                detected_ecosystem, ..
-            }) => {
-                let _ = fs::remove_file(&output_path);
-                rejected.push(RejectedNoIntroPackMember {
-                    member,
-                    reason: format!(
-                        "content identifies as {}, not No-Intro",
-                        detected_ecosystem.label()
-                    ),
-                });
-            }
-            Err(error) => {
-                return Err(NoIntroPackImportError::CorruptDat { member, error });
-            }
-        }
+        let list = read_list(size, archive.by_index(index).map_err(io::Error::other));
+        take(member, list)?;
     }
-    Ok((accepted, rejected))
+    Ok(())
+}
+
+/// What an unpacked pack is known by: the names and contents of its lists.
+fn folder_sha256(folder: &Path) -> Result<String, NoIntroPackImportError> {
+    let mut digest = Sha256::new();
+    for (member, path) in files_in_folder(folder)? {
+        let list = sha256_file(&path).map_err(|error| io_error(&path, error))?;
+        digest.update(member.as_bytes());
+        digest.update([0]);
+        digest.update(list.as_bytes());
+        digest.update([0]);
+    }
+    Ok(digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 fn validate_pack(path: &Path) -> Result<String, NoIntroPackImportError> {
@@ -1249,6 +1369,9 @@ fn validate_pack(path: &Path) -> Result<String, NoIntroPackImportError> {
         path: path.to_path_buf(),
         error,
     })?;
+    if metadata.is_dir() {
+        return folder_sha256(path);
+    }
     if metadata.file_type().is_symlink() || !metadata.is_file() {
         return Err(NoIntroPackImportError::InvalidArchive {
             detail: "pack must be a regular, non-symlink file".to_string(),

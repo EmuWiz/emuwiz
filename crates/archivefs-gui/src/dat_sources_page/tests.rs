@@ -12010,3 +12010,38 @@ fn a_mame_cartridge_list_is_valid_and_has_no_disc_order() {
     assert_eq!(row.diagnostic_types(DiagnosticSeverity::Warning), 0);
     assert_eq!(row.audit_readiness, None);
 }
+
+/// A folder of lists in one press: each its own entry, checked and saved, and
+/// the page says what became of every one.
+#[test]
+fn a_folder_of_lists_is_added_in_one_press_and_accounted_for() {
+    let fixture = Fixture::new();
+    let folder = fixture.dir("lists");
+    let list = |name: &str| {
+        format!(
+            "<?xml version=\"1.0\"?><datafile><header><name>{name}</name>\
+             <version>2026-12-01 01-02-03</version><author>redump.info</author></header>\
+             <game name=\"One\"><rom name=\"one.bin\" size=\"4\" crc=\"0c7e7fd8\"/></game></datafile>"
+        )
+    };
+    std::fs::write(folder.join("a.dat"), list("Sony - PlayStation")).unwrap();
+    std::fs::write(folder.join("b.dat"), list("Sega - Dreamcast")).unwrap();
+    std::fs::write(folder.join("c.dat"), "broken").unwrap();
+    let mut page = fixture.page();
+    page.add_catalogues(folder);
+    run_to_completion(&mut page);
+    let import = page.view().lists_import.expect("a report");
+    assert_eq!(
+        super::import_lists::sentence(&import),
+        "Catalogues in lists: 2 imported, 1 invalid."
+    );
+    assert!(!page.is_dirty(), "{:?}", page.save_state);
+    let (saved, _) =
+        archivefs_core::dat::sources::load_dat_sources_config_with_revision(&fixture.config_path)
+            .unwrap();
+    let (saved, _) = DatSourceRegistry::from_config(&saved);
+    assert_eq!(saved.entries().len(), 2);
+    for entry in saved.entries() {
+        assert!(entry.health.current_header().is_some(), "{}", entry.id);
+    }
+}

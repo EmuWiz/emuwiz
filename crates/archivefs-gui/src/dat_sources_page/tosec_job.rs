@@ -65,6 +65,11 @@ pub(super) enum TosecJobResult {
         path: PathBuf,
         what: Result<super::add_any::Added, String>,
     },
+    /// Every list in the folder or ZIP the person chose.
+    ListsRead {
+        path: PathBuf,
+        read: Box<Result<archivefs_core::dat::catalogue_import::ListsRead, String>>,
+    },
     NoIntroStaged(Box<NoIntroStagedParts>),
     /// With the systems in the library, read there: opening it can wait.
     NoIntroActivated(Box<Result<(NoIntroPackActivationReport, BTreeSet<String>), String>>),
@@ -864,6 +869,7 @@ impl DatSourcesPageState {
             TosecJobResult::Activated(result) => self.finish_tosec_activation(*result),
             TosecJobResult::RolledBack(result) => self.finish_tosec_rollback(*result),
             TosecJobResult::Recognised { path, what } => self.add_recognised(path, what),
+            TosecJobResult::ListsRead { path, read } => self.lists_read(path, *read),
             TosecJobResult::NoIntroStaged(result) => {
                 self.finish_no_intro_stage(*result);
                 self.no_intro_pack_read();

@@ -13,13 +13,13 @@ const NAMES_TIME: std::time::Duration = std::time::Duration::from_secs(60);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Added {
     TosecPack,
-    NoIntroPack,
+    /// A folder or a ZIP with lists of any provider.
+    Lists,
     /// FBNeo's own list, which EmuWiz keeps versions of.
     Fbneo,
     /// The list of installed Amiga games, whose packages are checked whole.
     Whdload,
     File,
-    Folder,
 }
 
 /// What `path` is. Reads names and one header only.
@@ -44,7 +44,7 @@ pub(super) fn recognise(path: &Path, storage: &StorageWatch) -> Result<Added, St
         return Ok(if release {
             Added::TosecPack
         } else {
-            Added::Folder
+            Added::Lists
         });
     }
     let zip = path
@@ -64,7 +64,7 @@ pub(super) fn recognise(path: &Path, storage: &StorageWatch) -> Result<Added, St
         if let Some((kind, _)) = classify_entries(names.iter().map(String::as_str)) {
             return Ok(match kind {
                 DetectedPackKind::Tosec => Added::TosecPack,
-                DetectedPackKind::NoIntro => Added::NoIntroPack,
+                DetectedPackKind::NoIntro => Added::Lists,
             });
         }
         let lists: Vec<_> = names
@@ -75,8 +75,7 @@ pub(super) fn recognise(path: &Path, storage: &StorageWatch) -> Result<Added, St
         return match lists.len() {
             0 => Err(format!("There is no catalogue in {shown}.")),
             _ if lists.iter().any(|name| name.starts_with("tosec")) => Ok(Added::TosecPack),
-            // A few lists chosen on No-Intro's site; its import looks at each.
-            _ => Ok(Added::NoIntroPack),
+            _ => Ok(Added::Lists),
         };
     }
     let mut header = Vec::new();
@@ -126,9 +125,9 @@ impl DatSourcesPageState {
                 self.action_error = Some(why);
                 return;
             }
-            Ok(Added::NoIntroPack) => {
-                self.apply(DatSourcesPageAction::ChooseNoIntroPack { path });
-                DatSourcesPageAction::UseChosenNoIntroPack
+            Ok(Added::Lists) => {
+                self.import_lists(path);
+                return;
             }
             Ok(Added::Whdload) => {
                 self.add_whdload_and_save(path);
@@ -139,7 +138,6 @@ impl DatSourcesPageState {
                 DatSourcesPageAction::ImportManagedFbneo { path }
             }
             Ok(Added::Fbneo | Added::File) => DatSourcesPageAction::ImportCatalogueFile { path },
-            Ok(Added::Folder) => DatSourcesPageAction::AddFolder { path },
         };
         self.apply(action);
     }
@@ -174,7 +172,11 @@ impl DatSourcesPageState {
 
     /// The pack was read: use it, or say why not.
     pub(super) fn no_intro_pack_read(&mut self) {
-        if !std::mem::take(&mut self.no_intro_one_press) || self.no_intro_action_error.is_some() {
+        if !std::mem::take(&mut self.no_intro_one_press) {
+            return;
+        }
+        if self.no_intro_action_error.is_some() {
+            self.check_imported_lists();
             return;
         }
         self.no_intro_selected_pack = None;
@@ -183,16 +185,23 @@ impl DatSourcesPageState {
             self.no_intro_installed.as_ref(),
             self.no_intro_staged.as_ref(),
         );
+        if matches!(verdict, PackVerdict::Leave(_)) {
+            self.report_no_intro_lists(&verdict);
+        }
         match verdict {
-            PackVerdict::Use => self.apply(DatSourcesPageAction::ActivateNoIntroPack),
+            PackVerdict::Use => {
+                self.apply(DatSourcesPageAction::ActivateNoIntroPack);
+                return;
+            }
             PackVerdict::Leave(why) => self.update_all.pack_notice = Some(why.to_string()),
             PackVerdict::Ask(question) => self.no_intro_question = Some(question),
         }
+        self.check_imported_lists();
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum PackVerdict {
+pub(super) enum PackVerdict {
     Use,
     Leave(&'static str),
     Ask(String),
@@ -349,7 +358,7 @@ mod tests {
         let release = folder.path().join("release");
         std::fs::create_dir_all(release.join("TOSEC-ISO")).unwrap();
         assert_eq!(recognise(&release, &storage), Ok(Added::TosecPack));
-        assert_eq!(recognise(folder.path(), &storage), Ok(Added::Folder));
+        assert_eq!(recognise(folder.path(), &storage), Ok(Added::Lists));
         assert!(recognise(&folder.path().join("gone.dat"), &storage).is_err());
     }
 }

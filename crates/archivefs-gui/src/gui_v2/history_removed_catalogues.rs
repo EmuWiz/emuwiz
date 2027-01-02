@@ -37,15 +37,22 @@ pub(super) fn rows(
     for one in removals {
         egui::Frame::group(ui.style()).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.strong(format!(
-                "Took {} off the catalogue list",
-                entries(one.names.len() + one.in_list_again.len())
-            ));
+            let count = entries(one.names.len() + one.in_list_again.len());
+            ui.strong(if one.is_replacement() {
+                format!("Replaced {count} by newer ones")
+            } else {
+                format!("Took {count} off the catalogue list")
+            });
             ui.label(format!(
                 "Completed \u{b7} {}",
                 crate::dat_sources_page::format_unix_timestamp(one.unix_seconds)
             ));
-            ui.label(format!("They were in: {}", one.folder.display()));
+            let folder = one.folder.display();
+            ui.label(if one.is_replacement() {
+                format!("The newer ones came from: {folder}")
+            } else {
+                format!("They were in: {folder}")
+            });
             if one.names.is_empty() {
                 ui.label("There is nothing left to undo: the same catalogues are in your list again.");
                 return;
@@ -63,10 +70,12 @@ pub(super) fn rows(
                 on if on == one.names.len() => "switched on as before".into(),
                 on => format!("{on} of them switched on, as before"),
             };
-            ui.label(format!(
-                "Undo would: put {} back in the list, {state_then}. Catalogues you added since stay as they are.",
-                entries(one.names.len())
-            ));
+            let count = entries(one.names.len());
+            ui.label(if one.is_replacement() {
+                format!("Undo would: use the earlier version of {count} again, {state_then}. Catalogues you added since stay as they are.")
+            } else {
+                format!("Undo would: put {count} back in the list, {state_then}. Catalogues you added since stay as they are.")
+            });
             for name in one.names.iter().take(NAMED) {
                 ui.label(name);
             }

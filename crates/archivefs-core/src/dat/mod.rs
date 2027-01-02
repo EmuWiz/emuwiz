@@ -44,6 +44,7 @@ pub mod auto_catalogues;
 pub mod auto_identify;
 pub mod bulk_verify;
 pub mod catalogue_change;
+pub mod catalogue_import;
 pub mod catalogue_overview;
 pub mod catalogue_recognition;
 pub mod catalogue_selection;

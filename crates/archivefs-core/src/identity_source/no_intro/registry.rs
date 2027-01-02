@@ -341,6 +341,7 @@ pub fn reactivate_owned_pack_catalogues(
     inactive: &mut std::collections::BTreeSet<String>,
     owned: &std::collections::BTreeSet<String>,
 ) -> crate::Result<usize> {
+    use crate::dat::catalogue_import;
     if inactive.is_empty() || !registry_path.exists() {
         return Ok(0);
     }
@@ -351,8 +352,13 @@ pub fn reactivate_owned_pack_catalogues(
         for entry in list.iter_mut() {
             if inactive.contains(&entry.id)
                 && entry.enabled == Some(false)
-                && entry.origin.as_deref() == Some(PACK_IMPORT_ORIGIN)
-                && pack_catalogue_wanted(&entry.display_name, owned)
+                && match entry.origin.as_deref() {
+                    Some(PACK_IMPORT_ORIGIN) => pack_catalogue_wanted(&entry.display_name, owned),
+                    Some(origin) if origin.starts_with(catalogue_import::IMPORT_ORIGIN) => {
+                        catalogue_import::wanted_by_name(&entry.display_name, owned)
+                    }
+                    _ => false,
+                }
             {
                 entry.enabled = Some(true);
                 switched += 1;

@@ -65,7 +65,7 @@ pub use config::{
 pub use validation::{
     DatDiagnostic, DatFileOutcome, DatFileReport, DatPathRefusal, DatValidationReport,
     DuplicateDatIdentity, MAX_FOLDER_DAT_FILES, SkippedFolderEntry, discover_dat_files,
-    validate_dat_path, validate_dat_source,
+    sniff_dat_format, validate_dat_path, validate_dat_source,
 };
 
 /// What a registered path is: one DAT file, or a folder holding several.

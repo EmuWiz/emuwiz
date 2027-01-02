@@ -667,3 +667,45 @@ fn an_old_record_without_a_registry_still_says_what_it_covers() {
             .is_empty()
     );
 }
+
+#[test]
+fn a_damaged_list_is_named_and_the_others_are_imported_from_a_folder_too() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("unpacked");
+    fs::create_dir_all(folder.join("No-Intro")).unwrap();
+    write_dat(&folder.join("No-Intro"), "gb.dat", GB_DAT);
+    write_dat(
+        &folder.join("No-Intro"),
+        "gba.dat",
+        &GBA_DAT[..GBA_DAT.len() / 2],
+    );
+    let report = import_no_intro_pack_at(&folder, &dir.path().join("store")).unwrap();
+    assert_eq!(report.accepted.len(), 1);
+    assert_eq!(report.rejected.len(), 1);
+    assert!(report.rejected[0].damaged);
+    assert!(report.rejected[0].member.ends_with("gba.dat"));
+}
+
+#[test]
+fn a_list_given_twice_is_compared_by_its_date() {
+    let dir = tempdir().unwrap();
+    let storage = dir.path().join("store");
+    let first = write_zip(
+        &dir.path().join("first.zip"),
+        &[("gb.dat", GB_DAT.as_bytes())],
+    );
+    import_no_intro_pack_at(&first, &storage).unwrap();
+    let numbered = GB_DAT.replace("20250101", "#408 + x002");
+    let both = write_zip(
+        &dir.path().join("both.zip"),
+        &[
+            ("a.dat", numbered.as_bytes()),
+            ("b.dat", GB_DAT_NEWER.as_bytes()),
+        ],
+    );
+    stage_no_intro_pack_at(&both, &storage).unwrap();
+    assert_eq!(
+        compare_staged_no_intro_pack_at(&storage).unwrap(),
+        Some(NoIntroPackComparison::NewerRevision)
+    );
+}
