@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""Targeted verification of one cheat for a goal such as lives, health or money: the only way a research finding becomes 'verified'.
+"""Targeted check of one cheat for a goal such as lives, health or money.
 
 The question is narrow on purpose: on the same game file and the same button presses, does the watched value FALL without the
 code and HOLD with it, every time it is tried? The emulator experiment already saves the game's memory at each checkpoint for the
 untouched run ('control') and the run with the code ('test'); this file only reads those and decides. It starts no emulator and
-no model, and it never says 'verified' for a screen that merely looks different."""
+no model, and it never says 'verified' for a screen that merely looks different. Today even a passed check is only evidence
+(see HOLDING_PROVES)."""
 import json, os
+
+# A value that holds is evidence, never proof. Seen with a real game (Sonic, 14 candidate addresses): a code that writes the byte every
+# frame makes it hold whether or not the game uses it, so 10 of 11 passes were not the lives at all (sprite data, unused bytes).
+# Until a test shows that the game itself counts from a changed value, a passed check leaves the finding experimental.
+HOLDING_PROVES = False
+ONLY_HELD = 'the value holds with the code on, but that does not show that the game uses this value; it stays experimental until a person confirms it'
 
 MIN_RUNS = 2   # a single run proves nothing: the same result is needed at least twice
 

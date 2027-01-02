@@ -952,7 +952,7 @@ impl App {
         kit::section_title(ui, "6 · Comparing models");
         wrapped(
             ui,
-            "Every finished run. A finding counts as verified here only when the emulator reproduced a change; you still look at the picture before trusting it.",
+            "Every finished run. \"Reproduced\" means the emulator showed the same screen change again; that is not verified. Look at the picture before trusting it.",
             kit::SMALL,
         );
         let mut per: std::collections::BTreeMap<String, [u64; 5]> = Default::default();
@@ -975,13 +975,13 @@ impl App {
         if per.is_empty() {
             wrapped(ui, "No runs yet.", kit::BODY);
         }
-        for (model, [runs, verified, findings, secs, tokens]) in per {
+        for (model, [runs, reproduced, findings, secs, tokens]) in per {
             kit::card_frame(ui, |ui| {
                 ui.label(egui::RichText::new(model).size(kit::H3).strong());
                 wrapped(
                     ui,
                     format!(
-                        "{runs} run(s)   {verified} reproduced   {findings} finding(s)   {} min   {tokens} tokens",
+                        "{runs} run(s)   {findings} finding(s), {reproduced} reproduced by the emulator (not verified)   {} min   {tokens} tokens",
                         secs / 60
                     ),
                     kit::BODY,
@@ -1061,7 +1061,10 @@ fn end_words(rec: &archivefs_core::research_job::JobRecord) -> (&'static str, Ch
 /// plainly that they are not failures.
 fn end_explanation(rec: &archivefs_core::research_job::JobRecord) -> Option<String> {
     use archivefs_core::research_job::Outcome;
-    Some(match rec.end_state()? {
+    let Some(end) = rec.end_state() else {
+        return (!rec.reason.is_empty()).then(|| rec.reason.clone());
+    };
+    Some(match end {
         Outcome::PausedForGame => "Research stepped aside so your game runs smoothly. It carries on by itself afterwards.".into(),
         Outcome::BudgetUsed => "It used all the time you allowed without proving anything. This is not a fault; you can try again with more time.".into(),
         Outcome::NothingFound => "It looked everywhere it planned to and found nothing for this goal. This is not a fault.".into(),

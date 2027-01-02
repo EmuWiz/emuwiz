@@ -13,6 +13,9 @@ from urllib.parse import urlsplit
 ENGINE_VERSION = '1'   # part of the job key: raise it when the research engine changes enough that an old result should not block a new look
 STATES = ('queued', 'waiting_for_resources', 'running', 'verifying', 'paused', 'done', 'stopped', 'failed')
 BUDGET_USED = 'stopped: budget used, nothing verified'
+CHECK_VERSION = 2   # written beside every 'verified'. A lower or missing number is never believed (core research_job::TRUSTED_CHECK_VERSION):
+                    # version 1 only saw that a value the code itself writes stays as written, also where the game does not use it
+OLD_CHECK = 'checked with an older test that could be wrong: nothing here counts as verified'
 
 def canonical(objective):
     o = objective or {}
@@ -51,6 +54,9 @@ class Record:
             if os.path.islink(s.path) or os.path.getsize(s.path) > 1 << 20: raise ValueError
             doc = json.load(open(s.path))
             if doc.get('job_key') != s.key: raise ValueError
+            old = [f for f in doc.get('findings') or [] if f.get('proof') == 'verified' and int(f.get('check_version') or 0) < CHECK_VERSION]
+            for f in old: f['proof'] = 'experimental'
+            if old: doc.update(state='stopped', reason=OLD_CHECK)   # may be looked at again
             return doc
         except Exception: return {'state': 'unreadable', 'reason': 'the earlier record cannot be read'}
 
@@ -95,7 +101,7 @@ class Record:
             if f['proof'] == 'verified': passed += 1; continue
             try: ok = check(f) is True
             except Exception: ok = False
-            if ok: f['proof'] = 'verified'; passed += 1
+            if ok: f['proof'] = 'verified'; f['check_version'] = CHECK_VERSION; passed += 1
         return passed
 
     def finish(s, seconds, minutes, verified):
