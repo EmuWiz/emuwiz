@@ -360,8 +360,11 @@ fn wait_for_worker(state: &mut State) {
 
 fn inspect_worker(state: &mut State, inspect: impl FnOnce(&Result<Completed, String>)) {
     if let Some(receiver) = state.pending.take() {
+        // Returns when the step is done. It stores several small files safely,
+        // and a disk busy with other tests was measured at up to a second for
+        // each (12 s for one Apply); only a step that never ends gets this far.
         let result = receiver
-            .recv_timeout(std::time::Duration::from_secs(10))
+            .recv_timeout(std::time::Duration::from_secs(300))
             .expect("bounded synthetic worker must complete");
         inspect(&result);
         let (tx, rx) = mpsc::channel();
