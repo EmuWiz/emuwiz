@@ -2821,9 +2821,16 @@ pub(crate) fn no_catalogue_lists_kind(
 /// best rank names it. Two equally ranked catalogues that name it differently
 /// stay a disagreement, unless a release number in front is all that differs
 /// (`0123 - Game (Europe)` beside `Game (Europe)`): then the plain name.
+///
+/// A list that sums a cartridge without its header (No-Intro) and one that
+/// sums it with the header (TOSEC) matched the same file too. But the header is
+/// then no part of what the first list vouches for, so names that differ in
+/// region, revision or a dump flag such as `[b]` stay a disagreement.
 fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
     let mut best: Vec<(usize, &str)> = Vec::new();
     let mut best_rank = u8::MAX;
+    let mut all: Vec<&str> = Vec::new();
+    let mut without_header = false;
     for (index, answer) in seen.iter().enumerate() {
         match answer {
             Seen::Verified(identity) => {
@@ -2833,9 +2840,13 @@ fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
                     return None;
                 };
                 let name = identity.canonical.canonical_dat_name.as_deref()?;
-                if !exact_by_full_hash(algorithm) {
+                let headerless = super::header_match::FULL_HASHES_AFTER_HEADER_REMOVAL
+                    .contains(&algorithm.as_str());
+                if !headerless && !exact_by_full_hash(algorithm) {
                     return None;
                 }
+                without_header |= headerless;
+                all.push(name);
                 let rank = *ranks.get(index)?;
                 if rank < best_rank {
                     best.clear();
@@ -2848,6 +2859,13 @@ fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
             Seen::Probable(_) => return None,
             _ => {}
         }
+    }
+    if without_header
+        && all
+            .iter()
+            .any(|name| !super::name_preference::same_release(all[0], name))
+    {
+        return None;
     }
     let names: Vec<&str> = best.iter().map(|(_, name)| *name).collect();
     let plain = super::release_names::plain_name(&names)?;
