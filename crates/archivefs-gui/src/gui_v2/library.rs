@@ -647,7 +647,8 @@ impl Game {
     }
 
     /// Whether it is counted as a game: not a Switch or Wii U update or DLC (by the
-    /// title ID in its file name), which is listed but in no number of games.
+    /// title ID in its file name or, for a Switch package, in its own contents),
+    /// which is listed but in no number of games.
     pub(super) fn counts_as_a_game(&self) -> bool {
         !matches!(self.platform.as_str(), "Switch" | "WiiU")
             || switch_kind::counts_as_a_game(&self.archive.absolute_path, Some(&self.platform))

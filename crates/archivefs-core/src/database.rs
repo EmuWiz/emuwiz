@@ -13142,6 +13142,18 @@ fn read_inside_titles_after_scan(library: &Path, control: &mut crate::ScanContro
     }
 }
 
+/// What the Switch packages a scan listed say about themselves: some small
+/// reads each, for at most half a minute; the rest like the titles above.
+fn read_switch_contents_after_scan(library: &Path, cancel: &AtomicBool) {
+    let found = crate::dat::rom_organisation::switch_contents::read_switch_contents(
+        library,
+        cancel,
+        &|| false,
+        Duration::from_secs(30),
+    );
+    info!("Switch packages read that state what they are: {found}");
+}
+
 /// [`scan_and_persist_folders_with_skipped`] that reports each source as it
 /// starts and stops before the next source once `control` asks: the sources
 /// already scanned are saved, the ones not reached are left exactly as they
@@ -13232,6 +13244,7 @@ pub(crate) fn scan_and_persist_folders_controlled(
             // The library is saved: a closing EmuWiz need not wait for the
             // titles, which are an extra and carry on at the next run.
             drop(unfinished);
+            read_switch_contents_after_scan(database.path(), control.cancel);
             read_inside_titles_after_scan(database.path(), control);
             Ok(summary)
         }

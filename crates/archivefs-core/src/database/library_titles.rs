@@ -79,6 +79,9 @@ pub struct TitleReceipt {
     /// such a change like any other.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automatic: Option<String>,
+    /// An Undo that was noted and whose old titles may not be saved yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unfinished: bool,
     pub changes: Vec<TitleChange>,
 }
 
@@ -162,6 +165,48 @@ pub(super) fn all_title_receipts(dir: &Path) -> (Vec<TitleReceipt>, bool) {
     (receipts, all)
 }
 
+/// The records in `dir` that can be read and make no sense: damaged, and not
+/// merely out of reach for the moment.
+pub fn damaged_title_records(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut damaged: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .filter(|path| {
+            std::fs::read(path)
+                .is_ok_and(|bytes| serde_json::from_slice::<TitleReceipt>(&bytes).is_err())
+        })
+        .collect();
+    damaged.sort();
+    damaged
+}
+
+/// Puts the damaged records aside under another name in the same folder.
+/// Nothing is deleted. How many there were.
+pub fn set_damaged_title_records_aside(dir: &Path) -> Result<usize, String> {
+    let damaged = damaged_title_records(dir);
+    for path in &damaged {
+        let aside = (0..)
+            .map(|n| {
+                let mut name = path.as_os_str().to_os_string();
+                name.push(if n == 0 {
+                    ".damaged".to_string()
+                } else {
+                    format!(".damaged-{n}")
+                });
+                PathBuf::from(name)
+            })
+            .find(|free| std::fs::symlink_metadata(free).is_err())
+            .unwrap_or_default();
+        std::fs::rename(path, aside)
+            .map_err(|error| format!("The record could not be set aside: {error}"))?;
+    }
+    Ok(damaged.len())
+}
+
 /// The titles the person set that have not been undone, read from the title
 /// receipts beside the library database at `database` (the app's data
 /// folder, as for the rename journals): record id -> the title set last.
@@ -218,11 +263,28 @@ impl Database {
     /// library change) is shown as done only once the library shows the
     /// change: then it is marked applied, so its Undo is offered. Otherwise
     /// it stays as it is and the page does not list it.
-    pub(super) fn settle_applying_title_receipts(&self, dir: &Path) {
-        for mut receipt in title_receipts(dir)
-            .into_iter()
-            .filter(|receipt| receipt.state == TitleState::Applying)
-        {
+    ///
+    /// An Undo that was noted and cut off before the old titles were saved is
+    /// finished: each title only where it is still the undone one, and not
+    /// where a later change is about the same game. How many were put back.
+    pub(super) fn settle_title_receipts(&mut self, dir: &Path) -> usize {
+        let mut put_back = 0;
+        let mut later = std::collections::HashSet::new();
+        for mut receipt in title_receipts(dir) {
+            if receipt.unfinished {
+                match self.put_old_titles_back(&receipt, &later) {
+                    Ok(restored) => {
+                        put_back += restored;
+                        receipt.unfinished = false;
+                        let _ = save_receipt(dir, &receipt);
+                    }
+                    Err(why) => log::warn!("an Undo of titles is still unfinished: {why}"),
+                }
+            }
+            later.extend(receipt.changes.iter().map(|change| change.archive_id));
+            if receipt.state != TitleState::Applying {
+                continue;
+            }
             match self.where_titles_are(&receipt) {
                 TitlesAre::AllNew => {
                     receipt.state = TitleState::Applied;
@@ -235,6 +297,29 @@ impl Database {
                 TitlesAre::Mixed => {}
             }
         }
+        put_back
+    }
+
+    fn put_old_titles_back(
+        &mut self,
+        receipt: &TitleReceipt,
+        later: &std::collections::HashSet<i64>,
+    ) -> Result<usize, String> {
+        let transaction = self.connection.savepoint().map_err(|e| e.to_string())?;
+        let mut restored = 0;
+        for change in &receipt.changes {
+            if !later.contains(&change.archive_id) {
+                restored += set_title(
+                    &transaction,
+                    change.archive_id,
+                    &change.new_title,
+                    &change.old_title,
+                    &change.old_search,
+                )?;
+            }
+        }
+        transaction.commit().map_err(|e| e.to_string())?;
+        Ok(restored)
     }
 
     /// Reads back every title a receipt changes (ORACLE 2026-12-25: what is
@@ -280,7 +365,7 @@ impl Database {
         automatic: Option<&str>,
     ) -> Result<TitleApplied, String> {
         let mut done = TitleApplied::default();
-        self.settle_applying_title_receipts(dir);
+        self.settle_title_receipts(dir);
         let mut changes = Vec::new();
         for request in requests {
             let skip = |why: &str| (request.path.clone(), why.to_string());
@@ -349,6 +434,7 @@ impl Database {
             created_at_unix: now.as_secs(),
             state: TitleState::Applying,
             automatic: automatic.map(str::to_owned),
+            unfinished: false,
             changes,
         };
         save_receipt(dir, &receipt)?;
@@ -394,7 +480,7 @@ impl Database {
 
     /// Puts back the titles one receipt changed.
     pub fn undo_title_changes(&mut self, dir: &Path, id: &str) -> Result<TitleUndone, String> {
-        self.settle_applying_title_receipts(dir);
+        self.settle_title_receipts(dir);
         let mut receipt = title_receipts(dir)
             .into_iter()
             .find(|receipt| receipt.id == id)
@@ -418,12 +504,17 @@ impl Database {
         // Noted before the titles are saved: an Undo that is not remembered
         // would not last, so without the note nothing is put back.
         let before = std::mem::replace(&mut receipt.state, TitleState::Undone);
+        receipt.unfinished = true;
         save_receipt(dir, &receipt).map_err(|why| format!("Nothing was put back. {why}"))?;
         if let Err(error) = transaction.commit() {
             receipt.state = before;
+            receipt.unfinished = false;
             let _ = save_receipt(dir, &receipt);
             return Err(library_busy_words(&error.to_string(), true));
         }
+        receipt.unfinished = false;
+        // When this fails, the next look finds the old titles in place.
+        let _ = save_receipt(dir, &receipt);
         Ok(undone)
     }
 }

@@ -346,6 +346,7 @@ fn counts_and_plan_from(
     listed: &mut dyn FnMut(),
 ) -> Result<(CollectionCounts, Option<PlannedGames>), String> {
     unless_stopped(Some(stop))?;
+    super::rom_organisation::switch_contents::use_kept_switch_contents(database_path);
     let mut configured = configured_catalogues(inputs);
     crate::phase_log::mark("count: catalogue lists read and hashed");
     let mut looks_again = LOOKS_AGAIN;
