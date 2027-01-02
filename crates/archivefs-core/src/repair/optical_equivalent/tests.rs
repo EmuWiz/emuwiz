@@ -577,3 +577,75 @@ fn chds_that_hold_the_same_disc_are_grouped_and_no_chd_is_both_kept_and_set_asid
     rollback_optical_equivalent_group(&mut result.transaction, &journal, &cancel).unwrap();
     assert!(second.exists());
 }
+
+/// The files of `redump-two-track.chd` beside it, with `sheet` as their CUE.
+fn two_track_scan(dir: &Path, chd: &Path, sheet: &str) -> OpticalEquivalentScanReport {
+    let (data, audio) = two_track_files();
+    let cue = dir.join("Orbit.cue");
+    std::fs::write(dir.join("Orbit (Track 1).bin"), &data).unwrap();
+    std::fs::write(dir.join("Orbit (Track 2).bin"), &audio).unwrap();
+    std::fs::write(&cue, sheet).unwrap();
+    scan_optical_equivalent_duplicates(
+        &[cue, chd.to_path_buf()],
+        &TrustedRoots::from_paths([dir]),
+        None,
+    )
+}
+
+/// The same bytes with the pregap ending elsewhere are another disc layout:
+/// setting the sheet aside would lose where the music starts.
+#[test]
+fn the_same_bytes_with_another_pregap_end_are_not_the_same_disc() {
+    let dir = tempdir().unwrap();
+    let chd = chdman_fixture("redump-two-track.chd", dir.path());
+    let same = two_track_scan(dir.path(), &chd, TWO_TRACK_SHEET_PER_FILE);
+    assert_eq!(same.groups.len(), 1, "{:?}", same.excluded);
+    for moved in [
+        TWO_TRACK_SHEET_PER_FILE.replace("INDEX 01 00:00:10", "INDEX 01 00:00:11"),
+        TWO_TRACK_SHEET_PER_FILE
+            .replace("    INDEX 00 00:00:00\n", "")
+            .replace("INDEX 01 00:00:10", "INDEX 01 00:00:00"),
+    ] {
+        let report = two_track_scan(dir.path(), &chd, &moved);
+        assert!(report.excluded.is_empty(), "{:?}", report.excluded);
+        assert!(report.groups.is_empty(), "{moved}");
+    }
+}
+
+#[test]
+fn index_marks_a_chd_does_not_keep_are_refused() {
+    let dir = tempdir().unwrap();
+    let chd = chdman_fixture("redump-two-track.chd", dir.path());
+    let sheet = format!("{TWO_TRACK_SHEET_PER_FILE}    INDEX 02 00:00:15\n");
+    let report = two_track_scan(dir.path(), &chd, &sheet);
+    assert!(report.groups.is_empty());
+    assert_eq!(report.excluded.len(), 1, "{:?}", report.excluded);
+    assert!(report.excluded[0].reason.contains("index marks"));
+    assert_eq!(
+        report.excluded[0].kind,
+        OpticalExclusionKind::NotSupportedForComparison
+    );
+}
+
+/// A CHD that stores subchannel data holds more than the sectors compared.
+#[test]
+fn a_chd_with_subchannel_data_is_refused() {
+    let dir = tempdir().unwrap();
+    let chd = chdman_fixture("redump-two-track.chd", dir.path());
+    let mut bytes = std::fs::read(&chd).unwrap();
+    let plain = b"SUBTYPE:NONE";
+    let at = bytes
+        .windows(plain.len())
+        .position(|window| window == plain)
+        .expect("the track list is stored as text");
+    bytes[at..at + plain.len()].copy_from_slice(b"SUBTYPE:RW_R");
+    std::fs::write(&chd, bytes).unwrap();
+    let report = two_track_scan(dir.path(), &chd, TWO_TRACK_SHEET_PER_FILE);
+    assert!(report.groups.is_empty());
+    assert_eq!(report.excluded.len(), 1, "{:?}", report.excluded);
+    assert!(
+        report.excluded[0].reason.contains("subchannel"),
+        "{}",
+        report.excluded[0].reason
+    );
+}

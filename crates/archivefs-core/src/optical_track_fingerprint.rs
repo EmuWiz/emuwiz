@@ -7,10 +7,14 @@
 //! (its stored pregap included, audio in `.bin` byte order), the same bytes
 //! [`crate::chd_redump`] hashes to verify a CHD against a catalogue. Two
 //! representations are the same disc only when they have the same number of
-//! tracks and every track agrees in kind, length, CRC-32, MD5 and SHA-1.
-//! Anything that cannot be hashed that way on either side (a gap the image
-//! does not store, a cooked track beside others, a WAVE file) is refused:
-//! no equivalence is declared on part of a disc.
+//! tracks and every track agrees in kind, length, where its pregap ends,
+//! CRC-32, MD5 and SHA-1. Anything that cannot be compared that way on
+//! either side (a gap the image does not store, index marks after
+//! `INDEX 01`, stored subchannel data, a cooked track beside others, a WAVE
+//! file) is refused: no equivalence is declared on part of a disc.
+//!
+//! What a sheet says in words and a CHD has no place for (`CATALOG`, `ISRC`,
+//! `FLAGS`, CD-Text) is not compared.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -21,7 +25,7 @@ use md5::Md5;
 use sha1::Sha1;
 use sha2::{Digest as _, Sha256};
 
-use crate::chd_redump::{ChdRedumpError, verify_open_chd_with};
+use crate::chd_redump::{ChdRedumpError, SubchannelState, verify_open_chd_with};
 use crate::identity_source::hashing::Crc32;
 use crate::ingestion::cue_bin::{CueDataTrackMode, CueError, CueTrackMode, resolve_cue_layout};
 use crate::optical_fingerprint::{
@@ -29,7 +33,7 @@ use crate::optical_fingerprint::{
     OpticalRepresentation, OpticalTrackMode,
 };
 
-pub const OPTICAL_TRACK_FINGERPRINT_SCHEMA: &str = "emuwiz.optical-track-fingerprint.v1";
+pub const OPTICAL_TRACK_FINGERPRINT_SCHEMA: &str = "emuwiz.optical-track-fingerprint.v2";
 const RAW_SECTOR: u64 = 2352;
 const HASH_CHUNK_BYTES: usize = 128 * 1024;
 
@@ -39,6 +43,8 @@ struct TrackEvidence {
     /// `MODE1/2352`, `MODE2/2352` or `AUDIO`.
     form: &'static str,
     frames: u64,
+    /// How many of those frames are the pregap (`INDEX 00` to `INDEX 01`).
+    pregap: u64,
     crc32: String,
     md5: String,
     sha1: String,
@@ -68,8 +74,14 @@ fn fingerprint_from(
     for track in tracks {
         digest.update(
             format!(
-                "\n{}|{}|{}|{}|{}|{}",
-                track.number, track.form, track.frames, track.crc32, track.md5, track.sha1
+                "\n{}|{}|{}|{}|{}|{}|{}",
+                track.number,
+                track.form,
+                track.frames,
+                track.pregap,
+                track.crc32,
+                track.md5,
+                track.sha1
             )
             .as_bytes(),
         );
@@ -141,6 +153,11 @@ pub fn fingerprint_cue_bin_tracks(
                 "track {number} declares a POSTGAP"
             )));
         }
+        if !track.extra_indexes.is_empty() {
+            return Err(unsupported_cue(format!(
+                "track {number} has index marks after INDEX 01, which a CHD does not keep"
+            )));
+        }
         let Some(index_01) = track.index_01 else {
             return Err(OpticalFingerprintError::Cue(CueError::Malformed(format!(
                 "track {number} has no INDEX 01"
@@ -206,6 +223,7 @@ pub fn fingerprint_cue_bin_tracks(
             number,
             form,
             frames: end - start,
+            pregap: index_01.frames - start,
             crc32: crc.finish_hex(),
             md5: hex(md5.finalize()),
             sha1: hex(sha1.finalize()),
@@ -252,6 +270,15 @@ pub fn fingerprint_chd_tracks(
                 reason.clone(),
             ));
         }
+        if matches!(
+            track.subchannel,
+            SubchannelState::Present | SubchannelState::Unknown
+        ) {
+            return Err(OpticalFingerprintError::UnsupportedChdLayout(format!(
+                "track {} is stored with subchannel data, which is not compared",
+                track.number
+            )));
+        }
         let form = match track.track_type.as_str() {
             "AUDIO" => "AUDIO",
             "MODE1_RAW" => "MODE1/2352",
@@ -280,6 +307,8 @@ pub fn fingerprint_chd_tracks(
             number: track.number,
             form,
             frames: u64::from(track.frames),
+            // A pregap the CHD does not store was refused above.
+            pregap: u64::from(track.pregap.unwrap_or(0)),
             crc32,
             md5,
             sha1,
