@@ -73,7 +73,7 @@ impl RuleState {
     /// gives it now, so the row, its system's count and the next look at its
     /// name follow a move (or its Undo), wherever it was made. Cheap where
     /// nothing changed; reads no disk.
-    fn systems_follow(&mut self, library: &crate::gui_v2::library::Library) -> bool {
+    fn systems_follow(&mut self, library: &crate::gui_v2::library::Library) {
         let changed: std::collections::HashMap<std::path::PathBuf, String> = self
             .art_ids
             .iter()
@@ -85,29 +85,43 @@ impl RuleState {
             })
             .collect();
         if changed.is_empty() {
-            return false;
+            return;
         }
         for game in &mut self.last_games {
             if let Some(system) = changed.get(&game.path) {
                 game.platform.clone_from(system);
             }
         }
+        // A playlist has no place in the library: it has its discs' system, so
+        // it is asked again where a disc beside it moved.
+        let folders: std::collections::HashSet<_> =
+            changed.keys().filter_map(|path| path.parent()).collect();
+        let listed = &self.art_ids;
+        self.platforms.retain(|path, _| {
+            listed.contains_key(path) || path.parent().is_none_or(|at| !folders.contains(at))
+        });
+        drop(folders);
         self.platforms.extend(changed);
+        super::by_system::know_systems_of(&mut self.platforms, &self.last_games, &self.rows);
+        // Of the games listed, which the page's choice of games may no longer be.
+        self.system_from_the_game = self
+            .art_ids
+            .iter()
+            .filter(|(_, id)| library.game(**id).is_some_and(from_the_game))
+            .map(|(path, _)| path.clone())
+            .collect();
         if !self.platforms.values().any(|name| *name == self.system) {
             self.system.clear();
         }
         // The counts of each system are made from these.
         self.rows_made_again();
-        true
     }
 }
 
 impl crate::gui_v2::App {
     /// See [`RuleState::systems_follow`].
     pub(in crate::gui_v2) fn rename_systems_follow_library(&mut self) {
-        if self.rename_rule.systems_follow(&self.library) {
-            self.rename_rule.system_from_the_game = self.rule_games_known_by_themselves();
-        }
+        self.rename_rule.systems_follow(&self.library);
     }
 }
 
@@ -285,6 +299,11 @@ mod tests {
         app.rename_rule.platforms.insert(path.into(), filed.clone());
         app.rename_rule.art_ids.insert(path.into(), 1);
         app.rename_rule.system = filed.clone();
+        let playlist = "/games/xbox/microsoft_xbox360_f_part1/Made Up Quest (USA).m3u";
+        app.rename_rule.rows = vec![row(path), row(playlist)];
+        app.rename_rule
+            .platforms
+            .insert(playlist.into(), filed.clone());
         assert!(other_system_hint(&app.rename_rule, &row(path)).is_some());
 
         app.library = library("Xbox360", archivefs_core::MANUAL_PLATFORM_SOURCE);
@@ -293,6 +312,13 @@ mod tests {
         assert_ne!(moved, filed);
         assert_eq!(app.rename_rule.platform_of(path.as_ref()), moved);
         assert_eq!(app.rename_rule.last_games[0].platform, moved);
+        assert_eq!(app.rename_rule.platform_of(playlist.as_ref()), moved);
+        // Chosen by the person, though the page's choice of games is empty.
+        assert!(
+            app.rename_rule
+                .system_from_the_game
+                .contains(std::path::Path::new(path))
+        );
         assert!(app.rename_rule.system.is_empty(), "no game of it is left");
         assert_eq!(other_system_hint(&app.rename_rule, &row(path)), None);
         let times = app.rename_rule.times_made_again();
