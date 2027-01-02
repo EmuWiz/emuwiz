@@ -28,9 +28,16 @@ const INDEXES_KEPT: usize = 8;
 /// An uncompressed file up to this size is returned in one piece.
 const ONE_PIECE: u64 = 4096;
 
-static MOUNTS: Mutex<Option<(Instant, Arc<ArchiveMounts>)>> = Mutex::new(None);
+/// The archive a file must take turns in, if any, and when that was looked up.
+type LookedUp = HashMap<PathBuf, (Option<PathBuf>, Instant)>;
+type MountsLoaded = (Instant, Arc<ArchiveMounts>);
+/// An archive, what it was when it was listed, and its list.
+type Listed = (PathBuf, Stamp, Option<Arc<Index>>);
+
+static MOUNTS: Mutex<Option<MountsLoaded>> = Mutex::new(None);
 /// With `None` for an archive that could not be listed, so that it is not
 /// tried again for each of its games.
+<<<<<<< HEAD
 static INDEXES: Mutex<Vec<(PathBuf, Stamp, Option<Arc<Index>>)>> = Mutex::new(Vec::new());
 /// The archives a file is being read from now ([`Member::wait_for_turn`]),
 /// with that file and how many hold it.
@@ -45,9 +52,14 @@ const PAGE_FIRST: Duration = Duration::from_millis(1500);
 const SHORT_READ_WAITS: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
 /// For each file a page asked for: the archive it is read from one at a time,
 /// if that is so, and when this was looked up.
-static LOOKED_UP: Mutex<Option<HashMap<PathBuf, (Option<PathBuf>, Instant)>>> = Mutex::new(None);
+static LOOKED_UP: Mutex<Option<LookedUp>> = Mutex::new(None);
 const LOOKED_UP_LASTS: Duration = Duration::from_secs(600);
 const LOOKED_UP_AT_MOST: usize = 4096;
+=======
+static INDEXES: Mutex<Vec<Listed>> = Mutex::new(Vec::new());
+/// The archives a file is being read from now ([`Member::wait_for_turn`]).
+static READING: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+>>>>>>> chronos/r16-mounted-reads
 
 #[cfg(test)]
 thread_local! {
