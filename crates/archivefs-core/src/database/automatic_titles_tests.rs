@@ -172,7 +172,66 @@ fn an_undone_title_stays_undone_also_after_a_rename_and_an_older_version() {
     assert!(facts.was_undone(game, renamed, "Stunt Racer"), "renamed");
     assert!(facts.was_undone(game + 7, moved, "Stunt Racer"), "moved");
     assert!(!facts.was_undone(game, &f.game, "Another Title"));
-    assert!(!facts.any_automatic());
+    assert!(!facts.is_automatic(game, "Stunt Racer"));
+    assert!(!facts.any_automatic(), "the older version dropped the mark");
+}
+
+/// Cut off in the middle, a batch is there whole or not at all: the second
+/// title cannot be written, so the first one is not there either, and no
+/// change is listed. The next pass does all of it.
+#[test]
+fn a_batch_cut_off_in_the_middle_leaves_no_title_behind() {
+    let mut f = fixture();
+    let second = f.game.with_file_name("Second.lha");
+    fs::write(&second, b"second").unwrap();
+    let config = Config {
+        source_folders: vec![f.game.parent().unwrap().to_path_buf()],
+        mount_root: f.root.path().join("mount"),
+        ratarmount_bin: "ratarmount".to_string(),
+        master_rom_root: None,
+        configured_source_roots: None,
+    };
+    scan_and_persist(&mut f.database, &config, "test").unwrap();
+    let titles = |f: &Fixture| {
+        let mut all: Vec<(PathBuf, String)> = (f.database.load_archives().unwrap().into_iter())
+            .map(|archive| (archive.absolute_path, archive.display_name))
+            .collect();
+        all.sort();
+        all
+    };
+    let before = titles(&f);
+    assert_eq!(before.len(), 2);
+    let requests: Vec<TitleRequest> = (before.iter().rev())
+        .zip(["First Title", "Cut Off Here"])
+        .map(|((path, seen), new)| TitleRequest {
+            path: path.clone(),
+            seen_title: seen.clone(),
+            new_title: new.into(),
+            origin: TitleOrigin::DetectedFromFile("the game's own file".into()),
+        })
+        .collect();
+    f.database
+        .connection
+        .execute_batch(
+            "CREATE TEMP TRIGGER cut BEFORE UPDATE OF display_name ON archives \
+             WHEN NEW.display_name = 'Cut Off Here' \
+             BEGIN SELECT RAISE(ABORT, 'cut off'); END;",
+        )
+        .unwrap();
+    let receipts = f.receipts();
+    let cut = (f.database).apply_automatic_titles(&receipts, "Amiga", &requests);
+    assert!(cut.is_err());
+    assert_eq!(titles(&f), before);
+    assert!(title_receipts(&receipts).is_empty());
+
+    f.database
+        .connection
+        .execute_batch("DROP TRIGGER cut")
+        .unwrap();
+    let done = (f.database)
+        .apply_automatic_titles(&receipts, "Amiga", &requests)
+        .unwrap();
+    assert_eq!(done.changed, 2);
 }
 
 #[test]

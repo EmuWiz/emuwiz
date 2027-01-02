@@ -296,6 +296,10 @@ pub struct TitleFacts {
     by_person: HashSet<i64>,
     /// The title set by itself last, and where it came from.
     automatic: HashMap<i64, (u64, Arc<str>)>,
+    /// Whether titles were ever set by themselves, also when put back since.
+    ever_automatic: bool,
+    /// A change was cut off: whether it reached the library is not known yet.
+    unsettled: bool,
 }
 
 impl TitleFacts {
@@ -304,6 +308,9 @@ impl TitleFacts {
         let mut sources: HashMap<String, Arc<str>> = HashMap::new();
         // Oldest first: the last word on a game counts.
         for receipt in receipts.into_iter().rev() {
+            facts.ever_automatic |=
+                receipt.automatic.is_some() && receipt.state != TitleState::Applying;
+            facts.unsettled |= receipt.state == TitleState::Applying;
             for change in receipt.changes {
                 let title = hashed(change.new_title.as_str());
                 let name = hashed(stem_of(&change.path).as_str());
@@ -401,7 +408,13 @@ impl TitleFacts {
 
     /// Whether any title was ever set by itself.
     pub fn any_automatic(&self) -> bool {
-        !self.automatic.is_empty()
+        self.ever_automatic
+    }
+
+    /// Whether a change was cut off and has to be looked at
+    /// ([`Database::settle_title_changes`]).
+    pub fn unsettled(&self) -> bool {
+        self.unsettled
     }
 }
 
@@ -494,6 +507,12 @@ pub fn note_asked(receipts: &Path, key: &str) {
 }
 
 impl Database {
+    /// Looks up in the library whether a change that was cut off is there:
+    /// one that is gets its Undo in History, one that is not is forgotten.
+    pub fn settle_title_changes(&self, dir: &Path) {
+        self.settle_applying_title_receipts(dir);
+    }
+
     /// [`Self::apply_title_changes`] for titles nobody asked for: the same
     /// change with the same Undo, marked in its receipt.
     pub fn apply_automatic_titles(

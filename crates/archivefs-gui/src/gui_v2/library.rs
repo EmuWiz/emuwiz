@@ -617,17 +617,6 @@ impl Game {
         Some(format!("{}. {}", known.title, known.words()))
     }
 
-    /// A title better than the file's name, for finding pictures by: one
-    /// somebody chose or that is known reliably. None when there is none.
-    pub fn title_for_matching(&self) -> Option<&str> {
-        if !self.titled_by_its_file() {
-            return Some(&self.title);
-        }
-        self.counted_title()
-            .filter(|_| self.title_doubt.is_none())
-            .map(|known| known.title.as_str())
-    }
-
     fn forget_title_without_read(&mut self) {
         // It was added at the end of what the game is found by.
         if let Some(known) = self.title_without_read.take()

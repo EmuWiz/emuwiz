@@ -199,7 +199,7 @@ impl Database {
     /// library change) is shown as done only once the library shows the
     /// change: then it is marked applied, so its Undo is offered. Otherwise
     /// it stays as it is and the page does not list it.
-    fn settle_applying_title_receipts(&self, dir: &Path) {
+    pub(super) fn settle_applying_title_receipts(&self, dir: &Path) {
         for mut receipt in title_receipts(dir)
             .into_iter()
             .filter(|receipt| receipt.state == TitleState::Applying)

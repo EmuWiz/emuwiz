@@ -3,13 +3,14 @@ use archivefs_core::dat::model::DatGameEntry;
 use archivefs_core::dat::title_without_read::{INSIDE_THE_IMAGE, TitleWithoutRead};
 use archivefs_core::library_titles::title_receipts;
 use archivefs_core::{Config, Database, scan_and_persist};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 struct Fixture {
     root: tempfile::TempDir,
     config: Config,
     list_read: Cell<usize>,
     backups: Cell<usize>,
+    playing: RefCell<Option<String>>,
 }
 
 fn fixture(games: &[&str]) -> Fixture {
@@ -30,6 +31,7 @@ fn fixture(games: &[&str]) -> Fixture {
         root,
         list_read: Cell::new(0),
         backups: Cell::new(0),
+        playing: RefCell::new(None),
     };
     f.scan();
     f
@@ -109,6 +111,7 @@ impl Fixture {
                 may_save,
                 backup,
                 give_way: &AtomicBool::new(give_way),
+                playing: &|| self.playing.borrow().clone(),
             },
         )
     }
@@ -181,14 +184,12 @@ fn reliable_titles_are_set_by_themselves_and_an_undo_lasts() {
     let arcade = game(&library, "madeup.zip");
     assert!(arcade.search.contains("made up machine"));
     assert!(arcade.list_title().starts_with("Made Up Machine"));
-    assert!(arcade.title_for_matching().unwrap().starts_with("Made Up"));
     assert!(!arcade.has_current_dat_verification() && !arcade.identified);
     let from = library
         .title_facts
         .source_of(arcade.archive.id, &arcade.title);
     assert!(from.unwrap().contains("Test arcade list"));
     let doubtful = game(&library, "PuzzleTitans_v1.lha");
-    assert_eq!(doubtful.title_for_matching(), None);
     assert_eq!(doubtful.title_to_read(), before[0]);
     assert_eq!(doubtful.title_doubt, Some(TitleDoubt::Differs));
 
@@ -209,8 +210,8 @@ fn reliable_titles_are_set_by_themselves_and_an_undo_lasts() {
     f.scan();
     let library = f.library(&INSIDE);
     assert_eq!(
-        game(&library, "StuntRacer_v1.lha").title_for_matching(),
-        None
+        game(&library, "StuntRacer_v1.lha").title_doubt,
+        Some(TitleDoubt::Undone)
     );
     let done = f.pass(&library);
     assert_eq!(done.set.values().sum::<usize>(), 1, "only the new game");
@@ -237,8 +238,62 @@ fn nothing_is_saved_beside_other_work_or_without_a_backup() {
     }
     assert_eq!(f.titles(), before);
     assert!(title_receipts(&f.receipts()).is_empty());
+    // Somebody plays: nothing is saved, and no backup is made.
+    *f.playing.borrow_mut() = Some("RetroArch".into());
+    let backup = |_: &Path| -> Result<(), String> { panic!("no backup beside a game") };
+    let held = f.pass_with(&library, &fine, &backup, false);
+    assert!(matches!(&held, Err(Left::Later(why)) if why.contains("RetroArch")));
+    assert_eq!(f.titles(), before);
+    *f.playing.borrow_mut() = None;
     // Asked again later, it does what was due.
     assert_eq!(f.pass(&library).set.len(), 1);
+}
+
+/// EmuWiz was closed after the titles were saved and before the change was
+/// noted as done: the next pass finds it there and History offers its Undo.
+#[test]
+fn a_change_cut_off_at_its_end_gets_its_undo_back() {
+    let f = fixture(&["madeup.zip"]);
+    let before = f.titles();
+    f.pass(&f.library(&[]));
+    let id = title_receipts(&f.receipts())[0].id.clone();
+    let file = f.receipts().join(format!("{id}.json"));
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(text.contains("\"Applied\""));
+    std::fs::write(&file, text.replace("\"Applied\"", "\"Applying\"")).unwrap();
+    assert!(f.pass(&f.library(&[])).set.is_empty());
+    assert_eq!(
+        title_receipts(&f.receipts())[0].state,
+        archivefs_core::library_titles::TitleState::Applied
+    );
+    Database::open_or_create(f.database())
+        .unwrap()
+        .undo_title_changes(&f.receipts(), &id)
+        .unwrap();
+    assert_eq!(f.titles(), before);
+}
+
+/// Put off after the library backup was made, the titles do not make another
+/// one each time they are tried again.
+#[test]
+fn putting_the_titles_off_never_makes_a_second_backup() {
+    let f = fixture(&["madeup.zip"]);
+    let made = Cell::new(0);
+    for _ in 0..3 {
+        archivefs_core::dat::auto_identify::ensure_one_backup(
+            &f.database(),
+            "automatic-titles-backup",
+            &|path| {
+                made.set(made.get() + 1);
+                archivefs_core::create_verified_library_backup(
+                    path,
+                    rules::AUTOMATIC_TITLES_BACKUP_PURPOSE,
+                )
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(made.get(), 1);
 }
 
 #[test]

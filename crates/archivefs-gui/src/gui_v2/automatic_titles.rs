@@ -69,6 +69,8 @@ pub(super) struct Around<'a> {
     pub may_save: &'a dyn Fn() -> Result<(), String>,
     pub backup: &'a dyn Fn(&Path) -> Result<(), String>,
     pub give_way: &'a AtomicBool,
+    /// Why somebody seems to be playing, if so.
+    pub playing: &'a dyn Fn() -> Option<String>,
 }
 
 /// Marks the titles files give from inside that are not to be used by
@@ -114,7 +116,26 @@ fn another_set(game: &Game, set: &str) -> bool {
 
 /// Goes through the library once and sets what may be set. Reads no game.
 pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left> {
-    let facts = TitleFacts::read(around.receipts);
+    let give_way = || {
+        if around.give_way.load(Ordering::Relaxed) {
+            return Err(Left::Later("other work goes first".into()));
+        }
+        if let Some(game) = (around.playing)() {
+            return Err(Left::Later(format!("a game is running: {game}")));
+        }
+        (around.may_save)().map_err(Left::Later)
+    };
+    let failed = |error: archivefs_core::ArchiveFsError| Left::Failed(error.to_string());
+    let mut facts = TitleFacts::read(around.receipts);
+    if facts.unsettled() {
+        // EmuWiz was closed in the middle: History lists the change, with its
+        // Undo, if it reached the library.
+        give_way()?;
+        archivefs_core::Database::open_existing(around.database)
+            .map_err(failed)?
+            .settle_title_changes(around.receipts);
+        facts = TitleFacts::read(around.receipts);
+    }
     let open: Vec<&Game> = library
         .games
         .iter()
@@ -151,7 +172,7 @@ pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left>
     // can be respected: nothing is set.
     let decided: HashSet<PathBuf> = archivefs_core::Database::open_read_only(around.database)
         .and_then(|database| database.name_candidates_at(&paths))
-        .map_err(|error| Left::Failed(error.to_string()))?
+        .map_err(failed)?
         .into_iter()
         .filter(|saved| saved.decision.is_some())
         .map(|saved| saved.path)
@@ -199,18 +220,12 @@ pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left>
     };
     let mut changed: HashSet<PathBuf> = HashSet::new();
     if sorted.to_set() > 0 {
-        let give_way = || {
-            if around.give_way.load(Ordering::Relaxed) {
-                return Err(Left::Later("other work goes first".into()));
-            }
-            (around.may_save)().map_err(Left::Later)
-        };
         give_way()?;
         if !facts.any_automatic() {
             (around.backup)(around.database).map_err(Left::Later)?;
         }
-        let mut database = archivefs_core::Database::open_existing(around.database)
-            .map_err(|error| Left::Failed(error.to_string()))?;
+        let mut database =
+            archivefs_core::Database::open_existing(around.database).map_err(failed)?;
         // One change, one Undo, for each system. Each is whole or not at all.
         for (system, requests) in &sorted.set {
             if let Err(held) = give_way() {
@@ -284,9 +299,6 @@ pub(super) fn said(done: &Done) -> Option<String> {
 fn run(library: &Library, give_way: &AtomicBool) -> Result<Done, Left> {
     use archivefs_core::dat::arcade_titles;
     super::backend::name_this_worker(c"real-titles");
-    if archivefs_core::dat::gaming_guard::gaming_activity().is_some() {
-        return Err(Left::Later("a game is running".into()));
-    }
     let failed = |error: archivefs_core::ArchiveFsError| Left::Failed(error.to_string());
     let sources = library
         .edition_sources
@@ -314,20 +326,28 @@ fn run(library: &Library, give_way: &AtomicBool) -> Result<Done, Left> {
             lists: &|| arcade_titles::lists_key(&sources.catalogues),
             may_save: &archivefs_core::dat::rename_apply::writer_gate::check,
             backup: &|path| {
-                archivefs_core::create_verified_library_backup_unless_stopped(
+                // One, also when the titles are put off after it was made.
+                let made = archivefs_core::dat::auto_identify::ensure_one_backup(
                     path,
-                    rules::AUTOMATIC_TITLES_BACKUP_PURPOSE,
-                    give_way,
-                )
-                .map(|backup| {
+                    "automatic-titles-backup",
+                    &|path| {
+                        archivefs_core::create_verified_library_backup_unless_stopped(
+                            path,
+                            rules::AUTOMATIC_TITLES_BACKUP_PURPOSE,
+                            give_way,
+                        )
+                    },
+                )?;
+                if let Some(backup) = made {
                     log::info!(
                         "automatic titles: library backup of {} bytes made first",
                         backup.size_bytes
                     );
-                })
-                .map_err(|error| error.to_string())
+                }
+                Ok(())
             },
             give_way,
+            playing: &archivefs_core::dat::gaming_guard::gaming_activity,
         },
     )
 }
