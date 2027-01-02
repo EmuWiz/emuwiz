@@ -111,7 +111,6 @@ impl super::App {
             return;
         }
         if self.title_history.take_bring_up() {
-            super::history_still::going(ui);
             ui.scroll_to_cursor(Some(egui::Align::TOP));
         }
         ui.push_id("newest-changes", |ui| {

@@ -5,25 +5,23 @@
 //! by about 120 points between looking and pressing (2027-01-02), so that a
 //! click beside "Undo" missed; it could as well have met another Undo. So
 //! every part and every row leaves a mark, and when the row under the pointer
-//! would move by itself, the page scrolls by as much the other way. What the
-//! person scrolls is left alone.
+//! comes to another place on the page, the page scrolls by as much. This is
+//! what the DAT page does with its parts (`in_place`), for a page whose parts
+//! are drawn in many places. Places are on the page and not in the window, so
+//! scrolling is never taken for a move.
 
 use std::hash::Hash;
 
 use eframe::egui;
 
-/// How long the page is left alone after the person scrolled or pressed a
-/// key, or the page itself goes to an entry.
-const LEFT_ALONE: f64 = 0.6;
+use crate::dat_sources_page::in_place;
 
 #[derive(Clone, Default)]
 struct Marks {
-    /// Where each part and row began in the last frame, and in this one.
+    /// Where each part and row began in the last picture, and in this one.
     before: Vec<(egui::Id, f32)>,
     now: Vec<(egui::Id, f32)>,
-    alone_until: f64,
-    /// Put right in the last frame: what moved since then is that.
-    settling: bool,
+    page_top_before: f32,
 }
 
 fn key() -> egui::Id {
@@ -32,40 +30,29 @@ fn key() -> egui::Id {
 
 /// A part or a row begins here.
 pub(super) fn mark(ui: &egui::Ui, what: impl Hash) {
-    let at = (egui::Id::new(what), ui.cursor().top());
+    let top = in_place::page_top(ui).unwrap_or_default();
+    let at = (egui::Id::new(what), ui.cursor().top() - top);
     ui.data_mut(|data| data.get_temp_mut_or_default::<Marks>(key()).now.push(at));
-}
-
-/// The page goes somewhere on purpose.
-pub(super) fn going(ui: &egui::Ui) {
-    let until = ui.input(|input| input.time) + LEFT_ALONE;
-    ui.data_mut(|data| data.get_temp_mut_or_default::<Marks>(key()).alone_until = until);
 }
 
 /// Called once, after the whole page was drawn and inside its scroll area.
 pub(super) fn keep(ui: &egui::Ui) {
-    let (time, person_moves, pointer) = ui.input(|input| {
-        let moves = input.smooth_scroll_delta != egui::Vec2::ZERO
-            || input.pointer.is_decidedly_dragging()
-            || input
-                .events
-                .iter()
-                .any(|event| matches!(event, egui::Event::Key { pressed: true, .. }));
-        (input.time, moves, input.pointer.latest_pos())
-    });
+    let pointer = ui
+        .input(|input| input.pointer.latest_pos())
+        .filter(|at| ui.clip_rect().contains(*at));
+    let page_top = in_place::page_top(ui);
     let moved = ui.data_mut(|data| {
         let marks = data.get_temp_mut_or_default::<Marks>(key());
-        if person_moves {
-            marks.alone_until = time + LEFT_ALONE;
-        }
         let moved = pointer
-            .filter(|at| ui.clip_rect().contains(*at))
-            .filter(|_| !marks.settling && time >= marks.alone_until)
-            .and_then(|at| moved_by(&marks.before, &marks.now, at.y));
-        marks.settling = moved.is_some();
+            .zip(page_top)
+            .and_then(|(at, _)| moved_by(&marks.before, &marks.now, at.y - marks.page_top_before));
         marks.before = std::mem::take(&mut marks.now);
+        marks.page_top_before = page_top.unwrap_or_default();
         moved
     });
+    if pointer.is_some() {
+        in_place::hold_length(ui, moved.unwrap_or_default());
+    }
     if let Some(moved) = moved {
         ui.scroll_with_delta_animation(
             egui::vec2(0.0, -moved),
@@ -75,8 +62,8 @@ pub(super) fn keep(ui: &egui::Ui) {
     }
 }
 
-/// How far down the part at `pointer` went since the last frame; when it is
-/// gone, the nearest one above it that is still there.
+/// How far down the part at `pointer` went since the last picture; when it
+/// is gone, the nearest one above it that is still there.
 fn moved_by(before: &[(egui::Id, f32)], now: &[(egui::Id, f32)], pointer: f32) -> Option<f32> {
     let mut above: Vec<_> = before.iter().filter(|(_, at)| *at <= pointer).collect();
     above.sort_by(|a, b| b.1.total_cmp(&a.1));
@@ -115,6 +102,7 @@ mod tests {
             let mut fifth = 0.0;
             let _ = self.ctx.run_ui(input, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
+                    in_place::note_page_top(ui);
                     mark(ui, "above");
                     ui.add_space(above);
                     for row in 0..40 {
@@ -125,6 +113,7 @@ mod tests {
                         ui.label("a row");
                     }
                     keep(ui);
+                    in_place::keep_page_long(ui);
                 });
             });
             fifth
@@ -146,6 +135,8 @@ mod tests {
         }
         let rests = page.frame(Vec::new());
         page.above = 120.0;
+        // Seen in the first picture; scrolled from the third on.
+        page.frame(Vec::new());
         page.frame(Vec::new());
         for frame in 0..5 {
             let now = page.frame(Vec::new());
@@ -154,8 +145,22 @@ mod tests {
         // Gone again: still the same row under the pointer.
         page.above = 40.0;
         page.frame(Vec::new());
+        page.frame(Vec::new());
         let now = page.frame(Vec::new());
         assert!((now - rests).abs() < 1.0, "{rests} to {now}");
+        // What the person scrolls is left alone.
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -60.0),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        };
+        page.frame(vec![wheel]);
+        for _ in 0..30 {
+            page.frame(Vec::new());
+        }
+        let now = page.frame(Vec::new());
+        assert!((now - rests + 60.0).abs() < 2.0, "{rests} to {now}");
     }
 
     #[test]

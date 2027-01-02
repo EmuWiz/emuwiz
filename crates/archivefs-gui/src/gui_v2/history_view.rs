@@ -2460,7 +2460,6 @@ impl super::App {
                     for entry in rows.iter().take(limit) {
                         mark(ui, ("operation", &entry.transaction_id));
                         if find.as_ref() == Some(&entry.transaction_id) {
-                            super::history_still::going(ui);
                             ui.scroll_to_cursor(Some(egui::Align::TOP));
                         }
                         show_row(
