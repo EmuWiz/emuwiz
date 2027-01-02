@@ -2689,6 +2689,7 @@ impl App {
             super::frame_watch::checkpoint("Identify Games: header");
             self.identify_wizzy(ui);
             super::frame_watch::checkpoint("Identify Games: Mr Wizzy line");
+            self.identify_whole_library(ui);
             self.identify_what_is_left(ui);
             super::frame_watch::checkpoint("Identify Games: what is left");
             // Saved results that stopped counting, and the way to check

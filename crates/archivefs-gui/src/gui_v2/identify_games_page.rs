@@ -50,6 +50,8 @@ pub(super) struct State {
     /// The last titles saved, and the count they were still open in.
     pub(super) titles_saved: Option<(u64, TitlesSaved)>,
     cards: Option<(Made, Vec<Card>)>,
+    /// What is left to read, in bytes: here and on network storage.
+    sizes: Option<(Made, (u64, u64))>,
     /// For which library and count DAT Catalogues has the titles.
     titles_told: Option<Made>,
     /// The first count of each system's identified games (before the full
@@ -555,6 +557,48 @@ impl App {
         rows
     }
 
+    /// The one action for everything, before the systems one by one.
+    pub(super) fn identify_whole_library(&mut self, ui: &mut egui::Ui) {
+        let left = self.auto_identify.counts.is_some().then(|| {
+            let (local_bytes, network_bytes) = self.sizes_to_identify();
+            super::auto_identify::ToIdentify {
+                local_bytes,
+                network_bytes,
+                ..to_identify(&self.identify_cards(ui.ctx()))
+            }
+        });
+        self.auto_identify
+            .show_whole_library(ui, std::time::Instant::now(), left);
+    }
+
+    /// The recorded file sizes of the games [`to_identify`] counts: on this
+    /// computer's drives, and on network storage. Added up once per count.
+    fn sizes_to_identify(&mut self) -> (u64, u64) {
+        use archivefs_core::dat::game_check::{CheckState, GameState};
+        let made = self.identify_made();
+        if let Some((cached, sizes)) = self.identify_games.sizes
+            && cached == made
+        {
+            return sizes;
+        }
+        let mut sizes = (0_u64, 0_u64);
+        if let Some(counts) = &self.auto_identify.counts {
+            for game in &self.library.games {
+                if game.platform.eq_ignore_ascii_case("Arcade") {
+                    continue;
+                }
+                let size = game.archive.size_bytes.unwrap_or(0);
+                match (counts.states.get(&game.archive.id)).and_then(GameState::open_state) {
+                    Some(CheckState::NotCheckedYet | CheckState::CheckedBefore) => sizes.0 += size,
+                    Some(CheckState::ReadWhenAsked) => sizes.1 += size,
+                    _ => {}
+                }
+            }
+        }
+        self.identify_games.sizes = Some((made, sizes));
+        sizes
+    }
+
     /// The system cards, shown where the plain list of systems used to be.
     pub(super) fn identify_system_cards(&mut self, ui: &mut egui::Ui) {
         let cards = self.identify_cards(ui.ctx());
@@ -569,14 +613,6 @@ impl App {
         }
         // Arcade readiness is read from the saved DAT registry, the same way
         // the platform Check page decides whether it can verify arcade sets.
-        // The one action for everything comes before the systems one by one.
-        let left = self
-            .auto_identify
-            .counts
-            .is_some()
-            .then(|| to_identify(&cards));
-        self.auto_identify
-            .show_whole_library(ui, std::time::Instant::now(), left);
         let has_arcade = cards
             .iter()
             .any(|card| card.platform.eq_ignore_ascii_case("Arcade"));
@@ -817,7 +853,7 @@ impl App {
         }
         // Asked for already: nothing more to press, and the network is read.
         if self.auto_identify.whole.is_some() && !matches!(advice.opens, Some(Opens::List(_))) {
-            advice.words = "I am identifying your whole library, network storage included. You can go on using EmuWiz; what is left and how far I am stands below.".into();
+            advice.words = "I am identifying your whole library. You can go on using EmuWiz; how far I am stands below.".into();
             advice.opens = None;
         }
         let label = advice.opens.as_ref().map(|_| advice.button.as_str());
@@ -825,9 +861,6 @@ impl App {
             match advice.opens {
                 Some(Opens::List(listed)) => self.identify_games.listed = Some(listed),
                 Some(Opens::System(platform)) => self.identify_system(platform, ui.ctx()),
-                Some(Opens::WholeLibrary) => self
-                    .auto_identify
-                    .check_whole_library(std::time::Instant::now()),
                 Some(Opens::Catalogues) => {
                     self.go(super::routes::Route::Section(super::routes::Section::Dat));
                 }
@@ -887,8 +920,6 @@ fn arcade_chip(state: ArcadeSetupState) -> Option<&'static str> {
 enum Opens {
     List(Listed),
     System(String),
-    /// Everything that can be checked, network storage too.
-    WholeLibrary,
     /// The page where a list is added.
     Catalogues,
 }
@@ -1063,7 +1094,10 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
             if first == 1 { "is" } else { "are" },
             if first == 1 { "its" } else { "their" },
             if everything {
-                "One press checks the whole library".to_string()
+                format!(
+                    "\u{201c}{}\u{201d} below checks them in one go",
+                    super::auto_identify::WHOLE_LIBRARY
+                )
             } else {
                 format!("Start with {name}")
             },
@@ -1081,16 +1115,13 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
         arcade_too(&mut words);
         return Some(Advice {
             words,
+            // The one button stands below, with the amount it reads.
             button: if everything {
-                super::auto_identify::WHOLE_LIBRARY.into()
+                String::new()
             } else {
                 format!("Identify {name}")
             },
-            opens: Some(if everything {
-                Opens::WholeLibrary
-            } else {
-                Opens::System(card.platform.clone())
-            }),
+            opens: (!everything).then(|| Opens::System(card.platform.clone())),
         });
     }
     if let Some(card) = cards.iter().max_by_key(|card| card.tally.check_again)
@@ -1103,7 +1134,10 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
             lists::games(again),
             if again == 1 { "needs" } else { "need" },
             if everything {
-                "One press checks the whole library".to_string()
+                format!(
+                    "\u{201c}{}\u{201d} below checks them in one go",
+                    super::auto_identify::WHOLE_LIBRARY
+                )
             } else {
                 format!("Start with {name}")
             },
@@ -1114,16 +1148,13 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
         arcade_too(&mut words);
         return Some(Advice {
             words,
+            // The one button stands below, with the amount it reads.
             button: if everything {
-                super::auto_identify::WHOLE_LIBRARY.into()
+                String::new()
             } else {
                 format!("Check {name} again")
             },
-            opens: Some(if everything {
-                Opens::WholeLibrary
-            } else {
-                Opens::System(card.platform.clone())
-            }),
+            opens: (!everything).then(|| Opens::System(card.platform.clone())),
         });
     }
     if let Some(card) = cards.iter().max_by_key(|card| card.tally.no_catalogue)
@@ -1162,17 +1193,16 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
         ));
     }
     // Only the person can have network storage read: never a dead end.
-    let (button, opens) = match network {
-        0 => (String::new(), None),
-        _ => (
-            super::auto_identify::WHOLE_LIBRARY.into(),
-            Some(Opens::WholeLibrary),
-        ),
-    };
+    if network > 0 {
+        words.push_str(&format!(
+            " \u{201c}{}\u{201d} below reads them, and says first how much that is.",
+            super::auto_identify::WHOLE_LIBRARY
+        ));
+    }
     Some(Advice {
         words,
-        button,
-        opens,
+        button: String::new(),
+        opens: None,
     })
 }
 

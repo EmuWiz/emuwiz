@@ -74,7 +74,7 @@ fn one_press_runs_to_the_end_over_every_system_and_changes_no_setting() {
     let mut state = off();
     let now = Instant::now();
     assert!(!state.tick(now, ready()), "nothing by itself");
-    state.check_whole_library(now);
+    state.check_whole_library(now, true);
     assert!(state.take_whole_changed(), "kept for the next start");
     assert!(state.reads_remote());
     assert!(state.tick(now, ready()));
@@ -120,7 +120,7 @@ fn a_pass_from_before_the_press_does_not_end_it() {
         assert!(cancel.load(Ordering::Relaxed), "it gives way to the press");
         Ok(AutoPassReport::default())
     });
-    state.check_whole_library(now);
+    state.check_whole_library(now, true);
     go.send(()).unwrap();
     wait(&mut state, now);
     assert!(state.whole.is_some());
@@ -132,7 +132,7 @@ fn a_pass_from_before_the_press_does_not_end_it() {
 fn it_waits_for_a_game_is_paused_and_goes_on_after_a_restart() {
     let mut state = off();
     let now = Instant::now();
-    state.check_whole_library(now);
+    state.check_whole_library(now, true);
     state.note_gaming(Some("a game".into()));
     let playing = Frame {
         gaming: true,
@@ -152,7 +152,7 @@ fn it_waits_for_a_game_is_paused_and_goes_on_after_a_restart() {
 
     // The next start: nothing is pressed, and the setting is still off.
     let mut next = off();
-    next.go_on_with_whole_library(state.whole.is_some());
+    next.go_on_with_whole_library(state.whole.is_some(), true);
     next.tick(now, ready());
     assert!(next.reads_remote());
     assert!(next.tick(now + FIRST_DELAY + Duration::from_secs(1), ready()));
@@ -162,7 +162,7 @@ fn it_waits_for_a_game_is_paused_and_goes_on_after_a_restart() {
 fn stop_ends_it_and_says_what_was_checked() {
     let mut state = off();
     let now = Instant::now();
-    state.check_whole_library(now);
+    state.check_whole_library(now, true);
     run(
         &mut state,
         now,
@@ -179,21 +179,44 @@ fn stop_ends_it_and_says_what_was_checked() {
     );
 }
 
-/// The label counts what a press reads; what it leaves out has its reason.
+/// The person sees games and size before the press, network storage apart.
 #[test]
-fn the_button_counts_network_storage_in_and_names_what_it_leaves_out() {
+fn games_and_size_are_said_before_the_press_with_network_storage_apart() {
     let left = ToIdentify {
         first: 5,
         again: 3,
         network: 2,
         no_catalogue: 4,
         away: 1,
+        local_bytes: 3 << 30,
+        network_bytes: 40 << 30,
     };
-    assert_eq!(left.games(), 10);
-    assert_eq!(
-        left.words(),
-        "5 never checked, 3 checked before, to be checked again, 2 on network storage, read over \
-         the network because you ask. Left out: 4 without a suitable catalogue, 1 on storage that \
-         cannot be reached now."
+    assert_eq!((left.games(true), left.games(false)), (10, 8));
+    let local = left.local_words();
+    assert!(
+        local.contains("5 never checked, 3 checked before, to be checked again")
+            && local.contains(&size_words(3 << 30)),
+        "{local}"
     );
+    let network = left.network_words();
+    assert!(
+        network.contains("2 games on network storage") && network.contains(&size_words(40 << 30)),
+        "{network}"
+    );
+    assert_eq!(
+        left.left_out_words(),
+        "Left out: 4 without a suitable catalogue, 1 on storage that cannot be reached now."
+    );
+}
+
+/// Left out by the person, network storage is not read, also after a restart.
+#[test]
+fn network_storage_can_be_left_out() {
+    let mut state = off();
+    let now = Instant::now();
+    state.check_whole_library(now, false);
+    assert!(state.runs_by_itself() && !state.reads_remote());
+    let mut next = off();
+    next.go_on_with_whole_library(true, false);
+    assert!(next.runs_by_itself() && !next.reads_remote());
 }

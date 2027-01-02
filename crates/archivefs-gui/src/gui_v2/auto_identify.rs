@@ -205,6 +205,8 @@ pub(super) struct State {
     /// What came of the last one, in words.
     whole_result: Option<String>,
     whole_changed: bool,
+    /// The tick before the press: network storage too.
+    whole_with_network: bool,
     /// The person stopped it until EmuWiz is opened again.
     pub stopped_for_session: bool,
     /// Paused, but a check the person asked for since then changed the
@@ -385,6 +387,7 @@ impl Default for State {
             whole: None,
             whole_result: None,
             whole_changed: false,
+            whole_with_network: true,
             include_local_archives: true,
             stopped_for_session: false,
             count_once: false,

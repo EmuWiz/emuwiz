@@ -293,11 +293,11 @@ fn wizzy_says_what_needs_the_person_then_what_is_unchecked() {
 fn wizzy_offers_the_whole_library_when_more_than_one_system_waits() {
     let several = [card("PSX", 3), card("Dreamcast", 4)];
     let asked = advice(&several, Some((0, 0, 0))).unwrap();
-    assert_eq!(asked.opens, Some(Opens::WholeLibrary));
+    assert_eq!(asked.opens, None, "the one button stands below");
     assert!(
-        asked
-            .words
-            .starts_with("7 games are awaiting their first check. One press"),
+        asked.words.starts_with(
+            "7 games are awaiting their first check. \u{201c}Identify the whole library\u{201d} below"
+        ),
         "{}",
         asked.words
     );
@@ -305,9 +305,9 @@ fn wizzy_offers_the_whole_library_when_more_than_one_system_waits() {
     network.tally.on_network = 2;
     let arcade = card("Arcade", 9);
     let left = to_identify(&[network.clone(), arcade]);
-    assert_eq!((left.first, left.network, left.games()), (0, 2, 2));
+    assert_eq!((left.first, left.network, left.games(true)), (0, 2, 2));
     let only = advice(&[network], Some((0, 0, 0))).unwrap();
-    assert_eq!(only.opens, Some(Opens::WholeLibrary));
+    assert!(only.words.contains("says first how much"), "{}", only.words);
     assert!(
         only.words
             .contains("2 games are on network storage, which is read only when you ask."),

@@ -3928,6 +3928,7 @@ fn gui_v2_preferences_round_trip_is_separate_from_legacy_mode() {
             auto_identify: true,
             auto_identify_remote: false,
             identify_whole_library: false,
+            identify_whole_library_local_only: false,
             auto_identify_local_archives: true,
             list_new_games: false,
             document_roots: Vec::new(),

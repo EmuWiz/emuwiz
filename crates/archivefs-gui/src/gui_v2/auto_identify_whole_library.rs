@@ -8,6 +8,7 @@
 //! identification is on, ends by itself when nothing is left to read, and goes
 //! on after a restart ([`super::super::backend::Preferences`] keeps that it was
 //! asked for). Results that still hold are never read again.
+use super::super::cleanup_duplicates_ui::size_words;
 use super::*;
 use crate::ui::page_kit;
 
@@ -25,6 +26,8 @@ pub(in crate::gui_v2) struct WholeLibrary {
     systems: BTreeMap<String, (usize, usize)>,
     /// The pass under way belongs to it: one that began before does not.
     in_pass: bool,
+    /// Network storage is part of it: the person left it ticked.
+    pub network: bool,
 }
 
 impl WholeLibrary {
@@ -81,29 +84,50 @@ pub(in crate::gui_v2) struct ToIdentify {
     pub network: usize,
     pub no_catalogue: usize,
     pub away: usize,
+    /// The recorded file sizes of the first two, and of `network`.
+    pub local_bytes: u64,
+    pub network_bytes: u64,
 }
 
 impl ToIdentify {
-    pub fn games(&self) -> usize {
-        self.first + self.again + self.network
+    fn local(&self) -> usize {
+        self.first + self.again
     }
 
-    /// What is read, and what is left out and why.
-    fn words(&self) -> String {
+    /// The games a press reads, with or without network storage.
+    pub fn games(&self, with_network: bool) -> usize {
+        self.local() + if with_network { self.network } else { 0 }
+    }
+
+    /// What is read from this computer's own drives, and how much that is.
+    fn local_words(&self) -> String {
         let mut read = Vec::new();
         for (games, what) in [
             (self.first, "never checked"),
             (self.again, "checked before, to be checked again"),
-            (
-                self.network,
-                "on network storage, read over the network because you ask",
-            ),
         ] {
             if games > 0 {
                 read.push(format!("{} {what}", count(games)));
             }
         }
-        let mut words = format!("{}.", read.join(", "));
+        format!(
+            "On this computer's drives: {}. Their files are {} together; games whose checksum is already known need little reading.",
+            read.join(", "),
+            size_words(self.local_bytes)
+        )
+    }
+
+    /// The choice to read network storage too, with its amount.
+    fn network_words(&self) -> String {
+        format!(
+            "Also read {} on network storage: {} over the network",
+            games_words(self.network),
+            size_words(self.network_bytes)
+        )
+    }
+
+    /// What no press reads, and why. Empty when there is nothing.
+    fn left_out_words(&self) -> String {
         let mut left = Vec::new();
         for (games, why) in [
             (self.no_catalogue, "without a suitable catalogue"),
@@ -113,21 +137,24 @@ impl ToIdentify {
                 left.push(format!("{} {why}", count(games)));
             }
         }
-        if !left.is_empty() {
-            words.push_str(&format!(" Left out: {}.", left.join(", ")));
+        match left.is_empty() {
+            true => String::new(),
+            false => format!("Left out: {}.", left.join(", ")),
         }
-        words
     }
 }
 
 impl State {
     /// The person's press. A pass under way ends first: its plan leaves the
     /// games on network storage out.
-    pub(in crate::gui_v2) fn check_whole_library(&mut self, now: Instant) {
+    pub(in crate::gui_v2) fn check_whole_library(&mut self, now: Instant, network: bool) {
         if self.whole.is_some() {
             return;
         }
-        self.whole = Some(WholeLibrary::default());
+        self.whole = Some(WholeLibrary {
+            network,
+            ..Default::default()
+        });
         self.whole_result = None;
         self.whole_changed = true;
         self.stopped_for_session = false;
@@ -163,8 +190,11 @@ impl State {
     }
 
     /// It was asked for before EmuWiz was closed and had not ended.
-    pub(in crate::gui_v2) fn go_on_with_whole_library(&mut self, asked: bool) {
-        self.whole = asked.then(WholeLibrary::default);
+    pub(in crate::gui_v2) fn go_on_with_whole_library(&mut self, asked: bool, network: bool) {
+        self.whole = asked.then(|| WholeLibrary {
+            network,
+            ..Default::default()
+        });
     }
 
     /// Whether it began, ended or was stopped since this was last asked: that
@@ -181,7 +211,7 @@ impl State {
 
     /// Whether a pass over all systems reads network storage.
     pub(in crate::gui_v2) fn reads_remote(&self) -> bool {
-        self.include_remote || self.whole.is_some()
+        self.include_remote || self.whole.as_ref().is_some_and(|whole| whole.network)
     }
 
     pub(super) fn whole_pass_begins(&mut self) {
@@ -291,7 +321,7 @@ impl State {
         left: Option<ToIdentify>,
     ) {
         let words = self.whole_library_words();
-        let games = left.map_or(0, |left| left.games());
+        let games = left.map_or(0, |left| left.games(true));
         if words.is_none() && games == 0 && self.whole_result.is_none() {
             return;
         }
@@ -334,17 +364,35 @@ impl State {
             if let Some(result) = &self.whole_result {
                 ui.label(result);
             }
-            if let Some(left) = left.filter(|left| left.games() > 0) {
-                let label = format!("{WHOLE_LIBRARY} ({})", games_words(games));
+            let Some(left) = left.filter(|_| games > 0) else {
+                return;
+            };
+            // What a press reads and how much, before it is pressed.
+            if left.local() > 0 {
+                ui.label(left.local_words());
+            }
+            let asks = left.network > 0 && !self.include_remote;
+            if asks {
+                ui.checkbox(&mut self.whole_with_network, left.network_words());
+            } else if left.network > 0 {
+                ui.label(format!("{}.", left.network_words()));
+            }
+            let network = left.network > 0 && (self.whole_with_network || !asks);
+            let games = left.games(network);
+            let label = format!("{WHOLE_LIBRARY} ({})", games_words(games));
+            ui.add_enabled_ui(games > 0, |ui| {
                 if page_kit::primary_button(ui, &label)
                     .on_hover_text(
                         "Runs at low priority, one drive at a time, and waits while you play or stream. Results that still hold are not read again.",
                     )
                     .clicked()
                 {
-                    self.check_whole_library(now);
+                    self.check_whole_library(now, network);
                 }
-                ui.weak(left.words());
+            });
+            let out = left.left_out_words();
+            if !out.is_empty() {
+                ui.weak(out);
             }
         });
         ui.add_space(8.0);

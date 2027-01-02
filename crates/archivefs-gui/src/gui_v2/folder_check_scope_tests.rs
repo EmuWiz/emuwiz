@@ -106,6 +106,28 @@ fn background_reading_of_remote_storage_is_off_until_chosen_and_is_remembered() 
     assert!(remote_offer_text(12, false).contains("only read when you ask"));
 }
 
+/// A check of the whole library is in the settings only while it runs. A
+/// version that does not know a setting opens the file all the same and keeps
+/// the settings it knows: this type refuses no unknown one.
+#[test]
+fn a_whole_library_check_is_kept_only_while_it_runs_and_unknown_settings_are_no_error() {
+    use super::backend::Preferences;
+    let none = serde_json::to_string(&Preferences::default()).unwrap();
+    assert!(!none.contains("identify_whole_library"), "{none}");
+    let running = Preferences {
+        identify_whole_library: true,
+        identify_whole_library_local_only: true,
+        welcome_dismissed: true,
+        ..Default::default()
+    };
+    let saved = serde_json::to_string(&running).unwrap();
+    let round: Preferences = serde_json::from_str(&saved).unwrap();
+    assert!(round.identify_whole_library && round.identify_whole_library_local_only);
+    let unknown = saved.replace("identify_whole_library", "a_later_setting");
+    let older: Preferences = serde_json::from_str(&unknown).unwrap();
+    assert!(older.welcome_dismissed && !older.identify_whole_library);
+}
+
 /// Games in local archive collections are read in the background unless the
 /// person switched that off; the choice is kept across restarts, only a
 /// change from the default is written, and switching it drops plans made
