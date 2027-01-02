@@ -6522,7 +6522,7 @@ pub(crate) fn show_launch_readiness_panel(
 }
 
 /// The turbo R is never offered an MSX2: its games need the real machine.
-const MSX_TURBO_R_CANNOT_PLAY: &str = "EmuWiz cannot start MSX turbo R games yet. openMSX and RetroArch's blueMSX know this computer, but only with its own system files (ROMs), which EmuWiz cannot supply. The game stays in your library, checked against your lists.";
+const MSX_TURBO_R_CANNOT_PLAY: &str = "MSX turbo R games need RetroArch's real blueMSX core, and EmuWiz found none. Some packages ship another emulator, fMSX, under blueMSX's name; it does not have this computer. The core also needs the turbo R's own system files in RetroArch's system folder (Machines), which EmuWiz cannot supply.";
 
 // This is the UI boundary for the complete launch plan and its per-adapter
 // state; keeping these inputs explicit makes ownership and dispatch visible.

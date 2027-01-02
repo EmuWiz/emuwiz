@@ -96,7 +96,7 @@ impl Settings {
             .map_or(default, |v| matches!(v.as_str(), "true" | "1"))
     }
 
-    fn path_of(&self, key: &str) -> Option<PathBuf> {
+    pub(super) fn path_of(&self, key: &str) -> Option<PathBuf> {
         let raw = self
             .value(key)
             .filter(|raw| !raw.is_empty() && raw != "default")?;

@@ -26,6 +26,8 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::launch::msx_turbo_r;
+
 use super::{
     BoundedListResult, BoundedReadResult, EncodedPath, FsProbe, ReadOnlyHostFilesystem,
     os_str_bytes,
@@ -2063,6 +2065,13 @@ fn discover_cores(
                 requirement.presence =
                     probe_firmware_presence(filesystem, profile, system_dir, requirement);
             }
+            if stem == msx_turbo_r::CORE_STEM
+                && let BoundedReadResult::Ok(library) =
+                    filesystem.read_bounded(&full_path, msx_turbo_r::MAX_CORE_BYTES)
+                && msx_turbo_r::is_bluemsx(&library)
+            {
+                add_turbo_r_files(filesystem, profile, system_dir, firmware);
+            }
         }
         let core = CoreFinding {
             file_name: EncodedPath::from_os_string(&entry.file_name),
@@ -2075,6 +2084,28 @@ fn discover_cores(
 
     cores.sort_by(|(left, _), (right, _)| left.cmp(right));
     cores.into_iter().map(|(_, core)| core).collect()
+}
+
+/// blueMSX's `.info` names neither the MSX turbo R nor the files that machine
+/// needs. They are added as optional: the core's other systems start without.
+fn add_turbo_r_files(
+    filesystem: &dyn ReadOnlyHostFilesystem,
+    profile: ProfileRef,
+    system_dir: Option<&PathBuf>,
+    firmware: &mut Vec<FirmwareRequirement>,
+) {
+    let first = firmware.iter().map(|entry| entry.index + 1).max();
+    for (index, file) in (first.unwrap_or(0)..).zip(msx_turbo_r::SYSTEM_FILES) {
+        let mut entry = FirmwareRequirement {
+            index,
+            path: Some((*file).to_string()),
+            description: Some("MSX turbo R system file".to_string()),
+            optional: true,
+            presence: FirmwarePresence::Unknown,
+        };
+        entry.presence = probe_firmware_presence(filesystem, profile, system_dir, &entry);
+        firmware.push(entry);
+    }
 }
 
 /// A declared firmware path is only honoured when it is a plain relative
@@ -4842,6 +4873,55 @@ mod tests {
         assert_eq!(real.0, LaunchReadiness::ReadyWithWarnings);
         assert!(real.1.is_empty());
         assert_eq!(real.2, vec![LaunchWarningKind::FirmwarePresentUnverified]);
+    }
+
+    /// blueMSX plays the turbo R with that computer's files; the fMSX some
+    /// packages ship under its name does not. Its other systems never wait for
+    /// those files.
+    #[test]
+    fn only_the_real_bluemsx_is_a_core_for_the_turbo_r_and_its_missing_files_are_named() {
+        use crate::launch::planning::retroarch_core_installed_for;
+        let discover = |name: &str, core: &str| {
+            let fixture = Fixture::new(name);
+            fixture.write(
+                ".config/retroarch/retroarch.cfg",
+                &format!(
+                    "libretro_directory = \"{}\"\nlibretro_info_path = \"{}\"\nsystem_directory = \"{}\"\n",
+                    fixture.path("cores").display(),
+                    fixture.path("info").display(),
+                    fixture.path("system").display()
+                ),
+            );
+            fixture.write("cores/bluemsx_libretro.so", core);
+            fixture.write(
+                "info/bluemsx_libretro.info",
+                "corename = \"blueMSX\"\ndatabase = \"Microsoft - MSX|Microsoft - MSX2\"\n",
+            );
+            fixture.write("system/Machines/Shared Roms/MSXTR.ROM", "stand-in");
+            discover_retroarch_environment(&HostReadOnlyFilesystem, &fixture.env()).unwrap()
+        };
+        let fake = discover("turbo-r-fmsx", "fMSX fmsx_mode");
+        assert!(!retroarch_core_installed_for("MSX turboR", &fake));
+        assert!(retroarch_core_installed_for("MSX2", &fake));
+
+        let real = discover("turbo-r-bluemsx", "..bluemsx_msxtype..");
+        assert!(retroarch_core_installed_for("MSX turboR", &real));
+        let info = &real.profiles[0].cores[0].info;
+        assert_eq!(
+            crate::launch::readiness::retroarch_core_firmware_readiness(info),
+            crate::launch::readiness::FirmwareReadiness::NotRequired,
+            "an MSX2 game does not need the turbo R's files"
+        );
+        let CoreInfoFinding::Found { firmware, .. } = info else {
+            panic!("{info:?}");
+        };
+        let missing: Vec<&str> = firmware
+            .iter()
+            .filter(|entry| entry.presence == FirmwarePresence::Missing)
+            .filter_map(|entry| entry.path.as_deref())
+            .collect();
+        assert_eq!(missing.len(), msx_turbo_r::SYSTEM_FILES.len() - 1);
+        assert!(!missing.contains(&"Machines/Shared Roms/MSXTR.ROM"));
     }
 
     #[test]

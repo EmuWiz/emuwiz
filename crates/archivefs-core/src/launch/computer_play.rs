@@ -226,7 +226,9 @@ impl Play {
 
 /// Whether EmuWiz can set this for the game `content`.
 pub fn applies(platform_id: &str, content: &Path) -> bool {
-    super::game_working_copy::is_loose_disk(platform_id, content)
+    // The turbo R's core is not one EmuWiz sets the keys or joystick of.
+    platform_id != super::msx_turbo_r::PLATFORM
+        && super::game_working_copy::is_loose_disk(platform_id, content)
 }
 
 pub fn has_80_columns(platform_id: &str) -> bool {

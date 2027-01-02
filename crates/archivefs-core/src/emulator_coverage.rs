@@ -100,10 +100,9 @@ pub const SYSTEM_PREFERENCES: &[SystemPreference] = &[
     row("MSX2", &["openMSX"], &["bluemsx", "fmsx"]),
     row("ZX Spectrum", &["Fuse"], &["fuse", "vaporspec"]),
     row("Apple II", &[], &["applewin"]),
-    // openMSX and blueMSX know the turbo R, but only with that computer's own
-    // system files; EmuWiz has no way to start it yet, and never offers the
-    // MSX2 one for it.
-    row("MSX turboR", &[], &[]),
+    // blueMSX itself, never the fMSX some packages ship under its name, and
+    // only with that computer's own system files.
+    row("MSX turboR", &[], &[crate::launch::msx_turbo_r::CORE_SHOWN]),
     // Its games need a laserdisc emulator EmuWiz cannot start yet.
     row("Daphne", &[], &[]),
     row("NEC PC-8801", &[], &["quasi88"]),

@@ -92,6 +92,13 @@ pub const LAUNCH_COMPATIBILITY: &[LaunchCompatibility] = &[
         retroarch_core_hints: &[],
         confidence: MappingConfidence::Exact,
     },
+    // Only the real blueMSX core has this computer (`launch::msx_turbo_r`).
+    LaunchCompatibility {
+        platform_id: "MSX turboR",
+        standalone_adapters: &[],
+        retroarch_core_hints: &["bluemsx"],
+        confidence: MappingConfidence::Exact,
+    },
     LaunchCompatibility {
         platform_id: "Commodore 64",
         standalone_adapters: &["vice"],

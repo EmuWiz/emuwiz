@@ -554,6 +554,19 @@ fn matching_retroarch_cores(
             continue;
         }
         for core in &profile.cores {
+            if platform_id == crate::launch::msx_turbo_r::PLATFORM {
+                if let Some(info) = turbo_r_core_info(core) {
+                    matches.push(RetroArchCoreMatch {
+                        profile: ProfileRef {
+                            profile_kind: profile.profile_kind,
+                            scope: profile.scope,
+                        },
+                        core_stem: core.core_stem.clone(),
+                        info,
+                    });
+                }
+                continue;
+            }
             if retroarch_platform_matches(&core.info, platform_id) {
                 matches.push(RetroArchCoreMatch {
                     profile: ProfileRef {
@@ -567,6 +580,28 @@ fn matching_retroarch_cores(
         }
     }
     matches
+}
+
+/// The core's information as an MSX turbo R game needs it: that computer's own
+/// system files, which discovery lists as optional for the core's other
+/// systems, are required. `None` when the core does not have the computer: no
+/// core's `.info` names it, so it is discovery's finding in the core itself.
+fn turbo_r_core_info(
+    core: &crate::emulator_environment::retroarch::CoreFinding,
+) -> Option<CoreInfoFinding> {
+    use crate::launch::msx_turbo_r::SYSTEM_FILES;
+    let mut info = core.info.clone();
+    let CoreInfoFinding::Found { firmware, .. } = &mut info else {
+        return None;
+    };
+    let mut found = false;
+    for entry in firmware.iter_mut() {
+        if (entry.path.as_deref()).is_some_and(|path| SYSTEM_FILES.contains(&path)) {
+            entry.optional = false;
+            found = true;
+        }
+    }
+    found.then_some(info)
 }
 
 /// Whether a RetroArch core's CHD support is something this planner cannot
