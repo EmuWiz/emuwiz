@@ -142,15 +142,22 @@ pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left>
         // EmuWiz was closed in the middle: History lists the change, with its
         // Undo, if it reached the library.
         give_way()?;
-        let put_back = archivefs_core::Database::open_existing(around.database)
+        let settled = archivefs_core::Database::open_existing(around.database)
             .map_err(failed)?
             .settle_title_changes(around.receipts);
-        if put_back > 0 {
+        if settled != Default::default() {
             // `library` still shows the other titles: it is read again first.
-            return Ok(Done {
-                put_back,
+            let mut done = Done {
+                put_back: settled.put_back,
                 ..Done::default()
-            });
+            };
+            for (system, count) in settled.set {
+                *done
+                    .set
+                    .entry(system.unwrap_or("other".into()))
+                    .or_default() += count;
+            }
+            return Ok(done);
         }
         facts = TitleFacts::read(around.receipts);
     }
