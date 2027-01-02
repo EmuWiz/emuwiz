@@ -41,8 +41,9 @@ static INDEXES: Mutex<Vec<Listed>> = Mutex::new(Vec::new());
 /// The archives a file is being read from now ([`Member::wait_for_turn`]),
 /// with that file and how many hold it.
 static READING: Mutex<BTreeMap<PathBuf, (PathBuf, usize)>> = Mutex::new(BTreeMap::new());
-/// The archive a page could not read from just now ([`turn_now`]).
-static ASKED: Mutex<Option<(PathBuf, Instant)>> = Mutex::new(None);
+/// The archives a page, or a short read, could not read from just now, and
+/// when that was. Each by itself: who waits for one never ends another wait.
+static ASKED: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
 /// How long a check of many games lets a page that asked go first.
 const PAGE_FIRST: Duration = Duration::from_millis(1500);
 
@@ -291,8 +292,8 @@ fn page_waits_for(archive: &Path) -> bool {
     ASKED
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .as_ref()
-        .is_some_and(|(asked, at)| asked == archive && at.elapsed() < PAGE_FIRST)
+        .get(archive)
+        .is_some_and(|at| at.elapsed() < PAGE_FIRST)
 }
 
 /// Waits for the turn to read `file` of `archive`, after any page that asked.
@@ -428,12 +429,12 @@ fn short_read_within(path: &Path, limit: Duration) -> Result<Option<Turn>, NotNo
         {
             let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(turn) = take(&member.archive, &member.file) {
-                asked.take_if(|(waited_for, _)| *waited_for == member.archive);
+                asked.remove(&member.archive);
                 drop(asked);
                 gave_up().take_if(|(archive, _)| *archive == member.archive);
                 return Ok(Some(turn));
             }
-            *asked = Some((member.archive.clone(), Instant::now()));
+            asked.insert(member.archive.clone(), Instant::now());
         }
         if Instant::now() >= until || NO_MORE_WAITING.load(Ordering::Relaxed) != told {
             if !waited {
@@ -515,11 +516,11 @@ pub(crate) fn turn_now(path: &Path) -> Now {
     let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
     match take(archive, path) {
         Some(turn) => {
-            asked.take_if(|(waited_for, _)| waited_for == archive);
+            asked.remove(archive);
             Now::Yes(Some(turn))
         }
         None => {
-            *asked = Some((archive.clone(), Instant::now()));
+            asked.insert(archive.clone(), Instant::now());
             Now::Busy
         }
     }
@@ -819,7 +820,7 @@ mod tests {
         let member = |name: &str| member_at(&point.join(name), None).expect("in the mount");
         let play = || hash_file_to_play(&point.join("B.iso"), &TrustedRoots::none());
 
-        let read = member("A.iso").wait_for_turn(None).unwrap();
+        let _read = member("A.iso").wait_for_turn(None).unwrap();
         let started = Instant::now();
         assert!(play().is_ok(), "read without its turn");
         assert!(started.elapsed() < Duration::from_secs(20));
