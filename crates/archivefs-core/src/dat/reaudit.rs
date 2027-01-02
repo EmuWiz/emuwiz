@@ -3272,6 +3272,75 @@ fn own_lists_first(seen: &[Seen], pool: &[PoolCatalogue]) -> Vec<Seen> {
 /// and among the saved rows. Alone, a list decides as it always did. One
 /// helper for the one place the answers are judged.
 fn settle(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
+    let Some(official) = without_unofficial_doubts(seen, ranks) else {
+        return settle_official_first(seen, names, ranks);
+    };
+    // Set aside or not, every match must be about the same read.
+    let mut proofs = seen.iter().filter_map(|answer| match answer {
+        Seen::Verified(identity) => Some(identity),
+        _ => None,
+    });
+    if let Some(first) = proofs.next()
+        && proofs.any(|other| !same_read(other, first))
+    {
+        return Settled::Unsettled("The file changed while it was being checked".into());
+    }
+    settle_official_first(&official, names, ranks)
+}
+
+/// The answers with those of unofficial lists set aside, when an official list
+/// verified the file by a full checksum (owner, 2027-01-02: "official matches
+/// protected"): an aftermarket or homebrew list that has the game twice, only
+/// in part, by CRC alone or under another name does not make an official match
+/// doubtful. One that verified it under the same name stays. What an
+/// unofficial list calls the file is still kept beside the match
+/// ([`listed_elsewhere`]). `None` when there is nothing to set aside.
+fn without_unofficial_doubts(seen: &[Seen], ranks: &[u8]) -> Option<Vec<Seen>> {
+    let unofficial = |index: usize| {
+        ranks
+            .get(index)
+            .is_some_and(|rank| super::release_names::ranks_as_unofficial(*rank))
+    };
+    let name = |answer: &Seen| match answer {
+        Seen::Verified(identity) => identity.canonical.canonical_dat_name.clone(),
+        _ => None,
+    };
+    let official: Vec<Option<String>> = seen
+        .iter()
+        .enumerate()
+        .filter(|(index, answer)| {
+            !unofficial(*index)
+                && ranks.get(*index) != Some(&u8::MAX)
+                && matches!(answer, Seen::Verified(identity) if matches!(
+                    &identity.verification_state,
+                    DatVerificationState::VerifiedSingleMatch { algorithm }
+                        if exact_by_full_hash(algorithm)
+                            || super::header_match::FULL_HASHES_AFTER_HEADER_REMOVAL
+                                .contains(&algorithm.as_str())
+                ))
+        })
+        .map(|(_, answer)| name(answer))
+        .collect();
+    if official.is_empty() || !(0..seen.len()).any(unofficial) {
+        return None;
+    }
+    Some(
+        seen.iter()
+            .enumerate()
+            .map(|(index, answer)| {
+                let agrees = name(answer).is_some_and(|own| official.contains(&Some(own)));
+                if unofficial(index) && !agrees {
+                    Seen::NoEntry
+                } else {
+                    answer.clone()
+                }
+            })
+            .collect(),
+    )
+}
+
+/// [`settle`], once the doubts of unofficial lists are set aside.
+fn settle_official_first(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
     let is_list = |index: usize| ranks.get(index) == Some(&u8::MAX);
     if !(0..seen.len()).any(is_list) {
         return settle_among(seen, names, ranks);

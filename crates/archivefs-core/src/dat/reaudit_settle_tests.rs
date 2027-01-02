@@ -498,6 +498,8 @@ fn published_list_names_are_told_apart_as_official_or_not() {
         "Commodore Amiga - Games - [Unofficial IPF]",
         "Unofficial - Sony - PlayStation 4 (PSN)",
         "Synthetic System - Translations",
+        "Non-Redump - Sega - Dreamcast",
+        "Unofficial - Nintendo - Wii (Digital) (Deprecated) (WAD)",
     ] {
         assert!(lists_unofficial_releases(unofficial), "{unofficial}");
     }
@@ -509,7 +511,52 @@ fn published_list_names_are_told_apart_as_official_or_not() {
         "Atari - Atari 7800 (A78)",
         "NEC - PC Engine - TurboGrafx-16",
         "Commodore - Amiga CD - Datfile (607)",
+        "Sega - Dreamcast",
+        "Nintendo - GameCube - NKit RVZ [zstd-19-128k]",
     ] {
         assert!(!lists_unofficial_releases(official), "{official}");
     }
+}
+
+/// An official match by full checksum stands, whatever an unofficial list is
+/// unsure of: the same bytes twice, a part of the game, a CRC under another
+/// name, or another name for a file matched without its header.
+#[test]
+fn an_unofficial_list_never_makes_an_official_match_doubtful() {
+    let official = naming_rank(DatEcosystem::NoIntro, "Synthetic System (Headered)");
+    let low = naming_rank(DatEcosystem::NoIntro, "Synthetic System (Aftermarket)");
+    let names = ["official".to_string(), "aftermarket".to_string()];
+    let good = || verified(DatEcosystem::NoIntro, "Real Game (Europe)");
+    let other = || verified(DatEcosystem::NoIntro, "Other Game (World) (Aftermarket)");
+    let crc = || Seen::Probable(Some("Other Game (World) (Aftermarket)".into()));
+    for doubt in [Seen::Ambiguous, Seen::NotWhole, crc(), other()] {
+        match settle(&[good(), doubt.clone()], &names, &[official, low]) {
+            Settled::Match(indexes) => assert_eq!(indexes, vec![0]),
+            settled => panic!("{}", describe(&settled)),
+        }
+        // Between two official lists nothing changes, and an unofficial list
+        // on its own is as unsure as any other.
+        if !matches!(doubt, Seen::Verified(_)) {
+            let both = settle(&[good(), doubt.clone()], &names, &[official, official]);
+            assert!(!matches!(both, Settled::Match(_)), "{}", describe(&both));
+            let alone = settle(&[doubt], &names[1..], &[low]);
+            assert!(!matches!(alone, Settled::Match(_)), "{}", describe(&alone));
+        }
+    }
+    // Without its header: names that differ in region blocked each other.
+    let header = super::super::header_match::FULL_HASHES_AFTER_HEADER_REMOVAL[0];
+    let (real, _) = with_algorithm((good(), DatEcosystem::NoIntro), header);
+    let (after, _) = with_algorithm((other(), DatEcosystem::NoIntro), header);
+    match settle(&[real, after], &names, &[official, low]) {
+        Settled::Match(indexes) => assert_eq!(indexes, vec![0]),
+        settled => panic!("{}", describe(&settled)),
+    }
+    // An official CRC match is no proof: it sets nothing aside.
+    let guess = Seen::Probable(Some("Real Game (Europe)".into()));
+    let unsure = settle(&[guess, Seen::Ambiguous], &names, &[official, low]);
+    assert!(
+        !matches!(unsure, Settled::Match(_)),
+        "{}",
+        describe(&unsure)
+    );
 }

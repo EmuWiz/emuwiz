@@ -83,11 +83,22 @@ pub fn naming_rank(ecosystem: super::model::DatEcosystem, list: &str) -> u8 {
         return u8::MAX;
     }
     let base = u8::from(!matches!(ecosystem, E::NoIntro | E::Redump));
-    base + 2 * u8::from(list.contains('(')) + 4 * u8::from(lists_unofficial_releases(list))
+    base + 2 * u8::from(list.contains('(')) + UNOFFICIAL * u8::from(lists_unofficial_releases(list))
+}
+
+/// What [`naming_rank`] adds for a list of unofficial releases; more than any
+/// official list can have.
+const UNOFFICIAL: u8 = 4;
+
+/// Whether `rank`, from [`naming_rank`], is that of a list of unofficial
+/// releases. A MAME software list is none.
+pub fn ranks_as_unofficial(rank: u8) -> bool {
+    (UNOFFICIAL..u8::MAX).contains(&rank)
 }
 
 /// Whether a list, by its own name, holds aftermarket, homebrew, translated or
-/// otherwise unofficial releases.
+/// otherwise unofficial releases, or discs collected outside Redump
+/// ("Non-Redump"; No-Intro publishes those, so nothing else tells them apart).
 pub fn lists_unofficial_releases(list: &str) -> bool {
     let list = list.to_ascii_lowercase();
     [
@@ -97,6 +108,7 @@ pub fn lists_unofficial_releases(list: &str) -> bool {
         "unofficial",
         "unlicensed",
         "hacks",
+        "non-redump",
     ]
     .iter()
     .any(|word| list.contains(word))
