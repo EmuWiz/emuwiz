@@ -45,6 +45,26 @@ pub(crate) struct NestedBoundaryRecord {
     /// instance from the next; it is never part of the stable identity.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) mount_id: Option<u64>,
+    /// The last complete look at everything in the mount. While nothing it
+    /// depends on changed, the mount is not walked again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) looked: Option<FullLook>,
+}
+
+/// What a complete look at a mount rested on, and what it gave that is not in
+/// the library's rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct FullLook {
+    /// See [`crate::dat::archive_mounts::Behind`].
+    pub(crate) sign: String,
+    pub(crate) instance: String,
+    /// The scanner's versions and this source's settings.
+    pub(crate) how: String,
+    /// The library's present rows in the mount, and what they say.
+    pub(crate) games: u64,
+    pub(crate) rows: String,
+    /// What the scan's collection view counted there.
+    pub(crate) view: crate::ingestion::AreaView,
 }
 
 impl NestedBoundaryRecord {
@@ -191,6 +211,10 @@ pub(crate) fn stable_identity(
 /// `device` at `mount_point`. Stacked copies of one mount (a parent mounted
 /// twice) appear more than once; they must all agree.
 fn mount_table_entry(device: u64, mount_point: &Path) -> Result<(String, String), &'static str> {
+    #[cfg(test)]
+    if let Some((table, _)) = super::test_mounts::table() {
+        return mount_table_entry_in(&table, device, mount_point);
+    }
     let table = std::fs::read_to_string("/proc/self/mountinfo")
         .map_err(|_| "the kernel mount table could not be read")?;
     mount_table_entry_in(&table, device, mount_point)
@@ -313,6 +337,7 @@ mod tests {
             binding: binding.clone(),
             stable: None,
             mount_id: None,
+            looked: None,
         })
         .unwrap();
         assert_eq!(

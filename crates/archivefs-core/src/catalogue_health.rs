@@ -22,7 +22,9 @@ pub(crate) use nested_area::unescape_mount_field;
 pub(crate) fn directory_is_fuse(path: &std::path::Path) -> bool {
     path_probe::directory_filesystem_type(path).is_ok_and(is_supported_area_filesystem)
 }
-pub(crate) use nested_area::{LiveArea, NestedBoundaryRecord, open_area, stable_identity};
+pub(crate) use nested_area::{
+    FullLook, LiveArea, NestedBoundaryRecord, open_area, stable_identity,
+};
 pub(crate) use path_probe::{
     BoundRoot, LINKED_ROOT_BUDGET, NestedState, directory_filesystem_type, directory_mount,
     filesystem, mount_ids_are_unique,

@@ -7201,6 +7201,9 @@ pub struct ArchiveScanner<'a> {
     /// Nested mounts whose cached observations may be reused (see
     /// [`ArchiveScanner::with_trusted_nested_areas`]).
     trusted_nested_areas: Vec<PathBuf>,
+    /// Nested mounts that are not walked at all (see
+    /// [`ArchiveScanner::with_unchanged_areas`]).
+    unchanged_areas: Vec<PathBuf>,
     /// The disc sheets and ISOs already in the library, and whether each is
     /// present (see
     /// [`ArchiveScanner::with_listed_discs`]).
@@ -7545,6 +7548,9 @@ pub struct DiscoveredNestedArea {
     pub inode: u64,
     /// A FUSE archive mount that was walked. Anything else was not entered.
     pub supported: bool,
+    /// Nothing behind it changed since the last complete look, so it was not
+    /// entered; its games are kept as they are.
+    pub unchanged: bool,
     pub archives: usize,
     pub scan_errors: Vec<ScanError>,
     pub scan_errors_total: usize,
@@ -7644,6 +7650,7 @@ impl<'a> ArchiveScanner<'a> {
         Self {
             config,
             trusted_nested_areas: Vec::new(),
+            unchanged_areas: Vec::new(),
             listed_discs: HashMap::new(),
             links: std::sync::Mutex::new(scan_links::LinkResolver::live(None)),
             follow_folder_links: scan_links::ScanLinkSettings::load().follow_folder_links,
@@ -7694,6 +7701,13 @@ impl<'a> ArchiveScanner<'a> {
     /// a file that is one disc with them never becomes a second game.
     pub(crate) fn with_listed_discs(mut self, listed: HashMap<PathBuf, bool>) -> Self {
         self.listed_discs = listed;
+        self
+    }
+
+    /// Nested mounts that show exactly what they showed at the last complete
+    /// look, by the archives behind them: met, reported, and not entered.
+    pub(crate) fn with_unchanged_areas(mut self, areas: Vec<PathBuf>) -> Self {
+        self.unchanged_areas = areas;
         self
     }
 
@@ -8093,6 +8107,7 @@ impl<'a> ArchiveScanner<'a> {
                 // left unwalked and reported, never resolved across.
                 let supported = catalogue_health::directory_filesystem_type(&directory)
                     .is_ok_and(catalogue_health::is_supported_area_filesystem);
+                let unchanged = supported && self.unchanged_areas.contains(&directory);
                 discovery.nested_areas.push(DiscoveredNestedArea {
                     path: directory.clone(),
                     parent_area: area,
@@ -8100,11 +8115,12 @@ impl<'a> ArchiveScanner<'a> {
                     device: directory_mount.device,
                     inode: directory_mount.inode,
                     supported,
+                    unchanged,
                     archives: 0,
                     scan_errors: Vec::new(),
                     scan_errors_total: 0,
                 });
-                if !supported {
+                if !supported || unchanged {
                     continue;
                 }
                 area = Some(discovery.nested_areas.len() - 1);

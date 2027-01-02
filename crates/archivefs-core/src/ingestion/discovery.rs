@@ -201,7 +201,8 @@ impl From<&ArchiveIdentity> for IdentitySummary {
 /// container/content category, independent of identity confidence - see
 /// the module docs on why an item can be counted here and still appear
 /// with a [`SkipReason`].
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct DiscoveryStats {
     pub archives: usize,
     pub loose_roms: usize,
@@ -275,7 +276,36 @@ impl DiscoveryStats {
 /// than requiring a caller to filter/count [`SourceDiscoveryReport::items`]
 /// itself (which is only ever a bounded sample once aggregated across a
 /// multi-folder run - see `database::ScanPersistSummary`).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// What a scan's collection view counted beneath one mount, kept for the scans
+/// that do not walk it again because nothing in it changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(crate) struct AreaView {
+    pub(crate) items: usize,
+    pub(crate) stats: DiscoveryStats,
+    pub(crate) skip_reasons: SkipReasonCounts,
+    pub(crate) platforms: std::collections::BTreeMap<String, usize>,
+}
+
+impl AreaView {
+    pub(crate) fn of(items: &[GameDiscovery], area: &Path) -> Self {
+        let mut view = Self::default();
+        for item in items.iter().filter(|item| item.path.starts_with(area)) {
+            view.items += 1;
+            view.stats.record(item);
+            if let Some(reason) = &item.skip_reason {
+                view.skip_reasons.record(reason);
+            }
+            if let Some(platform) = &item.platform_hint {
+                *view.platforms.entry(platform.clone()).or_default() += 1;
+            }
+        }
+        view
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct SkipReasonCounts {
     pub unsupported_extension: usize,
     pub no_identity_match: usize,
@@ -439,13 +469,14 @@ pub fn discover_source_with_fingerprints(
     root: &Path,
     fingerprints: &[(i64, crate::ScanFingerprint)],
 ) -> Result<SourceDiscoveryReport, DiscoveryError> {
-    discover_with_annotations(root, fingerprints, &mut |_| String::new())
+    discover_with_annotations(root, fingerprints, &mut |_| String::new(), &[])
 }
 
 pub(crate) fn discover_with_annotations(
     root: &Path,
     fingerprints: &[(i64, crate::ScanFingerprint)],
     annotate: &mut dyn FnMut(&[SlaveArtifact]) -> String,
+    not_walked: &[PathBuf],
 ) -> Result<SourceDiscoveryReport, DiscoveryError> {
     let cache: HashMap<&Path, &crate::ScanFingerprint> = fingerprints
         .iter()
@@ -464,7 +495,7 @@ pub(crate) fn discover_with_annotations(
         .iter()
         .map(|(path, fingerprint)| (path.as_path(), *fingerprint))
         .collect();
-    discover_source_inner(root, annotate, &cache)
+    discover_source_inner(root, annotate, &cache, not_walked)
 }
 
 /// [`discover_source`] with an optional generic DAT context for reconciling
@@ -482,13 +513,17 @@ pub fn discover_source_with_whdload_dat(
         root,
         &mut |slaves| super::whdload_dat::explain(slaves, &contexts),
         &HashMap::new(),
+        &[],
     )
 }
 
+/// `not_walked` are folders left out: mounts proven to show what they showed
+/// at the last complete look.
 fn discover_source_inner(
     root: &Path,
     annotate: &mut dyn FnMut(&[SlaveArtifact]) -> String,
     cache: &HashMap<&Path, &crate::ScanFingerprint>,
+    not_walked: &[PathBuf],
 ) -> Result<SourceDiscoveryReport, DiscoveryError> {
     if !root.is_dir() {
         return Err(DiscoveryError::NotADirectory);
@@ -503,14 +538,14 @@ fn discover_source_inner(
     let mut archive_evidence = Vec::new();
     let mut reuse = DiscoveryReuseStats::default();
 
-    walk_source(root, |path| {
+    walk_source_except(root, not_walked, |path| {
         if extension_lowercase(path).as_deref() == Some("cue") {
             items.push(discover_cue(path, &mut consumed));
         }
         Ok(())
     })?;
 
-    walk_source(root, |path| {
+    walk_source_except(root, not_walked, |path| {
         if !consumed.contains(path) && extension_lowercase(path).as_deref() != Some("cue") {
             let item = discover_file(
                 path,
@@ -584,8 +619,9 @@ fn discovery_detail_fingerprint(items: &[GameDiscovery]) -> String {
 /// extracted game folder). A walk error fails the whole discovery; callers
 /// never receive partial results as a successful report. Read-only: only
 /// ever `read_dir`/`symlink_metadata`.
-fn walk_source(
+fn walk_source_except(
     root: &Path,
+    not_walked: &[PathBuf],
     mut visit: impl FnMut(&Path) -> Result<(), DiscoveryError>,
 ) -> Result<(), DiscoveryError> {
     if crate::dat::rename_apply::is_private_recovery_root(root) {
@@ -608,7 +644,8 @@ fn walk_source(
             let entry =
                 entry.map_err(|error| DiscoveryError::Io(format!("{}: {error}", dir.display())))?;
             let path = entry.path();
-            if crate::dat::rename_apply::is_private_recovery_path(&path)
+            if not_walked.contains(&path)
+                || crate::dat::rename_apply::is_private_recovery_path(&path)
                 || crate::patch_output_recovery::tree::is_kept_copy(&path)
             {
                 continue;
@@ -636,6 +673,14 @@ fn walk_source(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+fn walk_source(
+    root: &Path,
+    visit: impl FnMut(&Path) -> Result<(), DiscoveryError>,
+) -> Result<(), DiscoveryError> {
+    walk_source_except(root, &[], visit)
 }
 
 fn discover_cue(cue_path: &Path, consumed: &mut BTreeSet<PathBuf>) -> GameDiscovery {

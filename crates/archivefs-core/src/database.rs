@@ -12686,6 +12686,29 @@ impl Database {
         Ok(())
     }
 
+    /// The details of everything beneath `area`, a mount this scan does not
+    /// walk, taken over from the latest scan that has them.
+    fn keep_discovery_details_beneath(&mut self, scan_run_id: i64, area: &Path) -> Result<usize> {
+        let mut beneath = area.as_os_str().as_bytes().to_vec();
+        beneath.push(b'/');
+        self.connection
+            .execute(
+                "INSERT INTO discovery_details \
+                 (scan_run_id, path, container, content, platform_hint, validation_state, \
+                  skip_reason, skip_reason_detail, explanation, identity_display_name, \
+                  identity_platform) \
+                 SELECT ?1, path, container, content, platform_hint, validation_state, \
+                  skip_reason, skip_reason_detail, explanation, identity_display_name, \
+                  identity_platform FROM discovery_details \
+                 WHERE substr(path, 1, length(?2)) = ?2 AND scan_run_id = \
+                  (SELECT max(scan_run_id) FROM discovery_details \
+                   WHERE substr(path, 1, length(?2)) = ?2 AND scan_run_id <> ?1) \
+                 ORDER BY id",
+                params![scan_run_id, beneath],
+            )
+            .map_err(|error| db_error("failed to keep discovery details", error))
+    }
+
     /// Reuse the most recent completed detail projection when semantic
     /// discovery evidence is unchanged. The older payload is retained.
     fn reuse_discovery_details(
@@ -13039,6 +13062,8 @@ fn scan_and_persist_folders_transaction(
     // Files looked at in the folders read so far, for the progress line.
     let mut files_looked_at = 0_u64;
     let mut stopped = false;
+    // Which archives are behind each mount, and whether it answers.
+    let archive_mounts = crate::dat::archive_mounts::ArchiveMounts::for_scan();
     for (index, folder) in folders.iter().enumerate() {
         if control.stopped() {
             // Between sources only: what is finished is kept.
@@ -13168,15 +13193,37 @@ fn scan_and_persist_folders_transaction(
         }
         // Remembered nested mounts: which are the same trusted mount as last
         // time (only those may reuse cached observations).
+        let links_followed = crate::scan_links::ScanLinkSettings::load().follow_folder_links;
+        // What a walk of a mount depends on besides the mount itself.
+        let own_names: Vec<(String, String)> = database
+            .list_platform_aliases()?
+            .into_iter()
+            .map(|alias| (alias.normalized_alias, alias.platform))
+            .collect();
+        let how = format!(
+            "{own_names:?}|{SCANNER_VERSION}|{ARCHIVE_PARSER_VERSION}|{SCAN_CACHE_VERSION}|{}|{:?}|{:?}|{links_followed}|{arcade_specialist}|{source_exclusions:?}",
+            crate::ingestion::INGESTION_PARSER_VERSION,
+            folder.assigned_platform,
+            folder.role,
+        );
         let area_plans = match crate::catalogue_health::BoundRoot::open(&folder.path)
             .filter(|root| Some(root.identity) == covered.root_identity)
         {
-            Some(root) => nested_scan::plan_areas(database, folder.id, &root)?,
+            Some(root) => nested_scan::plan_areas(
+                database,
+                folder.id,
+                &root,
+                &nested_scan::Now {
+                    mounts: &archive_mounts,
+                    how: &how,
+                },
+            )?,
             None => Vec::new(),
         };
         let discovery_started = std::time::Instant::now();
         let discovery = match ArchiveScanner::new(&folder_config)
             .with_trusted_nested_areas(nested_scan::trusted_paths(&area_plans))
+            .with_unchanged_areas(nested_scan::unchanged_paths(&area_plans))
             .with_listed_discs(database.listed_disc_paths(folder)?)
             .with_stop(control.cancel)
             .scan_archives_watched(
@@ -13373,6 +13420,22 @@ fn scan_and_persist_folders_transaction(
         // the ingestion integration) alongside the archive scanner above,
         // never in place of it - see `ScanPersistSummary::ingestion_stats`.
         let mut ingestion_evidence = Vec::new();
+        let not_walked: Vec<PathBuf> = settled_areas
+            .unchanged
+            .iter()
+            .map(|(area, _)| area.clone())
+            .collect();
+        // What the collection view counts in each mount, for the scans that
+        // need not walk it again.
+        let mut area_views: Vec<(PathBuf, crate::ingestion::AreaView)> = Vec::new();
+        if arcade_specialist {
+            area_views.extend(
+                settled_areas
+                    .outcomes
+                    .iter()
+                    .map(|outcome| (outcome.path.clone(), Default::default())),
+            );
+        }
         let ingestion_started = std::time::Instant::now();
         if !arcade_specialist
             && !paused_here
@@ -13380,6 +13443,7 @@ fn scan_and_persist_folders_transaction(
                 &folder.path,
                 &fingerprint_refs,
                 &mut whdload_catalogues,
+                &not_walked,
             )
         {
             info!(
@@ -13403,18 +13467,42 @@ fn scan_and_persist_folders_transaction(
             ingestion_evidence = report.archive_evidence.clone();
             ingestion_stats.merge(&report.stats);
             ingestion_skip_reasons.merge(&report.skip_reasons);
+            area_views.extend(settled_areas.outcomes.iter().map(|outcome| {
+                (
+                    outcome.path.clone(),
+                    crate::ingestion::AreaView::of(&report.items, &outcome.path),
+                )
+            }));
+            let mut detail_fingerprint = report.detail_fingerprint.clone();
+            for (area, looked) in &settled_areas.unchanged {
+                ingestion_stats.merge(&looked.view.stats);
+                ingestion_skip_reasons.merge(&looked.view.skip_reasons);
+                for (platform, games) in &looked.view.platforms {
+                    *ingestion_platform_counts
+                        .entry(platform.clone())
+                        .or_insert(0) += games;
+                }
+                detail_fingerprint += &format!("|{}={}", area.display(), looked.sign);
+            }
             let detail_write_started = std::time::Instant::now();
-            let details_reused = database.reuse_discovery_details(
-                scan_run_id,
-                folder.id,
-                &report.detail_fingerprint,
-            )?;
+            let details_reused =
+                database.reuse_discovery_details(scan_run_id, folder.id, &detail_fingerprint)?;
             if !details_reused {
                 database.set_discovery_details_fingerprint(
                     scan_run_id,
                     folder.id,
-                    &report.detail_fingerprint,
+                    &detail_fingerprint,
                 )?;
+                for (area, looked) in &settled_areas.unchanged {
+                    let kept = database.keep_discovery_details_beneath(scan_run_id, area)?;
+                    if kept != looked.view.items {
+                        log::warn!(
+                            "{}: {kept} of {} saved scan details were kept",
+                            area.display(),
+                            looked.view.items
+                        );
+                    }
+                }
             }
             for item in &report.items {
                 crate::exit_hold::progress();
@@ -13580,15 +13668,17 @@ fn scan_and_persist_folders_transaction(
                 );
                 let cache_key = detection_root.display().to_string();
                 let started = std::time::Instant::now();
-                match crate::scummvm_detection::discover_scummvm_game_directories_cached(
+                match crate::scummvm_detection::discover_scummvm_game_directories_kept(
                     &detection_root,
                     &executable,
                     cache.get(&cache_key),
+                    &archive_mounts,
                 ) {
                     Ok((found, entry)) => {
                         let hit = entry
                             .as_ref()
-                            .is_some_and(|e| cache.get(&cache_key) == Some(e));
+                            .zip(cache.get(&cache_key))
+                            .is_some_and(|(now, before)| now.same_run(before));
                         if hit {
                             scummvm_report.cache_hits += 1;
                         } else {
@@ -14033,6 +14123,37 @@ fn scan_and_persist_folders_transaction(
                 ),
             ),
         };
+        // Once the games are saved: what each wholly walked mount looked like,
+        // so that the next scan leaves it alone while nothing changed.
+        let persisted = persisted.and_then(|mut result| {
+            for (_, looked) in &settled_areas.unchanged {
+                result.archives_seen += looked.games as i64;
+                result.archives_unchanged += looked.games as i64;
+            }
+            if discovery_complete
+                && !paused_here
+                && let Some(root) = crate::catalogue_health::BoundRoot::open(&folder.path)
+            {
+                nested_scan::record_full_looks(
+                    database,
+                    folder.id,
+                    &root,
+                    (&area_plans, &settled_areas),
+                    &how,
+                    &|area| {
+                        folder_changed
+                            .iter()
+                            .any(|(path, _)| path.starts_with(area))
+                            || archives.iter().any(|archive| {
+                                archive.path.starts_with(area)
+                                    && !archive.identity.inspection_problems.is_empty()
+                            })
+                    },
+                    &area_views,
+                )?;
+            }
+            Ok(result)
+        });
         let persisted = persisted.and_then(|result| {
             if crate::catalogue_health::source_root_identity(&folder.path) != covered.root_identity
                 || !settled_areas.owners_current()
@@ -14086,7 +14207,14 @@ fn scan_and_persist_folders_transaction(
                         folder.id,
                         SourceScanStatus::Success,
                         None,
-                        Some(archives.len().saturating_sub(set_aside) as i64),
+                        Some(
+                            archives.len().saturating_sub(set_aside) as i64
+                                + settled_areas
+                                    .unchanged
+                                    .iter()
+                                    .map(|(_, looked)| looked.games as i64)
+                                    .sum::<i64>(),
+                        ),
                     )?;
                 } else {
                     let message = folder_errors
@@ -22292,6 +22420,7 @@ echo "$out"
             output: "table".into(),
             checked_unix: 0,
             confirmed: Vec::new(),
+            behind: None,
         };
         let mut cache = std::collections::BTreeMap::new();
         cache.insert("/a".to_string(), entry("ka"));

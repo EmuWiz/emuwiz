@@ -110,10 +110,14 @@ pub(crate) fn discover(
     root: &Path,
     fingerprints: &[(i64, crate::ScanFingerprint)],
     catalogues: &mut ScanCatalogues,
+    not_walked: &[std::path::PathBuf],
 ) -> Result<super::SourceDiscoveryReport, super::DiscoveryError> {
-    super::discovery::discover_with_annotations(root, fingerprints, &mut |slaves| {
-        catalogues.annotate(slaves)
-    })
+    super::discovery::discover_with_annotations(
+        root,
+        fingerprints,
+        &mut |slaves| catalogues.annotate(slaves),
+        not_walked,
+    )
 }
 
 /// Combine the existing single-catalogue reconciliation without selecting a

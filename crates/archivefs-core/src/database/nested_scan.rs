@@ -11,12 +11,18 @@
 //! - A new, changed or unidentifiable mount is still read: its games are
 //!   indexed (fresh inspection, no cached observations), its new identity is
 //!   recorded, and nothing beneath it is reconciled as missing this run.
+//! - A trusted mount is not walked again while the archive files behind it,
+//!   the mount instance, the scanner, this source's settings and the library's
+//!   rows in it are all as at its last complete look. Its rows stay as they
+//!   are. Where any of that cannot be told, it is walked.
 //! - A mount that is gone, unsupported, incomplete, or replaced while the
 //!   scan runs is excluded: its rows are left exactly as they were.
 use super::*;
 use crate::catalogue_health::{
-    BoundRoot, LiveArea, NestedBoundaryRecord, StableAreaIdentity, open_area, stable_identity,
+    BoundRoot, FullLook, LiveArea, NestedBoundaryRecord, StableAreaIdentity, open_area,
+    stable_identity,
 };
+use crate::dat::archive_mounts::{ArchiveMounts, Behind};
 use serde::Serialize;
 
 /// What one scan established about one nested mount.
@@ -81,6 +87,69 @@ pub(super) struct AreaPlan {
     path: PathBuf,
     record: Option<NestedBoundaryRecord>,
     trust: Trust,
+    /// What is behind the mount, as it was before this scan.
+    behind: Option<Behind>,
+    /// Trusted, and everything the last complete look rested on is as it was:
+    /// not walked again.
+    unchanged: bool,
+}
+
+/// What the plan compares a mount with.
+pub(super) struct Now<'a> {
+    pub(super) mounts: &'a ArchiveMounts,
+    /// See [`FullLook::how`].
+    pub(super) how: &'a str,
+}
+
+/// The present library rows beneath `area` that a walk of it accounts for
+/// (ScummVM's own are settled apart): how many, and what they say.
+fn rows_beneath(
+    database: &Database,
+    source: i64,
+    root: &BoundRoot,
+    area: &Path,
+) -> Result<(u64, String)> {
+    use sha2::{Digest, Sha256};
+    let relative = area
+        .strip_prefix(root.root_path())
+        .map_err(|_| ArchiveFsError::Database("nested mount outside its source".into()))?;
+    let mut beneath = relative.as_os_str().as_bytes().to_vec();
+    beneath.push(b'/');
+    let mut stmt = database
+        .connection
+        .prepare(
+            "SELECT a.relative_path, a.size_bytes, a.modified_time_unix_seconds, p.platform \
+             FROM archives a LEFT JOIN platform_assignments p \
+             ON p.archive_id = a.id AND p.is_current = 1 \
+             WHERE a.source_folder_id = ?1 AND a.last_verified_missing_at IS NULL \
+             AND a.archive_kind <> 'scummvm_directory' \
+             AND substr(a.relative_path, 1, length(?2)) = ?2 ORDER BY a.relative_path",
+        )
+        .map_err(|e| db_error("prepare games inside a mount", e))?;
+    let mut rows = stmt
+        .query(params![source, beneath])
+        .map_err(|e| db_error("read games inside a mount", e))?;
+    let (mut games, mut hasher) = (0, Sha256::new());
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| db_error("read games inside a mount", e))?
+    {
+        let read = || -> rusqlite::Result<(Vec<u8>, Option<i64>, Option<i64>, Option<String>)> {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        };
+        let (path, size, modified, platform) =
+            read().map_err(|e| db_error("decode games inside a mount", e))?;
+        games += 1;
+        hasher.update((path.len() as u64).to_le_bytes());
+        hasher.update(&path);
+        hasher.update(format!("{size:?}|{modified:?}|{platform:?}\n"));
+    }
+    let rows = hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    Ok((games, rows))
 }
 
 /// Everything persistence and reconciliation need from this module.
@@ -94,6 +163,8 @@ pub(super) struct SettledAreas {
     /// Pinned roots every saved game beneath an area must be resolved from.
     pub(super) owners: Vec<AreaOwner>,
     records: Vec<(PathBuf, NestedBoundaryRecord)>,
+    /// The mounts not walked because nothing behind them changed.
+    pub(super) unchanged: Vec<(PathBuf, FullLook)>,
 }
 
 impl SettledAreas {
@@ -169,14 +240,41 @@ pub(super) fn plan_areas(
     database: &Database,
     source: i64,
     root: &BoundRoot,
+    now: &Now<'_>,
 ) -> Result<Vec<AreaPlan>> {
     let mut plans = Vec::new();
     for (path, json) in remembered(database, source, root)? {
         let record = json.as_deref().and_then(NestedBoundaryRecord::decode);
+        let behind = now.mounts.behind(&path);
+        // Everything the last complete look rested on is as it was. A restart
+        // alone is settled below by listing the mount once.
+        let as_looked = match (&behind, record.as_ref().and_then(|r| r.looked.as_ref())) {
+            (Some(behind), Some(looked)) if behind.sign == looked.sign && looked.how == now.how => {
+                let (games, rows) = rows_beneath(database, source, root, &path)?;
+                games == looked.games && rows == looked.rows
+            }
+            _ => false,
+        };
+        let same_instance = as_looked
+            && record
+                .as_ref()
+                .and_then(|record| record.looked.as_ref())
+                .zip(behind.as_ref())
+                .is_some_and(|(looked, behind)| looked.instance == behind.instance);
         let trust = match record.as_ref().and_then(|record| record.stable.as_ref()) {
             None => Trust::Untrusted("no identity recorded yet"),
             Some(expected) => match open_area(root, &path) {
                 Err(reason) => Trust::Untrusted(reason),
+                Ok(live)
+                    if same_instance
+                        && record.as_ref().and_then(|record| record.mount_id)
+                            == Some(live.mount_id) =>
+                {
+                    Trust::Trusted {
+                        identity: expected.clone(),
+                        mount_id: live.mount_id,
+                    }
+                }
                 Ok(live) => match stable_identity(root, &live) {
                     Ok(identity) if &identity == expected => Trust::Trusted {
                         identity,
@@ -188,12 +286,22 @@ pub(super) fn plan_areas(
             },
         };
         plans.push(AreaPlan {
+            unchanged: as_looked && matches!(trust, Trust::Trusted { .. }),
             path,
             record,
             trust,
+            behind,
         });
     }
     Ok(plans)
+}
+
+pub(super) fn unchanged_paths(plans: &[AreaPlan]) -> Vec<PathBuf> {
+    plans
+        .iter()
+        .filter(|plan| plan.unchanged)
+        .map(|plan| plan.path.clone())
+        .collect()
 }
 
 pub(super) fn trusted_paths(plans: &[AreaPlan]) -> Vec<PathBuf> {
@@ -281,16 +389,30 @@ pub(super) fn settle_areas(
         if !state.indexed() {
             settled.dropped.push(area.path.clone());
         }
-        if !state.reconciled() {
+        let kept = plan
+            .filter(|_| area.unchanged && state.reconciled())
+            .and_then(|plan| plan.record.as_ref()?.looked.clone());
+        // Not walked is not missing: its games stay as they are.
+        if !state.reconciled() || area.unchanged {
             settled.excluded.push(area.path.clone());
         }
         settled.outcomes.push(NestedMountOutcome {
             source: root.root_path().to_path_buf(),
             path: area.path.clone(),
             state,
-            archives: if state.indexed() { area.archives } else { 0 },
-            detail,
+            archives: match &kept {
+                Some(looked) => looked.games as usize,
+                None if state.indexed() => area.archives,
+                None => 0,
+            },
+            detail: detail.or_else(|| {
+                kept.as_ref()
+                    .map(|_| "nothing in its archives changed; not read again".into())
+            }),
         });
+        settled
+            .unchanged
+            .extend(kept.map(|looked| (area.path.clone(), looked)));
     }
     // Remembered mounts this walk never met (unmounted, so the walk saw an
     // ordinary folder or nothing there) and quarantined records.
@@ -356,6 +478,15 @@ fn live_outcome(
                 binding: live.binding().clone(),
                 stable: Some(identity.clone()),
                 mount_id: Some(live.mount_id),
+                looked: record
+                    .as_ref()
+                    .and_then(|record| record.looked.clone())
+                    .zip(plan.and_then(|plan| plan.behind.as_ref()))
+                    .filter(|_| area.unchanged)
+                    .map(|(looked, behind)| FullLook {
+                        instance: behind.instance.clone(),
+                        ..looked
+                    }),
             },
         ));
         return (
@@ -383,6 +514,7 @@ fn live_outcome(
                     binding: live.binding().clone(),
                     stable: Some(identity),
                     mount_id: Some(live.mount_id),
+                    looked: None,
                 },
             ));
             if had_identity {
@@ -428,19 +560,78 @@ pub(super) fn record_identities(
                 path.display()
             )));
         }
-        let relative = path
-            .strip_prefix(root.root_path())
-            .map_err(|_| ArchiveFsError::Database("nested mount outside its source".into()))?;
-        let json =
-            serde_json::to_string(record).map_err(|e| ArchiveFsError::Database(e.to_string()))?;
-        database
-            .connection
-            .execute(
-                "INSERT INTO source_nested_boundaries(source_folder_id,relative_path,binding_json) VALUES(?1,?2,?3) \
-                 ON CONFLICT(source_folder_id,relative_path) DO UPDATE SET binding_json=excluded.binding_json",
-                params![source, relative.as_os_str().as_bytes(), json],
-            )
-            .map_err(|e| db_error("record nested mount identity", e))?;
+        save_record(database, source, root, path, record)?;
+    }
+    Ok(())
+}
+
+fn save_record(
+    database: &Database,
+    source: i64,
+    root: &BoundRoot,
+    path: &Path,
+    record: &NestedBoundaryRecord,
+) -> Result<()> {
+    let relative = path
+        .strip_prefix(root.root_path())
+        .map_err(|_| ArchiveFsError::Database("nested mount outside its source".into()))?;
+    let json =
+        serde_json::to_string(record).map_err(|e| ArchiveFsError::Database(e.to_string()))?;
+    database
+        .connection
+        .execute(
+            "INSERT INTO source_nested_boundaries(source_folder_id,relative_path,binding_json) VALUES(?1,?2,?3) \
+             ON CONFLICT(source_folder_id,relative_path) DO UPDATE SET binding_json=excluded.binding_json",
+            params![source, relative.as_os_str().as_bytes(), json],
+        )
+        .map_err(|e| db_error("record nested mount identity", e))?;
+    Ok(())
+}
+
+/// After the games are saved: what each mount that was wholly walked and
+/// reconciled looked like, so that the next scan need not walk it again.
+/// `unsettled` are games the next scan must look at again in any case;
+/// `views` what the collection view counted in each mount, where it was made.
+pub(super) fn record_full_looks(
+    database: &Database,
+    source: i64,
+    root: &BoundRoot,
+    (plans, settled): (&[AreaPlan], &SettledAreas),
+    how: &str,
+    unsettled: &dyn Fn(&Path) -> bool,
+    views: &[(PathBuf, crate::ingestion::AreaView)],
+) -> Result<()> {
+    for (path, record) in &settled.records {
+        let reconciled = settled
+            .outcomes
+            .iter()
+            .any(|outcome| outcome.path == *path && outcome.state.reconciled());
+        let Some(behind) = plans
+            .iter()
+            .find(|plan| plan.path == *path && !plan.unchanged)
+            .and_then(|plan| plan.behind.as_ref())
+        else {
+            continue;
+        };
+        let Some((_, view)) = views.iter().find(|(area, _)| area == path) else {
+            continue;
+        };
+        if !reconciled || unsettled(path) {
+            continue;
+        }
+        let (games, rows) = rows_beneath(database, source, root, path)?;
+        let record = NestedBoundaryRecord {
+            looked: Some(FullLook {
+                sign: behind.sign.clone(),
+                instance: behind.instance.clone(),
+                how: how.to_string(),
+                games,
+                rows,
+                view: view.clone(),
+            }),
+            ..record.clone()
+        };
+        save_record(database, source, root, path, &record)?;
     }
     Ok(())
 }
