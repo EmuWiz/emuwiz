@@ -66,7 +66,7 @@ enum Ask {
     Keep(Target, AssetKind, Choice),
     Automatic(Target, AssetKind),
     /// A cover on this computer, used where it is.
-    Here(Target, PathBuf),
+    Here(Target, AssetKind, PathBuf),
 }
 
 enum Answer {
@@ -183,14 +183,14 @@ fn answer(places: &Places, ask: Ask) -> Answer {
                 Err(why) => Answer::Failed(why),
             }
         }
-        Ask::Here(target, picture) => {
+        Ask::Here(target, kind, picture) => {
             let kept = record_key(&store, &target).and_then(|key| {
                 if !picture.is_file() {
                     return Err("That picture is not there any more.".to_string());
                 }
                 let now = now_unix();
                 store.update(&key, |record| {
-                    record.set_manual_asset(AssetKind::CoverFront, &picture, now);
+                    record.set_manual_asset(kind, &picture, now);
                     Ok(())
                 })?;
                 store.link_path(&target.path, &key)
@@ -471,23 +471,29 @@ impl State {
             .id_salt(("steamgriddb-choose", game.archive.id))
             .show(ui, |ui| {
                 changed |= self.fetch.show(ui, game, index, screenscraper);
-                if let Some((picture, chosen)) =
-                    index.and_then(|index| index.cover_set_aside(game.archive.id))
-                {
+                for (kind, name) in [
+                    (AssetKind::CoverFront, "cover"),
+                    (AssetKind::Screenshot, "screenshot"),
+                ] {
+                    let Some((picture, chosen)) =
+                        index.and_then(|index| index.picture_set_aside(game.archive.id, kind))
+                    else {
+                        continue;
+                    };
                     let label = if chosen {
-                        "Stop using this cover"
+                        format!("Stop using this {name}")
                     } else {
-                        ui.label(
-                            "The cover beside this game is not shown, because the same picture \
-                             is saved for several unrelated games.",
-                        );
-                        "Use it anyway"
+                        ui.label(format!(
+                            "The {name} beside this game is not shown, because the same picture \
+                             is saved for several unrelated games."
+                        ));
+                        "Use it anyway".to_string()
                     };
                     if ui.add_enabled(idle, egui::Button::new(label)).clicked() {
                         ask = Some(if chosen {
-                            Ask::Automatic(target(game), AssetKind::CoverFront)
+                            Ask::Automatic(target(game), kind)
                         } else {
-                            Ask::Here(target(game), picture.to_path_buf())
+                            Ask::Here(target(game), kind, picture.to_path_buf())
                         });
                     }
                 }
@@ -649,7 +655,13 @@ mod tests {
     }
 
     #[test]
-    fn a_cover_beside_the_game_can_be_chosen_where_it_is_and_given_up_again() {
+    fn a_picture_beside_the_game_can_be_chosen_where_it_is_and_given_up_again() {
+        for kind in [AssetKind::CoverFront, AssetKind::Screenshot] {
+            chosen_and_given_up(kind);
+        }
+    }
+
+    fn chosen_and_given_up(kind: AssetKind) {
         let root = tempfile::tempdir().unwrap();
         let engine = root.path().join("engine");
         std::fs::create_dir_all(&engine).unwrap();
@@ -664,12 +676,11 @@ mod tests {
             path: root.path().join("game.rom"),
             sha1: None,
         };
-        let choose = || answer(&places, Ask::Here(target.clone(), picture.clone()));
+        let choose = || answer(&places, Ask::Here(target.clone(), kind, picture.clone()));
         assert!(matches!(choose(), Answer::Failed(_)), "no such file");
         std::fs::create_dir_all(picture.parent().unwrap()).unwrap();
         std::fs::write(&picture, PNG).unwrap();
         assert!(matches!(choose(), Answer::Stored(_)));
-        let kind = AssetKind::CoverFront;
         let store = MetadataStore::new(&engine);
         let record = store.find(None, &target.path).unwrap().unwrap();
         assert_eq!(record.manual_assets[&kind].path, picture);

@@ -218,6 +218,8 @@ pub(super) struct MediaIndex {
     pub(super) screenshots_by_name: HashSet<i64>,
     /// Games whose cover the person chose.
     pub(super) chosen: HashSet<i64>,
+    /// Games whose screenshot the person chose.
+    pub(super) chosen_screenshots: HashSet<i64>,
     /// Covers found since, a link for each batch.
     pub(super) found: std::sync::OnceLock<Box<FoundCovers>>,
 }
@@ -591,7 +593,7 @@ impl MediaIndex {
             report.total += 1;
             let row = report.by_platform.entry(game.platform.clone()).or_default();
             row.0 += 1;
-            if self.covers.contains_key(&game.archive.id) {
+            if self.own_cover(game.archive.id).is_some() {
                 report.have += 1;
                 continue;
             }
@@ -811,13 +813,14 @@ impl MediaIndex {
     /// The cover the index was made with. One found by name before the folder
     /// had been compared is left out once [`Late::set_aside`] names it.
     fn own_cover(&self, game: i64) -> Option<&Source> {
-        let cover = self.covers.get(&game)?;
-        let held_back = self.by_name.contains(&game)
-            && self.late.get().is_some_and(|late| {
-                matches!((late.set_aside.get(&game), cover),
-                    (Some(aside), Source::Local(shown)) if aside == shown)
-            });
-        (!held_back).then_some(cover)
+        (self.covers.get(&game)).filter(|_| !self.own_cover_held_back(game))
+    }
+    /// See [`Self::own_cover`].
+    pub(super) fn own_cover_held_back(&self, game: i64) -> bool {
+        let aside = self.late.get().and_then(|late| late.set_aside.get(&game));
+        self.by_name.contains(&game)
+            && matches!((aside, self.covers.get(&game)),
+                (Some(aside), Some(Source::Local(shown))) if aside == shown)
     }
     /// Games with a picture beside them that is not shown by itself.
     pub(super) fn games_held_back(&self) -> HashSet<i64> {
@@ -830,13 +833,23 @@ impl MediaIndex {
             .copied()
             .collect()
     }
-    /// The cover beside the game that is not shown by itself, and whether the
-    /// person chose it. `None` also when another cover is shown.
-    pub(super) fn cover_set_aside(&self, game: i64) -> Option<(&Path, bool)> {
-        let picture = self.late.get()?.set_aside.get(&game)?.as_path();
-        match self.source(game, Kind::Cover) {
+    /// The cover or screenshot beside the game that is not shown by itself,
+    /// and whether the person chose it. `None` also when another is shown.
+    pub(super) fn picture_set_aside(&self, game: i64, kind: AssetKind) -> Option<(&Path, bool)> {
+        let late = self.late.get()?;
+        let (aside, chosen, shown) = match kind {
+            AssetKind::CoverFront => (&late.set_aside, &self.chosen, Kind::Cover),
+            AssetKind::Screenshot => (
+                &late.screenshots_set_aside,
+                &self.chosen_screenshots,
+                Kind::Screenshot(0),
+            ),
+            _ => return None,
+        };
+        let picture = aside.get(&game)?.as_path();
+        match self.source(game, shown) {
             None => Some((picture, false)),
-            Some(Source::Local(shown)) if shown == picture && self.chosen.contains(&game) => {
+            Some(Source::Local(shown)) if shown == picture && chosen.contains(&game) => {
                 Some((picture, true))
             }
             Some(_) => None,
@@ -1670,6 +1683,11 @@ impl MediaIndex {
             // in provider order, instead of treating the representative as the
             // entire gallery. Other providers' screenshots cannot enter it.
             if let Some(winner) = resolved.artwork.get(&AssetKind::Screenshot) {
+                if winner.provenance.detail
+                    == archivefs_core::metadata_engine::store::CHOSEN_BY_HAND
+                {
+                    index.chosen_screenshots.insert(id);
+                }
                 let mut seen = HashSet::new();
                 let gallery: Vec<_> = artwork_candidates
                     .iter()
@@ -3135,6 +3153,7 @@ mod same_file_cover_tests {
             index.screenshots.insert(game, vec![shot.clone()]);
         }
         index.screenshots_by_name.extend([1, 2]);
+        index.chosen_screenshots.insert(3);
         for game in [1, 2, 3, 5, 6] {
             late.set_aside.insert(game, aside.clone());
         }
@@ -3146,16 +3165,30 @@ mod same_file_cover_tests {
         assert!(index.late.set(late).is_ok());
         assert!(index.source(5, Kind::Cover).is_none());
         assert!(!index.cover_by_name(5));
-        assert_eq!(index.cover_set_aside(5), Some((aside.as_path(), false)));
+        assert_eq!(
+            index.picture_set_aside(5, AssetKind::CoverFront),
+            Some((aside.as_path(), false))
+        );
         assert!(index.source(6, Kind::Cover).is_some());
-        assert_eq!(index.cover_set_aside(6), None);
+        assert_eq!(index.picture_set_aside(6, AssetKind::CoverFront), None);
         assert!(index.source(1, Kind::Screenshot(0)).is_none());
         assert_eq!(index.screenshots_of(2).len(), 1);
         assert_eq!(index.screenshots_of(3).len(), 1, "chosen");
-        assert_eq!(index.cover_set_aside(1), Some((aside.as_path(), false)));
-        assert_eq!(index.cover_set_aside(2), None);
-        assert_eq!(index.cover_set_aside(3), Some((aside.as_path(), true)));
-        assert_eq!(index.cover_set_aside(4), None);
+        let shot = Path::new("/screenshots/aside.png");
+        let screenshot = |game| index.picture_set_aside(game, AssetKind::Screenshot);
+        assert_eq!(screenshot(1), Some((shot, false)));
+        assert_eq!(screenshot(2), None);
+        assert_eq!(screenshot(3), Some((shot, true)));
+        assert_eq!(
+            index.picture_set_aside(1, AssetKind::CoverFront),
+            Some((aside.as_path(), false))
+        );
+        assert_eq!(index.picture_set_aside(2, AssetKind::CoverFront), None);
+        assert_eq!(
+            index.picture_set_aside(3, AssetKind::CoverFront),
+            Some((aside.as_path(), true))
+        );
+        assert_eq!(index.picture_set_aside(4, AssetKind::CoverFront), None);
     }
 
     #[test]

@@ -5025,7 +5025,7 @@ impl App {
                     self.picture(ui, game, Kind::Cover, egui::vec2(180.0, 240.0));
                     ui.vertical(|ui| {
                         ui.strong("Box art");
-                        if self.artwork.index.as_ref().is_some_and(|index| !index.covers.contains_key(&game_id)) {
+                        if self.artwork.index.as_ref().is_some_and(|index| index.source(game_id, Kind::Cover).is_none()) {
                             ui.label("No box art is available for this game.");
                             if ui.button("Configure artwork sources").clicked() {
                                 self.go(Route::Section(Section::SourcesProviders));
@@ -5051,7 +5051,7 @@ impl App {
                     });
                 });
                 self.documents_panel(ui, game_id, game);
-                let count = self.artwork.index.as_ref().and_then(|index| index.screenshots.get(&game_id)).map_or(0, Vec::len);
+                let count = self.artwork.index.as_ref().map_or(0, |index| index.screenshots_of(game_id).len());
                 ui.separator();
                 ui.heading("Artwork");
                 ui.strong("Screenshots");
@@ -5075,7 +5075,7 @@ impl App {
                         ui.label(format!("Match evidence: {}", saved.receipt.match_basis));
                     }
                     if let Some(index) = &self.artwork.index {
-                        if let Some(Source::Local(path)) = index.covers.get(&game_id) {
+                        if let Some(Source::Local(path)) = index.source(game_id, Kind::Cover) {
                             ui.monospace(format!("Artwork path: {}", path.display()));
                         }
                         { let resolved = index.resolved_for(game);
@@ -5109,8 +5109,8 @@ impl App {
         let Some(index) = &self.artwork.index else {
             return "Checking providers…".into();
         };
-        let cover = index.covers.contains_key(&game);
-        let screenshots = index.screenshots.get(&game).map_or(0, Vec::len);
+        let cover = index.source(game, Kind::Cover).is_some();
+        let screenshots = index.screenshots_of(game).len();
         let metadata = index.descriptions.contains_key(&game) || screenscraper;
         format!(
             "{} · {screenshots} screenshot(s) · {}",
@@ -5145,6 +5145,7 @@ impl App {
         }
         let resolved_winner =
             index
+                .filter(|index| !index.own_cover_held_back(game))
                 .and_then(|index| index.resolved.get(&game))
                 .and_then(|resolved| {
                     resolved
@@ -5167,7 +5168,7 @@ impl App {
                 Source::Remote { .. } => "Using RomM artwork".to_string(),
             });
         }
-        if screenscraper.is_some() && index.is_none_or(|index| !index.covers.contains_key(&game)) {
+        if screenscraper.is_some() && index.is_none_or(|index| index.source(game, Kind::Cover).is_none()) {
             ui.label("ScreenScraper metadata is saved for this game.");
         }
         if index.is_some_and(|index| {

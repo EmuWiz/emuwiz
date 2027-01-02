@@ -189,7 +189,7 @@ fn a_chosen_cover_stays_while_the_same_picture_goes_from_the_other_games() {
         }
     }
     assert_eq!(made_old, 2);
-    // What "Use it anyway" stores, and "metadata set-art" for a screenshot.
+    // What "Use it anyway" stores, and the same for a screenshot.
     let store = MetadataStore::new(&default_engine_root().unwrap());
     let key = GameKey::from_path(&game);
     store
@@ -209,13 +209,21 @@ fn a_chosen_cover_stays_while_the_same_picture_goes_from_the_other_games() {
         assert_eq!(after, [false, false, true, false]);
         let screenshots = [1, 2, 3, 4].map(|id| index.screenshots_of(id).len());
         assert_eq!(screenshots, [0, 0, 1, 0]);
+        let chosen_shot = shots.join("Gardman (Asia).png");
         assert_eq!(
-            index.cover_set_aside(3),
+            index.picture_set_aside(3, AssetKind::Screenshot),
+            Some((chosen_shot.as_path(), true))
+        );
+        assert_eq!(
+            index.picture_set_aside(3, AssetKind::CoverFront),
             Some((chosen.as_path(), true)),
             "offered for giving up"
         );
         let other = covers.join("Diveman (Asia).png");
-        assert_eq!(index.cover_set_aside(1), Some((other.as_path(), false)));
+        assert_eq!(
+            index.picture_set_aside(1, AssetKind::CoverFront),
+            Some((other.as_path(), false))
+        );
     }
 }
 
