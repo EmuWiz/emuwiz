@@ -20,9 +20,13 @@ const FROM_A_FOLDER: &str = "('folder_alias', 'folder_name_auto', 'custom_folder
 /// only where the game lies. Anything else (its disc, its header, what is in
 /// its archive, a catalogue match, the person's own choice, a source this
 /// build does not know) is not put in question by a folder's name.
+///
+/// `registry_detector` goes by the file (its header, or an ending only one
+/// system has). It stands in [`FROM_A_FOLDER`] because the ending of a ZIP
+/// says nothing about the disc inside it.
 #[must_use]
 pub fn system_is_only_from_a_folder(source: &str) -> bool {
-    FROM_A_FOLDER.contains(&format!("'{source}'"))
+    source != "registry_detector" && FROM_A_FOLDER.contains(&format!("'{source}'"))
 }
 
 impl Database {

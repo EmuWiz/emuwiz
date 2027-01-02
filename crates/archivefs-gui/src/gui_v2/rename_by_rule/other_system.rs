@@ -167,6 +167,7 @@ mod tests {
             ("folder_name_auto", true),
             ("disc_image_layout", false),
             ("header_identity", false),
+            ("registry_detector", false),
             ("archive_member_structure", false),
             ("verified_dat", false),
             (archivefs_core::MANUAL_PLATFORM_SOURCE, false),
