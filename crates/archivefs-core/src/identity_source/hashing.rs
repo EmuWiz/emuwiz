@@ -854,7 +854,7 @@ thread_local! {
 #[cfg(test)]
 thread_local! {
     /// Storage that reports the end of a file once this many bytes were read.
-    static ENDS_AFTER: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+    pub(crate) static ENDS_AFTER: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
 }
 
 #[cfg(test)]

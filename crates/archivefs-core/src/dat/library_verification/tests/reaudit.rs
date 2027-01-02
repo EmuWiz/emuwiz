@@ -3979,6 +3979,68 @@ mod first_matching {
             plan.plan.groups.retain(|group| !group.items.is_empty());
         }
 
+        /// Storage that ends a file too early: nothing is saved for that game,
+        /// the next one is checked, and it is tried again later. What lists
+        /// had saved for it stays when a check of it ends the same way.
+        #[test]
+        fn a_file_ended_early_saves_and_withdraws_nothing_and_the_run_goes_on() {
+            use crate::identity_source::hashing::{ENDS_AFTER, HASH_CHUNK_BYTES};
+            let mut c = c64();
+            let big = vec![7_u8; HASH_CHUNK_BYTES + 10];
+            for list in [0, 1] {
+                c.dats[list].2.push(("Big".into(), big.clone()));
+            }
+            c.write();
+            c.f.add(56, "big.tap", Some(&big), Some(C64));
+            c.f.add(57, "next.tap", Some(&tape("Arcade Only")), Some(C64));
+            let pass = |c: &C64Library| {
+                let mut plan = c.plan();
+                only(&mut plan, &[56, 57]);
+                plan.for_automatic_run();
+                c.run(&plan.plan, &AtomicBool::new(false), &|_| {}).verified
+            };
+            ENDS_AFTER.set(HASH_CHUNK_BYTES as u64);
+            let verified = pass(&c);
+            ENDS_AFTER.set(u64::MAX);
+            assert_eq!(verified, 1, "the next game has its result");
+            assert!(rows_of(&c, 56).is_empty());
+            if let Some(note) = note_of(&c, 56) {
+                let final_answer = crate::dat::reaudit::reason_is_definitive(&note.reason);
+                assert!(!final_answer, "{}", note.reason);
+            }
+            crate::dat::reaudit::PLANNED_LATER_BY.set(2 * 24 * 3600);
+            assert_eq!(pass(&c), 1, "tried again later");
+            crate::dat::reaudit::PLANNED_LATER_BY.set(0);
+            assert_eq!(rows_of(&c, 56).len(), 2, "both lists have it");
+
+            let saved = || -> Vec<(String, Vec<u8>)> {
+                let conn = rusqlite::Connection::open(&c.f.db).unwrap();
+                let mut rows = conn
+                    .prepare(
+                        "SELECT dat_source_id, facts_json FROM library_dat_identities \
+                         WHERE archive_id = 56 AND revision_marked_stale = 0 ORDER BY 1",
+                    )
+                    .unwrap();
+                let rows = rows.query_map([], |r| Ok((r.get(0)?, r.get(1)?)));
+                rows.unwrap().map(Result::unwrap).collect()
+            };
+            let before = saved();
+            let registry = c.registry();
+            let arcade = crate::dat::configured_catalogues::resolve_configured_catalogue(
+                "c64-arcade",
+                inputs_for(&registry, &c.f),
+            )
+            .unwrap();
+            let path = c.f.root.join("big.tap");
+            let check =
+                preview_game_verification(arcade, c.f.db.clone(), C64.into(), 56, path).unwrap();
+            ENDS_AFTER.set(HASH_CHUNK_BYTES as u64);
+            let asked = check.execute(&TrustedRoots::none(), &AtomicBool::new(false), &|_| {});
+            ENDS_AFTER.set(u64::MAX);
+            assert!(asked.is_err() || asked.unwrap().verified == 0);
+            assert_eq!(saved(), before, "nothing was withdrawn");
+        }
+
         /// Four lists, and an archive whose own list of contents says that the
         /// game in it is above the limit: answered once for all of them with
         /// nothing read, and left alone until a version allows more.
