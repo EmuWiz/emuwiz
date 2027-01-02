@@ -1079,6 +1079,11 @@ fn guarded(
     // A run that finished before the stop was seen keeps everything it saved
     // and is not held. One the engine itself stopped because the library kept
     // changing waits like one held by other work.
+    if let (None, Ok(Some(super::reaudit::ReauditStop::Interrupted(reason)))) =
+        (&why, run.as_ref().map(|r| r.stopped.as_ref()))
+    {
+        crate::phase_log::mark(&format!("pass: the engine ended it: {reason}"));
+    }
     let held = match run.as_ref().map(|r| r.stopped.is_some()) {
         Ok(true) => Some(why.unwrap_or(AutoPassHeld::Busy)),
         _ => None,

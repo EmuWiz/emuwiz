@@ -53,6 +53,7 @@ pub const LINK_TO_LISTED_GAME: &str =
 pub const LOCAL_ARCHIVE_NOT_READ: &str = "In a local archive collection: skipped because \"Include games in local archive collections in background identification\" is off (switch it on to check them)";
 /// EmuWiz may not read the file. It waits until that is allowed.
 const NOT_READABLE: &str = "Unreadable file permissions";
+const UNAVAILABLE: &str = "Unavailable file";
 pub const NO_DEFINITIVE_RESULT: &str =
     "No definitive content identity; catalogue hash coverage or available evidence is insufficient";
 
@@ -1117,7 +1118,7 @@ fn preview_verification(
         let reason = if path_counts[&path] != 1 {
             Some("Ambiguous library path shared by multiple rows")
         } else if metadata.as_ref().is_err() {
-            Some("Unavailable file")
+            Some(UNAVAILABLE)
         } else if !metadata.as_ref().unwrap().is_file() {
             Some("Unsupported directory, symlink or special file")
         } else if path.to_str().is_none() {
@@ -1436,23 +1437,20 @@ impl VerificationPreview {
 
     /// Nothing is left to read, and only for reasons that are no failure:
     /// formats the catalogue does not list, or games on network or
-    /// archive-mounted storage that this check skips. In a re-check of given
-    /// games also files that may not be read: they are noted one by one, and
-    /// the run goes on with the others instead of ending there.
+    /// archive-mounted storage that this check skips. In a check of given
+    /// games any reason a game cannot be read for (it is a folder, it may not
+    /// be read, it is gone): each is noted, and the run goes on with the
+    /// others. Ending there would end every later run at the same games. Only
+    /// where the folder of a missing game is gone too, as when a drive is
+    /// disconnected, does the run end: that is no answer about the games.
     fn reads_nothing(&self) -> bool {
         self.lists_none_of_these_formats()
             || (self.rows_population
                 && self.scope.eligible.is_empty()
                 && !self.exclusions.is_empty()
                 && self.exclusions.iter().all(|exclusion| {
-                    matches!(
-                        exclusion.reason.as_str(),
-                        NOT_IN_CATALOGUE_FORMATS
-                            | "Unrelated support file"
-                            | REMOTE_NOT_READ
-                            | LOCAL_ARCHIVE_NOT_READ
-                            | NOT_READABLE
-                    )
+                    exclusion.reason != UNAVAILABLE
+                        || exclusion.path.parent().is_some_and(Path::is_dir)
                 }))
             || (self.scope.eligible.is_empty()
                 && self.remote_skipped.games > 0
@@ -1781,7 +1779,7 @@ impl VerificationPreview {
         population.catalogue_rows_unavailable += self
             .exclusions
             .iter()
-            .filter(|e| e.reason == "Unavailable file")
+            .filter(|e| e.reason == UNAVAILABLE)
             .count();
         let targets = AuditTargets::Catalogue(population);
         // A followed game link is opened by the reading rules the scanner and

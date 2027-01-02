@@ -258,3 +258,36 @@ fn games_renamed_between_two_blocks_never_get_each_others_result() {
         assert!(f.facts(id).to_string().contains(game), "{id}");
     }
 }
+
+/// Games kept as folders have no file to read, and a game can be gone from
+/// its folder. When a whole block is made of such games the run notes each of
+/// them and goes on: ending there ended every automatic run at the same games,
+/// so nothing after them was ever checked.
+#[test]
+fn a_block_of_games_without_a_file_does_not_end_the_run() {
+    let f = Fixture::legacy_library(60);
+    let plan = f.plan();
+    for n in 0..20 {
+        let path = f.root.join(format!("g{n:04}.tap"));
+        std::fs::remove_file(&path).unwrap();
+        if n < 10 {
+            std::fs::create_dir(&path).unwrap();
+        }
+    }
+    let report = f
+        .reaudit_with(&plan, 10, &AtomicBool::new(false), &|_| {})
+        .unwrap();
+    assert!(report.stopped.is_none(), "{:?}", report.stopped);
+    assert_eq!((report.verified, report.not_checked.len()), (40, 20));
+
+    // The folder itself is gone, as with a drive that was disconnected: that
+    // says nothing about the games, and no note is written for them.
+    let f = Fixture::legacy_library(20);
+    let plan = f.plan();
+    std::fs::rename(&f.root, f.dir.path().join("away")).unwrap();
+    let report = f
+        .reaudit_with(&plan, 10, &AtomicBool::new(false), &|_| {})
+        .unwrap();
+    assert!(report.stopped.is_some());
+    assert!(report.not_checked.is_empty());
+}

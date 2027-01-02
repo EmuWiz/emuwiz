@@ -501,3 +501,22 @@ fn the_count_goes_on_beside_a_check_that_was_cut_off() {
     assert!(given_up(&state), "now the person asked for it");
     drop(let_go);
 }
+
+#[test]
+fn closing_while_a_check_gets_ready_notes_it() {
+    NOTE.set(None);
+    let now = Instant::now();
+    let mut state = opened();
+    state.tick(now, ready());
+    state.closing_cuts_off();
+    assert_eq!(NOTE.take(), None, "nothing was being checked");
+    state.check_system("ZX Spectrum");
+    assert!(state.tick(now, ready()));
+    state.begin_system();
+    state.closing_cuts_off();
+    assert_eq!(NOTE.take().as_deref(), Some("ZX Spectrum"));
+    // Stopped by the person: nothing to go on with.
+    state.stop_system_check();
+    state.closing_cuts_off();
+    assert_eq!(NOTE.take(), None);
+}

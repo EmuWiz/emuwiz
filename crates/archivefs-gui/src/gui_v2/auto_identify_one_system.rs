@@ -103,10 +103,18 @@ impl State {
         }
     }
 
+    /// EmuWiz closes: a check of one system that is still getting ready has
+    /// saved nothing yet, so nothing else notes that it was cut off.
+    pub(in crate::gui_v2) fn closing_cuts_off(&self) {
+        if let Some(system) = &self.wanted {
+            (self.note_cut_off)(Some(system));
+        }
+    }
+
     /// The system the pass about to start is for; `None` for an automatic one.
     pub(in crate::gui_v2) fn begin_system(&mut self) -> Option<String> {
         self.system_now = self.wanted.clone();
-        if self.going_on {
+        if self.system_now.is_some() {
             // Before anything is read. The check notes it again once it has
             // saved something: should it bring EmuWiz down before that, the
             // next start takes the usual order.

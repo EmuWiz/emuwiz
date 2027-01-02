@@ -5177,6 +5177,7 @@ impl eframe::App for App {
         if !cfg!(test) {
             archivefs_core::dat::reaudit::finish_for_closing();
         }
+        self.auto_identify.closing_cuts_off();
         self.auto_identify.stop_for_session();
         self.saved_recheck.stop();
         // A running MAME check ends with the window, never left behind.
