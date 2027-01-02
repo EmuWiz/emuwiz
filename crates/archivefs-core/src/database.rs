@@ -14143,7 +14143,7 @@ fn scan_and_persist_folders_transaction(
                     &|area| {
                         folder_changed
                             .iter()
-                            .any(|(path, _)| path.starts_with(area))
+                            .any(|path: &PathBuf| path.starts_with(area))
                             || archives.iter().any(|archive| {
                                 archive.path.starts_with(area)
                                     && !archive.identity.inspection_problems.is_empty()
