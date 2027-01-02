@@ -259,6 +259,17 @@ fn blue_review_exposes_the_saved_fact_through_its_keyboard_disclosure() {
 }
 
 #[test]
+fn a_linked_folder_with_two_games_names_its_real_folder_and_no_fault() {
+    let mut report = report();
+    let fact = &mut report.evidence[0];
+    fact.provenance.method = archivefs_core::game_identity::SCUMMVM_IN_FOLDER.into();
+    fact.provenance.archive_path = "/real/Two games".into();
+    let text = render(&report.archive_path, Some(&report));
+    assert!(text.contains("Real folder: /real/Two games"), "{text}");
+    assert!(!text.contains("inconsistent"), "{text}");
+}
+
+#[test]
 fn saved_member_index_and_inconsistent_outer_attribution_are_explicit() {
     let mut saved = report();
     saved.evidence[0].provenance.archive_path = "another.zip".into();

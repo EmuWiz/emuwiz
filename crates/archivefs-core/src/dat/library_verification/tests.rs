@@ -3395,3 +3395,114 @@ fn an_archive_without_a_result_says_whether_it_is_incomplete_damaged_or_not_supp
         }
     }
 }
+
+/// GameCube discs kept as `.rvz` against a Redump list of `.iso` files: the
+/// disc inside is compared, a disc no list has is a real "in none", and a
+/// file that cannot be read is neither.
+#[test]
+fn a_gamecube_rvz_is_compared_by_the_disc_inside_it() {
+    use crate::dat::rvz_disc::{self, tests as made_up};
+    use sha1::Digest;
+    let mut f = Fixture::new();
+    f.write_dat("unused");
+    let file = |salt| made_up::rvz(&made_up::disc(salt), &Default::default());
+    let (listed, unlisted) = (file(3), file(4));
+    let disc = made_up::as_nod_reads(&listed);
+    let sha1: String = sha1::Sha1::digest(&disc)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let list = |extension: &str, sha1: &str| {
+        format!(
+            "<datafile><header><name>Nintendo - GameCube - Datfile</name><description>Nintendo - GameCube - Datfile</description><version>1</version><author>redump.org</author><homepage>redump.org</homepage></header><game name=\"Synthetic Disc (Europe)\"><rom name=\"Synthetic Disc (Europe).{extension}\" size=\"{}\" sha1=\"{sha1}\"/></game></datafile>",
+            disc.len()
+        )
+    };
+    std::fs::write(&f.dat, list("iso", &sha1)).unwrap();
+    f.add(1, "A name of my own.rvz", Some(&listed), Some("GameCube"));
+    f.add(2, "Other.rvz", Some(&unlisted), Some("GameCube"));
+    f.add(
+        3,
+        "Cut short.rvz",
+        Some(&listed[..listed.len() / 2]),
+        Some("GameCube"),
+    );
+    let preview = || {
+        preview_library_verification(f.resolved(), f.db.clone(), "GameCube".into(), None).unwrap()
+    };
+    let run = || {
+        preview()
+            .execute(&TrustedRoots::none(), &AtomicBool::new(false), &|_| {})
+            .unwrap()
+    };
+    let wii = made_up::Lies {
+        kind: Some(2),
+        ..Default::default()
+    };
+    let wii = made_up::rvz(&made_up::disc(5), &wii);
+    f.add(5, "Wii inside.rvz", Some(&wii), Some("GameCube"));
+    let totals = run();
+    assert_eq!(
+        (totals.verified, totals.no_match, totals.not_checked),
+        (1, 1, 2),
+        "{totals:?}"
+    );
+    let why = |totals: &VerificationTotals, name: &str| {
+        let found = totals.unchecked.iter().find(|one| one.path.ends_with(name));
+        found.map(|one| one.reason.clone())
+    };
+    assert_eq!(
+        why(&totals, "Cut short.rvz").as_deref(),
+        Some(rvz_disc::NOT_READ)
+    );
+    assert_eq!(
+        why(&totals, "Wii inside.rvz").as_deref(),
+        Some(rvz_disc::NOT_SUPPORTED)
+    );
+    for reason in [rvz_disc::NOT_READ, rvz_disc::NOT_SUPPORTED] {
+        assert!(crate::dat::reaudit::reason_is_definitive(reason));
+    }
+    assert_eq!(
+        crate::dat::collection_counts::plain_unsettled_reason(&format!(
+            "Not settled by Redump: {}",
+            rvz_disc::NOT_READ
+        )),
+        rvz_disc::NOT_READ_CAUSE
+    );
+    // The game is named as the disc, and verified by the disc's own SHA-1.
+    let db = Database::open_read_only(&f.db).unwrap();
+    let saved = db.library_dat_identities_for_item(1).unwrap();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(
+        saved[0].canonical.canonical_dat_name.as_deref(),
+        Some("Synthetic Disc (Europe)")
+    );
+    // What is kept as the file's checksum is the file's, not the disc's.
+    assert_ne!(saved[0].audited_hashes.sha1.as_deref(), Some(sha1.as_str()));
+
+    // A list of other discs never names the first one.
+    std::fs::write(&f.dat, list("iso", &"ab".repeat(20))).unwrap();
+    let totals = run();
+    assert_eq!((totals.verified, totals.no_match), (0, 2), "{totals:?}");
+    // The same file as a Wii game is not read at all.
+    f.add(4, "Wii.rvz", Some(&listed), Some("Wii"));
+    assert!(
+        !rvz_disc::is_gamecube_rvz(&f.root.join("Wii.rvz"), Some("Wii")),
+        "Wii discs are left out"
+    );
+}
+
+/// The words for a disc that was read and is in no list.
+#[test]
+fn a_disc_in_no_list_is_called_a_disc() {
+    use crate::dat::game_check::{CheckWhy, GameCheck};
+    let check = GameCheck {
+        why: CheckWhy::NoMatch,
+    };
+    let said = check.sentence_for(Path::new("/games/Disc.rvz"));
+    assert!(said.contains("this disc is in none of the lists"), "{said}");
+    assert_eq!(
+        check.sentence_for(Path::new("/games/Game.sfc")),
+        check.sentence()
+    );
+}

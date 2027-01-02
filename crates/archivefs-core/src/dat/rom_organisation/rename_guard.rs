@@ -51,6 +51,18 @@ impl<'a> LiveResolutions<'a> {
         }
     }
 
+    /// [`Self::read`] for a run over `games` games: for a few, each path is
+    /// asked for by itself (it has an index) instead of reading them all.
+    pub(crate) fn read_for(database: &'a crate::Database, games: usize) -> Self {
+        if games > super::run_cache::ASK_EACH_PATH {
+            return Self::read(database);
+        }
+        Self {
+            database,
+            ids: None,
+        }
+    }
+
     /// Exactly [`live_resolution_for`]'s answer: a path that is not in the
     /// library, or that two rows share, is `Unknown`. If the one-pass read
     /// failed, falls back to `live_resolution_for` itself.

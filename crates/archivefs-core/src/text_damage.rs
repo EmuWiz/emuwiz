@@ -434,7 +434,26 @@ pub fn detect_game(
     folder: &Path,
     executable: &Path,
 ) -> Result<ScummVmDetectedGame, ScummVmDetectionError> {
-    let answer = detect_scummvm_directory_with_executable(folder, executable);
+    detect_games(folder, executable).0
+}
+
+/// [`detect_game`], and every game of a folder that holds several.
+pub(crate) fn detect_games(
+    folder: &Path,
+    executable: &Path,
+) -> (
+    Result<ScummVmDetectedGame, ScummVmDetectionError>,
+    Vec<ScummVmDetectedGame>,
+) {
+    let (answer, games) = crate::scummvm_detection::detect_game_to_play(folder, executable);
+    (or_repaired(folder, executable, answer), games)
+}
+
+fn or_repaired(
+    folder: &Path,
+    executable: &Path,
+    answer: Result<ScummVmDetectedGame, ScummVmDetectionError>,
+) -> Result<ScummVmDetectedGame, ScummVmDetectionError> {
     let unknown = match &answer {
         Ok(game) => game.unknown_variant,
         Err(error) => *error == ScummVmDetectionError::NoMatch,

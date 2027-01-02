@@ -618,7 +618,221 @@ pub fn ranked_catalogues(platform: &str, rows: &[InstalledCatalogueSummary]) -> 
         .collect()
 }
 
-fn catalogue_tiers(platform: &str, rows: &[InstalledCatalogueSummary]) -> [Vec<usize>; 4] {
+/// Why a list stands where it does among those that fit a system.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ListStanding {
+    /// The person set this list to the system.
+    ChosenByPerson,
+    /// From a source the system's games are normally listed by.
+    MainSource,
+    OtherSource,
+}
+
+/// One of the lists that fit a system.
+#[derive(Debug, Clone)]
+pub struct FittingList {
+    /// With the kind of list filled in, also where the summary leaves it open.
+    pub summary: InstalledCatalogueSummary,
+    pub standing: ListStanding,
+    /// The place of its source: those the system is normally listed by, then
+    /// the others in one fixed order.
+    source: usize,
+    /// The numbers of its version, where known: of two lists from one source
+    /// the newer goes first.
+    version: Option<Vec<u64>>,
+    /// A special variant (Flux, Digital and the like) comes after the plain
+    /// list of the same standing.
+    pub variant: bool,
+}
+
+impl FittingList {
+    /// Lower goes first; equal means neither is trusted above the other.
+    pub fn rank(&self) -> ListRank<'_> {
+        let newest_first = std::cmp::Reverse(self.version.as_deref());
+        (self.standing, self.source, self.variant, newest_first)
+    }
+}
+
+/// The order of the lists of one system: see [`FittingList::rank`].
+pub type ListRank<'a> = (
+    ListStanding,
+    usize,
+    bool,
+    std::cmp::Reverse<Option<&'a [u64]>>,
+);
+
+/// The numbers in a version or date, in their order: "0.174" before "0.262".
+fn version_numbers(version: &str) -> Option<Vec<u64>> {
+    let numbers: Vec<u64> = version
+        .split(|c: char| !c.is_ascii_digit())
+        .filter_map(|part| part.parse().ok())
+        .collect();
+    (!numbers.is_empty()).then_some(numbers)
+}
+
+/// EVERY usable list of a system, in the order to ask them. Several lists are
+/// no contradiction: they go together, each for what the ones before it do
+/// not know. Whether they contradict each other can only be said of one game,
+/// by [`by_standing`].
+pub fn fitting_lists(platform: &str, inputs: CatalogueInventoryInputs<'_>) -> Vec<FittingList> {
+    let primary = primary_sources(platform);
+    let mut lists: Vec<FittingList> = usable_lists_of(platform, inputs)
+        .into_iter()
+        .map(|mut summary| {
+            let kind = ecosystem_of(&summary, inputs);
+            if let Some(kind) = kind {
+                summary.ecosystem = EvidenceValue::Confirmed(kind);
+            }
+            let place = primary.iter().position(|own| Some(*own) == kind);
+            let chosen = crate::dat::sources::PlatformProvenance::ChosenByPerson;
+            let standing = if summary.platform_origin == chosen {
+                ListStanding::ChosenByPerson
+            } else if place.is_some() {
+                ListStanding::MainSource
+            } else {
+                ListStanding::OtherSource
+            };
+            FittingList {
+                source: place.unwrap_or_else(|| {
+                    primary.len() + kind.map_or(usize::MAX / 2, |kind| kind as usize)
+                }),
+                version: summary
+                    .revision
+                    .clone()
+                    .or_else(|| recorded_version(&summary, inputs))
+                    .and_then(|version| version_numbers(&version)),
+                variant: is_variant_name(&summary.display_name),
+                summary,
+                standing,
+            }
+        })
+        .collect();
+    // Stable: within one rank the inventory's own order stays.
+    lists.sort_by(|a, b| a.rank().cmp(&b.rank()));
+    lists
+}
+
+/// Lists the person added for a system and has in use, that cannot be used
+/// now: their file is gone, damaged, or changed since it was checked. Each
+/// with the kind of list it was when last read.
+pub(crate) fn lists_out_of_reach(
+    platform: &str,
+    inputs: CatalogueInventoryInputs<'_>,
+) -> Vec<(String, Option<DatEcosystem>)> {
+    list_installed_catalogues(inputs)
+        .into_iter()
+        .filter(|row| {
+            matches!(
+                row.availability,
+                CatalogueAvailability::Missing { .. }
+                    | CatalogueAvailability::Corrupt { .. }
+                    | CatalogueAvailability::NeedsValidation { .. }
+            )
+        })
+        .filter(|row| is_for(row, platform))
+        .filter_map(|row| {
+            let entry = local_entry(&row, inputs)?;
+            let kind = entry.health.header.as_ref().and_then(|h| h.ecosystem);
+            (entry.enabled && entry.kind == DatSourceKind::File).then_some((row.display_name, kind))
+        })
+        .collect()
+}
+
+fn is_for(row: &InstalledCatalogueSummary, platform: &str) -> bool {
+    matches!(
+        &row.platform,
+        EvidenceValue::Assigned(own) | EvidenceValue::Confirmed(own)
+            if platform_matches(own, platform)
+    )
+}
+
+/// The entry of a list the person added.
+fn local_entry<'a>(
+    list: &InstalledCatalogueSummary,
+    inputs: CatalogueInventoryInputs<'a>,
+) -> Option<&'a DatSourceEntry> {
+    let CatalogueRef::Local { source_id, .. } = &list.reference else {
+        return None;
+    };
+    let entries = inputs.local_registry.entries();
+    entries.iter().find(|entry| entry.id == *source_id)
+}
+
+/// The version its last check read from an arcade list the person added.
+fn recorded_version(
+    list: &InstalledCatalogueSummary,
+    inputs: CatalogueInventoryInputs<'_>,
+) -> Option<String> {
+    match local_entry(list, inputs)?
+        .health
+        .arcade_catalogue_revisions
+        .as_slice()
+    {
+        [one] => one.version.clone(),
+        _ => None,
+    }
+}
+
+/// Whose list this is. A list the person added does not say so in its
+/// summary: its checked header does, or the list itself.
+fn ecosystem_of(
+    list: &InstalledCatalogueSummary,
+    inputs: CatalogueInventoryInputs<'_>,
+) -> Option<DatEcosystem> {
+    let header = || {
+        local_entry(list, inputs)?
+            .health
+            .current_header()?
+            .ecosystem
+    };
+    list.ecosystem
+        .confirmed()
+        .copied()
+        .or_else(header)
+        .or_else(|| Some(resolve_catalogue(&list.reference, inputs).ok()?.ecosystem))
+}
+
+/// What the lists that know a game say of it together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TogetherSaid<T> {
+    Nothing,
+    /// The answer of the first list that knows it.
+    One(T),
+    /// Lists trusted alike say different things: only a person can tell.
+    /// The first of the answers.
+    Contradict(T),
+}
+
+/// Puts the answers of several lists together, each with its list's rank. A
+/// list only contradicts one of its own rank; one of a lower rank is passed
+/// over.
+pub fn by_standing<R: Ord, T>(
+    answers: impl IntoIterator<Item = (R, T)>,
+    same: impl Fn(&T, &T) -> bool,
+) -> TogetherSaid<T> {
+    let mut best: Option<(R, T, bool)> = None;
+    for (rank, answer) in answers {
+        best = Some(match best {
+            None => (rank, answer, false),
+            Some((held, first, differ)) => match rank.cmp(&held) {
+                std::cmp::Ordering::Less => (rank, answer, false),
+                std::cmp::Ordering::Greater => (held, first, differ),
+                std::cmp::Ordering::Equal => {
+                    let differ = differ || !same(&first, &answer);
+                    (held, first, differ)
+                }
+            },
+        });
+    }
+    match best {
+        None => TogetherSaid::Nothing,
+        Some((_, answer, false)) => TogetherSaid::One(answer),
+        Some((_, answer, true)) => TogetherSaid::Contradict(answer),
+    }
+}
+
+/// The sources a system's games are normally listed by, best first.
+fn primary_sources(platform: &str) -> Vec<DatEcosystem> {
     use crate::dat::coverage_expectations::{
         CoverageSourceRole, ExpectedAuthoritativeSource, PlatformCoverageExpectation,
         expected_authoritative_coverage,
@@ -634,13 +848,17 @@ fn catalogue_tiers(platform: &str, rows: &[InstalledCatalogueSummary]) -> [Vec<u
             .collect(),
         _ => Vec::new(),
     };
-    let primary: Vec<DatEcosystem> = sources
+    sources
         .into_iter()
         .filter_map(|source| match source {
             ExpectedAuthoritativeSource::Dat(ecosystem) => Some(ecosystem),
             _ => None,
         })
-        .collect();
+        .collect()
+}
+
+fn catalogue_tiers(platform: &str, rows: &[InstalledCatalogueSummary]) -> [Vec<usize>; 4] {
+    let primary = primary_sources(platform);
     let mut tiers: [Vec<usize>; 4] = Default::default();
     for (index, row) in rows.iter().enumerate() {
         let is_primary = row
@@ -880,7 +1098,7 @@ pub(crate) enum ManagedRowState {
     },
 }
 
-fn managed_descriptors(
+pub(crate) fn managed_descriptors(
     managed_sources: &ManagedDatSources,
     provider: ManagedDatProvider,
 ) -> Vec<Result<ManagedDatSourceDescriptor, CatalogueResolveError>> {
@@ -1705,17 +1923,7 @@ pub fn resolve_catalogue_for_platform(
     platform_display: &str,
     inputs: CatalogueInventoryInputs<'_>,
 ) -> Result<ResolvedCatalogue, CatalogueResolveError> {
-    let summaries = list_installed_catalogues(inputs);
-    let candidates: Vec<&InstalledCatalogueSummary> = summaries
-        .iter()
-        .filter(|row| row.capabilities.single_catalogue_1g1r)
-        .filter(|row| match &row.platform {
-            EvidenceValue::Assigned(p) | EvidenceValue::Confirmed(p) => {
-                platform_matches(p, platform_display)
-            }
-            _ => false,
-        })
-        .collect();
+    let candidates = usable_lists_of(platform_display, inputs);
 
     match candidates.as_slice() {
         [] => Err(CatalogueResolveError::NoCatalogueForPlatform {
@@ -1740,9 +1948,21 @@ pub fn resolve_catalogue_for_platform(
         }
         many => Err(CatalogueResolveError::MultipleCandidates {
             platform: platform_display.to_string(),
-            candidates: many.iter().map(|row| (*row).clone()).collect(),
+            candidates: many.to_vec(),
         }),
     }
+}
+
+/// The single lists in use that are for this system.
+fn usable_lists_of(
+    platform_display: &str,
+    inputs: CatalogueInventoryInputs<'_>,
+) -> Vec<InstalledCatalogueSummary> {
+    list_installed_catalogues(inputs)
+        .into_iter()
+        .filter(|row| row.capabilities.single_catalogue_1g1r)
+        .filter(|row| is_for(row, platform_display))
+        .collect()
 }
 
 /// Enabled catalogues set to a system that no platform-scoped check uses

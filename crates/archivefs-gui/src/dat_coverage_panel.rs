@@ -308,7 +308,7 @@ pub(crate) fn project_arcade(coverage: &ArcadeDatSetCoverage) -> ArcadeCoverageV
 // Rendering
 // ---------------------------------------------------------------------------
 
-fn thousands(value: usize) -> String {
+pub(crate) fn thousands(value: usize) -> String {
     group_thousands(value as u64)
 }
 

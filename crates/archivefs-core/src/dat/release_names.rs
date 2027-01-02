@@ -73,9 +73,11 @@ pub fn plain_name(names: &[&str]) -> Option<usize> {
 
 /// How authoritative a list's names are: 0 for the primary providers
 /// (No-Intro, Redump), 1 for the others, 2 added when the list is a variant
-/// (Flux, Bitstream, ...), 4 added for a list of unofficial releases
-/// ([`lists_unofficial_releases`]): it never goes before an official list, a
-/// variant included. The lower one names the game. A MAME software list only
+/// (Flux, Bitstream, ...), 4 added for a list of a part of the system
+/// ([`super::catalogue_recognition::lists_part_of_a_system`]), 8 for a list of unofficial releases
+/// ([`lists_unofficial_releases`]): a part never goes before a game list, an
+/// unofficial list never before an official one, a variant included. The
+/// lower one names the game. A MAME software list only
 /// supports: it never goes before a catalogue that names games.
 pub fn naming_rank(ecosystem: super::model::DatEcosystem, list: &str) -> u8 {
     use super::model::DatEcosystem as E;
@@ -83,16 +85,28 @@ pub fn naming_rank(ecosystem: super::model::DatEcosystem, list: &str) -> u8 {
         return u8::MAX;
     }
     let base = u8::from(!matches!(ecosystem, E::NoIntro | E::Redump));
-    base + 2 * u8::from(list.contains('(')) + UNOFFICIAL * u8::from(lists_unofficial_releases(list))
+    let weight = if lists_unofficial_releases(list) {
+        UNOFFICIAL
+    } else if ecosystem == E::Tosec && super::catalogue_recognition::lists_part_of_a_system(list) {
+        PART
+    } else {
+        0
+    };
+    base + 2 * u8::from(list.contains('(')) + weight
 }
+
+/// What [`naming_rank`] adds for a list of a part of the system; more than any
+/// game list can have.
+const PART: u8 = 4;
 
 /// What [`naming_rank`] adds for a list of unofficial releases; more than any
 /// official list can have.
-const UNOFFICIAL: u8 = 4;
+const UNOFFICIAL: u8 = 8;
 
 /// What is added for what is left of an older revision: every list in its
 /// newest form names a game before it.
-const OLDER: u8 = 8;
+/// Nothing [`naming_rank`] gives reaches it.
+const OLDER: u8 = 16;
 
 /// `rank` for what is left of an older revision.
 pub(crate) fn rank_of_older_part(rank: u8) -> u8 {
@@ -104,10 +118,12 @@ pub(crate) fn ranks_as_older_part(rank: u8) -> bool {
     rank != u8::MAX && rank & OLDER != 0
 }
 
-/// Whether `rank`, from [`naming_rank`], is that of a list of unofficial
-/// releases. A MAME software list is none.
-pub fn ranks_as_unofficial(rank: u8) -> bool {
-    rank != u8::MAX && rank & UNOFFICIAL != 0
+/// How much a list with `rank` has to say against another: 0 a game list, 1 a
+/// list of a part of the system, 2 one of unofficial releases. A match by a
+/// lower one stands, whatever a higher one is unsure of. What is left of an
+/// older revision weighs what its list does.
+pub fn weight_of(rank: u8) -> u8 {
+    ((rank & !OLDER) / PART).min(2)
 }
 
 /// Whether a list, by its own name, holds aftermarket, homebrew, translated or

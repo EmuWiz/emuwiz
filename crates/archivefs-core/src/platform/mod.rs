@@ -1810,6 +1810,7 @@ pub const PLATFORMS: &[Platform] = &[
         folder_aliases: &[
             "pcenginecd",
             "turbografxcd",
+            "turbografx16cd",
             "tgcd",
             "necpcenginecd",
             "pcecd",

@@ -95,7 +95,8 @@ mod arrivals;
 pub mod automatic_titles;
 mod cd32_installs;
 mod disc_layout;
-mod library_platforms;
+pub use disc_layout::system_is_only_from_a_folder;
+pub mod library_platforms;
 pub mod library_titles;
 mod new_folder;
 #[cfg(test)]
@@ -187,9 +188,9 @@ pub(crate) use dat_current::OtherCatalogueNames;
 #[cfg(test)]
 pub(crate) use dat_current::verified_content_sha256;
 pub use dat_current::{
-    CatalogueSet, CurrentLibraryDatEvidence, DatNameDecision, DatRecheckAttempt,
-    SOFTWARE_LIST_NAMES_NO_FILE, SavedDatEvidenceRow, SavedDatEvidenceStatus, VerifiedDatEvidence,
-    VerifiedDatName, VerifiedSystem, WeakStorageMatch, WeakStorageOutcome,
+    CatalogueSet, CatalogueSetNoMatch, CurrentLibraryDatEvidence, DatNameDecision,
+    DatRecheckAttempt, SOFTWARE_LIST_NAMES_NO_FILE, SavedDatEvidenceRow, SavedDatEvidenceStatus,
+    VerifiedDatEvidence, VerifiedDatName, VerifiedSystem, WeakStorageMatch, WeakStorageOutcome,
     names_games_by_short_code,
 };
 #[cfg(test)]
@@ -6604,16 +6605,29 @@ impl Database {
     /// is stable across renders instead of depending on SQLite's
     /// unspecified row order.
     pub fn list_source_folders(&self) -> Result<Vec<SourceFolderRecord>> {
+        self.read_source_folders(
+            "(SELECT COUNT(*) FROM archives a LEFT JOIN platform_assignments pa ON pa.archive_id = a.id \
+              WHERE a.source_folder_id = sf.id AND a.last_verified_missing_at IS NULL AND pa.platform IS NULL)",
+        )
+    }
+
+    /// [`Self::list_source_folders`] without counting the games that have no
+    /// system (`unknown_archive_count` is 0): that count reads every game of
+    /// the library, and a rename only asks which folder a game is in.
+    pub(crate) fn source_folders_uncounted(&self) -> Result<Vec<SourceFolderRecord>> {
+        self.read_source_folders("0")
+    }
+
+    fn read_source_folders(&self, unknown_count: &str) -> Result<Vec<SourceFolderRecord>> {
         let mut statement = self
             .connection
-            .prepare(
+            .prepare(&format!(
                 "SELECT sf.id, sf.path, sf.first_seen_at, sf.last_scan_status, sf.last_scan_error, \
                  sf.last_scan_at, sf.last_successful_scan_at, sf.last_archive_count, sf.assigned_platform, sf.source_role, \
-                 (SELECT COUNT(*) FROM archives a LEFT JOIN platform_assignments pa ON pa.archive_id = a.id \
-                  WHERE a.source_folder_id = sf.id AND a.last_verified_missing_at IS NULL AND pa.platform IS NULL) \
+                 {unknown_count} \
                  FROM source_folders sf WHERE sf.removed_from_config_at IS NULL \
                  ORDER BY sf.first_seen_at ASC, sf.id ASC",
-            )
+            ))
             .map_err(|error| db_error("failed to prepare source folder listing", error))?;
 
         let rows = statement
@@ -28402,7 +28416,9 @@ echo "$out"
                 // FBNeo name arcade machines and are left unassigned, so the
                 // guard's arcade rule is what these tests exercise.
                 configured_platform: match id {
-                    "no-intro-gba" => Some("Game Boy Advance".into()),
+                    "no-intro-gba" | "no-intro-gba-again" | "tosec-gba" => {
+                        Some("Game Boy Advance".into())
+                    }
                     "no-intro-snk" => Some("NeoGeo".into()),
                     id if id == "fbneo" || id == "mame" || id.starts_with("mame:") => None,
                     _ => Some("NES".into()),
@@ -30297,6 +30313,82 @@ echo "$out"
 
             fn assigned(platform: &'static str) -> CoverageSourceScope<'static> {
                 CoverageSourceScope::assigned_to(platform, Some("v1"))
+            }
+
+            /// The No-Intro list registered twice gives one file two saved
+            /// results; it is still one file of the collection.
+            #[test]
+            fn a_file_counts_once_for_each_provider_that_verified_it() {
+                let (root, mut database) = open("cov-by-provider");
+                let a = on_platform(&mut database, "A.gba", "Game Boy Advance");
+                let b = on_platform(&mut database, "B.gba", "Game Boy Advance");
+                on_platform(&mut database, "C.gba", "Game Boy Advance");
+                persist_verified(&mut database, a, "no-intro-gba", "Game A");
+                persist_verified(&mut database, a, "no-intro-gba-again", "Game A");
+                persist_verified(&mut database, b, "no-intro-gba", "Game B");
+                let tosec = database
+                    .persist_library_dat_identity(
+                        a,
+                        &verified(
+                            "tosec-gba",
+                            DatEcosystem::Tosec,
+                            Some("v1"),
+                            "Game A",
+                            DatAuditCompleteness::Exhaustive,
+                        ),
+                    )
+                    .unwrap();
+                // A list set up for another system is refused, not saved.
+                assert_eq!(tosec, LibraryDatIdentityPersistOutcome::Inserted);
+                assert!(summary_for(&database, a, "no-intro-gba-again").is_verified());
+
+                let counts = database.verified_files_by_ecosystem().unwrap();
+                let mut gba = counts["Game Boy Advance"].clone();
+                gba.sort();
+                assert_eq!(gba, [(DatEcosystem::NoIntro, 2), (DatEcosystem::Tosec, 1)]);
+
+                database.close().unwrap();
+                let _ = fs::remove_dir_all(&root);
+            }
+
+            /// Arcade games are saved as sets: a complete one counts for MAME
+            /// beside files matched by themselves, and never twice.
+            #[test]
+            fn a_complete_arcade_set_counts_for_its_provider() {
+                let (root, mut database) = open("cov-sets-by-provider");
+                let whole = "\"complete\"";
+                let fine = "\"satisfied\"";
+                let mame = Some("\"m_a_m_e_arcade\"");
+                for (name, state, needs, list, stale) in [
+                    ("whole.zip", whole, fine, mame, false),
+                    ("alone.zip", whole, "\"not_applicable\"", None, false),
+                    ("part.zip", "\"incomplete\"", fine, mame, false),
+                    ("no-parent.zip", whole, "\"missing\"", mame, false),
+                    ("earlier.zip", whole, fine, mame, true),
+                ] {
+                    let id = on_platform(&mut database, name, "Arcade");
+                    // The same set by two lists is one file.
+                    for source in ["mame-a", "mame-b"] {
+                        database
+                            .connection
+                            .execute(
+                                "INSERT INTO dat_set_audit_results \
+                                 (archive_id, archive_path, source_id, game_name, platform, \
+                                  set_state_json, dependency_state_json, ecosystem, \
+                                  audited_at, stale) \
+                                 VALUES (?1, ?2, ?3, 'set', 'arcade', ?4, ?5, ?6, '1', ?7)",
+                                params![id, name.as_bytes(), source, state, needs, list, stale],
+                            )
+                            .unwrap();
+                    }
+                }
+                let counts = database.verified_files_by_ecosystem().unwrap();
+                assert_eq!(counts["Arcade"], [(DatEcosystem::MAMESoftwareList, 2)]);
+                let lacking = database.incomplete_sets_by_ecosystem().unwrap();
+                assert_eq!(lacking["Arcade"], [(DatEcosystem::MAMESoftwareList, 2)]);
+
+                database.close().unwrap();
+                let _ = fs::remove_dir_all(&root);
             }
 
             // --- explicit-platform scope (items 7-11, 15) --------------

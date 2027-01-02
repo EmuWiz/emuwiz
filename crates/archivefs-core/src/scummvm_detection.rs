@@ -338,12 +338,121 @@ pub fn detect_scummvm_directory_with_executable(
     path: &Path,
     executable: &Path,
 ) -> Result<ScummVmDetectedGame, ScummVmDetectionError> {
-    let games = detect_candidates(path, executable)?;
-    match games.len() {
-        0 => Err(ScummVmDetectionError::NoMatch),
-        1 => Ok(games.into_iter().next().expect("one game")),
-        count => Err(ScummVmDetectionError::Ambiguous(count)),
+    the_folders_game(path, &detect_candidates(path, executable)?)
+}
+
+/// The one game of `games` a folder stands for: the only one, or of several
+/// the one the folder's own marker names.
+fn the_folders_game(
+    path: &Path,
+    games: &[ScummVmDetectedGame],
+) -> Result<ScummVmDetectedGame, ScummVmDetectionError> {
+    match games {
+        [] => Err(ScummVmDetectionError::NoMatch),
+        [game] => Ok(game.clone()),
+        _ => named_by_marker(path, games)
+            .cloned()
+            .ok_or(ScummVmDetectionError::Ambiguous(games.len())),
     }
+}
+
+/// The one game of `games` the folder's own marker names exactly.
+fn named_by_marker<'a>(
+    folder: &Path,
+    games: &'a [ScummVmDetectedGame],
+) -> Option<&'a ScummVmDetectedGame> {
+    let marker = marker_game_id(folder)?;
+    let mut named = games.iter().filter(|game| match marker.split_once(':') {
+        Some((engine, id)) => engine == game.engine_id && id == game.game_id,
+        None => marker == game.game_id,
+    });
+    named.next().filter(|_| named.next().is_none())
+}
+
+/// Under this name the player's choice for a folder that holds several games
+/// is kept beside the emulator choices ([`crate::launch::launch_choice`]). It
+/// is no system's name, so an EmuWiz that does not know it passes it over.
+const FOLDER_CHOICES: &str = "ScummVM folder";
+
+#[cfg(test)]
+thread_local! {
+    /// Where tests keep choices; `None`: nowhere.
+    static TEST_CHOICES: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn choices_file() -> Result<PathBuf, String> {
+    TEST_CHOICES
+        .with_borrow(Clone::clone)
+        .ok_or_else(|| "no choices in this test".into())
+}
+
+#[cfg(not(test))]
+fn choices_file() -> Result<PathBuf, String> {
+    crate::launch::launch_choice::default_launch_preferences_path()
+}
+
+/// Plays `game` (`engine:game`) of the several in `folder` from now on.
+/// `folder` is the real one
+/// ([`crate::game_identity::GameIdentityReport::scummvm_games_folder`]).
+pub fn choose_game_in_folder(folder: &Path, game: &str) -> Result<(), String> {
+    let name = folder
+        .to_str()
+        .ok_or("the folder's name cannot be written down")?;
+    let choice = crate::launch::launch_choice::LaunchPreference::game(FOLDER_CHOICES, name, game);
+    crate::launch::launch_choice::set_launch_preference_at(&choices_file()?, &choice)
+}
+
+/// The player's choice for `folder`, which may be reached through a link.
+/// Reads the disk: not for the drawing thread.
+pub fn chosen_game_in_folder(folder: &Path) -> Option<String> {
+    let saved =
+        crate::launch::launch_choice::load_launch_preferences_at(&choices_file().ok()?).ok()?;
+    let mut saved = saved
+        .into_iter()
+        .filter(|choice| choice.platform_id == FOLDER_CHOICES)
+        .peekable();
+    saved.peek()?;
+    let folder = folder.canonicalize().ok()?;
+    saved
+        .find(|choice| choice.game_key.as_deref() == folder.to_str())
+        .map(|choice| choice.option_id)
+}
+
+/// The game Play starts from `folder`: where it holds several, the one the
+/// player chose. For everything that is about that one game.
+pub fn detect_chosen_game_with_executable(
+    folder: &Path,
+    executable: &Path,
+) -> Result<ScummVmDetectedGame, ScummVmDetectionError> {
+    detect_game_to_play(folder, executable).0
+}
+
+/// The game to play from a folder, and every game in it where there are
+/// several. The player's choice counts only while ScummVM still finds it.
+pub(crate) fn detect_game_to_play(
+    folder: &Path,
+    executable: &Path,
+) -> (
+    Result<ScummVmDetectedGame, ScummVmDetectionError>,
+    Vec<ScummVmDetectedGame>,
+) {
+    let games = match detect_candidates(folder, executable) {
+        Ok(games) => games,
+        Err(error) => return (Err(error), Vec::new()),
+    };
+    if games.len() < 2 {
+        return (the_folders_game(folder, &games), Vec::new());
+    }
+    let chosen = chosen_game_in_folder(folder).and_then(|wanted| {
+        games
+            .iter()
+            .find(|game| format!("{}:{}", game.engine_id, game.game_id) == wanted)
+            .cloned()
+    });
+    let game = chosen.map_or_else(|| the_folders_game(folder, &games), Ok);
+    (game, games)
 }
 
 /// Shared plumbing behind both [`detect_scummvm_directory_with_executable`]
@@ -404,7 +513,7 @@ fn detect_output(
     let anchor = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let games = parse_detection_output_for(&output, Some(&anchor))?;
     Ok((
-        dedupe_candidates(games),
+        known_before_guessed(dedupe_candidates(games)),
         String::from_utf8_lossy(&messages).into_owned(),
     ))
 }
@@ -986,6 +1095,39 @@ fn read_bounded(mut reader: impl Read, max: usize) -> Vec<u8> {
     bytes
 }
 
+/// `None`: ScummVM knows every game it names. Otherwise it says "unknown game
+/// variant" (its lines are wrapped, so the words may be on two), and these are
+/// the engines that only guess; none named, all do.
+fn guessed_engines(text: &str) -> Option<Vec<&str>> {
+    let mut words = text.split_whitespace();
+    let marker: Vec<&str> = UNKNOWN_VARIANT_MARKER.split(' ').collect();
+    let said = std::iter::from_fn(|| {
+        let here: Vec<&str> = words
+            .clone()
+            .take(marker.len())
+            .map(|word| word.trim_end_matches('.'))
+            .collect();
+        words.next()?;
+        Some(here)
+    })
+    .any(|here| here == marker);
+    said.then(|| {
+        text.lines()
+            .filter_map(|line| line.trim().strip_prefix("Matched game IDs for the "))
+            .filter_map(|rest| rest.split_once(" engine").map(|(engine, _)| engine))
+            .collect()
+    })
+}
+
+/// A game ScummVM knows goes before one that another engine only guesses from
+/// a file name or an empty file.
+fn known_before_guessed(mut games: Vec<ScummVmDetectedGame>) -> Vec<ScummVmDetectedGame> {
+    if games.iter().any(|game| !game.unknown_variant) {
+        games.retain(|game| !game.unknown_variant);
+    }
+    games
+}
+
 /// Parses the stable, documented `--detect` list shape emitted by ScummVM.
 /// Only explicit `Game: engine:gameid` records are accepted; arbitrary text,
 /// filenames, and descriptions never become identity.
@@ -1004,7 +1146,12 @@ fn parse_detection_output_for(
 ) -> Result<Vec<ScummVmDetectedGame>, ScummVmDetectionError> {
     let text = std::str::from_utf8(output)
         .map_err(|_| ScummVmDetectionError::MalformedOutput("output is not UTF-8".into()))?;
-    let unknown_variant = text.contains(UNKNOWN_VARIANT_MARKER);
+    let guessed = guessed_engines(text);
+    let unknown_variant = |game: &ScummVmDetectedGame| {
+        guessed
+            .as_ref()
+            .is_some_and(|engines| engines.is_empty() || engines.contains(&game.engine_id.as_str()))
+    };
     if let Some(table) = parse_detection_table(text, folder)? {
         if let Some(line) = table.unreadable.first() {
             return Err(ScummVmDetectionError::MalformedOutput(format!(
@@ -1015,7 +1162,7 @@ fn parse_detection_output_for(
             .rows
             .into_iter()
             .map(|(mut game, _)| {
-                game.unknown_variant = unknown_variant;
+                game.unknown_variant = unknown_variant(&game);
                 game
             })
             .collect());
@@ -1064,7 +1211,7 @@ fn parse_detection_output_for(
         games.push(game);
     }
     for game in &mut games {
-        game.unknown_variant = unknown_variant;
+        game.unknown_variant = unknown_variant(game);
     }
     if games.is_empty()
         && !text.contains("no game")
@@ -2109,13 +2256,37 @@ fn analyse_detection_output(
         by_path.entry(path).or_default().push(game);
     }
     let mut unique: Vec<(PathBuf, ScummVmDetectedGame)> = Vec::new();
+    let mut two_names = Vec::new();
     for (path, games) in by_path {
         let games = dedupe_candidates(games);
         match games.len() {
             1 => unique.push((path, games.into_iter().next().expect("one game"))),
+            _ => two_names.push((path, games)),
+        }
+    }
+    // Two names for one folder: settled where one is only a guess, or where the
+    // folder's marker names one (the player can choose the other). Inside the
+    // folder of another game it stays as it was, reported only.
+    for (path, games) in two_names {
+        let in_a_game = unique
+            .iter()
+            .any(|(other, _)| other != &path && path.starts_with(other));
+        let settles = guessed_engines(text).is_some() || named_by_marker(&path, &games).is_some();
+        match (!in_a_game && settles).then(|| confirm(&path)) {
+            Some(Ok(known))
+                if !known.unknown_variant
+                    && games.iter().any(|game| {
+                        game.engine_id == known.engine_id && game.game_id == known.game_id
+                    }) =>
+            {
+                discovery
+                    .games
+                    .push(DiscoveredScummVmGame { path, game: known });
+            }
             _ => discovery.ambiguous.push(path),
         }
     }
+    let settled = std::mem::take(&mut discovery.games);
     let candidates = unique.clone();
     // Innermost first: a folder inside is settled before the one around it.
     for (path, game) in unique.into_iter().rev() {
@@ -2177,7 +2348,8 @@ fn analyse_detection_output(
             _ => discovery.rejected.push(path),
         }
     }
-    discovery.games.reverse();
+    discovery.games.extend(settled);
+    discovery.games.sort_by(|a, b| a.path.cmp(&b.path));
     discovery.unknown_variants.reverse();
     discovery.rejected.reverse();
     discovery.same_game = same_game_folders(&discovery.games);
@@ -4021,6 +4193,131 @@ queen:queen                    Flight of the Amazon Queen (CD/DOS/English)      
                 "ScummVM detected no game in this folder".to_string()
             )
         );
+    }
+
+    /// What ScummVM 2.9 prints for these folders, wrapped lines included.
+    #[cfg(unix)]
+    #[test]
+    fn a_known_game_goes_before_another_engines_guess() {
+        let root = tempfile::tempdir().unwrap();
+        let games = root.path().join("games");
+        let detector = write_fixture(
+            root.path(),
+            "detector",
+            br#"#!/bin/sh
+for a in "$@"; do case "$a" in --path=*) p="${a#--path=}";; --recursive) rec=1;; esac; done
+if [ -n "$rec" ]; then list=$(find "$p" -mindepth 1 -type d | sort); else list="$p"; fi
+echo "$list" | while read -r d; do
+  [ -e "$d/guess" ] && printf "The game in '%s' seems to be an unknown game\nvariant.\n\nMatched game IDs for the director engine: iwave-mac\n\n  {\"!\", 0, \"\", 0},\n\n" "$(basename "$d")"
+done
+printf '%-30s %-58s %s\n' GameID Description 'Full Path'
+printf '%-30s %-58s %s\n' '------------------------------' '----------------------------------------------------------' '---------'
+echo "$list" | while read -r d; do
+  [ -e "$d/guess" ] && printf '%-30s %-58s %s\n' director:iwave 'Interactive Wave (Issue 1/Macintosh/English)' "$d"
+  [ -e "$d/known" ] && printf '%-30s %-58s %s\n' sci:astrochicken 'Astro Chicken (DOS/English)' "$d"
+  [ -e "$d/other" ] && printf '%-30s %-58s %s\n' sci:shield "Behind the Developer's Shield (DOS/English)" "$d"
+done
+exit 0
+"#,
+        );
+        let put = |name: &str, files: &[&str]| {
+            let folder = games.join(name);
+            fs::create_dir_all(&folder).unwrap();
+            for file in files {
+                fs::write(folder.join(file), name).unwrap();
+            }
+            folder
+        };
+        let astro = put("Astro Chicken", &["known", "guess"]);
+        let only_guess = put("Only a guess", &["guess"]);
+        let two = put("Two known", &["known", "other"]);
+        let marked = put("Marked", &["known", "other"]);
+        fs::write(marked.join("x.scummvm"), "shield").unwrap();
+        let found = discover_scummvm_game_directories(&games, &detector).unwrap();
+        let listed: Vec<_> = found
+            .games
+            .iter()
+            .map(|game| (game.path.clone(), game.game.game_id.clone()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (astro.clone(), "astrochicken".to_string()),
+                (marked.clone(), "shield".to_string())
+            ]
+        );
+        assert_eq!(
+            found.ambiguous,
+            std::slice::from_ref(&two),
+            "two known: not guessed"
+        );
+        assert_eq!(found.unknown_variants.len(), 1);
+        assert_eq!(found.unknown_variants[0].path, only_guess);
+        // Play asks the same way.
+        let played = detect_scummvm_directory_with_executable(&astro, &detector).unwrap();
+        assert_eq!(played.game_id, "astrochicken");
+        assert!(!played.unknown_variant);
+        assert!(matches!(
+            detect_scummvm_directory_with_executable(&two, &detector),
+            Err(ScummVmDetectionError::Ambiguous(2))
+        ));
+        // Both games of a folder can be played: the marker's, or the other
+        // once the player chose it. What is listed stays.
+        let report = |folder: &Path| {
+            crate::game_identity::inspect_scummvm_directory_with_executable(folder, &detector)
+        };
+        let marked_report = report(&marked);
+        assert_eq!(marked_report.verified_scummvm_game_id(), Some("sci:shield"));
+        let titles: Vec<&str> = marked_report
+            .scummvm_games_in_folder()
+            .map(|(_, title)| title)
+            .collect();
+        assert_eq!(
+            titles,
+            [
+                "Astro Chicken (DOS/English)",
+                "Behind the Developer's Shield (DOS/English)"
+            ]
+        );
+        assert_eq!(report(&astro).scummvm_games_in_folder().count(), 0);
+        assert_eq!(report(&two).verified_scummvm_game_id(), None);
+        assert_eq!(report(&two).scummvm_games_in_folder().count(), 2);
+        TEST_CHOICES.set(Some(root.path().join("choices.json")));
+        for folder in [&marked, &two] {
+            let real = report(folder).scummvm_games_folder().unwrap();
+            choose_game_in_folder(&real, "sci:astrochicken").unwrap();
+            assert_eq!(
+                report(folder).verified_scummvm_game_id(),
+                Some("sci:astrochicken")
+            );
+        }
+        // Through a library link, read the way Game Details reads it: a choice
+        // made there is found again, and is the same for the real folder.
+        let link = root.path().join("library/Linked game");
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&marked, &link).unwrap();
+        TEST_EXECUTABLE.set(Some(detector.clone()));
+        let linked = || crate::game_identity::inspect_library_game_identity(&link, Some("ScummVM"));
+        for id in ["sci:shield", "sci:astrochicken"] {
+            let real = linked().scummvm_games_folder().unwrap();
+            assert_eq!(real, marked);
+            choose_game_in_folder(&real, id).unwrap();
+            assert_eq!(linked().archive_path, link);
+            assert_eq!(linked().verified_scummvm_game_id(), Some(id));
+            assert_eq!(report(&marked).verified_scummvm_game_id(), Some(id));
+            // The trainer page asks this.
+            let game = detect_chosen_game_with_executable(&marked, &detector).unwrap();
+            assert_eq!(format!("{}:{}", game.engine_id, game.game_id), id);
+        }
+        TEST_EXECUTABLE.set(None);
+        choose_game_in_folder(&marked, "sci:gone").unwrap();
+        assert_eq!(
+            report(&marked).verified_scummvm_game_id(),
+            Some("sci:shield")
+        );
+        choose_game_in_folder(&marked, "sci:astrochicken").unwrap();
+        let again = discover_scummvm_game_directories(&games, &detector).unwrap();
+        assert_eq!(again.games, found.games);
     }
 
     #[cfg(unix)]

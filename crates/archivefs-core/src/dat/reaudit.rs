@@ -12,7 +12,7 @@
 //! after a stop, a crash or a restart, a new plan lists exactly the rows
 //! that still lack current evidence. No "in progress" marker is ever read
 //! as a result.
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
@@ -1485,6 +1485,33 @@ fn package_lists(
     Ok(lists)
 }
 
+/// What `for_platform` answers, and Arcade's lists for an arcade-machine
+/// system without one of its own. A MAME arcade list lists every arcade
+/// machine, so it is the catalogue of all of them (a laserdisc arcade game is
+/// a MAME machine listed under its own set name). It stays assigned to Arcade;
+/// it is used for the others through this rule, matched by member hashes like
+/// any list. With several lists for Arcade all are handed on: those that are
+/// not for `platform` are left out where each is looked at.
+fn with_the_arcade_lists(
+    platform: &str,
+    for_platform: &dyn Fn(&str) -> Result<ResolvedCatalogue, CatalogueResolveError>,
+) -> Result<ResolvedCatalogue, CatalogueResolveError> {
+    let own = for_platform(platform);
+    if !super::library_verification::is_arcade_machine_system(platform)
+        || !matches!(
+            own,
+            Err(CatalogueResolveError::NoCatalogueForPlatform { .. })
+        )
+    {
+        return own;
+    }
+    match for_platform("Arcade") {
+        Ok(mame) if mame.ecosystem == super::model::DatEcosystem::MAMEArcade => Ok(mame),
+        several @ Err(CatalogueResolveError::MultipleCandidates { .. }) => several,
+        _ => own,
+    }
+}
+
 /// The catalogue first-time matching may use for `platform`, or every
 /// catalogue of the system when there are several, or why there is none.
 ///
@@ -1509,22 +1536,8 @@ fn catalogues_for(
             "the catalogue is not a single readable file with a content digest".into(),
         )
     };
-    // A MAME arcade list lists every arcade machine, so it is the catalogue of
-    // every arcade-machine system (a laserdisc arcade game is a MAME machine
-    // listed under its own set name). It stays assigned to Arcade; it is used
-    // for the others through this rule, matched by member hashes like any list.
     let arcade_machines = super::library_verification::is_arcade_machine_system(platform);
-    let mut first = for_platform(platform);
-    if arcade_machines
-        && matches!(
-            first,
-            Err(CatalogueResolveError::NoCatalogueForPlatform { .. })
-        )
-        && let Ok(mame) = for_platform("Arcade")
-        && mame.ecosystem == super::model::DatEcosystem::MAMEArcade
-    {
-        first = Ok(mame);
-    }
+    let first = with_the_arcade_lists(platform, for_platform);
     let candidates = match first {
         Ok(resolved) => {
             if resolved.ecosystem == super::model::DatEcosystem::MAMEArcade && !arcade_machines {
@@ -2834,6 +2847,8 @@ pub(super) fn reason_is_definitive(reason: &str) -> bool {
         || reason.starts_with(CATALOGUES_DISAGREE)
         || reason.starts_with(super::dim_contents::PARTLY)
         || reason.ends_with(LISTED_MORE_THAN_ONCE)
+        || reason.ends_with(super::rvz_disc::NOT_READ)
+        || reason.ends_with(super::rvz_disc::NOT_SUPPORTED)
         || (reason.starts_with("Not settled by ")
             && reason.ends_with(&format!(": {NO_USABLE_EVIDENCE}")))
 }
@@ -2910,12 +2925,18 @@ pub(super) fn disagreement_in_earlier_words(note: &crate::database::DatRecheckAt
 
 /// Whether `reason` is the doubt of a list of unofficial releases: it has the
 /// game more than once, or names it differently. Before 2027-01-02 that kept
-/// an official match from counting (see [`without_unofficial_doubts`]).
+/// an official match from counting (see [`without_lesser_doubts`]).
 pub(super) fn an_unofficial_list_was_in_doubt(reason: &str) -> bool {
-    use super::release_names::lists_unofficial_releases;
-    reason
-        .strip_suffix(LISTED_MORE_THAN_ONCE)
-        .is_some_and(lists_unofficial_releases)
+    a_list_was_in_doubt(reason, super::release_names::lists_unofficial_releases)
+}
+
+/// The same for a list of a part of the system.
+pub(super) fn a_part_list_was_in_doubt(reason: &str) -> bool {
+    a_list_was_in_doubt(reason, super::catalogue_recognition::lists_part_of_a_system)
+}
+
+fn a_list_was_in_doubt(reason: &str, such: fn(&str) -> bool) -> bool {
+    reason.strip_suffix(LISTED_MORE_THAN_ONCE).is_some_and(such)
         || reason
             .strip_prefix(CATALOGUES_DISAGREE)
             .is_some_and(|said| {
@@ -2923,7 +2944,7 @@ pub(super) fn an_unofficial_list_was_in_doubt(reason: &str) -> bool {
                 // An official list has games with "(Aftermarket)" in theirs.
                 said.split("; ")
                     .filter_map(|one| one.split_once(" says "))
-                    .any(|(list, _)| lists_unofficial_releases(list))
+                    .any(|(list, _)| such(list))
             })
 }
 
@@ -3429,9 +3450,9 @@ fn own_lists_first(seen: &[Seen], pool: &[PoolCatalogue]) -> Vec<Seen> {
 fn settle(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
     let newest = newest_revisions_first(seen, ranks);
     let asked = newest.as_deref().unwrap_or(seen);
-    let official = without_unofficial_doubts(asked, ranks);
-    if newest.is_none() && official.is_none() {
-        return settle_official_first(seen, names, ranks);
+    let better = without_lesser_doubts(asked, ranks);
+    if newest.is_none() && better.is_none() {
+        return settle_better_first(seen, names, ranks);
     }
     // Set aside or not, every match must be about the same read.
     let mut proofs = seen.iter().filter_map(|answer| match answer {
@@ -3443,11 +3464,11 @@ fn settle(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
     {
         return Settled::Unsettled("The file changed while it was being checked".into());
     }
-    settle_official_first(official.as_deref().unwrap_or(asked), names, ranks)
+    settle_better_first(better.as_deref().unwrap_or(asked), names, ranks)
 }
 
 /// Whether a list matched the file by a full checksum.
-fn proven(answer: &Seen) -> bool {
+fn proves(answer: &Seen) -> bool {
     matches!(answer, Seen::Verified(identity) if matches!(
         &identity.verification_state,
         DatVerificationState::VerifiedSingleMatch { algorithm }
@@ -3457,91 +3478,59 @@ fn proven(answer: &Seen) -> bool {
     ))
 }
 
-/// What is left of an older revision speaks only where no newer list proves
-/// the file: a disc whose second track was corrected shares its first with
-/// the old one, and is not doubtful for that. The other way round, a file the
-/// older revision proves is not doubtful because the newer list knows some of
-/// its tracks. `None` when there is nothing to set aside.
+/// What is left of an older revision speaks only where no list in its newest
+/// form proves the file: a disc whose second track was corrected shares its
+/// first with the old one, and is not doubtful for that. Its own match gives
+/// way to a list of the same weight or a better one
+/// ([`super::release_names::weight_of`]) that names the file otherwise. The
+/// other way round, a file the older revision proves is not doubtful because
+/// a newer list of its weight, or a lesser one, knows some of its tracks.
+/// `None` when there is no older revision to weigh.
 fn newest_revisions_first(seen: &[Seen], ranks: &[u8]) -> Option<Vec<Seen>> {
-    use super::release_names::{ranks_as_older_part, ranks_as_unofficial};
-    let is = |index: usize, kind: fn(u8) -> bool| ranks.get(index).is_some_and(|rank| kind(*rank));
-    let older = |index: usize| is(index, ranks_as_older_part);
+    use super::release_names::{ranks_as_older_part, weight_of};
+    let older = |index: usize| {
+        ranks
+            .get(index)
+            .is_some_and(|rank| ranks_as_older_part(*rank))
+    };
     if !(0..seen.len()).any(older) {
         return None;
     }
-    let name = |answer: &Seen| match answer {
-        Seen::Verified(identity) => identity.canonical.canonical_dat_name.clone(),
-        _ => None,
-    };
-    let by = |wanted: &dyn Fn(usize) -> bool| -> Vec<Option<String>> {
-        seen.iter()
-            .enumerate()
-            .filter(|(index, answer)| {
-                wanted(*index) && ranks.get(*index) != Some(&u8::MAX) && proven(answer)
-            })
-            .map(|(_, answer)| name(answer))
-            .collect()
-    };
-    let official = by(&|index| !older(index) && !is(index, ranks_as_unofficial));
-    let newer = by(&|index| !older(index));
-    let by_older = official.is_empty() && !by(&older).is_empty();
-    Some(
-        seen.iter()
-            .enumerate()
-            .map(|(index, answer)| {
-                // An unofficial list does not overrule an official one's past.
-                let above = if is(index, ranks_as_unofficial) {
-                    &newer
-                } else {
-                    &official
-                };
-                let agrees = name(answer).is_some_and(|own| above.contains(&Some(own)));
-                if (older(index) && !above.is_empty() && !agrees)
-                    || (by_older && matches!(answer, Seen::SomeOfIt))
-                {
-                    Seen::NoEntry
-                } else {
-                    answer.clone()
-                }
-            })
-            .collect(),
-    )
-}
-
-/// The answers with those of unofficial lists set aside, when an official list
-/// verified the file by a full checksum (owner, 2027-01-02: "official matches
-/// protected"): an aftermarket or homebrew list that has the game twice, only
-/// in part, by CRC alone or under another name does not make an official match
-/// doubtful. One that verified it under the same name stays. What an
-/// unofficial list calls the file is still kept beside the match
-/// ([`listed_elsewhere`]). `None` when there is nothing to set aside.
-fn without_unofficial_doubts(seen: &[Seen], ranks: &[u8]) -> Option<Vec<Seen>> {
-    let unofficial = |index: usize| {
+    // A MAME software list proves a file and never names it: no weight.
+    let weight = |index: usize| {
         ranks
             .get(index)
-            .is_some_and(|rank| super::release_names::ranks_as_unofficial(*rank))
+            .filter(|rank| **rank != u8::MAX)
+            .map(|rank| weight_of(*rank))
     };
-    let name = |answer: &Seen| match answer {
-        Seen::Verified(identity) => identity.canonical.canonical_dat_name.clone(),
+    let name = |index: usize| match &seen[index] {
+        Seen::Verified(identity) => identity.canonical.canonical_dat_name.as_deref(),
         _ => None,
     };
-    let official: Vec<Option<String>> = seen
-        .iter()
-        .enumerate()
-        .filter(|(index, answer)| {
-            !unofficial(*index) && ranks.get(*index) != Some(&u8::MAX) && proven(answer)
-        })
-        .map(|(_, answer)| name(answer))
-        .collect();
-    if official.is_empty() || !(0..seen.len()).any(unofficial) {
-        return None;
-    }
+    let (by_older, by_newest): (Vec<usize>, Vec<usize>) = (0..seen.len())
+        .filter(|index| proves(&seen[*index]))
+        .partition(|index| older(*index));
+    // Those of `proofs` by a list that weighs no less than the one at `index`.
+    let above = |proofs: &[usize], index: usize| -> Vec<usize> {
+        let weighs = |one: &usize| weight(*one).is_some_and(|one| Some(one) <= weight(index));
+        proofs.iter().copied().filter(weighs).collect()
+    };
+    let aside = |index: usize| {
+        let newest = above(&by_newest, index);
+        match &seen[index] {
+            Seen::Verified(_) if older(index) => {
+                !newest.is_empty() && !newest.iter().any(|one| name(*one) == name(index))
+            }
+            _ if older(index) => !by_newest.is_empty(),
+            Seen::SomeOfIt => newest.is_empty() && !above(&by_older, index).is_empty(),
+            _ => false,
+        }
+    };
     Some(
         seen.iter()
             .enumerate()
             .map(|(index, answer)| {
-                let agrees = name(answer).is_some_and(|own| official.contains(&Some(own)));
-                if unofficial(index) && !agrees {
+                if aside(index) {
                     Seen::NoEntry
                 } else {
                     answer.clone()
@@ -3551,8 +3540,78 @@ fn without_unofficial_doubts(seen: &[Seen], ranks: &[u8]) -> Option<Vec<Seen>> {
     )
 }
 
-/// [`settle`], once the doubts of unofficial lists are set aside.
-fn settle_official_first(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
+/// The answers with the doubts of lesser lists set aside, when a better one
+/// verified the file by a full checksum (owner, 2027-01-02: "protecting
+/// verified matches from weaker or unreliable alternatives"). A game list goes
+/// before a list of a part of the system (cover disks, collections, demos),
+/// both before one of unofficial releases
+/// ([`super::release_names::weight_of`]). A lesser list that has the game
+/// twice, only in part, by CRC alone or under another name does not make the
+/// match doubtful. One that verified it under the same name stays. What it
+/// calls the file is still kept beside the match ([`listed_elsewhere`]).
+/// `None` when there is nothing to set aside.
+fn without_lesser_doubts(seen: &[Seen], ranks: &[u8]) -> Option<Vec<Seen>> {
+    // A MAME software list is weighed on its own, in the next step.
+    let weight = |index: usize| {
+        ranks
+            .get(index)
+            .filter(|rank| **rank != u8::MAX)
+            .map(|rank| super::release_names::weight_of(*rank))
+    };
+    let name = |answer: &Seen| match answer {
+        Seen::Verified(identity) => identity.canonical.canonical_dat_name.clone(),
+        _ => None,
+    };
+    let proving = || (0..seen.len()).filter(|index| proves(&seen[*index]));
+    let Some(best) = proving().filter_map(weight).min() else {
+        // Only a MAME software list proves the file. It names nothing, so a
+        // list that names the file stays; the mere doubts of a list of a
+        // part, or of unofficial releases, do not stand against the match.
+        proving().next()?;
+        let doubts = |index: usize| {
+            weight(index).is_some_and(|own| own > 0) && !matches!(seen[index], Seen::Verified(_))
+        };
+        (0..seen.len()).find(|index| doubts(*index))?;
+        return Some(
+            seen.iter()
+                .enumerate()
+                .map(|(index, answer)| {
+                    if doubts(index) {
+                        Seen::NoEntry
+                    } else {
+                        answer.clone()
+                    }
+                })
+                .collect(),
+        );
+    };
+    let lesser = |index: usize| weight(index).is_some_and(|own| own > best);
+    if !(0..seen.len()).any(lesser) {
+        return None;
+    }
+    let proven: Vec<Option<String>> = seen
+        .iter()
+        .enumerate()
+        .filter(|(index, answer)| weight(*index) == Some(best) && proves(answer))
+        .map(|(_, answer)| name(answer))
+        .collect();
+    Some(
+        seen.iter()
+            .enumerate()
+            .map(|(index, answer)| {
+                let agrees = name(answer).is_some_and(|own| proven.contains(&Some(own)));
+                if lesser(index) && !agrees {
+                    Seen::NoEntry
+                } else {
+                    answer.clone()
+                }
+            })
+            .collect(),
+    )
+}
+
+/// [`settle`], once the doubts of lesser lists are set aside.
+fn settle_better_first(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
     let is_list = |index: usize| ranks.get(index) == Some(&u8::MAX);
     if !(0..seen.len()).any(is_list) {
         return settle_among(seen, names, ranks);
@@ -3875,6 +3934,132 @@ fn reuse_saved_hashes(db: &Database, rows: &BTreeMap<i64, PathBuf>, hash_cache: 
     if reused {
         let _ = cache.save();
     }
+}
+
+/// Gives the games of `group` that were listed in none of the system's lists
+/// the same answer for the lists it has now, where that can be told without
+/// reading them, and returns those games. Owner, 2027-01-02: "Automatically
+/// reconsider affected games using saved identification evidence when
+/// catalogues are added or improved".
+///
+/// Only lists that are new or changed since the answer are asked
+/// ([`super::carried_answers`]); one that was removed changes nothing. The
+/// answer keeps the facts it had, the date of the read (or that none is
+/// known) included. A game one of those lists could have, one that changed,
+/// one on storage that cannot show a change, and one whose answer is from
+/// before a changed rule are not in the result: they are checked as always.
+fn carry_not_listed(
+    database_path: &Path,
+    group: &ReauditGroup,
+    resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
+    cancel: &AtomicBool,
+    reuse: &RunReuse,
+) -> Result<Vec<i64>, String> {
+    if group.pool.is_empty() || group.chosen_only {
+        return Ok(Vec::new());
+    }
+    let now = crate::database::CatalogueSet::new(
+        &group.platform,
+        group
+            .pool
+            .iter()
+            .map(|c| (c.source_id.clone(), c.sha256.clone()))
+            .collect(),
+    );
+    let now_sha = now.sha256();
+    let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
+    let rules = RuleDates::read(database_path);
+    let mut by_set: BTreeMap<String, Vec<crate::database::CatalogueSetNoMatch>> = BTreeMap::new();
+    for item in group.items.iter().filter(|item| !item.remote) {
+        unless_stopped(Some(cancel))?;
+        let Some(record) = db
+            .catalogue_set_no_match_for(item.archive_id)
+            .map_err(|e| e.to_string())?
+        else {
+            continue;
+        };
+        let earlier = Earlier {
+            platform: &group.platform,
+            path: &item.path,
+            answer: Answer::InNoList,
+        };
+        if record.set_sha256 != now_sha
+            && super::saved_checksum::storage_vouches_for(&item.path)
+            && record.holds(
+                &item.path,
+                item.size_bytes,
+                &group.platform,
+                &record.set_sha256,
+                false,
+            )
+            && !rules.outdated(&earlier, &record.checked_at)
+        {
+            by_set
+                .entry(record.set_sha256.clone())
+                .or_default()
+                .push(record);
+        }
+    }
+    let mut carried = Vec::new();
+    for (set_sha, records) in by_set {
+        let Some(before) = db.catalogue_set(&set_sha).map_err(|e| e.to_string())? else {
+            continue;
+        };
+        let known: HashSet<&str> = before
+            .catalogues
+            .iter()
+            .map(|(_, sha256)| sha256.as_str())
+            .collect();
+        let mut listed = super::carried_answers::ListedFiles::default();
+        let mut added = false;
+        for list in &group.pool {
+            if known.contains(list.sha256.as_str()) {
+                continue;
+            }
+            unless_stopped(Some(cancel))?;
+            added = true;
+            let kept = reuse.catalogue(&list.source_id, resolve)?;
+            if kept.1.sha256() != list.sha256 {
+                return Err(format!("{} changed meanwhile", list.display_name));
+            }
+            listed.add(kept.1.parsed());
+        }
+        if added && super::carried_answers::compared_in_another_form(&group.platform) {
+            continue;
+        }
+        for record in records {
+            unless_stopped(Some(cancel))?;
+            if !added
+                || (record.facts.disc_members.is_empty()
+                    && listed.rules_out(&record.path, &record.facts.audited_hashes))
+            {
+                carried.push((record.archive_id, record.path, record.facts));
+            }
+        }
+    }
+    drop(db);
+    // In steps: each is one transaction that asks about every list of the
+    // system for every game, and others wait for the library meanwhile. What
+    // an earlier step wrote counts, whatever becomes of a later one.
+    let mut written = Vec::new();
+    for step in carried.chunks(ReauditLimits::default().max_games_per_set.max(1)) {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        match Database::open_existing(database_path)
+            .and_then(|mut db| db.record_catalogue_set_no_matches(&now, step, &[]))
+        {
+            Ok(ids) => written.extend(ids),
+            Err(error) => {
+                log::info!(
+                    "{}: not every earlier answer was kept: {error}",
+                    group.platform
+                );
+                break;
+            }
+        }
+    }
+    Ok(written)
 }
 
 /// Reads `rows` against every catalogue of the group's set. Nothing is
@@ -4521,6 +4706,36 @@ fn run_locked(
                 max_bytes_per_set: limits.max_bytes_per_set.min(MAX_BYTES_PER_POOL_SET),
                 ..limits
             }
+        };
+        // What is already known needs no game read: only the lists that are
+        // new are asked. Should that fail, the games are checked as always.
+        let carried: HashSet<i64> =
+            match carry_not_listed(database_path, group, resolve, cancel, &reuse) {
+                Ok(carried) => carried.into_iter().collect(),
+                Err(why) => {
+                    log::info!("{}: earlier answers not reused: {why}", group.platform);
+                    reuse.forget_all();
+                    HashSet::new()
+                }
+            };
+        if !carried.is_empty() {
+            report.no_match += carried.len();
+            report.saved += carried.len();
+            report.sets_saved += 1;
+            done += carried.len();
+            for id in &carried {
+                report.saved_games.push(*id);
+                report.finished.push((group.source_id.clone(), *id));
+            }
+        }
+        let group = &ReauditGroup {
+            items: group
+                .items
+                .iter()
+                .filter(|item| !carried.contains(&item.archive_id))
+                .cloned()
+                .collect(),
+            ..group.clone()
         };
         for set in sets(&group.items, group_limits) {
             if cancel.load(Ordering::Relaxed) {

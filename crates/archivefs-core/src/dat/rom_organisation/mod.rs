@@ -52,6 +52,7 @@ pub mod playlist_follow;
 mod playlist_follow_tags;
 pub mod protected_catalogue;
 pub mod rename_guard;
+pub mod rename_timings;
 pub(crate) mod run_cache;
 mod split_disc_lock;
 pub mod swap_groups;
