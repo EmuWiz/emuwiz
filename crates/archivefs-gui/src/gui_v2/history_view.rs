@@ -2158,12 +2158,18 @@ impl super::App {
         super::frame_watch::timed("history: list", || self.refresh_history_model());
         self.history_follow
             .poll(ui.ctx(), &mut self.history_view.entries);
+        use super::history_still::mark;
         if everything {
+            mark(ui, "put back");
             super::history_system_choices::show_put_back(ui, self);
+            mark(ui, "picture repairs");
             self.repair_notes.show_history(ui);
+            mark(ui, "newest");
             self.newest_changes(ui);
         }
+        mark(ui, "clean-ups");
         super::library_cleanup_ui::history_section(ui);
+        mark(ui, "protection");
         self.organisation
             .r2
             .show(ui, self.canonical_organisation.r2_selection(), true);
@@ -2177,6 +2183,7 @@ impl super::App {
             .game()
             .and_then(|id| self.library.game(id))
             .map(|g| g.archive.absolute_path.clone());
+        mark(ui, "imports");
         if self
             .discovery_import_history
             .show(ui, None, false, game_path.as_deref())
@@ -2206,12 +2213,14 @@ impl super::App {
             || self.tools.database.upgrading()
             || self.tools.homebrew_browser.changing_library()
             || self.activity.running() > 0;
+        mark(ui, "database");
         if self.database_recovery.show(ui, database_busy) {
             // The live database file was replaced; the library in memory is
             // stale.
             self.load(false);
         }
         let has_database_recovery = self.database_recovery.has_records();
+        mark(ui, "conversions");
         let has_conversion_records =
             super::wiiu_disc::show_conversion_history(ui, game_path.as_deref());
         let scoped_game = match &self.router.current {
@@ -2257,6 +2266,7 @@ impl super::App {
         self.link_repair_history.ensure_fresh(ui.ctx(), false);
 
         // Above the operations list, which can be many screens long.
+        mark(ui, "titles");
         if scoped_game.is_none() && self.title_history.show(ui, None) {
             self.game_rename.reload_pending = true;
             // Rename Games no longer says that they are changed.
@@ -2264,6 +2274,7 @@ impl super::App {
                 self.rename_rule.message = None;
             }
         }
+        mark(ui, "operations");
         ui.label("This is a record of what EmuWiz did earlier. It is history, not the current state of your files. Browsing it changes nothing.");
         if let Some(error) = self.repair_history_failed.clone() {
             ui.horizontal_wrapped(|ui| {
@@ -2321,7 +2332,8 @@ impl super::App {
                 .review
                 .history_emulator_versions
                 .known_entries(ui.ctx());
-            other_sections(known, versions, self.title_history.has_entries())
+            let titles = self.title_history.has_entries();
+            other_sections(known && self.title_history.known(), versions, titles)
         };
         match result {
             Err(EmptyCause::NoGameHistory) if has_trainer_history || has_bezel_history => {}
@@ -2379,7 +2391,9 @@ impl super::App {
                 // (sandbox pass 2026-12-04).
                 ui.scope(|ui| {
                     for entry in rows.iter().take(limit) {
+                        mark(ui, ("operation", &entry.transaction_id));
                         if find.as_ref() == Some(&entry.transaction_id) {
+                            super::history_still::going(ui);
                             ui.scroll_to_cursor(Some(egui::Align::TOP));
                         }
                         show_row(
@@ -2436,6 +2450,7 @@ impl super::App {
             }
         }
 
+        mark(ui, "after the operations");
         // DuckStation cheat operations: one row each, deep-linked to the
         // Cheats workflow that owns the single Undo.
         let mut refresh = false;
@@ -2460,12 +2475,16 @@ impl super::App {
             // screen.
             self.link_repair_history.show(ui);
             // Save restores: the Saves page's own receipts and Undo job.
+            mark(ui, "save restores");
             super::history_save_restores::show(ui, self);
+            mark(ui, "system choices");
             // System choices: the library's own assignment history, undone
             // by the Review identity page's own actions.
             super::history_system_choices::show(ui, self);
             // Playlist repairs: one entry for each, with its own Undo.
+            mark(ui, "playlists");
             super::playlist_repair_card::history_section(ui);
+            mark(ui, "emulator versions");
             if let Some(route) = super::history_emulator_versions::show(ui, self) {
                 go = Some(route);
             }
@@ -2492,6 +2511,7 @@ impl super::App {
         // Specialised record types (ScummVM trainers, bezels) share one fold
         // instead of each getting its own prominent section. It starts open so
         // these records are never hidden; the player can fold it away.
+        mark(ui, "specialised");
         if let Some(workflows) = self.native_workflows.as_mut() {
             egui::CollapsingHeader::new("Specialised records (ScummVM trainers, bezels)")
                 .default_open(true)

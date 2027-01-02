@@ -870,7 +870,10 @@ impl App {
                         | Route::Task {
                             section: Section::History,
                             ..
-                        } => self.history(ui),
+                        } => {
+                            self.history(ui);
+                            super::history_still::keep(ui);
+                        }
                         Route::Section(Section::Settings) => self.settings(ui),
                         Route::Section(Section::Advanced) => self.advanced(ui),
                         // Simple view only: the same location is the Manage

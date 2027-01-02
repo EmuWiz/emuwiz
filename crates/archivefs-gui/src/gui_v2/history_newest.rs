@@ -16,7 +16,7 @@ use archivefs_core::library_titles::TitleReceipt;
 /// How many changes stand at the top.
 const SHOWN: usize = 5;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Newest {
     /// A change of library titles, by receipt id.
     Titles(String),
@@ -93,6 +93,14 @@ impl super::App {
 
     pub(super) fn newest_changes(&mut self, ui: &mut egui::Ui) {
         self.title_history.has_entries();
+        // Only once all of it is read: a list that fills up in parts puts one
+        // change, with its Undo, where another was a moment ago.
+        if !self.title_history.known()
+            || !(self.repair_history_read || self.repair_history_failed.is_some())
+        {
+            ui.weak("Looking for the newest changes\u{2026}");
+            return;
+        }
         let newest = newest(
             self.title_history.receipts(),
             library_cleanup_ui::run_times(),
@@ -103,11 +111,13 @@ impl super::App {
             return;
         }
         if self.title_history.take_bring_up() {
+            super::history_still::going(ui);
             ui.scroll_to_cursor(Some(egui::Align::TOP));
         }
         ui.push_id("newest-changes", |ui| {
             ui.label(egui::RichText::new("Newest changes").size(page_kit::H3));
             for what in newest {
+                super::history_still::mark(ui, ("newest", &what));
                 match what {
                     Newest::Titles(id) => self.title_history.show_one(ui, &id),
                     Newest::CleanUp(run) => library_cleanup_ui::show_run(ui, run),

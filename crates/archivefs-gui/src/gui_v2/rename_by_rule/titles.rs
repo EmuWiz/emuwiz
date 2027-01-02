@@ -1172,14 +1172,51 @@ fn rows_shown(receipts: &[TitleReceipt], all: bool) -> Vec<usize> {
         .collect()
 }
 
+/// The receipt files by name, each with when it was changed.
+type ReceiptFiles = Vec<(std::ffi::OsString, Option<std::time::SystemTime>)>;
+
+/// What one reading of the receipts found.
+struct ReceiptsRead {
+    files: ReceiptFiles,
+    receipts: Vec<TitleReceipt>,
+    damaged: usize,
+}
+
+/// Reads the receipts in `dir`; `None` when they are as `known`.
+fn read_receipts(dir: &Path, known: &ReceiptFiles) -> Option<ReceiptsRead> {
+    let mut files: ReceiptFiles = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| {
+            let changed = entry.metadata().and_then(|about| about.modified()).ok();
+            (entry.file_name(), changed)
+        })
+        .collect();
+    files.sort();
+    // A receipt still Applying is never shown as done (its change may not
+    // have reached the library; the next title change settles it on the
+    // worker).
+    (files != *known).then(|| ReceiptsRead {
+        files,
+        receipts: listed_receipts(title_receipts(dir)),
+        damaged: damaged_title_records(dir).len(),
+    })
+}
+
 /// The title changes listed on the History page.
 #[derive(Default)]
 pub(in crate::gui_v2) struct TitleHistory {
     receipts: Vec<TitleReceipt>,
+    /// When the last reading was started.
     read_at: Option<Instant>,
+    /// A reading at work. Ten megabytes of changes stood the window still.
+    reading: Option<Receiver<Option<ReceiptsRead>>>,
+    /// The first reading has answered.
+    read: bool,
     /// The files last read: a change of many titles is large, and is read
     /// again only when one of them changed.
-    files: Vec<(std::ffi::OsString, Option<std::time::SystemTime>)>,
+    files: ReceiptFiles,
     /// Records that are damaged. While there is one, no title is set by itself.
     damaged: usize,
     /// The person asked for the older ones too.
@@ -1193,34 +1230,48 @@ pub(in crate::gui_v2) struct TitleHistory {
 }
 
 impl TitleHistory {
-    /// Reads the receipts again when they are older than five seconds. Not
-    /// under test: the folder is the person's real data folder.
+    /// Has the receipts read again, on a worker, when they are older than five
+    /// seconds. Not under test: the folder is the person's real data folder.
     fn refresh(&mut self, dir: &Path) {
-        if !cfg!(test)
-            && self
-                .read_at
-                .is_none_or(|at| at.elapsed() > Duration::from_secs(5))
-        {
-            // A receipt still Applying is never shown as done (its change may
-            // not have reached the library; the next title change settles it
-            // on the worker).
-            let mut files: Vec<_> = std::fs::read_dir(dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|entry| {
-                    let changed = entry.metadata().and_then(|about| about.modified()).ok();
-                    (entry.file_name(), changed)
-                })
-                .collect();
-            files.sort();
-            if files != self.files {
-                self.receipts = listed_receipts(title_receipts(dir));
-                self.damaged = damaged_title_records(dir).len();
-                self.files = files;
+        if cfg!(test) {
+            return;
+        }
+        if let Some(reading) = &self.reading {
+            match reading.try_recv() {
+                Ok(found) => {
+                    if let Some(found) = found {
+                        self.receipts = found.receipts;
+                        self.damaged = found.damaged;
+                        self.files = found.files;
+                    }
+                    self.read = true;
+                    self.reading = None;
+                }
+                Err(TryRecvError::Empty) => return,
+                // It ended without an answer: what is shown stays.
+                Err(TryRecvError::Disconnected) => {
+                    self.read = true;
+                    self.reading = None;
+                }
             }
+        }
+        if self
+            .read_at
+            .is_none_or(|at| at.elapsed() > Duration::from_secs(5))
+        {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let (dir, known) = (dir.to_path_buf(), self.files.clone());
+            crate::gui_v2::backend::spawn_worker(move || {
+                let _ = sender.send(read_receipts(&dir, &known));
+            });
+            self.reading = Some(receiver);
             self.read_at = Some(Instant::now());
         }
+    }
+
+    /// Whether the receipts were read, so that none shown means none there.
+    pub(in crate::gui_v2) fn known(&self) -> bool {
+        cfg!(test) || self.read
     }
 
     /// Whether the section has anything to list (History decides its
@@ -1248,6 +1299,9 @@ impl TitleHistory {
             self.read_at = None;
         }
         self.refresh(&dir);
+        if self.reading.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
         if self.receipts.is_empty() && self.damaged == 0 {
             return changed;
         }
@@ -1268,13 +1322,20 @@ impl TitleHistory {
                 self.read_at = None;
             }
         }
-        if let Some((_, notice)) = &self.notice {
-            ui.label(notice);
-        }
         let rows = rows_shown(&self.receipts, self.show_all);
         let more = self.receipts.len() - rows.len();
+        // An Undo says how it went below its own row: above the list it moved
+        // every row down. Above only when it belongs to none of them.
+        let of_a_row = |id: &str| rows.iter().any(|at| self.receipts[*at].id == id);
+        if let Some((id, notice)) = &self.notice
+            && !of_a_row(id)
+        {
+            ui.label(notice);
+        }
         for at in rows {
+            crate::gui_v2::history_still::mark(ui, ("title change", &self.receipts[at].id));
             self.row(ui, at, database);
+            self.said_of(ui, at);
         }
         if more > 0
             && ui
@@ -1316,8 +1377,13 @@ impl TitleHistory {
             return;
         };
         self.row(ui, at, None);
+        self.said_of(ui, at);
+    }
+
+    /// What the Undo of this change did, below its row.
+    fn said_of(&self, ui: &mut egui::Ui, at: usize) {
         if let Some((undone, notice)) = &self.notice
-            && undone == id
+            && self.receipts.get(at).is_some_and(|one| one.id == *undone)
         {
             ui.label(notice);
         }
