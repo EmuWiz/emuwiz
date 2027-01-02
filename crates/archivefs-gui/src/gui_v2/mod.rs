@@ -222,6 +222,7 @@ mod quarantine_earlier;
 mod quarantine_outcome;
 mod quarantine_page;
 mod r2_rename;
+mod redraw_log;
 mod rename_by_rule;
 mod rename_games;
 mod rename_scope;
@@ -5092,6 +5093,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let _counted = redraw_log::frame(ui.ctx());
         archivefs_core::identity_source::hashing::mark_interface_thread();
         // The Emulators card asks for the installations to be read again after
         // a copy was installed beside, undone or chosen.
