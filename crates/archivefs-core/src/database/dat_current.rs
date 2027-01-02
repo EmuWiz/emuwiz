@@ -495,7 +495,27 @@ const JUDGE_THREADS_AT_MOST: usize = 4;
 
 /// How many rows are decoded and judged before they are taken into the result
 /// and let go of.
-const JUDGED_AT_ONCE: usize = if cfg!(test) { 2 } else { 8192 };
+const PART: usize = 8192;
+/// Tests of small libraries cross from one part into the next as well.
+const JUDGED_AT_ONCE: usize = if cfg!(test) { 2 } else { PART };
+
+/// [`judge_rows`] of `at_once` rows at a time, in the stored order. All of
+/// `raw` was read by one query before the first part is judged: what another
+/// thread saves between two parts belongs to the next read, whole.
+fn judge_in_parts(
+    raw: Vec<RawEvidenceRow>,
+    at_once: usize,
+    threads: usize,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+    gate: &crate::bounded_paths::PathGate,
+) -> impl Iterator<Item = Result<JudgedRow>> {
+    let mut raw = raw.into_iter();
+    std::iter::from_fn(move || {
+        let part: Vec<RawEvidenceRow> = raw.by_ref().take(at_once).collect();
+        (!part.is_empty()).then(|| judge_rows(part, threads, catalogues, gate))
+    })
+    .flatten()
+}
 
 /// On how many threads a library with this many rows is judged.
 fn judge_threads(rows: usize) -> usize {
@@ -953,12 +973,7 @@ impl Database {
         // same either way. Part by part: every decoded result of a large
         // library at once was the most memory the start ever took.
         let threads = judge_threads(raw.len());
-        let mut raw = raw.into_iter();
-        let judged = std::iter::from_fn(|| {
-            let part: Vec<RawEvidenceRow> = raw.by_ref().take(JUDGED_AT_ONCE).collect();
-            (!part.is_empty()).then(|| judge_rows(part, threads, catalogues, gate))
-        });
-        for judged in judged.flatten() {
+        for judged in judge_in_parts(raw, JUDGED_AT_ONCE, threads, catalogues, gate) {
             let JudgedRow {
                 archive_id,
                 source_id,
@@ -2450,5 +2465,61 @@ impl Database {
         tx.commit()
             .map_err(|error| db_error("failed to commit catalogue-set results", error))?;
         Ok(written)
+    }
+}
+
+#[cfg(test)]
+mod part_tests {
+    use super::*;
+
+    /// No row is lost, taken twice or moved where one part ends and the next
+    /// begins, at the size the program uses, on one thread and on several.
+    #[test]
+    fn rows_judged_in_parts_are_the_rows_judged_at_once() {
+        let facts = serde_json::to_vec(&serde_json::json!({
+            "verification_state": {"state": "no_match"},
+            "source": {"source_id": "s", "source_name": "S", "ecosystem": "tosec",
+                       "variant": null, "source_revision": "1", "author": null,
+                       "catalogue_names": [], "dat_path": "/x.dat"},
+            "canonical": {"canonical_dat_name": null, "canonical_rom_name": null,
+                          "region": null, "revision": null},
+            "hash_evidence": {"matched_algorithm": null, "matched_value": null,
+                              "available_algorithms": []},
+            "ambiguous_candidates": [], "matched_entries": [],
+            "audited_hashes": {"size_bytes": 1, "crc32": "00000000", "md5": "00",
+                               "sha1": "00", "sha256": null},
+            "audited_at": "2026-12-30T10:00:00Z",
+            "completeness": "exhaustive",
+        }))
+        .unwrap();
+        let rows = |count: usize| -> Vec<RawEvidenceRow> {
+            (0..count)
+                .map(|n| {
+                    // Not in number order: the stored order is what is kept.
+                    let id = (n as i64 * 7919) % 1_000_003;
+                    let path = format!("/nowhere/{id}.bin").into_bytes();
+                    let at = "2026-12-30T10:00:00Z".to_owned();
+                    (id, "s".into(), facts.clone(), Some(1), None, None, path, at)
+                })
+                .collect()
+        };
+        let (catalogues, gate) = (HashMap::new(), Default::default());
+        let seen = |row: Result<JudgedRow>| {
+            let row = row.unwrap();
+            (row.archive_id, row.path, row.status)
+        };
+        for count in [0, 1, PART - 1, PART, PART + 1, PART * 2, PART * 2 + 1] {
+            let at_once: Vec<_> = judge_rows(rows(count), 1, &catalogues, &gate)
+                .into_iter()
+                .map(seen)
+                .collect();
+            assert_eq!(at_once.len(), count);
+            for threads in [1, 4] {
+                let parts: Vec<_> = judge_in_parts(rows(count), PART, threads, &catalogues, &gate)
+                    .map(seen)
+                    .collect();
+                assert!(parts == at_once, "{count} rows on {threads} threads");
+            }
+        }
     }
 }
