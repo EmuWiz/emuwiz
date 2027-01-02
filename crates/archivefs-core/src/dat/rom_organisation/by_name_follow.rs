@@ -75,7 +75,18 @@ fn save(journal_dir: &Path, id: &str, record: &Record) -> Result<(), String> {
     std::fs::create_dir_all(record_folder(journal_dir)).map_err(|error| error.to_string())?;
     let text = serde_json::to_string(record).map_err(|error| error.to_string())?;
     crate::atomic_write_text(&record_file(journal_dir, id), &text)
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    CHANGES.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    Ok(())
+}
+
+static CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Goes up each time a record is written, so what shows [`account`] knows to
+/// read it again: these files follow after the rename itself is done.
+#[must_use]
+pub fn changes() -> u64 {
+    CHANGES.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// The folders RetroArch keeps such files in, as its settings say. Kept for

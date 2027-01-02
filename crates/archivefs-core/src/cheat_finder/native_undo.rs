@@ -439,7 +439,7 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
             {
                 (
                     UndoState::Refused,
-                    vec!["The file was removed since, so EmuWiz leaves it removed.".to_string()],
+                    vec!["The file no longer has this name: it was removed, or renamed with its game. EmuWiz leaves it as it is.".to_string()],
                 )
             }
             CheatRollbackAvailability::BlockedDestinationChanged => {

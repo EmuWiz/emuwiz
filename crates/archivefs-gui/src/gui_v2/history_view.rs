@@ -3043,7 +3043,8 @@ impl super::App {
             mame: &self.organisation.mame_reconstruction.history,
             evidence: &self.journal_evidence,
         };
-        let key = fingerprint(&sources, self.library.games.len());
+        let key = fingerprint(&sources, self.library.games.len())
+            .wrapping_add(archivefs_core::dat::rom_organisation::by_name_follow::changes());
         if self.history_view.built_for == Some(key)
             && self
                 .history_view
