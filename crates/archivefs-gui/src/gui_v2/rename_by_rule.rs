@@ -5813,7 +5813,10 @@ mod tests {
             .map(|job| app.activity.jobs[job].summary.clone())
             .collect();
         assert!(
-            said.iter().any(|words| words.contains("gamma")),
+            said.iter().any(|words| {
+                words.starts_with("Partly undone: 3 of 4 games are back under their old names.")
+                    && words.contains("Still renamed: gamma 2.nes.")
+            }),
             "the game left is named: {said:?}"
         );
         let (context, mut app) = restarted();

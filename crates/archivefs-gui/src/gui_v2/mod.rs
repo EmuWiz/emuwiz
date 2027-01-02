@@ -3457,6 +3457,12 @@ impl App {
                     {
                         "Not undone yet: a save is in the way. History says which and what to do."
                     }
+                    // In plain words already: how many, which, why, what now.
+                    CanonicalOrganisationJobKind::Rollback
+                        if error.starts_with("Partly undone: ") =>
+                    {
+                        error.split(" Technical details: ").next().unwrap_or(&error)
+                    }
                     CanonicalOrganisationJobKind::Rollback => {
                         "Undo could not finish safely. The operation needs review."
                     }
