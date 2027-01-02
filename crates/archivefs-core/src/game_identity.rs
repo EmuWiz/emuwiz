@@ -8038,7 +8038,8 @@ pub fn inspect_scummvm_directory_with_executable(
     report
 }
 
-/// Evidence of one of several games in a folder; its diagnostic is the title.
+/// Evidence of one of several games in a folder; its diagnostic is the title,
+/// with the file it cannot start without where that one is missing.
 pub const SCUMMVM_IN_FOLDER: &str =
     "installed ScummVM --detect: one of several games in this folder";
 
@@ -8058,13 +8059,20 @@ fn apply_scummvm_detection(
         .flatten();
     for game in in_folder {
         let id = format!("{}:{}", game.engine_id, game.game_id);
+        let mut title = game.description.clone().unwrap_or_else(|| id.clone());
+        if let Some(file) = crate::scummvm_detection::missing_start_file(&report.archive_path, &id)
+        {
+            title.push_str(&format!(
+                " - cannot start, {file} is missing from this folder"
+            ));
+        }
         let mut found = evidence(
             report,
             IdentityKind::ScummVmGameId,
             IdentityStatus::Candidate,
             Some(id.clone()),
             IdentityConfidence::StructuredMetadata,
-            game.description.as_deref().unwrap_or(&id),
+            &title,
             SCUMMVM_IN_FOLDER,
         );
         if let Some(real) = &real {

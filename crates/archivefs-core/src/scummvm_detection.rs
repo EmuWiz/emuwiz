@@ -420,6 +420,22 @@ pub fn chosen_game_in_folder(folder: &Path) -> Option<String> {
         .map(|choice| choice.option_id)
 }
 
+/// Games ScummVM recognises by other files and then refuses to start without
+/// this one: (`engine:game`, file). Each was seen refused by ScummVM itself.
+const START_FILES: [(&str, &str); 1] = [("mads:nebularbonus", "BONUS.EXE")];
+
+/// The file `game` (`engine:game`) cannot start without, when `folder` was
+/// read and does not hold it. A folder that cannot be read says nothing.
+pub(crate) fn missing_start_file(folder: &Path, game: &str) -> Option<&'static str> {
+    let (_, wanted) = START_FILES.iter().find(|(id, _)| *id == game)?;
+    for entry in fs::read_dir(folder).ok()? {
+        if entry.ok()?.file_name().eq_ignore_ascii_case(wanted) {
+            return None;
+        }
+    }
+    Some(wanted)
+}
+
 /// The game Play starts from `folder`: where it holds several, the one the
 /// player chose. For everything that is about that one game.
 pub fn detect_chosen_game_with_executable(
@@ -4318,6 +4334,53 @@ exit 0
         choose_game_in_folder(&marked, "sci:astrochicken").unwrap();
         let again = discover_scummvm_game_directories(&games, &detector).unwrap();
         assert_eq!(again.games, found.games);
+    }
+
+    /// Seen in the window: a bonus disk was offered beside its main game, and
+    /// ScummVM refused it for a file that was not there.
+    #[test]
+    fn a_second_game_without_its_start_file_is_named_and_others_are_not() {
+        let root = tempfile::tempdir().unwrap();
+        let bonus = "mads:nebularbonus";
+        assert_eq!(missing_start_file(root.path(), bonus), Some("BONUS.EXE"));
+        assert_eq!(missing_start_file(root.path(), "mads:nebular"), None);
+        // Nothing is claimed of a folder that could not be read.
+        assert_eq!(missing_start_file(&root.path().join("gone"), bonus), None);
+        fs::write(root.path().join("Bonus.exe"), b"x").unwrap();
+        assert_eq!(missing_start_file(root.path(), bonus), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_choice_that_cannot_start_says_which_file_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let folder = root.path().join("Made up");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("SECTION0.HAG"), b"x").unwrap();
+        let detector = root.path().join("scummvm");
+        fs::write(
+            &detector,
+            "#!/bin/sh\nprintf '%s\\n' 'Game ID: mads:nebular' 'Game ID: mads:nebularbonus'\n",
+        )
+        .unwrap();
+        fs::set_permissions(
+            &detector,
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )
+        .unwrap();
+        let titles = || -> Vec<String> {
+            crate::game_identity::inspect_scummvm_directory_with_executable(&folder, &detector)
+                .scummvm_games_in_folder()
+                .map(|(_, title)| title.to_string())
+                .collect()
+        };
+        let said = "BONUS.EXE is missing from this folder";
+        let before = titles();
+        assert_eq!(before.len(), 2, "{before:?}");
+        assert!(!before[0].contains("missing"), "{before:?}");
+        assert!(before[1].contains(said), "{before:?}");
+        fs::write(folder.join("BONUS.EXE"), b"x").unwrap();
+        assert!(!titles().concat().contains("missing"));
     }
 
     #[cfg(unix)]
