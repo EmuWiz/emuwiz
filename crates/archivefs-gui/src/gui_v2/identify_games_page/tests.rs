@@ -824,3 +824,23 @@ fn dat_catalogues_gets_the_titles_the_cards_have() {
     let shown = app.auto_identify.tallies.as_ref().unwrap();
     assert_eq!(shown[&platform].title_known, 1);
 }
+
+/// "Identify" stands only where a press can check something.
+#[test]
+fn identify_is_offered_only_where_a_check_can_start() {
+    let counted = |not_checked, out_of_reach, no_catalogue| Tally {
+        games: 5,
+        not_checked,
+        out_of_reach,
+        no_catalogue,
+        counted: true,
+        ..Default::default()
+    };
+    assert!(can_be_checked("SNES", &counted(5, 0, 0)));
+    assert!(can_be_checked("SNES", &counted(5, 4, 0)));
+    assert!(!can_be_checked("SNES", &counted(5, 5, 0)), "out of reach");
+    assert!(!can_be_checked("SNES", &counted(0, 0, 5)), "no catalogue");
+    assert!(!can_be_checked("SNES", &counted(0, 0, 0)), "nothing open");
+    assert!(!can_be_checked("Arcade", &counted(5, 0, 0)), "whole sets");
+    assert!(can_be_checked("SNES", &Tally::default()), "not counted yet");
+}

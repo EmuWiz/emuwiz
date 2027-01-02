@@ -147,6 +147,10 @@ pub(super) struct Totals {
     pub need_choice: usize,
 }
 
+#[path = "auto_identify_one_system.rs"]
+mod one_system;
+pub(super) use one_system::SystemCheck;
+
 /// The pass that is running.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Running {
@@ -333,6 +337,18 @@ pub(super) struct State {
     counting_key: Option<u64>,
     /// Reads the library's current state; replaced by tests.
     library_state: fn() -> Option<u64>,
+    /// The system the person asked to have checked, until that has ended.
+    wanted: Option<String>,
+    /// Not before this moment (it gave way to other work).
+    wanted_from: Option<Instant>,
+    /// The system the running pass is for; `None`: an automatic pass.
+    system_now: Option<String>,
+    /// What the check of `wanted` has read so far, over all its passes.
+    system_read: Totals,
+    /// The last such check that ended, and what came of it.
+    system_result: Option<(String, String)>,
+    /// The system the Activity entry is for.
+    activity_system: Option<String>,
     /// Tests of the window set a count without making one.
     #[cfg(test)]
     counted_for_test: bool,
@@ -411,6 +427,12 @@ impl Default for State {
             storage_returns: 0,
             counting_lists: (0, 0),
             lists_counted: None,
+            wanted: None,
+            wanted_from: None,
+            system_now: None,
+            system_read: Totals::default(),
+            system_result: None,
+            activity_system: None,
             #[cfg(test)]
             counted_for_test: false,
         }
@@ -523,6 +545,9 @@ impl State {
         if self.busy() || self.pausing() || self.counts_receiver.is_some() {
             return Some(WHILE_RUNNING);
         }
+        if self.wanted.is_some() {
+            return Some(WHILE_RUNNING);
+        }
         if !self.enabled || self.stopped_for_session {
             // Only the person's own click starts it again.
             return None;
@@ -549,22 +574,29 @@ impl State {
         self.watch_the_count(now);
         self.note_library(now, frame);
         if self.busy() {
-            if frame.others_busy || !self.enabled || self.stopped_for_session {
+            if frame.others_busy || !self.pass_is_wanted() {
                 self.request_stop();
+                self.give_way_to_the_system();
             }
             return false;
         }
-        self.waiting_for_other_work = self.due.is_some() && frame.others_busy;
+        self.waiting_for_other_work =
+            (self.due.is_some() || self.wanted.is_some()) && frame.others_busy;
+        let due = if self.wanted.is_some() {
+            self.system_is_due(now)
+        } else {
+            self.enabled
+                && !self.stopped_for_session
+                && !self.waits_for_the_plan()
+                && self.due.is_some_and(|due| now >= due)
+        };
         frame.ready
-            && self.enabled
-            && !self.stopped_for_session
+            && due
             && !frame.others_busy
             && !frame.loading
-            && !self.waits_for_the_plan()
             // Not before the saved results are on the installed lists: a pass
             // would plan the games that only look unchecked.
             && !self.carrying_over()
-            && self.due.is_some_and(|due| now >= due)
     }
 
     /// Notices that the library was loaded. The second call in one frame finds
@@ -788,6 +820,7 @@ impl State {
     /// saved) and starts no other until EmuWiz is opened again.
     pub(super) fn stop_for_session(&mut self) {
         self.stopped_for_session = true;
+        self.stop_system_check();
         self.person_stop.store(true, Ordering::Relaxed);
         self.request_stop();
         if let Some(cancel) = &self.counts_cancel {
@@ -808,7 +841,9 @@ impl State {
     /// Paused, but the work under way has not ended yet (it stops at its next
     /// check, within a few seconds).
     pub(super) fn pausing(&self) -> bool {
-        self.stopped_for_session && (self.busy() || self.counts_receiver.is_some())
+        self.stopped_for_session
+            && self.system_now.is_none()
+            && (self.busy() || self.counts_receiver.is_some())
     }
 
     /// Looks for a running game now and then, on a worker: reading about a
@@ -865,8 +900,7 @@ impl State {
 
     /// The running game that holds identification back, when one does.
     pub(super) fn held_by_game(&self) -> Option<&str> {
-        if !self.enabled
-            || self.stopped_for_session
+        if (self.wanted.is_none() && (!self.enabled || self.stopped_for_session))
             || !self.waiting_for_other_work
             || self.allowed_beside()
         {
@@ -1351,7 +1385,8 @@ impl State {
         }
         if enabled {
             self.ask(now);
-        } else {
+        } else if self.system_now.is_none() {
+            // A check the person asked for goes on.
             self.request_stop();
         }
     }
@@ -1455,6 +1490,10 @@ impl State {
         self.receiver = None;
         self.cancel = None;
         self.running = None;
+        if let Some(system) = self.system_now.take() {
+            self.finish_system(now, system, named, result);
+            return;
+        }
         match result {
             Ok(report) => {
                 self.nothing_scanned = false;
@@ -1546,6 +1585,14 @@ impl State {
                 count(t.need_choice)
             )
         };
+        if let (Some(system), Some(running)) = (&self.system_now, &self.running) {
+            return format!(
+                "Checking {} because you asked: {} of {}.",
+                archivefs_core::platform::display_name_for(system),
+                count(running.done),
+                count(running.planned)
+            );
+        }
         if !self.enabled {
             return "Off. Games are only checked when you ask (Check Games below).".into();
         }
@@ -2221,15 +2268,27 @@ fn load_last_count_at(
     LastCount::load(path)
 }
 
+/// Which games a pass is for.
+struct Reach {
+    include_remote: bool,
+    include_local_archives: bool,
+    /// The system the person asked for; `None`: every system.
+    system: Option<String>,
+}
+
 fn production_pass(
     cancel: &AtomicBool,
     others: &AtomicBool,
     progress: &dyn Fn(AutoPassProgress),
     plans: &Mutex<KeptPlans>,
     person_stop: &AtomicBool,
-    include_remote: bool,
-    include_local_archives: bool,
+    reach: &Reach,
 ) -> Result<AutoPassReport, String> {
+    let Reach {
+        include_remote,
+        include_local_archives,
+        ref system,
+    } = *reach;
     crate::gui_v2::backend::name_this_worker(c"identify-games");
     lower_this_thread_priority();
     archivefs_core::phase_log::begin("identification pass");
@@ -2242,6 +2301,51 @@ fn production_pass(
         .as_ref()
         .map(TrustedRoots::from_config)
         .unwrap_or_else(TrustedRoots::none);
+    let gate = &archivefs_core::dat::rename_apply::writer_gate::check;
+    let inputs = AutoPassInputs {
+        configured: &configured,
+        for_platform: &|platform| catalogues.for_platform(platform),
+        resolve: &|id| catalogues.resolve_in(&configured, id),
+        trusted: &trusted,
+        gate,
+        make_backup: &|path| {
+            archivefs_core::create_verified_library_backup_unless_stopped(
+                path,
+                archivefs_core::dat::auto_identify::FIRST_RUN_BACKUP_PURPOSE,
+                cancel,
+            )
+        },
+        busy: &|| others.load(Ordering::Relaxed),
+        include_remote,
+        include_local_archives,
+        planning_stop: Some(person_stop),
+    };
+    // One system the person asked for: its own plan, to its end; the plans of
+    // the automatic passes are neither used nor filled.
+    if let Some(system) = system.as_deref() {
+        let stopped = || person_stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed);
+        let mut plan = match AutoPassPlans::for_system(&database, &inputs, system, cancel) {
+            Ok(plan) => Some(plan),
+            Err(_) if stopped() => {
+                return Ok(AutoPassReport {
+                    held: Some(AutoPassHeld::Cancelled),
+                    ..Default::default()
+                });
+            }
+            Err(error) => return Err(error),
+        };
+        return run_background_pass_reusing(
+            &database,
+            &inputs,
+            AutoPassLimits {
+                games_per_pass: usize::MAX,
+                ..Default::default()
+            },
+            cancel,
+            progress,
+            &mut plan,
+        );
+    }
     // Taken out for the pass, so no other pass can read the same plan; the
     // pass puts back what is left only when it finished its sets.
     let (counted, (mut kept, generation)) = plans
@@ -2261,24 +2365,7 @@ fn production_pass(
     }
     let mut report = run_background_pass_reusing(
         &database,
-        &AutoPassInputs {
-            configured: &configured,
-            for_platform: &|platform| catalogues.for_platform(platform),
-            resolve: &|id| catalogues.resolve_in(&configured, id),
-            trusted: &trusted,
-            gate: &archivefs_core::dat::rename_apply::writer_gate::check,
-            make_backup: &|path| {
-                archivefs_core::create_verified_library_backup_unless_stopped(
-                    path,
-                    archivefs_core::dat::auto_identify::FIRST_RUN_BACKUP_PURPOSE,
-                    cancel,
-                )
-            },
-            busy: &|| others.load(Ordering::Relaxed),
-            include_remote,
-            include_local_archives,
-            planning_stop: Some(person_stop),
-        },
+        &inputs,
         AutoPassLimits::default(),
         cancel,
         progress,
@@ -2376,9 +2463,14 @@ impl super::App {
                 .jobs
                 .get(&job)
                 .is_some_and(|job| job.cancelling())
-            && !self.auto_identify.stopped_for_session
         {
-            self.auto_identify.stop_for_session();
+            if self.auto_identify.system_now.is_some() {
+                // Only the check the person asked for: the automatic one is
+                // as it was.
+                self.auto_identify.stop_system_check();
+            } else if !self.auto_identify.stopped_for_session {
+                self.auto_identify.stop_for_session();
+            }
         }
         let running = self
             .auto_identify
@@ -2387,8 +2479,16 @@ impl super::App {
             .map(|running| (running.done, running.planned));
         match (running, self.auto_identify.activity_job) {
             (Some(_), None) => {
+                self.auto_identify.activity_system = self.auto_identify.system_now.clone();
+                let title = match &self.auto_identify.activity_system {
+                    Some(system) => format!(
+                        "Identifying {}",
+                        archivefs_core::platform::display_name_for(system)
+                    ),
+                    None => "Identifying games in the background".to_string(),
+                };
                 let id = self.activity.queue_with(
-                    "Identifying games in the background",
+                    &title,
                     super::routes::Route::Section(super::routes::Section::OrganisationFamily),
                     super::activity::CancelPolicy::Pause,
                 );
@@ -2412,7 +2512,13 @@ impl super::App {
             }
             (None, Some(id)) => {
                 self.auto_identify.activity_job = None;
-                let summary = if self.auto_identify.stopped_for_session {
+                let asked = self.auto_identify.activity_system.take();
+                let summary = if let Some(system) = asked {
+                    match self.auto_identify.system_check(&system) {
+                        Some(SystemCheck::Ended(words)) => words,
+                        _ => "Paused. It goes on by itself.".to_string(),
+                    }
+                } else if self.auto_identify.stopped_for_session {
                     "Paused. Finished results are kept; resume it from Activity.".to_string()
                 } else if self.auto_identify.nothing_scanned {
                     NOTHING_SCANNED_SUMMARY.to_string()
@@ -2591,19 +2697,14 @@ impl super::App {
         if self.auto_identify.tick(now, frame) && !cfg!(test) {
             let plans = self.auto_identify.plans();
             let person_stop = self.auto_identify.person_stop_for_pass();
-            let include_remote = self.auto_identify.include_remote;
-            let include_local_archives = self.auto_identify.include_local_archives;
+            let reach = Reach {
+                include_remote: self.auto_identify.include_remote,
+                include_local_archives: self.auto_identify.include_local_archives,
+                system: self.auto_identify.begin_system(),
+            };
             self.auto_identify
                 .start_with(move |cancel, others, progress| {
-                    production_pass(
-                        cancel,
-                        others,
-                        progress,
-                        &plans,
-                        &person_stop,
-                        include_remote,
-                        include_local_archives,
-                    )
+                    production_pass(cancel, others, progress, &plans, &person_stop, &reach)
                 });
         }
     }
