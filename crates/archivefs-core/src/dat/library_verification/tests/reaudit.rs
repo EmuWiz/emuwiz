@@ -669,11 +669,9 @@ fn a_run_only_touches_rows_in_its_plan() {
 }
 
 #[test]
-fn a_library_that_changes_under_a_set_saves_nothing_of_it_and_leaves_it_planned() {
-    // A game the set would save leaves the library under the run. Which step
-    // notices first (the catalogue check or the save guard) does not matter:
-    // nothing of the set is saved, no note keeps its games waiting, and the
-    // run goes on with the next set.
+fn a_game_that_leaves_the_library_under_a_set_is_not_saved_and_the_others_are() {
+    // A game the set would save leaves the library under the run. Nothing is
+    // saved for it, the other game gets its result and the run goes on.
     let f = Fixture::legacy_library(2);
     let report = f
         .reaudit_with(&f.plan(), 10, &AtomicBool::new(false), &|p| {
@@ -681,21 +679,24 @@ fn a_library_that_changes_under_a_set_saves_nothing_of_it_and_leaves_it_planned(
                 rusqlite::Connection::open(&f.db)
                     .unwrap()
                     .execute_batch(
-                        "DELETE FROM screenscraper_enrichments WHERE archive_id = (SELECT MIN(id) FROM archives);
-                         DELETE FROM library_dat_identities WHERE archive_id = (SELECT MIN(id) FROM archives);
-                         DELETE FROM verified_identity_facts WHERE archive_id = (SELECT MIN(id) FROM archives);
-                         DELETE FROM platform_assignments WHERE archive_id = (SELECT MIN(id) FROM archives);
-                         DELETE FROM archive_scan_observations WHERE archive_id = (SELECT MIN(id) FROM archives);
-                         DELETE FROM archives WHERE id = (SELECT MIN(id) FROM archives);",
+                        "DELETE FROM screenscraper_enrichments WHERE archive_id = 1;
+                         DELETE FROM library_dat_identities WHERE archive_id = 1;
+                         DELETE FROM verified_identity_facts WHERE archive_id = 1;
+                         DELETE FROM platform_assignments WHERE archive_id = 1;
+                         DELETE FROM archive_scan_observations WHERE archive_id = 1;
+                         DELETE FROM archives WHERE id = 1;",
                     )
                     .unwrap();
             }
         })
         .unwrap();
     assert!(report.stopped.is_none(), "{report:?}");
-    assert!(report.finished.is_empty(), "{report:?}");
-    assert_eq!(report.saved, 0, "{report:?}");
-    assert!(f.statuses().values().all(|s| *s == Status::MissingProof));
+    assert_eq!((report.verified, report.saved), (1, 1), "{report:?}");
+    assert!(
+        f.statuses().values().all(|s| *s != Status::MissingProof),
+        "{:?}",
+        f.statuses()
+    );
 }
 
 /// Games added to the library outside the set during a run cannot harm what
