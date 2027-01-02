@@ -964,7 +964,7 @@ fn automatic_passes_skip_definitive_answers_and_wait_a_day_after_failures_that_c
     f.tried_before_because(
         10,
         &sha,
-        "Catalogues of the system name it differently: A says x; B says y",
+        "Catalogues of the system name it differently: A says x; B says y (names noted)",
     );
     f.tried_before_because(11, &sha, "Could not read content: input/output error");
     let report = pass(&f, limits(100, 2));
@@ -994,7 +994,7 @@ fn automatic_passes_skip_definitive_answers_and_wait_a_day_after_failures_that_c
     g.tried_before_because(
         10,
         &other,
-        "Catalogues of the system name it differently: A says x; B says y",
+        "Catalogues of the system name it differently: A says x; B says y (names noted)",
     );
     g.tried_before_because(11, &other, "Could not read content: input/output error");
     let fresh = pass(&g, limits(100, 2));
@@ -1010,7 +1010,7 @@ fn automatic_passes_skip_definitive_answers_and_wait_a_day_after_failures_that_c
     h.tried_before_because(
         10,
         &h.spectrum_sha(),
-        "Catalogues of the system name it differently: A says x",
+        "Catalogues of the system name it differently: A says x (names noted)",
     );
     std::thread::sleep(std::time::Duration::from_millis(1_100));
     let path = h.root.join("new.tap");
@@ -1041,7 +1041,7 @@ fn an_earlier_attempt_is_settled_only_for_definitive_answers_and_retried_after_a
     let at =
         |reason: &str, sha: Option<&str>, when: i64| prior_attempt(&note(reason), sha, &path, when);
     for definitive in [
-        "Catalogues of the system name it differently: A says x; B says y",
+        "Catalogues of the system name it differently: A says x; B says y (names noted)",
         "Synthetic TOSEC lists it more than once, or only in part",
         "Only a CRC match; not verified",
         "No catalogue of the system could give a definitive result for it",
@@ -1624,7 +1624,7 @@ fn a_checked_game_whose_catalogues_changed_is_not_counted_as_unchecked() {
     f.tried_before_because(
         10,
         &other,
-        "Catalogues of the system name it differently: A says x; B says y",
+        "Catalogues of the system name it differently: A says x; B says y (names noted)",
     );
     // A failure that can pass says nothing about the game: it stays as it was.
     f.tried_before_because(11, &other, "Could not read content: input/output error");

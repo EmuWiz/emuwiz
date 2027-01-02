@@ -257,7 +257,7 @@ fn a_3ds_installer_is_named_as_one_and_other_reasons_keep_their_words() {
     assert!(!unsettled_text(raw, "gbc").contains("3DS"));
     assert!(
         unsettled_text(
-            "Catalogues of the system name it differently: A says x",
+            "Catalogues of the system name it differently: A says x (names noted)",
             "n64"
         )
         .contains("catalogues")
@@ -612,4 +612,20 @@ fn a_missing_update_is_left_out_but_not_counted_as_here() {
     };
     let said = crate::dat::workflow_status::GameCounts::from_collection(&counts);
     assert_eq!(said.updates_and_dlc, 2);
+}
+
+/// Owner, 2027-01-01: "Never interpret database timeouts or failed reads as
+/// negative identification results." Name decisions that cannot be read are
+/// not "no decisions": the count says so instead of asking again.
+#[test]
+fn name_decisions_that_cannot_be_read_are_an_error_not_no_decisions() {
+    let f = library();
+    f.sized();
+    let registry = f.registry();
+    let count = || collection_counts(&f.db, inputs_for(&registry, &f));
+    assert!(count().is_ok(), "nothing ever saved is no error");
+    let names = crate::database::name_candidates::name_decisions_path(&f.db);
+    std::fs::write(&names, [0x5a_u8; 8192]).unwrap();
+    let error = count().unwrap_err();
+    assert!(error.contains("names the catalogues give"), "{error}");
 }

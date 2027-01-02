@@ -86,6 +86,7 @@ pub mod mame_merged_reconstruction;
 pub mod mame_normalizer;
 pub mod managed_sources;
 pub mod model;
+pub mod name_candidates;
 pub mod name_preference;
 /// Neo Geo MVS/AES multi-ROM set coherence: a thin, read-only projection
 /// over the existing `set`/`dependency` engine plus MAME ROM-region role
