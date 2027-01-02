@@ -38,7 +38,7 @@ def main(jobfile): J.locked(jobfile, work)
 def work(jobfile):
     with open(jobfile) as f: job = json.load(f)
     entry = job.get('entry') or {}; code = str(entry.get('code') or '').upper(); system = job['system']
-    if not CODE.match(code) or not entry.get('id'): sys.exit('this check is for a code that writes one place in memory')
+    if not CODE.match(code) or not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', str(entry.get('id') or '')): sys.exit('this check is for a code that writes one place in memory')
     prof = RS.profile(system)
     if not os.path.isabs(job['game']) and not prof['games_dir']: sys.exit(f"no games folder is set for {prof['name']}; give the game's full path")
     game = RS.game_path(prof['games_dir'], job['game'])
@@ -53,7 +53,7 @@ def work(jobfile):
     rec.begin(before); keep = rec.dir + '/work'
     for d in ('/rom', '/shots'): os.makedirs(keep + d, exist_ok=True)
     rom = f"{keep}/rom/{prof['rom_name']}"
-    J.game_copy(data, rom)
+    J.whole_copy(data, rom)
     run = J.runner(rec, keep, system, minutes, began); pid = os.getpid(); late = lambda: time.time() - began >= minutes * 60
     at = lambda name: f'{keep}/shots/{name}'
     def go(name, script, code):
@@ -91,10 +91,14 @@ def work(jobfile):
         evidence = {'code': code, 'script': script, 'checkpoint': i, 'percent_different': d, 'sessions': names, 'picture_with': want, 'picture_without': plain, 'wrong_addresses': refused}
         with open(f'{rec.dir}/{kept}.tmp', 'w') as f: json.dump(evidence, f, indent=1)
         os.replace(f'{rec.dir}/{kept}.tmp', f'{rec.dir}/{kept}')
+        shown = {}   # both pictures beside the record under plain names, as the page reads them
+        for side, word in (('test', 'with'), ('control', 'without')):
+            shown[side] = f"switch-{entry['id']}-{word}.png"
+            with open(f'{at(first)}-{side}{i}.png', 'rb') as f: J.whole_copy(f.read(), f'{rec.dir}/{shown[side]}')
         fid = f"entry#{entry['id']}"; earlier = next((f for f in rec.doc['findings'] if f['id'] == fid), {})
         finding = {**{k: earlier[k] for k in ('confirmed_by_owner',) if k in earlier}, 'id': fid, 'entry_id': entry['id'], 'title': 'With this code another screen appears', 'looked_for': title,
                    'proof': JR.PROVEN, 'check_version': JR.CHECK_VERSION, 'kind': 'screen_reached', 'reproduced': True, 'code': code, 'verification': said, 'evidence': kept,
-                   'picture': f'work/shots/{first}-test{i}.png', 'picture_without': f'work/shots/{first}-control{i}.png',
+                   'picture': shown['test'], 'picture_without': shown['control'],
                    'criteria': {'game_version': {'met': True, 'sha1': sha, 'text': 'The proof ran on this exact file; it is only valid for a file with this checksum.'},
                                 'intended_effect': {'met': False, 'text': UNKNOWN_SCREEN},
                                 'repeatability': {'met': True, 'text': f'The same picture from {FRESH} separately started games.'},

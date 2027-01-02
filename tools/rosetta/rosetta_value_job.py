@@ -87,8 +87,8 @@ def experiment(work, name, script, system, writes=(), once=(), point=0, cheats=(
 
 def main(jobfile): locked(jobfile, work)
 
-def game_copy(data, path):
-    """The play copy holds exactly the bytes whose checksum is in the record. A copy cut off by a kill is replaced, never played."""
+def whole_copy(data, path):
+    """The file holds exactly these bytes: the play copy has the checksum in the record. One cut off by a kill is replaced, never used."""
     try:
         with open(path, 'rb') as f:
             if f.read() == data: return
@@ -125,7 +125,7 @@ def work(jobfile):
         used = float((before.get('progress') or {}).get('minutes_used') or 0); began -= used * 60; rec.already_used(used)
     keep = rec.dir + '/work'; os.makedirs(keep + '/rom', exist_ok=True); os.makedirs(keep + '/shots', exist_ok=True)   # kept with the record: a restart reuses what finished
     rom_path = f"{keep}/rom/{prof['rom_name']}"
-    game_copy(rom, rom_path)
+    whole_copy(rom, rom_path)
     out_of_time = lambda: time.time() - began >= minutes * 60
     play = runner(rec, keep, system, minutes, began); run = lambda name, **changes: play(name, job['script'], **changes)
     if before and before.get('retries'): rec.doc['retries'] = before['retries']

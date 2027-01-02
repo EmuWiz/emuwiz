@@ -32,7 +32,9 @@ class SwitchJobTest(unittest.TestCase):
         self.assertEqual((f['proof'], d['outcome'], f['entry_id'], f['looked_for']), ('proven_in_emulator', 'found_proven', '76a28f66d17c', 'Stage Select'))
         self.assertEqual({k: v['met'] for k, v in f['criteria'].items()}, {'game_version': True, 'intended_effect': False, 'repeatability': True, 'negative_controls': True})
         self.assertNotIn('Stage Select', f['title']); self.assertEqual(len({c for _, _, c in self.played}), 3)   # the code and two wrong addresses
-        for p in ('picture', 'picture_without'): self.assertTrue(os.path.isfile(f"{self.root}/research/jobs/{d['job_key']}/{f[p]}"))
+        for p, seen in (('picture', b'menu'), ('picture_without', b'title')):
+            self.assertEqual(os.path.basename(f[p]), f[p])   # a plain name beside the record
+            with open(f"{self.root}/research/jobs/{d['job_key']}/{f[p]}", 'rb') as shot: self.assertEqual(shot.read(), seen)
 
     def test_a_small_difference_or_none_proves_nothing(self):
         self.percent = 1.5; d = self.start(); self.assertEqual((d['outcome'], d['findings'], len(self.played)), ('nothing_found', [], len(S.SCRIPTS)))
@@ -59,6 +61,7 @@ class SwitchJobTest(unittest.TestCase):
 
     def test_wrong_addresses_stay_inside_the_memory_and_other_codes_are_refused(self):
         self.assertEqual((S.moved('FF0001:0018', -0x10), S.moved('FF0001:0018', 0x10), S.moved('FFFFFB:01', 0x10)), (None, 'FF0011:0018', None))
+        with self.assertRaises(SystemExit): self.start(entry={'id': '../x', 'title': '', 'code': 'FF7E26:0001'})
         for code in ('ABCD-EFGH', 'FF0001:1+FF0002:1', '00FF12:01'):
             with self.assertRaises(SystemExit): self.start(entry={'id': 'x', 'title': '', 'code': code})
 
