@@ -1,6 +1,6 @@
 //! Read-only Amiga filesystem contents from Game Details. This panel owns no identity,
 //! verification, import, extraction or launch actions.
-use super::library::Game;
+use super::{file_look::FileLook, library::Game};
 use crate::ui::components::card;
 use archivefs_core::amiga_disk::contents::{Directory, DirectoryPage, Inspection, PAGE_ENTRIES};
 use eframe::egui;
@@ -10,7 +10,7 @@ use std::{
         Arc, Mutex,
         mpsc::{self, Receiver, TryRecvError},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 const EXPLANATION: &str = "Filesystem inspection only. Labels and filenames do not identify a game, verify a DAT match, or establish launch readiness. No mounting, repair, extraction or image writes.";
@@ -113,7 +113,7 @@ struct Panel {
     job: Option<Job>,
     browser: Option<Browser>,
     error: Option<String>,
-    checked: Option<Instant>,
+    look: FileLook,
 }
 
 impl Panel {
@@ -123,7 +123,7 @@ impl Panel {
             self.generation = self.generation.wrapping_add(1);
             self.browser = None;
             self.error = None;
-            self.checked = None;
+            self.look = FileLook::default();
         }
     }
 
@@ -142,30 +142,24 @@ impl Panel {
             return;
         }
         match result {
-            Ok(browser) if browser.inspection.is_current() => {
+            // What it read was checked as it read; `recheck` looks at once.
+            Ok(browser) => {
                 self.browser = Some(browser);
                 self.error = None;
             }
-            Ok(_) => self.error = Some("Image changed during inspection. Inspect again.".into()),
             Err(error) => self.error = Some(error),
         }
-        self.checked = Some(Instant::now());
+        self.look = FileLook::default();
     }
 
     fn recheck(&mut self) {
-        if self
-            .checked
-            .is_none_or(|at| at.elapsed() >= Duration::from_secs(1))
-        {
-            if self
-                .browser
-                .as_ref()
-                .is_some_and(|b| !b.inspection.is_current())
-            {
-                self.browser = None;
-                self.error = Some("Image changed, was replaced, or is unavailable. Inspect again after remounting.".into());
-            }
-            self.checked = Some(Instant::now());
+        let Some(browser) = &self.browser else { return };
+        if self.look.changed(|| browser.inspection.still_current()) {
+            self.browser = None;
+            self.error = Some(
+                "Image changed, was replaced, or is unavailable. Inspect again after remounting."
+                    .into(),
+            );
         }
     }
 

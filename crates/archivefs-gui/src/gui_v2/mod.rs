@@ -61,6 +61,7 @@ mod environment;
 mod equivalent_duplicates;
 mod error_summary;
 mod fetched_first_start;
+mod file_look;
 mod folder_check;
 mod frame_watch;
 mod free_later;
