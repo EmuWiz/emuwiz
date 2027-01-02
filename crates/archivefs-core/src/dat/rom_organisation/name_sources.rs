@@ -746,6 +746,11 @@ pub fn is_checked_before_verified(reason: &str) -> bool {
 /// come only from lists in use.
 pub const VERIFIED_BY_OLDER: &str = "Verified by an earlier revision of its catalogue";
 
+/// Whether `reason` is that of a game verified by an older revision.
+pub fn is_verified_by_older(reason: &str) -> bool {
+    reason.starts_with(VERIFIED_BY_OLDER)
+}
+
 /// Whether a check is what this game waits for: its first, or the next one.
 pub fn waits_for_a_check(reason: &str) -> bool {
     reason == NO_VERIFIED_NAME || is_checked_before(reason)
@@ -1077,7 +1082,7 @@ impl SkipKind {
             SkipKind::NameOpen
         } else if reason.starts_with(SAME_NAME_IN_LIST) {
             SkipKind::SameNameInList
-        } else if reason.starts_with(VERIFIED_BY_OLDER)
+        } else if is_verified_by_older(reason)
             || reason.starts_with(KEEPS_ITS_NAME_ROW)
             || reason.contains(crate::dat::rename_policy::KEEPS_ITS_NAME_WHY)
         {
