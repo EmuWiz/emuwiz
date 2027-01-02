@@ -1685,7 +1685,10 @@ impl RuleState {
                         if lacking.is_empty() {
                             String::new()
                         } else {
-                            format!("; no answer for: {}", lacking.join(" | "))
+                            format!(
+                                "; not a row of their own (a disc of a set, or no answer): {}",
+                                lacking.join(" | ")
+                            )
                         }
                     );
                 }

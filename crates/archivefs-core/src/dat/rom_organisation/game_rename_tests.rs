@@ -9249,6 +9249,105 @@ fn an_operations_name_index_follows_each_batchs_renames() {
     });
 }
 
+/// A taken name is judged by what the last checks read of both files: no
+/// file is read again for it. A file changed since, or never checked, is.
+#[test]
+fn a_taken_name_is_judged_by_the_saved_checks_and_read_only_without_them() {
+    use super::game_rename::{COMPARED, RefusalKind, preview_rename_refusal};
+    use crate::dat::library_identity_summary::*;
+    use crate::identity_source::hashing::FileFingerprint;
+    let mut lib = Lib::new("Game copy.nes", Some("nes"));
+    let bytes = std::fs::read(&lib.game).unwrap();
+    let held = lib.root.join("nes").join("Game (USA).nes");
+    std::fs::write(&held, &bytes).unwrap();
+    let folder = lib.db.list_source_folders().unwrap()[0].id;
+    let archive = crate::Archive::from_path_in_root(&held, &lib.root).unwrap();
+    let held_id = lib
+        .db
+        .upsert_archive(folder, &lib.root, &archive)
+        .unwrap()
+        .archive_id;
+    lib.db.set_manual_platform(held_id, "nes").unwrap();
+    let check = |lib: &mut Lib, id: i64, path: &Path, sha1: &str| {
+        let saved = PersistedLibraryDatIdentity {
+            verification_state: DatVerificationState::VerifiedSingleMatch {
+                algorithm: "SHA-1".into(),
+            },
+            source: DatSourceProvenance {
+                source_id: "fixture".into(),
+                source_name: "Fixture".into(),
+                ecosystem: None,
+                variant: None,
+                source_revision: None,
+                catalogue_sha256: None,
+                author: None,
+                configured_platform: Some("nes".into()),
+                catalogue_names: vec!["Fixture".into()],
+                dat_path: "/dats/fixture.dat".into(),
+            },
+            canonical: DatCanonicalIdentity {
+                canonical_dat_name: Some("Game (USA)".into()),
+                canonical_rom_name: Some("Game (USA).nes".into()),
+                region: None,
+                revision: None,
+            },
+            hash_evidence: DatHashEvidenceSummary {
+                matched_algorithm: Some("SHA-1".into()),
+                matched_value: Some(sha1.into()),
+                available_algorithms: vec!["SHA-1".into()],
+            },
+            ambiguous_candidates: Vec::new(),
+            candidate_provenance: Vec::new(),
+            matched_entries: Vec::new(),
+            audited_hashes: LibraryItemHashes {
+                size_bytes: None,
+                crc32: None,
+                md5: None,
+                sha1: Some(sha1.into()),
+                sha256: None,
+            },
+            audited_at: "2027-01-01T00:00:00Z".into(),
+            completeness: DatAuditCompleteness::Exhaustive,
+            archive_member: None,
+            disc_members: Vec::new(),
+            disc_member_hashes: Vec::new(),
+            audit_file: Some(FileFingerprint::observe(path).unwrap()),
+            raw_disks_as_dim: false,
+            also_listed_as: Vec::new(),
+            person_choice: None,
+        };
+        lib.db.persist_library_dat_identity(id, &saved).unwrap();
+    };
+    let ask = |lib: &Lib| {
+        COMPARED.with(|compared| compared.set(0));
+        let refused = preview_rename_refusal(&lib.db, &lib.game, "Game (USA)", 1, &none(), false)
+            .expect_err("the name is taken");
+        (refused.kind, COMPARED.with(std::cell::Cell::get))
+    };
+    let conflict = Some(RefusalKind::Conflict(
+        super::model::ConflictKind::DestinationExists,
+    ));
+    // No saved checks: both files are read.
+    assert_eq!(ask(&lib), (Some(RefusalKind::ExtraCopy), 1));
+    let (one, other) = ("a".repeat(40), "b".repeat(40));
+    let (id, game) = (lib.id, lib.game.clone());
+    check(&mut lib, id, &game, &one);
+    assert_eq!(ask(&lib), (Some(RefusalKind::ExtraCopy), 1), "one check");
+    // Both checked and unchanged: their checks answer, either way.
+    check(&mut lib, held_id, &held, &one.to_uppercase());
+    assert_eq!(ask(&lib), (Some(RefusalKind::ExtraCopy), 0));
+    check(&mut lib, held_id, &held, &other);
+    assert_eq!(ask(&lib), (conflict, 0));
+    // The holder was written again, to the same size: its check says nothing
+    // about it now, so the files are read.
+    check(&mut lib, held_id, &held, &one);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let mut changed = bytes;
+    changed[5] ^= 1;
+    std::fs::write(&held, changed).unwrap();
+    assert_eq!(ask(&lib), (conflict, 1));
+}
+
 #[test]
 fn a_name_held_by_the_same_bytes_is_an_extra_copy_and_anything_else_is_not() {
     use super::game_rename::same_bytes_elsewhere;
