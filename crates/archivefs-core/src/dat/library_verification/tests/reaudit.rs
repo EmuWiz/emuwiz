@@ -2538,6 +2538,43 @@ mod first_matching {
         assert!(g.first_plan().retry.is_empty());
     }
 
+    /// A game noted under a rule that holds no more did not fail: it takes its
+    /// turn in the order of the games never tried, not behind all of them. One
+    /// whose check failed still goes last, and once the earlier answer is
+    /// asked again its new note settles it.
+    #[test]
+    fn a_game_answered_under_an_earlier_rule_is_not_put_behind_the_never_tried() {
+        for wording in [
+            "The catalogues disagree: A says x; B says y",
+            "The catalogues name it differently: A says x; B says y",
+            "Catalogues of the system name it differently: A says x; B says y",
+        ] {
+            let f = library();
+            let sha = f.spectrum_sha();
+            f.tried_before_because(1, &sha, wording);
+            f.tried_before(2, &sha);
+            // Two days later, when both are due again.
+            crate::dat::reaudit::PLANNED_LATER_BY.set(2 * 24 * 3600);
+            let mut plan = f.first_plan();
+            assert_eq!(
+                plan.retry.iter().copied().collect::<Vec<_>>(),
+                vec![2],
+                "{wording}: only the one that failed"
+            );
+            plan.for_automatic_run();
+            assert_eq!(
+                plan.plan.groups[0].items[0].archive_id, 1,
+                "{wording}: its own turn, by the usual order"
+            );
+            assert_eq!(
+                plan.plan.groups.last().unwrap().items[0].archive_id,
+                2,
+                "{wording}: the failed one last"
+            );
+            crate::dat::reaudit::PLANNED_LATER_BY.set(0);
+        }
+    }
+
     /// A PlayStation package is matched with the lists of packages of every
     /// PlayStation: the list gives its title, its folder keeps the system.
     mod playstation_packages {
