@@ -569,6 +569,14 @@ impl App {
         }
         // Arcade readiness is read from the saved DAT registry, the same way
         // the platform Check page decides whether it can verify arcade sets.
+        // The one action for everything comes before the systems one by one.
+        let left = self
+            .auto_identify
+            .counts
+            .is_some()
+            .then(|| to_identify(&cards));
+        self.auto_identify
+            .show_whole_library(ui, std::time::Instant::now(), left);
         let has_arcade = cards
             .iter()
             .any(|card| card.platform.eq_ignore_ascii_case("Arcade"));
@@ -752,11 +760,11 @@ impl App {
             ui.weak(away.trim_start());
         }
         let on_network = self.on_network_storage(platform);
-        if on_network > 0 && !self.auto_identify.include_remote {
+        if on_network > 0 && !self.auto_identify.reads_remote() {
             ui.weak(format!(
-                "{} on network storage: read only with \"{}\" switched on in Settings.",
+                "{} on network storage: \"{}\" on Identify Games reads them too.",
                 lists::games(on_network),
-                super::auto_identify::REMOTE_TOGGLE
+                super::auto_identify::WHOLE_LIBRARY
             ));
         }
         if matches!(
@@ -807,11 +815,19 @@ impl App {
                 .words
                 .push_str(" I am still checking, so this may still change.");
         }
+        // Asked for already: nothing more to press, and the network is read.
+        if self.auto_identify.whole.is_some() && !matches!(advice.opens, Some(Opens::List(_))) {
+            advice.words = "I am identifying your whole library, network storage included. You can go on using EmuWiz; what is left and how far I am stands below.".into();
+            advice.opens = None;
+        }
         let label = advice.opens.as_ref().map(|_| advice.button.as_str());
         if super::wizzy_line::wizzy_line(ui, &advice.words, label) {
             match advice.opens {
                 Some(Opens::List(listed)) => self.identify_games.listed = Some(listed),
                 Some(Opens::System(platform)) => self.identify_system(platform, ui.ctx()),
+                Some(Opens::WholeLibrary) => self
+                    .auto_identify
+                    .check_whole_library(std::time::Instant::now()),
                 Some(Opens::Catalogues) => {
                     self.go(super::routes::Route::Section(super::routes::Section::Dat));
                 }
@@ -871,8 +887,25 @@ fn arcade_chip(state: ArcadeSetupState) -> Option<&'static str> {
 enum Opens {
     List(Listed),
     System(String),
+    /// Everything that can be checked, network storage too.
+    WholeLibrary,
     /// The page where a list is added.
     Catalogues,
+}
+
+/// What a check of the whole library would read, and what it leaves out.
+fn to_identify(cards: &[Card]) -> super::auto_identify::ToIdentify {
+    let mut left = super::auto_identify::ToIdentify::default();
+    for card in cards {
+        if !card.platform.eq_ignore_ascii_case("Arcade") {
+            left.first += card.tally.first_check();
+            left.again += card.tally.check_again;
+            left.network += card.tally.on_network;
+            left.no_catalogue += card.tally.no_catalogue;
+            left.away += card.tally.out_of_reach;
+        }
+    }
+    left
 }
 
 /// What Mr Wizzy suggests next.
@@ -1013,15 +1046,27 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
             ));
         }
     };
+    // Work in more than one system, or on network storage, is one press for
+    // everything; a single system is named.
+    let systems = cards
+        .iter()
+        .filter(|card| first_check(card) + card.tally.check_again > 0)
+        .count();
+    let everything = systems > 1 || network > 0;
     if let Some(card) = cards.iter().max_by_key(|card| first_check(card))
         && first > 0
     {
         let name = archivefs_core::platform::display_name_for(&card.platform);
         let mut words = format!(
-            "{} {} awaiting {} first check. Start with {name}; it only reads your files.",
+            "{} {} awaiting {} first check. {}; it only reads your files.",
             lists::games(first),
             if first == 1 { "is" } else { "are" },
             if first == 1 { "its" } else { "their" },
+            if everything {
+                "One press checks the whole library".to_string()
+            } else {
+                format!("Start with {name}")
+            },
         );
         if again > 0 {
             words.push_str(&format!(
@@ -1036,8 +1081,16 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
         arcade_too(&mut words);
         return Some(Advice {
             words,
-            button: format!("Identify {name}"),
-            opens: Some(Opens::System(card.platform.clone())),
+            button: if everything {
+                super::auto_identify::WHOLE_LIBRARY.into()
+            } else {
+                format!("Identify {name}")
+            },
+            opens: Some(if everything {
+                Opens::WholeLibrary
+            } else {
+                Opens::System(card.platform.clone())
+            }),
         });
     }
     if let Some(card) = cards.iter().max_by_key(|card| card.tally.check_again)
@@ -1045,10 +1098,15 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
     {
         let name = archivefs_core::platform::display_name_for(&card.platform);
         let mut words = format!(
-            "{} {} checking again: a file or a list changed since the last check. Start with \
-             {name}; it only reads your files.",
+            "{} {} checking again: a file or a list changed since the last check. {}; it only \
+             reads your files.",
             lists::games(again),
             if again == 1 { "needs" } else { "need" },
+            if everything {
+                "One press checks the whole library".to_string()
+            } else {
+                format!("Start with {name}")
+            },
         );
         no_list_too(&mut words);
         words.push_str(&on_network_words(network));
@@ -1056,8 +1114,16 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
         arcade_too(&mut words);
         return Some(Advice {
             words,
-            button: format!("Check {name} again"),
-            opens: Some(Opens::System(card.platform.clone())),
+            button: if everything {
+                super::auto_identify::WHOLE_LIBRARY.into()
+            } else {
+                format!("Check {name} again")
+            },
+            opens: Some(if everything {
+                Opens::WholeLibrary
+            } else {
+                Opens::System(card.platform.clone())
+            }),
         });
     }
     if let Some(card) = cards.iter().max_by_key(|card| card.tally.no_catalogue)
@@ -1095,10 +1161,18 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
             if not_listed == 1 { "was" } else { "were" },
         ));
     }
+    // Only the person can have network storage read: never a dead end.
+    let (button, opens) = match network {
+        0 => (String::new(), None),
+        _ => (
+            super::auto_identify::WHOLE_LIBRARY.into(),
+            Some(Opens::WholeLibrary),
+        ),
+    };
     Some(Advice {
         words,
-        button: String::new(),
-        opens: None,
+        button,
+        opens,
     })
 }
 

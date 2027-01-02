@@ -2945,6 +2945,7 @@ impl App {
             amiga_display: self.amiga_display,
             auto_identify: self.auto_identify.enabled,
             auto_identify_remote: self.auto_identify.include_remote,
+            identify_whole_library: self.auto_identify.whole.is_some(),
             auto_identify_local_archives: self.auto_identify.include_local_archives,
             list_new_games: self.new_arrivals.enabled,
             document_roots: self.document_preferences.roots.clone(),
@@ -2966,6 +2967,8 @@ impl App {
         self.beginner_hints_enabled = preferences.beginner_hints_enabled;
         self.auto_identify.enabled = preferences.auto_identify;
         self.auto_identify.include_remote = preferences.auto_identify_remote;
+        self.auto_identify
+            .go_on_with_whole_library(preferences.identify_whole_library);
         self.auto_identify.include_local_archives = preferences.auto_identify_local_archives;
         self.new_arrivals.enabled = preferences.list_new_games;
         self.amiga_display = preferences.amiga_display;

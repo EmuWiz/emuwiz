@@ -59,6 +59,10 @@ pub(super) struct Preferences {
     /// pass. Off unless switched on; the default is not written.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_identify_remote: bool,
+    /// The person asked for the whole library to be identified and that has
+    /// not ended: it goes on at the next start. Written only meanwhile.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub identify_whole_library: bool,
     /// The person's standing setting to read games in local archive
     /// collections (archive mounts proven to serve archives on local
     /// storage) in background identification and in checks of many games.
@@ -141,6 +145,7 @@ impl Default for Preferences {
             amiga_display: Default::default(),
             auto_identify: true,
             auto_identify_remote: false,
+            identify_whole_library: false,
             auto_identify_local_archives: true,
             list_new_games: false,
             document_roots: Vec::new(),

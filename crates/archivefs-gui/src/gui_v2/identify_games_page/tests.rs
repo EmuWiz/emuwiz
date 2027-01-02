@@ -287,6 +287,35 @@ fn wizzy_says_what_needs_the_person_then_what_is_unchecked() {
     assert!(advice(&[], None).is_none());
 }
 
+/// Work in several systems, or on network storage only, is one press for
+/// everything: nobody has to visit the systems one by one.
+#[test]
+fn wizzy_offers_the_whole_library_when_more_than_one_system_waits() {
+    let several = [card("PSX", 3), card("Dreamcast", 4)];
+    let asked = advice(&several, Some((0, 0, 0))).unwrap();
+    assert_eq!(asked.opens, Some(Opens::WholeLibrary));
+    assert!(
+        asked
+            .words
+            .starts_with("7 games are awaiting their first check. One press"),
+        "{}",
+        asked.words
+    );
+    let mut network = card("GBA", 2);
+    network.tally.on_network = 2;
+    let arcade = card("Arcade", 9);
+    let left = to_identify(&[network.clone(), arcade]);
+    assert_eq!((left.first, left.network, left.games()), (0, 2, 2));
+    let only = advice(&[network], Some((0, 0, 0))).unwrap();
+    assert_eq!(only.opens, Some(Opens::WholeLibrary));
+    assert!(
+        only.words
+            .contains("2 games are on network storage, which is read only when you ask."),
+        "{}",
+        only.words
+    );
+}
+
 #[test]
 fn before_the_count_nothing_is_called_final() {
     let counting = advice(&[card("PSX", 1)], None).unwrap();

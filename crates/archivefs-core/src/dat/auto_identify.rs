@@ -23,7 +23,7 @@
 //! at the next set through `cancel` when other work begins. The worker thread
 //! lowers its own CPU and disk priority first, so games and the interface keep
 //! theirs.
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -114,6 +114,11 @@ pub enum AutoPassProgress {
         games: usize,
     },
     Run(ReauditProgress),
+    /// Everything still to read when the pass began, by system: what this
+    /// pass reads and what it leaves for the next one.
+    Planned {
+        left: Vec<(String, usize)>,
+    },
     /// The pass has checked its games and goes on with other work: what
     /// [`AutoPassReport::games_saved`] will say. Sent by the caller, and only
     /// when something was saved.
@@ -677,6 +682,15 @@ pub fn run_background_pass_reusing(
         .clone()
         .truncated(limits.games_per_pass.saturating_sub(recheck.games()));
     report.left_for_later = left_out(&recheck) + first.left_out();
+    let mut left = BTreeMap::<&str, usize>::new();
+    for group in all.recheck.groups.iter().chain(&all.first.plan.groups) {
+        *left.entry(group.platform.as_str()).or_default() += group.items.len();
+    }
+    progress(AutoPassProgress::Planned {
+        left: (left.into_iter())
+            .map(|(system, games)| (system.to_string(), games))
+            .collect(),
+    });
     if recheck.games() + first.plan.games() == 0 {
         log_end(&mut report, "nothing to read", &began);
         return Ok(report);

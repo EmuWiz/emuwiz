@@ -127,7 +127,7 @@ impl State {
     pub(super) fn pass_is_wanted(&self) -> bool {
         match &self.system_now {
             Some(system) => self.wanted.as_ref() == Some(system),
-            None => self.wanted.is_none() && self.enabled && !self.stopped_for_session,
+            None => self.wanted.is_none() && self.runs_by_itself() && !self.stopped_for_session,
         }
     }
 
@@ -182,7 +182,7 @@ impl State {
         named: bool,
         result: Result<AutoPassReport, String>,
     ) {
-        if self.enabled {
+        if self.runs_by_itself() {
             self.ask(now + AFTER_OTHER_WORK);
         }
         // What a worker that ended unexpectedly saved is not known.

@@ -127,6 +127,7 @@ fn a_pass_rechecks_legacy_rows_matches_new_games_and_promotes_nothing_uncertain(
         f.statuses()
     );
     let phases = Mutex::new(Vec::new());
+    let planned = Mutex::new(Vec::new());
     let report = pass_with(
         &f,
         limits(100, 2),
@@ -136,10 +137,21 @@ fn a_pass_rechecks_legacy_rows_matches_new_games_and_promotes_nothing_uncertain(
         &|p| {
             if let AutoPassProgress::Phase { phase, games } = p {
                 phases.lock().unwrap().push((phase, games));
+            } else if let AutoPassProgress::Planned { left } = p {
+                planned.lock().unwrap().push(left);
             }
         },
     );
     assert_eq!(report.held, None);
+    // Said once, before anything is read: all six games, under their systems.
+    let planned = planned.lock().unwrap();
+    assert_eq!(planned.len(), 1);
+    let games: usize = planned[0].iter().map(|(_, games)| games).sum();
+    assert_eq!(games, 6, "{planned:?}");
+    assert!(
+        planned[0].contains(&("Game Boy".to_string(), 1)),
+        "{planned:?}"
+    );
     assert_eq!(
         *phases.lock().unwrap(),
         vec![(AutoPhase::FirstMatch, 3), (AutoPhase::Recheck, 3)]

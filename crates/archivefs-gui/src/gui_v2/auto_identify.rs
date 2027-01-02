@@ -152,6 +152,9 @@ pub(super) struct Totals {
 #[path = "auto_identify_one_system.rs"]
 mod one_system;
 pub(super) use one_system::SystemCheck;
+#[path = "auto_identify_whole_library.rs"]
+mod whole_library;
+pub(super) use whole_library::{ToIdentify, WHOLE_LIBRARY};
 
 /// The pass that is running.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -197,6 +200,11 @@ pub(super) struct State {
     /// default) to read games in local archive collections: archive mounts
     /// proven to serve archives on local storage, and answering.
     pub include_local_archives: bool,
+    /// The person asked for the whole library, and that has not ended.
+    pub(super) whole: Option<whole_library::WholeLibrary>,
+    /// What came of the last one, in words.
+    whole_result: Option<String>,
+    whole_changed: bool,
     /// The person stopped it until EmuWiz is opened again.
     pub stopped_for_session: bool,
     /// Paused, but a check the person asked for since then changed the
@@ -374,6 +382,9 @@ impl Default for State {
         Self {
             enabled: true,
             include_remote: false,
+            whole: None,
+            whole_result: None,
+            whole_changed: false,
             include_local_archives: true,
             stopped_for_session: false,
             count_once: false,
@@ -568,7 +579,7 @@ impl State {
         if self.wanted.is_some() {
             return Some(WHILE_RUNNING);
         }
-        if !self.enabled || self.stopped_for_session {
+        if !self.runs_by_itself() || self.stopped_for_session {
             // Only the person's own click starts it again.
             return None;
         }
@@ -605,7 +616,7 @@ impl State {
         let due = if self.wanted.is_some() {
             self.system_is_due(now)
         } else {
-            self.enabled
+            self.runs_by_itself()
                 && !self.stopped_for_session
                 && !self.waits_for_the_plan()
                 && self.due.is_some_and(|due| now >= due)
@@ -676,7 +687,7 @@ impl State {
                 .rotate_left(17)
                 .wrapping_add(self.lists_changed.wrapping_mul(0x9E37_79B9_7F4A_7C15))
                 .wrapping_add(self.storage_returns.wrapping_mul(0xC2B2_AE3D_27D4_EB4F))
-                .wrapping_add(u64::from(self.include_remote))
+                .wrapping_add(u64::from(self.reads_remote()))
                 .wrapping_add(u64::from(self.include_local_archives) << 1),
         )
     }
@@ -730,7 +741,7 @@ impl State {
     fn waits_for_the_plan(&self) -> bool {
         self.count_plans
             && self.counts_receiver.is_some()
-            && !self.include_remote
+            && !self.reads_remote()
             // The count plans local archive collections in; without them its
             // plan is not this pass's.
             && self.include_local_archives
@@ -774,8 +785,8 @@ impl State {
     /// Read by the shared running-work list (MORPHEUS, unlisted_waiting).
     #[allow(dead_code)]
     pub(super) fn waiting_line(&self) -> Option<String> {
-        (self.enabled && !self.stopped_for_session && self.waiting_for_other_work).then(|| {
-            match (self.held_by_game(), self.other_work) {
+        (self.runs_by_itself() && !self.stopped_for_session && self.waiting_for_other_work).then(
+            || match (self.held_by_game(), self.other_work) {
                 (Some(game), _) if archivefs_core::dat::gaming_guard::is_gaming_mode(game) => {
                     format!("Identifying games waits: {game}")
                 }
@@ -784,8 +795,8 @@ impl State {
                 }
                 (None, Some(what)) => format!("Identifying games waits for {what} to finish"),
                 (None, None) => "Identifying games waits for other library work to finish".into(),
-            }
-        })
+            },
+        )
     }
 
     /// A fresh "the person stopped it" flag for the pass about to start.
@@ -828,6 +839,7 @@ impl State {
         self.due = None;
         self.pass_began = true;
         self.running = Some(Running::default());
+        self.whole_pass_begins();
         crate::gui_v2::backend::spawn_worker(move || {
             let progress = sender.clone();
             let result = job(&cancel, &others, &move |p| {
@@ -953,7 +965,7 @@ impl State {
 
     /// The running game that holds identification back, when one does.
     pub(super) fn held_by_game(&self) -> Option<&str> {
-        if (self.wanted.is_none() && (!self.enabled || self.stopped_for_session))
+        if (self.wanted.is_none() && (!self.runs_by_itself() || self.stopped_for_session))
             || !self.waiting_for_other_work
             || self.allowed_beside()
         {
@@ -1346,7 +1358,7 @@ impl State {
         });
         let hold = if work.is_some() {
             None
-        } else if !self.enabled {
+        } else if !self.runs_by_itself() {
             Some(HoldReason::SwitchedOff)
         } else if self.stopped_for_session {
             Some(HoldReason::PausedByYou)
@@ -1449,7 +1461,7 @@ impl State {
         } else if self.going_on {
             // It was never asked for in this session.
             self.stop_system_check();
-        } else if self.system_now.is_none() {
+        } else if self.system_now.is_none() && self.whole.is_none() {
             // A check the person asked for goes on.
             self.request_stop();
         }
@@ -1529,11 +1541,13 @@ impl State {
                     ambiguous,
                     not_checked,
                 })) => {
+                    self.whole_saved(verified, no_match, ambiguous, not_checked);
                     self.set_saved |= verified + no_match + ambiguous + not_checked > 0;
                     if let Some(running) = &mut self.running {
                         running.done += verified + no_match + ambiguous + not_checked;
                     }
                 }
+                Message::Progress(AutoPassProgress::Planned { left }) => self.whole_planned(left),
                 Message::Progress(AutoPassProgress::GamesSaved(games)) => {
                     self.saved.add(games);
                     self.games_named = true;
@@ -1606,6 +1620,7 @@ impl State {
                     None if report.more_to_do() => self.ask(now + NEXT_PASS),
                     None => {
                         self.up_to_date = true;
+                        self.whole_library_ends(report.retry_later);
                         self.idle_key = self.idle_key_now();
                     }
                     Some(AutoPassHeld::Busy | AutoPassHeld::Cancelled) => {
@@ -1653,6 +1668,10 @@ impl State {
                     self.forget_plans();
                 }
                 self.nothing_scanned = is_never_scanned(&error);
+                if self.nothing_scanned {
+                    // No library: nothing to go on with.
+                    self.whole_changed |= self.whole.take().is_some();
+                }
                 self.problem = (!self.nothing_scanned).then_some(error);
                 self.problem_details = None;
                 self.ask(now + AFTER_REFUSAL);
@@ -1692,7 +1711,7 @@ impl State {
                 count(running.planned)
             );
         }
-        if !self.enabled {
+        if !self.runs_by_itself() {
             return "Off. Games are only checked when you ask (Check Games below).".into();
         }
         if self.pausing() {
@@ -1756,6 +1775,19 @@ impl State {
                 )
             })
             .unwrap_or_default();
+        // Nothing more to read now, but some games still wait: not "up to date".
+        let waiting = (self.counts.as_ref().filter(|_| !self.counts_stale)).map_or(0, |counts| {
+            counts.all.ready_to_check
+                + counts.all.tried_again_later
+                + counts.all.needs_checking_again
+        });
+        if self.up_to_date && waiting > 0 {
+            return format!(
+                "Done for now: {} games that could not be settled yet are tried again later. This session: {}.{backup}",
+                count(waiting),
+                totals(&self.totals)
+            );
+        }
         if self.up_to_date {
             return format!(
                 "Up to date: every game EmuWiz can check on local storage has a current result. This session: {}.{backup}",
@@ -1835,7 +1867,7 @@ impl State {
                 ui.weak(line);
             }
         }
-        if self.enabled && self.show_remote_offer(ui, now) {
+        if self.enabled && self.whole.is_none() && self.show_remote_offer(ui, now) {
             changed = Some(self.enabled);
         }
         if let Some(counts) = &self.counts {
@@ -2638,6 +2670,9 @@ impl super::App {
                         "Identifying {}",
                         archivefs_core::platform::display_name_for(system)
                     ),
+                    None if self.auto_identify.whole.is_some() => {
+                        "Identifying the whole library".to_string()
+                    }
                     None => "Identifying games in the background".to_string(),
                 };
                 let id = self.activity.queue_with(
@@ -2655,12 +2690,17 @@ impl super::App {
                 }
             }
             (Some((done, planned)), Some(id)) => {
+                let whole = (self.auto_identify.system_now.is_none())
+                    .then(|| self.auto_identify.whole_library_words())
+                    .flatten();
                 if let Some(job) = self.activity.jobs.get_mut(&id) {
-                    job.summary = format!(
-                        "{} of {} games. Runs at low priority.",
-                        count(done),
-                        count(planned)
-                    );
+                    job.summary = whole.unwrap_or_else(|| {
+                        format!(
+                            "{} of {} games. Runs at low priority.",
+                            count(done),
+                            count(planned)
+                        )
+                    });
                 }
             }
             (None, Some(id)) => {
@@ -2765,7 +2805,7 @@ impl super::App {
                 | super::Section::Sources
                 | super::Section::Build
         );
-        let needs_catalogue_work = on_identification_page || self.auto_identify.enabled;
+        let needs_catalogue_work = on_identification_page || self.auto_identify.runs_by_itself();
         if !cfg!(test) && needs_catalogue_work && self.auto_identify.relink_due(frame.ready) {
             let results_moved = self.auto_identify.results_moved.clone();
             let relink_reported = self.auto_identify.relink_reported.clone();
@@ -2847,14 +2887,22 @@ impl super::App {
                 Ok(counts)
             });
         }
+        if self.auto_identify.take_whole_changed() {
+            self.preferences_dirty = Some(Instant::now());
+        }
         // Tests never read the person's library: they start passes explicitly.
         if self.auto_identify.tick(now, frame) && !cfg!(test) {
             let plans = self.auto_identify.plans();
             let person_stop = self.auto_identify.person_stop_for_pass();
+            let system = self.auto_identify.begin_system();
             let reach = Reach {
-                include_remote: self.auto_identify.include_remote,
+                // The check of one system reads what the setting says.
+                include_remote: match system {
+                    Some(_) => self.auto_identify.include_remote,
+                    None => self.auto_identify.reads_remote(),
+                },
                 include_local_archives: self.auto_identify.include_local_archives,
-                system: self.auto_identify.begin_system(),
+                system,
             };
             self.auto_identify
                 .start_with(move |cancel, others, progress| {
