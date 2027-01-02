@@ -1627,6 +1627,80 @@ mod tests {
         assert!(kept.is_due(&game(1), 1000, INTERVAL));
     }
 
+    /// Many games can lose their only cover at once: a file that just says
+    /// there is no picture is no cover any more. They queue up behind the same
+    /// daily limit, each is asked about once, and none that is not verified.
+    /// No request is made here: the limit is the real one, the answers are not.
+    #[test]
+    fn five_hundred_games_without_a_cover_at_once_keep_to_the_daily_limit() {
+        use archivefs_core::dat::library_identity_summary::LibraryItemHashes;
+        use archivefs_core::metadata_engine::limiter::{Clock, RequestOutcome};
+        struct Hand(AtomicU64);
+        impl Clock for Hand {
+            fn now(&self) -> u64 {
+                self.0.load(Ordering::Relaxed)
+            }
+            fn sleep(&self, _: Duration) {}
+        }
+        const A_GAME: u32 = 4;
+        let mut library = Library::new((0..510).map(archive).collect());
+        for game in &mut library.games {
+            // The last five are not verified.
+            if game.archive.id < 505 {
+                game.dat_exact_hashes = Some(LibraryItemHashes {
+                    sha1: Some(format!("{:040x}", game.archive.id + 1)),
+                    ..Default::default()
+                });
+            }
+        }
+        let index = MediaIndex::default();
+        let root = tempfile::tempdir().unwrap();
+        let today = now_unix() / 86_400 * 86_400;
+        let clock = Arc::new(Hand(AtomicU64::new(today)));
+        let limiter = RequestLimiter::with_clock(clock.clone(), None);
+        let settings = CatchUpSettings::default();
+        assert_eq!(settings.daily_total, Some(2_000));
+        let mut asked = Vec::new();
+        let mut one_day = || {
+            let rules = Rules::now(root.path(), &library, &index).unwrap();
+            let mut kept = Kept::open(root.path(), &WITH).unwrap();
+            let games = wanted(&library, &index, &kept, &rules, INTERVAL);
+            let ended = pass(&mut kept, games, &|| clock.now(), &mut |group, tell| {
+                if let Some(until) = settings.used_up_until(&limiter, clock.now()) {
+                    return Ok(Went::Until(until));
+                }
+                let mut went = 0;
+                for game in group {
+                    if settings.used_up_until(&limiter, clock.now()).is_some() {
+                        break;
+                    }
+                    for _ in 0..A_GAME {
+                        clock.0.fetch_add(1, Ordering::Relaxed);
+                        limiter
+                            .try_acquire(WITH[0], Priority::Background)
+                            .unwrap()
+                            .finish(RequestOutcome::Success);
+                    }
+                    asked.push(game.archive.id);
+                    went += 1;
+                    tell(game, Answer::Finished);
+                }
+                Ok(Went::On(went))
+            })
+            .unwrap();
+            (ended, limiter.used_today_in_all())
+        };
+        let tomorrow = today + 86_400;
+        assert_eq!(one_day(), (Ended::NotBefore(tomorrow), 2_000));
+        // Looking again on the same day asks nobody.
+        assert_eq!(one_day(), (Ended::NotBefore(tomorrow), 2_000));
+        clock.0.store(tomorrow, Ordering::Relaxed);
+        assert_eq!(one_day(), (Ended::Done, 5 * A_GAME));
+        assert_eq!(one_day(), (Ended::Done, 5 * A_GAME));
+        asked.sort_unstable();
+        assert_eq!(asked, (0..505).collect::<Vec<_>>());
+    }
+
     /// A stored cover with its record, as the search leaves it.
     fn added(root: &Path, name: &str, state: RecordState) -> Entry {
         use archivefs_core::metadata_engine::evidence::MatchBasis;
