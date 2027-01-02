@@ -245,9 +245,10 @@ pub fn option_id_matches(target: &LaunchTarget, option_id: &str) -> bool {
                     .filter(|path| *path != "native" && *path != "explicit")
                     .zip(crate::emulator_install_choice::chosen_program(choice_id))
                     .is_some_and(|(path, chosen)| {
-                        crate::emulator_install_choice::same_program(
-                            std::path::Path::new(path),
+                        // The saved program first: the choice may be a link.
+                        crate::emulator_install_choice::starts_chosen(
                             &chosen,
+                            std::path::Path::new(path),
                         )
                     })
         }

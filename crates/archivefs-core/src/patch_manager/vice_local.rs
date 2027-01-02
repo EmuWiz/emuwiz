@@ -188,7 +188,11 @@ pub struct ViceProfileDiscoveryRoots {
 impl ViceProfileDiscoveryRoots {
     pub fn from_environment() -> Self {
         Self {
-            explicit_executables: crate::emulator_install_choice::chosen_programs("VICE"),
+            // The link itself: VICE's programs are told apart by name, and its
+            // finder follows links.
+            explicit_executables: crate::emulator_install_choice::chosen_program("VICE")
+                .into_iter()
+                .collect(),
             path_env: env::var_os("PATH"),
             ..Self::default()
         }

@@ -311,7 +311,7 @@ fn is_chosen(choice: &Choice, program: &Path, launch: &LaunchInstallation) -> bo
             app_id == found
         }
         (Choice::Path { .. }, LaunchInstallation::Flatpak { .. }) => false,
-        (Choice::Path { path }, _) => emulator_install_choice::same_program(path, program),
+        (Choice::Path { path }, _) => emulator_install_choice::starts_chosen(path, program),
         _ => false,
     }
 }

@@ -421,15 +421,37 @@ pub fn chosen_program(emulator_id: &str) -> Option<PathBuf> {
     get(emulator_id).and_then(|choice| choice.path().map(Path::to_path_buf))
 }
 
-/// The same, as the list an adapter's `explicit_executables` field takes.
+/// The same, as the list an adapter's `explicit_executables` field takes. A
+/// chosen link (an old name left beside a renamed AppImage) is the program it
+/// leads to: finders and starters take real program files only.
 #[must_use]
 pub fn chosen_programs(emulator_id: &str) -> Vec<PathBuf> {
-    chosen_program(emulator_id).into_iter().collect()
+    chosen_program(emulator_id)
+        .map(|path| link_target(&path).unwrap_or(path))
+        .into_iter()
+        .collect()
+}
+
+/// The program the link `path` leads to, when it is one and may be followed
+/// ([`crate::path_alias::launcher_target`]).
+fn link_target(path: &Path) -> Option<PathBuf> {
+    crate::path_alias::launcher_target(path)
+        .ok()
+        .filter(|real| real != path)
+}
+
+/// Whether starting `found` starts what the player chose: the same program
+/// ([`same_program`]), or the one the chosen link leads to now, as starting
+/// the link itself would.
+#[must_use]
+pub fn starts_chosen(chosen: &Path, found: &Path) -> bool {
+    same_program(chosen, found)
+        || link_target(chosen).is_some_and(|real| same_program(&real, found))
 }
 
 /// Whether `path` is the program the player chose for `emulator_id`.
 fn is_chosen_program(emulator_id: &str, path: &Path) -> bool {
-    chosen_program(emulator_id).is_some_and(|chosen| same_program(&chosen, path))
+    chosen_program(emulator_id).is_some_and(|chosen| starts_chosen(&chosen, path))
 }
 
 /// Whether `path`, one of an adapter's `explicit_executables`, was set by
@@ -572,7 +594,7 @@ fn flatpak_not_startable(emulator_id: &str) -> bool {
 pub fn prefer_chosen<T>(emulator_id: &str, items: Vec<T>, path_of: impl Fn(&T) -> &Path) -> Vec<T> {
     let flatpak_startable = !flatpak_not_startable(emulator_id);
     keep_chosen(emulator_id, items, |chosen, item| match chosen {
-        Choice::Path { path } => same_program(path, path_of(item)),
+        Choice::Path { path } => starts_chosen(path, path_of(item)),
         // A program that is the chosen Flatpak (its export, or a script that
         // only runs it) is that Flatpak; never for an emulator whose Flatpak
         // Play cannot start with its own settings yet.
@@ -806,7 +828,7 @@ pub enum Found<'a> {
 impl Choice {
     fn is(&self, found: Found<'_>) -> bool {
         match (self, found) {
-            (Self::Path { path }, Found::Program(program)) => same_program(path, program),
+            (Self::Path { path }, Found::Program(program)) => starts_chosen(path, program),
             (Self::Flatpak { app_id }, Found::Flatpak(found)) => app_id == found,
             _ => false,
         }
