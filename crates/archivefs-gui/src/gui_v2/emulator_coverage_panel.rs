@@ -313,6 +313,13 @@ fn row_chip(state: &CoverageState, tested: Option<&Tested>) -> (&'static str, Ch
     }
 }
 
+/// Whether `wrong` is only a hint: the person saw a game work with this very
+/// emulator, and Play still starts it.
+fn only_a_hint(play: Option<&super::environment::PlayState>, tested: Option<&Tested>) -> bool {
+    play.is_some_and(|play| play.kind == super::environment::PlayStateKind::LacksFiles)
+        && tested.is_some_and(|tested| !tested.changed)
+}
+
 /// The four steps of one system, each said only as far as it is known.
 /// `configured`: Play's own answer for that emulator, where it has one.
 fn steps_line(
@@ -325,6 +332,9 @@ fn steps_line(
     }
     let configured = match configured {
         Some(true) => "yes",
+        Some(false) if tested.is_some_and(|tested| !tested.changed) => {
+            "enough for the game you confirmed"
+        }
         Some(false) => "no, see the Emulators page",
         None => "checked when you open a game",
     };
@@ -496,7 +506,9 @@ impl App {
                             let play = play_of(&row.state, environment);
                             let wrong = not_ready(&row.system, play);
                             ui.horizontal_wrapped(|ui| {
-                                let (label, kind) = if wrong.is_some() {
+                                let (label, kind) = if wrong.is_some()
+                                    && !only_a_hint(play, tested.get(&row.system))
+                                {
                                     ("Needs attention", Chip::Attention)
                                 } else if row.state == CoverageState::Unsupported
                                     && row.system == DRAGON
@@ -709,6 +721,38 @@ mod tests {
         // RetroArch plays the C64 too: nothing is marked there.
         let play = environment.play_states.get("ryujinx");
         assert_eq!(not_ready("Commodore 64", play), None);
+    }
+
+    /// A setup in which a game worked is not questioned for a file its
+    /// settings do not name; an untried one is, and so is a changed one.
+    #[test]
+    fn a_missing_file_is_only_a_hint_where_a_game_worked() {
+        use super::super::environment::{PlayState, PlayStateKind};
+        let state = |kind| PlayState {
+            kind,
+            sentence: "no hard drive named".into(),
+            starts: None,
+        };
+        let tested = |changed| Tested {
+            unix: 1,
+            emulator: "xemu".into(),
+            version: None,
+            changed,
+        };
+        let lacks = state(PlayStateKind::LacksFiles);
+        assert!(only_a_hint(Some(&lacks), Some(&tested(false))));
+        assert!(!only_a_hint(Some(&lacks), Some(&tested(true))));
+        assert!(!only_a_hint(Some(&lacks), None));
+        // Play itself refuses here, so the old word does not hide it.
+        let refused = state(PlayStateKind::NeedsAttention);
+        assert!(!only_a_hint(Some(&refused), Some(&tested(false))));
+
+        let xbox = CoverageState::Working { via: "xemu".into() };
+        assert_eq!(row_chip(&xbox, Some(&tested(false))).0, "Launch-tested");
+        let steps = steps_line(&xbox, Some(false), Some(&tested(false))).unwrap();
+        assert!(!steps.contains("Configured: no"), "{steps}");
+        let untried = steps_line(&xbox, Some(false), None).unwrap();
+        assert!(untried.contains("Configured: no"), "{untried}");
     }
 
     #[test]

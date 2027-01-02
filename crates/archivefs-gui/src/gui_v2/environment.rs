@@ -111,6 +111,9 @@ pub(super) struct PlayState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PlayStateKind {
     Ready,
+    /// Play starts it, but its settings lack a file it usually needs. A hint:
+    /// it never outweighs a game the person saw working.
+    LacksFiles,
     ChooseOne,
     NeedsAttention,
     NotInstalled,
@@ -234,9 +237,9 @@ fn xemu_state(
 
 fn with_files_missing(mut state: PlayState, missing: &[&str]) -> PlayState {
     if !missing.is_empty() {
-        state.kind = PlayStateKind::NeedsAttention;
+        state.kind = PlayStateKind::LacksFiles;
         state.sentence = format!(
-            "xemu is installed but not fully set up. Its settings name no file, or one that is not there, for: {}. Choose your own files in xemu's settings (System).",
+            "xemu's settings name no file, or one that is not there, for: {}. If games do not start, choose your own files in xemu's settings (System).",
             missing.join(", ")
         );
     }
@@ -253,7 +256,7 @@ fn xemu_without_its_xbox_files_is_not_called_configured() {
     };
     assert_eq!(with_files_missing(ready.clone(), &[]), ready);
     let said = with_files_missing(ready, &["virtual hard drive"]);
-    assert_eq!(said.kind, PlayStateKind::NeedsAttention);
+    assert_eq!(said.kind, PlayStateKind::LacksFiles);
     assert!(said.sentence.contains("for: virtual hard drive."));
     assert!(said.starts.is_some(), "the copy in use is still named");
 }

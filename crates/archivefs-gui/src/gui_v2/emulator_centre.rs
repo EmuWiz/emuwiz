@@ -588,7 +588,7 @@ pub(super) fn projection_status(
     let answer = match (play.map(|play| play.kind), installs) {
         (_, 0) | (None, _) => status,
         // Ready keeps an update notice, but never hides a problem.
-        (Some(K::Ready), _) => match status {
+        (Some(K::Ready | K::LacksFiles), _) => match status {
             TileStatus::UpdateAvailable => status,
             _ => TileStatus::Ready,
         },
