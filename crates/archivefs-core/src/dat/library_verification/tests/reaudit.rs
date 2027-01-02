@@ -4154,6 +4154,7 @@ mod first_matching {
             fn run_of(c: &C64Library, id: i64) -> (usize, usize, usize) {
                 let mut plan = c.plan();
                 only(&mut plan, &[id]);
+                plan.for_automatic_run();
                 let games = plan.plan.games();
                 FILES_HASHED.with_borrow_mut(Vec::clear);
                 let before = full_reads();
