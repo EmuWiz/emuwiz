@@ -519,6 +519,10 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
         // games of any of these that also have a better title ready.
         for (filter, word) in [
             (RowFilter::NotChecked, "Awaiting first check"),
+            (
+                RowFilter::CheckedBefore,
+                "Checked before, to be checked again",
+            ),
             (RowFilter::NoMatch, "No catalogue match"),
             (RowFilter::NeedsCatalogue, "No catalogue in use"),
             (RowFilter::FileChanged, "File changed"),
@@ -868,7 +872,7 @@ fn nothing_ready_words(state: &RuleState, ready: usize, busy: bool) -> Option<St
     if busy || ready > 0 {
         return rename_blocked_reason(ready, busy).map(str::to_owned);
     }
-    if count(state, RowFilter::NotChecked) > 0 {
+    if count(state, RowFilter::NotChecked) + count(state, RowFilter::CheckedBefore) > 0 {
         return rename_blocked_reason(ready, busy).map(str::to_owned);
     }
     Some(arcade_words(state).unwrap_or_else(|| {
@@ -1228,10 +1232,14 @@ fn groups_line(ui: &mut egui::Ui, state: &RuleState) {
 
 /// The groups in the order the line names them, each with what it means for
 /// the person.
-const GROUP_ORDER: [(super::NotReady, &str); 8] = [
+const GROUP_ORDER: [(super::NotReady, &str); 9] = [
     (
         super::NotReady::AwaitingFirstCheck,
         "awaiting first check (identification gets to them, nothing to do)",
+    ),
+    (
+        super::NotReady::CheckedBefore,
+        "checked before, to be checked again (identification gets to them, nothing to do)",
     ),
     (
         super::NotReady::VerificationRequired,
@@ -1608,6 +1616,7 @@ fn checked_chip(
         (
             Some(
                 group @ (super::NotReady::AwaitingFirstCheck
+                | super::NotReady::CheckedBefore
                 | super::NotReady::VerificationRequired
                 | super::NotReady::CheckedNoMatch
                 | super::NotReady::NoSuitableCatalogue),
@@ -1637,6 +1646,18 @@ fn row_chip(row: &RuleRow, left_out: bool) -> (&'static str, Chip) {
         ("Left as it is", Chip::Neutral)
     } else if row.preview.is_err() && super::row_group(row) == G::NotCheckedYet {
         ("Awaiting first check", Chip::Neutral)
+    } else if let Err(why) = &row.preview
+        && super::row_group(row) == G::CheckedBefore
+    {
+        use archivefs_core::dat::rom_organisation::name_sources as names;
+        // A match stays shown as one while it waits for its next check.
+        if names::is_checked_before_verified(why) {
+            ("Verified before", Chip::Good)
+        } else if names::is_checked_before_file_changed(why) {
+            ("File changed", Chip::Neutral)
+        } else {
+            ("Checked before", Chip::Neutral)
+        }
     } else if row.preview.is_err() && super::row_group(row) == G::CannotRenameHere {
         ("Cannot be renamed here", Chip::Neutral)
     } else if keeps_name(row) {
@@ -2289,6 +2310,8 @@ fn proposed_name(
                     "Not renamed: awaiting first check".to_string(),
                     Some(why.to_string()),
                 )
+            } else if archivefs_core::dat::rom_organisation::name_sources::is_checked_before(why) {
+                (checked.unwrap_or(why).to_string(), Some(why.to_string()))
             } else {
                 return not_renamed(ui, why);
             };

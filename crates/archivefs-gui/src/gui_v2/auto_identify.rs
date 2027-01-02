@@ -1978,7 +1978,7 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
     }
     if a.needs_checking_again > 0 {
         parts.push(format!(
-            "{} need checking again",
+            "{} checked before, to be checked again",
             count(a.needs_checking_again)
         ));
     }
@@ -2083,7 +2083,7 @@ pub(super) fn system_lines(c: &CollectionCounts) -> Vec<String> {
         }
         if b.needs_checking_again > 0 {
             why.push(format!(
-                "{} need checking again",
+                "{} checked before, to be checked again",
                 count(b.needs_checking_again)
             ));
         }

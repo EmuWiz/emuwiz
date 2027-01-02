@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use archivefs_core::dat::archive_mounts::ArchiveMounts;
 use archivefs_core::dat::rom_organisation::name_sources::{
-    CandidateName, CandidateStatus, IN_COLLECTION_ARCHIVE, NAME_OPEN, NO_VERIFIED_NAME, RuleRow,
+    CandidateName, CandidateStatus, IN_COLLECTION_ARCHIVE, NAME_OPEN, RuleRow, waits_for_a_check,
 };
 use archivefs_core::library_titles::{
     TitleApplied, TitleOrigin, TitleReceipt, TitleRequest, TitleState, clean_new_title,
@@ -443,7 +443,7 @@ pub(super) fn title_only_reason(path: &Path) -> &'static str {
 /// what holds for an archive in several files.
 pub(super) fn row_title_only_reason(row: &RuleRow) -> &str {
     match &row.preview {
-        Err(why) if !title_only(&row.source) && why == NO_VERIFIED_NAME => CHECK_IT_FIRST,
+        Err(why) if !title_only(&row.source) && waits_for_a_check(why) => CHECK_IT_FIRST,
         Err(why) if !title_only(&row.source) => why,
         // Read-only storage is the reason only for a game it holds back.
         Err(why) if only_read_only(&row.source) => why,
@@ -478,7 +478,7 @@ pub(super) fn hold_back_file_rename(row: &mut RuleRow) {
         row.preview = Err(names_folder_row().into());
         return;
     }
-    let asks = |why: &String| why == NO_VERIFIED_NAME || why.starts_with(NAME_OPEN);
+    let asks = |why: &String| waits_for_a_check(why) || why.starts_with(NAME_OPEN);
     // Read-only storage holds back only a game that WOULD be renamed. One
     // with nothing to rename (already named correctly, an extra copy,
     // checked without a match, a conflict) keeps its own reason, whatever

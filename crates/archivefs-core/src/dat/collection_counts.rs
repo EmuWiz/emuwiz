@@ -965,7 +965,8 @@ fn placed(facts: &Facts<'_>) -> Placed {
         }
     } else if rows.iter().any(|row| row.status == S::FileUnavailable) {
         Placed::Waiting(WaitingFor::FileAccess)
-    } else if rows.iter().any(|row| row.status == S::CatalogueUnavailable) {
+    } else if rows.iter().any(|row| row.status == S::CatalogueUnavailable) && !ready.contains(&id) {
+        // Only while no other list of its system can check it.
         Placed::Waiting(WaitingFor::Catalogue)
     } else if plan.settled_before.contains(&id)
         && *name_decided
@@ -977,15 +978,22 @@ fn placed(facts: &Facts<'_>) -> Placed {
             Some(cause) => cause.clone(),
             None => unsettled_text(reason.unwrap_or(""), ext),
         })
-    } else if plan.retry_later.contains(&id) {
-        Placed::TriedAgainLater
-    } else if plan.checked_before_catalogues_changed.contains(&id) {
-        // Checked, and only the catalogues changed since: it is checked
-        // again, but it is never "not checked yet".
+    } else if plan.checked_before_catalogues_changed.contains(&id)
+        || (ready.contains(&id)
+            && rows.iter().any(|row| {
+                row.status == S::CatalogueUnavailable
+                    && row.saved_verdict == "verified_single_match"
+            }))
+    {
+        // Checked, and only the catalogues changed since (the list that
+        // verified it was replaced, or a list arrived): it is checked again,
+        // but it is never "not checked yet".
         Placed::NeedsCheckingAgain {
-            later: *later,
+            later: *later || plan.retry_later.contains(&id),
             cause: RecheckCause::CatalogueChanged,
         }
+    } else if plan.retry_later.contains(&id) {
+        Placed::TriedAgainLater
     } else if ready.contains(&id) {
         Placed::Ready
     } else if let Some((_, wait)) = plan.waiting_games.get(&id) {

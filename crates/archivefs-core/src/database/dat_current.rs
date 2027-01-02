@@ -2267,9 +2267,15 @@ impl CatalogueSetNoMatch {
         marked_missing: bool,
     ) -> bool {
         !marked_missing
-            && self.path == path
             && self.platform == platform
             && self.set_sha256 == set_sha256
+            && self.is_of_this_file(path, size_bytes)
+    }
+
+    /// Whether the file at `path` is still the one this record was made of,
+    /// whatever lists are installed now. Metadata only.
+    pub(crate) fn is_of_this_file(&self, path: &std::path::Path, size_bytes: Option<u64>) -> bool {
+        self.path == path
             && self.facts.verification_state == DatVerificationState::NoMatch
             && (self.facts.audit_file.is_some() || !self.facts.disc_members.is_empty())
             && match self.facts.file_state_for_path(path) {

@@ -1170,6 +1170,14 @@ pub fn plan_first_matching_in(
             first.not_listed_games.insert(archive.id);
             continue;
         }
+        // Listed in none of the lists there were then, and the file is the
+        // one that was read: it is asked again, and was checked before.
+        if not_listed.get(&archive.id).is_some_and(|record| {
+            record.platform == platform
+                && record.is_of_this_file(&archive.absolute_path, archive.size_bytes)
+        }) {
+            first.checked_before_catalogues_changed.insert(archive.id);
+        }
         // Last, so what is left out here is exactly what including it reads.
         let at = std::time::Instant::now();
         let cost = remote_cost(&archive.absolute_path, include_remote);

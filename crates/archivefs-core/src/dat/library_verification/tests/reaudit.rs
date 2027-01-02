@@ -2703,6 +2703,75 @@ mod first_matching {
                 .collect()
         }
 
+        /// A game listed in none of the lists there were, and one never read,
+        /// after another list arrived: the first was checked before and says
+        /// what was found, only the second awaits its first check. A match
+        /// whose list is gone says which list verified it.
+        #[test]
+        fn a_game_in_no_list_before_a_new_list_is_checked_before_and_never_awaits_its_first() {
+            use crate::dat::rom_organisation::name_sources::{self as names, NO_VERIFIED_NAME};
+            let f = Fixture::new();
+            let own: &[u8] = b"a PS3 package";
+            let first: List<'_> = (PS3_LIST, Some("PS3"), &[("Own Title (Europe)", "pkg", own)]);
+            let second: List<'_> = (
+                PSP_LIST,
+                Some("PSP"),
+                &[("Fighter, The (Europe)", "pkg", b"a PSP package")],
+            );
+            let third: List<'_> = (
+                "Sony - PlayStation Vita (PSN) (Content)",
+                Some("PS Vita"),
+                &[("Another (Europe)", "pkg", b"a Vita package")],
+            );
+            f.add(3, "unlisted.pkg", Some(b"in no list"), Some("PS3"));
+            f.add(4, "own.pkg", Some(own), Some("PS3"));
+            check(&f, &registry(&f, &[first, second]));
+            assert_eq!(not_listed(&f), [(3, 2)]);
+
+            f.add(5, "never.pkg", Some(b"never read"), Some("PS3"));
+            f.sized();
+            let lists = registry(&f, &[first, second, third]);
+            let inputs = inputs_for(&lists, &f);
+            let plan = plan_with(&f.db, inputs);
+            assert!(plan.checked_before_catalogues_changed.contains(&3));
+            assert!(!plan.checked_before_catalogues_changed.contains(&5));
+
+            let db = Database::open_or_create(&f.db).unwrap();
+            let rows = |configured: &HashMap<String, ConfiguredCatalogue>| {
+                let games: Vec<names::RuleGame> = ["unlisted.pkg", "own.pkg", "never.pkg"]
+                    .iter()
+                    .map(|name| names::RuleGame {
+                        path: f.root.join(name),
+                        title: "title".into(),
+                        platform: "PS3".into(),
+                    })
+                    .collect();
+                names::preview_by_rule(
+                    &db,
+                    &games,
+                    &names::NameSource::Catalogue,
+                    &Default::default(),
+                    configured,
+                    1,
+                    &Default::default(),
+                    false,
+                )
+                .into_iter()
+                .map(|row| row.preview.err().unwrap_or_default())
+                .collect::<Vec<_>>()
+            };
+            let mut configured = crate::dat::configured_catalogues::configured_catalogues(inputs);
+            let now = rows(&configured);
+            assert!(names::is_checked_before(&now[0]), "{now:?}");
+            assert!(now[0].contains("none of the lists had it"), "{now:?}");
+            assert_eq!(now[2], NO_VERIFIED_NAME);
+            configured.remove("list-0");
+            let gone = rows(&configured);
+            assert!(names::is_checked_before_verified(&gone[1]), "{gone:?}");
+            assert!(gone[1].contains(PS3_LIST), "{gone:?}");
+            assert_eq!(gone[2], NO_VERIFIED_NAME);
+        }
+
         #[test]
         fn a_package_takes_its_title_from_another_playstations_list_and_keeps_its_system() {
             let f = Fixture::new();

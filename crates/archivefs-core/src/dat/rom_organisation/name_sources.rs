@@ -713,26 +713,153 @@ pub fn is_checked_not_listed(reason: &str) -> bool {
         .is_some_and(|rest| rest.starts_with(NONE_LISTS_IT))
 }
 
-/// When the game's current "not in any catalogue" result was saved (`YYYY-MM-DD`).
-fn current_not_listed_date(
+/// Starts the reason for a game that was checked and has to be checked again:
+/// its lists or its file changed since. Never a game "awaiting first check".
+pub const CHECKED_BEFORE: &str = "Checked before, to be checked again";
+const LISTS_CHANGED: &str = ": the catalogues have changed since. Last answer: ";
+const FILE_CHANGED: &str = ": the file has changed since. Last answer: ";
+const NOT_CONFIRMED: &str = ": its last answer could not be confirmed. Last answer: ";
+const WAS_VERIFIED: &str = "verified";
+
+/// Whether `reason` is that of a game checked before, to be checked again.
+pub fn is_checked_before(reason: &str) -> bool {
+    reason.starts_with(CHECKED_BEFORE)
+}
+
+/// Of those: whether it is the game's own file that changed.
+pub fn is_checked_before_file_changed(reason: &str) -> bool {
+    (reason.strip_prefix(CHECKED_BEFORE)).is_some_and(|rest| rest.starts_with(FILE_CHANGED))
+}
+
+/// Of those: whether the last answer was an exact match and the file is not
+/// known to have changed.
+pub fn is_checked_before_verified(reason: &str) -> bool {
+    reason.strip_prefix(CHECKED_BEFORE).is_some_and(|rest| {
+        [LISTS_CHANGED, NOT_CONFIRMED]
+            .iter()
+            .any(|why| (rest.strip_prefix(why)).is_some_and(|last| last.starts_with(WAS_VERIFIED)))
+    })
+}
+
+/// Whether a check is what this game waits for: its first, or the next one.
+pub fn waits_for_a_check(reason: &str) -> bool {
+    reason == NO_VERIFIED_NAME || is_checked_before(reason)
+}
+
+/// What the game's saved checks say when none of them names it: the current
+/// "not in any catalogue", or the last answer from before its lists or its
+/// file changed. `None` for a game never checked. `note` is its last check
+/// that saved no result, when that was an answer about this very file.
+fn saved_answer(
     database: &crate::Database,
     archive_id: i64,
+    game: &RuleGame,
     catalogues: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
+    note: Option<crate::dat::reaudit::CheckedWithoutResult>,
 ) -> Option<String> {
     use crate::database::SavedDatEvidenceStatus as S;
+    let day = |at: &str| at.chars().take(10).collect::<String>();
     let rows = database
         .saved_dat_evidence_status_for(catalogues, archive_id)
         .ok()?;
-    if rows
+    let verified =
+        |row: &crate::database::SavedDatEvidenceRow| row.saved_verdict == "verified_single_match";
+    if !rows
         .iter()
-        .any(|row| row.status == S::Current && row.saved_verdict == "verified_single_match")
+        .any(|row| row.status == S::Current && verified(row))
+        && let Some(date) = rows
+            .iter()
+            .filter(|row| row.status == S::Current && row.saved_verdict == "no_match")
+            .map(|row| day(&row.audited_at))
+            .max()
     {
+        return Some(checked_not_listed(&date));
+    }
+    // A current match that gives no name stays what it was: not this.
+    if rows.iter().any(|row| row.status == S::Current) {
         return None;
     }
-    rows.iter()
-        .filter(|row| row.status == S::Current && row.saved_verdict == "no_match")
-        .map(|row| row.audited_at.chars().take(10).collect::<String>())
-        .max()
+    // The match first, whichever list it came from: it is the better answer.
+    let matched = rows
+        .iter()
+        .filter(|row| verified(row) && !matches!(row.status, S::DoesNotApply | S::FileUnavailable))
+        .max_by(|a, b| a.audited_at.cmp(&b.audited_at));
+    if let Some(row) = matched {
+        let list = database
+            .library_dat_identities_for_item(archive_id)
+            .ok()
+            .and_then(|saved| {
+                (saved.into_iter()).find(|saved| saved.source.source_id == row.dat_source_id)
+            });
+        // A list that is gone is judged before its file is looked at.
+        let changed = row.status == S::FileChanged
+            || (row.status == S::CatalogueUnavailable
+                && list.as_ref().is_some_and(|saved| {
+                    matches!(
+                        saved.file_state_for_path(&game.path),
+                        crate::dat::library_identity_summary::DiscFileState::Changed(_)
+                    )
+                }));
+        let why = if changed {
+            FILE_CHANGED
+        } else if matches!(row.status, S::CatalogueChanged | S::CatalogueUnavailable) {
+            LISTS_CHANGED
+        } else {
+            NOT_CONFIRMED
+        };
+        let by = list.map_or_else(String::new, |saved| {
+            let revision = (saved.source.source_revision)
+                .map_or_else(String::new, |revision| format!(", {revision}"));
+            format!(" by {}{revision}", saved.source.source_name)
+        });
+        return Some(format!(
+            "{CHECKED_BEFORE}{why}{WAS_VERIFIED}{by} (checked {}).",
+            day(&row.audited_at)
+        ));
+    }
+    let none_had_it = |why: &str, date: &str| {
+        Some(format!(
+            "{CHECKED_BEFORE}{why}none of the lists had it (checked {date})."
+        ))
+    };
+    // The other answers, the newest of them.
+    let older = rows
+        .iter()
+        .filter_map(|row| {
+            let why = match row.status {
+                S::FileChanged => FILE_CHANGED,
+                S::CatalogueChanged => LISTS_CHANGED,
+                S::MissingProof | S::ContentUnconfirmed => NOT_CONFIRMED,
+                _ => return None,
+            };
+            Some((day(&row.audited_at), why, row.saved_verdict == "no_match"))
+        })
+        .max();
+    let in_no_list = database
+        .catalogue_set_no_match_for(archive_id)
+        .ok()
+        .flatten()
+        .filter(|record| {
+            crate::canonical_platform_for_alias(&game.platform)
+                .is_some_and(|platform| platform == record.platform)
+                && record.is_of_this_file(&game.path, record.facts.audited_hashes.size_bytes)
+        });
+    if let Some(record) = in_no_list {
+        return none_had_it(LISTS_CHANGED, &day(&record.checked_at));
+    }
+    if let Some(note) = note {
+        return Some(format!(
+            "{CHECKED_BEFORE}{LISTS_CHANGED}{} (checked {}).",
+            crate::dat::collection_counts::plain_unsettled_reason(&note.reason),
+            note.date
+        ));
+    }
+    match older? {
+        (date, why, true) => none_had_it(why, &date),
+        (date, why, false) => Some(format!(
+            "{CHECKED_BEFORE}{why}the lists could not settle it (checked {date})."
+        )),
+    }
 }
 
 /// Starts the reason for a game whose name the person has to choose.
@@ -752,6 +879,9 @@ pub enum SkipKind {
     /// No current, proved catalogue match: never checked, or something
     /// changed since. A check (or a suggestion) is what helps.
     NoVerifiedName,
+    /// Checked before; its lists or its file changed since, so it is checked
+    /// again.
+    CheckedBefore,
     /// Checked, and no catalogue of its system could settle it.
     NoCatalogueListsIt,
     /// The catalogues disagree about the name: the person chooses one.
@@ -789,8 +919,10 @@ pub enum RenameGroup {
     /// Nothing to do: already named, an extra copy left as it is, or an
     /// arcade set named by its set.
     LeftAsIs,
-    /// No proved catalogue name yet: waits on identification.
+    /// Never checked: waits on identification.
     NotCheckedYet,
+    /// Checked before, and waits to be checked again.
+    CheckedBefore,
     /// The file cannot be renamed on disk here (inside an archive mount,
     /// read-only storage, a format not renamed): only its title can change.
     CannotRenameHere,
@@ -813,6 +945,7 @@ impl SkipKind {
                 RenameGroup::LeftAsIs
             }
             SkipKind::NoVerifiedName => RenameGroup::NotCheckedYet,
+            SkipKind::CheckedBefore => RenameGroup::CheckedBefore,
             SkipKind::ArchiveTitleOnly => {
                 if [
                     IN_COLLECTION_ARCHIVE,
@@ -871,6 +1004,8 @@ impl SkipKind {
             SkipKind::NamedBySet
         } else if reason.starts_with(NO_VERIFIED_NAME) {
             SkipKind::NoVerifiedName
+        } else if is_checked_before(reason) {
+            SkipKind::CheckedBefore
         } else if reason.starts_with(CHECKED_NO_ANSWER) {
             SkipKind::NoCatalogueListsIt
         } else if reason.starts_with(NAME_OPEN) {
@@ -1591,10 +1726,14 @@ fn preview_by_rule_streaming_inner(
                     }
                     // A current "none of them lists it" is an answer too,
                     // not a game waiting for a check.
-                    None => match current_not_listed_date(database, id, catalogues) {
-                        Some(date) => Err(checked_not_listed(&date)),
-                        None => Err(why),
-                    },
+                    // Nor is an answer from before its lists changed: it
+                    // says what that was, and that it is checked again.
+                    None => {
+                        let before = (checked.as_ref())
+                            .and_then(|checked| checked.get(id, &game.path))
+                            .filter(|note| note.settled);
+                        Err(saved_answer(database, id, game, catalogues, before).unwrap_or(why))
+                    }
                 }
             }
             (agreed, _) => agreed,
@@ -1654,8 +1793,7 @@ fn preview_by_rule_streaming_inner(
         let refused = std::cell::Cell::new(None);
         let (proposed, preview) = match proposed {
             Err(reason)
-                if (reason.starts_with(NO_VERIFIED_NAME)
-                    || reason.starts_with(CHECKED_NO_ANSWER))
+                if (waits_for_a_check(&reason) || reason.starts_with(CHECKED_NO_ANSWER))
                     && crate::dat::rename_policy::system_keeps_file_names(Some(
                         &game.platform[..],
                     )) =>
@@ -2305,6 +2443,18 @@ mod tests {
             RenameGroup::LeftAsIs
         );
         assert_eq!(group(NO_VERIFIED_NAME, None), RenameGroup::NotCheckedYet);
+        // Checked before is a group of its own, whatever changed since.
+        for (why, file, verified) in [
+            (LISTS_CHANGED, false, true),
+            (NOT_CONFIRMED, false, true),
+            (FILE_CHANGED, true, false),
+        ] {
+            let reason = format!("{CHECKED_BEFORE}{why}{WAS_VERIFIED} by A list, 2027.");
+            assert_eq!(group(&reason, None), RenameGroup::CheckedBefore);
+            assert!(waits_for_a_check(&reason));
+            assert_eq!(is_checked_before_file_changed(&reason), file);
+            assert_eq!(is_checked_before_verified(&reason), verified);
+        }
         assert_eq!(
             group(IN_COLLECTION_ARCHIVE, None),
             RenameGroup::CannotRenameHere
