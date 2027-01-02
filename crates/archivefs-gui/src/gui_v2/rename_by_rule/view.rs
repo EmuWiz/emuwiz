@@ -1179,12 +1179,20 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
             // Not offered once it cannot help: no installed catalogue covers
             // these games' system, and a check would only say so.
             // With nothing ready, "Why nothing is ready" below carries this
-            // button per system: never the same button twice.
-            if state.ready_count() > 0
-                && !super::check_games::needs_a_catalogue(state)
+            // button per system: never the same button twice. A running check
+            // always shows how far it is and can always be stopped.
+            let offered = state.ready_count() > 0 && !super::check_games::needs_a_catalogue(state);
+            if (offered || state.check_games.progress().is_some())
                 && super::check_games::toolbar_button(ui, state, unchecked.len(), busy)
             {
                 actions.check_games = true;
+            }
+            if unchecked.is_empty()
+                && state.check_games.progress().is_none()
+                && !super::check_games::needs_a_catalogue(state)
+                && super::check_games::read_again_button(ui, state.to_read_again().len(), busy)
+            {
+                actions.read_again = true;
             }
         }
         crate::gui_v2::frame_watch::timed("header: title controls", || {

@@ -130,5 +130,6 @@ pub use mame_input_metadata::{MameControlMetadata, MameInputMetadata};
 
 pub mod configured_catalogues;
 pub mod current_dat_identity;
+pub mod unfinished_check;
 pub mod workflow_status;
 pub(crate) mod zip_kinds;

@@ -236,7 +236,7 @@ impl Controller {
         self.receiver = Some(receiver);
         self.progress = "Starting confirmed verification…".into();
         std::thread::spawn(move || {
-            let result = preview.execute(&trusted, &cancel, &|p| {
+            let result = preview.execute_reading_afresh(&trusted, &cancel, &|p| {
                 let text = match p {
                     archivefs_core::dat::sources::audit_run::DatAuditProgress::Hashing { index,total,file_name } => format!("Hashing {index}/{total}: {file_name}"),
                     archivefs_core::dat::sources::audit_run::DatAuditProgress::ReadingCatalogue { .. } => "Reading confirmed catalogue…".into(),
@@ -410,6 +410,7 @@ impl Controller {
             {
                 include_remote = Some(false);
             }
+            ui.label("Every one of these files is read now from start to end, also those read before. Many discs can take hours; stop whenever you like.");
             ui.label(format!("{} selected · {} excluded (Not checked). ZIP/7z member sizes add decoded hashing work.",p.selected_games,p.exclusions.len() - skipped.games));
             if let Some(why) = archivefs_core::dat::format_advice::nothing_eligible_explanation(p) {
                 ui.colored_label(ui.visuals().warn_fg_color, why);

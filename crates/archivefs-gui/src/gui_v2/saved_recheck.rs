@@ -290,8 +290,8 @@ impl State {
         });
     }
 
-    /// Asks the running check to stop. The set it is on is given up; sets
-    /// already saved stay saved.
+    /// Asks the running check to stop. The set it is on is finished and saved
+    /// first, as far as it ends within a few seconds.
     pub(super) fn stop(&mut self) {
         if let (Some(cancel), Stage::Running(running)) = (&self.cancel, &mut self.stage) {
             cancel.store(true, Ordering::Relaxed);
@@ -493,7 +493,7 @@ impl State {
                             remote.size_text()
                         ));
                     }
-                    ui.label("Results are saved to the library a set at a time. You can stop at any point: every finished set stays saved, the set being read is given up, and Continue checks the rest later.");
+                    ui.label("Results are saved to the library a set at a time. You can stop at any point: every finished set stays saved, the games being read are finished first, and Continue checks the rest later.");
                     ui.label("A saved match that no longer matches its file will be replaced by what the file is now; the earlier result is kept for the record.");
                     ui.label(NOT_A_PROMISE);
                     ui.horizontal(|ui| {

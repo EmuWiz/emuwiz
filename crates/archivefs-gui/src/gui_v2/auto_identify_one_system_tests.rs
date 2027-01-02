@@ -308,3 +308,215 @@ fn a_check_cut_short_says_what_was_checked_and_why_it_stopped() {
     );
     assert!(!words.contains("Nothing was"), "{words}");
 }
+
+fn cut_off_state(enabled: bool) -> State {
+    State {
+        enabled,
+        cut_off: || Some("ZX Spectrum".into()),
+        ..Default::default()
+    }
+}
+
+/// Owner, 2027-01-02: "Resume outstanding work automatically when background
+/// identification is enabled." The system that was being checked when EmuWiz
+/// closed comes first, also while the whole library is still being counted.
+#[test]
+fn a_check_that_was_cut_off_goes_on_first_without_the_count() {
+    let mut state = cut_off_state(true);
+    let now = Instant::now();
+    assert!(!state.tick(now, ready()), "not in the first seconds");
+    assert!(
+        state
+            .status_line()
+            .starts_with("Going on with ZX Spectrum in a moment"),
+        "{}",
+        state.status_line()
+    );
+    // The count has begun and plans the automatic pass.
+    assert!(
+        state
+            .count_due(now, ready())
+            .is_some_and(|plan| plan.is_some())
+    );
+    let (let_go, held) = mpsc::channel::<()>();
+    state.start_counts(move |_| {
+        let _ = held.recv();
+        Err("not needed".into())
+    });
+    let later = now + FIRST_DELAY;
+    assert!(state.waits_for_the_plan());
+    let busy = Frame {
+        others_busy: true,
+        ..ready()
+    };
+    assert!(!state.tick(later, busy), "other work still comes first");
+    let playing = Frame {
+        gaming: true,
+        ..ready()
+    };
+    assert!(!state.tick(later, playing), "and so does a game");
+    assert!(state.tick(later, ready()));
+    let system = run(&mut state, later, Ok(report(40, 30, None)));
+    assert_eq!(system.as_deref(), Some("ZX Spectrum"));
+    drop(let_go);
+    // Tried once: then the automatic passes go on as always.
+    assert!(!state.going_on && state.wanted.is_none());
+}
+
+/// A system that cannot be read now gives way after one try.
+#[test]
+fn a_cut_off_check_that_finds_nothing_to_read_is_not_first_again() {
+    let mut state = cut_off_state(true);
+    let now = Instant::now();
+    state.tick(now, ready());
+    let later = now + FIRST_DELAY;
+    assert!(state.tick(later, ready()));
+    run(&mut state, later, Ok(report(0, 0, None)));
+    assert!(state.wanted.is_none() && !state.going_on);
+    assert!(state.due.is_some(), "the automatic pass follows");
+}
+
+/// Other work interrupts it; that is not a try.
+#[test]
+fn a_cut_off_check_that_gave_way_goes_on_afterwards() {
+    let mut state = cut_off_state(true);
+    let now = Instant::now();
+    state.tick(now, ready());
+    let later = now + FIRST_DELAY;
+    assert!(state.tick(later, ready()));
+    run(
+        &mut state,
+        later,
+        Ok(report(10, 10, Some(AutoPassHeld::Busy))),
+    );
+    assert!(state.going_on);
+    assert!(state.tick(later + AFTER_OTHER_WORK, ready()));
+}
+
+#[test]
+fn nothing_goes_on_by_itself_with_automatic_identification_off() {
+    let mut state = cut_off_state(false);
+    let now = Instant::now();
+    assert!(!state.tick(now, ready()));
+    assert!(!state.tick(now + Duration::from_secs(3600), ready()));
+    assert!(state.wanted.is_none());
+    // Switched off while it waits: it was not asked for in this session.
+    let mut state = cut_off_state(true);
+    state.tick(now, ready());
+    assert!(state.going_on);
+    state.set_enabled(false, now);
+    assert!(!state.tick(now + Duration::from_secs(3600), ready()));
+}
+
+#[test]
+fn pressing_identify_for_the_same_system_makes_it_the_persons_own() {
+    let mut state = cut_off_state(true);
+    let now = Instant::now();
+    state.tick(now, ready());
+    state.check_system("ZX Spectrum");
+    assert!(!state.going_on);
+    assert!(state.tick(now, ready()), "at once, as for any press");
+}
+
+thread_local! {
+    /// The note beside the library, as these tests keep it.
+    static NOTE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// EmuWiz as it opens, with what the last session left.
+fn opened() -> State {
+    State {
+        cut_off: || NOTE.with_borrow(|note| note.clone()),
+        note_cut_off: |system| NOTE.set(system.map(str::to_owned)),
+        ..Default::default()
+    }
+}
+
+/// A game that brings EmuWiz down must not be gone back to at every start.
+#[test]
+fn a_check_that_saved_nothing_before_a_crash_is_not_first_a_second_time() {
+    NOTE.set(Some("ZX Spectrum".into()));
+    let now = Instant::now();
+    let later = now + FIRST_DELAY;
+    let mut state = opened();
+    state.tick(now, ready());
+    assert!(state.tick(later, ready()));
+    assert_eq!(state.begin_system().as_deref(), Some("ZX Spectrum"));
+    // It ends here, without a word: nothing was saved.
+    drop(state);
+    let mut state = opened();
+    state.tick(now, ready());
+    assert!(!state.going_on && state.wanted.is_none());
+    assert!(state.tick(later, ready()), "the usual order");
+    assert_eq!(state.begin_system(), None);
+}
+
+#[test]
+fn a_check_that_gives_way_is_noted_again_and_one_that_ends_is_not() {
+    NOTE.set(Some("ZX Spectrum".into()));
+    let now = Instant::now();
+    let later = now + FIRST_DELAY;
+    let mut state = opened();
+    state.tick(now, ready());
+    assert!(state.tick(later, ready()));
+    run(
+        &mut state,
+        later,
+        Ok(report(10, 10, Some(AutoPassHeld::Busy))),
+    );
+    assert_eq!(NOTE.take().as_deref(), Some("ZX Spectrum"));
+    NOTE.set(Some("ZX Spectrum".into()));
+    let again = later + AFTER_OTHER_WORK;
+    assert!(state.tick(again, ready()));
+    run(&mut state, again, Ok(report(10, 10, None)));
+    assert_eq!(NOTE.take(), None);
+}
+
+/// Going on with a large system takes hours: the first count of the library,
+/// which the pages wait for, runs beside it. A check the person asks for
+/// still comes before the count.
+#[test]
+fn the_count_goes_on_beside_a_check_that_was_cut_off() {
+    let mut state = cut_off_state(true);
+    let now = Instant::now();
+    state.tick(now, ready());
+    assert!(state.tick(now + FIRST_DELAY, ready()));
+    state.begin_system();
+    assert!(state.counts_wanted(ready()), "the first count");
+    let (let_go, held) = mpsc::channel::<()>();
+    state.start_counts(move |_| {
+        let _ = held.recv();
+        Err("not needed".into())
+    });
+    let given_up = |state: &State| {
+        state
+            .counts_cancel
+            .as_ref()
+            .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
+    };
+    state.count_gives_way(false);
+    assert!(!given_up(&state));
+    state.check_system("ZX Spectrum");
+    state.count_gives_way(false);
+    assert!(given_up(&state), "now the person asked for it");
+    drop(let_go);
+}
+
+#[test]
+fn closing_while_a_check_gets_ready_notes_it() {
+    NOTE.set(None);
+    let now = Instant::now();
+    let mut state = opened();
+    state.tick(now, ready());
+    state.closing_cuts_off();
+    assert_eq!(NOTE.take(), None, "nothing was being checked");
+    state.check_system("ZX Spectrum");
+    assert!(state.tick(now, ready()));
+    state.begin_system();
+    state.closing_cuts_off();
+    assert_eq!(NOTE.take().as_deref(), Some("ZX Spectrum"));
+    // Stopped by the person: nothing to go on with.
+    state.stop_system_check();
+    state.closing_cuts_off();
+    assert_eq!(NOTE.take(), None);
+}

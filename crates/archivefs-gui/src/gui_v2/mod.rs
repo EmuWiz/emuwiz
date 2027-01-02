@@ -5170,10 +5170,15 @@ impl eframe::App for App {
         crate::shutdown::window_closing();
         // The automatic folder passes stop between two write steps.
         archivefs_core::folder_redetect::CLOSING.store(true, std::sync::atomic::Ordering::Relaxed);
-        // Ask the identification passes to stop at their next chunk (about a
-        // quarter of a megabyte) so they are not mid-read when the process
-        // ends. Asking is all this does: nothing waits for them here, and a
-        // set they give up saves nothing, so no half-written result remains.
+        // Every check of games finishes and saves the small set it is on and
+        // starts no other. Asking is all this does here: the process waits a
+        // few seconds for that set after the window has gone
+        // (`shutdown::finish_before_exit`). Not in the test program, where
+        // it would stop the checks of every other test.
+        if !cfg!(test) {
+            archivefs_core::dat::reaudit::finish_for_closing();
+        }
+        self.auto_identify.closing_cuts_off();
         self.auto_identify.stop_for_session();
         self.saved_recheck.stop();
         // A running MAME check ends with the window, never left behind.

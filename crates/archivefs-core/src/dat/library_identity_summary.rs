@@ -49,6 +49,19 @@ pub struct LibraryItemHashes {
 }
 
 impl LibraryItemHashes {
+    /// Whether both carry the same kind of checksum and it differs: not the
+    /// same content.
+    pub(crate) fn contradict(&self, other: &Self) -> bool {
+        [
+            (&self.sha256, &other.sha256),
+            (&self.sha1, &other.sha1),
+            (&self.md5, &other.md5),
+            (&self.crc32, &other.crc32),
+        ]
+        .into_iter()
+        .any(|pair| matches!(pair, (Some(one), Some(two)) if !one.eq_ignore_ascii_case(two)))
+    }
+
     /// The names of every algorithm this snapshot actually carries, strongest
     /// first.
     fn available_algorithms(&self) -> Vec<&'static str> {

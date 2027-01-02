@@ -45,10 +45,8 @@ pub struct AutoPassLimits {
     pub sets: ReauditLimits,
 }
 
-/// The most games one automatic set reads and saves together. A set stopped
-/// by the person's own work is given up whole, so this is the most finished
-/// reading one stop can discard (a game larger than [`BYTES_PER_SET`] is a
-/// set of its own, and is then the most it discards).
+/// The most games one automatic set reads and saves together. A stopped pass
+/// finishes and saves the set it is on ([`super::reaudit::FINISH_SET_WITHIN`]).
 pub const GAMES_PER_SET: usize = 25;
 /// The most bytes one automatic set reads: about three seconds of reading on
 /// an ordinary disk, so the work lost to a stop is seconds, not minutes.
@@ -135,6 +133,9 @@ pub enum AutoPassHeld {
     /// The one verified library backup needed before the first pass could
     /// not be made (why). Nothing was read or saved; the pass waits.
     Backup(String),
+    /// The pass itself could not go on (why): the library cannot be written,
+    /// say. Results saved before that are kept.
+    Failed(String),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -262,7 +263,7 @@ fn used_in(io: &str, stat: &str, ticks: u64) -> Option<(u64, std::time::Duration
 }
 
 impl AutoPassReport {
-    fn reports(&self) -> impl Iterator<Item = &ReauditReport> {
+    pub fn reports(&self) -> impl Iterator<Item = &ReauditReport> {
         self.recheck.iter().chain(self.first_match.iter())
     }
     pub fn read(&self) -> usize {
@@ -850,6 +851,7 @@ fn log_end(report: &mut AutoPassReport, when: &str, began: &PassStart) {
         Some(AutoPassHeld::Busy) => "held: other library work".to_string(),
         Some(AutoPassHeld::Cancelled) => "stopped".to_string(),
         Some(AutoPassHeld::Backup(why)) => format!("held: library backup ({why})"),
+        Some(AutoPassHeld::Failed(why)) => format!("could not go on: {why}"),
     };
     report.end_line = format!(
         "pass: ended {when}: {ended}; read {}, verified {}, settled before {}, plan kept {}; {}",
@@ -1027,7 +1029,8 @@ fn must_stop(
 /// Runs `plan` in the background, stopping its set as soon as the caller
 /// cancels, other work begins or a check someone asked for is waiting: both
 /// at every progress step (on this thread) and from a watcher thread (for one
-/// long file). A stopped set is given up whole by the engine.
+/// long file). The engine then finishes and saves the small set it is on, or
+/// gives it up when it does not end within a few seconds.
 fn guarded(
     database_path: &Path,
     plan: &ReauditPlan,
@@ -1078,10 +1081,16 @@ fn guarded(
     });
     let why = why.into_inner().ok().flatten();
     // A run that finished before the stop was seen keeps everything it saved
-    // and is not held. One the engine itself stopped because the library kept
-    // changing waits like one held by other work.
-    let held = match run.as_ref().map(|r| r.stopped.is_some()) {
-        Ok(true) => Some(why.unwrap_or(AutoPassHeld::Busy)),
+    // and is not held. One the engine itself ended says why: nothing else
+    // was running.
+    let held = match run.as_ref().map(|r| r.stopped.as_ref()) {
+        // Another program holds the library for a moment: that is other work.
+        Ok(Some(super::reaudit::ReauditStop::Interrupted(reason)))
+            if !reason.contains("database is locked") =>
+        {
+            Some(why.unwrap_or_else(|| AutoPassHeld::Failed(reason.clone())))
+        }
+        Ok(Some(_)) => Some(why.unwrap_or(AutoPassHeld::Busy)),
         _ => None,
     };
     (run, held)

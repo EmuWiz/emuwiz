@@ -783,6 +783,7 @@ fn run_first_time(
             game,
             include_remote,
             games: None,
+            read_again: false,
             archive_mounts: false,
             stop: None,
             sources: None,

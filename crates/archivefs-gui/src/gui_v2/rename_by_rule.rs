@@ -1383,6 +1383,47 @@ impl RuleState {
         }
     }
 
+    /// The listed games that are part of the rename: what "Read these files
+    /// again" reads.
+    fn to_read_again(&self) -> std::rc::Rc<Vec<std::path::PathBuf>> {
+        let name = format!(
+            "read-again:{:?}:{}:{}",
+            self.filter,
+            self.system,
+            self.excluded.len()
+        );
+        self.memoised_exact(name, || std::rc::Rc::new(self.to_read_again_now()))
+    }
+
+    /// [`Self::to_read_again`] worked out now. Its kept answer knows only how
+    /// many games are left out: one game put back and another left out would
+    /// read the wrong one.
+    fn to_read_again_now(&self) -> Vec<std::path::PathBuf> {
+        self.listed()
+            .iter()
+            .filter_map(|index| self.rows.get(*index))
+            .map(|row| &row.source)
+            .filter(|path| !self.excluded.contains(*path))
+            .cloned()
+            .collect()
+    }
+
+    /// Reads the files of the listed games again, on a worker; the rows follow
+    /// what is found ([`Self::poll`]).
+    pub fn start_reading_again(&mut self) {
+        let paths = self.to_read_again_now();
+        match self.locations() {
+            Ok((database, _, _)) => {
+                let scope = check_games::scope_key(&self.rows);
+                let started = self.check_games.start_reading_again(database, paths, scope);
+                if let Some(said) = started.message() {
+                    self.message = Some(said);
+                }
+            }
+            Err(reason) => self.message = Some(reason),
+        }
+    }
+
     /// The last check's account, only while the games on the page are the ones
     /// it was made for.
     fn shown_summary(&self) -> Option<&check_games::Summary> {
@@ -2241,12 +2282,16 @@ impl RuleState {
     /// Checks again exactly the games of `platform` that waited for its list.
     fn recheck_system(&mut self, platform: &str) {
         let paths = catalogue_route::waiting_for_list(self, platform);
-        self.lists_arrived.remove(platform);
-        self.check_games.forget(&paths);
         match self.locations() {
             Ok((database, _, _)) => {
                 let scope = check_games::scope_key(&self.rows);
-                if let Some(said) = self.check_games.start(database, paths, scope).message() {
+                let started = self.check_games.start(database, paths.clone(), scope);
+                // A press that started nothing keeps the offer and the answers.
+                if !matches!(started, check_games::Started::AlreadyRunning(_)) {
+                    self.lists_arrived.remove(platform);
+                    self.check_games.forget(&paths);
+                }
+                if let Some(said) = started.message() {
                     self.message = Some(said);
                 }
             }
@@ -2257,11 +2302,14 @@ impl RuleState {
     /// Checks exactly `paths` ("Why nothing is ready"), also when an earlier
     /// check of them found nothing: their earlier outcome is forgotten.
     fn check_these(&mut self, paths: Vec<std::path::PathBuf>) {
-        self.check_games.forget(&paths);
         match self.locations() {
             Ok((database, _, _)) => {
                 let scope = check_games::scope_key(&self.rows);
-                if let Some(said) = self.check_games.start(database, paths, scope).message() {
+                let started = self.check_games.start(database, paths.clone(), scope);
+                if started == check_games::Started::Yes {
+                    self.check_games.forget(&paths);
+                }
+                if let Some(said) = started.message() {
                     self.message = Some(said);
                 }
             }
@@ -2795,6 +2843,9 @@ impl App {
         if actions.check_games {
             self.rename_rule.start_check_games();
         }
+        if actions.read_again {
+            self.rename_rule.start_reading_again();
+        }
     }
 }
 
@@ -3007,6 +3058,8 @@ pub(super) struct CardActions {
     pub refresh_romm: bool,
     /// "Check these N games": check exactly the games waiting for a check.
     pub check_games: bool,
+    /// "Read these files again": also where a saved check still holds.
+    pub read_again: bool,
     /// "Open DAT Catalogues": no installed catalogue names these games.
     pub open_catalogues: bool,
     /// "Tidy up names instead": the way of naming that needs no catalogue.
@@ -4012,6 +4065,7 @@ mod tests {
                 actions.undo |= found.undo;
                 actions.rechoose |= found.rechoose;
                 actions.check_games |= found.check_games;
+                actions.read_again |= found.read_again;
                 actions.open_catalogues |= found.open_catalogues;
             });
         });
@@ -4043,7 +4097,7 @@ mod tests {
         })
     }
 
-    fn all_text_rects(output: &egui::FullOutput, prefix: &str) -> Vec<egui::Rect> {
+    pub(super) fn all_text_rects(output: &egui::FullOutput, prefix: &str) -> Vec<egui::Rect> {
         fn walk(shape: &egui::Shape, prefix: &str, out: &mut Vec<egui::Rect>) {
             match shape {
                 egui::Shape::Text(text) if text.galley.text().starts_with(prefix) => {
@@ -4154,6 +4208,7 @@ mod tests {
             total.apply |= found.apply;
             total.undo |= found.undo;
             total.check_games |= found.check_games;
+            total.read_again |= found.read_again;
         }
         total
     }
@@ -5336,6 +5391,28 @@ mod tests {
         let (output, _) = card_frame(&ctx, &mut state, Vec::new());
         assert!(text_rect(&output, "Amstrad GX4000").is_some());
         assert!(text_rect(&output, "AmstradGX4000").is_none());
+    }
+
+    /// Once no game waits for a check, the button's place offers to read the
+    /// files again, for the games listed and not left out.
+    #[test]
+    fn checked_games_can_be_read_again_on_request() {
+        let mut state = RuleState {
+            kind: RuleKind::Catalogue,
+            rows: (0..3).map(|n| synthetic_row(n, Vec::new())).collect(),
+            ..Default::default()
+        };
+        state.excluded.insert(state.rows[0].source.clone());
+        let wanted: Vec<_> = state.rows[1..].iter().map(|r| r.source.clone()).collect();
+        assert_eq!(*state.to_read_again(), wanted);
+        let ctx = egui::Context::default();
+        let actions = click(&ctx, &mut state, check_games::READ_AGAIN);
+        assert!(actions.read_again && !actions.check_games);
+        state.rows[1].preview =
+            Err(archivefs_core::dat::rom_organisation::name_sources::NO_VERIFIED_NAME.into());
+        let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+        assert!(text_rect(&output, check_games::READ_AGAIN).is_none());
+        assert!(text_rect(&output, "Check this game").is_some());
     }
 
     /// Games with no catalogue name yet get the check right above the list, not

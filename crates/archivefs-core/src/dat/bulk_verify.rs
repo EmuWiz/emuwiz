@@ -28,7 +28,7 @@ use super::configured_catalogues::{
 };
 use super::reaudit::{
     FirstMatchScope, FirstMatchWait, ReauditBlock, ReauditLimits, ReauditProgress, ReauditReport,
-    plan_first_matching_in, plan_reaudit_for_games, run_reaudit,
+    plan_first_matching_in, plan_reaudit_for_games, run_reaudit, run_reaudit_reading_again,
 };
 use crate::Database;
 use crate::database::SavedDatEvidenceStatus;
@@ -109,6 +109,49 @@ pub fn verify_games(
     cancel: &AtomicBool,
     progress: &dyn Fn(ReauditProgress),
 ) -> Result<BulkVerification, String> {
+    verify(
+        database_path,
+        games,
+        inputs,
+        trusted,
+        cancel,
+        progress,
+        false,
+    )
+}
+
+/// [`verify_games`], but every one of these games is read, also those with a
+/// current result, and no checksum saved earlier stands in for a read: what
+/// is saved is a fresh result. A match the content no longer supports is
+/// replaced.
+pub fn read_games_again(
+    database_path: &Path,
+    games: &BTreeSet<i64>,
+    inputs: CatalogueInventoryInputs<'_>,
+    trusted: &TrustedRoots,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(ReauditProgress),
+) -> Result<BulkVerification, String> {
+    verify(
+        database_path,
+        games,
+        inputs,
+        trusted,
+        cancel,
+        progress,
+        true,
+    )
+}
+
+fn verify(
+    database_path: &Path,
+    games: &BTreeSet<i64>,
+    inputs: CatalogueInventoryInputs<'_>,
+    trusted: &TrustedRoots,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(ReauditProgress),
+    read_again: bool,
+) -> Result<BulkVerification, String> {
     let mut result = BulkVerification::default();
     if games.is_empty() {
         return Ok(result);
@@ -129,6 +172,7 @@ pub fn verify_games(
     let before = saved_rows(database_path, &configured, games)?;
     result.already_current = games
         .iter()
+        .filter(|_| !read_again)
         .filter(|id| {
             before
                 .get(id)
@@ -143,11 +187,12 @@ pub fn verify_games(
         &resolve,
         FirstMatchScope {
             games: Some(games),
+            read_again,
             include_remote: true,
             ..Default::default()
         },
     )?;
-    let again = plan_reaudit_for_games(database_path, &configured, games)?;
+    let again = plan_reaudit_for_games(database_path, &configured, games, read_again)?;
     log::info!(
         "check names: planned {} new and {} saved games to read, {:.1} s since the start",
         first.plan.games(),
@@ -161,7 +206,12 @@ pub fn verify_games(
         if plan.games() == 0 || cancel.load(Ordering::Relaxed) {
             continue;
         }
-        reports.push(run_reaudit(
+        let run = if read_again {
+            run_reaudit_reading_again
+        } else {
+            run_reaudit
+        };
+        reports.push(run(
             database_path,
             plan,
             &resolve,
