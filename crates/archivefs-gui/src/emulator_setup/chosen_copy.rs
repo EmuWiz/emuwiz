@@ -2594,6 +2594,7 @@ mod tests {
             )),
             retroarch_scanned: true,
             standalone_scans_complete: true,
+            own_search_running: false,
             dolphin: None,
             pcsx2: None,
             duckstation: None,
