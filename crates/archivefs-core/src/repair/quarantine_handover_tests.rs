@@ -267,3 +267,35 @@ fn a_handover_cut_short_is_finished_at_the_next_start() {
     assert_eq!(settle(&bench.journals(), &stored).unwrap(), 0);
     assert_eq!(bench.games_in("Favourites"), [a]);
 }
+
+/// The same the other way: the files are back, and EmuWiz stops before the
+/// favourites are.
+#[test]
+fn a_hand_back_cut_short_is_finished_at_the_next_start() {
+    let mut bench = Bench::new();
+    let favourites = bench.db.favourites_collection_id().unwrap();
+    let (a, b) = (bench.a.1, bench.b.1);
+    bench.db.add_game_to_collection(favourites, b).unwrap();
+    let before = bench.saved();
+    let path = bench.b.0.clone();
+    let mut receipt = bench.quarantine(&[&path], true);
+    assert!(unsettled(&bench.journals()).is_empty());
+    rollback_quarantine_entries(
+        &mut receipt,
+        &bench.journals(),
+        &AtomicBool::new(false),
+        &bench.root(),
+        None,
+    )
+    .unwrap();
+    assert!(path.is_file());
+    assert_eq!(bench.games_in("Favourites"), [a]);
+    assert_eq!(
+        unsettled(&bench.journals()),
+        [receipt.transaction_id.clone()]
+    );
+    catch_up(&bench.journals());
+    assert_eq!(bench.saved(), before);
+    assert!(stands_for(&bench.journals(), &bench.library()).is_empty());
+    assert!(unsettled(&bench.journals()).is_empty());
+}

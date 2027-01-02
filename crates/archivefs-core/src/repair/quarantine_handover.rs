@@ -133,6 +133,13 @@ pub fn settle(journal_dir: &Path, transaction: &RenameTransaction) -> Result<usi
         return Err("the library is not there".into());
     }
     let mut database = Database::open_or_create(&record.database).map_err(words)?;
+    // Copies other receipts moved: read once, no other receipt is settled
+    // meanwhile.
+    let elsewhere: Vec<Copy> = records(journal_dir)
+        .into_iter()
+        .filter(|(other, _)| *other != path)
+        .flat_map(|(_, other)| other.copies)
+        .collect();
     let mut changed = 0;
     let mut undecided = false;
     for copy in &mut record.copies {
@@ -180,12 +187,10 @@ pub fn settle(journal_dir: &Path, transaction: &RenameTransaction) -> Result<usi
                 }
                 // Read, written down, then changed: after a stop in between,
                 // the same rows are found and written down again.
-                let standing: Vec<HandedMembership> = records(journal_dir)
-                    .into_iter()
-                    .filter(|(other, _)| *other != path)
-                    .flat_map(|(_, other)| other.copies)
-                    .chain(record.copies.iter().cloned())
-                    .flat_map(|copy| copy.memberships)
+                let standing: Vec<HandedMembership> = elsewhere
+                    .iter()
+                    .chain(&record.copies)
+                    .flat_map(|copy| copy.memberships.iter().cloned())
                     .collect();
                 let tx = database.writing().map_err(words)?;
                 let memberships = hand_over_memberships(&tx, from, to, &standing).map_err(words)?;
@@ -211,17 +216,15 @@ pub fn settle(journal_dir: &Path, transaction: &RenameTransaction) -> Result<usi
                 let copy = record.copies[at].clone();
                 // Another copy still in quarantine that had the same
                 // membership keeps the staying copy in that collection.
-                let others: Vec<Copy> = records(journal_dir)
-                    .into_iter()
-                    .filter(|(other, _)| *other != path)
-                    .flat_map(|(_, other)| other.copies)
+                let others: Vec<&Copy> = elsewhere
+                    .iter()
                     .chain(
                         record
                             .copies
                             .iter()
                             .enumerate()
                             .filter(|(index, _)| *index != at)
-                            .map(|(_, other)| other.clone()),
+                            .map(|(_, other)| other),
                     )
                     .filter(|other| other.to == copy.to)
                     .collect();
@@ -294,31 +297,46 @@ fn copy_details(
     Ok(Some(details))
 }
 
-/// Receipts whose handover was noted and not finished: EmuWiz stopped in
-/// between. For the catch-up at start.
+/// Receipts whose handover is not finished either way, as the receipts say:
+/// EmuWiz stopped in between, or the library could not be changed then. The
+/// record alone cannot tell after an Undo, which moves the files first.
 #[must_use]
 pub fn unsettled(journal_dir: &Path) -> Vec<String> {
+    unfinished(journal_dir)
+        .into_iter()
+        .map(|transaction| transaction.transaction_id)
+        .collect()
+}
+
+fn unfinished(journal_dir: &Path) -> Vec<RenameTransaction> {
+    use crate::dat::rename_apply::journal::{is_transaction_live, journal_path, read_journal};
     records(journal_dir)
         .into_iter()
-        .filter(|(_, record)| !record.settled)
-        .filter_map(|(path, _)| Some(path.file_stem()?.to_str()?.to_string()))
+        .filter(|(_, record)| !record.settled || !record.copies.is_empty())
+        .filter_map(|(path, record)| {
+            let receipt = path.file_stem()?.to_str()?;
+            if is_transaction_live(journal_dir, receipt) {
+                return None;
+            }
+            let transaction = read_journal(&journal_path(journal_dir, receipt)?).ok()?;
+            let is_back = |copy: &Copy| {
+                transaction.entries.iter().any(|entry| {
+                    entry.source_path == copy.was_at && entry.state == EntryState::RolledBack
+                })
+            };
+            (!record.settled || record.copies.iter().any(is_back)).then_some(transaction)
+        })
         .collect()
 }
 
 /// Finishes every handover that was cut short, from the receipts as they are.
 pub fn catch_up(journal_dir: &Path) {
-    use crate::dat::rename_apply::journal::{is_transaction_live, journal_path, read_journal};
-    for receipt in unsettled(journal_dir) {
-        if is_transaction_live(journal_dir, &receipt) {
-            continue;
-        }
-        let Some(transaction) =
-            journal_path(journal_dir, &receipt).and_then(|path| read_journal(&path).ok())
-        else {
-            continue;
-        };
+    for transaction in unfinished(journal_dir) {
         if let Err(why) = settle(journal_dir, &transaction) {
-            log::warn!("quarantine handover of {receipt} is not finished: {why}");
+            log::warn!(
+                "quarantine handover of {} is not finished: {why}",
+                transaction.transaction_id
+            );
         }
     }
 }
