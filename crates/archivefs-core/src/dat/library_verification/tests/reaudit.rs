@@ -530,22 +530,144 @@ fn a_catalogue_replaced_during_a_run_never_lends_its_old_identity() {
     assert!(f.statuses().values().all(|s| *s == Status::Current));
 }
 
+/// What counts as verified, by the library's evidence and by the counts.
+fn verified_now(f: &Fixture) -> usize {
+    let states = f.evidence().states;
+    let verified = |state: &&LibraryDatState| **state == LibraryDatState::Verified;
+    states.values().filter(verified).count()
+}
+
+/// A list that got new contents takes no game out of the verified ones: each
+/// stands by the older revision, and is planned, until its check is saved.
 #[test]
-fn a_catalogue_changed_after_the_save_makes_the_evidence_stale() {
+fn a_changed_catalogue_keeps_its_verified_games_until_their_new_check_is_saved() {
+    let f = Fixture::legacy_library(3);
+    f.reaudit(10);
+    // The third game is not in the new revision.
+    f.write_games_dat(2, "v2");
+    let older = |f: &Fixture| {
+        let statuses = f.statuses();
+        statuses
+            .values()
+            .filter(|s| **s == Status::OlderRevision)
+            .count()
+    };
+    assert_eq!((older(&f), verified_now(&f)), (3, 3));
+    assert_eq!(f.plan().games(), 0, "no list is asked alone");
+    let registry = f.registry();
+    let whole = |f: &Fixture| {
+        first_matching::plan_with(&f.db, first_matching::inputs_for(&registry, f)).plan
+    };
+    let plan = whole(&f);
+    assert_eq!(plan.by_status().get(&Status::OlderRevision), Some(&3));
+
+    // A stopped check has no answer.
+    let stopped = f
+        .reaudit_with(&plan, 10, &AtomicBool::new(true), &|_| {})
+        .unwrap();
+    assert_eq!((stopped.saved, older(&f), verified_now(&f)), (0, 3, 3));
+    // Nor has one whose save fails.
+    let sql = |text: &str| {
+        rusqlite::Connection::open(&f.db)
+            .unwrap()
+            .execute_batch(text)
+            .unwrap();
+    };
+    sql(
+        "CREATE TRIGGER no_save BEFORE UPDATE ON library_dat_identities \
+         BEGIN SELECT RAISE(ABORT, 'no space'); END;",
+    );
+    let failed = f.reaudit_with(&whole(&f), 10, &AtomicBool::new(false), &|_| {});
+    assert!(failed.is_err() || failed.unwrap().saved == 0);
+    assert_eq!((older(&f), verified_now(&f)), (3, 3));
+    sql("DROP TRIGGER no_save;");
+
+    let report = f
+        .reaudit_with(&whole(&f), 10, &AtomicBool::new(false), &|_| {})
+        .unwrap();
+    assert_eq!((report.verified, report.no_match), (2, 1));
+    assert!(f.statuses().values().all(|s| *s == Status::Current));
+    let states = f.evidence().states;
+    assert_eq!(states.get(&3), Some(&LibraryDatState::NoMatch));
+    assert_eq!(verified_now(&f), 2);
+}
+
+/// A game's own change, and a list the person took off, end the result as
+/// before.
+#[test]
+fn an_older_revision_says_nothing_about_a_changed_file_or_a_removed_list() {
     let f = Fixture::legacy_library(2);
     f.reaudit(10);
     f.write_games_dat(2, "v2");
-    assert!(
-        f.statuses()
-            .values()
-            .all(|s| *s == Status::CatalogueChanged)
-    );
-    assert!(f.evidence().states.is_empty());
-    let plan = f.plan();
-    assert_eq!(plan.by_status().get(&Status::CatalogueChanged), Some(&2));
-    let report = f.reaudit(10);
-    assert_eq!(report.verified, 2);
+    std::fs::write(f.root.join("g0000.tap"), b"rewritten after the check!!").unwrap();
+    assert_eq!(f.statuses()[&1], Status::FileChanged);
+    assert_eq!(verified_now(&f), 1);
+    let without = Database::open_read_only(&f.db)
+        .unwrap()
+        .current_library_dat_evidence(&Default::default())
+        .unwrap();
+    assert!(without.states.is_empty());
+}
+
+/// An import let a list go that no list in use replaces: its results stand,
+/// under an id of their own, until a check finds the game in none of the lists.
+#[test]
+fn results_of_a_list_an_import_let_go_stand_until_the_next_answer() {
+    use crate::dat::reaudit::carry_over_then_mark;
+    let f = Fixture::legacy_library(2);
+    f.reaudit(10);
+    let none = std::collections::HashMap::new();
+    let lists = std::collections::HashMap::new();
+    let gone = ["synthetic".to_string()];
+    for _ in 0..2 {
+        carry_over_then_mark(&f.db, &lists, &none, &[], &gone, &Default::default()).unwrap();
+    }
+    let verified = || {
+        Database::open_read_only(&f.db)
+            .unwrap()
+            .current_library_dat_evidence(&lists)
+            .unwrap()
+            .exact
+            .len()
+    };
+    assert_eq!(verified(), 2);
+    rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .execute(
+            "INSERT INTO dat_catalogue_set_no_matches \
+             VALUES (1, X'00', 'ZX Spectrum', 's', 1, '9999-01-01T00:00:00Z', X'7B7D')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(verified(), 1, "the first game has its new answer");
+
+    // The list is back: its results are its own again.
+    carry_over_then_mark(
+        &f.db,
+        &f.configured(),
+        &none,
+        &gone,
+        &[],
+        &Default::default(),
+    )
+    .unwrap();
     assert!(f.statuses().values().all(|s| *s == Status::Current));
+}
+
+/// Undo of an import puts an earlier list back: what only the newer one had is
+/// not verified by it any more.
+#[test]
+fn a_list_taken_back_leaves_no_game_verified_by_what_it_was_meanwhile() {
+    use crate::dat::reaudit::carry_over_then_mark;
+    let f = Fixture::legacy_library(3);
+    f.reaudit(10);
+    f.write_games_dat(2, "v0");
+    let changed = ["synthetic".to_string()];
+    let back = std::collections::BTreeSet::from(changed.clone());
+    let none = std::collections::HashMap::new();
+    carry_over_then_mark(&f.db, &f.configured(), &none, &changed, &[], &back).unwrap();
+    assert_eq!(verified_now(&f), 2);
+    assert_eq!(f.statuses()[&3], Status::CatalogueChanged);
 }
 
 #[test]
@@ -2735,6 +2857,160 @@ mod first_matching {
                 .collect()
         }
 
+        /// A game listed in none of the lists there were, and one never read,
+        /// after another list arrived: the first was checked before and says
+        /// what was found, only the second awaits its first check. A match
+        /// whose list is gone says which list verified it.
+        #[test]
+        fn a_game_in_no_list_before_a_new_list_is_checked_before_and_never_awaits_its_first() {
+            use crate::dat::rom_organisation::name_sources::{self as names, NO_VERIFIED_NAME};
+            let f = Fixture::new();
+            let own: &[u8] = b"a PS3 package";
+            let first: List<'_> = (PS3_LIST, Some("PS3"), &[("Own Title (Europe)", "pkg", own)]);
+            let second: List<'_> = (
+                PSP_LIST,
+                Some("PSP"),
+                &[("Fighter, The (Europe)", "pkg", b"a PSP package")],
+            );
+            let third: List<'_> = (
+                "Sony - PlayStation Vita (PSN) (Content)",
+                Some("PS Vita"),
+                &[("Another (Europe)", "pkg", b"a Vita package")],
+            );
+            f.add(3, "unlisted.pkg", Some(b"in no list"), Some("PS3"));
+            f.add(4, "own.pkg", Some(own), Some("PS3"));
+            check(&f, &registry(&f, &[first, second]));
+            assert_eq!(not_listed(&f), [(3, 2)]);
+
+            f.add(5, "never.pkg", Some(b"never read"), Some("PS3"));
+            f.sized();
+            let lists = registry(&f, &[first, second, third]);
+            let inputs = inputs_for(&lists, &f);
+            let plan = plan_with(&f.db, inputs);
+            assert!(plan.checked_before_catalogues_changed.contains(&3));
+            assert!(!plan.checked_before_catalogues_changed.contains(&5));
+
+            let db = Database::open_or_create(&f.db).unwrap();
+            let rows = |configured: &HashMap<
+                String,
+                crate::dat::configured_catalogues::ConfiguredCatalogue,
+            >| {
+                let games: Vec<names::RuleGame> = ["unlisted.pkg", "own.pkg", "never.pkg"]
+                    .iter()
+                    .map(|name| names::RuleGame {
+                        path: f.root.join(name),
+                        title: "title".into(),
+                        platform: "PS3".into(),
+                    })
+                    .collect();
+                names::preview_by_rule(
+                    &db,
+                    &games,
+                    &names::NameSource::Catalogue,
+                    &Default::default(),
+                    configured,
+                    1,
+                    &Default::default(),
+                    false,
+                )
+                .into_iter()
+                .map(|row| row.preview.err().unwrap_or_default())
+                .collect::<Vec<_>>()
+            };
+            let mut configured = crate::dat::configured_catalogues::configured_catalogues(inputs);
+            let now = rows(&configured);
+            assert!(names::is_checked_before(&now[0]), "{now:?}");
+            assert!(now[0].contains("none of the lists had it"), "{now:?}");
+            assert_eq!(now[2], NO_VERIFIED_NAME);
+            configured.remove("list-0");
+            let gone = rows(&configured);
+            assert!(names::is_checked_before_verified(&gone[1]), "{gone:?}");
+            assert!(gone[1].contains(PS3_LIST), "{gone:?}");
+            assert_eq!(gone[2], NO_VERIFIED_NAME);
+        }
+
+        /// Only one list was asked and did not have the game; then another one
+        /// arrives, or the first goes: checked before, in the count and in
+        /// the rename list alike. An answer from another system's list says
+        /// nothing, so that game still awaits its first check.
+        #[test]
+        fn one_lists_no_before_another_list_arrives_is_checked_before_but_not_from_another_system()
+        {
+            use crate::dat::collection_counts::collection_counts_since_change;
+            use crate::dat::rom_organisation::name_sources::{self as names, NO_VERIFIED_NAME};
+            let f = Fixture::new();
+            let first: List<'_> = (
+                PS3_LIST,
+                Some("PS3"),
+                &[("Own Title (Europe)", "pkg", b"a PS3 package")],
+            );
+            let second: List<'_> = (
+                PSP_LIST,
+                Some("PSP"),
+                &[("Fighter, The (Europe)", "pkg", b"a PSP package")],
+            );
+            f.add(3, "unlisted.pkg", Some(b"in no list"), Some("PS3"));
+            f.add(6, "moved.pkg", Some(b"of another system"), Some("PS3"));
+            check(&f, &registry(&f, &[first]));
+            let states: Vec<_> = results(&f).into_iter().map(|row| (row.0, row.2)).collect();
+            assert_eq!(
+                states,
+                [(3, "no_match".to_string()), (6, "no_match".to_string())]
+            );
+            let mut db = Database::open_or_create(&f.db).unwrap();
+            db.set_manual_platform(6, "PSP").unwrap();
+
+            let lists = registry(&f, &[first, second]);
+            let inputs = inputs_for(&lists, &f);
+            let (counts, _) = collection_counts_since_change(
+                &f.db,
+                inputs,
+                &AtomicBool::new(false),
+                &f.dir.path().join("note"),
+                &f.dir.path().join("outdated"),
+            )
+            .unwrap();
+            assert_eq!(
+                (counts.all.needs_checking_again, counts.all.ready_to_check),
+                (1, 1)
+            );
+            let mut configured = crate::dat::configured_catalogues::configured_catalogues(inputs);
+            for with_the_first in [true, false] {
+                if !with_the_first {
+                    configured.remove("list-0");
+                }
+                let reason = |name: &str, platform: &str| {
+                    let game = names::RuleGame {
+                        path: f.root.join(name),
+                        title: "title".into(),
+                        platform: platform.into(),
+                    };
+                    names::preview_by_rule(
+                        &db,
+                        &[game],
+                        &names::NameSource::Catalogue,
+                        &Default::default(),
+                        &configured,
+                        1,
+                        &Default::default(),
+                        false,
+                    )
+                    .remove(0)
+                    .preview
+                    .unwrap_err()
+                };
+                let before = reason("unlisted.pkg", "PS3");
+                // Which lists the system uses is the installation's, not the
+                // fixture's: with the first list there, its own answer stands.
+                if with_the_first {
+                    assert!(before.contains("(checked "), "{before}");
+                } else {
+                    assert!(names::is_checked_before(&before), "{before}");
+                }
+                assert_eq!(reason("moved.pkg", "PSP"), NO_VERIFIED_NAME);
+            }
+        }
+
         #[test]
         fn a_package_takes_its_title_from_another_playstations_list_and_keeps_its_system() {
             let f = Fixture::new();
@@ -4730,8 +5006,7 @@ mod first_matching {
             c.write();
         }
 
-        /// (ready to check, checked and not listed, checked and not settled)
-        fn ready_not_listed_unsettled(c: &C64Library) -> (usize, usize, usize) {
+        fn counts_of(c: &C64Library) -> crate::dat::collection_counts::Buckets {
             c.f.sized();
             let registry = c.registry();
             let counts = crate::dat::collection_counts::collection_counts(
@@ -4740,6 +5015,12 @@ mod first_matching {
             )
             .unwrap();
             assert!(counts.is_consistent(), "{counts:?}");
+            counts.all
+        }
+
+        /// (ready to check, checked and not listed, checked and not settled)
+        fn ready_not_listed_unsettled(c: &C64Library) -> (usize, usize, usize) {
+            let counts = counts_of(c);
             (
                 counts.ready_to_check,
                 counts.checked_no_match,
@@ -4747,9 +5028,79 @@ mod first_matching {
             )
         }
 
-        /// A "not found" game shows as ready while a list added since has
-        /// not been asked, and as not found again once it has answered. So does
-        /// the disk image that the first list could not settle.
+        /// The new revision of its list still has the dump once, another list
+        /// has it twice: whatever that settles, the game stays verified.
+        #[test]
+        fn a_list_that_is_unsure_takes_no_older_verification_away() {
+            let mut c = c64_checked_against_one_list();
+            let content = c.dats[0].2[0].1.clone();
+            (c.dats[0].2).push(("Newly Listed".into(), tape("Newly Listed")));
+            add_list(&mut c, "c64-beside", "Arcade", ("Twice", content.clone()));
+            c.dats[1].2.push(("Twice (Alt)".into(), content));
+            c.write();
+            let before = counts_of(&c);
+            // With "Shared", which only its list has.
+            assert_eq!(before.verified_by_older, 2);
+            assert!(is_planned(&c.plan(), 1));
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            assert_eq!(counts_of(&c).verified, before.verified);
+        }
+
+        /// A title the person chose among two entries of a list stays theirs
+        /// when that list gets new contents, also when a better list has the
+        /// dump once, under another name.
+        #[test]
+        fn a_chosen_title_outlasts_a_new_revision_of_its_list() {
+            for better in [false, true] {
+                let mut c = c64_checked_against_one_list();
+                let (title, content) = c.dats[0].2[0].clone();
+                let second = format!("{title} (Alt)");
+                let choice = serde_json::json!({
+                    "title": title, "offered": [title, second], "chosen_at": "2026-12-23",
+                });
+                rusqlite::Connection::open(&c.f.db)
+                    .unwrap()
+                    .execute(
+                        "UPDATE library_dat_identities SET facts_json = CAST(json_set( \
+                         CAST(facts_json AS TEXT), '$.person_choice', json(?1)) AS BLOB) \
+                         WHERE archive_id = 1",
+                        [choice.to_string()],
+                    )
+                    .unwrap();
+                let then = c.f.facts(1)["source"]["catalogue_sha256"].clone();
+                c.dats[0].1 = "Commodore C64 - Games - Homebrew - [TAP]".into();
+                c.dats[0].2.push((second, content.clone()));
+                // A list beside it, so that the system has several.
+                let other = if better { content } else { tape("Nobody") };
+                add_list(&mut c, "c64-better", "Arcade", ("Another Name", other));
+                // With "Shared", which nobody chose a title for.
+                assert_eq!(counts_of(&c).verified_by_older, 2);
+
+                let registry = c.registry();
+                let lists = crate::dat::configured_catalogues::configured_catalogues(inputs_for(
+                    &registry, &c.f,
+                ));
+                assert!(!is_planned(&c.plan(), 1), "its own list is asked first");
+                c.run(
+                    &plan_reaudit(&c.f.db, &lists).unwrap(),
+                    &AtomicBool::new(false),
+                    &|_| {},
+                );
+                c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+                let rows = rows_of(&c, 1);
+                assert_eq!(rows.len(), 1, "{better}: {rows:?}");
+                let facts = c.f.facts(1);
+                assert_eq!(facts["person_choice"]["title"], title.as_str());
+                assert_ne!(facts["source"]["catalogue_sha256"], then);
+                assert_eq!(counts_of(&c).verified_by_older, 0);
+            }
+        }
+
+        /// A "not found" game is checked again while a list added since has
+        /// not been asked, counted as checked before and not as awaiting its
+        /// first check, and is not found again once that list has answered. So
+        /// is the disk image that the first list could not settle. None of the
+        /// four is lost, and all four are offered a check.
         #[test]
         fn a_not_found_game_counts_as_ready_while_another_list_waits() {
             let mut c = c64_checked_against_one_list();
@@ -4762,13 +5113,68 @@ mod first_matching {
                 "Arcade",
                 ("Arcade Only", tape("Arcade Only")),
             );
+            let counts = counts_of(&c);
+            let again = counts.needs_checking_again;
             assert_eq!(
-                ready_not_listed_unsettled(&c),
-                (ready + not_listed + unsettled, 0, 0),
+                (
+                    counts.ready_to_check + again,
+                    counts.checked_no_match,
+                    counts.checked_unsettled
+                ),
+                (4, 0, 0),
                 "before: {before:?}"
             );
-            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            assert_eq!(ready + not_listed + unsettled, 4);
+            assert!(again >= not_listed, "{counts:?}");
+            let plan = c.plan();
+            let offered = plan.plan.groups.iter().flat_map(|group| &group.items);
+            let offered: BTreeSet<i64> = offered.map(|item| item.archive_id).collect();
+            assert_eq!(offered.len(), 4);
+            c.run(&plan.plan, &AtomicBool::new(false), &|_| {});
             assert_eq!(ready_not_listed_unsettled(&c), before);
+            assert_eq!(counts_of(&c).needs_checking_again, 0);
+        }
+
+        /// A list gets a newer revision: its verified games stay verified by
+        /// the one before, and neither the count nor the rename list says of
+        /// them "checked before, to be checked again".
+        #[test]
+        fn a_game_verified_by_an_older_revision_is_never_called_checked_before() {
+            use crate::dat::rom_organisation::name_sources as names;
+            let mut c = c64_checked_against_one_list();
+            let verified = counts_of(&c).verified;
+            assert!(verified >= 1);
+            c.dats[0].2.push(("Newly Listed".into(), tape("Newly")));
+            c.write();
+            let counts = counts_of(&c);
+            assert_eq!(
+                (counts.verified, counts.verified_by_older),
+                (verified, verified),
+                "{counts:?}"
+            );
+            let registry = c.registry();
+            let configured = crate::dat::configured_catalogues::configured_catalogues(inputs_for(
+                &registry, &c.f,
+            ));
+            let reason = names::preview_by_rule(
+                &Database::open_or_create(&c.f.db).unwrap(),
+                &[names::RuleGame {
+                    path: c.f.root.join("only.tap"),
+                    title: "title".into(),
+                    platform: C64.into(),
+                }],
+                &names::NameSource::Catalogue,
+                &Default::default(),
+                &configured,
+                1,
+                &Default::default(),
+                false,
+            )
+            .remove(0)
+            .preview
+            .unwrap_err();
+            assert!(names::is_verified_by_older(&reason), "{reason}");
+            assert!(!names::is_checked_before(&reason), "{reason}");
         }
 
         /// The common set-up: one catalogue first, a second added later. The

@@ -225,4 +225,31 @@ mod tests {
             Some("after the import")
         );
     }
+
+    /// A pack read before it is known what is in use waits for that, instead
+    /// of asking the person.
+    #[test]
+    fn a_pack_read_early_waits_until_it_is_known_what_is_in_use() {
+        let (_root, mut page) = page();
+        let (go, wait) = mpsc::channel::<()>();
+        page.start_no_intro_check_with(move || {
+            let _ = wait.recv();
+            Saved {
+                staged_comparison: Some(NoIntroPackComparison::SameSnapshot),
+                ..Saved::default()
+            }
+        });
+        page.no_intro_one_press = true;
+        page.no_intro_pack_read();
+        page.poll();
+        assert!(page.no_intro_one_press);
+        go.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while page.no_intro_one_press {
+            assert!(Instant::now() < deadline);
+            page.poll();
+            std::thread::yield_now();
+        }
+        assert_eq!(page.no_intro_question, None);
+    }
 }

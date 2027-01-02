@@ -307,6 +307,7 @@ fn installed_list(
 
 pub fn consulted_lists(inputs: CatalogueInventoryInputs<'_>) -> ConsultedLists {
     let mut found = ConsultedLists::default();
+    let mut older_parts = std::collections::BTreeSet::new();
     let managed = managed_facts(inputs);
     for row in list_installed_catalogues(inputs) {
         let entry = match &row.reference {
@@ -359,6 +360,10 @@ pub fn consulted_lists(inputs: CatalogueInventoryInputs<'_>) -> ConsultedLists {
         }
         match (system, why) {
             (Some(system), None) => {
+                let origin = entry.and_then(|entry| entry.origin.as_deref());
+                if super::older_entries::is_older_part(origin) {
+                    older_parts.insert(row.display_name.clone());
+                }
                 found
                     .systems
                     .entry(system)
@@ -381,6 +386,21 @@ pub fn consulted_lists(inputs: CatalogueInventoryInputs<'_>) -> ConsultedLists {
         }
     }
     for lists in found.systems.values_mut() {
+        // As the check does: what is left of older revisions goes first.
+        if lists.asked.len() > super::reaudit::MAX_CATALOGUES_PER_SYSTEM {
+            let (older, asked) = std::mem::take(&mut lists.asked)
+                .into_iter()
+                .partition::<Vec<_>, _>(|list| older_parts.contains(&list.name));
+            lists.asked = asked;
+            for list in &mut lists.installed {
+                if older.iter().any(|one| one.name == list.name) {
+                    list.left_out.get_or_insert(LeftOut::TooMany);
+                }
+            }
+            lists
+                .left_out
+                .extend(older.into_iter().map(|list| (LeftOut::TooMany, list.name)));
+        }
         let none_of_them = if lists.asked.iter().all(|list| list.extras) {
             Some(LeftOut::OnlyExtras)
         } else if lists.asked.len() > super::reaudit::MAX_CATALOGUES_PER_SYSTEM {

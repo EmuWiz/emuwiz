@@ -67,8 +67,7 @@ fn valid_pack_imports_multiple_dat_members_and_ignores_noise() {
     assert_eq!(report.accepted.len(), 2);
     assert!(report.rejected.is_empty());
     assert!(report.accepted.iter().all(|source| {
-        source.dat.source.ecosystem == crate::dat::model::DatEcosystem::NoIntro
-            && source.artifact_path.is_file()
+        import_no_intro_dat(&source.artifact_path).is_ok() && source.entry_count > 0
     }));
     assert!(storage.join("state.json").is_file());
 }
@@ -154,6 +153,11 @@ fn delta_is_hash_led_and_reports_metadata_and_renames_deterministically() {
     let active = load_current_no_intro_pack_at(&storage).unwrap().unwrap();
     let candidate = load_staged_no_intro_pack_at(&storage).unwrap().unwrap();
     let delta = compare_no_intro_sources(&active, &candidate);
+    assert_eq!(
+        compare_staged_no_intro_entries_at(&storage).unwrap(),
+        Some(delta.clone()),
+        "read one list at a time it counts the same"
+    );
     assert_eq!(delta.entries_added, 0);
     assert_eq!(delta.entries_removed, 0);
     assert_eq!(delta.hash_changes, 0);
@@ -162,6 +166,80 @@ fn delta_is_hash_led_and_reports_metadata_and_renames_deterministically() {
         delta.metadata_changes,
         vec!["Nintendo - Game Boy|Unknown".to_string()]
     );
+}
+
+/// Two systems, one list in both packs, one only in the new one, and an entry
+/// that left and one that came.
+#[test]
+fn the_staged_lists_read_one_by_one_count_like_the_whole_packs() {
+    let dir = tempdir().unwrap();
+    let storage = dir.path().join("store");
+    let list = |version: &str, games: &[(&str, &str)]| {
+        let games: String = games
+            .iter()
+            .map(|(name, crc)| {
+                format!(
+                    "<game name=\"{name}\"><description>{name}</description>\
+                     <rom name=\"{name}.gb\" size=\"1\" crc=\"{crc}\"/></game>"
+                )
+            })
+            .collect();
+        format!(
+            "<?xml version=\"1.0\"?><datafile><header><name>Nintendo - Game Boy</name>\
+             <description>Nintendo - Game Boy</description><version>{version}</version>\
+             <author>No-Intro</author><homepage>No-Intro</homepage></header>{games}</datafile>"
+        )
+    };
+    let old = list(
+        "20260101-000000",
+        &[("A", "0000000A"), ("B", "0000000B"), ("C", "0000000C")],
+    );
+    let new = list("20260201-000000", &[("A2", "0000000A"), ("B", "000000BB")]);
+    let first = write_zip(
+        &dir.path().join("first.zip"),
+        &[("gb.dat", old.as_bytes()), ("gba.dat", GBA_DAT.as_bytes())],
+    );
+    import_no_intro_pack_at(&first, &storage).unwrap();
+    assert_eq!(compare_staged_no_intro_entries_at(&storage).unwrap(), None);
+    let second = write_zip(
+        &dir.path().join("second.zip"),
+        &[
+            ("gb.dat", new.as_bytes()),
+            ("gba.dat", GBA_DAT.as_bytes()),
+            ("love.dat", AFTERMARKET_DAT.as_bytes()),
+        ],
+    );
+    stage_no_intro_pack_at(&second, &storage).unwrap();
+    let whole = compare_no_intro_sources(
+        &load_current_no_intro_pack_at(&storage).unwrap().unwrap(),
+        &load_staged_no_intro_pack_at(&storage).unwrap().unwrap(),
+    );
+    assert!(whole.renamed_canonical_entries > 0 && whole.entries_added > 0);
+    assert_eq!(
+        compare_staged_no_intro_entries_at(&storage).unwrap(),
+        Some(whole)
+    );
+}
+
+/// Records of an older EmuWiz have no counts of games and files.
+#[test]
+fn a_record_without_counts_still_gives_them() {
+    let dir = tempdir().unwrap();
+    let storage = dir.path().join("store");
+    let pack = write_zip(
+        &dir.path().join("pack.zip"),
+        &[("gb.dat", GB_DAT.as_bytes())],
+    );
+    let staged = stage_no_intro_pack_at(&pack, &storage).unwrap();
+    let record = storage.join("staged.json");
+    let mut body: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&record).unwrap()).unwrap();
+    let member = body["accepted_members"][0].as_object_mut().unwrap();
+    assert!(member.remove("entry_count").is_some() && member.remove("rom_count").is_some());
+    fs::write(&record, body.to_string()).unwrap();
+    let used = activate_staged_no_intro_pack_at(&storage).unwrap();
+    assert!(used.import.accepted[0].entry_count > 0);
+    assert_eq!(used.import.accepted, staged.accepted);
 }
 
 #[test]
@@ -192,7 +270,8 @@ fn staged_revision_comparison_distinguishes_newer_same_and_older_packs() {
     stage_no_intro_pack_at(&same_revision_pack, &storage).unwrap();
     assert_eq!(
         compare_staged_no_intro_pack_at(&storage).unwrap(),
-        Some(NoIntroPackComparison::SameRevision)
+        // Neither is newer and each has what the other lacks: yours stays.
+        Some(NoIntroPackComparison::SameSnapshot)
     );
 
     let older_pack = write_zip(
@@ -202,7 +281,7 @@ fn staged_revision_comparison_distinguishes_newer_same_and_older_packs() {
     stage_no_intro_pack_at(&older_pack, &storage).unwrap();
     assert_eq!(
         compare_staged_no_intro_pack_at(&storage).unwrap(),
-        Some(NoIntroPackComparison::OlderRevision)
+        Some(NoIntroPackComparison::SameSnapshot)
     );
 }
 
@@ -582,7 +661,10 @@ fn manual_real_love_pack_verification() {
     let non_standard: Vec<_> = report2
         .accepted
         .iter()
-        .filter(|s| s.dat.source.packing_policy != crate::dat::model::DatPackingPolicy::Standard)
+        .filter(|s| {
+            let list = import_no_intro_dat(&s.artifact_path).unwrap();
+            list.dat.source.packing_policy != crate::dat::model::DatPackingPolicy::Standard
+        })
         .map(|s| s.system_name.clone())
         .collect();
     eprintln!("NON-STANDARD PACKING POLICY MEMBERS: {non_standard:?}");
@@ -666,4 +748,261 @@ fn an_old_record_without_a_registry_still_says_what_it_covers() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn a_damaged_list_is_named_and_the_others_are_imported_from_a_folder_too() {
+    let dir = tempdir().unwrap();
+    let folder = dir.path().join("unpacked");
+    fs::create_dir_all(folder.join("No-Intro")).unwrap();
+    write_dat(&folder.join("No-Intro"), "gb.dat", GB_DAT);
+    write_dat(
+        &folder.join("No-Intro"),
+        "gba.dat",
+        &GBA_DAT[..GBA_DAT.len() / 2],
+    );
+    let report = import_no_intro_pack_at(&folder, &dir.path().join("store")).unwrap();
+    assert_eq!(report.accepted.len(), 1);
+    assert_eq!(report.rejected.len(), 1);
+    assert!(report.rejected[0].damaged);
+    assert!(report.rejected[0].member.ends_with("gba.dat"));
+}
+
+#[test]
+fn a_list_given_twice_is_compared_by_its_date() {
+    let dir = tempdir().unwrap();
+    let storage = dir.path().join("store");
+    let first = write_zip(
+        &dir.path().join("first.zip"),
+        &[("gb.dat", GB_DAT.as_bytes())],
+    );
+    import_no_intro_pack_at(&first, &storage).unwrap();
+    let numbered = GB_DAT.replace("20250101", "#408 + x002");
+    let both = write_zip(
+        &dir.path().join("both.zip"),
+        &[
+            ("a.dat", numbered.as_bytes()),
+            ("b.dat", GB_DAT_NEWER.as_bytes()),
+        ],
+    );
+    stage_no_intro_pack_at(&both, &storage).unwrap();
+    assert_eq!(
+        compare_staged_no_intro_pack_at(&storage).unwrap(),
+        Some(NoIntroPackComparison::NewerRevision)
+    );
+}
+
+/// A pack that is newer but for some lists: each list is settled by itself,
+/// nothing in use is lost, and nobody has to be asked.
+#[test]
+fn a_mixed_pack_brings_what_is_newer_and_loses_nothing() {
+    let dir = tempdir().unwrap();
+    let storage = dir.path().join("store");
+    let in_use = write_zip(
+        &dir.path().join("in-use.zip"),
+        &[
+            ("gb.dat", GB_DAT.as_bytes()),
+            ("gba.dat", GBA_DAT.as_bytes()),
+            ("love.dat", AFTERMARKET_DAT.as_bytes()),
+        ],
+    );
+    import_no_intro_pack_at(&in_use, &storage).unwrap();
+    let older_gba = GBA_DAT.replace("20250102", "20240102");
+    let another = GB_DAT.replace("Game Boy", "Virtual Boy");
+    let mixed = write_zip(
+        &dir.path().join("mixed.zip"),
+        &[
+            ("gba.dat", older_gba.as_bytes()),
+            ("gb.dat", GB_DAT_NEWER.as_bytes()),
+            ("vb.dat", another.as_bytes()),
+        ],
+    );
+    let report = stage_no_intro_pack_at(&mixed, &storage).unwrap();
+    let lists: Vec<_> = report
+        .accepted
+        .iter()
+        .map(|list| {
+            (
+                &*list.system_name,
+                list.upstream_version.as_deref().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        lists,
+        [
+            ("Nintendo - Game Boy", "20260101"),
+            ("Nintendo - Virtual Boy", "20250101"),
+            ("Nintendo - Game Boy Advance", "20250102"),
+            ("Nintendo - Love Pack (Aftermarket)", "20260827"),
+            // What the newer one no longer has.
+            ("Nintendo - Game Boy", "20250101"),
+        ]
+    );
+    assert_eq!(report.rejected.len(), 1);
+    assert!(report.rejected[0].yours_stays);
+    assert_eq!(report.rejected[0].reason, "yours is newer");
+    assert_eq!(
+        compare_staged_no_intro_pack_at(&storage).unwrap(),
+        Some(NoIntroPackComparison::NewerRevision)
+    );
+    activate_staged_no_intro_pack_at(&storage).unwrap();
+
+    // Another file with the same lists, in another order, changes nothing.
+    let again = write_zip(
+        &dir.path().join("again.zip"),
+        &[
+            ("vb.dat", another.as_bytes()),
+            ("gb.dat", GB_DAT_NEWER.as_bytes()),
+        ],
+    );
+    stage_no_intro_pack_at(&again, &storage).unwrap();
+    assert_eq!(
+        compare_staged_no_intro_pack_at(&storage).unwrap(),
+        Some(NoIntroPackComparison::SameSnapshot)
+    );
+}
+
+fn gb(version: &str, games: &[(&str, &str)]) -> String {
+    let games: String = games
+        .iter()
+        .map(|(name, crc)| {
+            format!(
+                "<game name=\"{name}\"><rom name=\"{name}.gb\" size=\"1\" crc=\"{crc}\"/></game>\n"
+            )
+        })
+        .collect();
+    format!(
+        "<?xml version=\"1.0\"?>\n<datafile><header><name>Nintendo - Game Boy</name>\
+         <version>{version}</version><author>No-Intro</author></header>\n{games}</datafile>"
+    )
+}
+
+fn in_use(storage: &Path) -> Vec<(String, Vec<String>)> {
+    let lists = load_current_no_intro_pack_at(storage).unwrap().unwrap();
+    lists
+        .iter()
+        .map(|list| {
+            let parsed = crate::dat::parsers::parse_dat_file(
+                &list.artifact_path,
+                crate::dat::limits::DatLimits::default(),
+            )
+            .unwrap();
+            let games = parsed.dat.games.into_iter().map(|game| game.name).collect();
+            (list.upstream_version.clone().unwrap(), games)
+        })
+        .collect()
+}
+
+/// A game verified by an entry the newer list dropped keeps its evidence, by
+/// the older revision's date; what both have is the newer list's alone.
+#[test]
+fn entries_a_newer_list_dropped_stay_as_its_older_revision() {
+    let dir = tempdir().unwrap();
+    let storage = dir.path().join("store");
+    let use_pack = |name: &str, lists: &[String]| {
+        let named: Vec<_> = lists
+            .iter()
+            .enumerate()
+            .map(|(n, list)| (format!("{n}.dat"), list.as_bytes()))
+            .collect();
+        let named: Vec<_> = named.iter().map(|(n, list)| (&**n, *list)).collect();
+        let pack = write_zip(&dir.path().join(name), &named);
+        stage_no_intro_pack_at(&pack, &storage).unwrap();
+        activate_staged_no_intro_pack_at(&storage).unwrap();
+    };
+    let list = |version: &str, games: &[&str]| {
+        (
+            version.to_string(),
+            games.iter().map(|g| g.to_string()).collect::<Vec<_>>(),
+        )
+    };
+
+    let first = [
+        ("Alpha", "0000000A"),
+        ("Beta", "0000000B"),
+        ("Gamma", "0000000C"),
+    ];
+    use_pack("1.zip", &[gb("20260101", &first), gb("#12", &first)]);
+    // Beta is gone, and Gamma has a new name.
+    let second = [("Alpha", "0000000A"), ("Gamma (Europe)", "0000000C")];
+    use_pack("2.zip", &[gb("20260201", &second)]);
+    let after_second = [
+        list("20260201", &["Alpha", "Gamma (Europe)"]),
+        list("20260101", &["Beta"]),
+    ];
+    assert_eq!(in_use(&storage), after_second);
+
+    // A still newer one drops another, and the first stays as well.
+    use_pack("3.zip", &[gb("20260301", &second[1..])]);
+    assert_eq!(
+        in_use(&storage),
+        [
+            list("20260301", &["Gamma (Europe)"]),
+            list("20260201", &["Alpha"]),
+            list("20260101", &["Beta"]),
+        ]
+    );
+    rollback_no_intro_pack_at(&storage).unwrap();
+    assert_eq!(in_use(&storage), after_second);
+
+    // Once a list has them all again, no older revision is needed.
+    use_pack("4.zip", &[gb("20260401", &first)]);
+    assert_eq!(
+        in_use(&storage),
+        [list("20260401", &["Alpha", "Beta", "Gamma"])]
+    );
+}
+
+/// Some packs hold a list twice, by its numbers and by its date. When yours
+/// stays, both stay.
+#[test]
+fn a_list_in_use_twice_stays_twice() {
+    let dir = tempdir().unwrap();
+    let storage = dir.path().join("store");
+    let (one, two) = (
+        gb("#408 + x002", &[("Alpha", "0000000A")]),
+        gb("20260201", &[("Alpha", "0000000A"), ("Beta", "0000000B")]),
+    );
+    let mine = write_zip(
+        &dir.path().join("mine.zip"),
+        &[("1.dat", one.as_bytes()), ("2.dat", two.as_bytes())],
+    );
+    import_no_intro_pack_at(&mine, &storage).unwrap();
+    let older = write_zip(
+        &dir.path().join("older.zip"),
+        &[("1.dat", gb("20260101", &[("Alpha", "0000000A")]).as_bytes())],
+    );
+    let report = stage_no_intro_pack_at(&older, &storage).unwrap();
+    assert_eq!(report.accepted.len(), 2);
+    assert_eq!(
+        compare_staged_no_intro_pack_at(&storage).unwrap(),
+        Some(NoIntroPackComparison::SameSnapshot)
+    );
+}
+
+/// A CRC alone verifies nothing. A newer list that dropped the SHA-1 leaves the
+/// older entry in use, unless it gives the file another name.
+#[test]
+fn an_entry_that_lost_its_sha1_stays_unless_it_was_renamed() {
+    const SHA1: &str = "1111111111111111111111111111111111111111";
+    for (new_name, stays) in [("Alpha", true), ("Alpha (Europe)", false)] {
+        let dir = tempdir().unwrap();
+        let storage = dir.path().join("store");
+        let old = gb("20260101", &[("Alpha", "0000000A"), ("Beta", "0000000B")]).replace(
+            "crc=\"0000000A\"",
+            &format!("crc=\"0000000A\" sha1=\"{SHA1}\""),
+        );
+        let new = gb("20260201", &[(new_name, "0000000A"), ("Beta", "0000000B")]);
+        for (name, list) in [("1.zip", old), ("2.zip", new)] {
+            let pack = write_zip(&dir.path().join(name), &[("1.dat", list.as_bytes())]);
+            stage_no_intro_pack_at(&pack, &storage).unwrap();
+            activate_staged_no_intro_pack_at(&storage).unwrap();
+        }
+        let lists = in_use(&storage);
+        assert_eq!(lists[0].0, "20260201");
+        let older: Vec<_> = lists[1..].to_vec();
+        let wanted = [("20260101".to_string(), vec!["Alpha".to_string()])];
+        assert_eq!(older, if stays { &wanted[..] } else { &[] }, "{new_name}");
+    }
 }

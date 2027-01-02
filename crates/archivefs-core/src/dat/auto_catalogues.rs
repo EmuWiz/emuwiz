@@ -589,6 +589,10 @@ fn add_to_list(
             return Ok(None);
         }
         let (mut registry, _) = DatSourceRegistry::from_config(&before);
+        // The copy the person added themselves stays, unless it is older.
+        if super::catalogue_import::has_it_as_new(&registry, &added.dat_path) {
+            return Ok(None);
+        }
         let entry = DatSourceEntry {
             origin: Some(format!("{}, from libretro-database", added.provider)),
             ..DatSourceEntry::new(

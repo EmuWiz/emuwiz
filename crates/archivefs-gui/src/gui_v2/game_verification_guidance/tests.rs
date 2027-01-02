@@ -1358,7 +1358,7 @@ fn an_older_count_never_hides_what_the_last_check_said() {
         (
             CheckWhy::NeedsCheckingAgain,
             Action::Recheck,
-            "Catalogue check: Needs checking again",
+            "Catalogue check: Checked before, to be checked again",
             "Check now",
         ),
         (

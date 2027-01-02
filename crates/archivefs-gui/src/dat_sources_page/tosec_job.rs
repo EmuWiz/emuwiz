@@ -65,9 +65,16 @@ pub(super) enum TosecJobResult {
         path: PathBuf,
         what: Result<super::add_any::Added, String>,
     },
+    /// Every list in the folder or ZIP the person chose.
+    ListsRead {
+        path: PathBuf,
+        read: Box<Result<archivefs_core::dat::catalogue_import::ListsRead, String>>,
+    },
     NoIntroStaged(Box<NoIntroStagedParts>),
     /// With the systems in the library, read there: opening it can wait.
     NoIntroActivated(Box<Result<(NoIntroPackActivationReport, BTreeSet<String>), String>>),
+    /// The pack used before is in use again.
+    NoIntroRolledBack(Box<Result<NoIntroPackActivationReport, String>>),
     Staged {
         from_import: bool,
         result: Box<Staged>,
@@ -848,6 +855,7 @@ impl DatSourcesPageState {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.tosec_job = None;
                 self.update_all.importing_download = None;
+                self.no_intro_one_press = false;
                 let stopped = "The catalogue import stopped before it finished.";
                 self.end_import(Some((AttemptState::Stopped, stopped.to_string())));
                 self.tosec_action_error = Some(stopped.to_string());
@@ -864,11 +872,13 @@ impl DatSourcesPageState {
             TosecJobResult::Activated(result) => self.finish_tosec_activation(*result),
             TosecJobResult::RolledBack(result) => self.finish_tosec_rollback(*result),
             TosecJobResult::Recognised { path, what } => self.add_recognised(path, what),
+            TosecJobResult::ListsRead { path, read } => self.lists_read(path, *read),
             TosecJobResult::NoIntroStaged(result) => {
                 self.finish_no_intro_stage(*result);
                 self.no_intro_pack_read();
             }
             TosecJobResult::NoIntroActivated(result) => self.finish_no_intro_activation(*result),
+            TosecJobResult::NoIntroRolledBack(result) => self.finish_no_intro_rollback(*result),
             TosecJobResult::Refreshed(done) => self.finish_tosec_refresh(done),
             TosecJobResult::AlreadyHave {
                 catalogues,

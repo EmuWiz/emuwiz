@@ -26,7 +26,7 @@ fn state_of(registry: &DatSourceRegistry, id: &str) -> Option<Used> {
 }
 
 fn is_no_intro_pack_list(entry: &DatSourceEntry) -> bool {
-    entry.origin.as_deref() == Some("browser-assisted No-Intro pack import")
+    archivefs_core::dat::older_entries::is_from_pack(entry.origin.as_deref())
 }
 
 /// What waits for the look at the files.
@@ -223,7 +223,10 @@ impl DatSourcesPageState {
         }
         self.action_error = None;
         self.put_back.clear();
-        if self.save_registry(saved, unchanged) {
+        self.taking_back = true;
+        let put_back = self.save_registry(saved, unchanged);
+        self.taking_back = false;
+        if put_back {
             for item in &items {
                 self.validations.remove(&item.before.id);
                 self.diagnostic_groups.remove(&item.before.id);

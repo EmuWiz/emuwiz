@@ -891,13 +891,19 @@ fn disabled_removed_and_changed_catalogues_withhold_verified_order_and_recheck()
             assert!(loaded.media_topology.is_empty(), "{managed} {change}");
             let rows = catalogues(&fixture);
             let database = archivefs_core::Database::open_read_only(&database_path).unwrap();
+            // With other contents of its list a disc stays verified, by the
+            // earlier revision only.
+            // A damaged file of the person's own list says nothing against the
+            // disc either; a managed one is not in use then.
+            let changed = matches!(change, "version" | "same-version")
+                || (!managed && change == "corrupt-object");
+            let evidence = database.current_library_dat_evidence(&rows).unwrap();
+            assert_eq!(evidence.exact.is_empty(), !changed, "{managed} {change}");
+            let statuses = database.saved_dat_evidence_status(&rows).unwrap();
             assert!(
-                database
-                    .current_library_dat_evidence(&rows)
-                    .unwrap()
-                    .exact
-                    .is_empty(),
-                "{managed} {change}"
+                (statuses.iter())
+                    .all(|row| row.status != archivefs_core::SavedDatEvidenceStatus::Current),
+                "{managed} {change}: {statuses:?}"
             );
             let message = crate::multidisc_launch_view::run_disc_recheck_with_catalogues(
                 &database_path,
@@ -1190,7 +1196,129 @@ fn unmarked_identity_rows(database_path: &Path) -> i64 {
 }
 
 #[test]
-fn apply_all_safe_matches_changes_settings_only_and_a_changed_catalogue_never_stays_verified() {
+fn apply_all_safe_matches_changes_settings_only_and_unchanged_entries_stay_verified() {
+    let comment = "</datafile>";
+    applied_after_a_changed_catalogue(comment, "<!-- changed snapshot --></datafile>", 0);
+}
+
+/// Never verified by the NEW catalogue without a check: the disc stands by the
+/// older revision, and the check then says what is so.
+#[test]
+fn a_disc_whose_entry_changed_is_verified_by_the_older_revision_until_its_check() {
+    let track = DISCS[0].3[1];
+    let (fixture, database_path, mut page) =
+        applied_after_a_changed_catalogue(track, &"7".repeat(40), 1);
+    page.apply(DatSourcesPageAction::Audit {
+        id: "redump".into(),
+        scan_root: fixture.root.join("games"),
+    });
+    run_to_completion(&mut page);
+    let database = archivefs_core::Database::open_read_only(&database_path).unwrap();
+    let evidence = database
+        .current_library_dat_evidence(&catalogues(&fixture))
+        .unwrap();
+    assert_eq!(evidence.exact.len(), 1, "{:?}", evidence.states);
+}
+
+/// A catalogue the person switched off or removed stays without effect: one
+/// that comes in its place, under its id, brings none of its matches back.
+#[test]
+fn a_list_switched_off_or_removed_leaves_no_match_that_stands() {
+    for removed in [false, true] {
+        let (fixture, _games, database_path) = audited();
+        let mut page = fixture.page_with_library(vec![fixture.root.join("games")]);
+        page.database_path = Some(database_path.clone());
+        let newer = fixture.write(
+            "newer/redump.dat",
+            &dat().replace(DISCS[0].3[1], &"7".repeat(40)),
+        );
+        if removed {
+            page.apply(DatSourcesPageAction::Remove {
+                id: "redump".into(),
+            });
+            page.apply(DatSourcesPageAction::Save);
+            page.apply(DatSourcesPageAction::AddFile { path: newer });
+            assert!(page.draft.get("redump").is_some(), "the same id again");
+        } else {
+            page.apply(DatSourcesPageAction::SetEnabled {
+                id: "redump".into(),
+                enabled: false,
+            });
+            page.apply(DatSourcesPageAction::Save);
+            page.draft.get_mut("redump").unwrap().path = newer;
+        }
+        page.apply(DatSourcesPageAction::Save);
+        assert!(page.action_error.is_none(), "{:?}", page.action_error);
+        let rows = catalogues(&fixture);
+        let database = archivefs_core::Database::open_read_only(&database_path).unwrap();
+        let statuses = database.saved_dat_evidence_status(&rows).unwrap();
+        assert!(!statuses.is_empty());
+        assert!(
+            !statuses.iter().any(|row| row.status.counts()
+                && row.status != archivefs_core::SavedDatEvidenceStatus::Current),
+            "removed {removed}: {statuses:?}"
+        );
+        let evidence = database.current_library_dat_evidence(&rows).unwrap();
+        // The disc whose entry is the same may be verified by the new list.
+        assert!(evidence.exact.len() <= usize::from(removed));
+    }
+}
+
+/// EmuWiz was closed before the results of a switched-off list were looked at:
+/// the next start still knows that none of them stands.
+#[test]
+fn a_switched_off_list_is_remembered_over_a_restart() {
+    for noted in [true, false] {
+        let (fixture, _games, database_path) = audited();
+        let newer = fixture.write(
+            "newer/redump.dat",
+            &dat().replace(DISCS[0].3[1], &"7".repeat(40)),
+        );
+        // Saved without a library: nothing has looked at the results yet.
+        let mut page = fixture.page_with_library(vec![fixture.root.join("games")]);
+        page.database_path = None;
+        let entry = page.draft.get_mut("redump").unwrap();
+        entry.enabled = false;
+        entry.path = newer;
+        page.apply(DatSourcesPageAction::Save);
+        assert!(page.action_error.is_none(), "{:?}", page.action_error);
+        drop(page);
+        let note = if noted {
+            r#"{"still_to_carry":["redump"],"taken_back":["redump"]}"#
+        } else {
+            r#"{"still_to_carry":["redump"]}"#
+        };
+        std::fs::write(
+            fixture.config_path.with_file_name("suggested_systems.json"),
+            note,
+        )
+        .unwrap();
+        let mut page = fixture
+            .page_with_library(vec![fixture.root.join("games")])
+            .with_database_path(Some(database_path.clone()));
+        assert!(page.results_are_moving());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while page.results_are_moving() {
+            assert!(std::time::Instant::now() < until, "it ends");
+            page.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let database = archivefs_core::Database::open_read_only(&database_path).unwrap();
+        let evidence = database
+            .current_library_dat_evidence(&catalogues(&fixture))
+            .unwrap();
+        // Without that note they would be taken for a list an import let go.
+        assert_eq!(evidence.exact.is_empty(), noted);
+    }
+}
+
+/// Both discs are verified; then `from` is `to` in the catalogue, and the
+/// safe matches are applied. `older`: the discs that wait for a check.
+fn applied_after_a_changed_catalogue(
+    from: &str,
+    to: &str,
+    older: usize,
+) -> (Fixture, PathBuf, DatSourcesPageState) {
     let (fixture, _games, database_path) = audited();
     // The catalogue has no system set, so it is a safe match once checked.
     let mut config = load_dat_sources_config_from(&fixture.config_path).unwrap();
@@ -1211,11 +1339,7 @@ fn apply_all_safe_matches_changes_settings_only_and_a_changed_catalogue_never_st
     // and version, then checked again.
     let path = catalogues(&fixture).into_values().next().unwrap().path;
     std::thread::sleep(std::time::Duration::from_millis(20));
-    std::fs::write(
-        &path,
-        dat().replace("</datafile>", "<!-- changed snapshot --></datafile>"),
-    )
-    .unwrap();
+    std::fs::write(&path, dat().replace(from, to)).unwrap();
     let mut page = fixture.page_with_library(vec![fixture.root.join("games")]);
     page.database_path = Some(database_path.clone());
     page.apply(DatSourcesPageAction::ValidateAll);
@@ -1225,10 +1349,7 @@ fn apply_all_safe_matches_changes_settings_only_and_a_changed_catalogue_never_st
 
     let library_before = database_bytes(&database_path);
     let unmarked = unmarked_identity_rows(&database_path);
-    assert_eq!(
-        unmarked, 0,
-        "recording the check marks the old catalogue's evidence stale at once"
-    );
+    assert_eq!(unmarked, 2, "no verified disc is marked for a changed list");
     page.apply(DatSourcesPageAction::ApplyRecognisedSystems { preview });
     assert!(
         matches!(&page.view().recognition.message, Some(Ok(_))),
@@ -1246,38 +1367,23 @@ fn apply_all_safe_matches_changes_settings_only_and_a_changed_catalogue_never_st
     assert_eq!(unmarked_identity_rows(&database_path), unmarked);
     assert!(page.action_error.is_none(), "{:?}", page.action_error);
 
-    // Even unmarked, evidence from the old catalogue never counts as
-    // current: neither the badge path nor the loaded library shows it.
+    // Both discs count on every page; one whose entry changed by the older
+    // revision, never as a match of the new one.
     let rows = catalogues(&fixture);
     let database = archivefs_core::Database::open_read_only(&database_path).unwrap();
     let evidence = database.current_library_dat_evidence(&rows).unwrap();
-    assert!(evidence.exact.is_empty(), "{:?}", evidence.exact);
-    assert!(
-        !evidence
-            .states
-            .values()
-            .any(|state| *state == archivefs_core::LibraryDatState::Verified)
-    );
+    assert_eq!(evidence.exact.len(), 2, "{:?}", evidence.states);
+    let by_older = database
+        .saved_dat_evidence_status(&rows)
+        .unwrap()
+        .iter()
+        .filter(|row| row.status == archivefs_core::SavedDatEvidenceStatus::OlderRevision)
+        .count();
+    assert_eq!(by_older, older);
     drop(database);
-    let loaded = load(&fixture, &database_path);
-    assert!(
-        !loaded.dat_identities.is_empty(),
-        "the saved rows are still read"
-    );
-    for summaries in loaded.dat_identities.values() {
-        for summary in summaries {
-            assert!(
-                !(summary.is_verified()
-                    && summary.provenance_freshness
-                        == archivefs_core::dat::library_identity_summary::DatProvenanceFreshness::Current),
-                "{summary:?}"
-            );
-        }
-    }
-    assert!(loaded.disc_members.is_empty());
 
-    // Saving setup afterwards still leaves every old result marked stale.
     page.apply(DatSourcesPageAction::Save);
     assert!(page.action_error.is_none(), "{:?}", page.action_error);
-    assert_eq!(unmarked_identity_rows(&database_path), 0);
+    assert_eq!(unmarked_identity_rows(&database_path), 2);
+    (fixture, database_path, page)
 }

@@ -108,6 +108,10 @@ pub(super) fn reason_text(status: SavedDatEvidenceStatus) -> &'static str {
         SavedDatEvidenceStatus::CatalogueChanged => "the catalogue changed after the check",
         SavedDatEvidenceStatus::CatalogueUnavailable => "the catalogue is not available",
         SavedDatEvidenceStatus::DoesNotApply => "the saved result is not about this game",
+        SavedDatEvidenceStatus::OlderRevision => "verified by an earlier revision of its catalogue",
+        SavedDatEvidenceStatus::OlderRevisionUnconfirmed => {
+            "matched before, by an earlier revision of its catalogue"
+        }
     }
 }
 
@@ -122,6 +126,9 @@ pub(super) fn block_text(block: ReauditBlock) -> &'static str {
             "the saved result came from a catalogue for another system, so there is nothing to check"
         }
         ReauditBlock::LeftOutOfThisRun => "left out of this run",
+        ReauditBlock::AsksAllLists => {
+            "verified by an earlier revision of its catalogue; checked by itself with all the catalogues of its system"
+        }
         ReauditBlock::RemoteStorage => {
             "it is on network or archive-mounted storage, which a re-check of many games does not read (check it from its own page)"
         }

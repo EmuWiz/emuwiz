@@ -207,13 +207,19 @@ fn native_review_withholds_disabled_removed_replaced_and_unproven_catalogues() {
                     sources = catalogues(&fixture, managed, true);
                 }
             }
-            assert!(
-                knowledge_with_catalogues(&fixture.db, 1, &sources)
-                    .unwrap()
-                    .is_none(),
-                "{managed}/{change}"
-            );
-            assert!(!verified(&fixture, &sources), "{managed}/{change}");
+            // Other contents of the list: verified as before, and the page
+            // names the earlier revision that did it.
+            let by_older = matches!(change, "same-version" | "new-version");
+            let known = knowledge_with_catalogues(&fixture.db, 1, &sources).unwrap();
+            assert_eq!(known.is_some(), by_older, "{managed}/{change}");
+            if let Some(known) = known {
+                assert!(
+                    known.source_name.ends_with("earlier revision 1"),
+                    "{}",
+                    known.source_name
+                );
+            }
+            assert_eq!(verified(&fixture, &sources), by_older, "{managed}/{change}");
             assert_eq!(
                 std::fs::read(&fixture.db).unwrap(),
                 before,

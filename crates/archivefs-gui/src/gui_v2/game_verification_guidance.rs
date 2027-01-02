@@ -1093,7 +1093,9 @@ fn card_headline(why: &archivefs_core::dat::game_check::CheckWhy) -> &'static st
         CheckWhy::Unsettled(_) => "Checked, not settled",
         CheckWhy::NeedsChoice => "Needs your choice",
         CheckWhy::FileMoved => "Old location",
-        CheckWhy::NeedsCheckingAgain | CheckWhy::CheckedAgainLater => "Needs checking again",
+        CheckWhy::NeedsCheckingAgain | CheckWhy::CheckedAgainLater => {
+            "Checked before, to be checked again"
+        }
         CheckWhy::Waiting(WaitingFor::SystemKnown) => "Needs a system",
         CheckWhy::Waiting(WaitingFor::Catalogue) => "No catalogue yet",
         CheckWhy::Waiting(WaitingFor::FileAccess) => "File not reachable",

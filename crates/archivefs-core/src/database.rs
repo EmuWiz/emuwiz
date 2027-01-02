@@ -160,7 +160,8 @@ pub use name_candidates::{CHOICES_DAMAGED, SavedNameCandidates};
 mod dat_relink;
 #[cfg(test)]
 pub(crate) use dat_relink::ListedEntry;
-pub use dat_relink::{GoneResult, InstalledList, RelinkReport};
+pub(crate) use dat_relink::ReplacedList;
+pub use dat_relink::{EntryMove, GoneResult, InstalledList, RelinkReport};
 #[cfg(test)]
 #[path = "database/dat_relink_tests.rs"]
 mod dat_relink_tests;
@@ -191,7 +192,7 @@ pub use dat_current::{
     CatalogueSet, CatalogueSetNoMatch, CurrentLibraryDatEvidence, DatNameDecision,
     DatRecheckAttempt, SOFTWARE_LIST_NAMES_NO_FILE, SavedDatEvidenceRow, SavedDatEvidenceStatus,
     VerifiedDatEvidence, VerifiedDatName, VerifiedSystem, WeakStorageMatch, WeakStorageOutcome,
-    names_games_by_short_code,
+    is_of_a_kept_list, names_games_by_short_code,
 };
 #[cfg(test)]
 pub(crate) use dat_current::{

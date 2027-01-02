@@ -13,13 +13,13 @@ const NAMES_TIME: std::time::Duration = std::time::Duration::from_secs(60);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Added {
     TosecPack,
-    NoIntroPack,
+    /// A folder or a ZIP with lists of any provider.
+    Lists,
     /// FBNeo's own list, which EmuWiz keeps versions of.
     Fbneo,
     /// The list of installed Amiga games, whose packages are checked whole.
     Whdload,
     File,
-    Folder,
 }
 
 /// What `path` is. Reads names and one header only.
@@ -44,7 +44,7 @@ pub(super) fn recognise(path: &Path, storage: &StorageWatch) -> Result<Added, St
         return Ok(if release {
             Added::TosecPack
         } else {
-            Added::Folder
+            Added::Lists
         });
     }
     let zip = path
@@ -64,7 +64,7 @@ pub(super) fn recognise(path: &Path, storage: &StorageWatch) -> Result<Added, St
         if let Some((kind, _)) = classify_entries(names.iter().map(String::as_str)) {
             return Ok(match kind {
                 DetectedPackKind::Tosec => Added::TosecPack,
-                DetectedPackKind::NoIntro => Added::NoIntroPack,
+                DetectedPackKind::NoIntro => Added::Lists,
             });
         }
         let lists: Vec<_> = names
@@ -75,8 +75,7 @@ pub(super) fn recognise(path: &Path, storage: &StorageWatch) -> Result<Added, St
         return match lists.len() {
             0 => Err(format!("There is no catalogue in {shown}.")),
             _ if lists.iter().any(|name| name.starts_with("tosec")) => Ok(Added::TosecPack),
-            // A few lists chosen on No-Intro's site; its import looks at each.
-            _ => Ok(Added::NoIntroPack),
+            _ => Ok(Added::Lists),
         };
     }
     let mut header = Vec::new();
@@ -107,7 +106,9 @@ impl DatSourcesPageState {
     /// Finds out off the window's thread what was chosen; the import follows.
     pub(super) fn add_catalogues(&mut self, path: PathBuf) {
         self.action_error = None;
-        self.no_intro_question = None;
+        if self.update_all.taking_in.is_none() {
+            self.no_intro_question = None;
+        }
         if self.is_busy() {
             self.action_error =
                 Some("Wait for the running catalogue work to finish first.".to_string());
@@ -121,14 +122,20 @@ impl DatSourcesPageState {
     }
 
     pub(super) fn add_recognised(&mut self, path: PathBuf, what: Result<Added, String>) {
+        // Nobody chose this one just now: only lists are taken in, and a drive
+        // that is away is no news.
+        let by_itself = self.update_all.taking_in.take().is_some();
+        if by_itself && !matches!(what, Ok(Added::Lists)) {
+            return;
+        }
         let action = match what {
             Err(why) => {
                 self.action_error = Some(why);
                 return;
             }
-            Ok(Added::NoIntroPack) => {
-                self.apply(DatSourcesPageAction::ChooseNoIntroPack { path });
-                DatSourcesPageAction::UseChosenNoIntroPack
+            Ok(Added::Lists) => {
+                self.import_lists(path, by_itself);
+                return;
             }
             Ok(Added::Whdload) => {
                 self.add_whdload_and_save(path);
@@ -139,7 +146,6 @@ impl DatSourcesPageState {
                 DatSourcesPageAction::ImportManagedFbneo { path }
             }
             Ok(Added::Fbneo | Added::File) => DatSourcesPageAction::ImportCatalogueFile { path },
-            Ok(Added::Folder) => DatSourcesPageAction::AddFolder { path },
         };
         self.apply(action);
     }
@@ -174,33 +180,49 @@ impl DatSourcesPageState {
 
     /// The pack was read: use it, or say why not.
     pub(super) fn no_intro_pack_read(&mut self) {
-        if !std::mem::take(&mut self.no_intro_one_press) || self.no_intro_action_error.is_some() {
+        // What is in use now must be known first; the poll comes back for it.
+        if !self.no_intro_one_press || self.no_intro_check.is_some() {
             return;
         }
-        self.no_intro_selected_pack = None;
+        self.no_intro_one_press = false;
+        if self.no_intro_action_error.is_some() {
+            self.remember_found_pack();
+            self.check_imported_lists();
+            return;
+        }
+        self.no_intro_selected_pack = self.update_all.pack_offered.take();
         let verdict = judge_no_intro(
             self.no_intro_staged_comparison,
             self.no_intro_installed.as_ref(),
             self.no_intro_staged.as_ref(),
         );
+        if matches!(verdict, PackVerdict::Leave(_)) {
+            self.report_no_intro_lists(&verdict);
+            self.settle_pack_folder(true);
+        }
         match verdict {
-            PackVerdict::Use => self.apply(DatSourcesPageAction::ActivateNoIntroPack),
+            PackVerdict::Use => {
+                self.apply(DatSourcesPageAction::ActivateNoIntroPack);
+                return;
+            }
             PackVerdict::Leave(why) => self.update_all.pack_notice = Some(why.to_string()),
             PackVerdict::Ask(question) => self.no_intro_question = Some(question),
         }
+        self.check_imported_lists();
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum PackVerdict {
+pub(super) enum PackVerdict {
     Use,
     Leave(&'static str),
     Ask(String),
 }
 
-/// A No-Intro pack is used without asking when every list it shares with the
-/// one in use is as new or newer by the date inside it, at least one is newer,
-/// and no list of the one in use is missing from it.
+/// A pack that was read holds each list in its newest state, and the ones in
+/// use that it lacks (see `stage_no_intro_pack_at`): it is used without asking.
+/// Only when it is not known what is in use now, or something of it would be
+/// missing after all, the person decides.
 fn judge_no_intro(
     comparison: Option<NoIntroPackComparison>,
     mine: Option<&NoIntroPackInspection>,
@@ -214,51 +236,36 @@ fn judge_no_intro(
                 "This No-Intro pack is older than the one you use. Nothing was changed.",
             );
         }
+        Some(Is::SameSnapshot) => {
+            return PackVerdict::Leave(
+                "This No-Intro pack has nothing newer than what you use. Nothing was changed.",
+            );
+        }
         _ => {}
     }
-    const SAME: PackVerdict =
-        PackVerdict::Leave("You already have this No-Intro pack. Nothing was changed.");
-    if comparison == Some(Is::SameSnapshot) {
-        return SAME;
-    }
-    let (Some(mine), Some(new)) = (mine, new) else {
+    let (Some(_), Some(mine), Some(new)) = (comparison, mine, new) else {
         return PackVerdict::Ask(
             "EmuWiz cannot tell what the No-Intro pack you use now holds.".to_string(),
         );
     };
-    let missing_from = |these: &NoIntroPackInspection, those: &NoIntroPackInspection| {
-        let missing: Vec<&str> = these
-            .accepted
-            .iter()
-            .filter(|one| {
-                !those.accepted.iter().any(|other| {
-                    other.system_name == one.system_name && other.variant == one.variant
-                })
-            })
-            .map(|one| one.system_name.as_str())
-            .collect();
-        match missing[..] {
-            [] => None,
-            [one] => Some(format!("one list ({one})")),
-            [first, ..] => Some(format!("{} lists, such as {first}", missing.len())),
-        }
+    let missing: Vec<&str> = mine
+        .accepted
+        .iter()
+        .filter(|one| {
+            !new.accepted
+                .iter()
+                .any(|other| other.system_name == one.system_name && other.variant == one.variant)
+        })
+        .map(|one| one.system_name.as_str())
+        .collect();
+    let lost = match missing[..] {
+        [] => return PackVerdict::Use,
+        [one] => format!("one list ({one})"),
+        [first, ..] => format!("{} lists, such as {first}", missing.len()),
     };
-    if let Some(lost) = missing_from(mine, new) {
-        return PackVerdict::Ask(format!(
-            "This No-Intro pack does not hold everything you use now: {lost} would no longer be used."
-        ));
-    }
-    match (comparison, missing_from(new, mine)) {
-        (Some(Is::NewerRevision), _) => PackVerdict::Use,
-        (Some(Is::SameRevision), None) => SAME,
-        (Some(Is::SameRevision), Some(more)) => PackVerdict::Ask(format!(
-            "This No-Intro pack is as old as yours, but also holds {more}."
-        )),
-        _ => PackVerdict::Ask(
-            "EmuWiz cannot tell whether this No-Intro pack is newer than the one you use."
-                .to_string(),
-        ),
-    }
+    PackVerdict::Ask(format!(
+        "This No-Intro pack does not hold everything you use now: {lost} would no longer be used."
+    ))
 }
 
 #[cfg(test)]
@@ -287,7 +294,7 @@ mod tests {
     }
 
     #[test]
-    fn a_no_intro_pack_replaces_yours_unasked_only_when_newer_and_complete() {
+    fn a_no_intro_pack_is_used_unasked_unless_something_could_be_lost() {
         use NoIntroPackComparison as Is;
         let (one, two) = (pack(&["SNES"]), pack(&["SNES", "GB"]));
         let judge = |is, mine, new| judge_no_intro(Some(is), Some(mine), Some(new));
@@ -295,29 +302,24 @@ mod tests {
             judge_no_intro(Some(Is::NoActiveSnapshot), None, Some(&one)),
             PackVerdict::Use
         );
-        assert_eq!(judge(Is::NewerRevision, &one, &one), PackVerdict::Use);
-        assert_eq!(judge(Is::NewerRevision, &one, &two), PackVerdict::Use);
         for is in [Is::NewerRevision, Is::SameRevision, Is::RevisionUnknown] {
+            assert_eq!(judge(is, &one, &one), PackVerdict::Use);
+            assert_eq!(judge(is, &one, &two), PackVerdict::Use);
             let PackVerdict::Ask(question) = judge(is, &two, &one) else {
                 panic!("{is:?}: a list would be lost without a word");
             };
             assert!(question.contains("one list (GB)"), "{question}");
         }
-        for is in [Is::RevisionUnknown, Is::DifferentSnapshot] {
-            assert!(matches!(judge(is, &one, &one), PackVerdict::Ask(_)));
-        }
-        assert!(matches!(
-            judge(Is::SameRevision, &one, &two),
-            PackVerdict::Ask(_)
-        ));
-        for is in [Is::SameSnapshot, Is::SameRevision, Is::OlderRevision] {
+        for is in [Is::SameSnapshot, Is::OlderRevision] {
             assert!(matches!(judge(is, &one, &one), PackVerdict::Leave(_)));
         }
         // What is in use now is not known: never replaced unasked.
-        assert!(matches!(
-            judge_no_intro(Some(Is::NewerRevision), None, Some(&one)),
-            PackVerdict::Ask(_)
-        ));
+        for is in [Some(Is::NewerRevision), None] {
+            assert!(matches!(
+                judge_no_intro(is, None, Some(&one)),
+                PackVerdict::Ask(_)
+            ));
+        }
     }
 
     #[test]
@@ -349,7 +351,7 @@ mod tests {
         let release = folder.path().join("release");
         std::fs::create_dir_all(release.join("TOSEC-ISO")).unwrap();
         assert_eq!(recognise(&release, &storage), Ok(Added::TosecPack));
-        assert_eq!(recognise(folder.path(), &storage), Ok(Added::Folder));
+        assert_eq!(recognise(folder.path(), &storage), Ok(Added::Lists));
         assert!(recognise(&folder.path().join("gone.dat"), &storage).is_err());
     }
 }

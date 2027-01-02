@@ -104,11 +104,10 @@ use archivefs_core::dat::updates::{
 use archivefs_core::identity_source::no_intro::{
     NoIntroPackActivationReport, NoIntroPackClassification, NoIntroPackComparison,
     NoIntroPackDelta, NoIntroPackImportReport, NoIntroPackImportStatus, NoIntroPackInspection,
-    activate_staged_no_intro_pack_at, compare_no_intro_sources, compare_staged_no_intro_pack_at,
-    load_current_no_intro_pack, load_current_no_intro_pack_summary,
-    load_no_intro_snapshots_in_use_at, load_staged_no_intro_pack_at,
-    load_staged_no_intro_pack_summary_at, report_no_intro_lifecycle, rollback_no_intro_pack_at,
-    stage_no_intro_pack,
+    activate_staged_no_intro_pack_at, compare_staged_no_intro_entries_at,
+    compare_staged_no_intro_pack_at, load_current_no_intro_pack_summary,
+    load_no_intro_snapshots_in_use_at, load_staged_no_intro_pack_summary_at,
+    report_no_intro_lifecycle, rollback_no_intro_pack_at, stage_no_intro_pack,
 };
 use archivefs_core::safe_read::TrustedRoots;
 use archivefs_core::source_availability::Bounded;
@@ -139,13 +138,14 @@ mod custom;
 mod family_status_panel;
 mod file_looks;
 pub(crate) mod front;
+mod import_lists;
 pub(crate) mod in_place;
 mod kept;
 mod libretro_card;
 pub(crate) mod long_list;
 mod native_verification;
 mod no_intro_check;
-mod pack_autodetect;
+pub(crate) mod pack_autodetect;
 mod pack_check;
 mod platform_corrections_panel;
 mod put_back;
@@ -1009,6 +1009,8 @@ pub(crate) struct DatSourcesPageView {
         Option<std::sync::Arc<std::collections::BTreeMap<String, crate::gui_v2::Tally>>>,
     pub(crate) coverage_unreadable: bool,
     pub(crate) pack_notice: Option<String>,
+    /// What each folder or ZIP of lists brought.
+    pub(crate) lists_import: Vec<std::sync::Arc<import_lists::ListsImport>>,
     pub(crate) unfinished_imports:
         Vec<archivefs_core::dat::tosec_release_pack::attempts::ImportAttempt>,
     /// A replace-in-place update can be undone in one step.
@@ -1355,6 +1357,55 @@ fn results_stale_for(database_path: &std::path::Path, source_ids: &[String]) -> 
             .map_err(|error| error.to_string())?;
     }
     Ok(())
+}
+
+/// The results of lists just saved, in one step of a worker: what still holds
+/// is carried over to them, and only the rest is marked for another check.
+fn carry_over_then_mark(
+    database_path: &std::path::Path,
+    lists: &DatSourceRegistry,
+    managed_config: &std::path::Path,
+    managed_root: &std::path::Path,
+    source_ids: &[String],
+    taken_back: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    use archivefs_core::dat::reaudit;
+    let managed = load_managed_dat_sources_from(managed_config).map_err(|e| e.to_string())?;
+    let configured = archivefs_core::dat::configured_catalogues::configured_catalogues(
+        archivefs_core::dat::catalogue_selection::CatalogueInventoryInputs {
+            local_registry: lists,
+            managed_sources: &managed,
+            managed_root,
+            limits: DatLimits::default(),
+        },
+    );
+    let systems = reaudit::systems_of_lists(lists);
+    let (there, gone): (Vec<String>, Vec<String>) = source_ids
+        .iter()
+        .cloned()
+        .partition(|id| lists.get(id).is_some());
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match reaudit::carry_over_then_mark(
+            database_path,
+            &configured,
+            &systems,
+            &there,
+            &gone,
+            taken_back,
+        ) {
+            Ok(report) => {
+                log::info!("saved results with the lists just saved: {}", report.line());
+                return Ok(());
+            }
+            Err(error) if tries < 3 => {
+                log::info!("saved results were not carried over yet ({error}); asking again");
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn source_requires_dat_identity_stale_mark(
@@ -3903,6 +3954,8 @@ pub(crate) struct DatSourcesPageState {
     /// The view above is being read again.
     tosec_managed_reading: Option<Receiver<TosecManagedLifecycleView>>,
     no_intro_selected_pack: Option<PathBuf>,
+    /// The file or folder the prepared pack was read from in this session.
+    no_intro_staged_from: Option<PathBuf>,
     /// The pack being read is used straight away when that is certain.
     no_intro_one_press: bool,
     no_intro_question: Option<String>,
@@ -3965,6 +4018,14 @@ pub(crate) struct DatSourcesPageState {
         Option<std::sync::Arc<std::collections::BTreeMap<String, crate::gui_v2::Tally>>>,
     /// Results of catalogues taken back, being marked for another check.
     marking_stale: Vec<MarkingStale>,
+    /// The results of these are being carried over to the lists just saved;
+    /// `carry_next` were saved meanwhile.
+    carrying: Option<MarkingStale>,
+    carry_next: std::collections::BTreeSet<String>,
+    /// The list being saved is an earlier one put back.
+    taking_back: bool,
+    /// To be marked when that is done: carrying over takes marks off.
+    mark_next: std::collections::BTreeSet<String>,
     /// Whether EmuWiz was told not to set a system by itself, for each
     /// catalogue the person chose one for. Undo puts it back.
     declined_before_choice: BTreeMap<String, bool>,
@@ -4344,6 +4405,7 @@ impl DatSourcesPageState {
             tosec_managed_view: TosecManagedLifecycleView::empty(),
             tosec_managed_reading: None,
             no_intro_selected_pack: None,
+            no_intro_staged_from: None,
             no_intro_one_press: false,
             no_intro_question: None,
             no_intro_replaced: false,
@@ -4373,6 +4435,10 @@ impl DatSourcesPageState {
             suggested,
             system_tallies: None,
             marking_stale: Vec::new(),
+            carrying: None,
+            carry_next: Default::default(),
+            taking_back: false,
+            mark_next: Default::default(),
             save_results: BTreeMap::new(),
             validated_awaiting_audit: Default::default(),
             action_error: None,
@@ -4463,9 +4529,13 @@ impl DatSourcesPageState {
     pub(crate) fn with_database_path(mut self, database_path: Option<PathBuf>) -> Self {
         self.database_path = database_path.filter(|path| path.is_file());
         // What EmuWiz was closed over the last time.
-        let left = self.suggested.still_to_mark();
+        let to_mark = self.suggested.still_to_mark();
+        let left = self.suggested.still_to_carry();
         if !left.is_empty() {
-            self.mark_results_stale_in_background(left);
+            self.carry_results_over_in_background(left);
+        }
+        if !to_mark.is_empty() {
+            self.mark_results_stale_in_background(to_mark);
         }
         self
     }
@@ -4631,6 +4701,15 @@ impl DatSourcesPageState {
         }
     }
 
+    /// Results are being carried over to lists just saved, or marked: until
+    /// then a check would read games again whose results still hold.
+    pub(crate) fn results_are_moving(&self) -> bool {
+        self.carrying.is_some()
+            || !self.carry_next.is_empty()
+            || !self.mark_next.is_empty()
+            || !self.marking_stale.is_empty()
+    }
+
     pub(crate) fn is_busy(&self) -> bool {
         self.job.is_some()
             || self.native_verification_busy
@@ -4671,7 +4750,7 @@ impl DatSourcesPageState {
         }
         if let Some(job) = &self.tosec_job {
             return Some(DatBackgroundActivity {
-                title: "Preparing TOSEC catalogues",
+                title: "Preparing catalogues",
                 detail: job.detail.clone(),
                 cancel: job.cancel.clone(),
             });
@@ -4702,6 +4781,14 @@ impl DatSourcesPageState {
                     "Checking verification data"
                 },
                 detail: job.source_id.to_string(),
+                cancel: None,
+            });
+        }
+        if self.results_are_moving() {
+            return Some(DatBackgroundActivity {
+                title: "Keeping your verified games",
+                detail: "Carrying saved results over to the new catalogues. No game is read."
+                    .into(),
                 cancel: None,
             });
         }
@@ -5152,6 +5239,10 @@ impl DatSourcesPageState {
         changed |= self.poll_marking_stale();
         changed |= self.poll_status_counts();
         changed |= self.poll_no_intro_check();
+        if self.no_intro_one_press && self.no_intro_check.is_none() && self.tosec_job.is_none() {
+            self.no_intro_pack_read();
+            changed = true;
+        }
         changed |= self.poll_health_checks();
         changed |= self.poll_update_all();
         changed |= self.poll_mame_replacement_job();
@@ -5160,6 +5251,8 @@ impl DatSourcesPageState {
         self.start_pack_detect_once();
         changed |= self.poll_pack_detect();
         changed |= self.poll_pack_reconcile();
+        self.take_in_a_folder();
+        changed |= self.poll_import_use();
         if !self.pack_detect_pending.is_empty() && !self.is_busy() {
             let pending = std::mem::take(&mut self.pack_detect_pending);
             changed |= self.act_on_detected_packs(pending);
@@ -5577,11 +5670,16 @@ impl DatSourcesPageState {
                 self.no_intro_import_status = None;
             }
             DatSourcesPageAction::AddCatalogues { path } => self.add_catalogues(path),
-            DatSourcesPageAction::UseChosenNoIntroPack => self.use_chosen_no_intro_pack(),
+            DatSourcesPageAction::UseChosenNoIntroPack => {
+                if let Some(path) = self.no_intro_selected_pack.take() {
+                    self.import_lists(path, false);
+                }
+            }
             DatSourcesPageAction::KeepNoIntroPack => {
                 self.no_intro_question = None;
                 self.no_intro_staged = None;
                 self.no_intro_staged_comparison = None;
+                self.settle_pack_folder(true);
             }
             DatSourcesPageAction::ActivateNoIntroPack => self.activate_no_intro_pack(),
             DatSourcesPageAction::RollbackNoIntroPack => self.rollback_no_intro_pack(),
@@ -6513,25 +6611,21 @@ impl DatSourcesPageState {
             self.no_intro_action_error = Some("Choose a No-Intro ZIP first.".to_string());
             return;
         };
-        self.start_tosec_worker(
-            "Preparing the No-Intro pack. The window stays usable.",
-            move || {
-                let staged = stage_no_intro_pack(&path).map_err(|error| error.to_string());
-                let result = staged.map(|report| {
-                    let root = archivefs_core::app_dirs::data_path("no_intro_pack").ok();
-                    let comparison = root
-                        .as_deref()
-                        .and_then(|root| compare_staged_no_intro_pack_at(root).ok().flatten());
-                    let delta = root.as_deref().and_then(|root| {
-                        let active = load_current_no_intro_pack().ok().flatten()?;
-                        let candidate = load_staged_no_intro_pack_at(root).ok().flatten()?;
-                        Some(compare_no_intro_sources(&active, &candidate))
-                    });
-                    (report, comparison, delta)
-                });
-                tosec_job::TosecJobResult::NoIntroStaged(Box::new(result))
-            },
-        );
+        self.no_intro_staged_from = Some(path.clone());
+        self.start_tosec_worker(&no_intro_pack_work("Preparing", Some(&path)), move || {
+            let staged = stage_no_intro_pack(&path).map_err(|error| error.to_string());
+            let result = staged.map(|report| {
+                let root = archivefs_core::app_dirs::data_path("no_intro_pack").ok();
+                let comparison = root
+                    .as_deref()
+                    .and_then(|root| compare_staged_no_intro_pack_at(root).ok().flatten());
+                let delta = root
+                    .as_deref()
+                    .and_then(|root| compare_staged_no_intro_entries_at(root).ok().flatten());
+                (report, comparison, delta)
+            });
+            tosec_job::TosecJobResult::NoIntroStaged(Box::new(result))
+        });
     }
 
     fn finish_no_intro_stage(
@@ -6552,7 +6646,10 @@ impl DatSourcesPageState {
                 self.no_intro_staged_comparison = comparison;
                 self.no_intro_delta = delta;
             }
-            Err(error) => self.no_intro_action_error = Some(error),
+            Err(error) => {
+                self.no_intro_staged_from = None;
+                self.no_intro_action_error = Some(error);
+            }
         }
     }
 
@@ -6568,7 +6665,7 @@ impl DatSourcesPageState {
         };
         let database_path = self.database_path.clone();
         self.start_tosec_worker(
-            "Activating the No-Intro pack. The window stays usable.",
+            &no_intro_pack_work("Activating", self.no_intro_staged_from.as_deref()),
             move || {
                 tosec_job::TosecJobResult::NoIntroActivated(Box::new(
                     activate_staged_no_intro_pack_at(&root)
@@ -6588,6 +6685,9 @@ impl DatSourcesPageState {
     ) {
         match result {
             Ok((report, owned)) => {
+                self.report_no_intro_lists(&add_any::PackVerdict::Use);
+                // Saved together with the lists.
+                self.settle_pack_folder(false);
                 self.no_intro_import_status = Some(report.import.status);
                 self.no_intro_replaced = self.no_intro_installed.is_some();
                 self.no_intro_staged = None;
@@ -6620,7 +6720,11 @@ impl DatSourcesPageState {
                         );
                     let entry = DatSourceEntry {
                         display_name: name.clone(),
-                        origin: Some("browser-assisted No-Intro pack import".to_string()),
+                        origin: Some(archivefs_core::dat::older_entries::pack_origin(
+                            source.artifact_name.starts_with(
+                                archivefs_core::identity_source::no_intro::OLDER_ENTRIES,
+                            ),
+                        )),
                         ..DatSourceEntry::new(
                             self.draft.suggest_id(&source.artifact_path),
                             name,
@@ -6676,7 +6780,7 @@ impl DatSourcesPageState {
             .entries()
             .iter()
             .filter(|entry| {
-                entry.origin.as_deref() == Some("browser-assisted No-Intro pack import")
+                archivefs_core::dat::older_entries::is_from_pack(entry.origin.as_deref())
             })
             .cloned()
             .collect();
@@ -6695,8 +6799,14 @@ impl DatSourcesPageState {
                 return;
             }
         };
-        let result = rollback_no_intro_pack_at(&root).map_err(|error| error.to_string());
-        self.finish_no_intro_rollback(result);
+        self.start_tosec_worker(
+            "Putting the earlier No-Intro pack back. The window stays usable.",
+            move || {
+                tosec_job::TosecJobResult::NoIntroRolledBack(Box::new(
+                    rollback_no_intro_pack_at(&root).map_err(|error| error.to_string()),
+                ))
+            },
+        );
     }
 
     fn finish_no_intro_rollback(&mut self, result: Result<NoIntroPackActivationReport, String>) {
@@ -6727,7 +6837,11 @@ impl DatSourcesPageState {
                         );
                     let entry = DatSourceEntry {
                         display_name: name.clone(),
-                        origin: Some("browser-assisted No-Intro pack import".to_string()),
+                        origin: Some(archivefs_core::dat::older_entries::pack_origin(
+                            source.artifact_name.starts_with(
+                                archivefs_core::identity_source::no_intro::OLDER_ENTRIES,
+                            ),
+                        )),
                         ..DatSourceEntry::new(
                             self.draft.suggest_id(&source.artifact_path),
                             name,
@@ -6746,7 +6860,9 @@ impl DatSourcesPageState {
                         break;
                     }
                 }
+                self.taking_back = true;
                 self.save();
+                self.taking_back = false;
             }
             Err(error) => self.no_intro_action_error = Some(error),
         }
@@ -8069,6 +8185,36 @@ impl DatSourcesPageState {
                 should_stale.then_some(after.id.clone())
             })
             .collect::<Vec<_>>();
+        // The same list for another system: what was found with it for the
+        // former one does not count, although its content is the same.
+        let other_system: Vec<String> = stale_sources
+            .iter()
+            .filter(|id| {
+                let (before, after) = (self.saved.get(id), next.get(id));
+                before.zip(after).is_some_and(|(before, after)| {
+                    before.display_name == after.display_name
+                        && before.platform.is_some()
+                        && after.platform.is_some()
+                        && before.platform != after.platform
+                })
+            })
+            .cloned()
+            .collect();
+        // Lists an import replaced and gave no place of their own. One the
+        // person took off is recorded as that; its results end with it.
+        let by_person = |id: &String| {
+            next.removals()
+                .iter()
+                .any(|removal| next.removal_took(&removal.batch, id))
+        };
+        let let_go: Vec<String> = self
+            .saved
+            .entries()
+            .iter()
+            .filter(|entry| entry.enabled && next.get(&entry.id).is_none())
+            .map(|entry| entry.id.clone())
+            .filter(|id| !by_person(id))
+            .collect();
         let signalled = self.identity_enrichment_generation;
         match self.save_checked(&next) {
             Ok(()) => {
@@ -8080,7 +8226,20 @@ impl DatSourcesPageState {
                     // The same list with new contents.
                     self.signal_identification_since(signalled);
                 }
-                self.mark_results_stale(&stale_sources);
+                let replaced: Vec<String> = stale_sources.into_iter().chain(let_go).collect();
+                // Only a list that was in use can leave results that stand:
+                // not one switched off, nor one removed whose id is another's.
+                let ended = (replaced.iter())
+                    .filter(|id| {
+                        self.taking_back || !before.get(id).is_some_and(|list| list.enabled)
+                    })
+                    .cloned()
+                    .collect();
+                self.suggested.takes_back(ended);
+                self.mark_results_stale(&replaced);
+                if !other_system.is_empty() {
+                    self.mark_results_stale_in_background(other_system);
+                }
                 true
             }
             Err(error) => {
@@ -8088,6 +8247,13 @@ impl DatSourcesPageState {
                 false
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn draft_for_tests(&mut self, id: &str, path: &Path, platform: &str) {
+        let entry = self.draft.get_mut(id).unwrap();
+        entry.path = path.to_path_buf();
+        entry.set_platform_by_person(Some(platform.to_string()));
     }
 
     /// Lets every game whose saved result came from one of these catalogues be
@@ -8099,8 +8265,62 @@ impl DatSourcesPageState {
         if source_ids.is_empty() {
             return;
         }
-        let result = results_stale_for(&database_path, source_ids);
-        self.results_marked(result);
+        // A test sees the library as it is once the worker is through.
+        if cfg!(test) {
+            let result = carry_over_then_mark(
+                &database_path,
+                &self.saved,
+                &self.managed_config_path,
+                &self.managed_root,
+                source_ids,
+                &self.suggested.taken_back(),
+            );
+            return self.results_marked(result);
+        }
+        self.carry_results_over_in_background(source_ids.to_vec());
+    }
+
+    /// Carries the saved results over to the lists just saved, then marks the
+    /// rest, on a worker. If EmuWiz ends meanwhile, the next start finishes it.
+    fn carry_results_over_in_background(&mut self, source_ids: Vec<String>) {
+        let Some(database_path) = self.database_path.clone() else {
+            return;
+        };
+        self.suggested.carrying(&self.config_path, &source_ids);
+        // One at a time, each with the lists as they are then: an earlier one
+        // that ended last would carry results over to lists already replaced.
+        if self.carrying.is_some() {
+            self.carry_next.extend(source_ids);
+            return;
+        }
+        let lists = self.saved.clone();
+        let (managed, root) = (self.managed_config_path.clone(), self.managed_root.clone());
+        let ids = source_ids.clone();
+        let taken_back = self.suggested.taken_back();
+        self.carrying = self.work_on_results(source_ids, move || {
+            carry_over_then_mark(&database_path, &lists, &managed, &root, &ids, &taken_back)
+        });
+    }
+
+    fn work_on_results(
+        &mut self,
+        source_ids: Vec<String>,
+        work: impl FnOnce() -> Result<(), String> + Send + 'static,
+    ) -> Option<MarkingStale> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("catalogue-results".to_string())
+            .spawn(move || {
+                let _ = sender.send(work());
+            });
+        match spawned {
+            Ok(_) => Some((source_ids, receiver)),
+            // Left for the next start.
+            Err(error) => {
+                self.results_marked(Err(error.to_string()));
+                None
+            }
+        }
     }
 
     /// The same on a worker: the library may be busy with a check, and the
@@ -8111,24 +8331,20 @@ impl DatSourcesPageState {
         };
         // If EmuWiz is closed meanwhile, the next start finishes it.
         self.suggested.marking(&self.config_path, &source_ids);
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let ids = source_ids.clone();
-        let spawned = std::thread::Builder::new()
-            .name("catalogue-results-stale".to_string())
-            .spawn(move || {
-                let _ = sender.send(results_stale_for(&database_path, &ids));
-            });
-        match spawned {
-            Ok(_) => self.marking_stale.push((source_ids, receiver)),
-            // Left for the next start.
-            Err(error) => self.results_marked(Err(error.to_string())),
+        if self.carrying.is_some() {
+            self.mark_next.extend(source_ids);
+            return;
         }
+        let ids = source_ids.clone();
+        let work =
+            self.work_on_results(source_ids, move || results_stale_for(&database_path, &ids));
+        self.marking_stale.extend(work);
     }
 
     fn poll_marking_stale(&mut self) -> bool {
         use std::sync::mpsc::TryRecvError;
         let mut answers = Vec::new();
-        self.marking_stale.retain_mut(|(ids, receiver)| {
+        let mut still_runs = |(ids, receiver): &mut MarkingStale| {
             let answer = match receiver.try_recv() {
                 Err(TryRecvError::Empty) => return true,
                 Ok(answer) => answer,
@@ -8136,18 +8352,36 @@ impl DatSourcesPageState {
             };
             answers.push((std::mem::take(ids), answer));
             false
-        });
+        };
+        self.marking_stale.retain_mut(&mut still_runs);
+        if self.carrying.as_mut().is_some_and(|work| !still_runs(work)) {
+            self.carrying = None;
+        }
         let changed = !answers.is_empty();
         for (ids, answer) in answers {
             if answer.is_ok() {
                 let running = &self.marking_stale;
+                let (carrying, next) = (&self.carrying, &self.carry_next);
+                let mark_next = &self.mark_next;
                 let done = |id: &String| {
-                    ids.contains(id) && !running.iter().any(|(more, _)| more.contains(id))
+                    ids.contains(id)
+                        && !next.contains(id)
+                        && !mark_next.contains(id)
+                        && !carrying.iter().any(|(more, _)| more.contains(id))
+                        && !running.iter().any(|(more, _)| more.contains(id))
                 };
                 self.suggested.marked(&self.config_path, done);
             }
             self.results_marked(answer);
             self.identity_enrichment_generation += 1;
+        }
+        if self.carrying.is_none() && !self.carry_next.is_empty() {
+            let next = std::mem::take(&mut self.carry_next);
+            self.carry_results_over_in_background(next.into_iter().collect());
+        }
+        if self.carrying.is_none() && !self.mark_next.is_empty() {
+            let next = std::mem::take(&mut self.mark_next);
+            self.mark_results_stale_in_background(next.into_iter().collect());
         }
         changed
     }
@@ -8222,6 +8456,11 @@ impl DatSourcesPageState {
             if !stale_sources.is_empty() {
                 self.signal_identification_since(signalled);
             }
+            let off = (stale_sources.iter())
+                .filter(|id| !self.saved.get(id).is_some_and(|list| list.enabled))
+                .cloned()
+                .collect();
+            self.suggested.takes_back(off);
             self.mark_results_stale(&stale_sources);
         }
     }
@@ -9116,6 +9355,7 @@ impl DatSourcesPageState {
             system_tallies: self.system_tallies.clone(),
             coverage_unreadable: self.update_all.coverage_unreadable,
             pack_notice: self.update_all.pack_notice.clone(),
+            lists_import: self.update_all.lists_import.clone(),
             unfinished_imports: self.unfinished_imports(),
             pack_undo_available: self.update_all.pack_undo_available,
             recommended_preview: self.update_all.confirm_recommended,
@@ -12276,6 +12516,16 @@ fn no_intro_classification_label(classification: NoIntroPackClassification) -> &
         NoIntroPackClassification::Mixed => "Mixed No-Intro pack",
         NoIntroPackClassification::Unknown => "No-Intro pack with unknown variant",
     }
+}
+
+/// What is being done, with the pack's file or folder name: two may follow
+/// each other.
+fn no_intro_pack_work(doing: &str, source: Option<&Path>) -> String {
+    let name = source
+        .and_then(Path::file_name)
+        .map(|name| format!(" \"{}\"", name.to_string_lossy()))
+        .unwrap_or_default();
+    format!("{doing} the No-Intro pack{name}. The window stays usable.")
 }
 
 fn inspection_from_import_report(

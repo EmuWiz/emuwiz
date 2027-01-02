@@ -572,6 +572,7 @@ fn cancelled_catalogue_load_is_reported_incomplete() {
             sha256: None,
             revision: None,
             needs_system: false,
+            older_part: false,
             naming: Default::default(),
         },
     );

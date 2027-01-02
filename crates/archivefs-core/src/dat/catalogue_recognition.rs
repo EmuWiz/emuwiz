@@ -156,6 +156,18 @@ const NOT_GAMES: &[(&str, &str)] = &[
     ("CD-ROM", "general discs"),
     ("DVD-ROM", "general discs"),
     ("MP3 CD", "audio discs"),
+    ("Audio CD", "audio discs"),
+    ("Enhanced CD", "audio discs"),
+    ("MP3 Audio Disc", "audio discs"),
+    ("BD-Video", "video discs"),
+    ("DVD-Video", "video discs"),
+    ("HD DVD-Video", "video discs"),
+    ("Video CD", "video discs"),
+    ("Photo CD", "picture discs"),
+    (
+        "Datel - PlayStation Cheat Device Updates",
+        "cheat device updates",
+    ),
 ];
 
 /// Catalogues for many systems, by exact name.
@@ -180,6 +192,17 @@ const REVIEWED_SYSTEM_NAMES: &[(&str, &[&str])] = &[
     ("NEC - PC-88 series", &["NEC PC-8801"]),
     ("IBM - PC and Compatibles", &["PC", "DOS"]),
     ("IBM - PC Compatible", &["PC", "DOS"]),
+    ("IBM - PC compatible", &["PC", "DOS"]),
+    (
+        "Acorn - Archimedes & Risc PC",
+        &["Acorn Archimedes", "Acorn Risc PC"],
+    ),
+    ("Atari - ST series", &["AtariST"]),
+    ("Fujitsu - FM Towns series", &["FM Towns"]),
+    ("NEC - PC-98 series", &["PC-98"]),
+    ("NEC - PC Engine CD & TurboGrafx CD", &["PC Engine CD"]),
+    ("NEC - PC-FX & PC-FXGA", &["PC-FX"]),
+    ("Sega - Mega CD & Sega CD", &["Sega CD"]),
 ];
 
 /// Add-on systems the platform registry deliberately folds into a parent
@@ -323,6 +346,13 @@ pub fn recognise_catalogue(
         .any(|exact| starts_with_name(name, exact))
     {
         return CatalogueRecognition::SeveralSystems;
+    }
+    // Redump's "Arcade - Sega - Naomi" and the like: the discs of one arcade
+    // board each. MAME's list is the one that names Arcade's games.
+    if name.starts_with("Arcade - ") {
+        return CatalogueRecognition::NotRecognised {
+            name: name.to_string(),
+        };
     }
     if let Some(tosec) = recognise_tosec(name) {
         return tosec;

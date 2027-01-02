@@ -13,6 +13,9 @@ use super::{DatSourceEntry, DatSourceRegistry};
 /// has to go, [`DatSourceRegistry::removal_that_must_go`] names it.
 pub const REMOVALS_KEPT: usize = 50;
 
+/// How the name of a removal begins that only gave entries a newer file.
+const REPLACED: &str = "replaced-";
+
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct RemovedSource {
     batch: String,
@@ -56,6 +59,13 @@ pub struct Removal {
     pub in_list_again: Vec<String>,
 }
 
+impl Removal {
+    /// The entries stayed in the list, with a newer file each.
+    pub fn is_replacement(&self) -> bool {
+        self.batch.starts_with(REPLACED)
+    }
+}
+
 impl DatSourceRegistry {
     /// Takes these entries off the list and keeps them as one removal. The
     /// ones that are not in the list are passed over; returns how many went.
@@ -82,6 +92,61 @@ impl DatSourceRegistry {
             }
         }
         self.removed.len() - before
+    }
+
+    /// Gives these entries another file each, a newer revision of the same
+    /// list, and keeps them as they were as one removal. The system, the place
+    /// and whether it is on stay; the new file has not been checked yet.
+    pub fn replace_recorded(
+        &mut self,
+        files: &[(String, PathBuf, &str)],
+        batch: &str,
+        unix_seconds: u64,
+        from: &Path,
+    ) -> usize {
+        if !files.iter().any(|(id, ..)| self.get(id).is_some()) {
+            return 0;
+        }
+        self.make_room();
+        let batch = format!("{REPLACED}{batch}");
+        let before = self.removed.len();
+        for (id, path, origin) in files {
+            let Some(entry) = self.get_mut(id) else {
+                continue;
+            };
+            let was = entry.clone();
+            entry.path = path.clone();
+            entry.origin = Some(origin.to_string());
+            entry.health = Default::default();
+            self.removed.push(RemovedSource {
+                batch: batch.clone(),
+                unix_seconds,
+                folder: from.to_path_buf(),
+                entry: was,
+            });
+        }
+        self.removed.len() - before
+    }
+
+    /// Takes entries off together with a replacement ([`Self::replace_recorded`])
+    /// of the same `batch`; its undo brings them back.
+    pub(crate) fn take_with_replacement(
+        &mut self,
+        ids: &[String],
+        batch: &str,
+        unix_seconds: u64,
+        from: &Path,
+    ) {
+        for id in ids {
+            if let Some(entry) = self.remove(id) {
+                self.removed.push(RemovedSource {
+                    batch: format!("{REPLACED}{batch}"),
+                    unix_seconds,
+                    folder: from.to_path_buf(),
+                    entry,
+                });
+            }
+        }
     }
 
     /// The oldest removal, when the next one takes its place although it can
@@ -173,6 +238,22 @@ impl DatSourceRegistry {
         let mut back = 0;
         for one in std::mem::take(&mut self.removed) {
             let mut entry = one.entry.clone();
+            if one.batch == batch
+                && batch.starts_with(REPLACED)
+                && !self.entries.iter().any(|now| now.path == entry.path)
+                && let Some(now) = self.get_mut(&entry.id)
+            {
+                let id = entry.id.clone();
+                *now = entry;
+                back += 1;
+                // The earlier revision is whole again: what was kept of it
+                // beside the newer one goes.
+                let import = batch.strip_prefix(REPLACED).unwrap_or(batch);
+                let origin = crate::dat::catalogue_import::older_origin(&id, import);
+                self.entries
+                    .retain(|entry| entry.origin.as_deref() != Some(origin.as_str()));
+                continue;
+            }
             if self.get(&entry.id).is_some() {
                 entry.id = self.suggest_id(&entry.path);
             }

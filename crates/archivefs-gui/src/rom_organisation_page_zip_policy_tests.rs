@@ -191,6 +191,7 @@ fn library() -> Library {
             sha256: Some(sha256(body.as_bytes())),
             revision: Some("20260101".into()),
             needs_system: false,
+            older_part: false,
             naming: Default::default(),
         },
     )]);
@@ -625,6 +626,7 @@ fn b6_rehearsal_on_copied_gbc_files() {
             sha256: Some(sha256(&body)),
             revision: None,
             needs_system: false,
+            older_part: false,
             naming: Default::default(),
         },
     )]);

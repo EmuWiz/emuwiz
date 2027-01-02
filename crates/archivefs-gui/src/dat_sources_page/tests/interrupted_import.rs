@@ -539,3 +539,64 @@ fn a_download_dev_10_4_began_with_is_shown_as_not_imported_yet() {
     let temp = profile();
     run(&temp.root, "begun by dev.10.4").unwrap();
 }
+
+/// Found in the window: whoever stayed on Home had nothing taken in, because
+/// the page that does it is only made when one opens it. What waits for it is
+/// told from the files alone.
+#[test]
+fn what_waits_to_be_taken_in_is_known_without_the_page() {
+    use crate::dat_sources_page::pack_autodetect::has_something_to_take_in;
+    use archivefs_core::dat::pack_detect::detect_packs;
+    use archivefs_core::dat::sources::save_dat_sources_config_to;
+    let dir = tempfile::tempdir().unwrap();
+    let (state, list) = (dir.path().join("auto.json"), dir.path().join("list.toml"));
+    let (downloads, folder) = (dir.path().join("Downloads"), dir.path().join("lists"));
+    std::fs::create_dir(&downloads).unwrap();
+    std::fs::create_dir(&folder).unwrap();
+    let switch = |on: bool| AutoState::update(&state, |state| state.enabled = on).unwrap();
+    let waits = || has_something_to_take_in(&state, &list, Some(&downloads));
+    let register = |enabled: bool| {
+        let mut entry = DatSourceEntry::new(
+            "lists".into(),
+            "My lists".into(),
+            folder.clone(),
+            DatSourceKind::Folder,
+        );
+        entry.enabled = enabled;
+        let mut registry = DatSourceRegistry::new();
+        registry.add(entry).unwrap();
+        save_dat_sources_config_to(&list, &registry.to_config()).unwrap();
+    };
+    switch(true);
+    assert!(!waits(), "nothing is there");
+    register(true);
+    assert!(waits(), "a folder registered as one entry");
+    switch(false);
+    assert!(!waits(), "nothing starts by itself when that is off");
+    // Except what was begun: results still on their way to saved lists.
+    let note = list.with_file_name("suggested_systems.json");
+    std::fs::write(&note, r#"{"still_to_carry":["lists"]}"#).unwrap();
+    assert!(waits());
+    std::fs::remove_file(&note).unwrap();
+    switch(true);
+    // Taken in, its entry is off.
+    register(false);
+    assert!(!waits());
+
+    let mut zip =
+        zip::ZipWriter::new(std::fs::File::create(downloads.join("No-Intro Pack.zip")).unwrap());
+    // As large as a real one: a small ZIP is never taken for a pack.
+    let stored =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for number in 0..60 {
+        let list = format!("No-Intro/List {number} (20270101-000000).dat");
+        zip.start_file(list, stored).unwrap();
+        std::io::Write::write_all(&mut zip, &[b' '; 20 * 1024]).unwrap();
+    }
+    zip.finish().unwrap();
+    let found = detect_packs(&downloads);
+    assert_eq!(found.len(), 1);
+    assert!(waits(), "a pack nobody acted on");
+    AutoState::update(&state, |state| state.packs_seen.push(found[0].seen_key())).unwrap();
+    assert!(!waits());
+}

@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 use archivefs_core::dat::bulk_verify::GameVerdict;
-use archivefs_core::dat::rom_organisation::name_sources::{NO_VERIFIED_NAME, RuleRow};
+use archivefs_core::dat::rom_organisation::name_sources::{RuleRow, waits_for_a_check};
 use eframe::egui;
 
 use super::RuleState;
@@ -571,7 +571,7 @@ pub(super) fn unchecked_paths_whenever(
                     .preview
                     .as_ref()
                     .err()
-                    .is_some_and(|why| why == NO_VERIFIED_NAME)
+                    .is_some_and(|why| waits_for_a_check(why))
         })
         .map(|row| row.source.clone())
         .collect()
@@ -1013,6 +1013,7 @@ fn state_has_needs_catalogue(state: &RuleState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use archivefs_core::dat::rom_organisation::name_sources::NO_VERIFIED_NAME;
 
     #[test]
     fn the_summary_is_plain_words() {

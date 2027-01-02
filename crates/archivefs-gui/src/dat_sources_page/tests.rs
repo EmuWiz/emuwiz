@@ -2113,6 +2113,18 @@ fn a_removed_list_put_back_keeps_its_results_only_with_the_same_file() {
     }
 }
 
+#[test]
+fn work_on_a_pack_names_its_file() {
+    assert_eq!(
+        no_intro_pack_work("Preparing", Some(Path::new("/home/user/No-Intro.zip"))),
+        "Preparing the No-Intro pack \"No-Intro.zip\". The window stays usable."
+    );
+    assert_eq!(
+        no_intro_pack_work("Activating", None),
+        "Activating the No-Intro pack. The window stays usable."
+    );
+}
+
 /// Pack ids come from positions in the pack, so putting one list back after
 /// the pack was swapped could mix two packs.
 #[test]
@@ -2138,7 +2150,7 @@ fn a_no_intro_pack_import_or_rollback_offers_no_list_by_list_way_back() {
                             .replace("Test No-Intro Collection", system)
                             .replace("</header>", "<author>No-Intro</author></header>"),
                     );
-                    import_no_intro_dat(&path).unwrap()
+                    import_no_intro_dat(&path).unwrap().into()
                 })
                 .collect(),
             rejected: Vec::new(),
@@ -12092,4 +12104,248 @@ fn a_mame_cartridge_list_is_valid_and_has_no_disc_order() {
     assert_eq!(row.health_state, DatHealthState::Valid);
     assert_eq!(row.diagnostic_types(DiagnosticSeverity::Warning), 0);
     assert_eq!(row.audit_readiness, None);
+}
+
+fn import_with_its_use(page: &mut DatSourcesPageState) -> Arc<super::import_lists::ListsImport> {
+    let deadline = Instant::now() + JOB_TIMEOUT;
+    loop {
+        page.poll();
+        let import = page.view().lists_import.pop().expect("a report");
+        if import.used.is_some() {
+            return import;
+        }
+        assert!(Instant::now() < deadline, "its use was not counted");
+        std::thread::yield_now();
+    }
+}
+
+/// A folder of lists in one press: each its own entry, checked and saved, and
+/// the page says what became of every one.
+#[test]
+fn a_folder_of_lists_is_added_in_one_press_and_accounted_for() {
+    let fixture = Fixture::new();
+    let folder = fixture.dir("lists");
+    let list = |name: &str| {
+        format!(
+            "<?xml version=\"1.0\"?><datafile><header><name>{name}</name>\
+             <version>2026-12-01 01-02-03</version><author>redump.info</author></header>\
+             <game name=\"One\"><rom name=\"one.bin\" size=\"4\" crc=\"0c7e7fd8\" sha1=\"0102030405060708090a0b0c0d0e0f1011121314\"/></game></datafile>"
+        )
+    };
+    std::fs::write(folder.join("a.dat"), list("Sony - PlayStation")).unwrap();
+    std::fs::write(folder.join("b.dat"), list("Sega - Dreamcast")).unwrap();
+    std::fs::write(folder.join("c.dat"), "broken").unwrap();
+    let mut page = fixture.page();
+    page.add_catalogues(folder);
+    run_to_completion(&mut page);
+    let import = import_with_its_use(&mut page);
+    assert_eq!(
+        super::import_lists::sentence(&import),
+        "Catalogues in lists: 2 new, 1 invalid. 2 are used to identify your games now, 0 are not."
+    );
+    assert!(!page.is_dirty(), "{:?}", page.save_state);
+    let (saved, _) =
+        archivefs_core::dat::sources::load_dat_sources_config_with_revision(&fixture.config_path)
+            .unwrap();
+    let (saved, _) = DatSourceRegistry::from_config(&saved);
+    assert_eq!(saved.entries().len(), 2);
+    for entry in saved.entries() {
+        assert!(entry.health.current_header().is_some(), "{}", entry.id);
+    }
+}
+
+/// The state an earlier build leaves: thousands of lists, and a folder of
+/// lists as one entry that was never checked. Its lists are taken in by
+/// themselves, once, and nothing that was there changes.
+#[test]
+fn a_folder_added_as_one_entry_is_taken_in_once_by_itself() {
+    let fixture = Fixture::new();
+    let folder = fixture.dir("redump");
+    let list = |name: &str, version: &str| {
+        format!(
+            "<?xml version=\"1.0\"?><datafile><header><name>{name}</name>\
+             <version>{version}</version><author>redump.info</author></header>\
+             <game name=\"One\"><rom name=\"one.bin\" size=\"4\" crc=\"0c7e7fd8\" sha1=\"0102030405060708090a0b0c0d0e0f1011121314\"/></game></datafile>"
+        )
+    };
+    std::fs::write(
+        folder.join("a.dat"),
+        list("Sony - PlayStation", "2026-12-01"),
+    )
+    .unwrap();
+    std::fs::write(
+        folder.join("b.dat"),
+        list("Arcade - Sega - Naomi", "2026-12-01"),
+    )
+    .unwrap();
+    let old = fixture.dir("tosec");
+    let mut registry = DatSourceRegistry::default();
+    for n in 0..3089 {
+        let name = format!("Acorn Atom - Games - Part {n}");
+        let path = old.join(format!("{n}.dat"));
+        std::fs::write(
+            &path,
+            list(&name, "2025-03-13").replace("redump.info", "TOSEC"),
+        )
+        .unwrap();
+        let mut entry = DatSourceEntry::new(
+            format!("tosec-{n}"),
+            name,
+            path.clone(),
+            DatSourceKind::File,
+        );
+        entry.ownership =
+            archivefs_core::dat::sources::DatSourceOwnership::ImportedTosecReleasePack {
+                pack_id: "pack".into(),
+                relative_path: format!("{n}.dat").into(),
+            };
+        entry.platform = (n % 5 == 0).then(|| "Acorn Atom".to_string());
+        let (report, _) =
+            archivefs_core::dat::sources::validate_dat_source(&entry, DatLimits::default());
+        entry.set_health(report.to_health(&path, DatSourceKind::File));
+        registry.add(entry).unwrap();
+    }
+    registry
+        .add(DatSourceEntry::new(
+            "redump".into(),
+            "redump".into(),
+            folder.clone(),
+            DatSourceKind::Folder,
+        ))
+        .unwrap();
+    archivefs_core::dat::sources::save_dat_sources_config_to(
+        &fixture.config_path,
+        &registry.to_config(),
+    )
+    .unwrap();
+
+    let mut page = fixture.page();
+    page.poll();
+    assert!(!page.is_busy(), "not while adding by itself is off");
+    page.adds_by_itself = true;
+    page.poll();
+    assert!(page.is_busy());
+    run_to_completion(&mut page);
+    let import = import_with_its_use(&mut page);
+    assert_eq!(import.report.imported.len(), 2, "{:?}", import.report);
+    let used = import.used.as_ref().unwrap();
+    assert_eq!((used.used, used.not_used.len()), (1, 1), "{used:?}");
+    assert!(!page.is_dirty(), "{:?}", page.save_state);
+    assert_eq!(page.saved.entries().len(), 3089 + 1 + 2);
+    assert!(!page.saved.get("redump").unwrap().enabled);
+    for entry in registry.entries().iter().filter(|e| e.id != "redump") {
+        let now = page.saved.get(&entry.id).unwrap();
+        assert_eq!(
+            (&now.path, &now.platform, now.enabled),
+            (&entry.path, &entry.platform, true)
+        );
+    }
+    assert!(folder.join("a.dat").is_file());
+
+    // The next start leaves it alone.
+    let mut page = fixture.page();
+    page.adds_by_itself = true;
+    page.poll();
+    assert!(!page.is_busy());
+}
+
+/// A No-Intro pack that needs an answer does not hold up the other folders.
+#[test]
+fn an_open_question_does_not_keep_a_folder_from_being_taken_in() {
+    let fixture = Fixture::new();
+    let folder = fixture.dir("redump");
+    std::fs::write(
+        folder.join("a.dat"),
+        "<?xml version=\"1.0\"?><datafile><header><name>Sony - PlayStation</name>\
+         <version>2026-12-01</version><author>redump.info</author></header><game name=\"One\">\
+         <rom name=\"one.bin\" size=\"4\" crc=\"0c7e7fd8\" sha1=\"0102030405060708090a0b0c0d0e0f1011121314\"/></game></datafile>",
+    )
+    .unwrap();
+    let mut page = fixture.page();
+    page.draft
+        .add(DatSourceEntry::new(
+            "redump".into(),
+            "redump".into(),
+            folder,
+            DatSourceKind::Folder,
+        ))
+        .unwrap();
+    page.apply(DatSourcesPageAction::Save);
+    page.no_intro_question = Some("It may be older.".into());
+    page.adds_by_itself = true;
+    page.poll();
+    assert!(page.is_busy());
+    run_to_completion(&mut page);
+    let import = import_with_its_use(&mut page);
+    assert_eq!(import.report.imported.len(), 1, "{:?}", import.report);
+    assert_eq!(page.no_intro_question.as_deref(), Some("It may be older."));
+
+    // The answer belongs to the folder that asked, not to the last one.
+    let pack = super::import_lists::ListsImport {
+        from: "Love Pack".into(),
+        no_intro_open: 1,
+        ..Default::default()
+    };
+    page.update_all.lists_import.insert(0, Arc::new(pack));
+    page.no_intro_staged = Some(NoIntroPackInspection {
+        pack_sha256: "a".repeat(64),
+        accepted: Vec::new(),
+        rejected: vec![
+            archivefs_core::identity_source::no_intro::RejectedNoIntroPackMember {
+                member: "broken.dat".into(),
+                reason: "cut off".into(),
+                damaged: true,
+                yours_stays: false,
+            },
+        ],
+        classification:
+            archivefs_core::identity_source::no_intro::NoIntroPackClassification::Unknown,
+    });
+    page.report_no_intro_lists(&super::add_any::PackVerdict::Use);
+    page.no_intro_staged = None;
+    let reports = page.view().lists_import;
+    assert_eq!(reports[0].report.invalid.len(), 1);
+    assert_eq!(reports[0].no_intro_open, 0);
+    assert!(reports[1].report.invalid.is_empty());
+    assert!(reports[1].used.is_some(), "Redump's count stays");
+
+    // One that has No-Intro lists itself waits for the answer, and says so.
+    let second = fixture.dir("more");
+    std::fs::write(
+        second.join("b.dat"),
+        "<?xml version=\"1.0\"?><datafile><header><name>Nintendo - Game Boy</name>\
+         <version>20261201-000000</version><author>No-Intro</author>\
+         <homepage>No-Intro</homepage><url>https://www.no-intro.org</url></header>\
+         <game name=\"One\"><rom name=\"one.gb\" size=\"4\" crc=\"0c7e7fd8\"/></game></datafile>",
+    )
+    .unwrap();
+    page.draft
+        .add(DatSourceEntry::new(
+            "more".into(),
+            "more".into(),
+            second.clone(),
+            DatSourceKind::Folder,
+        ))
+        .unwrap();
+    page.apply(DatSourcesPageAction::Save);
+    page.poll();
+    run_to_completion(&mut page);
+    let question = page.no_intro_question.clone().unwrap();
+    assert!(
+        question.contains("more has No-Intro catalogues too"),
+        "{question}"
+    );
+    assert_eq!(page.update_all.folders_waiting, [second.clone()]);
+
+    // Until the answer it stays on, for the next start; then it is off.
+    let on = |page: &DatSourcesPageState| page.saved.get("more").unwrap().enabled;
+    assert!(on(&page));
+    page.update_all.pack_folder = Some(second);
+    page.apply(DatSourcesPageAction::KeepNoIntroPack);
+    assert!(!on(&page));
+    page.draft.get_mut("more").unwrap().enabled = true;
+    page.apply(DatSourcesPageAction::Save);
+    page.poll();
+    assert!(page.update_all.folders_waiting.is_empty());
+    assert!(page.is_busy());
 }

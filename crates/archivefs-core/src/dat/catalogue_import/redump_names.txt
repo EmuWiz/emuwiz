@@ -1,0 +1,107 @@
+3DO Interactive Multiplayer
+Acorn - Archimedes & Risc PC
+Apple - Macintosh
+Apple - Pippin
+Arcade - American Laser Games - 3DO-based Arcade
+Arcade - Capcom - Play System III
+Arcade - Funworld - Photo Play
+Arcade - Incredible Technologies - Eagle
+Arcade - Konami - FireBeat
+Arcade - Konami - M2
+Arcade - Konami - Python 2
+Arcade - Konami - System 573
+Arcade - Konami - System GV
+Arcade - Konami - e-Amusement
+Arcade - Merit Industries - Megatouch ION
+Arcade - Namco - Sega - Nintendo - Triforce
+Arcade - Namco - System 12
+Arcade - Namco - System 22
+Arcade - Namco - System 246
+Arcade - Namco - System 256
+Arcade - New Jatre - CD-i based Arcade
+Arcade - PC-based Arcade
+Arcade - Purikura
+Arcade - Sega - ALLS
+Arcade - Sega - Chihiro
+Arcade - Sega - Chihiro Satellite Terminal PC
+Arcade - Sega - Lindbergh
+Arcade - Sega - Lindbergh Satellite Terminal PC
+Arcade - Sega - Naomi
+Arcade - Sega - Naomi 2
+Arcade - Sega - Naomi Satellite Terminal PC
+Arcade - Sega - Nu
+Arcade - Sega - Nu 1.1
+Arcade - Sega - Nu 2
+Arcade - Sega - Nu SX
+Arcade - Sega - RingEdge
+Arcade - Sega - RingEdge 2
+Arcade - Sega - RingWide
+Arcade - Seibu - CATS E-Touch
+Arcade - TAB-Austria - Quizard
+Atari - Jaguar CD Interactive Multimedia System
+Atari - ST series
+Audio CD
+BD-Video
+Bandai - Playdia Quick Interactive System
+Commodore - Amiga CD
+Commodore - Amiga CD32
+Commodore - Amiga CDTV
+DVD-Video
+Datel - PlayStation Cheat Device Updates
+Enhanced CD
+Fujitsu - FM Towns series
+HD DVD-Video
+Handheld - Apple - Newton
+Handheld - Cybiko
+Handheld - Mattel - Fisher-Price iXL
+Handheld - Microsoft - Pocket PC
+Handheld - Palm OS
+Handheld - Psion
+Handheld - Sharp - Zaurus
+Handheld - Symbian
+Handheld - Texas Instruments - TI series
+Hasbro - VideoNow
+Hasbro - VideoNow Color
+Hasbro - VideoNow Jr.
+Hasbro - VideoNow XP
+Hasbro - iON Educational Gaming System
+IBM - PC compatible
+MP3 Audio Disc
+Mattel - HyperScan
+Memorex - Visual Information System
+Microsoft - Xbox
+Microsoft - Xbox 360
+Microsoft - Xbox One
+Microsoft - Xbox Series X
+NEC - PC Engine CD & TurboGrafx CD
+NEC - PC-88 series
+NEC - PC-98 series
+NEC - PC-FX & PC-FXGA
+Navisoft - Naviken
+Nintendo - GameCube
+Nintendo - Wii
+Nintendo - Wii U
+Panasonic - M2
+Philips - CD-i
+Photo CD
+Playmaji - Polymega
+SGI - Indigo series
+SNK - Neo Geo CD
+Sega - Dreamcast
+Sega - Mega CD & Sega CD
+Sega - Prologue 21 Multimedia Karaoke System
+Sega - Saturn
+Sharp - X68000
+Sony - Electronic Book
+Sony - PlayStation
+Sony - PlayStation 2
+Sony - PlayStation 3
+Sony - PlayStation 4
+Sony - PlayStation 5
+Sony - PlayStation Portable
+Sun Microsystems - Ultra
+Tomy - Kiss-Site
+VM Labs - Nuon
+VTech - V.Flash & V.Smile Pro
+Video CD
+ZAPiT Games - Game Wave Family Entertainment System

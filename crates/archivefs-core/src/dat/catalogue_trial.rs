@@ -269,7 +269,7 @@ pub fn tally(
             continue;
         };
         let kind = match row.status {
-            SavedDatEvidenceStatus::Current | SavedDatEvidenceStatus::ContentUnconfirmed => kind,
+            status if status.counts() || status.counts_unconfirmed() => kind,
             SavedDatEvidenceStatus::DoesNotApply => continue,
             _ => Kind::Stale,
         };
@@ -501,10 +501,7 @@ fn games_of(
         }
         answered.insert(row.archive_id);
         if row.saved_verdict == "verified_single_match"
-            && matches!(
-                row.status,
-                SavedDatEvidenceStatus::Current | SavedDatEvidenceStatus::ContentUnconfirmed
-            )
+            && (row.status.counts() || row.status.counts_unconfirmed())
         {
             matched.insert(row.archive_id);
         }
@@ -1003,6 +1000,8 @@ mod tests {
             saved_verdict: verdict.into(),
             audited_at: format!("2026-12-30T00:00:0{game}Z"),
             status,
+            about_its_system: true,
+            person_chose: false,
         }
     }
 

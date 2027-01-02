@@ -564,6 +564,131 @@ fn an_unofficial_list_never_makes_an_official_match_doubtful() {
     );
 }
 
+/// What is left of an older revision speaks where the newest lists prove
+/// nothing. A disc whose second track was corrected shares its first with the
+/// old one: each is verified by the revision that has it.
+#[test]
+fn an_older_revision_and_a_newer_one_never_make_each_others_discs_doubtful() {
+    use super::super::release_names::rank_of_older_part;
+    let newest = naming_rank(DatEcosystem::Redump, "Synthetic System");
+    let low = naming_rank(DatEcosystem::NoIntro, "Synthetic System (Aftermarket)");
+    let older = rank_of_older_part(newest);
+    let names = ["newest".to_string(), "older".to_string()];
+    let disc = || verified(DatEcosystem::Redump, "Disc (Europe)");
+    let other = || verified(DatEcosystem::Redump, "Other Name (Europe)");
+    let verified_by = |seen: &[Seen], ranks: &[u8]| match settle(seen, &names, ranks) {
+        Settled::Match(indexes) => indexes,
+        settled => panic!("{}", describe(&settled)),
+    };
+    for doubt in [Seen::SomeOfIt, Seen::Ambiguous, Seen::NotWhole, other()] {
+        assert_eq!(verified_by(&[disc(), doubt], &[newest, older]), [0]);
+    }
+    assert_eq!(
+        verified_by(&[Seen::SomeOfIt, disc()], &[newest, older]),
+        [1]
+    );
+    assert_eq!(
+        verified_by(&[Seen::NotWhole, disc()], &[newest, older]),
+        [1]
+    );
+    assert_eq!(verified_by(&[Seen::NoEntry, disc()], &[newest, older]), [1]);
+    // An unofficial list does not take the name from an official one's past.
+    assert_eq!(verified_by(&[other(), disc()], &[low, older]), [1]);
+    // Between two lists in their newest form nothing changes, and a newer list
+    // that has the file twice still says so.
+    for (seen, ranks) in [
+        ([disc(), Seen::SomeOfIt], [newest, newest]),
+        ([Seen::SomeOfIt, disc()], [newest, newest]),
+        ([Seen::Ambiguous, disc()], [newest, older]),
+        ([Seen::SomeOfIt, Seen::SomeOfIt], [newest, older]),
+    ] {
+        let settled = settle(&seen, &names, &ranks);
+        assert!(
+            !matches!(settled, Settled::Match(_)),
+            "{}",
+            describe(&settled)
+        );
+    }
+}
+
+/// How an entry of the catalogue list is known to be such a part.
+#[test]
+fn what_is_left_of_an_older_revision_is_told_by_its_origin() {
+    use super::super::older_entries::{is_from_pack, is_older_part, pack_origin};
+    for older in [true, false] {
+        let origin = pack_origin(older);
+        assert!(is_from_pack(Some(&origin)));
+        assert_eq!(is_older_part(Some(&origin)), older);
+    }
+    let beside = super::super::catalogue_import::older_origin("some-list", "1");
+    assert!(is_older_part(Some(&beside)) && !is_from_pack(Some(&beside)));
+    assert!(!is_older_part(None) && !is_from_pack(Some("added via GUI")));
+}
+
+/// How an older revision's part, a list of a part of the system, one of
+/// unofficial releases and a MAME software list stand to each other.
+#[test]
+fn an_older_revisions_part_keeps_the_weight_of_its_list() {
+    use super::super::release_names::{rank_of_older_part, ranks_as_older_part, weight_of};
+    use DatEcosystem::{MAMESoftwareList, Tosec};
+    let games = naming_rank(Tosec, "Synthetic System - Games - [ADF] (TOSEC-v1)");
+    let disks = naming_rank(Tosec, "Synthetic System - Coverdisks - [ADF] (TOSEC-v1)");
+    let free = naming_rank(Tosec, "Synthetic System - Homebrew - Games (TOSEC-v1)");
+    let mame = naming_rank(MAMESoftwareList, "Synthetic System");
+    for rank in [games, disks, free, mame] {
+        assert!(!ranks_as_older_part(rank));
+        let older = rank_of_older_part(rank);
+        assert_eq!(weight_of(older), weight_of(rank));
+        assert_eq!(ranks_as_older_part(older), rank != mame);
+        assert!(older == mame || [games, disks, free].iter().all(|newest| *newest < older));
+    }
+    let old = rank_of_older_part;
+    let names = ["first".to_string(), "second".to_string()];
+    let one = || verified(Tosec, "Real Game (1990)(Maker)");
+    let other = || verified(Tosec, "Cover Disk 12 (1991)(Magazine)");
+    let doubts = || [Seen::SomeOfIt, Seen::Ambiguous, Seen::NotWhole];
+    let by = |seen: [Seen; 2], ranks: [u8; 2]| match settle(&seen, &names, &ranks) {
+        Settled::Match(indexes) => indexes,
+        settled => panic!("{ranks:?}: {}", describe(&settled)),
+    };
+    // Whatever list the part is from, its doubts never stand against a proof
+    // by a list in its newest form, a software list included.
+    for newest in [games, disks, free, mame] {
+        for part in [games, disks, free] {
+            for doubt in doubts() {
+                assert_eq!(by([one(), doubt], [newest, old(part)]), [0]);
+            }
+        }
+    }
+    // Its own proof stands against a lesser list, and gives way to one of the
+    // same weight or a better one.
+    for lesser in [disks, free] {
+        assert_eq!(by([one(), other()], [old(games), lesser]), [0]);
+        for doubt in doubts() {
+            assert_eq!(by([one(), doubt], [old(games), lesser]), [0]);
+        }
+    }
+    assert_eq!(by([one(), other()], [old(disks), free]), [0]);
+    for (newest, part) in [(free, free), (disks, free), (games, disks), (games, games)] {
+        assert_eq!(by([other(), one()], [newest, old(part)]), [0]);
+    }
+    // Alone, each says what it has.
+    for part in [games, disks, free] {
+        assert_eq!(by([Seen::NoEntry, one()], [games, old(part)]), [1]);
+    }
+    // A software list names nothing beside it.
+    assert!(by([other(), one()], [mame, old(games)]).contains(&1));
+    // A better list that knows some of the tracks is not overruled by what an
+    // unofficial one had before; one of the same weight is.
+    let unsure = settle(&[Seen::SomeOfIt, one()], &names, &[games, old(free)]);
+    assert!(
+        !matches!(unsure, Settled::Match(_)),
+        "{}",
+        describe(&unsure)
+    );
+    assert_eq!(by([Seen::SomeOfIt, one()], [free, old(free)]), [1]);
+}
+
 /// A list of cover disks or collections names a game no game list has, and
 /// says so by its own name; beside a game list that proves the file it never
 /// takes the name and never makes the match doubtful, whatever it says.

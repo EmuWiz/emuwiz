@@ -16,6 +16,51 @@ use archivefs_core::dat::pack_detect::{DetectedPack, DetectedPackKind, detect_pa
 use archivefs_core::dat::tosec_release_pack::attempts;
 use archivefs_core::source_availability::{Bounded, StorageWatch};
 
+/// Whether the page of catalogues has something to take in by itself: a pack
+/// in `downloads` that it did not act on yet, or a folder of lists that was
+/// registered as one entry. The page is made when it is first needed, and a
+/// person who stays on another one would wait for these for ever. Waits for
+/// the files: for a worker, not the window's thread.
+pub(crate) fn has_something_to_take_in(
+    state_path: &Path,
+    registry_path: &Path,
+    downloads: Option<&Path>,
+) -> bool {
+    // EmuWiz was closed over it the last time, or could not do it: finished
+    // at every start, also where nothing is added automatically.
+    if !suggested::Suggested::load(registry_path)
+        .still_to_carry()
+        .is_empty()
+    {
+        return true;
+    }
+    let Ok(state) = AutoState::load(state_path) else {
+        return false;
+    };
+    if !state.enabled {
+        return false;
+    }
+    let folder = archivefs_core::dat::sources::load_dat_sources_config_from(registry_path)
+        .map(|config| DatSourceRegistry::from_config(&config).0)
+        .is_ok_and(|registry| {
+            registry.entries().iter().any(|entry| {
+                entry.enabled
+                    && entry.kind == DatSourceKind::Folder
+                    && entry.health.state() == DatHealthState::NotChecked
+                    && matches!(
+                        StorageWatch::shared().stat_waiting(&entry.path, true),
+                        Bounded::Answered(_)
+                    )
+            })
+        });
+    folder
+        || downloads.is_some_and(|downloads| {
+            detect_packs(downloads)
+                .iter()
+                .any(|pack| !state.packs_seen.contains(&pack.seen_key()))
+        })
+}
+
 /// What the look at a start found: an import to do again, the packs in
 /// Downloads, and what was brought up to date in the saved list.
 pub(super) type FoundAtStart = (
@@ -315,7 +360,6 @@ impl DatSourcesPageState {
         else {
             return false;
         };
-        let mut seen_now = Vec::new();
         let mut acted = false;
         let (mut did_tosec, mut did_no_intro) = (false, false);
         for pack in found {
@@ -344,24 +388,20 @@ impl DatSourcesPageState {
                     if self.tosec_job.is_some() {
                         self.update_all.importing_download = Some(key);
                     }
-                    continue;
                 }
                 DetectedPackKind::NoIntro if !did_no_intro => {
                     did_no_intro = true;
-                    if self.no_intro_selected_pack.is_none() {
-                        self.no_intro_selected_pack = Some(pack.path.clone());
-                    }
                     self.update_all.pack_notice = Some(format!(
-                        "Found a No-Intro catalogue pack in Downloads ({} catalogues). Press Add it, and it is used when it is newer than yours.",
+                        "Found a No-Intro catalogue pack in Downloads ({} catalogues). Adding it now. Lists of yours that are newer stay.",
                         pack.dat_count
                     ));
+                    // Noted as seen once its lists are in use or declined.
+                    self.update_all.found_pack = Some((pack.path.clone(), key));
+                    acted = true;
                 }
-                _ => continue,
+                _ => {}
             }
-            seen_now.push(key);
-            acted = true;
         }
-        self.remember_downloads(seen_now);
         acted
     }
 

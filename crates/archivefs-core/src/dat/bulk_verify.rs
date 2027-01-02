@@ -240,7 +240,12 @@ fn verify(
     let blocked: HashMap<i64, ReauditBlock> = again
         .blocked
         .iter()
-        .filter(|blocked| blocked.block != ReauditBlock::DoesNotApply)
+        .filter(|blocked| {
+            !matches!(
+                blocked.block,
+                ReauditBlock::DoesNotApply | ReauditBlock::AsksAllLists
+            )
+        })
         .map(|blocked| (blocked.archive_id, blocked.block))
         .collect();
     let planned: BTreeSet<i64> = first
@@ -604,6 +609,10 @@ fn outdated_reason(rows: &[crate::database::SavedDatEvidenceRow]) -> Option<Stri
         S::CatalogueChanged => {
             Some("the catalogue has changed since the game was checked".to_string())
         }
+        S::OlderRevision | S::OlderRevisionUnconfirmed => Some(
+            "it is verified by an earlier revision of its catalogue, and is checked again with the one in use now"
+                .to_string(),
+        ),
         S::Current | S::FileUnavailable | S::CatalogueUnavailable | S::DoesNotApply => None,
     })
 }
@@ -645,6 +654,9 @@ fn blocked_verdict(block: ReauditBlock) -> GameVerdict {
         },
         ReauditBlock::FileUnavailable => GameVerdict::NotChecked {
             reason: "its file is no longer at this place: it moved or its storage is not connected (an old location; Clean Up Library can tidy these)".into(),
+        },
+        ReauditBlock::AsksAllLists => GameVerdict::NotChecked {
+            reason: "it is checked with all the catalogues of its system".into(),
         },
         ReauditBlock::RemoteStorage => GameVerdict::NotChecked {
             reason: "the file is on network storage and was not read".into(),

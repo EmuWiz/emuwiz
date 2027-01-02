@@ -24,6 +24,9 @@ pub struct ConfiguredCatalogue {
     /// Not an ordinary game list, and the person has set no system for it: a
     /// check with it is refused before any game is read.
     pub needs_system: bool,
+    /// What is left of an older revision beside a newer list
+    /// ([`super::older_entries`]).
+    pub older_part: bool,
     /// Whose names the person wants; the same for every list.
     pub naming: std::sync::Arc<super::naming_preference::NamingPreference>,
 }
@@ -155,6 +158,7 @@ pub fn configured_catalogues_among(
             sha256,
             revision,
             needs_system: needs_system(entry),
+            older_part: super::older_entries::is_older_part(entry.origin.as_deref()),
             naming: Default::default(),
         });
     }
@@ -192,6 +196,7 @@ pub fn configured_catalogues_among(
             // Transport revision (e.g. a git SHA) is not the DAT's <version>.
             revision: None,
             needs_system: false,
+            older_part: false,
             naming: Default::default(),
         });
     }

@@ -298,7 +298,10 @@ fn result_of_checks(tally: &Tally) -> String {
     for (n, words) in [
         (tally.choose, "need you to say which title is yours"),
         (tally.first_check(), "awaiting first check"),
-        (tally.check_again, "to be checked again"),
+        (
+            tally.check_again,
+            archivefs_core::dat::game_check::CHECKED_BEFORE,
+        ),
         (tally.out_of_reach, "on storage that cannot be reached"),
         (tally.no_catalogue, "without a suitable catalogue"),
         (tally.not_listed, "checked, no catalogue match"),
@@ -605,7 +608,11 @@ impl App {
                     (tally.by_scummvm, "identified by ScummVM", Chip::Good),
                     (tally.choose, "need you", Chip::Attention),
                     (tally.first_check(), "awaiting first check", Chip::Neutral),
-                    (tally.check_again, "to be checked again", Chip::Neutral),
+                    (
+                        tally.check_again,
+                        archivefs_core::dat::game_check::CHECKED_BEFORE,
+                        Chip::Neutral,
+                    ),
                     (tally.out_of_reach, "cannot be reached", Chip::Neutral),
                     (
                         tally.no_catalogue,

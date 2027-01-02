@@ -410,7 +410,11 @@ fn breakdown(args: Vec<String>) -> Outcome {
         // What the app's start does first: results whose list has the same
         // content under a new id move to it, unread. Writes the database
         // given, so only ever a copy.
-        let report = archivefs_core::dat::reaudit::relink_saved_results(&database, &configured)?;
+        let report = archivefs_core::dat::reaudit::relink_saved_results(
+            &database,
+            &configured,
+            &archivefs_core::dat::reaudit::systems_of_lists(catalogues.inputs().local_registry),
+        )?;
         println!(
             "{}",
             serde_json::json!({"kind": "carry_over", "relinked": report.relinked, "left": report.left(), "line": report.line()})
@@ -465,6 +469,7 @@ fn breakdown(args: Vec<String>) -> Outcome {
             add("total", 1);
             add("verified", one.verified);
             add("verified_unconfirmed", one.verified_unconfirmed);
+            add("verified_by_older", one.verified_by_older);
             add("checked_no_match", one.checked_no_match);
             add("checked_unsettled", one.checked_unsettled);
             add("needs_choice", one.needs_choice);
@@ -849,6 +854,7 @@ fn group_name(
         RenameGroup::Ready => "ready",
         RenameGroup::LeftAsIs => "left as it is",
         RenameGroup::NotCheckedYet => "not checked yet",
+        RenameGroup::CheckedBefore => "checked before, to be checked again",
         RenameGroup::CannotRenameHere => "cannot be renamed on disk here",
         RenameGroup::TitleOnly => "title only",
         RenameGroup::CheckedNoMatch => "checked, no catalogue match",

@@ -49,6 +49,26 @@ pub(super) struct Coordinator {
     /// What the last one-step pack import did, in plain English.
     pub(super) pack_notice: Option<String>,
     pub(super) pack_undo_available: bool,
+    /// What each folder or ZIP of lists brought, since the person last chose
+    /// one; the last is the one under way.
+    pub(super) lists_import: Vec<std::sync::Arc<import_lists::ListsImport>>,
+    /// The No-Intro pack that was offered when a folder was taken in.
+    pub(super) pack_offered: Option<PathBuf>,
+    /// The import under way changed the list.
+    pub(super) import_changed: bool,
+    /// Counts which of the imported lists identification asks.
+    pub(super) import_use: Option<Receiver<archivefs_core::dat::catalogue_import::Use>>,
+    /// The folder whose No-Intro lists are not settled yet. It stays on until
+    /// they are, so that closing the program does not lose the question.
+    pub(super) pack_folder: Option<PathBuf>,
+    /// A No-Intro pack found in Downloads, and the key it is noted by.
+    pub(super) found_pack: Option<(PathBuf, String)>,
+    /// Registered folders that wait until the No-Intro question is answered.
+    pub(super) folders_waiting: Vec<PathBuf>,
+    /// Registered folders whose lists were asked for since the start.
+    pub(super) folders_looked_at: std::collections::BTreeSet<PathBuf>,
+    /// The folder EmuWiz is taking in by itself.
+    pub(super) taking_in: Option<PathBuf>,
     /// The download being imported by itself; noted as done when it is.
     pub(super) importing_download: Option<String>,
     /// The ZIP or folder being imported.
@@ -1119,6 +1139,9 @@ pub(super) fn show_outcome(
     }
     if view.update_all_report.iter().any(|line| line.failed) {
         ui.weak("Other catalogues were not affected. No Internet route? Download the catalogue from the provider's site and add it here.");
+    }
+    for import in &view.lists_import {
+        import_lists::show(ui, import);
     }
     if let Some(notice) = &view.pack_notice {
         ui.label(notice);

@@ -46,6 +46,10 @@ fn status_text(status: SavedDatEvidenceStatus) -> &'static str {
         SavedDatEvidenceStatus::CatalogueChanged => "catalogue changed since it was checked",
         SavedDatEvidenceStatus::CatalogueUnavailable => "catalogue not available",
         SavedDatEvidenceStatus::DoesNotApply => "saved result does not apply",
+        SavedDatEvidenceStatus::OlderRevision => "verified by an earlier revision of its catalogue",
+        SavedDatEvidenceStatus::OlderRevisionUnconfirmed => {
+            "matched before, by an earlier revision of its catalogue"
+        }
     }
 }
 
@@ -58,6 +62,9 @@ fn block_text(block: ReauditBlock) -> &'static str {
         ReauditBlock::FileUnavailable => "file missing or storage not connected",
         ReauditBlock::DoesNotApply => "saved result does not apply to this game",
         ReauditBlock::LeftOutOfThisRun => "left out of this run by --limit",
+        ReauditBlock::AsksAllLists => {
+            "verified by an earlier revision; checked with all lists of its system (--unchecked)"
+        }
         ReauditBlock::RemoteStorage => {
             "skipped, not read: on network or archive-mounted storage (--include-remote, or --game for one)"
         }
@@ -673,6 +680,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         let kept = archivefs_core::dat::reaudit::relink_saved_results(
             &database,
             &catalogues.configured(),
+            &archivefs_core::dat::reaudit::systems_of_lists(catalogues.inputs().local_registry),
         )?;
         if kept.relinked > 0 || kept.left() > 0 {
             println!(

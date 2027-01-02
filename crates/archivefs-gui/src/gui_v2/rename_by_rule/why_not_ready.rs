@@ -22,8 +22,12 @@ use crate::ui::page_kit;
 /// What keeps a group of games from a verified name, in the order shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Cause {
-    /// Not checked against a catalogue yet, or something changed since.
+    /// Not checked against a catalogue yet.
     NotChecked,
+    /// Checked before; its lists changed since.
+    CheckedBefore,
+    /// Checked before; the file itself changed since.
+    FileChanged,
     /// No usable catalogue for the system is installed.
     NoCatalogue,
     /// An installed catalogue would name it, but it is not used for the system.
@@ -70,6 +74,7 @@ pub(in crate::gui_v2) enum WhyAction {
 fn cause_of(state: CheckState) -> Option<Cause> {
     Some(match state {
         CheckState::NotCheckedYet => Cause::NotChecked,
+        CheckState::CheckedBefore => Cause::CheckedBefore,
         CheckState::CatalogueNotInstalled => Cause::NoCatalogue,
         CheckState::CatalogueInstalledButUnassigned => Cause::ListNotChosen,
         CheckState::FormatNotSupported => Cause::KindNotListed,
@@ -94,6 +99,11 @@ pub(super) fn lines(state: &RuleState) -> Vec<Line> {
         }
         let Some(cause) = catalogue_route::state_of(state, row).and_then(cause_of) else {
             continue;
+        };
+        // The pill of a changed file is its own, and so is its line.
+        let cause = match super::not_ready(state, row) {
+            Some(super::NotReady::VerificationRequired) => Cause::FileChanged,
+            _ => cause,
         };
         let platform = state.platform_of(&row.source).to_owned();
         let line = grouped
@@ -134,6 +144,10 @@ pub(super) fn sentence(line: &Line) -> String {
     let n = games(line.games);
     match line.cause {
         Cause::NotChecked => format!("{system}: {n} awaiting first check."),
+        Cause::CheckedBefore => format!("{system}: {n} checked before, to be checked again."),
+        Cause::FileChanged => {
+            format!("{system}: {n} changed since the last check, to be checked again.")
+        }
         Cause::NoCatalogue => {
             format!("{system}: no catalogue for it is in use yet, so {n} cannot be checked.")
         }
@@ -224,7 +238,7 @@ fn button(ui: &mut egui::Ui, state: &RuleState, line: &Line, busy: bool) -> Opti
         format!("Check these {} games", line.games)
     };
     match line.cause {
-        Cause::NotChecked => ui
+        Cause::NotChecked | Cause::CheckedBefore | Cause::FileChanged => ui
             .add_enabled(!busy, egui::Button::new(check_label))
             .clicked()
             .then(|| WhyAction::Check(line.paths.clone())),
@@ -360,6 +374,35 @@ mod tests {
         state.excluded.insert(PathBuf::from("/g/left.chd"));
         state.gone.insert(PathBuf::from("/old/gone.chd"));
         state
+    }
+
+    /// A check that was stopped, or could not be saved, leaves a game that an
+    /// older revision verified as it was: no line counts it as checked before.
+    #[test]
+    fn a_game_verified_by_an_older_revision_is_in_no_line_after_a_check_without_an_answer() {
+        use archivefs_core::dat::rom_organisation::name_sources::{
+            CHECKED_BEFORE, NAME_UNCHANGED, VERIFIED_BY_OLDER,
+        };
+        let mut state = RuleState::default();
+        for (path, why) in [
+            (
+                "/g/other-name.nes",
+                format!("{VERIFIED_BY_OLDER}, checked."),
+            ),
+            ("/g/named.nes", NAME_UNCHANGED.to_owned()),
+            ("/g/not-verified.nes", format!("{CHECKED_BEFORE}: why.")),
+        ] {
+            let mut row = row(path);
+            row.preview = Err(why);
+            state.rows.push(row);
+            state.platforms.insert(path.into(), NES.into());
+            let outdated = GameOutcome::Outdated("an earlier revision".into());
+            state.check_games.set_outcome(path.into(), outdated);
+        }
+        let lines = lines(&state);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0].cause, Cause::CheckedBefore);
+        assert_eq!(lines[0].paths, [PathBuf::from("/g/not-verified.nes")]);
     }
 
     /// A game that was checked and is in no list is counted apart from one
@@ -575,6 +618,81 @@ mod tests {
             .set_outcome("/g/new1.chd".into(), GameOutcome::NotInCatalogue);
         assert_eq!(count(&state, RowFilter::OutOfReach), 0);
         assert_eq!(parts(&state), all);
+    }
+
+    /// A game read before and one never read, side by side: two groups, two
+    /// pills and two lines, both offered their check (owner 2027-01-02).
+    #[test]
+    fn a_game_checked_before_is_never_counted_as_awaiting_its_first_check() {
+        use super::super::view::count_for_tests as count;
+        use super::super::{NotReady, check_games, not_ready};
+        use archivefs_core::dat::rom_organisation::name_sources::CHECKED_BEFORE;
+        let mut state = RuleState::default();
+        for (path, why) in [
+            ("/g/never.d88", NO_VERIFIED_NAME.to_string()),
+            (
+                "/g/was-verified.d88",
+                format!(
+                    "{CHECKED_BEFORE}: the catalogues have changed since. Last answer: verified by A list, 2012 (checked 2027-01-01)."
+                ),
+            ),
+            (
+                "/g/was-in-none.d88",
+                format!(
+                    "{CHECKED_BEFORE}: the catalogues have changed since. Last answer: none of the lists had it (checked 2026-12-26)."
+                ),
+            ),
+            (
+                "/g/changed.d88",
+                format!(
+                    "{CHECKED_BEFORE}: the file has changed since. Last answer: verified by A list, 2012 (checked 2027-01-01)."
+                ),
+            ),
+        ] {
+            let mut one = row(path);
+            one.preview = Err(why);
+            state.platforms.insert(one.source.clone(), NES.into());
+            state.rows.push(one);
+        }
+        let groups: Vec<_> = state
+            .rows
+            .iter()
+            .map(|row| not_ready(&state, row))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                Some(NotReady::AwaitingFirstCheck),
+                Some(NotReady::CheckedBefore),
+                Some(NotReady::CheckedBefore),
+                Some(NotReady::VerificationRequired),
+            ]
+        );
+        assert_eq!(count(&state, RowFilter::NotChecked), 1);
+        assert_eq!(count(&state, RowFilter::CheckedBefore), 2);
+        assert_eq!(count(&state, RowFilter::FileChanged), 1);
+        assert_eq!(count(&state, RowFilter::Review), 0);
+        let parts: usize = RowFilter::PARTS
+            .iter()
+            .map(|part| count(&state, *part))
+            .sum();
+        assert_eq!(parts, count(&state, RowFilter::All));
+        let lines: Vec<_> = lines(&state)
+            .iter()
+            .map(|line| (line.cause, line.games))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                (Cause::NotChecked, 1),
+                (Cause::CheckedBefore, 2),
+                (Cause::FileChanged, 1),
+            ]
+        );
+        // One check takes them all.
+        let asked =
+            check_games::unchecked_paths_whenever(&state.rows, &state.excluded, &state.check_games);
+        assert_eq!(asked.len(), 4);
     }
 
     /// Every game is under exactly one pill, so the pills add up to All.

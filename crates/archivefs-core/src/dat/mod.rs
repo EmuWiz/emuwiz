@@ -45,6 +45,7 @@ pub mod auto_identify;
 pub mod bulk_verify;
 mod carried_answers;
 pub mod catalogue_change;
+pub mod catalogue_import;
 pub mod catalogue_overview;
 pub mod catalogue_recognition;
 pub mod catalogue_selection;
@@ -96,6 +97,7 @@ pub mod name_preference;
 /// evidence. See that module's own doc for the reuse contract.
 pub mod naming_preference;
 pub mod neogeo_set;
+pub mod older_entries;
 pub mod open_decisions;
 pub mod other_version;
 pub mod pack_detect;

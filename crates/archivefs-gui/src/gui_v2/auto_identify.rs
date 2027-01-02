@@ -2015,6 +2015,12 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
             count(a.verified_unconfirmed)
         ));
     }
+    if a.verified_by_older > 0 {
+        parts.push(format!(
+            "{} of these by an earlier revision of their catalogue, to be checked again",
+            count(a.verified_by_older)
+        ));
+    }
     if a.arcade_sets_checked > 0 {
         parts.push(format!(
             "{} arcade sets checked",
@@ -2045,7 +2051,7 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
     }
     if a.needs_checking_again > 0 {
         parts.push(format!(
-            "{} need checking again",
+            "{} checked before, to be checked again",
             count(a.needs_checking_again)
         ));
     }
@@ -2150,7 +2156,7 @@ pub(super) fn system_lines(c: &CollectionCounts) -> Vec<String> {
         }
         if b.needs_checking_again > 0 {
             why.push(format!(
-                "{} need checking again",
+                "{} checked before, to be checked again",
                 count(b.needs_checking_again)
             ));
         }
@@ -2207,13 +2213,14 @@ fn carry_results_over(
     reported: &AtomicBool,
 ) {
     let started = Instant::now();
+    let systems = archivefs_core::dat::reaudit::systems_of_lists(inputs.local_registry);
     let configured = archivefs_core::dat::configured_catalogues::configured_catalogues(inputs);
     // Once per set of installed lists (r13): the start and the first count
     // both come here, and with the same lists the second finds nothing to
     // move (results EmuWiz saves are always under an installed list's id).
     // A list installed, removed or replaced while EmuWiz runs changes the
     // key, so its results are still carried over at the next count.
-    let key = lists_key(database, &configured);
+    let key = lists_key(database, &configured, &systems);
     if CARRIED_FOR.lock().is_ok_and(|done| *done == Some(key)) {
         log::info!("saved results: already carried over for these lists in this session");
         reported.store(true, Ordering::Relaxed);
@@ -2225,9 +2232,11 @@ fn carry_results_over(
     let mut tries = 0;
     loop {
         tries += 1;
-        match archivefs_core::dat::reaudit::relink_saved_results(database, &configured) {
+        match archivefs_core::dat::reaudit::relink_saved_results(database, &configured, &systems) {
             Ok(report) => {
-                if let Ok(mut done) = CARRIED_FOR.lock() {
+                if !report.incomplete
+                    && let Ok(mut done) = CARRIED_FOR.lock()
+                {
                     *done = Some(key);
                 }
                 if report.relinked > 0 || report.left() > 0 {
@@ -2270,6 +2279,7 @@ fn lists_key(
         String,
         archivefs_core::dat::configured_catalogues::ConfiguredCatalogue,
     >,
+    systems: &std::collections::HashMap<String, String>,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut lists: Vec<_> = configured
@@ -2287,6 +2297,10 @@ fn lists_key(
         })
         .hash(&mut hasher);
     lists.hash(&mut hasher);
+    // What a list without a system kept marked can be settled once it has one.
+    let mut systems: Vec<_> = systems.iter().collect();
+    systems.sort();
+    systems.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -2525,6 +2539,17 @@ impl super::App {
         self.activity.library_work_active() || self.library_work_beside_activity()
     }
 
+    /// Lists were just saved, and what was verified is being carried over to
+    /// them: a check now would read those games again for nothing.
+    pub(super) fn results_follow_new_lists(&self) -> bool {
+        self.lists_to_take_in_are_looked_for()
+            || self
+                .native_workflows
+                .as_ref()
+                .and_then(|workflows| workflows.app.sources_ui.dat_sources_page.as_ref())
+                .is_some_and(|page| page.results_are_moving())
+    }
+
     /// Library work that Activity does not list, or not at once.
     fn library_work_beside_activity(&self) -> bool {
         self.load_job.is_some()
@@ -2703,7 +2728,9 @@ impl super::App {
             ready: self.loaded && self.preferences_restored,
             loading: self.load_job.is_some(),
             // It would save by itself, and a repair could no longer be undone.
-            others_busy: self.other_library_work() || self.library_repair.holds_automatic_changes(),
+            others_busy: self.other_library_work()
+                || self.library_repair.holds_automatic_changes()
+                || self.results_follow_new_lists(),
             gaming: self.auto_identify.gaming.is_some(),
         };
         // A person's own check of games is not made to wait for a count of the
@@ -2875,6 +2902,7 @@ mod carry_over_once_tests {
                 sha256: Some(sha.to_string()),
                 revision: None,
                 needs_system: false,
+                older_part: false,
                 naming: Default::default(),
             },
         )
@@ -2886,6 +2914,7 @@ mod carry_over_once_tests {
     #[test]
     fn the_key_changes_only_when_the_installed_lists_do() {
         let db = std::path::Path::new("/nonexistent/library.sqlite3");
+        let none = std::collections::HashMap::new();
         let one: std::collections::HashMap<_, _> = [list("gb", "aa"), list("gba", "bb")].into();
         let same: std::collections::HashMap<_, _> = [list("gba", "bb"), list("gb", "aa")].into();
         let replaced: std::collections::HashMap<_, _> =
@@ -2893,13 +2922,19 @@ mod carry_over_once_tests {
         let added: std::collections::HashMap<_, _> =
             [list("gb", "aa"), list("gba", "bb"), list("snes", "dd")].into();
         let removed: std::collections::HashMap<_, _> = [list("gb", "aa")].into();
-        assert_eq!(lists_key(db, &one), lists_key(db, &same));
+        assert_eq!(lists_key(db, &one, &none), lists_key(db, &same, &none));
         for other in [&replaced, &added, &removed] {
-            assert_ne!(lists_key(db, &one), lists_key(db, other));
+            assert_ne!(lists_key(db, &one, &none), lists_key(db, other, &none));
         }
+        let chosen = [("gb".to_string(), "Game Boy".to_string())].into();
+        assert_ne!(lists_key(db, &one, &none), lists_key(db, &one, &chosen));
         assert_ne!(
-            lists_key(db, &one),
-            lists_key(std::path::Path::new("/elsewhere/library.sqlite3"), &one)
+            lists_key(db, &one, &none),
+            lists_key(
+                std::path::Path::new("/elsewhere/library.sqlite3"),
+                &one,
+                &none
+            )
         );
     }
 }

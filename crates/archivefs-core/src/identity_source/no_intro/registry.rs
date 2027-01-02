@@ -32,6 +32,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
+use crate::dat::older_entries::is_from_pack;
 use crate::dat::sources::{DatSourceEntry, DatSourceKind, DatSourceRegistry, discover_dat_files};
 
 use super::import::{ImportedNoIntroSource, NoIntroImportError, import_no_intro_dat};
@@ -221,9 +222,6 @@ fn not_no_intro_memo() -> &'static std::sync::Mutex<std::collections::HashSet<Fi
     MEMO.get_or_init(Default::default)
 }
 
-/// The `origin` the No-Intro pack import writes for each catalogue.
-const PACK_IMPORT_ORIGIN: &str = "browser-assisted No-Intro pack import";
-
 /// Separates a pack catalogue's system name from its release label when two
 /// catalogues of one pack share a system name (for example a dated release and
 /// a numbered release of the same system). Everything before it is the
@@ -341,6 +339,7 @@ pub fn reactivate_owned_pack_catalogues(
     inactive: &mut std::collections::BTreeSet<String>,
     owned: &std::collections::BTreeSet<String>,
 ) -> crate::Result<usize> {
+    use crate::dat::catalogue_import;
     if inactive.is_empty() || !registry_path.exists() {
         return Ok(0);
     }
@@ -351,8 +350,15 @@ pub fn reactivate_owned_pack_catalogues(
         for entry in list.iter_mut() {
             if inactive.contains(&entry.id)
                 && entry.enabled == Some(false)
-                && entry.origin.as_deref() == Some(PACK_IMPORT_ORIGIN)
-                && pack_catalogue_wanted(&entry.display_name, owned)
+                && match entry.origin.as_deref() {
+                    origin if is_from_pack(origin) => {
+                        pack_catalogue_wanted(&entry.display_name, owned)
+                    }
+                    Some(origin) if origin.starts_with(catalogue_import::IMPORT_ORIGIN) => {
+                        catalogue_import::wanted_by_name(&entry.display_name, owned)
+                    }
+                    _ => false,
+                }
             {
                 entry.enabled = Some(true);
                 switched += 1;
@@ -406,7 +412,7 @@ fn header_names_other_systems(entry: &DatSourceEntry, platform_id: &str) -> bool
         // still exactly the one validated then (same size and mtime).
         RecognitionState::NotChecked
             if entry.kind == DatSourceKind::File
-                && entry.origin.as_deref() == Some(PACK_IMPORT_ORIGIN)
+                && is_from_pack(entry.origin.as_deref())
                 && entry.health.observed_size_bytes.is_some()
                 && entry.path.is_file()
                 && !entry.health.is_stale_for(&entry.path, entry.kind) =>

@@ -143,6 +143,10 @@ pub enum ReauditBlock {
     /// many games does not read unless the person includes such games. A
     /// check of that one game reads it.
     RemoteStorage,
+    /// Verified by an older revision of its list. Only all the lists of its
+    /// system together can answer for it ([`plan_first_matching`]): a "no"
+    /// from one of them would take it out of the verified games too early.
+    AsksAllLists,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -514,6 +518,14 @@ fn plan_from_rows(
             S::DoesNotApply => Some(ReauditBlock::DoesNotApply),
             S::FileUnavailable => Some(ReauditBlock::FileUnavailable),
             S::CatalogueUnavailable => Some(ReauditBlock::CatalogueUnavailable),
+            // A title the person chose is kept by the check of its own list;
+            // all lists together would only say that several entries fit.
+            S::OlderRevision | S::OlderRevisionUnconfirmed
+                if row.person_chose && catalogue.is_some_and(|list| !list.needs_system) =>
+            {
+                None
+            }
+            S::OlderRevision | S::OlderRevisionUnconfirmed => Some(ReauditBlock::AsksAllLists),
             S::ContentUnconfirmed | S::MissingProof | S::FileChanged | S::CatalogueChanged => None,
         };
         let block = block.or_else(|| {
@@ -552,6 +564,12 @@ fn plan_from_rows(
             });
             continue;
         }
+        // A chosen title is asked of its own list alone, whose answer ends
+        // nothing that stands by another list: a changed list, no more.
+        let status = match row.status {
+            S::OlderRevision | S::OlderRevisionUnconfirmed => S::CatalogueChanged,
+            status => status,
+        };
         groups
             .entry((row.dat_source_id, platform.unwrap_or_default().to_string()))
             .or_default()
@@ -560,7 +578,7 @@ fn plan_from_rows(
                 path: row.path,
                 size_bytes,
                 saved_verdict: row.saved_verdict,
-                status: Some(row.status),
+                status: Some(status),
                 remote,
             });
     }
@@ -762,6 +780,15 @@ impl FirstMatchPlan {
         self.plan.groups = rest.groups;
     }
 
+    /// Puts the games that are verified by an older revision behind all others.
+    pub fn older_revisions_last(&mut self) {
+        let older: BTreeSet<i64> = (self.plan.groups.iter().flat_map(|group| &group.items))
+            .filter(|item| item.status.is_some())
+            .map(|item| item.archive_id)
+            .collect();
+        self.plan.last(|_, id| older.contains(&id));
+    }
+
     /// Keeps at most `limit` games to check; the rest wait for a later run
     /// (counted as left out of this run). Games never tried come first, in
     /// plan order, then games tried before without a result; so repeating a
@@ -931,6 +958,9 @@ pub fn plan_first_matching_in(
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
     let saved = db.saved_dat_result_sources().map_err(|e| e.to_string())?;
     let unlisted = db.saved_dat_unlisted_sources().map_err(|e| e.to_string())?;
+    let older = db
+        .verified_by_other_content(catalogues)
+        .map_err(|e| e.to_string())?;
     let before_dim = db
         .unlisted_before_raw_disks_as_dim()
         .map_err(|e| e.to_string())?;
@@ -1063,13 +1093,18 @@ pub fn plan_first_matching_in(
         // that game is matched against the whole set; the set's own "listed
         // in none" record below then stops it being read again. The same for
         // an X68000 "not in this catalogue" from before raw disks were
-        // compared with DIM images: read once more, then it is marked.
+        // compared with DIM images: read once more, then it is marked. And for
+        // a match by an older revision of a list, which stands until all the
+        // lists of its system were asked.
+        let by_older = |source: &String| older.contains(&(archive.id, source.clone()));
         if saved_here.is_some_and(|sources| {
             (sources.contains(source_id)
+                && !by_older(source_id)
                 && !before_dim.contains(&(archive.id, source_id.clone(), catalogue_sha.clone())))
                 || pool.iter().any(|c| {
                     sources.contains(&c.source_id)
                         && !unlisted.contains(&(archive.id, c.source_id.clone()))
+                        && !by_older(&c.source_id)
                 })
         }) {
             first.already_checked += 1;
@@ -1178,6 +1213,14 @@ pub fn plan_first_matching_in(
             first.not_listed_games.insert(archive.id);
             continue;
         }
+        // Listed in none of the lists there were then, and the file is the
+        // one that was read: it is asked again, and was checked before.
+        if not_listed.get(&archive.id).is_some_and(|record| {
+            record.platform == platform
+                && record.is_of_this_file(&archive.absolute_path, archive.size_bytes)
+        }) {
+            first.checked_before_catalogues_changed.insert(archive.id);
+        }
         // Last, so what is left out here is exactly what including it reads.
         let at = std::time::Instant::now();
         let cost = remote_cost(&archive.absolute_path, include_remote);
@@ -1195,7 +1238,10 @@ pub fn plan_first_matching_in(
                 .or_insert(0) += 1;
             continue;
         }
-        if saved_here.is_some() {
+        let stands = saved_here.is_some_and(|sources| sources.iter().any(by_older));
+        if stands {
+            first.checked_before_catalogues_changed.insert(archive.id);
+        } else if saved_here.is_some() {
             first.checked_elsewhere += 1;
         }
         // Only a check against several lists looks a saved checksum up. What is
@@ -1263,8 +1309,12 @@ pub fn plan_first_matching_in(
                 archive_id: archive.id,
                 path: archive.absolute_path,
                 size_bytes,
-                saved_verdict: String::new(),
-                status: None,
+                saved_verdict: if stands {
+                    "verified_single_match".into()
+                } else {
+                    String::new()
+                },
+                status: stands.then_some(SavedDatEvidenceStatus::OlderRevision),
                 remote,
             });
     }
@@ -1433,6 +1483,17 @@ fn with_package_lists(
     })
 }
 
+/// [`super::release_names::naming_rank`], after every other list where it is
+/// only what is left of an older revision.
+fn rank_of(ecosystem: super::model::DatEcosystem, name: &str, older_part: bool) -> u8 {
+    let rank = super::release_names::naming_rank(ecosystem, name);
+    if older_part {
+        super::release_names::rank_of_older_part(rank)
+    } else {
+        rank
+    }
+}
+
 /// The installed lists of PlayStation packages that are none of `platform`'s
 /// own. One that cannot be used now is left out: the system's own lists work
 /// without it.
@@ -1471,7 +1532,7 @@ fn package_lists(
             continue;
         }
         lists.push(PoolCatalogue {
-            rank: super::release_names::naming_rank(resolved.ecosystem, &display_name),
+            rank: rank_of(resolved.ecosystem, &display_name, one.older_part),
             kinds: rom_kinds(&resolved, platform),
             source_id,
             display_name,
@@ -1563,7 +1624,17 @@ fn catalogues_for(
         Err(CatalogueResolveError::NoCatalogueForPlatform { .. }) => {
             return Err(FirstMatchWait::NoCatalogue);
         }
-        Err(CatalogueResolveError::MultipleCandidates { candidates, .. }) => candidates,
+        Err(CatalogueResolveError::MultipleCandidates { mut candidates, .. }) => {
+            // What is left of older revisions is never what makes them too many.
+            if candidates.len() > MAX_CATALOGUES_PER_SYSTEM {
+                candidates.retain(|candidate| {
+                    !catalogues
+                        .values()
+                        .any(|one| one.older_part && one.reference == candidate.reference)
+                });
+            }
+            candidates
+        }
         Err(CatalogueResolveError::PlatformAmbiguity { candidates }) => {
             return Err(FirstMatchWait::CatalogueUnusable(format!(
                 "the catalogue names several systems ({}); choose its system first",
@@ -1616,7 +1687,8 @@ fn catalogues_for(
             not_eligible.push((platform.to_string(), name, why));
             continue;
         }
-        let rank = super::release_names::naming_rank(resolved.ecosystem, &name);
+        let older = configured.is_some_and(|one| one.older_part);
+        let rank = rank_of(resolved.ecosystem, &name, older);
         let kinds = rom_kinds(&resolved, platform);
         game_lists += usize::from(!super::library_verification::is_extras_list(
             &resolved.parsed,
@@ -1670,14 +1742,27 @@ fn pool_set(platform: &str, pool: &[PoolCatalogue]) -> crate::database::Catalogu
     )
 }
 
+/// The system each of the person's lists is for, by list id.
+pub fn systems_of_lists(registry: &super::sources::DatSourceRegistry) -> HashMap<String, String> {
+    registry
+        .entries()
+        .iter()
+        .filter_map(|entry| Some((entry.id.clone(), entry.platform.clone()?)))
+        .collect()
+}
+
 /// Keeps saved results whose list got a new id but kept its content (a newer
 /// TOSEC pack names every list again): each moves to the installed list with
 /// the very same content digest, with no game read, one transaction and a
 /// history row for each. A result whose list changed or is unknown stays as
 /// it was and is checked again; it is never promoted here.
+///
+/// `systems` are the systems the person's lists are for, by list id
+/// ([`systems_of_lists`]).
 pub fn relink_saved_results(
     database_path: &Path,
     configured: &HashMap<String, ConfiguredCatalogue>,
+    systems: &HashMap<String, String>,
 ) -> Result<crate::database::RelinkReport, String> {
     let installed: Vec<crate::database::InstalledList> = configured
         .values()
@@ -1693,24 +1778,166 @@ pub fn relink_saved_results(
     let mut report = database
         .relink_results_to_unchanged_lists(&installed)
         .map_err(|e| e.to_string())?;
+    // A list without a system may have lost it by the person's own Undo: what
+    // was checked with that choice stays marked.
+    let with_system: Vec<_> = installed
+        .iter()
+        .filter(|list| {
+            configured
+                .get(&list.source_id)
+                .is_some_and(|row| !row.needs_system)
+        })
+        .cloned()
+        .collect();
+    match database.clear_marks_of_moved_lists(&with_system, systems) {
+        Ok(cleared) => report.relinked += cleared,
+        Err(error) => {
+            report.incomplete = true;
+            log::warn!("results of moved lists were not kept: {error}");
+        }
+    }
     // A list with new content (a newer release of the same list): a
     // verified result is kept when the entry it matched is in the new list
     // unchanged. Results without a match are not carried: the new list may
     // list the game now.
-    match relink_by_matched_entry(&mut database, configured, &installed) {
+    // A list that kept its id first. What it no longer has may be in another
+    // one: the ids of a No-Intro pack begin anew with each pack, so the same id
+    // can be another list now.
+    let mut left = Vec::new();
+    match keep_results_of_updated_lists(&mut database, configured, &installed) {
+        Ok((kept, others)) => {
+            report.relinked += kept.relinked;
+            report.changed_meanwhile += kept.changed_meanwhile;
+            left = others;
+        }
+        Err(error) => {
+            report.incomplete = true;
+            log::warn!("results of updated lists were not kept by their entries: {error}");
+        }
+    }
+    match relink_by_matched_entry(&mut database, configured, &installed, left) {
         Ok(by_entry) => {
             report.relinked += by_entry.relinked;
+            report.changed_meanwhile += by_entry.changed_meanwhile;
             report.already_there += by_entry.already_there;
             report.no_equal_list = report.no_equal_list.saturating_sub(by_entry.relinked);
         }
-        Err(error) => log::warn!("results were not carried over by their entries: {error}"),
-    }
-    match keep_results_of_updated_lists(&mut database, configured, &installed) {
-        Ok(kept) => report.relinked += kept.relinked,
         Err(error) => {
-            log::warn!("results of updated lists were not kept by their entries: {error}")
+            report.incomplete = true;
+            log::warn!("results were not carried over by their entries: {error}");
         }
     }
+    Ok(report)
+}
+
+/// Whether a list shown as `display` is the one that calls itself `name`.
+fn is_list_named(display: &str, name: &str) -> bool {
+    let shown = display.split(" \u{b7} release ").next().unwrap_or(display);
+    let shown = shown.split(" (older revision").next().unwrap_or(shown);
+    shown.trim() == name || (shown.split_once(": ")).is_some_and(|(_, shown)| shown.trim() == name)
+}
+
+/// The list in use that a replaced one is now: the one with the very same
+/// content, or its newer form. `None`: no list in use is that one.
+fn list_now<'a>(
+    replaced: &crate::database::ReplacedList,
+    configured: &'a HashMap<String, ConfiguredCatalogue>,
+) -> Option<&'a str> {
+    let in_use = || configured.values().filter(|list| list.sha256.is_some());
+    let mut same = in_use().filter(|list| list.sha256.as_ref() == Some(&replaced.sha256));
+    if let (Some(one), None) = (same.next(), same.next()) {
+        return Some(&one.source_id);
+    }
+    let named = |list: &ConfiguredCatalogue| {
+        (replaced.name.as_deref()).is_some_and(|name| is_list_named(&list.display_name, name))
+    };
+    let at_its_id = in_use().find(|list| list.source_id == replaced.source_id);
+    if let Some(list) = at_its_id
+        && named(list)
+    {
+        return Some(&list.source_id);
+    }
+    // The dated and the numbered form have the same name.
+    let numbered = is_numbered(replaced.revision.as_deref());
+    let other_form = |list: &ConfiguredCatalogue| {
+        let label = list.display_name.split(" \u{b7} release ").nth(1);
+        label.is_some_and(|label| is_numbered(Some(label)) != numbered)
+    };
+    let newer = in_use()
+        .filter(|list| named(list))
+        .min_by_key(|list| (other_form(list), list.older_part, &list.source_id));
+    // A list of a pack shows its own name, so this id is another list now. One
+    // the person named is taken by its id.
+    let a_packs = |list: &&ConfiguredCatalogue| list.display_name.starts_with("No-Intro: ");
+    newer
+        .or_else(|| at_its_id.filter(|list| !a_packs(list)))
+        .map(|list| list.source_id.as_str())
+}
+
+/// For lists that were just saved: first every result that still holds is
+/// carried over ([`relink_saved_results`]). Of the others of the `changed`
+/// lists and of those an import let go (`gone`), the verified ones stand by
+/// the older revision until their next check, and the rest is marked for it.
+/// Of lists that were `taken_back` (Undo) none stands by them. So the library never shows a
+/// game as unverified that is only waiting to be carried over, and when this is
+/// cut off, doing it again finishes it.
+pub fn carry_over_then_mark(
+    database_path: &Path,
+    configured: &HashMap<String, ConfiguredCatalogue>,
+    systems: &HashMap<String, String>,
+    changed: &[String],
+    gone: &[String],
+    taken_back: &BTreeSet<String>,
+) -> Result<crate::database::RelinkReport, String> {
+    use crate::database::InstalledList;
+    let report = relink_saved_results(database_path, configured, systems)?;
+    if report.incomplete {
+        // Marking now would mark what only waits to be carried over.
+        return Err("some saved results could not be carried over yet".into());
+    }
+    let content = |id: &String| {
+        let list = configured.get(id)?;
+        Some((list, list.sha256.clone()?))
+    };
+    let places: Vec<InstalledList> = changed
+        .iter()
+        .filter_map(|id| {
+            let (list, sha256) = content(id)?;
+            Some(InstalledList {
+                source_id: id.clone(),
+                sha256,
+                path: list.path.clone(),
+            })
+        })
+        .collect();
+    let lists: Vec<(String, Option<String>)> = changed
+        .iter()
+        .map(|id| (id.clone(), content(id).map(|(_, sha256)| sha256)))
+        .collect();
+    let mut database = Database::open_or_create(database_path).map_err(|e| e.to_string())?;
+    database
+        .name_the_place_of_moved_lists(&places)
+        .and_then(|_| {
+            let content: HashMap<&str, &str> = configured
+                .values()
+                .filter_map(|list| Some((list.source_id.as_str(), list.sha256.as_deref()?)))
+                .collect();
+            let ids: Vec<String> = (changed.iter().chain(gone))
+                .filter(|id| !taken_back.contains(*id))
+                .cloned()
+                .collect();
+            let moves: Vec<_> = database
+                .lists_replaced(&ids, &content)?
+                .into_iter()
+                .filter_map(|list| {
+                    let now = list_now(&list, configured).map(str::to_string);
+                    (now.as_ref() != Some(&list.source_id)).then_some((list, now))
+                })
+                .collect();
+            database.let_results_follow(&moves)
+        })
+        .and_then(|_| database.mark_results_of_other_content(&lists, taken_back))
+        .map_err(|e| e.to_string())?;
     Ok(report)
 }
 
@@ -1728,14 +1955,16 @@ fn relink_by_matched_entry(
     database: &mut Database,
     configured: &HashMap<String, ConfiguredCatalogue>,
     installed: &[crate::database::InstalledList],
+    left: Vec<crate::database::GoneResult>,
 ) -> Result<crate::database::RelinkReport, String> {
     let known: std::collections::HashSet<&str> = installed
         .iter()
         .map(|list| list.source_id.as_str())
         .collect();
-    let gone = database
+    let mut gone = database
         .verified_results_of_gone_lists(&known)
         .map_err(|e| e.to_string())?;
+    gone.extend(left);
     if gone.is_empty() {
         return Ok(Default::default());
     }
@@ -1747,11 +1976,11 @@ fn relink_by_matched_entry(
             .or_default()
             .push(result);
     }
-    let mut moves: Vec<(i64, i64, &crate::database::InstalledList)> = Vec::new();
+    let mut moves: Vec<crate::database::EntryMove<'_>> = Vec::new();
     for ((ecosystem, name), results) in by_list {
         let lower = name.to_ascii_lowercase();
         // Only lists whose name or file says they are this list are read.
-        let mut same: Vec<(&crate::database::InstalledList, Dumps)> = Vec::new();
+        let mut same: Vec<(&crate::database::InstalledList, Option<String>, Entries)> = Vec::new();
         for list in installed {
             let Some(row) = configured.get(&list.source_id) else {
                 continue;
@@ -1778,17 +2007,14 @@ fn relink_by_matched_entry(
             {
                 continue;
             }
-            let entries = dumps_of(&parsed);
-            same.push((list, entries));
+            let entries = entries_of(&parsed);
+            // What a check would record: the list's own version.
+            same.push((list, parsed.source.version.clone(), entries));
         }
-        // Exactly one newer form of the list, or none is chosen.
-        let [(list, entries)] = same.as_slice() else {
-            continue;
-        };
+        let mut before = ListsBefore::default();
         for result in results {
-            let only = still_the_only_entry(entries, result);
-            if only {
-                moves.push((result.id, result.archive_id, list));
+            if let Some(chosen) = list_for(&same, result, &mut before) {
+                moves.push(chosen);
             }
         }
     }
@@ -1804,57 +2030,266 @@ fn relink_by_matched_entry(
     Ok(report)
 }
 
-/// Per (size, algorithm, value): every (game, file) a list gives it.
-type Dumps = HashMap<(u64, String, String), BTreeSet<(String, String)>>;
+/// Whether `one` is the newer form of a list; when that cannot be said, a dated
+/// one before a numbered one, and then always the same one.
+fn is_newer(
+    one: &(&crate::database::InstalledList, Option<String>),
+    than: &(&crate::database::InstalledList, Option<String>),
+) -> bool {
+    use std::cmp::Ordering;
+    let (a, b) = (one.1.as_deref(), than.1.as_deref());
+    let dated = |text: Option<&str>| text.is_some() && !is_numbered(text);
+    match a
+        .zip(b)
+        .and_then(|(a, b)| super::catalogue_import::compare_revisions(a, b))
+    {
+        Some(Ordering::Greater) => true,
+        Some(Ordering::Less) => false,
+        _ if dated(a) != dated(b) => dated(a),
+        _ => one.0.source_id < than.0.source_id,
+    }
+}
 
-fn dumps_of(parsed: &super::model::ParsedDat) -> Dumps {
-    let mut entries: Dumps = HashMap::new();
+/// Whether a version is one of the numbered form of a No-Intro list, in which
+/// every name begins with a release number.
+fn is_numbered(version: Option<&str>) -> bool {
+    version.is_some_and(|version| version.starts_with('#'))
+}
+
+/// A revision of a list, with its version and what it says.
+type Revision<'a> = (&'a crate::database::InstalledList, Option<String>, Entries);
+
+/// The newest of these revisions, and what it says.
+fn newest_of<'a, 'b>(
+    having: &[&'b Revision<'a>],
+) -> Option<(
+    (&'a crate::database::InstalledList, Option<String>),
+    &'b Entries,
+)> {
+    having
+        .iter()
+        .map(|(list, version, entries)| ((*list, version.clone()), entries))
+        .reduce(
+            |best, one| {
+                if is_newer(&one.0, &best.0) { one } else { best }
+            },
+        )
+}
+
+/// The form of its list a result goes to, with what that calls the dump.
+///
+/// The dated and the numbered form name every game differently: a result stays
+/// with the form it was found in, and where that is not known the one without
+/// numbers comes first. Within a form every revision that has the dump gives it
+/// the very same entry, and the newest counts (an older one may be kept for what
+/// the newer lacks); or the newest has a corrected name for the very same dump.
+fn list_for<'a>(
+    same: &[Revision<'a>],
+    result: &'a crate::database::GoneResult,
+    before: &mut ListsBefore,
+) -> Option<crate::database::EntryMove<'a>> {
+    let key = before.dump_key(result)?;
+    let mut forms = vec![false, true];
+    if result.revision.is_some() {
+        let its = is_numbered(result.revision.as_deref());
+        forms.sort_by_key(|form| *form != its);
+    }
+    let forms: Vec<Vec<_>> = forms
+        .into_iter()
+        .map(|numbered| {
+            same.iter()
+                .filter(|(_, version, entries)| {
+                    is_numbered(version.as_deref()) == numbered
+                        && !entries.named(&key, result).is_empty()
+                })
+                .collect()
+        })
+        .filter(|having: &Vec<_>| !having.is_empty())
+        .collect();
+    for having in &forms {
+        if having
+            .iter()
+            .all(|(.., entries)| still_the_only_entry(entries, &key, result, before))
+        {
+            let ((list, revision), _) = newest_of(having)?;
+            return Some((result, list, revision, None));
+        }
+    }
+    let ((list, revision), entries) = newest_of(forms.first()?)?;
+    let named = entries.named(&key, result);
+    let [(game, rom)] = named.as_slice() else {
+        return None;
+    };
+    // A game of several files is looked at again as a whole.
+    let same_form = result.revision.is_none()
+        || is_numbered(result.revision.as_deref()) == is_numbered(revision.as_deref());
+    (same_form && !entries.sets.contains_key(game.as_str()))
+        .then(|| (result, list, revision, Some((game.clone(), rom.clone()))))
+}
+
+/// An algorithm and a checksum.
+type Dump = (String, String);
+/// A file of a game: name, size, SHA-1, MD5, CRC32.
+type SetMember = (
+    String,
+    Option<u64>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+/// What a list says, for comparing saved results with it.
+struct Entries {
+    /// Every (game, file, size) a list gives a dump.
+    dumps: HashMap<Dump, BTreeSet<(String, String, Option<u64>)>>,
+    /// The files of each game that has more than one.
+    sets: HashMap<String, BTreeSet<SetMember>>,
+}
+
+impl Entries {
+    /// What the list calls the dump a result matched. A CRC32 is no proof
+    /// without the size; a full hash needs none, and the size saved with the
+    /// result is that of the file, which for a zipped game is the ZIP.
+    fn named(&self, key: &Dump, result: &crate::database::GoneResult) -> Vec<(String, String)> {
+        let any_size = key.0 != "crc32";
+        let named: BTreeSet<_> = (self.dumps.get(key).into_iter().flatten())
+            .filter(|(.., size)| any_size || *size == Some(result.entry.size))
+            .map(|(game, rom, _)| (game.clone(), rom.clone()))
+            .collect();
+        named.into_iter().collect()
+    }
+}
+
+fn entries_of(parsed: &super::model::ParsedDat) -> Entries {
+    let lower = |value: &Option<String>| value.as_ref().map(|value| value.to_ascii_lowercase());
+    let mut entries = Entries {
+        dumps: HashMap::new(),
+        sets: HashMap::new(),
+    };
     for game in &parsed.games {
         for rom in &game.roms {
-            let Some(size) = rom.size_bytes else { continue };
             for (algorithm, value) in [
                 ("sha1", &rom.sha1),
                 ("md5", &rom.md5),
                 ("crc32", &rom.crc32),
                 ("sha256", &rom.sha256),
             ] {
-                if let Some(value) = value {
+                if let Some(value) = lower(value) {
                     entries
-                        .entry((size, algorithm.into(), value.to_ascii_lowercase()))
+                        .dumps
+                        .entry((algorithm.into(), value))
                         .or_default()
-                        .insert((game.name.clone(), rom.name.clone()));
+                        .insert((game.name.clone(), rom.name.clone(), rom.size_bytes));
                 }
             }
+        }
+        if game.roms.len() > 1 {
+            let set = entries.sets.entry(game.name.clone()).or_default();
+            set.extend(game.roms.iter().map(|rom| {
+                (
+                    rom.name.clone(),
+                    rom.size_bytes,
+                    lower(&rom.sha1),
+                    lower(&rom.md5),
+                    lower(&rom.crc32),
+                )
+            }));
         }
     }
     entries
 }
 
-/// Whether `entries` still gives the dump of `entry` exactly the entry the
-/// result matched, and no other: a second game with the same dump would make
-/// a new check say "several matches", never one.
-fn still_the_only_entry(entries: &Dumps, result: &crate::database::GoneResult) -> bool {
+/// The lists as they were when results were found in them, where their files
+/// are still there unchanged (a pack used before is kept for Undo). Each is
+/// read once, and only when a result needs it.
+#[derive(Default)]
+struct ListsBefore(HashMap<(PathBuf, String), Option<Entries>>);
+
+impl ListsBefore {
+    fn list_of(&mut self, result: &crate::database::GoneResult) -> Option<&Entries> {
+        let its = result.its_list.as_ref()?;
+        if !self.0.contains_key(its) {
+            let limits = super::limits::DatLimits::default();
+            let (path, digest) = its;
+            let unchanged = super::catalogue_selection::bounded_sha256(path, limits.max_file_size)
+                .is_ok_and(|now| now == *digest);
+            let read = unchanged
+                .then(|| super::parsers::parse_dat_file(path, limits).ok())
+                .flatten()
+                .map(|parsed| entries_of(&parsed.dat));
+            self.0.insert(its.clone(), read);
+        }
+        self.0.get(its)?.as_ref()
+    }
+
+    /// The dump a result matched. One found after its file's header was taken
+    /// off was saved without the checksum: the list it was found in has it.
+    fn dump_key(&mut self, result: &crate::database::GoneResult) -> Option<Dump> {
+        let entry = &result.entry;
+        if !entry.value.is_empty() {
+            return Some((algorithm_key(&entry.algorithm), entry.value.clone()));
+        }
+        let algorithm = algorithm_key(entry.algorithm.split(' ').next()?);
+        let list = self.list_of(result)?;
+        let mut keys = list.dumps.iter().filter(|(key, named)| {
+            key.0 == algorithm
+                && named
+                    .iter()
+                    .any(|(game, rom, _)| *game == entry.game && *rom == entry.rom)
+        });
+        let key = keys.next()?.0.clone();
+        keys.next().is_none().then_some(key)
+    }
+}
+
+/// Whether `entries` still gives the dump exactly the entry the result matched,
+/// and no other: a second game with the same dump would make a new check say
+/// "several matches", never one. Of a game with several files (a disc with its
+/// tracks) all must be as they were: its saved tracks or its earlier list say.
+fn still_the_only_entry(
+    entries: &Entries,
+    key: &Dump,
+    result: &crate::database::GoneResult,
+    before: &mut ListsBefore,
+) -> bool {
     let entry = &result.entry;
-    let key = (
-        entry.size,
-        algorithm_key(&entry.algorithm),
-        entry.value.clone(),
-    );
-    entries.get(&key).is_some_and(|named| {
-        named.len() == 1 && named.contains(&(entry.game.clone(), entry.rom.clone()))
-    })
+    if entries.named(key, result) != [(entry.game.clone(), entry.rom.clone())] {
+        return false;
+    }
+    match entries.sets.get(&entry.game) {
+        None => true,
+        Some(files) => match &result.tracks {
+            // A loose disc was saved with what every track of it is.
+            Some(tracks) => {
+                let listed = files
+                    .iter()
+                    .filter(|(name, ..)| !name.to_ascii_lowercase().ends_with(".cue"));
+                let mut listed: Vec<_> = listed.map(|(_, _, sha1, ..)| sha1.as_ref()).collect();
+                listed.sort();
+                listed == tracks.iter().map(Some).collect::<Vec<_>>()
+            }
+            None => before
+                .list_of(result)
+                .is_some_and(|then| then.sets.get(&entry.game) == Some(files)),
+        },
+    }
 }
 
 /// A list that kept its id and got new content (a managed list updated in
 /// place): a verified result is kept, with no game read, when the very entry
 /// it matched is in the new content unchanged. It then names the new digest.
-/// Every other result of the list stays as it was and is checked again;
-/// nothing is promoted.
+/// Every other result of the list is returned; nothing is promoted.
 fn keep_results_of_updated_lists(
     database: &mut Database,
     configured: &HashMap<String, ConfiguredCatalogue>,
     installed: &[crate::database::InstalledList],
-) -> Result<crate::database::RelinkReport, String> {
+) -> Result<
+    (
+        crate::database::RelinkReport,
+        Vec<crate::database::GoneResult>,
+    ),
+    String,
+> {
     let outdated = database
         .verified_results_of_updated_lists(installed, &|id| {
             configured.get(id).and_then(|list| list.revision.clone())
@@ -1870,7 +2305,11 @@ fn keep_results_of_updated_lists(
             .or_default()
             .push(result);
     }
-    let mut keeps: Vec<(i64, &crate::database::InstalledList, Option<String>)> = Vec::new();
+    let mut keeps: Vec<(
+        &crate::database::GoneResult,
+        &crate::database::InstalledList,
+        Option<String>,
+    )> = Vec::new();
     for (id, results) in by_list {
         let Some(list) = installed.iter().find(|list| list.source_id == id) else {
             continue;
@@ -1884,15 +2323,18 @@ fn keep_results_of_updated_lists(
         let its_ecosystem = serde_json::to_value(parsed.source.ecosystem)
             .ok()
             .and_then(|v| v.as_str().map(str::to_string));
-        let entries = dumps_of(&parsed);
-        let revision = configured.get(id).and_then(|list| list.revision.clone());
+        let entries = entries_of(&parsed);
+        let mut before = ListsBefore::default();
+        let revision = parsed.source.version.clone();
         for result in results {
             // Still the same list: its own name and kind, as the result saw it.
             if parsed.source.name.as_deref() == Some(result.list.as_str())
                 && its_ecosystem.as_deref() == Some(result.ecosystem.as_str())
-                && still_the_only_entry(&entries, result)
+                && before
+                    .dump_key(result)
+                    .is_some_and(|key| still_the_only_entry(&entries, &key, result, &mut before))
             {
-                keeps.push((result.id, list, revision.clone()));
+                keeps.push((result, list, revision.clone()));
             }
         }
     }
@@ -1904,7 +2346,12 @@ fn keep_results_of_updated_lists(
         report.relinked,
         outdated.len()
     );
-    Ok(report)
+    let kept: std::collections::HashSet<i64> = keeps.iter().map(|(result, ..)| result.id).collect();
+    let left = outdated
+        .into_iter()
+        .filter(|result| !kept.contains(&result.id))
+        .collect();
+    Ok((report, left))
 }
 
 /// The configured catalogue stores, loaded once for a plan and its run.
@@ -2685,6 +3132,9 @@ enum Seen {
     Probable(Option<String>),
     /// Several entries fit, or the evidence conflicts.
     Ambiguous,
+    /// Like [`Self::Ambiguous`], because only some of its tracks or files
+    /// match: another revision of the same disc does that too.
+    SomeOfIt,
     /// Some of the game's disks match, and which; not the whole game.
     Partly(String),
     /// Exact matches only, but maybe not the whole game.
@@ -2713,6 +3163,11 @@ impl Seen {
                 if detail.starts_with(super::dim_contents::PARTLY) =>
             {
                 Self::Partly(detail)
+            }
+            DatVerificationState::Conflicting { detail }
+                if detail == super::chd_track_audit::FIRST_TRACK_ONLY =>
+            {
+                Self::SomeOfIt
             }
             DatVerificationState::AmbiguousMultipleCandidates { .. }
             | DatVerificationState::Conflicting { .. } => Self::Ambiguous,
@@ -3563,9 +4018,12 @@ fn own_lists_first(seen: &[Seen], pool: &[PoolCatalogue]) -> Vec<Seen> {
 /// and among the saved rows. Alone, a list decides as it always did. One
 /// helper for the one place the answers are judged.
 fn settle(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
-    let Some(better) = without_lesser_doubts(seen, ranks) else {
+    let newest = newest_revisions_first(seen, ranks);
+    let asked = newest.as_deref().unwrap_or(seen);
+    let better = without_lesser_doubts(asked, ranks);
+    if newest.is_none() && better.is_none() {
         return settle_better_first(seen, names, ranks);
-    };
+    }
     // Set aside or not, every match must be about the same read.
     let mut proofs = seen.iter().filter_map(|answer| match answer {
         Seen::Verified(identity) => Some(identity),
@@ -3576,7 +4034,82 @@ fn settle(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
     {
         return Settled::Unsettled("The file changed while it was being checked".into());
     }
-    settle_better_first(&better, names, ranks)
+    settle_better_first(better.as_deref().unwrap_or(asked), names, ranks)
+}
+
+/// Whether a list matched the file by a full checksum.
+fn proves(answer: &Seen) -> bool {
+    matches!(answer, Seen::Verified(identity) if matches!(
+        &identity.verification_state,
+        DatVerificationState::VerifiedSingleMatch { algorithm }
+            if exact_by_full_hash(algorithm)
+                || super::header_match::FULL_HASHES_AFTER_HEADER_REMOVAL
+                    .contains(&algorithm.as_str())
+    ))
+}
+
+/// What is left of an older revision speaks only where no list in its newest
+/// form proves the file: a disc whose second track was corrected shares its
+/// first with the old one, and is not doubtful for that. Its own match gives
+/// way to a list of the same weight or a better one
+/// ([`super::release_names::weight_of`]) that names the file otherwise. The
+/// other way round, a file the older revision proves is not doubtful because
+/// a newer list of its weight, or a lesser one, knows some of its tracks.
+/// `None` when there is no older revision to weigh.
+fn newest_revisions_first(seen: &[Seen], ranks: &[u8]) -> Option<Vec<Seen>> {
+    use super::release_names::{ranks_as_older_part, weight_of};
+    let older = |index: usize| {
+        ranks
+            .get(index)
+            .is_some_and(|rank| ranks_as_older_part(*rank))
+    };
+    if !(0..seen.len()).any(older) {
+        return None;
+    }
+    // A MAME software list proves a file and never names it: no weight.
+    let weight = |index: usize| {
+        ranks
+            .get(index)
+            .filter(|rank| **rank != u8::MAX)
+            .map(|rank| weight_of(*rank))
+    };
+    let name = |index: usize| match &seen[index] {
+        Seen::Verified(identity) => identity.canonical.canonical_dat_name.as_deref(),
+        _ => None,
+    };
+    let (by_older, by_newest): (Vec<usize>, Vec<usize>) = (0..seen.len())
+        .filter(|index| proves(&seen[*index]))
+        .partition(|index| older(*index));
+    // Those of `proofs` by a list that weighs no less than the one at `index`.
+    let above = |proofs: &[usize], index: usize| -> Vec<usize> {
+        let weighs = |one: &usize| weight(*one).is_some_and(|one| Some(one) <= weight(index));
+        proofs.iter().copied().filter(weighs).collect()
+    };
+    let aside = |index: usize| {
+        let newest = above(&by_newest, index);
+        match &seen[index] {
+            Seen::Verified(_) if older(index) => {
+                !newest.is_empty() && !newest.iter().any(|one| name(*one) == name(index))
+            }
+            _ if older(index) => !by_newest.is_empty(),
+            Seen::SomeOfIt | Seen::NotWhole => {
+                newest.is_empty() && !above(&by_older, index).is_empty()
+            }
+            _ => false,
+        }
+    };
+    Some(
+        seen.iter()
+            .enumerate()
+            .map(|(index, answer)| {
+                if aside(index) {
+                    Seen::NoEntry
+                } else {
+                    answer.clone()
+                }
+            })
+            .collect(),
+    )
 }
 
 /// The answers with the doubts of lesser lists set aside, when a better one
@@ -3596,15 +4129,6 @@ fn without_lesser_doubts(seen: &[Seen], ranks: &[u8]) -> Option<Vec<Seen>> {
             .get(index)
             .filter(|rank| **rank != u8::MAX)
             .map(|rank| super::release_names::weight_of(*rank))
-    };
-    let proves = |answer: &Seen| {
-        matches!(answer, Seen::Verified(identity) if matches!(
-            &identity.verification_state,
-            DatVerificationState::VerifiedSingleMatch { algorithm }
-                if exact_by_full_hash(algorithm)
-                    || super::header_match::FULL_HASHES_AFTER_HEADER_REMOVAL
-                        .contains(&algorithm.as_str())
-        ))
     };
     let name = |answer: &Seen| match answer {
         Seen::Verified(identity) => identity.canonical.canonical_dat_name.clone(),
@@ -3730,7 +4254,10 @@ fn settle_among(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
         }
         return Settled::Unsettled(format!("Not settled by {}: {why}", names[index]));
     }
-    if let Some(index) = seen.iter().position(|s| matches!(s, Seen::Ambiguous)) {
+    if let Some(index) = seen
+        .iter()
+        .position(|s| matches!(s, Seen::Ambiguous | Seen::SomeOfIt))
+    {
         return Settled::Ambiguous(format!("{}{LISTED_MORE_THAN_ONCE}", names[index]));
     }
     // Like the above, another list's match does not settle it.
@@ -3917,8 +4444,8 @@ fn same_result(
 /// verified or ambiguous (#501).
 fn seen_for_finding(identity: PersistedLibraryDatIdentity, member_hit: bool) -> Seen {
     match Seen::of(identity) {
-        seen @ (Seen::Verified(_) | Seen::Ambiguous | Seen::Partly(_)) => seen,
-        _ if member_hit => Seen::Ambiguous,
+        seen @ (Seen::Verified(_) | Seen::Ambiguous | Seen::SomeOfIt | Seen::Partly(_)) => seen,
+        _ if member_hit => Seen::SomeOfIt,
         seen => seen,
     }
 }
@@ -4018,7 +4545,9 @@ fn carry_not_listed(
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
     let rules = RuleDates::read(database_path);
     let mut by_set: BTreeMap<String, Vec<crate::database::CatalogueSetNoMatch>> = BTreeMap::new();
-    for item in group.items.iter().filter(|item| !item.remote) {
+    // One that is verified by an older revision is asked afresh.
+    let unanswered = |item: &&ReauditItem| !item.remote && item.status.is_none();
+    for item in group.items.iter().filter(unanswered) {
         unless_stopped(Some(cancel))?;
         let Some(record) = db
             .catalogue_set_no_match_for(item.archive_id)
@@ -4210,7 +4739,7 @@ fn screen_pool(
                 // never "not listed".
                 let seen = match Seen::of_reason(&exclusion.reason) {
                     Seen::NotWhole => Seen::NotWhole,
-                    _ if screened.member_hits.contains(&exclusion.path) => Seen::Ambiguous,
+                    _ if screened.member_hits.contains(&exclusion.path) => Seen::SomeOfIt,
                     seen => seen,
                 };
                 this.insert(*id, seen);
@@ -5072,6 +5601,25 @@ fn run_locked(
                 .and_then(|t| t.save_withheld.clone())
             {
                 report.warnings.push(withheld);
+            }
+            // Its system's only list has answered: no older result is left.
+            if group.pool.is_empty()
+                && outcome.totals.is_some()
+                && let Some(sha256) = &outcome.catalogue_sha256
+            {
+                let asked: Vec<i64> = (set.iter())
+                    .filter(|item| item.status == Some(SavedDatEvidenceStatus::OlderRevision))
+                    .map(|item| item.archive_id)
+                    .collect();
+                if !asked.is_empty()
+                    && let Err(error) = Database::open_existing(database_path).and_then(|mut db| {
+                        db.end_older_results_answered_by(&group.source_id, sha256, &asked)
+                    })
+                {
+                    report.warnings.push(format!(
+                        "Results by an earlier revision could not be ended: {error}"
+                    ));
+                }
             }
             // The notes explain, after a restart, why a row is still not
             // current. Failing to write one never undoes a saved set, but

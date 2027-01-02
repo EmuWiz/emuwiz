@@ -833,6 +833,8 @@ pub(super) enum RowFilter {
     NoMatch,
     /// Not checked against the catalogues yet.
     NotChecked,
+    /// Checked before; its lists changed since, so it is checked again.
+    CheckedBefore,
     /// A second copy of a game: its catalogue name is already the name of
     /// another copy beside it on the page. Nothing is renamed or merged.
     SecondCopy,
@@ -851,11 +853,12 @@ pub(super) enum RowFilter {
 impl RowFilter {
     /// The pills that between them hold every game exactly once, in the
     /// order they are shown: their counts always add up to All.
-    pub(super) const PARTS: [RowFilter; 14] = [
+    pub(super) const PARTS: [RowFilter; 15] = [
         RowFilter::Ready,
         RowFilter::Review,
         RowFilter::LeftOut,
         RowFilter::NotChecked,
+        RowFilter::CheckedBefore,
         RowFilter::NoMatch,
         RowFilter::NeedsCatalogue,
         RowFilter::FileChanged,
@@ -900,6 +903,7 @@ pub(super) fn part_of(
     }
     match not_ready(state, row) {
         Some(NotReady::AwaitingFirstCheck) => RowFilter::NotChecked,
+        Some(NotReady::CheckedBefore) => RowFilter::CheckedBefore,
         Some(NotReady::CheckedNoMatch) => RowFilter::NoMatch,
         Some(NotReady::NoSuitableCatalogue) => RowFilter::NeedsCatalogue,
         Some(NotReady::VerificationRequired) => RowFilter::FileChanged,
@@ -1084,11 +1088,16 @@ pub(super) fn check_again_paths(state: &RuleState) -> Vec<std::path::PathBuf> {
                 && catalogue_route::state_of(state, row).is_some()
                 && !settled_against_current_lists(state, row)
                 // A game never checked is not checked "again": it is under
-                // "Awaiting first check" only, with its own Check button.
+                // "Awaiting first check" only, with its own Check button;
+                // so is one that waits to be checked again by its group.
                 // One that cannot be reached cannot be read either.
                 && !matches!(
                     not_ready(state, row),
-                    Some(NotReady::AwaitingFirstCheck | NotReady::OutOfReach)
+                    Some(
+                        NotReady::AwaitingFirstCheck
+                            | NotReady::CheckedBefore
+                            | NotReady::OutOfReach
+                    )
                 )
         })
         .map(|row| row.source.clone())
@@ -3111,6 +3120,8 @@ pub(super) fn row_group(
 pub(super) enum NotReady {
     /// Never read: the background identification gets to it.
     AwaitingFirstCheck,
+    /// Read before; its lists changed since, so it is checked again.
+    CheckedBefore,
     /// Its earlier check no longer holds (the file changed): read again.
     VerificationRequired,
     /// Checked, and no installed list has it: another list can change that,
@@ -3132,6 +3143,7 @@ impl NotReady {
     pub(super) fn chip(self) -> &'static str {
         match self {
             Self::AwaitingFirstCheck => "Awaiting first check",
+            Self::CheckedBefore => "Checked before",
             Self::VerificationRequired => "File changed",
             Self::CheckedNoMatch => "Checked: no match",
             Self::NoSuitableCatalogue => "Needs a catalogue",
@@ -3311,13 +3323,18 @@ pub(super) fn not_ready(state: &RuleState, row: &RuleRow) -> Option<NotReady> {
         && row.refusal.is_none()
         && matches!(
             group,
-            RenameGroup::NotCheckedYet | RenameGroup::CheckedNoMatch | RenameGroup::NeedsDecision
+            RenameGroup::NotCheckedYet
+                | RenameGroup::CheckedBefore
+                | RenameGroup::CheckedNoMatch
+                | RenameGroup::NeedsDecision
         )
     {
-        if matches!(
-            state.check_games.outcome_of(&row.source),
-            Some(check_games::GameOutcome::Outdated(_))
-        ) {
+        if group != RenameGroup::CheckedBefore
+            && matches!(
+                state.check_games.outcome_of(&row.source),
+                Some(check_games::GameOutcome::Outdated(_))
+            )
+        {
             return Some(NotReady::VerificationRequired);
         }
         match catalogue_route::state_of(state, row) {
@@ -3340,6 +3357,7 @@ pub(super) fn not_ready(state: &RuleState, row: &RuleRow) -> Option<NotReady> {
                 });
             }
             Some(CheckState::NotCheckedYet) => return Some(NotReady::AwaitingFirstCheck),
+            Some(CheckState::CheckedBefore) => return Some(checked_before(row)),
             Some(
                 CheckState::CatalogueNotInstalled
                 | CheckState::CatalogueInstalledButUnassigned
@@ -3351,11 +3369,21 @@ pub(super) fn not_ready(state: &RuleState, row: &RuleRow) -> Option<NotReady> {
     }
     match group {
         RenameGroup::NotCheckedYet => Some(NotReady::AwaitingFirstCheck),
+        RenameGroup::CheckedBefore => Some(checked_before(row)),
         RenameGroup::CannotRenameHere => Some(NotReady::CannotRenameHere),
         RenameGroup::TitleOnly => Some(NotReady::TitleOnly),
         RenameGroup::CheckedNoMatch => Some(NotReady::CheckedNoMatch),
         RenameGroup::NeedsDecision => Some(NotReady::NeedsDecision),
         RenameGroup::Ready | RenameGroup::LeftAsIs => None,
+    }
+}
+
+/// The group of a game checked before: a changed file has its own.
+fn checked_before(row: &RuleRow) -> NotReady {
+    use archivefs_core::dat::rom_organisation::name_sources::is_checked_before_file_changed;
+    match &row.preview {
+        Err(why) if is_checked_before_file_changed(why) => NotReady::VerificationRequired,
+        _ => NotReady::CheckedBefore,
     }
 }
 

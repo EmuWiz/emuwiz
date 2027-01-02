@@ -103,11 +103,27 @@ const PART: u8 = 4;
 /// official list can have.
 const UNOFFICIAL: u8 = 8;
 
+/// What is added for what is left of an older revision: every list in its
+/// newest form names a game before it.
+/// Nothing [`naming_rank`] gives reaches it.
+const OLDER: u8 = 16;
+
+/// `rank` for what is left of an older revision.
+pub(crate) fn rank_of_older_part(rank: u8) -> u8 {
+    if rank == u8::MAX { rank } else { rank | OLDER }
+}
+
+/// Whether `rank` is that of what is left of an older revision.
+pub(crate) fn ranks_as_older_part(rank: u8) -> bool {
+    rank != u8::MAX && rank & OLDER != 0
+}
+
 /// How much a list with `rank` has to say against another: 0 a game list, 1 a
 /// list of a part of the system, 2 one of unofficial releases. A match by a
-/// lower one stands, whatever a higher one is unsure of.
+/// lower one stands, whatever a higher one is unsure of. What is left of an
+/// older revision weighs what its list does.
 pub fn weight_of(rank: u8) -> u8 {
-    (rank / PART).min(2)
+    ((rank & !OLDER) / PART).min(2)
 }
 
 /// Whether a list, by its own name, holds aftermarket, homebrew, translated or

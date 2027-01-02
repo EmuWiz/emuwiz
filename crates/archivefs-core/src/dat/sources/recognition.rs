@@ -430,6 +430,28 @@ pub fn apply_automatic_matches(
     apply_safe_matches(config_path, &revision, &registry, &matches).map(Some)
 }
 
+/// Sets the systems that are certain for these catalogues, just checked, as
+/// [`apply_automatic_matches`] would, for the caller to save with them.
+pub(crate) fn set_certain_systems(registry: &mut DatSourceRegistry, ids: &[String], batch: &str) {
+    for id in ids {
+        let Some(entry) = registry.get_mut(id) else {
+            continue;
+        };
+        if entry.platform.is_some() || entry.automatic_system_declined {
+            continue;
+        }
+        let Some(found) = safe_match(entry, &recognition_state(entry)) else {
+            continue;
+        };
+        entry.platform = Some(found.platform.to_string());
+        entry.platform_recognised_from = Some(found.header_name);
+        entry.recognition_receipt = Some(RecognitionReceipt {
+            batch: batch.to_string(),
+            platform: found.platform.to_string(),
+        });
+    }
+}
+
 /// Sets the system of one catalogue that has just proved itself on a game of
 /// `platform`, as recognised by EmuWiz and with the same Undo. `None`, writing
 /// nothing, when it has a system, when the person undid or cleared one, or

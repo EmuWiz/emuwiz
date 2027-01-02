@@ -1003,7 +1003,7 @@ fn what_a_look_finds_after_the_switch_went_off_is_left_alone() {
     let found = vec![found_pack(dir.path())];
     sender.send((None, found, Default::default())).unwrap();
     look(&mut state);
-    assert!(state.no_intro_selected_pack.is_none());
+    assert!(state.update_all.found_pack.is_none());
     assert!(!state.is_busy());
     assert_eq!(state.auto_card.message(), None);
     // The worker's own last step looks at the switch, too.
@@ -1043,7 +1043,25 @@ fn a_restart_keeps_the_switch_and_what_it_did_and_does_nothing_twice() {
     state.auto_card.turn(&automatic, true, &context);
     look(&mut state);
     assert!(state.act_on_detected_packs(vec![found_pack(dir.path())]));
-    assert!(state.no_intro_selected_pack.is_some());
+    // Until its lists are in use or declined, the next start finds it again.
+    assert!(state.update_all.found_pack.is_some());
+    assert!(AutoState::load(&automatic).unwrap().packs_seen.is_empty());
+    state.update_all.pack_folder = Some(found_pack(dir.path()).path);
+    state.settle_pack_folder(true);
+    // Undone, it does not come back by itself either.
+    use archivefs_core::identity_source::no_intro as pack;
+    state.finish_no_intro_rollback(Ok(pack::NoIntroPackActivationReport {
+        import: pack::NoIntroPackImportReport {
+            status: pack::NoIntroPackImportStatus::Updated,
+            pack_sha256: "0".repeat(64),
+            snapshot_path: dir.path().join("earlier"),
+            accepted: Vec::new(),
+            rejected: Vec::new(),
+        },
+        verification:
+            archivefs_core::identity_source::managed_snapshot::VerificationFreshness::NeedsRecheck,
+    }));
+    look(&mut state);
     let list = std::fs::read(&config).unwrap();
     let switch = std::fs::read(&automatic).unwrap();
     assert!(AutoState::load(&automatic).unwrap().enabled);
@@ -1059,7 +1077,7 @@ fn a_restart_keeps_the_switch_and_what_it_did_and_does_nothing_twice() {
     state.pack_look_wanted = Some(context);
     look(&mut state);
     assert!(!state.act_on_detected_packs(vec![found_pack(dir.path())]));
-    assert!(state.no_intro_selected_pack.is_none());
+    assert!(state.update_all.found_pack.is_none());
     assert_eq!(state.view().pack_notice, None);
     assert_eq!(std::fs::read(&config).unwrap(), list);
     assert_eq!(std::fs::read(&automatic).unwrap(), switch);
@@ -1207,4 +1225,31 @@ fn the_checks_of_an_import_never_save_an_edit_made_meanwhile() {
         Some(true),
         "the unsaved edit must not reach the file"
     );
+}
+
+/// Only No-Intro's own catalogues are added from Downloads without a click,
+/// whatever a ZIP and its folders are called.
+#[test]
+fn a_zip_in_downloads_without_no_intro_lists_is_left_alone() {
+    use archivefs_core::dat::auto_catalogues::AutoState;
+    use archivefs_core::dat::catalogue_import::{ImportReport, ListsRead};
+    let dir = tempfile::tempdir().unwrap();
+    let (config, automatic, mut state) = read_with_automatic_off(dir.path());
+    let before = std::fs::read(&config).unwrap();
+    let path = found_pack(dir.path()).path;
+    state.update_all.found_pack = Some((path.clone(), "this file".into()));
+    let read = ListsRead {
+        report: ImportReport {
+            imported: vec!["Sony - PlayStation".into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    state.lists_read(path, Ok(read));
+    let notice = state.view().pack_notice.unwrap();
+    assert!(notice.contains("nothing was added"), "{notice}");
+    assert!(state.view().lists_import.is_empty());
+    assert_eq!(std::fs::read(&config).unwrap(), before);
+    let seen = AutoState::load(&automatic).unwrap().packs_seen;
+    assert_eq!(seen, ["this file"]);
 }

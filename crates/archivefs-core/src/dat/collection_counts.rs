@@ -63,6 +63,9 @@ pub struct Buckets {
     /// Of `verified`: matched earlier, on storage (an archive mount) that
     /// cannot confirm the file is unchanged. Never shown as fully verified.
     pub verified_unconfirmed: usize,
+    /// Of `verified`: by an older revision of their list only. They are checked
+    /// again with the one in use now, and count until that has its answer.
+    pub verified_by_older: usize,
     /// Folders ScummVM's own detector recognised from their files. Identified,
     /// but not an exact catalogue match, so never part of `verified`.
     pub identified_by_scummvm: usize,
@@ -914,11 +917,14 @@ fn placed(facts: &Facts<'_>) -> Placed {
         // Its file is gone from this place: an old location, not a game the
         // person has here, whatever was once saved for it.
         Placed::FileMoved
-    } else if current(&|v| v == "verified_single_match") {
+    } else if (rows.iter())
+        .any(|row| row.status.counts() && row.saved_verdict == "verified_single_match")
+    {
         Placed::Verified
-    } else if rows.iter().any(|row| {
-        row.status == S::ContentUnconfirmed && row.saved_verdict == "verified_single_match"
-    }) {
+    } else if rows
+        .iter()
+        .any(|row| row.status.counts_unconfirmed() && row.saved_verdict == "verified_single_match")
+    {
         Placed::VerifiedUnconfirmed
     } else if *identified_by_scummvm {
         // ScummVM's own detector read the folder's files: no catalogue could
@@ -965,7 +971,8 @@ fn placed(facts: &Facts<'_>) -> Placed {
         }
     } else if rows.iter().any(|row| row.status == S::FileUnavailable) {
         Placed::Waiting(WaitingFor::FileAccess)
-    } else if rows.iter().any(|row| row.status == S::CatalogueUnavailable) {
+    } else if rows.iter().any(|row| row.status == S::CatalogueUnavailable) && !ready.contains(&id) {
+        // Only while no other list of its system can check it.
         Placed::Waiting(WaitingFor::Catalogue)
     } else if plan.settled_before.contains(&id)
         && *name_decided
@@ -977,15 +984,23 @@ fn placed(facts: &Facts<'_>) -> Placed {
             Some(cause) => cause.clone(),
             None => unsettled_text(reason.unwrap_or(""), ext),
         })
-    } else if plan.retry_later.contains(&id) {
-        Placed::TriedAgainLater
-    } else if plan.checked_before_catalogues_changed.contains(&id) {
-        // Checked, and only the catalogues changed since: it is checked
-        // again, but it is never "not checked yet".
+    } else if plan.checked_before_catalogues_changed.contains(&id)
+        || (ready.contains(&id)
+            && rows.iter().any(|row| {
+                row.about_its_system
+                    && (row.status == S::CatalogueUnavailable
+                        || (row.status == S::Current && row.saved_verdict == "no_match"))
+            }))
+    {
+        // Checked, and only the catalogues changed since (the list that
+        // answered was replaced, or another one arrived): it is checked again,
+        // but it is never "not checked yet".
         Placed::NeedsCheckingAgain {
-            later: *later,
+            later: *later || plan.retry_later.contains(&id),
             cause: RecheckCause::CatalogueChanged,
         }
+    } else if plan.retry_later.contains(&id) {
+        Placed::TriedAgainLater
     } else if ready.contains(&id) {
         Placed::Ready
     } else if let Some((_, wait)) = plan.waiting_games.get(&id) {
@@ -1032,7 +1047,16 @@ fn game_state(facts: &Facts<'_>) -> super::game_check::GameState {
 
 fn place(buckets: &mut Buckets, facts: &Facts<'_>) {
     buckets.current_games += 1;
-    add_placed(buckets, placed(facts));
+    let placed = placed(facts);
+    if matches!(placed, Placed::Verified | Placed::VerifiedUnconfirmed) {
+        use SavedDatEvidenceStatus as S;
+        let now = facts.rows.iter().any(|row| {
+            matches!(row.status, S::Current | S::ContentUnconfirmed)
+                && row.saved_verdict == "verified_single_match"
+        });
+        buckets.verified_by_older += usize::from(!now);
+    }
+    add_placed(buckets, placed);
 }
 
 /// Adds one placed game to the parts. The only place a count is raised.
