@@ -458,14 +458,23 @@ mod tests {
             .next(),
             Some("Still on \u{201c}Pitfall.a26\u{201d} (7 s)")
         );
-        assert_eq!(super::super::arcade_sets_words(0, 0), None);
-        let words = super::super::arcade_sets_words(28_904, 0).expect("words");
-        assert!(words.starts_with("These 28904 arcade sets keep their file names"));
+        assert_eq!(super::super::arcade_sets_words(0, 0, 0, None), None);
+        let words = super::super::arcade_sets_words(12_345, 0, 0, None).expect("words");
+        assert!(words.starts_with("These 12345 arcade sets keep their file names"));
         assert!(words.ends_with("nothing needs renaming on disk."));
         assert!(
-            super::super::arcade_sets_words(2, 1)
+            super::super::arcade_sets_words(2, 1, 0, None)
                 .expect("words")
                 .ends_with("1 display title can be improved without touching the file.")
+        );
+        // Nothing to improve because it is done, or because no list says
+        // more: the page says which.
+        let done = super::super::arcade_sets_words(3, 0, 3, Some("no list.")).expect("words");
+        assert!(done.ends_with("3 already show their full title."), "{done}");
+        let none = super::super::arcade_sets_words(3, 0, 0, Some("no list.")).expect("words");
+        assert!(
+            none.ends_with("No full titles can be shown: no list."),
+            "{none}"
         );
         assert!(!super::super::needs_no_catalogue_check(&saved));
         // A game on read-only storage cannot be renamed here: never a decision.
