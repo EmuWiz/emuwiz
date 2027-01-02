@@ -1126,6 +1126,7 @@ pub(super) fn show(ctx: &egui::Context) -> bool {
                         }
                         kind_row(ui, &old);
                     }
+                    super::playlist_repair_card::card(ui);
                     kind_row(
                         ui,
                         &(

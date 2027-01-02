@@ -143,15 +143,6 @@ impl State {
         }
     }
 
-    /// Opens a game's file from another page, exactly as choosing it here
-    /// would: read on the worker, inside the trusted folders only.
-    pub(super) fn open_game(&mut self, ctx: &egui::Context, path: PathBuf) {
-        let busy = self.job.is_some() || self.large.as_ref().is_some_and(|large| large.busy());
-        if !busy && !self.unsaved() {
-            self.open(ctx, path);
-        }
-    }
-
     fn open(&mut self, ctx: &egui::Context, path: PathBuf) {
         let trusted = self.trusted.clone();
         self.start(ctx, "Reading the file…", move || {

@@ -148,6 +148,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         artwork_job: None,
         artwork_totals: super::activity::ArtworkTotals::default(),
         index_job: None,
+        artwork_built_from: None,
         catch_up_done: Default::default(),
         catch_up_context: context.clone(),
         browse_play: Default::default(),
@@ -5101,6 +5102,7 @@ fn gui_v2_accidental_exploration_never_runs_scan_or_legacy() {
     assert!(app.activity.jobs.values().all(|job| {
         job.title == "Refreshing artwork providers"
             || job.title == "Refreshing metadata and artwork"
+            || job.title == "Preparing artwork"
             || job.title == "Checking emulator readiness"
             || job.title == "Checking save locations"
             || job.title == "Checking saved problem evidence"
@@ -5297,6 +5299,10 @@ fn gui_v2_dat_management_is_the_native_normal_route() {
 
     assert!(strings.iter().any(|value| value == "DAT Catalogues"));
     assert!(strings.iter().any(|value| value == "Your catalogues"));
+    // The systems table is on the page itself, above the catalogues.
+    let at = |wanted: &str| strings.iter().position(|value| value == wanted);
+    assert!(at("Your systems").is_some());
+    assert!(at("Your systems") < at("Your catalogues"));
     assert!(
         !strings
             .iter()
@@ -6414,7 +6420,7 @@ fn sources_overview_card_never_says_ready_while_the_backend_has_open_health_issu
 
     let unknown = render(Vec::new());
     assert!(
-        has_part(&unknown, "have not been scanned yet"),
+        has_part(&unknown, "has not been scanned yet"),
         "{unknown:?}"
     );
     assert!(!has_part(&unknown, "available and up to date"));

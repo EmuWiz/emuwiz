@@ -1512,12 +1512,26 @@ fn available(
     patch_disc(ui, selected_game);
     super::mod_discovery::show(ui, &mut state.discovery, discovery_identity(selected_game));
     add_package(ui, &mut state.local, selected_game);
+    // The cards above and below refuse a game that is not verified; the way
+    // to verify it is offered right here, not on another page to be found.
+    if let Some(game) = selected_game
+        && needs_identity_check(game)
+        && ui.button("Check this game now").clicked()
+    {
+        destination = Some(Route::ReviewIdentity(game.archive.id));
+    }
     if let Some(emulator) = state.local.take_open_setup() {
         super::setup_target::request(ui.ctx(), emulator);
         destination = Some(Route::Section(Section::Emulators));
     }
     super::patch_composition::show(ui, &mut state.patch_composition, selected_game);
     destination
+}
+
+/// A game the patch cards will refuse: no identity report, or no saved
+/// exact catalogue match.
+fn needs_identity_check(game: &crate::gui_v2::library::Game) -> bool {
+    game.archive.identity_report.is_none() || game.dat_exact.is_none()
 }
 
 /// Whether two recorded changes to this game write the same place.

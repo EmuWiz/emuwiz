@@ -823,6 +823,7 @@ impl App {
                             self.dat_page_for_a_game(ui);
                             self.show_workflow_status(ui, StatusPart::Top);
                             ui.add_space(8.0);
+                            self.dat_page_part(ui, DatPagePart::Systems);
                             self.dat_page_part(ui, DatPagePart::Front);
                             self.show_workflow_status(ui, StatusPart::Offers);
                             self.dat_page_part(ui, DatPagePart::List);
@@ -1200,6 +1201,8 @@ impl App {
                     {
                         self.simple.all_tools = false;
                     }
+                    self.auto_identify
+                        .gaming_mode_control(ui, std::time::Instant::now());
                     // Keep the popup inside the window; the list scrolls when it cannot fit.
                     let popup_height = (ui.ctx().content_rect().height() - 90.0).max(120.0);
                     ui.menu_button("Jump to…", |ui| {
@@ -1318,6 +1321,8 @@ impl App {
                                 self.open_all_tools();
                             }
                         }
+                        self.auto_identify
+                            .gaming_mode_control(ui, std::time::Instant::now());
                     });
                 });
             });
@@ -2420,9 +2425,10 @@ impl App {
     /// `Library` and artwork worker as Games and Game Details; it must never
     /// open the legacy `ArchiveFsApp` or maintain a second catalogue.
     pub(super) fn museum(&mut self, ui: &mut egui::Ui) {
-        if self.artwork.index.is_none() && !self.artwork.index_loading {
-            self.refresh_artwork_index();
-        }
+        // Like every other page: built once, from the complete library. Built
+        // earlier, it lacked the results still being read and was thrown away
+        // and made a second time when they arrived.
+        self.ensure_artwork_index();
 
         let library = self.library.clone();
         // The titles below and every number follow the same choice as Games.
@@ -4885,9 +4891,10 @@ impl App {
     }
 
     fn artwork_metadata(&mut self, ui: &mut egui::Ui, selected: Option<i64>) {
-        if self.artwork.index.is_none() && !self.artwork.index_loading {
-            self.refresh_artwork_index();
-        }
+        // Like every other page: built once, from the complete library. Built
+        // earlier, it lacked the results still being read and was thrown away
+        // and made a second time when they arrived.
+        self.ensure_artwork_index();
         let library = self.library.clone();
         let mut metadata_changed = false;
         ui.vertical(|ui| {

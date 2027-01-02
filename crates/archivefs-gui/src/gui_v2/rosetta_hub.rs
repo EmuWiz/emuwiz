@@ -33,6 +33,8 @@ pub(super) enum Reply {
     Compare(Vec<serde_json::Value>),
     /// Earlier runs of one system, read from the collection's run folders: (system, what was found).
     Results(String, archivefs_core::research_results::ResultsScan),
+    /// The job records of one system (resumable investigations).
+    Jobs(String, archivefs_core::research_job::RecordsScan),
     /// The research helper's version was checked; `Err` carries what to tell the person.
     HelperChecked(Result<(), String>),
     /// The shipped helper was written into the collection's tools folder (names written).
@@ -66,6 +68,11 @@ pub(super) struct Rosetta {
     pub results: Option<archivefs_core::research_results::ResultsScan>,
     pub results_for: String,
     pub results_loaded: bool,
+    pub jobs: Option<archivefs_core::research_job::RecordsScan>,
+    pub jobs_for: String,
+    pub jobs_loaded: bool,
+    /// What this page last saw of the shared selected game.
+    pub(super) seen_game: super::selected_game::Seen,
     status_in_flight: bool,
     last_status: Option<Instant>,
     /// A job was started from this window and has not been seen finishing yet.
@@ -101,6 +108,10 @@ impl Default for Rosetta {
             results: None,
             results_for: String::new(),
             results_loaded: false,
+            jobs: None,
+            jobs_for: String::new(),
+            jobs_loaded: false,
+            seen_game: Default::default(),
             status_in_flight: false,
             last_status: None,
             watching: false,
@@ -183,6 +194,7 @@ impl Rosetta {
             .map_err(|e| e.to_string());
         self.profiles_loaded = false;
         self.results_loaded = false;
+        self.jobs_loaded = false;
         self.systems.clear();
     }
 
@@ -234,6 +246,14 @@ impl Rosetta {
                 Ok(Reply::Saved) => self.profiles_loaded = false,
                 Ok(Reply::Done(what)) => self.note(what),
                 Ok(Reply::Compare(c)) => self.compare = c,
+                Ok(Reply::Jobs(system, scan)) => {
+                    if system == self.research.system {
+                        self.jobs = Some(scan);
+                        self.jobs_for = system;
+                    } else {
+                        self.jobs_loaded = false;
+                    }
+                }
                 Ok(Reply::Results(system, scan)) => {
                     // An answer for a system the person has since left is dropped, not shown under the wrong one.
                     if system == self.research.system {
@@ -290,6 +310,7 @@ impl Rosetta {
                         self.watching = false;
                         self.compare_loaded = false;
                         self.results_loaded = false;
+                        self.jobs_loaded = false;
                         if self.seen_running {
                             self.note("Research finished");
                         }

@@ -1043,6 +1043,35 @@ pub fn mark_follow_pending(journal_dir: &Path, history_id: &str) {
     let _ = marked_follow_pending(journal_dir, history_id);
 }
 
+/// [`mark_follow_pending`] right before a rename or Undo moves its first
+/// file, so that one cut short there is caught up at the next start. Call
+/// [`Self::nothing_moved`] when it then changed nothing.
+#[must_use]
+pub struct NotedBefore {
+    journal_dir: PathBuf,
+    history_id: String,
+    owed_already: bool,
+}
+
+impl NotedBefore {
+    pub fn note(journal_dir: &Path, history_id: &str) -> Self {
+        let owed_already = follow_is_pending(journal_dir, history_id);
+        mark_follow_pending(journal_dir, history_id);
+        Self {
+            journal_dir: journal_dir.to_path_buf(),
+            history_id: history_id.to_string(),
+            owed_already,
+        }
+    }
+
+    /// Takes the note back, unless it was there for an earlier step.
+    pub fn nothing_moved(self) {
+        if !self.owed_already {
+            clear_follow_pending(&self.journal_dir, &self.history_id);
+        }
+    }
+}
+
 /// [`mark_follow_pending`], saying whether the mark is there now.
 fn marked_follow_pending(journal_dir: &Path, history_id: &str) -> bool {
     let folder = record_folder(journal_dir);
@@ -1412,7 +1441,12 @@ pub fn finish_follows(
             .collect();
         // The account counts what followed; that some games' drive is away
         // is said as well, or those renames would wait unmentioned.
-        let summary = summarise(&new, &lines);
+        let all: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let said: Vec<String> = summarise(&new, &lines)
+            .into_iter()
+            .chain(super::by_name_follow::account(journal_dir, &all))
+            .collect();
+        let summary = (!said.is_empty()).then(|| said.join(" "));
         return match (summary, games_away) {
             (Some(summary), true) => Some(format!("{summary} {GAMES_AWAY}")),
             (None, true) => Some(GAMES_AWAY.to_string()),
@@ -1956,7 +1990,8 @@ fn what_still_waits(
     }
     // Everything else is done: the mark stays until the playlists really
     // have been tried with RetroArch closed.
-    playlists_wait.then_some(Waiting::RetroArchOpen)
+    (playlists_wait || super::by_name_follow::waits(journal_dir, history_ids))
+        .then_some(Waiting::RetroArchOpen)
 }
 
 /// The first RetroArch playlist or ES-DE gamelist under `home` that could not
@@ -2300,6 +2335,21 @@ fn follow_in_home_locked(
             history_ids,
             kind,
             moves,
+        ));
+    }
+    if home.is_some() {
+        // Once per rename, under its own id. The lists of many renames come
+        // after their artwork: only what is not done yet is looked at again.
+        let steps: Vec<(&str, &BTreeMap<PathBuf, PathBuf>)> = match stage {
+            FollowStage::Lists if history_ids.len() > 1 => own.to_vec(),
+            _ => history_ids.iter().map(|id| (*id, moves)).collect(),
+        };
+        lines.extend(super::by_name_follow::follow(
+            &super::by_name_follow::places_now(),
+            retroarch_is_running(),
+            journal_dir,
+            &steps,
+            kind,
         ));
     }
     lines.extend(follow_folder_stage(

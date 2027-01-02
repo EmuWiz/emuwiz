@@ -2241,6 +2241,15 @@ struct SetOutcome {
     /// disagree, say). Recorded like the other reasons, so a limited run
     /// takes it last next time, but already counted in the totals.
     settled_notes: Vec<(i64, PathBuf, String)>,
+    /// The names the catalogues gave each game they disagree on (id, path,
+    /// which file, names): saved so the pages can offer them without
+    /// another read.
+    name_candidates: Vec<(
+        i64,
+        PathBuf,
+        String,
+        Vec<super::name_preference::NameCandidate>,
+    )>,
 }
 
 /// Runs one set to a single transaction. A file that changes while it is
@@ -2269,6 +2278,7 @@ fn run_set(
         failure: None,
         group_only: false,
         settled_notes: Vec::new(),
+        name_candidates: Vec::new(),
     };
     let remote: BTreeSet<i64> = set
         .iter()
@@ -2410,9 +2420,14 @@ enum Seen {
     NotWhole,
     /// A definitive "not in this catalogue", with its proof.
     NoMatch(Box<PersistedLibraryDatIdentity>),
-    /// The catalogue was usable and the game was read, or its format is not
-    /// one the catalogue lists: no match, but no negative either.
+    /// The catalogue was usable and the game was read: no match, but no
+    /// negative either.
     NoEntry,
+    /// The catalogue names no file of this kind, so the game was set aside
+    /// before anything was read. Like [`Self::NoEntry`] beside other answers;
+    /// when every catalogue of the system says it, that is the answer
+    /// ([`NO_LIST_NAMES_FORMAT`]).
+    FormatNotListed,
     /// The game could not be (fully) read or checked against it.
     Unsettled(String),
 }
@@ -2442,13 +2457,9 @@ impl Seen {
         };
         if reason == EXACT_NOT_WHOLE {
             Self::NotWhole
-        } else if [
-            NOT_IN_CATALOGUE_FORMATS,
-            MEMBERS_WITHOUT_RESULT,
-            NO_DEFINITIVE_RESULT,
-        ]
-        .contains(&reason)
-        {
+        } else if reason == NOT_IN_CATALOGUE_FORMATS {
+            Self::FormatNotListed
+        } else if [MEMBERS_WITHOUT_RESULT, NO_DEFINITIVE_RESULT].contains(&reason) {
             Self::NoEntry
         } else {
             Self::Unsettled(reason.to_string())
@@ -2465,6 +2476,14 @@ const CATALOGUES_DISAGREE: &str = "Catalogues of the system name it differently:
 const ONLY_CRC_MATCH: &str = "Only a CRC match; not verified";
 const NO_CATALOGUE_DEFINITIVE: &str =
     "No catalogue of the system could give a definitive result for it";
+/// Every catalogue of the system set the game aside unread, because none
+/// names a file of its kind (an Amiga hard-disk image, say). Kept apart from
+/// the sentence above (owner, 2027-01-01: "Distinguish unsupported formats
+/// from genuinely unchecked games."): nothing was compared and no check of
+/// these catalogues can say more, so a page shows "no installed catalogue
+/// lists this kind of file", not "could not be settled".
+pub(crate) const NO_LIST_NAMES_FORMAT: &str =
+    "Format not represented by any catalogue of the system";
 /// Reworded, too: 7z archives with a packed list of contents gave this answer
 /// before EmuWiz could read them, and are read once more.
 const NO_USABLE_EVIDENCE: &str = "it gave nothing to compare with";
@@ -2605,6 +2624,7 @@ pub(super) fn reason_is_definitive(reason: &str) -> bool {
         NO_DEFINITIVE_RESULT,
         ONLY_CRC_MATCH,
         NO_CATALOGUE_DEFINITIVE,
+        NO_LIST_NAMES_FORMAT,
     ]
     .contains(&reason)
         || reason.starts_with(CATALOGUES_DISAGREE)
@@ -2653,6 +2673,20 @@ fn disagreement_before_dim_naming(note: &crate::database::DatRecheckAttempt) -> 
         && !note.reason.ends_with(DIM_IMAGES_COMPARED)
 }
 
+/// In every "catalogues disagree" note written since the names themselves
+/// are saved for the person to choose from (schema 34).
+const NAMES_NOTED: &str = " (names noted)";
+
+/// A "catalogues disagree" note written before that: the names it found
+/// were not kept, so a page could only say that the choice is the person's
+/// without offering one. Asked again like [`disagreement_before_dim_naming`]
+/// (the screen takes the checksums saved by the earlier read where the
+/// storage allows, so an unchanged file is not read), then settled by the
+/// marked note that leaves.
+fn disagreement_before_names_were_noted(note: &crate::database::DatRecheckAttempt) -> bool {
+    note.reason.starts_with(CATALOGUES_DISAGREE) && !note.reason.contains(NAMES_NOTED)
+}
+
 /// Disagreements saved in the wording used before exact hashes settled names
 /// (2026-12-18). They are asked again, and meanwhile they are "checked
 /// before", never "not checked yet".
@@ -2677,7 +2711,8 @@ fn checked_before_other_catalogues(
     let earlier_disagreement = EARLIER_DISAGREEMENT_WORDINGS
         .iter()
         .any(|wording| note.reason.starts_with(wording))
-        || disagreement_before_dim_naming(note);
+        || disagreement_before_dim_naming(note)
+        || disagreement_before_names_were_noted(note);
     (outdated_answer || earlier_disagreement)
         && !note_predates_chd_file_rules(path, &note.attempted_at)
         && !changed_since(path, &note.attempted_at)
@@ -2703,6 +2738,7 @@ pub fn prior_attempt(
     if catalogue_sha256 == Some(then)
         && reason_is_definitive(&note.reason)
         && !disagreement_before_dim_naming(note)
+        && !disagreement_before_names_were_noted(note)
     {
         return Some(PriorAttempt::Settled);
     }
@@ -2795,17 +2831,22 @@ pub fn checked_without_result(
 /// catalogue set, or the one catalogue's own, as [`ReauditPlan`] chooses. `None`
 /// when no catalogue can be chosen or it cannot be told. `path` is a game's:
 /// packages have more lists than discs.
-pub fn current_choice(
+///
+/// `configured` is the list from [`ReauditCatalogues::configured`]: making it
+/// validates and digests every installed catalogue, which a run over many
+/// games or systems must do once, never once per system in the middle of its
+/// games.
+pub fn current_choice_in(
     catalogues: &ReauditCatalogues,
+    configured: &HashMap<String, ConfiguredCatalogue>,
     platform: &str,
     path: &Path,
 ) -> Option<(String, String)> {
     let platform = crate::canonical_platform_for_alias(platform)?;
-    let configured = catalogues.configured();
-    let resolve = |id: &str| catalogues.resolve_in(&configured, id);
+    let resolve = |id: &str| catalogues.resolve_in(configured, id);
     let mut chosen = catalogues_for(
         platform,
-        &configured,
+        configured,
         &|p| catalogues.for_platform(p),
         &resolve,
         &mut Vec::new(),
@@ -2813,7 +2854,7 @@ pub fn current_choice(
         None,
     );
     if asks_package_lists(platform, path) {
-        chosen = with_package_lists(platform, chosen, &configured, &resolve, None, None);
+        chosen = with_package_lists(platform, chosen, configured, &resolve, None, None);
     }
     let chosen = chosen.ok()?;
     Some((chosen.source_id, chosen.sha256))
@@ -3254,6 +3295,9 @@ fn settle_among(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
         })
         .collect();
     let Some(first) = negatives.first() else {
+        if !seen.is_empty() && seen.iter().all(|s| matches!(s, Seen::FormatNotListed)) {
+            return Settled::Unsettled(NO_LIST_NAMES_FORMAT.into());
+        }
         return Settled::Unsettled(NO_CATALOGUE_DEFINITIVE.into());
     };
     if first.audit_file.is_none() && first.disc_members.is_empty() {
@@ -3611,6 +3655,7 @@ fn run_pool_set(
         failure: None,
         group_only: false,
         settled_notes: Vec::new(),
+        name_candidates: Vec::new(),
     };
     let names: Vec<String> = group.pool.iter().map(|c| c.display_name.clone()).collect();
     let ranks: Vec<u8> = group.pool.iter().map(|c| c.rank).collect();
@@ -3746,6 +3791,32 @@ fn run_pool_set(
                 // Marks an X68000 disagreement made by the rule that names a
                 // DIM image matched exactly by two lists: such a note stays
                 // settled; an unmarked older one is asked again.
+                if why.starts_with(CATALOGUES_DISAGREE) {
+                    let candidates: Vec<_> = seen
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, answer)| match answer {
+                            Seen::Verified(read) => super::name_candidates::candidate_of(read),
+                            Seen::Probable(Some(name)) => {
+                                Some(super::name_candidates::probable_candidate(
+                                    &group.pool[index].source_id,
+                                    &names[index],
+                                    name,
+                                ))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if let (false, Some(file)) = (
+                        candidates.is_empty(),
+                        super::name_candidates::file_key(&path),
+                    ) {
+                        outcome
+                            .name_candidates
+                            .push((*id, path.clone(), file, candidates));
+                    }
+                    why.push_str(NAMES_NOTED);
+                }
                 if super::dim_contents::is_x68000(Some(&group.platform))
                     && why.starts_with(CATALOGUES_DISAGREE)
                 {
@@ -3917,6 +3988,7 @@ fn run_pool_set(
     if stopped {
         // Settled-but-unsaved reasons are only kept for a finished set.
         outcome.settled_notes.clear();
+        outcome.name_candidates.clear();
         totals.ambiguous = 0;
         totals.unchecked.clear();
     }
@@ -4164,6 +4236,16 @@ fn run_locked(
             // The notes explain, after a restart, why a row is still not
             // current. Failing to write one never undoes a saved set, but
             // it is reported.
+            if !outcome.name_candidates.is_empty() {
+                let saved = Database::open_existing(database_path)
+                    .and_then(|mut db| db.save_name_candidates(&outcome.name_candidates));
+                if let Err(error) = saved {
+                    report.warnings.push(format!(
+                        "The names the catalogues give {} games could not be saved: {error}",
+                        outcome.name_candidates.len()
+                    ));
+                }
+            }
             if !notes.is_empty() || !outcome.settled_notes.is_empty() {
                 let all: Vec<_> = notes
                     .iter()

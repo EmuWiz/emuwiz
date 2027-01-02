@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""The permanent record of one research job: <collection>/research/jobs/<job_key>/job.json.
+
+One record per exact game and objective. The key is the same formula as core `research_job::job_key`:
+sha256("<full game sha1, lower case>|<objective canonical>|<engine version>"), lower-case hex. The Research Centre page looks a
+record up by that key; this runner is the only writer. A record is never removed here: only the person removes one.
+
+A finding in a record is 'experimental' unless a targeted verification passed. Nothing in this file can make one 'verified':
+that word is set only by verify(), and verify() accepts only an explicit pass from the emulator check it is given."""
+import datetime, hashlib, ipaddress, json, os
+from urllib.parse import urlsplit
+
+ENGINE_VERSION = '1'   # part of the job key: raise it when the research engine changes enough that an old result should not block a new look
+STATES = ('queued', 'waiting_for_resources', 'running', 'verifying', 'paused', 'done', 'stopped', 'failed')
+BUDGET_USED = 'stopped: budget used, nothing verified'
+CHECK_VERSION = 2   # written beside every 'verified'. A lower or missing number is never believed (core research_job::TRUSTED_CHECK_VERSION):
+                    # version 1 only saw that a value the code itself writes stays as written, also where the game does not use it
+OLD_CHECK = 'checked with an older test that could be wrong: nothing here counts as verified'
+
+def canonical(objective):
+    o = objective or {}
+    if o.get('kind') == 'goal': return 'goal:' + str(o.get('goal_id') or '')
+    if o.get('kind') == 'question': return 'question:' + str(o.get('text') or '').lower()
+    return 'hidden_content'
+
+def job_key(sha1, objective, engine=ENGINE_VERSION):
+    return hashlib.sha256(f'{sha1.strip().lower()}|{canonical(objective)}|{engine}'.encode()).hexdigest()
+
+def is_local(base_url):
+    """True only for an address on this computer or this private network (a number, or a name without a public domain).
+    Anything that cannot be told is not local: a job that allows local models only then does not use it."""
+    try: host = (urlsplit(str(base_url or '')).hostname or '').lower()
+    except ValueError: return False
+    if not host: return False
+    try:
+        a = ipaddress.ip_address(host)
+        return a.is_loopback or a.is_private
+    except ValueError:
+        return host == 'localhost' or '.' not in host or host.endswith(('.local', '.lan', '.home.arpa'))
+
+def _now(): return datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+class Record:
+    def __init__(s, research_dir, sha1, request):
+        s.key = job_key(sha1, request.get('objective'))
+        s.dir = os.path.join(research_dir, 'jobs', s.key); s.path = s.dir + '/job.json'
+        s.doc = {'job_key': s.key, 'engine_version': ENGINE_VERSION, 'game_sha1': sha1.lower(), 'request': request, 'state': 'queued',
+                 'reason': '', 'lease': None, 'started_at': None, 'ended_at': None, 'findings': []}
+
+    def earlier(s):
+        """The record already on disk, or None. A record that cannot be read is returned as {'state': 'unreadable'}: never as 'no record'."""
+        if not os.path.lexists(s.path): return None
+        try:
+            if os.path.islink(s.path) or os.path.getsize(s.path) > 1 << 20: raise ValueError
+            doc = json.load(open(s.path))
+            if doc.get('job_key') != s.key: raise ValueError
+            old = [f for f in doc.get('findings') or [] if f.get('proof') == 'verified' and int(f.get('check_version') or 0) < CHECK_VERSION]
+            for f in old: f['proof'] = 'experimental'
+            if old: doc.update(state='stopped', reason=OLD_CHECK)   # may be looked at again
+            return doc
+        except Exception: return {'state': 'unreadable', 'reason': 'the earlier record cannot be read'}
+
+    def blocked_by(s, earlier):
+        """Why this investigation is not started again, or None. A finished look (with or without a result) and a look that used its
+        budget are kept and not repeated. One that failed, was stopped by the person or was cut off may be started again."""
+        if earlier is None: return None
+        st, why = earlier.get('state'), str(earlier.get('reason') or '')
+        if st == 'unreadable': return why
+        if st == 'done': return 'already investigated: ' + (why or 'finished')
+        if st == 'stopped' and why == BUDGET_USED: return 'already investigated: ' + why
+        return None
+
+    def begin(s, earlier=None):
+        if earlier and earlier.get('findings'): s.doc['findings'] = earlier['findings']   # results are kept, never dropped by a new attempt
+        s.doc['started_at'] = _now(); s.set('queued')
+
+    def set(s, state, reason='', lease=None):
+        assert state in STATES, state
+        s.doc.update(state=state, reason=reason)
+        if lease is not None: s.doc['lease'] = lease
+        if state in ('done', 'stopped', 'failed'): s.doc['ended_at'] = _now()
+        os.makedirs(s.dir, exist_ok=True)
+        tmp = s.path + '.tmp'
+        with open(tmp, 'w') as f: json.dump(s.doc, f, indent=1)
+        os.replace(tmp, s.path)
+
+    def add_findings(s, run_folder, findings):
+        """Findings of one run, all experimental. The id is '<run folder>#<n>'; one already recorded is kept as it is."""
+        have = {f['id'] for f in s.doc['findings']}
+        for n, f in enumerate(findings, 1):
+            fid = f'{run_folder}#{n}'
+            if fid not in have:
+                s.doc['findings'].append({'id': fid, 'title': str(f.get('title') or '')[:120], 'proof': 'experimental',
+                                          'reproduced': str(f.get('status') or '').startswith('screen')})
+
+    def verify(s, check):
+        """Targeted verification: `check(finding)` runs the emulator test for one finding and returns True only when it passed.
+        Anything else (False, None, an error) leaves the finding experimental. Returns how many passed."""
+        passed = 0
+        for f in s.doc['findings']:
+            if f['proof'] == 'verified': passed += 1; continue
+            try: ok = check(f) is True
+            except Exception: ok = False
+            if ok: f['proof'] = 'verified'; f['check_version'] = CHECK_VERSION; passed += 1
+        return passed
+
+    def finish(s, seconds, minutes, verified):
+        """The final state of an investigation that ran to its end. Nothing verified within the budget = stopped, and not tried again."""
+        n = len(s.doc['findings'])
+        if verified: return s.set('done', f'{verified} verified, {n - verified} experimental')
+        if seconds >= minutes * 60 - 30: return s.set('stopped', BUDGET_USED)
+        s.set('done', f'finished within the budget: {n} experimental finding(s), nothing verified' if n else 'finished within the budget: nothing found')

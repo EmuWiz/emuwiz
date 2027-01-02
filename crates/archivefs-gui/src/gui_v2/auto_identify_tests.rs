@@ -610,7 +610,7 @@ fn the_collection_line_counts_current_games_and_leaves_old_locations_out() {
     assert!(line.contains("10 current games"), "{line}");
     assert!(line.contains("6 verified"), "{line}");
     assert!(line.contains("1 checked, no catalogue entry"), "{line}");
-    assert!(line.contains("3 not checked yet and ready"), "{line}");
+    assert!(line.contains("3 awaiting first check, ready"), "{line}");
     assert!(line.contains("2 old locations"), "{line}");
 }
 
@@ -693,13 +693,13 @@ fn games_that_could_not_be_read_have_a_line_of_their_own() {
     };
     let line = counts_text(&counts);
     assert!(
-        line.contains("1 not checked yet, tried again by itself"),
+        line.contains("1 awaiting first check, tried again by itself"),
         "{line}"
     );
     assert!(!line.contains("ready"), "{line}");
     let lines = system_lines(&counts);
     assert!(
-        lines[0].contains("1 not checked yet, tried again by itself"),
+        lines[0].contains("1 awaiting first check, tried again by itself"),
         "{lines:?}"
     );
 }
@@ -1510,6 +1510,95 @@ fn the_person_can_identify_beside_a_running_game_until_it_ends() {
     assert!(state.tick(later, ready()));
 }
 
+/// r15 (owner: "Support a manual gaming mode where automatic detection is
+/// unavailable"): the switch holds identification exactly like a game that
+/// was found, says plainly that it is on, offers no "identify anyway", and
+/// identification carries on by itself when it is switched off.
+#[test]
+fn gaming_mode_holds_identification_like_a_game_until_it_is_switched_off() {
+    let now = Instant::now();
+    let mut state = State::default();
+    state.tick(now, ready());
+    let later = now + FIRST_DELAY + Duration::from_secs(1);
+    assert!(!state.in_gaming_mode());
+
+    let four_hours = gaming_mode_choices()[2].1;
+    state.set_gaming_mode(Some(four_hours), later);
+    assert!(state.in_gaming_mode());
+    assert!(!state.free_of_games(), "the catalogue update waits too");
+    let playing = Frame {
+        gaming: true,
+        ..ready()
+    };
+    assert!(!state.tick(later, playing));
+    let line = state.status_line();
+    assert!(
+        line.starts_with(
+            "Paused because gaming mode is on (you switched it on; it ends by itself in 4 h)"
+        ),
+        "{line}"
+    );
+    let hold = state.status_part().hold.expect("held");
+    assert_eq!(hold.step(), None, "ended by its own switch only");
+    state.identify_anyway(later);
+    assert!(!state.tick(later, playing), "not beside gaming mode");
+
+    state.set_gaming_mode(None, later);
+    assert!(!state.in_gaming_mode());
+    // With no end, when that is what was chosen.
+    let until_off = gaming_mode_choices()[3];
+    assert_eq!(until_off.0, "Until I switch it off");
+    state.set_gaming_mode(Some(until_off.1), later);
+    assert!(
+        state
+            .status_line()
+            .contains("it stays on until you switch it off"),
+        "{}",
+        state.status_line()
+    );
+    state.set_gaming_mode(None, later);
+    assert!(state.free_of_games());
+    assert!(state.tick(later, ready()), "carries on by itself");
+}
+
+/// The header offers gaming mode also while EmuWiz itself found a reason to
+/// wait, says that reason beside it, and uses no mark the font lacks.
+#[test]
+fn the_header_offers_gaming_mode_while_a_stream_or_a_game_pauses_the_work() {
+    fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| texts(shape, out)),
+            _ => {}
+        }
+    }
+    let drawn = |activity: Option<String>| {
+        let mut state = State::default();
+        state.note_gaming(activity);
+        let context = egui::Context::default();
+        let output = context.run(egui::RawInput::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                state.gaming_mode_control(ui, Instant::now());
+            });
+        });
+        let mut out = Vec::new();
+        for clipped in &output.shapes {
+            texts(&clipped.shape, &mut out);
+        }
+        assert!(out.iter().all(|text| !text.contains('●')), "{out:?}");
+        out
+    };
+    use archivefs_core::dat::gaming_guard::{BUSY_STREAM, gaming_mode_words};
+    assert_eq!(drawn(None), [GAMING_MODE_ON]);
+    assert_eq!(
+        drawn(Some(BUSY_STREAM.into())),
+        [GAMING_MODE_ON, PAUSED_BUSY]
+    );
+    assert_eq!(drawn(Some("Sonic".into())), [GAMING_MODE_ON, PAUSED_GAME]);
+    let on = drawn(Some(gaming_mode_words(gaming_mode_choices()[0].1)));
+    assert_eq!(on, [GAMING_MODE_OFF, "Gaming mode on · 1 h left"]);
+}
+
 #[test]
 fn the_shared_status_says_why_identification_waits() {
     let now = Instant::now();
@@ -1633,6 +1722,21 @@ fn a_count_made_while_a_save_holds_the_library_is_not_an_unreadable_library() {
         "not 'the library cannot be read'"
     );
     assert!(state.counts_stale, "counted again by itself");
+}
+
+/// A damaged file of name choices is not "the library cannot be read": the
+/// page says which file it is and what to do.
+#[test]
+fn a_damaged_file_of_name_choices_is_said_as_it_is() {
+    use archivefs_core::CHOICES_DAMAGED;
+    let mut state = State {
+        counts_error: Some(format!("database: {CHOICES_DAMAGED} Move it away.")),
+        ..State::default()
+    };
+    let said = state.counts_line().unwrap();
+    assert_eq!(said, format!("{CHOICES_DAMAGED} Move it away."));
+    state.counts_error = Some("the drive is away".into());
+    assert_eq!(state.counts_line().as_deref(), Some(LIBRARY_AWAY));
 }
 
 #[test]

@@ -195,6 +195,7 @@ pub mod oric_tape;
 pub mod ready_to_play;
 /// Bounded, read-only availability probes for local and remote-backed paths.
 pub mod remote_source_health;
+pub mod research_job;
 pub mod research_results;
 /// Optional, read-only RetroAchievements game metadata and bounded cache.
 pub mod retroachievements;
@@ -297,6 +298,7 @@ pub use database::{
     restore_archived, verify_backup,
 };
 pub use database::{Arrived, list_arrivals_at, list_arrivals_at_start};
+pub use database::{CHOICES_DAMAGED, SavedNameCandidates};
 pub use database::{
     CollectionItemKey, CollectionReanchor, DiscoveryImportExclusion, DiscoveryImportItem,
     DiscoveryImportOperation, DiscoveryImportUndoPreview, DiscoveryImportUndoResult,
@@ -919,6 +921,7 @@ pub mod moddb;
 /// Legal/open cheat-provider metadata and conservative local projections.
 pub mod open_retro_cheat_providers;
 /// Re-points RetroArch JSON playlists at games EmuWiz moved.
+pub mod playlist_repair;
 pub mod retroarch_playlist_relink;
 pub mod rom_folder_media;
 /// Bounded import of user-supplied local ROM-hack metadata.

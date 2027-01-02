@@ -65,6 +65,36 @@ pub fn ipf_platforms(start: &[u8]) -> Option<Vec<Option<&'static str>>> {
     (!named.is_empty()).then_some(named)
 }
 
+/// What a loose IPF disk says about systems other than `platform`, the one its
+/// game has. Information only: the game's system is never changed by it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OtherSystems {
+    /// Registry ids, in the disk's order.
+    pub named: Vec<&'static str>,
+    /// The disk names `platform` as well.
+    pub this_too: bool,
+}
+
+/// `None` when the file is no readable IPF, names no other system, or names a
+/// machine this build does not map and not `platform`: that one might be it.
+pub fn other_systems(path: &std::path::Path, platform: &str) -> Option<OtherSystems> {
+    let all = read_ipf_platforms(path).ok()??;
+    let same = |id: &str| {
+        id == platform || crate::platform::equivalent_platform_ids(platform).contains(&id)
+    };
+    let this_too = all.iter().flatten().any(|id| same(id));
+    if !this_too && all.contains(&None) {
+        return None;
+    }
+    let mut named = Vec::new();
+    for id in all.into_iter().flatten().filter(|id| !same(id)) {
+        if !named.contains(&id) {
+            named.push(id);
+        }
+    }
+    (!named.is_empty()).then_some(OtherSystems { named, this_too })
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -106,5 +136,32 @@ pub(crate) mod tests {
             damaged[at] ^= 0x10;
             assert_eq!(ipf_platforms(&damaged), None, "byte {at}");
         }
+    }
+
+    #[test]
+    fn a_disk_for_two_computers_names_the_other_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = |platforms: &[u32]| {
+            let path = dir.path().join("disk.ipf");
+            std::fs::write(&path, ipf_naming(platforms)).unwrap();
+            path
+        };
+        let other = |platforms: &[u32], platform: &str| other_systems(&disk(platforms), platform);
+        let says = |named: &[&'static str], this_too| {
+            Some(OtherSystems {
+                named: named.to_vec(),
+                this_too,
+            })
+        };
+        assert_eq!(other(&[1, 2], "Amiga"), says(&["AtariST"], true));
+        assert_eq!(other(&[1, 2], "AtariST"), says(&["Amiga"], true));
+        assert_eq!(other(&[2, 2], "Amiga"), says(&["AtariST"], false));
+        assert_eq!(other(&[1], "Amiga"), None);
+        // 3 is a machine this build does not map: it might be this one.
+        assert_eq!(other(&[2, 3], "Amiga"), None);
+        assert_eq!(other(&[1, 3], "Amiga"), None);
+        let plain = dir.path().join("disk.adf");
+        std::fs::write(&plain, ipf_naming(&[1, 2])).unwrap();
+        assert_eq!(other_systems(&plain, "Amiga"), None);
     }
 }

@@ -57,6 +57,28 @@ pub(super) const GAMING_LOOK: Duration = Duration::from_secs(5);
 
 pub(super) const ANYWAY: &str = "Identify now anyway";
 
+/// The switch for a game EmuWiz cannot see, in the header of every page.
+pub(super) const GAMING_MODE_ON: &str = "Gaming mode";
+pub(super) const GAMING_MODE_OFF: &str = "End";
+/// Beside the gaming mode button while EmuWiz itself found a reason to wait.
+pub(super) const PAUSED_BUSY: &str = "Paused: busy";
+pub(super) const PAUSED_GAME: &str = "Paused: game on";
+
+/// How long gaming mode can be switched on for.
+pub(super) fn gaming_mode_choices() -> [(
+    &'static str,
+    archivefs_core::dat::gaming_guard::GamingModeFor,
+); 4] {
+    use archivefs_core::dat::gaming_guard::GamingModeFor::{Time, UntilSwitchedOff};
+    let hours = |hours: u64| Time(Duration::from_secs(hours * 3600));
+    [
+        ("1 hour", hours(1)),
+        ("2 hours", hours(2)),
+        ("4 hours", hours(4)),
+        ("Until I switch it off", UntilSwitchedOff),
+    ]
+}
+
 pub(super) const REMOTE_TOGGLE: &str =
     "Identify games on archive-mounted and network storage automatically in the background";
 pub(super) const TOGGLE: &str = "Identify games automatically in the background";
@@ -629,6 +651,9 @@ impl State {
     pub(super) fn waiting_line(&self) -> Option<String> {
         (self.enabled && !self.stopped_for_session && self.waiting_for_other_work).then(|| {
             match (self.held_by_game(), self.other_work) {
+                (Some(game), _) if archivefs_core::dat::gaming_guard::is_gaming_mode(game) => {
+                    format!("Identifying games waits: {game}")
+                }
                 (Some(game), _) => {
                     format!("Identifying games waits while {game} is running")
                 }
@@ -778,8 +803,115 @@ impl State {
         self.gaming.as_deref()
     }
 
+    /// Whether what holds the background work is gaming mode, switched on by
+    /// hand, and not a game that was found.
+    pub(super) fn in_gaming_mode(&self) -> bool {
+        self.gaming
+            .as_deref()
+            .is_some_and(archivefs_core::dat::gaming_guard::is_gaming_mode)
+    }
+
+    /// The gaming mode switch. Shown at once; the small file that other
+    /// programs (and the next look) read is written off this thread.
+    pub(super) fn set_gaming_mode(
+        &mut self,
+        long: Option<archivefs_core::dat::gaming_guard::GamingModeFor>,
+        now: Instant,
+    ) {
+        use archivefs_core::dat::gaming_guard::{gaming_mode_words, set_gaming_mode};
+        self.note_gaming(long.map(gaming_mode_words));
+        // The next look reads the file; not before it is written.
+        self.gaming_checked = Some(now);
+        // A test never writes into a data folder.
+        if cfg!(test) {
+            return;
+        }
+        crate::gui_v2::backend::spawn_worker(move || {
+            let written = archivefs_core::app_dirs::data_dir()
+                .map_err(|error| error.to_string())
+                .and_then(|data| {
+                    set_gaming_mode(&data, long, std::time::SystemTime::now())
+                        .map_err(|error| error.to_string())
+                });
+            if let Err(why) = written {
+                log::warn!("gaming mode could not be switched: {why}");
+            }
+        });
+    }
+
+    /// The gaming mode control for the header of every page. Off: one
+    /// button that asks for how long. On: what is on, how much longer, what
+    /// waits meanwhile, and the way to end it.
+    pub(super) fn gaming_mode_control(&mut self, ui: &mut egui::Ui, now: Instant) {
+        use archivefs_core::dat::gaming_guard::{NOT_PAUSED, PAUSED_WORK};
+        let meanwhile = format!("Waiting meanwhile: {PAUSED_WORK}.\nAs usual: {NOT_PAUSED}.");
+        if self.in_gaming_mode() {
+            // Right to left in the header: the button first, then what is on.
+            if ui
+                .button(GAMING_MODE_OFF)
+                .on_hover_text("Ends gaming mode. Background work goes on where it stopped.")
+                .clicked()
+            {
+                self.set_gaming_mode(None, now);
+                return;
+            }
+            let on = self.gaming.as_deref().unwrap_or_default();
+            let left = on
+                .split_once("in ")
+                .map(|(_, time)| time.trim_end_matches(')'));
+            let text = match left {
+                Some(time) => format!("Gaming mode on · {time} left"),
+                None => "Gaming mode on".to_string(),
+            };
+            ui.label(
+                egui::RichText::new(text)
+                    .strong()
+                    .color(egui::Color32::from_rgb(0xf5, 0xc5, 0x42)),
+            )
+            .on_hover_text(format!("Heavy background work is paused.\n{meanwhile}"));
+            return;
+        }
+        ui.menu_button(GAMING_MODE_ON, |ui| {
+            ui.label("Pause heavy background work for:");
+            for (label, long) in gaming_mode_choices() {
+                if ui.button(label).clicked() {
+                    self.set_gaming_mode(Some(long), now);
+                    ui.close();
+                }
+            }
+            ui.separator();
+            ui.weak(meanwhile.as_str());
+        })
+        .response
+        .on_hover_text(
+            "For a game EmuWiz cannot see by itself, such as one on another computer that uses these drives.",
+        );
+        // Found by EmuWiz itself: said beside the button, short enough for the
+        // header. A stream on a busy computer is not called a game.
+        if let Some(game) = self.gaming.as_deref().filter(|_| !self.allowed_beside()) {
+            let (text, why) = if archivefs_core::dat::gaming_guard::is_busy_stream(game) {
+                (
+                    PAUSED_BUSY,
+                    format!(
+                        "Heavy background work waits {}",
+                        archivefs_core::dat::gaming_guard::paused_because(game)
+                    ),
+                )
+            } else {
+                (
+                    PAUSED_GAME,
+                    format!("{game} is running, so heavy background work waits."),
+                )
+            };
+            ui.weak(text).on_hover_text(format!("{why}\n{meanwhile}"));
+        }
+    }
+
     /// "Identify now anyway": goes on beside the game that is running now.
     pub(super) fn identify_anyway(&mut self, now: Instant) {
+        if self.in_gaming_mode() {
+            return;
+        }
         self.beside = self.gaming.clone();
         self.due = Some(now);
     }
@@ -979,12 +1111,24 @@ impl State {
             if self.stopped_for_session && self.counts_stale {
                 text.push_str(" Counted before you paused; Resume counts again.");
             }
+            if let Some(damaged) = self.choices_damaged() {
+                text = format!("{damaged} Counted before that: {text}");
+            }
             return Some(text);
         }
         if self.counts_receiver.is_some() && !self.stopped_for_session {
             return Some("Counting your collection…".into());
         }
-        self.counts_error.as_ref().map(|_| LIBRARY_AWAY.to_string())
+        self.counts_error.as_ref()?;
+        Some(self.choices_damaged().unwrap_or(LIBRARY_AWAY).to_string())
+    }
+
+    /// The library is there, but the small file with the choices of name is
+    /// damaged: what it says itself, with what to do.
+    fn choices_damaged(&self) -> Option<&str> {
+        use archivefs_core::CHOICES_DAMAGED;
+        let error = self.counts_error.as_deref()?;
+        error.find(CHOICES_DAMAGED).map(|at| &error[at..])
     }
 
     /// The collection is being counted right now (the first count or a fresh one). The status bar
@@ -1361,7 +1505,8 @@ impl State {
         if self.waiting_for_other_work {
             if let Some(game) = self.held_by_game() {
                 return format!(
-                    "Paused while {game} is running, so nothing slows your game. It carries on by itself when it stops."
+                    "Paused {}",
+                    archivefs_core::dat::gaming_guard::paused_because(game)
                 );
             }
             if let Some(what) = self.other_work {
@@ -1423,6 +1568,8 @@ impl State {
                     }
                 } else if self.stopped_for_session && ui.small_button("Resume").clicked() {
                     self.resume(now);
+                } else if self.in_gaming_mode() {
+                    // Never "Identify now anyway" here: the person said so.
                 } else if self.held_by_game().is_some()
                     && ui
                         .small_button(ANYWAY)
@@ -1669,13 +1816,13 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
     }
     if a.ready_to_check > 0 {
         parts.push(format!(
-            "{} not checked yet and ready",
+            "{} awaiting first check, ready",
             count(a.ready_to_check)
         ));
     }
     if a.tried_again_later > 0 {
         parts.push(format!(
-            "{} not checked yet, tried again by itself",
+            "{} awaiting first check, tried again by itself",
             count(a.tried_again_later)
         ));
     }
@@ -1744,7 +1891,7 @@ pub(super) fn system_lines(c: &CollectionCounts) -> Vec<String> {
         }
         if b.tried_again_later > 0 {
             why.push(format!(
-                "{} not checked yet, tried again by itself",
+                "{} awaiting first check, tried again by itself",
                 count(b.tried_again_later)
             ));
         }

@@ -53,6 +53,8 @@ pub(super) struct State {
     pub error: Option<String>,
     /// Why a folder cannot be reached, in plain words, by folder.
     pub reasons: std::collections::HashMap<PathBuf, String>,
+    /// Folders that are links, with the place each leads to.
+    pub links: std::collections::HashMap<PathBuf, PathBuf>,
     /// The games a folder's confirmation leaves alone, read when the person
     /// presses Review: the folder, then what was found.
     pub review: Option<(PathBuf, folders::ReviewSamples)>,
@@ -106,6 +108,8 @@ pub(super) struct FolderSystems {
     pub candidates: Vec<Candidate>,
     pub note: Option<String>,
     pub reasons: Vec<(PathBuf, String)>,
+    /// Folders that are links, with the place each leads to.
+    pub links: Vec<(PathBuf, PathBuf)>,
     pub review: Option<(PathBuf, folders::ReviewSamples)>,
     /// What was asked stopped part-way (the error): never shown as a finished
     /// activity, although the page is read again to show what was done.
@@ -143,6 +147,7 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
             candidates: Vec::new(),
             note: None,
             reasons: Vec::new(),
+            links: Vec::new(),
             review: None,
             stopped_part_way: None,
             unsystemed: Unsystemed::default(),
@@ -162,6 +167,7 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
             candidates: Vec::new(),
             note: None,
             reasons: Vec::new(),
+            links: Vec::new(),
             review: None,
             stopped_part_way: None,
             unsystemed: Unsystemed::default(),
@@ -308,7 +314,7 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         archivefs_core::Database::open_or_create(database_path)
     }
     .map_err(|e| e.to_string())?;
-    let rules = folders::load(&store)
+    let rules: Vec<(Rule, RuleState)> = folders::load(&store)
         .map_err(|e| e.to_string())?
         .rules
         .into_iter()
@@ -330,6 +336,19 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
                 .map(|reason| (c.folder.clone(), reason.plain()))
         })
         .collect();
+    // Only folders that answered just now.
+    let links = candidates
+        .iter()
+        .filter(|c| c.reachable())
+        .map(|c| &c.folder)
+        .chain(
+            rules
+                .iter()
+                .filter(|(_, state)| *state == RuleState::Active)
+                .map(|(rule, _)| &rule.folder),
+        )
+        .filter_map(|folder| folders::link_target(folder).map(|to| (folder.clone(), to)))
+        .collect();
     let review = match action {
         FolderAction::Review(folder, platform) => Some((
             folder.clone(),
@@ -349,6 +368,7 @@ pub(super) fn run(database_path: &Path, action: &FolderAction) -> Result<FolderS
         candidates,
         note,
         reasons,
+        links,
         review,
         stopped_part_way,
         unsystemed,
@@ -390,45 +410,17 @@ pub(super) fn put_packages_back(database_path: &Path) -> usize {
 /// What is said of system folders that were not confirmed by themselves: why,
 /// and that nothing is asked of the person.
 fn left_out_words(left_out: &[std::path::PathBuf]) -> String {
-    let (links, unstorable): (Vec<_>, Vec<_>) = left_out.iter().partition(|folder| {
-        std::fs::symlink_metadata(folder).is_ok_and(|meta| meta.file_type().is_symlink())
-    });
-    let names = |folders: &[&std::path::PathBuf]| {
-        folders
-            .iter()
-            .map(|folder| folder_name(folder))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let mut words = Vec::new();
-    if !links.is_empty() {
-        words.push(format!(
-            "{} system folder{} {} to a folder in another place: {}. A saved folder rule belongs \
-             to a real folder, so none is saved for a link.",
-            links.len(),
-            plural(links.len()),
-            if links.len() == 1 {
-                "is a link"
-            } else {
-                "are links"
-            },
-            names(&links),
-        ));
-    }
-    if !unstorable.is_empty() {
-        words.push(format!(
-            "{} folder{} with a name EmuWiz cannot store: {}. No folder rule is saved for {}.",
-            unstorable.len(),
-            plural(unstorable.len()),
-            names(&unstorable),
-            if unstorable.len() == 1 { "it" } else { "them" },
-        ));
-    }
-    words.push(
-        "You need to do nothing: their games keep the system their folder's name gives them."
-            .into(),
-    );
-    words.join(" ")
+    let names = left_out
+        .iter()
+        .map(|folder| folder_name(folder))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{} folder{} with a name EmuWiz cannot store: {names}. No folder rule is saved for {}. You need to do nothing: their games keep the system their folder's name gives them.",
+        left_out.len(),
+        plural(left_out.len()),
+        if left_out.len() == 1 { "it" } else { "them" },
+    )
 }
 
 fn look_again_note(database_path: &Path, store: &Path) -> Option<String> {
@@ -784,6 +776,7 @@ impl App {
                 state.rules = found.rules;
                 state.candidates = found.candidates;
                 state.reasons = found.reasons.into_iter().collect();
+                state.links = found.links.into_iter().collect();
                 state.unsystemed = found.unsystemed;
                 state.choices = found.choices;
                 state.names_undoable = found.names_undoable;
@@ -794,6 +787,16 @@ impl App {
                     state.review = found.review;
                 }
                 state.result = found.note.or(state.result.take());
+                // A game's own folder is asked about with the others beside it.
+                if let Some(first) = &mut state.first
+                    && let Some(row) = state
+                        .unsystemed
+                        .folders
+                        .iter()
+                        .find(|row| row.asks_about(first))
+                {
+                    first.clone_from(&row.folder);
+                }
                 // The folder Identify Games asked about has its system by now:
                 // say so, and put no other folder in its place.
                 if !outdated
@@ -1052,6 +1055,7 @@ impl App {
                             .strong(),
                     )
                     .on_hover_text(candidate.folder.display().to_string());
+                    ui.weak(where_it_is(&candidate.folder, &state.links));
                     ui.label(format!("The folder name suggests {name}"));
                     ui.horizontal_wrapped(|ui| {
                         page_kit::status_chip(
@@ -1195,6 +1199,7 @@ impl App {
                             .strong(),
                     )
                     .on_hover_text(rule.folder.display().to_string());
+                    ui.weak(where_it_is(&rule.folder, &state.links));
                     ui.label(archivefs_core::platform::display_name_for(&rule.platform));
                     if rule.by_name {
                         ui.label("From the folder's name. You did not confirm this.");
@@ -1210,7 +1215,6 @@ impl App {
                         archivefs_core::platform::display_name_for(&rule.platform),
                         rule.by_name,
                     ) {
-                        ui.label(rule.folder.display().to_string());
                         ui.label(why);
                     }
                     ui.horizontal_wrapped(|ui| {
@@ -1353,7 +1357,16 @@ fn told_apart<'a>(folder: &Path, shown: impl Iterator<Item = &'a Path>) -> Strin
     }
 }
 
-/// The folder's own name for a card title; the full path is on hover.
+/// Where a folder is, and for a link the place its games really are: two
+/// folders of one system are told apart by this.
+fn where_it_is(folder: &Path, links: &std::collections::HashMap<PathBuf, PathBuf>) -> String {
+    match links.get(folder) {
+        Some(to) => format!("{} (a link to {})", folder.display(), to.display()),
+        None => folder.display().to_string(),
+    }
+}
+
+/// The folder's own name for a card title; [`where_it_is`] stands below it.
 fn folder_name(folder: &Path) -> String {
     folder
         .file_name()
@@ -1613,6 +1626,28 @@ fn unsystemed_section(ui: &mut egui::Ui, state: &mut State, busy: bool) -> Optio
                 });
                 }
             } else {
+                if let Some(says) = &folder.format_says {
+                    let name = archivefs_core::platform::display_name_for(says.system);
+                    ui.label(egui::RichText::new(format!("Recommended: {name}")).strong());
+                    ui.label(format_says_text(says, name));
+                    if ui
+                        .add_enabled(
+                            !busy
+                                && folder
+                                    .reach
+                                    .is_none_or(|reach| reach == folders::Reach::Reachable),
+                            egui::Button::new(format!("Use {name} for this folder")),
+                        )
+                        .on_hover_text(CONFIRM_HELP)
+                        .clicked()
+                    {
+                        action = Some(FolderAction::Confirm(vec![(
+                            folder.folder.clone(),
+                            says.system.to_string(),
+                        )]));
+                    }
+                    ui.label("Or choose another system:");
+                }
                 let key = (folder.folder.clone(), None);
                 ui.horizontal_wrapped(|ui| {
                     system_list(
@@ -1753,6 +1788,32 @@ fn disks_say_text(says: &archivefs_core::disk_system_names::FolderSays) -> Strin
         ),
         [] => String::new(),
     }
+}
+
+/// Why a system is recommended from the files' format, and what was checked.
+fn format_says_text(says: &unsystemed_folders::FormatSays, name: &str) -> String {
+    let formats = says.formats.join(" and ");
+    let (files, are) = match says.games {
+        1 => ("1 file".to_string(), "is"),
+        n => (format!("{} files", super::browse_play::thousands(n)), "are"),
+    };
+    let what = match says.formats.len() {
+        1 => "a format",
+        _ => "formats",
+    };
+    let checked = match says.checked {
+        0 => "This goes by the file ending; the contents were not checked.".to_string(),
+        1 => "1 file was opened and its contents begin the way that format does.".to_string(),
+        n => format!("{n} files were opened and their contents begin the way that format does."),
+    };
+    let (within, covers) = match says.folders {
+        0 | 1 => (String::new(), ""),
+        n => (
+            format!(" in {} folders", super::browse_play::thousands(n)),
+            " One answer covers all of these folders, and game folders added here later.",
+        ),
+    };
+    format!("{files}{within} {are} {formats}, {what} only {name} uses.{covers} {checked}")
 }
 
 fn unsystemed_summary(folder: &UnsystemedFolder) -> String {
@@ -1917,15 +1978,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_linked_system_folder_is_explained_and_asks_nothing() {
+    fn two_folders_of_one_system_say_where_each_is() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("elsewhere")).unwrap();
         let link = root.path().join("ps3");
         std::os::unix::fs::symlink(root.path().join("elsewhere"), &link).unwrap();
-        let words = left_out_words(&[link]);
-        assert!(words.starts_with("1 system folder is a link to a folder in another place: ps3."));
-        assert!(words.contains("You need to do nothing"), "{words}");
-        assert!(!words.contains("cannot store"), "{words}");
+        let links =
+            std::collections::HashMap::from([(link.clone(), folders::link_target(&link).unwrap())]);
+        let words = where_it_is(&link, &links);
+        assert!(words.contains("/ps3 (a link to ") && words.contains("/elsewhere)"));
+        assert_eq!(where_it_is(Path::new("/games/PS3"), &links), "/games/PS3");
     }
 
     #[test]
@@ -2060,6 +2122,7 @@ mod tests {
             together: Vec::new(),
             suggested: None,
             disks_say: None,
+            format_says: None,
             reach: None,
         };
         let says = |games, guessed| unsystemed_summary(&folder(games, guessed));
@@ -2129,6 +2192,7 @@ mod tests {
             together: Vec::new(),
             suggested: None,
             disks_say: None,
+            format_says: None,
             reach: None,
         }
     }
@@ -2154,6 +2218,81 @@ mod tests {
             lines[1],
             "Cannot tell from .xyz files: no system is known to use them."
         );
+    }
+
+    /// The owner's case: one press takes the recommended system, and the
+    /// reason stands beside it. Nothing happens without the press.
+    #[test]
+    fn a_folder_of_one_system_files_says_why_and_takes_one_press() {
+        use crate::gui_v2::tests::{text, text_bounds};
+        let folder = UnsystemedFolder {
+            games: 2,
+            together: vec!["Wii"],
+            format_says: Some(unsystemed_folders::FormatSays {
+                system: "Wii",
+                formats: vec![".wbfs".into()],
+                games: 2,
+                folders: 2,
+                checked: 2,
+            }),
+            ..folder_of(&[(Some(".wbfs"), &["a.wbfs", "b.wbfs"], &["Wii"])])
+        };
+        let path = folder.folder.clone();
+        let mut state = State {
+            loaded: true,
+            unsystemed: Unsystemed {
+                folders: vec![folder],
+                total_games: 2,
+            },
+            ..State::default()
+        };
+        let context = egui::Context::default();
+        let mut draw = |events: Vec<egui::Event>| {
+            let mut action = None;
+            let output = context.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 800.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |context| {
+                    #[allow(deprecated)]
+                    egui::CentralPanel::default().show(context, |ui| {
+                        action = unsystemed_section(ui, &mut state, false).or(action.take());
+                    });
+                },
+            );
+            (output, action)
+        };
+        draw(Vec::new());
+        let (output, action) = draw(Vec::new());
+        assert!(action.is_none(), "nothing without a press");
+        let shown = text(&output).join("\n");
+        assert!(shown.contains("Recommended: Nintendo Wii"), "{shown}");
+        assert!(
+            shown.contains(
+                "2 files in 2 folders are .wbfs, a format only Nintendo Wii uses. One answer covers all of these folders, and game folders added here later."
+            ),
+            "{shown}"
+        );
+        let pos = text_bounds(&output, "Use Nintendo Wii for this folder")[0].center();
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(vec![egui::Event::PointerMoved(pos), press(true)]);
+        let (_, action) = draw(vec![press(false)]);
+        match action {
+            Some(FolderAction::Confirm(chosen)) => {
+                assert_eq!(chosen, vec![(path, "Wii".to_string())]);
+            }
+            _ => panic!("one press confirms the folder"),
+        }
     }
 
     fn candidate(games: usize, left_out: usize, conflicts: usize, mixed: usize) -> Candidate {

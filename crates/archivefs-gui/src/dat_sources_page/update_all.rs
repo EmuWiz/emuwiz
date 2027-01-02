@@ -900,6 +900,18 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
     let mut action = None;
     widgets::full_width_card(ui, |ui| {
         ui.strong("The catalogues for your systems");
+        if view.catalogue_coverage.iter().any(|row| {
+            row.support.state == CatalogueSupport::ManualImportOnly
+                && row
+                    .support
+                    .ecosystems
+                    .contains(&archivefs_core::dat::model::DatEcosystem::Redump)
+        }) {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak(LIBRETRO_NOTE);
+                ui.hyperlink_to("libretro-database (Redump folder)", LIBRETRO_REDUMP_LINK);
+            });
+        }
         let recommended: Vec<&CoverageRow> = view
             .catalogue_coverage
             .iter()
@@ -947,7 +959,6 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView) -> Option<DatSo
             });
         }
         show_validation_summary(ui, view);
-        show_coverage(ui, view);
     });
     action
 }
@@ -1151,75 +1162,6 @@ fn show_unused(ui: &mut egui::Ui, summary: &ValidationSummary) {
                 .on_hover_text(&row.technical);
         }
     });
-}
-
-/// Every system in the library, grouped by its honest catalogue state.
-fn show_coverage(ui: &mut egui::Ui, view: &DatSourcesPageView) {
-    let unknown = view.catalogue_coverage.is_empty();
-    if unknown && !view.coverage_loading && !view.coverage_unreadable {
-        return;
-    }
-    ui.add_space(4.0);
-    ui.strong("Your systems");
-    if view.coverage_unreadable {
-        ui.label(if unknown {
-            "Your library could not be read, so your systems are not listed. Nothing was changed. Close and reopen EmuWiz to try again."
-        } else {
-            "Your library could not be read just now. These are the figures from before."
-        });
-    } else if unknown {
-        ui.weak("Counting your library…");
-    }
-    for state in [
-        CatalogueSupport::InstalledWorking,
-        CatalogueSupport::AvailableNotInstalled,
-        CatalogueSupport::FailedSource,
-        CatalogueSupport::ManualImportOnly,
-        CatalogueSupport::NoKnownCatalogue,
-    ] {
-        let rows: Vec<_> = view
-            .catalogue_coverage
-            .iter()
-            .filter(|row| row.support.state == state)
-            .collect();
-        if rows.is_empty() {
-            continue;
-        }
-        egui::CollapsingHeader::new(format!("{} ({})", state.label(), rows.len()))
-            .id_salt(("catalogue-coverage", state.label()))
-            .default_open(matches!(
-                state,
-                CatalogueSupport::FailedSource | CatalogueSupport::AvailableNotInstalled
-            ))
-            .show(ui, |ui| {
-                let has_redump = state == CatalogueSupport::ManualImportOnly
-                    && rows.iter().any(|row| {
-                        row.support
-                            .ecosystems
-                            .contains(&archivefs_core::dat::model::DatEcosystem::Redump)
-                    });
-                if has_redump {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.weak(LIBRETRO_NOTE);
-                        ui.hyperlink_to("libretro-database (Redump folder)", LIBRETRO_REDUMP_LINK);
-                    });
-                }
-                for row in rows {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong(&row.support.platform);
-                        ui.weak(if row.games == 1 {
-                            "1 game".to_owned()
-                        } else {
-                            format!("{} games", row.games)
-                        });
-                        ui.label(&row.support.explanation);
-                        if let Some(link) = row.support.source_link {
-                            ui.hyperlink_to("Open the provider's page", link);
-                        }
-                    });
-                }
-            });
-    }
 }
 
 #[cfg(test)]
