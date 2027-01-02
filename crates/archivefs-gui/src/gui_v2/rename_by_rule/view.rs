@@ -925,13 +925,16 @@ fn arcade_words(state: &RuleState) -> Option<String> {
                         .is_some_and(|name| name.stem == row.title)
             })
             .count();
-        let why = state
-            .platforms
-            .values()
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .find_map(|system| archivefs_core::dat::arcade_titles::why_no_titles(system));
-        super::arcade_sets_words(sets, titles, titled, why.as_deref())
+        use archivefs_core::dat::arcade_titles::{lists_left_out, why_no_titles};
+        let systems: std::collections::BTreeSet<_> = state.platforms.values().collect();
+        let why = systems.iter().find_map(|system| why_no_titles(system));
+        let words = super::arcade_sets_words(sets, titles, titled, why.as_deref())?;
+        Some(
+            match systems.iter().find_map(|system| lists_left_out(system)) {
+                Some(left_out) => format!("{words} {left_out}"),
+                None => words,
+            },
+        )
     })
 }
 

@@ -243,18 +243,30 @@ pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left>
         let decided = decided.contains(path);
         sorted.take(untitled(game), offer, doubt, &facts, decided);
     }
+    let mut all_read = true;
     if !arcade.is_empty() {
         let systems = arcade.iter().map(|game| game.platform.clone()).collect();
         let titles = (around.arcade)(&systems);
+        // One bad moment is no answer: these games are asked about again.
+        all_read = systems
+            .iter()
+            .all(|system: &String| titles.get(system).is_some_and(|lists| lists.all_read()));
         for game in &arcade {
             let set = game.archive.absolute_path.file_stem();
             let set = set.and_then(|stem| stem.to_str()).unwrap_or_default();
-            let offer = titles.get(&game.platform).and_then(|list| {
-                let title = clean_new_title(list.title_of(set)?).ok()?;
-                let from = format!("catalogue {}, by the set's name", list.list);
+            let said = titles
+                .get(&game.platform)
+                .and_then(|lists| lists.said_of(set));
+            let offer = said.and_then(|(title, list, _)| {
+                let title = clean_new_title(title).ok()?;
+                let from = format!("catalogue {list}, by the set's name");
                 Some((title, TitleOrigin::SuggestedCatalogue(from)))
             });
-            let doubt = another_set(game, set).then_some(TitleDoubt::OtherSet);
+            let doubt = if another_set(game, set) {
+                Some(TitleDoubt::OtherSet)
+            } else {
+                said.and_then(|(_, _, differ)| differ.then_some(TitleDoubt::Several))
+            };
             let decided = decided.contains(&game.archive.absolute_path);
             sorted.take(untitled(game), offer, doubt, &facts, decided);
         }
@@ -325,7 +337,7 @@ pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left>
             }
         }
     }
-    if let Some(lists) = lists.filter(|_| !arcade.is_empty()) {
+    if let Some(lists) = lists.filter(|_| all_read && !arcade.is_empty()) {
         arcade.retain(|game| !changed.contains(&game.archive.absolute_path));
         let key = rules::asked_key(ids(&arcade).into_iter(), &lists);
         rules::note_asked(around.receipts, &key);
@@ -390,6 +402,7 @@ fn run(library: &Library, give_way: &AtomicBool) -> Result<Done, Left> {
             arcade: &|systems| {
                 let Ok(lists) = archivefs_core::dat::reaudit::ReauditCatalogues::load_default()
                 else {
+                    arcade_titles::lists_not_read(systems);
                     return HashMap::new();
                 };
                 systems
@@ -400,7 +413,12 @@ fn run(library: &Library, give_way: &AtomicBool) -> Result<Done, Left> {
                     })
                     .collect()
             },
-            lists: &|| arcade_titles::lists_key(&sources.catalogues),
+            lists: &|| {
+                // Unreadable settings: nothing will be noted under this.
+                archivefs_core::dat::reaudit::ReauditCatalogues::load_default()
+                    .map(|lists| arcade_titles::lists_key(&lists, &sources.catalogues))
+                    .unwrap_or_default()
+            },
             may_save: &archivefs_core::dat::rename_apply::writer_gate::check,
             backup: &|path| {
                 // One, also when the titles are put off after it was made.
