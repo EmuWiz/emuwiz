@@ -118,7 +118,7 @@ fn render(state: &mut State) -> String {
     out
 }
 
-fn listed(games: usize, blocked: usize, current: usize) -> State {
+pub(crate) fn listed(games: usize, blocked: usize, current: usize) -> State {
     let mut state = State::default();
     state.list_with(move || Ok(plan(games, blocked, current)));
     settle(&mut state);
@@ -580,4 +580,26 @@ fn a_library_that_cannot_be_read_is_said_plainly_and_listed_again_when_it_loads(
         "only under Details: {text}"
     );
     assert!(state.waits_for_library());
+}
+
+/// A list made before (or while) results were carried over to an updated
+/// list, or saved by another check, would offer to check games whose results hold.
+#[test]
+fn a_list_from_before_results_changed_is_made_again() {
+    let mut state = listed(4, 0, 0);
+    state.results_changed();
+    assert!(matches!(state.stage, Stage::NotLoaded));
+
+    let (sender, receiver) = mpsc::channel();
+    state.stage = Stage::Listing;
+    state.receiver = Some(receiver);
+    state.results_changed();
+    sender.send(Message::Plan(Ok(plan(4, 0, 0)))).unwrap();
+    state.poll();
+    assert!(matches!(state.stage, Stage::NotLoaded), "not the old list");
+
+    // A check that runs or has ended keeps what it says.
+    state.stage = Stage::CouldNotComplete("why".into());
+    state.results_changed();
+    assert!(matches!(state.stage, Stage::CouldNotComplete(_)));
 }

@@ -1573,6 +1573,9 @@ impl App {
         // Multi-disc sets are in now: a disc lookup is asked again.
         self.library.publish_launch_media();
         self.game_detail_facts = game_detail_facts::State::default();
+        // Also when only the games of a background check were renewed: the box
+        // of games to check again follows the numbers beside it.
+        self.saved_recheck.results_changed();
         // Same files at the same paths: a ZIP and loose-copy scan running or
         // finished meanwhile stays valid. Only the exact-duplicate report
         // (which compares saved hashes) is made again.
@@ -1639,6 +1642,10 @@ impl App {
         self.library_repair.library_loaded();
         if self.saved_recheck.waits_for_library() {
             self.saved_recheck.list();
+        } else {
+            // Whatever saved results since (the automatic pass, a check on
+            // another page), the box follows the numbers beside it.
+            self.saved_recheck.results_changed();
         }
         self.look_at_folder_names_if_due();
     }
@@ -1799,6 +1806,18 @@ impl App {
             && !self.library_repair.working()
             && !self.library_upgrade.running()
             && std::mem::take(&mut self.library_reload_wanted)
+    }
+
+    /// Results were carried over to the installed lists: the library is read
+    /// again, as it may have read them before, and the list of games that need
+    /// checking again is made again. No check is offered until the rows follow.
+    fn take_results_carried_over(&mut self) -> bool {
+        let moved = self.auto_identify.take_results_moved();
+        if moved {
+            self.rename_rule.hold_checks_until_rows_follow();
+            self.saved_recheck.results_changed();
+        }
+        moved
     }
 
     /// Has the games a background check named judged again, off the window's
@@ -5410,6 +5429,9 @@ impl eframe::App for App {
         if optical_patch_apply::take_reload_request(ui.ctx()) {
             reasons.push("disc patch applied");
         }
+        if self.take_results_carried_over() {
+            reasons.push("saved results carried over to updated lists");
+        }
         frame_watch::checkpoint("loop: library changes");
         // Why the library is read again (r4 could not tell; a log line only).
         if !reasons.is_empty() {
@@ -5420,14 +5442,9 @@ impl eframe::App for App {
         if self.auto_identify.take_set_saved() || reload_library {
             self.rename_rule.saved_checks_changed();
         }
-        // Results moved to the installed lists: the rows are made again from
-        // them, and no check is offered until that has happened.
         // A preview made before the count finished judges its unnamed games again.
         if self.auto_identify.take_count_arrived() {
             self.rename_rule.count_arrived();
-        }
-        if self.auto_identify.take_results_moved() {
-            self.rename_rule.hold_checks_until_rows_follow();
         }
         // Until the start has carried the earlier checks over, a check would
         // only repeat saved work: none is offered.
