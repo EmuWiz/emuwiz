@@ -69,10 +69,13 @@ fn settle_of(seen: &[(Seen, DatEcosystem)]) -> Settled {
     let ranks: Vec<u8> = seen
         .iter()
         .map(|(answer, ecosystem)| match answer {
-            Seen::Verified(identity) => naming_rank(
-                *ecosystem,
-                identity.canonical.canonical_dat_name.as_deref().unwrap(),
-            ),
+            // The list's name decides a rank, never the game's: here only
+            // whether the list is a variant, taken from a bracket in the game.
+            Seen::Verified(identity) => {
+                let game = identity.canonical.canonical_dat_name.as_deref().unwrap();
+                let variant = if game.contains('(') { "(Variant)" } else { "" };
+                naming_rank(*ecosystem, variant)
+            }
             _ => naming_rank(*ecosystem, ""),
         })
         .collect();

@@ -5163,12 +5163,25 @@ mod first_matching {
                 };
                 let before = asked(&ordered);
                 assert!(before.len() > 1 && before[0] != 5, "{before:?}");
-                assert_eq!(ordered.checksum_saved.contains(&5), dated);
-                ordered.saved_checksums_first();
-                let after = asked(&ordered);
-                assert_eq!(after.len(), before.len(), "no game is lost");
+                let saved = ordered.checksum_saved.clone();
+                assert_eq!(saved.contains(&5), dated);
+                // Other games here can have one too: all of those come first.
+                let mut all = ordered.clone();
+                all.saved_checksums_first();
+                let looked_up = asked(&all);
+                assert_eq!(looked_up.len(), before.len(), "no game is lost");
+                assert!(
+                    looked_up
+                        .iter()
+                        .take(saved.len())
+                        .all(|id| saved.contains(id)),
+                    "{looked_up:?}, saved {saved:?}"
+                );
                 if dated {
-                    assert_eq!(after[0], 5, "{after:?}");
+                    // With this one alone, it goes before the rest.
+                    ordered.checksum_saved = BTreeSet::from([5]);
+                    ordered.saved_checksums_first();
+                    assert_eq!(asked(&ordered)[0], 5);
                     let one = asked(&ordered.truncated(1));
                     assert_eq!(one, vec![5], "the first of a limited run");
                 }

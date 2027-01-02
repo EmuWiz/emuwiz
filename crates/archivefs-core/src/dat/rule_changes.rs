@@ -34,7 +34,9 @@ pub(crate) enum Answer<'a> {
     InNoList,
 }
 
-/// An earlier answer about one game.
+/// An earlier answer about one game. An entry about a format goes by the
+/// system and the file.
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Earlier<'a> {
     pub(crate) platform: &'a str,
@@ -211,11 +213,16 @@ mod tests {
         for unaffected in [
             "Synthetic System lists it more than once, or only in part",
             "Only a CRC match; not verified",
+            "Catalogues of the system name it differently: Synthetic System says \
+             Game (World) (Aftermarket); Other List says Homebrew Game (names noted)",
             "Could not read content: input/output error",
         ] {
             let other = note(unaffected, "2026-12-30T10:00:00Z");
             assert!(!first.outdated_note("NES", &other), "{unaffected}");
         }
+        let between = "Catalogues of the system name it differently: Synthetic System says \
+                       Game (World); Synthetic System (Aftermarket) says Other (names noted)";
+        assert!(first.outdated_note("NES", &note(between, "2026-12-30T10:00:00Z")));
         // A later start keeps the first date.
         let again = RuleDates::read_and_add(&library);
         assert_eq!(again.0, first.0);

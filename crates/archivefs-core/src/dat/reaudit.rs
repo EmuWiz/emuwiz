@@ -2802,7 +2802,13 @@ pub(super) fn an_unofficial_list_was_in_doubt(reason: &str) -> bool {
         .is_some_and(lists_unofficial_releases)
         || reason
             .strip_prefix(CATALOGUES_DISAGREE)
-            .is_some_and(lists_unofficial_releases)
+            .is_some_and(|said| {
+                // "List says Game; List says Game": the list's name decides.
+                // An official list has games with "(Aftermarket)" in theirs.
+                said.split("; ")
+                    .filter_map(|one| one.split_once(" says "))
+                    .any(|(list, _)| lists_unofficial_releases(list))
+            })
 }
 
 /// Whether `note` gave a definitive answer for the file at `path` as it is
