@@ -11190,7 +11190,13 @@ impl Database {
                 ) {
                     // Only together with a saved new answer, in this one
                     // transaction: both stand, or neither.
-                    withdraw_proof_of_other_content(tx, *archive_id, persisted, &now)?;
+                    // An archive that could not be read completely gives none.
+                    if persisted.carries_identity()
+                        || persisted.completeness
+                            == crate::dat::library_identity_summary::DatAuditCompleteness::Exhaustive
+                    {
+                        withdraw_proof_of_other_content(tx, *archive_id, persisted, &now)?;
+                    }
                     if persisted.carries_identity() {
                         identified_rows.push(*archive_id);
                     }

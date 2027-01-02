@@ -818,7 +818,7 @@ pub(super) fn explain(
     if game.dat_exact.is_some() && freshness == DatProvenanceFreshness::Current {
         return guidance(
             "Verified",
-            "A saved exact DAT match has current audit evidence. This is separate from whether the game is ready to play.",
+            "A saved exact DAT match stands behind this. This is separate from whether the game is ready to play.",
             Action::Review,
         );
     }

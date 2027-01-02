@@ -413,17 +413,25 @@ fn a_changed_file_leaves_every_lists_record_and_put_back_all_answer_again() {
 }
 
 /// The archive was replaced by a broken one of the same size and time. Its
-/// check saves no new answer, so no list loses its proof either.
+/// check gives no new answer, so no list loses its proof: neither where the
+/// list asked has its match, nor where it has nothing yet and is noted as not
+/// examined completely.
 #[test]
-fn a_check_that_saves_no_answer_withdraws_no_other_lists_proof() {
+fn a_check_without_an_answer_withdraws_no_other_lists_proof() {
+    use crate::dat::library_identity_summary::DatAuditCompleteness;
     let (mut fx, lists) = three_lists();
     let before = lists.map(|list| saved_for(&fx, list));
     let size = std::fs::metadata(&fx.archive).unwrap().len() as usize;
     let mut body = b"PK\x03\x04".to_vec();
     body.resize(size, b'x');
     replace_keeping_time(&fx, &body);
-    let failed = fx.audit();
+    let mut failed = fx.audit();
     save(&mut fx, &failed);
+    failed.source_id = "fourth-list".into();
+    save(&mut fx, &failed);
+    let unfinished = saved_for(&fx, "fourth-list");
+    assert!(!unfinished.carries_identity());
+    assert_eq!(unfinished.completeness, DatAuditCompleteness::Partial);
     for (list, before) in lists.iter().zip(&before) {
         assert!(before.audit_file.is_some(), "{list} had its proof");
         assert_eq!(&saved_for(&fx, list), before, "{list}");
