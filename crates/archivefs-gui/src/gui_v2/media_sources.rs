@@ -593,7 +593,7 @@ impl MediaIndex {
             report.total += 1;
             let row = report.by_platform.entry(game.platform.clone()).or_default();
             row.0 += 1;
-            if self.own_cover(game.archive.id).is_some() {
+            if self.source(game.archive.id, Kind::Cover).is_some() {
                 report.have += 1;
                 continue;
             }
@@ -2604,6 +2604,37 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("1 of 3") || line.contains("1 of 3 games"))
         );
+    }
+
+    /// The report agrees with the page: a cover found beside the game after
+    /// the index was made counts, and one that is held back does not.
+    #[test]
+    fn missing_artwork_counts_the_cover_that_is_shown() {
+        let library = library(vec![
+            row(1, "SNES", "/g/snes/FoundLater.zip"),
+            row(2, "SNES", "/g/snes/HeldBack.zip"),
+            row(3, "SNES", "/g/snes/HeldBackThenFound.zip"),
+        ]);
+        let mut index = MediaIndex::default();
+        let mut late = Late::default();
+        for game in [2, 3] {
+            let aside = PathBuf::from(format!("/g/snes/covers/{game}.png"));
+            index.covers.insert(game, Source::Local(aside.clone()));
+            index.by_name.insert(game);
+            late.set_aside.insert(game, aside);
+        }
+        for game in [1, 3] {
+            let found = PathBuf::from(format!("/art/{game}.png"));
+            late.covers.insert(game, Source::Local(found));
+        }
+        assert_eq!(index.missing_artwork(&library).have, 2);
+        assert!(index.late.set(late).is_ok());
+        let report = index.missing_artwork(&library);
+        assert_eq!((report.total, report.have, report.missing), (3, 2, 1));
+        for game in &library.games {
+            let shown = index.source(game.archive.id, Kind::Cover).is_some();
+            assert_eq!(shown, game.archive.id != 2);
+        }
     }
 
     #[test]
