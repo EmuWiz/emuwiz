@@ -25,6 +25,7 @@ pub(super) struct SystemRow {
     /// Its files in the library, and how many each provider's lists verified.
     pub(super) files: usize,
     pub(super) matched: BTreeMap<ListProvider, usize>,
+    pub(super) incomplete: BTreeMap<ListProvider, usize>,
     pub(super) catalogue: String,
     /// What to do about it, in a sentence; shown on hover.
     pub(super) explanation: String,
@@ -193,7 +194,7 @@ fn provider_lines(row: &SystemRow, view: &DatSourcesPageView) -> Vec<ProviderLin
         by.entry(list.provider).or_default().push(list);
     }
     // What a list no longer installed verified is still a fact.
-    for provider in row.matched.keys() {
+    for provider in row.matched.keys().chain(row.incomplete.keys()) {
         by.entry(*provider).or_default();
     }
     by.into_iter()
@@ -224,7 +225,14 @@ fn provider_lines(row: &SystemRow, view: &DatSourcesPageView) -> Vec<ProviderLin
             let entries: u64 = different.iter().filter_map(|(_, entries)| *entries).sum();
             let matched = row.matched.get(&provider).copied().unwrap_or(0);
             let files = thousands(row.files);
-            let coverage = if matched > 0 {
+            let lacking = row.incomplete.get(&provider).copied().unwrap_or(0);
+            let coverage = if lacking > 0 {
+                format!(
+                    "{} of your {files} files matched; {} more recognised, something missing",
+                    thousands(matched),
+                    thousands(lacking)
+                )
+            } else if matched > 0 {
                 format!("{} of your {files} files matched", thousands(matched))
             } else if let (true, Some(why)) = (
                 used.is_empty(),
@@ -326,6 +334,7 @@ pub(super) fn rows(
             lists: system.lists.clone(),
             files: system.games,
             matched: system.matched.clone(),
+            incomplete: system.incomplete.clone(),
         });
     }
     // Counted games the coverage has no system for are shown too, so the rows
@@ -346,6 +355,7 @@ pub(super) fn rows(
             lists: SystemLists::default(),
             files: tally.games,
             matched: BTreeMap::new(),
+            incomplete: BTreeMap::new(),
         });
     }
     rows.sort_by_key(|row| row.title().to_lowercase());
@@ -570,6 +580,7 @@ mod tests {
             needed: None,
             lists: Default::default(),
             matched: Default::default(),
+            incomplete: Default::default(),
         }
     }
 
@@ -752,6 +763,18 @@ mod tests {
         let tosec = of(ListProvider::Tosec);
         assert_eq!(tosec.entries, "2,074 entries");
         assert_eq!(tosec.coverage, "None of your 2,545 files matched so far");
+
+        // Arcade sets that lack something are named, never called matched.
+        let mut arcade = rows[0].clone();
+        arcade.incomplete = BTreeMap::from([(ListProvider::Tosec, 1_064)]);
+        let lacking = provider_lines(&arcade, &view);
+        let tosec = lacking
+            .iter()
+            .find(|line| line.provider == ListProvider::Tosec);
+        assert_eq!(
+            tosec.unwrap().coverage,
+            "0 of your 2,545 files matched; 1,064 more recognised, something missing"
+        );
 
         let mame = of(ListProvider::Mame);
         assert_eq!(mame.lists, "1 installed, not used");
