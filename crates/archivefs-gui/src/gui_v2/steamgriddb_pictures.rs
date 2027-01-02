@@ -471,28 +471,25 @@ impl State {
             .id_salt(("steamgriddb-choose", game.archive.id))
             .show(ui, |ui| {
                 changed |= self.fetch.show(ui, game, index, screenscraper);
-                match index.and_then(|index| index.cover_set_aside(game.archive.id)) {
-                    Some((picture, false)) => {
+                if let Some((picture, chosen)) =
+                    index.and_then(|index| index.cover_set_aside(game.archive.id))
+                {
+                    let label = if chosen {
+                        "Stop using this cover"
+                    } else {
                         ui.label(
                             "The cover beside this game is not shown, because the same picture \
                              is saved for several unrelated games.",
                         );
-                        if ui
-                            .add_enabled(idle, egui::Button::new("Use it anyway"))
-                            .clicked()
-                        {
-                            ask = Some(Ask::Here(target(game), picture.to_path_buf()));
-                        }
+                        "Use it anyway"
+                    };
+                    if ui.add_enabled(idle, egui::Button::new(label)).clicked() {
+                        ask = Some(if chosen {
+                            Ask::Automatic(target(game), AssetKind::CoverFront)
+                        } else {
+                            Ask::Here(target(game), picture.to_path_buf())
+                        });
                     }
-                    Some((_, true)) => {
-                        if ui
-                            .add_enabled(idle, egui::Button::new("Stop using this cover"))
-                            .clicked()
-                        {
-                            ask = Some(Ask::Automatic(target(game), AssetKind::CoverFront));
-                        }
-                    }
-                    None => {}
                 }
                 ui.separator();
                 ui.label(
