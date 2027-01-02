@@ -2300,13 +2300,12 @@ impl Pace {
     ) {
         let games = took.saturating_sub(preparing);
         let aim = SET_TIME.max(again * 4);
-        if games < aim / 2 {
-            self.games = (self.games * 2).min(1_000);
-            self.bytes = (self.bytes * 2).min(8 * 1024 * 1024 * 1024);
-        } else if games > aim {
-            self.games = (self.games / 2).max(1);
-            self.bytes = (self.bytes / 2).max(8 * 1024 * 1024);
-        }
+        // Straight towards the aim: every set also has costs of its own, so
+        // one that stays well below it makes the whole check longer.
+        let change = (aim.as_secs_f64() / games.as_secs_f64().max(0.001)).clamp(0.5, 2.0);
+        self.games = ((self.games as f64 * change) as usize).clamp(1, 1_000);
+        self.bytes =
+            ((self.bytes as f64 * change) as u64).clamp(8 * 1024 * 1024, 8 * 1024 * 1024 * 1024);
     }
 }
 
@@ -5208,6 +5207,18 @@ mod pace_tests {
         );
         let quick = sets_for(Duration::from_millis(1), Duration::ZERO);
         assert_eq!(quick[..4], [25, 50, 100, 200]);
+    }
+
+    /// A set costs something of its own besides its games (here a second and a
+    /// half). Sets stay near the aim and do not settle far below it.
+    #[test]
+    fn sets_come_close_to_the_time_they_may_take() {
+        let took = |games: usize| Duration::from_millis(1_500 + 70 * games as u64);
+        let mut pace = Pace::new();
+        for _ in 0..8 {
+            pace.learn(took(pace.games), NONE);
+        }
+        assert!((45..=50).contains(&pace.games), "{}", pace.games);
     }
 
     /// The first set reads the lists and keeps them: that time is not the
