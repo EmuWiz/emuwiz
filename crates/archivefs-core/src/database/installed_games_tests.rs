@@ -479,6 +479,9 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // Test-only helpers that list a scratch library's scanned games to build rule games.
     // (3 with the ignored scale benchmark, which reads a scratch library.)
     ("dat/rom_organisation/name_sources.rs", 3),
+    // Read only, on a read-only connection: the recorded Switch packages (.nsp), to tell an
+    // update or DLC from its game by what the file says of itself.
+    ("dat/rom_organisation/switch_contents.rs", 1),
     // 39th: the MAME ZIP set audit lookup; read-only and `archive_kind = 'zip'`.
     // 40th: `reported_as_xbox`, read-only and by one archive id, deciding only
     // whether a scan reads an Xbox disc's title ID again.
@@ -498,7 +501,8 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // have the same name, so that a rename never shares a save); none plans a change.
     // 48th: one package's own path, by its id, read only. 49th: whether given paths are recorded
     // as files, read only, for the rename preview; it returns paths and plans no change.
-    ("database.rs", 49),
+    // 50th: whether one record is marked to be read again, by its id, read only.
+    ("database.rs", 50),
     ("database/amiga_adf_identity.rs", 1),
     // The missing files of one scanned source folder, read only; no installed game is in one.
     ("database/arrivals.rs", 1),
@@ -521,8 +525,10 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // that tells Detect Systems whether the library changed since its last look.
     // 3rd: the size and date of a folder's present files, read only, to see whether a re-mounted
     // archive folder is the one that was confirmed; it returns no record id and plans no change.
-    ("database/confirmed_folders.rs", 3),
-    ("database/dat_current.rs", 8),
+    // 4th: whether a list of its system names one game, by its id, read only.
+    ("database/confirmed_folders.rs", 4),
+    // 9th: one game's path, by its id, for the history row kept when a result ends.
+    ("database/dat_current.rs", 9),
     // Read-only, by archive id: the saved archive-member identity.
     ("database/member_key.rs", 1),
     // Read only: the games listed beneath one mounted archive of one scanned source folder.
@@ -602,7 +608,8 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     ("database/disc_layout.rs", 1),
     // Read-only: the count of games per system for the Catalogues page, and the file names of
     // one system's games (to learn which file formats the person owns); neither plans a change.
-    ("database/library_platforms.rs", 2),
+    // 3rd: the count of files with a result for each provider, read only.
+    ("database/library_platforms.rs", 3),
     // Title-only changes: every statement reads BY ID; an installed game is refused before
     // any change (a library load takes its title from the install record).
     // +1 2026-12-25: reading back a title by id after a refused write (read only).
