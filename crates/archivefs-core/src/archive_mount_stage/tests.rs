@@ -593,3 +593,18 @@ fn a_link_into_a_hidden_home_folder_is_refused_at_play() {
     assert!(mounted_member(&real, "Saturn").is_ok());
     assert!(mounted_member(&link, "Saturn").is_err());
 }
+
+#[test]
+fn a_disc_zip_below_a_linked_system_folder_is_listed_for_play() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    fs::create_dir(root.join("library")).unwrap();
+    fs::create_dir(root.join("elsewhere")).unwrap();
+    std::os::unix::fs::symlink(root.join("elsewhere"), root.join("library/saturn")).unwrap();
+    let cue: &[u8] = b"FILE \"d.bin\" BINARY\n  TRACK 01 MODE1/2352\n    INDEX 01 00:00:00\n";
+    write_zip(
+        &root.join("elsewhere/d.zip"),
+        &[("d.cue", cue), ("d.bin", &[7_u8; 2352 * 4])],
+    );
+    assert!(mounted_member(&root.join("library/saturn/d.zip"), "Saturn").is_ok());
+}
