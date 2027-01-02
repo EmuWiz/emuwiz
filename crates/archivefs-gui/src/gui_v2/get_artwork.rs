@@ -67,7 +67,13 @@ pub(super) fn evidence_with(
     // A view that cannot be built means "nothing verified", never a guess.
     let view =
         GameIdentityView::load_with_lookup(&database, archive, &configured).unwrap_or_default();
-    Ok(evidence_from_view(archive, &view))
+    let mut evidence = evidence_from_view(archive, &view);
+    // A game without a checksum keeps what is stored for it when renamed.
+    if let Ok(root) = engine_root() {
+        evidence.key =
+            MetadataStore::new(&root).key_since_renames(evidence.key, &archive.absolute_path);
+    }
+    Ok(evidence)
 }
 
 /// What is already here (local files, earlier answers): it is not asked for.

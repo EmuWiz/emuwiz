@@ -2367,6 +2367,18 @@ fn follow_in_home_locked(
                 record_romm_predictions(&cache, journal_dir, recorded_under, kind, moves)
             })
         }));
+        // EmuWiz's own pictures of the games. Before the marks are cleared,
+        // so that one cut short here is caught up; when it cannot be written
+        // the marks are set again below. Nothing waits for it or fails with
+        // it. Tests never write the person's own store.
+        let pictures = match home {
+            Some(_) if !cfg!(test) => {
+                crate::metadata_engine::default_engine_root().and_then(|root| {
+                    note_stored_pictures(&root, journal_dir, history_ids, own, kind, moves)
+                })
+            }
+            _ => Ok(()),
+        };
         // Many renames judged together (the lists of a catch-up) are still
         // each judged on their own moves: one rename's left-over file is
         // never written into another's mark, whatever system it is of. When
@@ -2394,11 +2406,69 @@ fn follow_in_home_locked(
                 None => clear_follow_pending(journal_dir, id),
             }
         }
+        if let Err(error) = pictures {
+            log::warn!("the stored pictures of renamed games do not follow yet: {error}");
+            for id in history_ids {
+                mark_follow_pending(journal_dir, id);
+            }
+        }
         if kind == FollowKind::Undo {
             retire_list_backups(journal_dir, history_ids);
         }
     }
     (!lines.is_empty()).then(|| lines.join(" "))
+}
+
+/// When the game at `from` was moved away, by the first of these renames (or
+/// Undos) that did. Read from the records alone: no drive is looked at.
+fn left_at(journal_dir: &Path, history_ids: &[&str], kind: FollowKind, from: &Path) -> Option<u64> {
+    #[derive(serde::Deserialize)]
+    struct Record {
+        entries: Vec<Entry>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Entry {
+        source_path: PathBuf,
+        destination_path: PathBuf,
+        applied_at_unix: Option<u64>,
+        rolled_back_at_unix: Option<u64>,
+    }
+    history_ids.iter().find_map(|id| {
+        let file = crate::dat::rename_apply::journal::journal_path(journal_dir, id)?;
+        let record: Record = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+        record.entries.iter().find_map(|entry| match kind {
+            FollowKind::Undo => (entry.destination_path == from)
+                .then_some(entry.rolled_back_at_unix)
+                .flatten(),
+            _ => (entry.source_path == from)
+                .then_some(entry.applied_at_unix)
+                .flatten(),
+        })
+    })
+}
+
+/// Pictures EmuWiz downloaded, and those chosen by hand, are stored under a
+/// game's place when it has no checksum: that place follows the game. One
+/// write for all of the renames; each under its own History id when the ids
+/// have their `own` moves.
+fn note_stored_pictures(
+    engine_root: &Path,
+    journal_dir: &Path,
+    history_ids: &[&str],
+    own: &[(&str, &BTreeMap<PathBuf, PathBuf>)],
+    kind: FollowKind,
+    moves: &BTreeMap<PathBuf, PathBuf>,
+) -> Result<(), String> {
+    let store = crate::metadata_engine::store::MetadataStore::new(engine_root);
+    let undo = kind == FollowKind::Undo;
+    let when = |from: &Path| left_at(journal_dir, history_ids, kind, from);
+    if own.is_empty() {
+        return store.note_renames(&[(history_ids, moves)], undo, &when);
+    }
+    let steps: Vec<_> = (own.iter())
+        .map(|(id, moves)| (std::slice::from_ref(id), *moves))
+        .collect();
+    store.note_renames(&steps, undo, &when)
 }
 
 /// Said when the person's own lists were left for later: what is promised is
@@ -2569,6 +2639,80 @@ pub(crate) fn skipped_words(skipped: &[(PathBuf, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two games traded names through a free one in three renames, followed
+    /// together and then one by one again: each keeps the picture chosen for
+    /// it, and Undo of all three puts it back.
+    #[test]
+    fn pictures_chosen_by_hand_follow_games_that_trade_names_in_steps() {
+        use crate::metadata_aggregation::AssetKind::CoverFront;
+        use crate::metadata_engine::{evidence::GameKey, store::MetadataStore};
+        let engine = tempfile::tempdir().unwrap();
+        let store = MetadataStore::new(engine.path());
+        for game in ["/g/a", "/g/b"] {
+            store
+                .update(&GameKey::from_path(Path::new(game)), |record| {
+                    record.set_manual_asset(CoverFront, Path::new(&format!("{game}.png")), 1);
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let shown = |game: &str| {
+            let record = store.find(None, Path::new(game)).unwrap().unwrap();
+            record.manual_assets[&CoverFront].path.display().to_string()
+        };
+        let one = |from: &str, to: &str| BTreeMap::from([(PathBuf::from(from), to.into())]);
+        let steps = [
+            one("/g/a", "/g/t"),
+            one("/g/b", "/g/a"),
+            one("/g/t", "/g/b"),
+        ];
+        let own: Vec<(&str, &BTreeMap<PathBuf, PathBuf>)> =
+            ["1", "2", "3"].into_iter().zip(&steps).collect();
+        let ids = ["1", "2", "3"];
+        let all = compose_moves(steps.iter().cloned());
+        note_stored_pictures(
+            engine.path(),
+            engine.path(),
+            &ids,
+            &own,
+            FollowKind::Follow,
+            &all,
+        )
+        .unwrap();
+        for (id, moves) in &own {
+            note_stored_pictures(
+                engine.path(),
+                engine.path(),
+                &[*id],
+                &[],
+                FollowKind::Follow,
+                moves,
+            )
+            .unwrap();
+        }
+        assert_eq!(shown("/g/a"), "/g/b.png");
+        assert_eq!(shown("/g/b"), "/g/a.png");
+        let back = [
+            one("/g/b", "/g/t"),
+            one("/g/a", "/g/b"),
+            one("/g/t", "/g/a"),
+        ];
+        let own: Vec<(&str, &BTreeMap<PathBuf, PathBuf>)> =
+            ["3", "2", "1"].into_iter().zip(&back).collect();
+        let all = compose_moves(back.iter().cloned());
+        note_stored_pictures(
+            engine.path(),
+            engine.path(),
+            &ids,
+            &own,
+            FollowKind::Undo,
+            &all,
+        )
+        .unwrap();
+        assert_eq!(shown("/g/a"), "/g/a.png");
+        assert_eq!(shown("/g/b"), "/g/b.png");
+    }
 
     #[test]
     fn a_long_list_of_files_not_changed_is_cut_to_three_and_a_count() {

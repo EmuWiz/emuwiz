@@ -320,10 +320,11 @@ fn evidence_for_file(
             .into_iter()
             .find(|archive| archive.absolute_path == file)
         {
-            return Ok(evidence_of(&database, &archive));
+            return Ok(evidence_of(context, &database, &archive));
         }
     }
-    let mut evidence = GameEvidence::new(GameKey::from_path(file));
+    let store = MetadataStore::new(&context.root);
+    let mut evidence = GameEvidence::new(store.key_since_renames(GameKey::from_path(file), file));
     evidence.title_hint = file
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned());
@@ -332,6 +333,7 @@ fn evidence_for_file(
 }
 
 fn evidence_of(
+    context: &Context,
     database: &archivefs_core::Database,
     archive: &archivefs_core::PersistedArchive,
 ) -> GameEvidence {
@@ -350,7 +352,10 @@ fn evidence_of(
     // A view that cannot be built means "nothing verified", never a guess.
     let view =
         GameIdentityView::load_with_lookup(database, archive, &configured).unwrap_or_default();
-    evidence_from_view(archive, &view)
+    let mut evidence = evidence_from_view(archive, &view);
+    evidence.key =
+        MetadataStore::new(&context.root).key_since_renames(evidence.key, &archive.absolute_path);
+    evidence
 }
 
 fn describe_step(step: &ProviderStep) -> String {
@@ -523,14 +528,14 @@ fn scrape_with(
             Ok(Some(record)) if record.has_provider_answers()
                 && !details_not_asked(&record, &may_ask)
                 && {
-                let mut evidence = evidence_of(&database, archive);
+                let mut evidence = evidence_of(context, &database, archive);
                 evidence.send_unverified_name = options.search_by_file_name;
                 !needs_another_look(&record, &evidence)
             }
         )
     };
     let mut item = |archive: &archivefs_core::PersistedArchive| {
-        let mut evidence = evidence_of(&database, archive);
+        let mut evidence = evidence_of(context, &database, archive);
         evidence.send_unverified_name = options.search_by_file_name;
         let known = local_thumbnails.known_for(&evidence);
         BulkItem { evidence, known }

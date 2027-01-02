@@ -1168,6 +1168,9 @@ pub(super) struct RuleState {
     pub(super) moved_system: std::collections::HashMap<std::path::PathBuf, &'static str>,
     /// The list being downloaded for this system at the person's request.
     getting: Option<(String, Receiver<super::dat_auto_update::CatalogueRun>)>,
+    /// Games whose system rests on more than their folder: a folder's name is
+    /// no reason to offer them another one.
+    system_from_the_game: std::collections::HashSet<std::path::PathBuf>,
     /// Each game's library id, for its cover.
     art_ids: std::collections::HashMap<std::path::PathBuf, i64>,
     pub find: String,
@@ -2427,6 +2430,18 @@ impl App {
         (doubts, std::sync::Arc::clone(&self.library.title_facts))
     }
 
+    fn rule_games_known_by_themselves(&self) -> std::collections::HashSet<std::path::PathBuf> {
+        self.rule_game_ids()
+            .into_iter()
+            .filter(|(_, id)| {
+                self.library
+                    .game(*id)
+                    .is_some_and(other_system::from_the_game)
+            })
+            .map(|(path, _)| path)
+            .collect()
+    }
+
     fn rule_games_gone(&self) -> std::collections::HashSet<std::path::PathBuf> {
         split_gone(
             self.rule_game_ids()
@@ -2455,6 +2470,7 @@ impl App {
         let games = self.rule_games();
         if !games.is_empty() {
             self.rename_rule.art_ids = self.rule_game_ids();
+            self.rename_rule.system_from_the_game = self.rule_games_known_by_themselves();
             self.rename_rule.gone = self.rule_games_gone();
             titles::set_scummvm(self.rule_games_scummvm());
             titles::set_detected(self.rule_games_detected());
@@ -2729,6 +2745,7 @@ impl App {
         }
         if actions.preview || actions.rechoose {
             self.rename_rule.art_ids = self.rule_game_ids();
+            self.rename_rule.system_from_the_game = self.rule_games_known_by_themselves();
             let games = self.rule_games();
             self.rename_rule.start_preview(games);
         }
