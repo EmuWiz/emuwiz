@@ -96,11 +96,19 @@ pub fn follow_undone_steps(
             .any(|now| {
                 let moved: BTreeSet<(&Path, &Path)> = (was.entries.iter())
                     .filter(|entry| undo_can_move_back(entry.state))
-                    .map(|entry| (&*entry.source_path, &*entry.destination_path))
+                    .map(|entry| {
+                        (
+                            entry.source_path.as_path(),
+                            entry.destination_path.as_path(),
+                        )
+                    })
                     .collect();
                 now.entries.iter().any(|entry| {
                     entry.state == EntryState::RolledBack
-                        && moved.contains(&(&*entry.source_path, &*entry.destination_path))
+                        && moved.contains(&(
+                            entry.source_path.as_path(),
+                            entry.destination_path.as_path(),
+                        ))
                 })
             })
     };
@@ -1340,6 +1348,7 @@ pub fn finish_follows(
     // journals: their artwork is not worked out again from names when History
     // already records it followed (see [`artwork_already_followed`]).
     let mut ring_steps = Rings::default();
+    let mut followed = ListEvents::new();
     for id in &ids {
         let Some(transaction) = journals.iter().find(|j| &j.transaction_id == id) else {
             // Gone for good only when every journal could be read: one that
@@ -1380,11 +1389,8 @@ pub fn finish_follows(
             Some((forward, back)) => {
                 ring_steps.steps.insert(id.as_str());
                 if !back.is_empty() {
-                    for target in [Target::RetroArch, Target::EsDe, Target::RomGamelist] {
-                        if !trade_is_in_lists(target, journal_dir, transaction, &journals) {
-                            ring_steps.lists_right.push((target, id.as_str()));
-                        }
-                    }
+                    let lists = lists_back(journal_dir, transaction, &journals, &mut followed);
+                    ring_steps.lists.insert(id.as_str(), lists);
                 }
                 (forward, back, None)
             }
@@ -1555,15 +1561,17 @@ fn artwork_already_followed(
     followed_artwork(journal_dir, id, kind, Some(moves)).is_some()
 }
 
+/// The lists of games: each kind follows a rename, and its Undo, by itself.
+const LISTS: [Target; 3] = [Target::RetroArch, Target::EsDe, Target::RomGamelist];
+
 /// Steps of games that traded names, whose moves come from the journals.
 #[derive(Default)]
 struct Rings<'a> {
     steps: BTreeSet<&'a str>,
-    /// The steps whose trade never reached the lists of this kind (the app
-    /// was open, a drive was away), or was taken back there already: an Undo
-    /// leaves those lists alone. Both names are in them either way, so they
-    /// would be turned round wrongly.
-    lists_right: Vec<(Target, &'a str)>,
+    /// For a step of a trade wholly put back: what each kind of list (see
+    /// [`LISTS`]) still has to follow so that it names every game of that
+    /// trade as before. The same for every step of one trade.
+    lists: BTreeMap<&'a str, [BTreeMap<PathBuf, PathBuf>; 3]>,
 }
 
 impl Rings<'_> {
@@ -1581,53 +1589,139 @@ impl Rings<'_> {
         moves: &'m BTreeMap<PathBuf, PathBuf>,
     ) -> std::borrow::Cow<'m, BTreeMap<PathBuf, PathBuf>> {
         use std::borrow::Cow;
-        let right = |id: &str| self.lists_right.iter().any(|one| *one == (target, id));
-        if kind != FollowKind::Undo || !history_ids.iter().any(|id| right(id)) {
-            Cow::Borrowed(moves)
-        } else if own.is_empty() {
-            // One step alone.
-            Cow::Owned(BTreeMap::new())
-        } else {
-            Cow::Owned(compose_moves(
-                (own.iter())
-                    .filter(|(id, _)| !right(id))
-                    .map(|(_, moves)| (*moves).clone()),
-            ))
+        let known = LISTS.iter().position(|one| *one == target);
+        let back: Vec<&BTreeMap<PathBuf, PathBuf>> = (history_ids.iter())
+            .filter_map(|id| self.lists.get(id).zip(known).map(|(all, at)| &all[at]))
+            .collect();
+        if kind != FollowKind::Undo || back.is_empty() {
+            return Cow::Borrowed(moves);
         }
+        let mut wanted = compose_moves(
+            (own.iter())
+                .filter(|(id, _)| !self.lists.contains_key(id))
+                .map(|(_, moves)| (*moves).clone()),
+        );
+        for lists in back {
+            wanted.extend(lists.iter().map(|(from, to)| (from.clone(), to.clone())));
+        }
+        Cow::Owned(wanted)
     }
 }
 
-/// Whether the lists of this kind followed the trade `step` is part of and
-/// were not put back since. Looked for in the records of every step of the
-/// same rename: lists that follow together are recorded under one of them.
-fn trade_is_in_lists(
-    target: Target,
-    journal_dir: &Path,
-    step: &RenameTransaction,
-    journals: &[RenameTransaction],
-) -> bool {
-    let operation = |journal: &RenameTransaction| {
-        super::game_rename::rename_group_of(journal).map(|group| group.operation().to_string())
-    };
-    let wanted = operation(step);
-    let names: BTreeSet<&PathBuf> = (step.entries.iter())
-        .flat_map(|entry| [&entry.source_path, &entry.destination_path])
-        .collect();
-    let (mut followed, mut put_back) = (false, false);
-    for journal in journals.iter().filter(|other| operation(other) == wanted) {
+/// What the lists followed, by rename: each change once, in the order made.
+type ListEvents = BTreeMap<String, Vec<PlaylistEvent>>;
+
+/// Every change really made to a list for the renames in `journals`, in the
+/// order made. One recorded under several ids is listed once. Within one
+/// second a rename comes before its Undo, and the steps in their own order
+/// (an Undo takes the last step first).
+fn list_events(journal_dir: &Path, journals: &[&RenameTransaction]) -> Vec<PlaylistEvent> {
+    let mut all: Vec<(usize, PlaylistEvent)> = Vec::new();
+    for journal in journals {
+        let (_, step) = group_step(journal);
         for event in events_of(journal_dir, &journal.transaction_id) {
-            let done = event.target == target && !event.planned && !event.retroarch_running;
-            if done
-                && (event.moves.iter()).any(|(from, to)| names.contains(from) || names.contains(to))
-            {
-                match event.kind {
-                    FollowKind::Follow => followed = true,
-                    FollowKind::Undo => put_back = true,
-                }
+            let changed = !event.planned
+                && !event.retroarch_running
+                && !event.rewritten.is_empty()
+                && LISTS.contains(&event.target);
+            if changed && !all.iter().any(|(_, known)| *known == event) {
+                all.push((step, event));
             }
         }
     }
-    followed && !put_back
+    all.sort_by_key(|(step, event)| match event.kind {
+        FollowKind::Follow => (event.at_unix, false, *step),
+        FollowKind::Undo => (event.at_unix, true, usize::MAX - *step),
+    });
+    all.into_iter().map(|(_, event)| event).collect()
+}
+
+/// What each kind of list still has to follow once the trade `step` is part
+/// of is wholly put back: the reverse of everything recorded as done to it.
+/// Both names of a trade are in the lists before and after, so the lists
+/// cannot tell by themselves. Nothing where they never followed (the app was
+/// open, a drive was away) or are back already; the rest where an earlier
+/// Undo put back only part.
+fn lists_back(
+    journal_dir: &Path,
+    step: &RenameTransaction,
+    journals: &[RenameTransaction],
+    followed: &mut ListEvents,
+) -> [BTreeMap<PathBuf, PathBuf>; 3] {
+    let Some(operation) =
+        super::game_rename::rename_group_of(step).map(|group| group.operation().to_string())
+    else {
+        return Default::default();
+    };
+    let names = ring_of(step, journals).1;
+    // Lists that follow together are recorded under one step of the rename,
+    // so all of its steps are looked at.
+    let events = followed.entry(operation).or_insert_with_key(|operation| {
+        let same: Vec<&RenameTransaction> = (journals.iter())
+            .filter(|other| {
+                super::game_rename::rename_group_of(other)
+                    .is_some_and(|group| group.operation() == operation)
+            })
+            .collect();
+        list_events(journal_dir, &same)
+    });
+    LISTS.map(|target| {
+        compose_moves(
+            (events.iter())
+                .filter(|event| event.target == target)
+                .map(|event| {
+                    (event.moves.iter())
+                        .filter(|(from, to)| names.contains(from) || names.contains(to))
+                        .cloned()
+                        .collect()
+                }),
+        )
+        .into_iter()
+        .map(|(from, to)| (to, from))
+        .collect()
+    })
+}
+
+/// The steps of the trade `transaction` is part of, and every name in them:
+/// those of its group it shares a name with. The other games of the same
+/// rename say nothing of this trade, and one of them that an Undo could not
+/// put back does not leave it unfinished.
+fn ring_of<'a>(
+    transaction: &'a RenameTransaction,
+    journals: &'a [RenameTransaction],
+) -> (Vec<&'a RenameTransaction>, BTreeSet<PathBuf>) {
+    let names_of = |journal: &RenameTransaction| -> Vec<PathBuf> {
+        (journal.entries.iter())
+            .flat_map(|entry| [entry.source_path.clone(), entry.destination_path.clone()])
+            .collect()
+    };
+    let mut names: BTreeSet<PathBuf> = names_of(transaction).into_iter().collect();
+    let mut steps = vec![transaction];
+    let Some(group) = super::game_rename::rename_group_of(transaction) else {
+        return (steps, names);
+    };
+    let mut others: Vec<&RenameTransaction> = journals
+        .iter()
+        .filter(|journal| journal.transaction_id != transaction.transaction_id)
+        .filter(|journal| {
+            super::game_rename::rename_group_of(journal).is_some_and(|other| other.id == group.id)
+        })
+        .collect();
+    loop {
+        let (joined, rest): (Vec<_>, Vec<_>) = others.into_iter().partition(|journal| {
+            (journal.entries.iter()).any(|entry| {
+                names.contains(&entry.source_path) || names.contains(&entry.destination_path)
+            })
+        });
+        others = rest;
+        if joined.is_empty() {
+            return (steps, names);
+        }
+        for journal in joined {
+            names.extend(names_of(journal));
+            steps.push(journal);
+        }
+    }
 }
 
 /// The moves of one step of a ring of games that trade names, when the whole
@@ -1638,51 +1732,17 @@ pub(super) fn ring_moves(
     transaction: &RenameTransaction,
     journals: &[RenameTransaction],
 ) -> Option<(BTreeMap<PathBuf, PathBuf>, BTreeMap<PathBuf, PathBuf>)> {
-    let group = super::game_rename::rename_group_of(transaction)?;
-    let mut others: Vec<&RenameTransaction> = journals
-        .iter()
-        .filter(|journal| journal.transaction_id != transaction.transaction_id)
-        .filter(|journal| {
-            super::game_rename::rename_group_of(journal).is_some_and(|other| other.id == group.id)
-        })
-        .collect();
-    let swaps = |journal: &RenameTransaction| {
+    super::game_rename::rename_group_of(transaction)?;
+    let (steps, _) = ring_of(transaction, journals);
+    let swaps = steps.iter().any(|journal| {
         journal.entries.iter().any(|entry| {
             entry
                 .destination_path
                 .to_string_lossy()
                 .contains(" (swapping")
         })
-    };
-    if !swaps(transaction) && !others.iter().any(|journal| swaps(journal)) {
-        return None;
-    }
-    // Only the steps this one shares a name with: the other games of the same
-    // rename say nothing of this ring, and one of them that an Undo could not
-    // put back does not leave the ring unfinished.
-    let names_of = |journal: &RenameTransaction| -> Vec<PathBuf> {
-        (journal.entries.iter())
-            .flat_map(|entry| [entry.source_path.clone(), entry.destination_path.clone()])
-            .collect()
-    };
-    let mut names: BTreeSet<PathBuf> = names_of(transaction).into_iter().collect();
-    let mut steps = vec![transaction];
-    loop {
-        let (joined, rest): (Vec<_>, Vec<_>) = others.into_iter().partition(|journal| {
-            (journal.entries.iter()).any(|entry| {
-                names.contains(&entry.source_path) || names.contains(&entry.destination_path)
-            })
-        });
-        others = rest;
-        if joined.is_empty() {
-            break;
-        }
-        for journal in joined {
-            names.extend(names_of(journal));
-            steps.push(journal);
-        }
-    }
-    if !steps.iter().any(|journal| swaps(journal)) {
+    });
+    if !swaps {
         return None;
     }
     let moves = |state: EntryState| -> Vec<(&PathBuf, &PathBuf)> {

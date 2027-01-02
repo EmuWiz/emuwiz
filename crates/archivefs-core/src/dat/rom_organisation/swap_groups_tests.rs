@@ -1901,10 +1901,17 @@ fn undoing_a_trade_turns_round_only_the_lists_that_followed_it() {
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Lists {
         Followed,
+        /// Followed, and the Undo is stopped once after its first step.
+        PutBackInTwoGoes,
         PlaylistHeld,
         Never,
     }
-    for lists in [Lists::Followed, Lists::PlaylistHeld, Lists::Never] {
+    for lists in [
+        Lists::Followed,
+        Lists::PutBackInTwoGoes,
+        Lists::PlaylistHeld,
+        Lists::Never,
+    ] {
         let names = ["A [a].nes", "A [b].nes"];
         let lib = Ring::new(&names);
         let home = lib.temp.path().join("home");
@@ -1945,9 +1952,25 @@ fn undoing_a_trade_turns_round_only_the_lists_that_followed_it() {
             PRETEND_RUNNING.with(|open| open.set(false));
         }
         let now = read();
-        assert_eq!(now.0 != before.0, lists == Lists::Followed, "{lists:?}");
+        let playlist_followed = matches!(lists, Lists::Followed | Lists::PutBackInTwoGoes);
+        assert_eq!(now.0 != before.0, playlist_followed, "{lists:?}");
         assert_eq!(now.1 != before.1, lists != Lists::Never, "{lists:?}");
         let journals = || crate::dat::rename_apply::journal::list_journals(&lib.journal()).0;
+        if lists == Lists::PutBackInTwoGoes {
+            // Another file under the second game's new name holds all but the
+            // last step.
+            let was = journals();
+            let (at, aside) = (lib.path(names[0]), lib.temp.path().join("aside"));
+            std::fs::rename(&at, &aside).unwrap();
+            std::fs::write(&at, "another file").unwrap();
+            undo_rename_group(&lib.journal(), &ids[0], &AtomicBool::new(false)).unwrap_err();
+            follow::follow_undone_steps(Some(&home), &lib.journal(), &was, &journals());
+            let half = read();
+            assert!(half.0 != now.0 && half.0 != before.0, "{half:?}");
+            assert!(half.1 != now.1 && half.1 != before.1, "{half:?}");
+            std::fs::remove_file(&at).unwrap();
+            std::fs::rename(&aside, &at).unwrap();
+        }
         let was = journals();
         undo_rename_group(&lib.journal(), &ids[0], &AtomicBool::new(false)).unwrap();
         follow::follow_undone_steps(Some(&home), &lib.journal(), &was, &journals());
