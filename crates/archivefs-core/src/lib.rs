@@ -246,7 +246,7 @@ pub use database::ComparedFiles;
 pub use database::automatic_titles;
 #[cfg(any(test, feature = "test-support"))]
 pub use database::database_restore_fault_injection;
-pub use database::library_platforms::FilesByProvider;
+pub use database::library_platforms::{FilesByProvider, SetLacks};
 pub use database::library_titles;
 pub use database::list_new_folder_at;
 pub use database::organisation_paths::reattest::reattest_put_back;

@@ -14,26 +14,49 @@ const FILES_VERIFIED: &str = "SELECT archive_id, CASE dat_ecosystem \
     FROM library_dat_identities WHERE verification_state='verified_single_match' \
     AND revision_marked_stale=0 AND dat_ecosystem IS NOT NULL";
 
-/// Sets checked as a whole: complete, with every set they need. The maker is
-/// saved here as JSON, with quotation marks; a result from before it was
-/// noted was an arcade one.
-const SETS_COMPLETE: &str = "SELECT archive_id, \
+/// Set results in force: a file checked as a whole set against a list. The
+/// maker is saved here as JSON, with quotation marks; a result from before it
+/// was noted was an arcade one.
+const SETS: &str = "SELECT archive_id, \
     CASE TRIM(COALESCE(ecosystem, 'm_a_m_e_arcade'), '\"') \
     WHEN 'generic_clr_mame_pro' THEN 'generic_logiqx' \
     WHEN 'm_a_m_e_arcade' THEN 'm_a_m_e_software_list' \
     ELSE TRIM(ecosystem, '\"') END \
-    FROM dat_set_audit_results WHERE archive_id IS NOT NULL AND stale=0 \
-    AND set_state_json='\"complete\"' \
+    FROM dat_set_audit_results WHERE archive_id IS NOT NULL AND stale=0";
+
+/// Only for arcade lists does the set result settle the game; a file another
+/// list verified has that as its own result (`audited_sets` of
+/// [`crate::dat::collection_counts`] draws the same line).
+const ARCADE: &str = "AND (ecosystem IS NULL OR ecosystem IN \
+    ('\"m_a_m_e_arcade\"', '\"m_a_m_e_software_list\"', '\"f_b_neo\"'))";
+
+const COMPLETE: &str = "AND set_state_json='\"complete\"' \
     AND dependency_state_json IN ('\"satisfied\"', '\"not_applicable\"')";
 
-/// Arcade sets checked as a whole that lack something.
-const SETS_INCOMPLETE: &str = "SELECT archive_id, \
-    CASE ecosystem WHEN '\"f_b_neo\"' THEN 'f_b_neo' ELSE 'm_a_m_e_software_list' END \
-    FROM dat_set_audit_results WHERE archive_id IS NOT NULL AND stale=0 \
-    AND (ecosystem IS NULL OR ecosystem IN \
-    ('\"m_a_m_e_arcade\"', '\"m_a_m_e_software_list\"', '\"f_b_neo\"')) \
-    AND (set_state_json='\"incomplete\"' \
-    OR set_state_json='\"complete\"' AND dependency_state_json='\"missing\"')";
+/// Why a set a list recognised is not matched; the first that fits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SetLacks {
+    /// Its own files are all there; another set it needs is not.
+    AnotherSet,
+    /// A file of its own.
+    OwnFile,
+    /// The list calls a file of it a bad copy, or the result is not clear.
+    Doubtful,
+}
+
+impl SetLacks {
+    pub const ALL: [Self; 3] = [Self::AnotherSet, Self::OwnFile, Self::Doubtful];
+
+    fn condition(self) -> &'static str {
+        match self {
+            Self::AnotherSet => {
+                "AND set_state_json='\"complete\"' AND dependency_state_json='\"missing\"'"
+            }
+            Self::OwnFile => "AND set_state_json='\"incomplete\"'",
+            Self::Doubtful => "",
+        }
+    }
+}
 
 impl Database {
     /// Current platform assignment -> number of present games, for every
@@ -69,16 +92,23 @@ impl Database {
     /// set result, not as a file's own match; both count, by the rule of
     /// [`crate::dat::collection_counts`]. Read-only.
     pub fn verified_files_by_ecosystem(&self) -> crate::Result<FilesByProvider> {
-        self.files_by_ecosystem(&format!("{FILES_VERIFIED} UNION {SETS_COMPLETE}"))
+        self.files_by_ecosystem(&format!(
+            "{FILES_VERIFIED} UNION {SETS} {ARCADE} {COMPLETE}"
+        ))
     }
 
-    /// The same for arcade sets that were recognised and lack something: a
-    /// file of their own, or another set they need. Never one that
-    /// [`Self::verified_files_by_ecosystem`] counts for that provider.
-    pub fn incomplete_sets_by_ecosystem(&self) -> crate::Result<FilesByProvider> {
-        self.files_by_ecosystem(&format!(
-            "{SETS_INCOMPLETE} EXCEPT SELECT * FROM ({FILES_VERIFIED} UNION {SETS_COMPLETE})"
-        ))
+    /// The same for sets a list recognised but did not match, by what they
+    /// lack. A file is in one of these at most for each provider, and never
+    /// in one that [`Self::verified_files_by_ecosystem`] counts.
+    pub fn unmatched_sets_by_ecosystem(&self, lacks: SetLacks) -> crate::Result<FilesByProvider> {
+        let mut query = format!("{SETS} {}", lacks.condition());
+        for earlier in SetLacks::ALL.iter().take_while(|one| **one != lacks) {
+            query.push_str(&format!(" EXCEPT {SETS} {}", earlier.condition()));
+        }
+        query.push_str(&format!(
+            " EXCEPT {FILES_VERIFIED} EXCEPT {SETS} {ARCADE} {COMPLETE}"
+        ));
+        self.files_by_ecosystem(&query)
     }
 
     /// `results`: a fixed query for (archive_id, made_by).

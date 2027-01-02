@@ -30352,6 +30352,15 @@ echo "$out"
                     ("part.zip", "\"incomplete\"", fine, mame, false),
                     ("no-parent.zip", whole, "\"missing\"", mame, false),
                     ("earlier.zip", whole, fine, mame, true),
+                    (
+                        "bad.zip",
+                        "{\"bad_metadata\":\"bad_dump\"}",
+                        fine,
+                        mame,
+                        false,
+                    ),
+                    // Not an arcade list: its own result says what it is.
+                    ("other.zip", whole, fine, Some("\"no_intro\""), false),
                 ] {
                     let id = on_platform(&mut database, name, "Arcade");
                     // The same set by two lists is one file.
@@ -30371,8 +30380,18 @@ echo "$out"
                 }
                 let counts = database.verified_files_by_ecosystem().unwrap();
                 assert_eq!(counts["Arcade"], [(DatEcosystem::MAMESoftwareList, 2)]);
-                let lacking = database.incomplete_sets_by_ecosystem().unwrap();
-                assert_eq!(lacking["Arcade"], [(DatEcosystem::MAMESoftwareList, 2)]);
+                for (lacks, mut wanted) in [
+                    (crate::SetLacks::AnotherSet, vec![]),
+                    (crate::SetLacks::OwnFile, vec![]),
+                    (crate::SetLacks::Doubtful, vec![(DatEcosystem::NoIntro, 1)]),
+                ] {
+                    wanted.push((DatEcosystem::MAMESoftwareList, 1));
+                    let mut found =
+                        database.unmatched_sets_by_ecosystem(lacks).unwrap()["Arcade"].clone();
+                    found.sort();
+                    wanted.sort();
+                    assert_eq!(found, wanted, "{lacks:?}");
+                }
 
                 database.close().unwrap();
                 let _ = fs::remove_dir_all(&root);
