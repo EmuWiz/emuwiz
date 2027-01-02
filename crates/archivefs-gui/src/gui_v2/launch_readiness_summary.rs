@@ -14,6 +14,7 @@ use std::path::Path;
 mod diagnosis;
 pub(crate) mod file_was_found;
 mod flatpak_graphics;
+pub(crate) mod folder_games;
 pub(crate) mod known_unplayable;
 pub(crate) mod route_truth;
 pub(crate) mod source_availability;

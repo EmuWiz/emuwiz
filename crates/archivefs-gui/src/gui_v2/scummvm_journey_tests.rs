@@ -118,6 +118,7 @@ impl Lab {
 fn scummvm_play_journey_in_blue() {
     for scenario in [
         "details-play",
+        "two-games",
         "plain",
         "failure",
         "profile",
@@ -133,7 +134,7 @@ fn scummvm_play_journey_in_blue() {
             lab.root().join("record/argv.txt").exists(),
             matches!(
                 scenario,
-                "details-play" | "plain" | "failure" | "profile" | "untick"
+                "details-play" | "two-games" | "plain" | "failure" | "profile" | "untick"
             ),
             "{scenario}: unexpected ScummVM recording state"
         );
@@ -203,6 +204,32 @@ fn child_entry() {
             .collect();
         assert_eq!(args.first().map(String::as_str), Some("-p"), "{args:?}");
         assert!(args.iter().any(|a| Path::new(a) == folder), "{args:?}");
+        println!("journey {scenario}: ok");
+        return;
+    }
+    if scenario == "two-games" {
+        // The folder holds two games: Play starts the one that
+        // was chosen.
+        fs::write(root.join("detect"), "hypno:wetlands\nGame ID: hypno:spider").unwrap();
+        let mut blue = Blue::open(&folder, Route::Game(9));
+        blue.wait_until(|b| b.shown("This folder holds more than one game"), 45);
+        blue.click("hypno:spider");
+        blue.wait_until(
+            |b| {
+                let workflows = b.app.native_workflows.as_ref().unwrap();
+                b.shown("Play")
+                    && workflows.play_offered(9)
+                    && workflows
+                        .launch_plan_for_diagnosis()
+                        .contains("hypno:spider")
+            },
+            45,
+        );
+        blue.guard_executable(&root);
+        blue.click("Play");
+        blue.wait_until(|_| argv.exists(), 30);
+        let args = fs::read_to_string(&argv).unwrap();
+        assert!(args.contains("hypno:spider"), "{args}");
         println!("journey {scenario}: ok");
         return;
     }
