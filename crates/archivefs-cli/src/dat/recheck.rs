@@ -62,6 +62,9 @@ fn block_text(block: ReauditBlock) -> &'static str {
         ReauditBlock::FileUnavailable => "file missing or storage not connected",
         ReauditBlock::DoesNotApply => "saved result does not apply to this game",
         ReauditBlock::LeftOutOfThisRun => "left out of this run by --limit",
+        ReauditBlock::AsksAllLists => {
+            "verified by an earlier revision; checked with all lists of its system (--unchecked)"
+        }
         ReauditBlock::RemoteStorage => {
             "skipped, not read: on network or archive-mounted storage (--include-remote, or --game for one)"
         }

@@ -216,6 +216,9 @@ pub struct GameCounts {
     pub verified: usize,
     /// The same, on storage that cannot show whether the file changed since.
     pub matched_before: usize,
+    /// Of both: by an earlier revision of their catalogue; checked again with
+    /// the one in use now, and counted until then.
+    pub by_older_revision: usize,
     /// Recognised by ScummVM's own detector from the game folder's files.
     /// Identified, but not matched to a catalogue entry.
     pub by_scummvm: usize,
@@ -317,6 +320,7 @@ impl GameCounts {
                 .saturating_sub(counts.updates_and_dlc_missing),
             verified: all.verified.saturating_sub(all.verified_unconfirmed),
             matched_before: all.verified_unconfirmed,
+            by_older_revision: all.verified_by_older,
             by_scummvm: all.identified_by_scummvm,
             arcade_sets: all.arcade_sets_checked,
             arcade_complete: all.arcade_sets_complete,
@@ -336,6 +340,15 @@ impl GameCounts {
             verified_now: 0,
         }
     }
+}
+
+/// How many of the verified games stand by an earlier revision only.
+fn older_revision(games: usize) -> String {
+    format!(
+        "{} verified by an earlier revision of {} catalogue and checked again with the new one",
+        counted(games, "game is", "games are"),
+        if games == 1 { "its" } else { "their" }
+    )
 }
 
 /// "1,200 of 2,000 games verified.": the one sentence every page has.
@@ -963,6 +976,9 @@ impl WorkflowStatus {
                 if g.need_choice > 0 {
                     line.push_str(&format!(", {} to choose for", number(g.need_choice)));
                 }
+                if g.by_older_revision > 0 {
+                    line.push_str(&format!("; {}", older_revision(g.by_older_revision)));
+                }
                 if g.installed > 0 {
                     line.push_str(&format!(", {}", installed_games(g.installed)));
                 }
@@ -1028,7 +1044,13 @@ impl WorkflowStatus {
             (
                 "Verified",
                 g.verified,
-                "A catalogue lists exactly this file.".to_string(),
+                match g.by_older_revision {
+                    0 => "A catalogue lists exactly this file.".to_string(),
+                    n => format!(
+                        "A catalogue lists exactly this file; {}.",
+                        older_revision(n)
+                    ),
+                },
             ),
             (
                 "In no catalogue",

@@ -547,9 +547,13 @@ fn a_changed_catalogue_keeps_its_verified_games_until_their_new_check_is_saved()
             .count()
     };
     assert_eq!((older(&f), verified_now(&f)), (3, 3));
-    let plan = f.plan();
+    assert_eq!(f.plan().games(), 0, "no list is asked alone");
+    let registry = f.registry();
+    let whole = |f: &Fixture| {
+        first_matching::plan_with(&f.db, first_matching::inputs_for(&registry, f)).plan
+    };
+    let plan = whole(&f);
     assert_eq!(plan.by_status().get(&Status::OlderRevision), Some(&3));
-    assert_eq!(plan.current, 0);
 
     // A stopped check has no answer.
     let stopped = f
@@ -567,12 +571,14 @@ fn a_changed_catalogue_keeps_its_verified_games_until_their_new_check_is_saved()
         "CREATE TRIGGER no_save BEFORE UPDATE ON library_dat_identities \
          BEGIN SELECT RAISE(ABORT, 'no space'); END;",
     );
-    let failed = f.reaudit_with(&f.plan(), 10, &AtomicBool::new(false), &|_| {});
+    let failed = f.reaudit_with(&whole(&f), 10, &AtomicBool::new(false), &|_| {});
     assert!(failed.is_err() || failed.unwrap().saved == 0);
     assert_eq!((older(&f), verified_now(&f)), (3, 3));
     sql("DROP TRIGGER no_save;");
 
-    let report = f.reaudit(10);
+    let report = f
+        .reaudit_with(&whole(&f), 10, &AtomicBool::new(false), &|_| {})
+        .unwrap();
     assert_eq!((report.verified, report.no_match), (2, 1));
     assert!(f.statuses().values().all(|s| *s == Status::Current));
     let states = f.evidence().states;

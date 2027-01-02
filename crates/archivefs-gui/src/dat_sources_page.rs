@@ -8227,7 +8227,15 @@ impl DatSourcesPageState {
                     self.signal_identification_since(signalled);
                 }
                 let replaced: Vec<String> = stale_sources.into_iter().chain(let_go).collect();
-                self.suggested.takes_back(&replaced, self.taking_back);
+                // Only a list that was in use can leave results that stand:
+                // not one switched off, nor one removed whose id is another's.
+                let ended = (replaced.iter())
+                    .filter(|id| {
+                        self.taking_back || !before.get(id).is_some_and(|list| list.enabled)
+                    })
+                    .cloned()
+                    .collect();
+                self.suggested.takes_back(ended);
                 self.mark_results_stale(&replaced);
                 if !other_system.is_empty() {
                     self.mark_results_stale_in_background(other_system);

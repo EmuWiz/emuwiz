@@ -629,3 +629,74 @@ fn name_decisions_that_cannot_be_read_are_an_error_not_no_decisions() {
     let error = count().unwrap_err();
     assert!(error.contains("your choices of name is damaged"), "{error}");
 }
+
+/// A catalogue with new contents: the page counts the same games as verified,
+/// says how many stand by the earlier revision, and plans them after the games
+/// that were never checked. A match by another list then counts once.
+#[test]
+fn games_of_a_changed_catalogue_stay_counted_and_are_planned() {
+    use crate::dat::workflow_status::GameCounts;
+    let f = library();
+    f.sized();
+    let check = |registry: &DatSourceRegistry| {
+        verify_games(
+            &f.db,
+            &BTreeSet::from([1, 2, 3]),
+            inputs_for(registry, &f),
+            &TrustedRoots::none(),
+            &AtomicBool::new(false),
+            &|_| {},
+        )
+        .unwrap();
+    };
+    let registry = f.registry();
+    check(&registry);
+    let before = counts(&f);
+    assert_eq!((before.verified, before.verified_by_older), (2, 0));
+
+    // The second game is not in the new revision, but in another list.
+    f.write_games_dat(2, "v2");
+    let other = f.dir.path().join("other.dat");
+    std::fs::copy(&f.dat, &other).unwrap();
+    f.write_games_dat(1, "v2");
+    let after = counts(&f);
+    assert!(after.is_consistent(), "{after:?}");
+    assert_eq!((after.verified, after.verified_by_older), (2, 2));
+    assert_eq!(GameCounts::from_collection(&after).by_older_revision, 2);
+    assert_eq!(f.plan().games(), 0, "no list is asked alone");
+    let registry = f.registry();
+    let plan = super::first_matching::plan_with(&f.db, inputs_for(&registry, &f)).plan;
+    assert_eq!(plan.by_status().get(&Status::OlderRevision), Some(&2));
+
+    let mut both = f.registry();
+    let mut entry = DatSourceEntry::new("other".into(), "Other".into(), other, DatSourceKind::File);
+    entry.set_platform_by_person(Some("ZX Spectrum".into()));
+    both.add(entry).unwrap();
+    // Stopped between the two lists: nobody has answered yet, also after a
+    // restart (every count here opens the library anew).
+    let stop = AtomicBool::new(false);
+    let plan = super::first_matching::plan_with(&f.db, inputs_for(&both, &f)).plan;
+    let asked = std::cell::Cell::new(0);
+    f.reaudit_with(&plan, 10, &stop, &|event| {
+        if matches!(
+            event,
+            ReauditProgress::Audit(DatAuditProgress::Hashing { .. })
+        ) {
+            asked.set(asked.get() + 1);
+            stop.store(true, Ordering::Relaxed);
+        }
+    })
+    .unwrap();
+    assert!(asked.get() > 0);
+    let still = collection_counts(&f.db, inputs_for(&both, &f)).unwrap();
+    assert_eq!(
+        (still.verified, still.verified_by_older),
+        (2, 2),
+        "{still:?}"
+    );
+
+    check(&both);
+    let now = collection_counts(&f.db, inputs_for(&both, &f)).unwrap();
+    assert!(now.is_consistent(), "{now:?}");
+    assert_eq!((now.verified, now.verified_by_older), (2, 0), "{now:?}");
+}

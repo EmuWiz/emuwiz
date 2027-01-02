@@ -190,7 +190,12 @@ pub fn verify_games(
     let blocked: HashMap<i64, ReauditBlock> = again
         .blocked
         .iter()
-        .filter(|blocked| blocked.block != ReauditBlock::DoesNotApply)
+        .filter(|blocked| {
+            !matches!(
+                blocked.block,
+                ReauditBlock::DoesNotApply | ReauditBlock::AsksAllLists
+            )
+        })
         .map(|blocked| (blocked.archive_id, blocked.block))
         .collect();
     let planned: BTreeSet<i64> = first
@@ -599,6 +604,9 @@ fn blocked_verdict(block: ReauditBlock) -> GameVerdict {
         },
         ReauditBlock::FileUnavailable => GameVerdict::NotChecked {
             reason: "its file is no longer at this place: it moved or its storage is not connected (an old location; Clean Up Library can tidy these)".into(),
+        },
+        ReauditBlock::AsksAllLists => GameVerdict::NotChecked {
+            reason: "it is checked with all the catalogues of its system".into(),
         },
         ReauditBlock::RemoteStorage => GameVerdict::NotChecked {
             reason: "the file is on network storage and was not read".into(),

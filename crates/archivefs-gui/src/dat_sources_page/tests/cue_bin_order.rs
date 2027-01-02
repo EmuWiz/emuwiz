@@ -1214,6 +1214,50 @@ fn a_disc_whose_entry_changed_is_verified_by_the_older_revision_until_its_check(
     assert_eq!(evidence.exact.len(), 1, "{:?}", evidence.states);
 }
 
+/// A catalogue the person switched off or removed stays without effect: one
+/// that comes in its place, under its id, brings none of its matches back.
+#[test]
+fn a_list_switched_off_or_removed_leaves_no_match_that_stands() {
+    for removed in [false, true] {
+        let (fixture, _games, database_path) = audited();
+        let mut page = fixture.page_with_library(vec![fixture.root.join("games")]);
+        page.database_path = Some(database_path.clone());
+        let newer = fixture.write(
+            "newer/redump.dat",
+            &dat().replace(DISCS[0].3[1], &"7".repeat(40)),
+        );
+        if removed {
+            page.apply(DatSourcesPageAction::Remove {
+                id: "redump".into(),
+            });
+            page.apply(DatSourcesPageAction::Save);
+            page.apply(DatSourcesPageAction::AddFile { path: newer });
+            assert!(page.draft.get("redump").is_some(), "the same id again");
+        } else {
+            page.apply(DatSourcesPageAction::SetEnabled {
+                id: "redump".into(),
+                enabled: false,
+            });
+            page.apply(DatSourcesPageAction::Save);
+            page.draft.get_mut("redump").unwrap().path = newer;
+        }
+        page.apply(DatSourcesPageAction::Save);
+        assert!(page.action_error.is_none(), "{:?}", page.action_error);
+        let rows = catalogues(&fixture);
+        let database = archivefs_core::Database::open_read_only(&database_path).unwrap();
+        let statuses = database.saved_dat_evidence_status(&rows).unwrap();
+        assert!(!statuses.is_empty());
+        assert!(
+            !statuses.iter().any(|row| row.status.counts()
+                && row.status != archivefs_core::SavedDatEvidenceStatus::Current),
+            "removed {removed}: {statuses:?}"
+        );
+        let evidence = database.current_library_dat_evidence(&rows).unwrap();
+        // The disc whose entry is the same may be verified by the new list.
+        assert!(evidence.exact.len() <= usize::from(removed));
+    }
+}
+
 /// Both discs are verified; then `from` is `to` in the catalogue, and the
 /// safe matches are applied. `older`: the discs that wait for a check.
 fn applied_after_a_changed_catalogue(

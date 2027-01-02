@@ -143,6 +143,10 @@ pub enum ReauditBlock {
     /// many games does not read unless the person includes such games. A
     /// check of that one game reads it.
     RemoteStorage,
+    /// Verified by an older revision of its list. Only all the lists of its
+    /// system together can answer for it ([`plan_first_matching`]): a "no"
+    /// from one of them would take it out of the verified games too early.
+    AsksAllLists,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -510,18 +514,8 @@ fn plan_from_rows(
             S::DoesNotApply => Some(ReauditBlock::DoesNotApply),
             S::FileUnavailable => Some(ReauditBlock::FileUnavailable),
             S::CatalogueUnavailable => Some(ReauditBlock::CatalogueUnavailable),
-            // A check with a list that has no system would be refused.
-            S::OlderRevision | S::OlderRevisionUnconfirmed
-                if catalogue.is_some_and(|c| c.needs_system) =>
-            {
-                Some(ReauditBlock::CatalogueUnavailable)
-            }
-            S::ContentUnconfirmed
-            | S::MissingProof
-            | S::FileChanged
-            | S::CatalogueChanged
-            | S::OlderRevision
-            | S::OlderRevisionUnconfirmed => None,
+            S::OlderRevision | S::OlderRevisionUnconfirmed => Some(ReauditBlock::AsksAllLists),
+            S::ContentUnconfirmed | S::MissingProof | S::FileChanged | S::CatalogueChanged => None,
         };
         let block = block.or_else(|| {
             catalogue
@@ -766,6 +760,15 @@ impl FirstMatchPlan {
         self.plan.groups = rest.groups;
     }
 
+    /// Puts the games that are verified by an older revision behind all others.
+    pub fn older_revisions_last(&mut self) {
+        let older: BTreeSet<i64> = (self.plan.groups.iter().flat_map(|group| &group.items))
+            .filter(|item| item.status.is_some())
+            .map(|item| item.archive_id)
+            .collect();
+        self.plan.last(|_, id| older.contains(&id));
+    }
+
     /// Keeps at most `limit` games to check; the rest wait for a later run
     /// (counted as left out of this run). Games never tried come first, in
     /// plan order, then games tried before without a result; so repeating a
@@ -935,6 +938,9 @@ pub fn plan_first_matching_in(
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
     let saved = db.saved_dat_result_sources().map_err(|e| e.to_string())?;
     let unlisted = db.saved_dat_unlisted_sources().map_err(|e| e.to_string())?;
+    let older = db
+        .verified_by_other_content(catalogues)
+        .map_err(|e| e.to_string())?;
     let before_dim = db
         .unlisted_before_raw_disks_as_dim()
         .map_err(|e| e.to_string())?;
@@ -1067,13 +1073,18 @@ pub fn plan_first_matching_in(
         // that game is matched against the whole set; the set's own "listed
         // in none" record below then stops it being read again. The same for
         // an X68000 "not in this catalogue" from before raw disks were
-        // compared with DIM images: read once more, then it is marked.
+        // compared with DIM images: read once more, then it is marked. And for
+        // a match by an older revision of a list, which stands until all the
+        // lists of its system were asked.
+        let by_older = |source: &String| older.contains(&(archive.id, source.clone()));
         if saved_here.is_some_and(|sources| {
             (sources.contains(source_id)
+                && !by_older(source_id)
                 && !before_dim.contains(&(archive.id, source_id.clone(), catalogue_sha.clone())))
                 || pool.iter().any(|c| {
                     sources.contains(&c.source_id)
                         && !unlisted.contains(&(archive.id, c.source_id.clone()))
+                        && !by_older(&c.source_id)
                 })
         }) {
             first.already_checked += 1;
@@ -1206,7 +1217,10 @@ pub fn plan_first_matching_in(
                 .or_insert(0) += 1;
             continue;
         }
-        if saved_here.is_some() {
+        let stands = saved_here.is_some_and(|sources| sources.iter().any(by_older));
+        if stands {
+            first.checked_before_catalogues_changed.insert(archive.id);
+        } else if saved_here.is_some() {
             first.checked_elsewhere += 1;
         }
         // Only a check against several lists looks a saved checksum up. What is
@@ -1274,8 +1288,12 @@ pub fn plan_first_matching_in(
                 archive_id: archive.id,
                 path: archive.absolute_path,
                 size_bytes,
-                saved_verdict: String::new(),
-                status: None,
+                saved_verdict: if stands {
+                    "verified_single_match".into()
+                } else {
+                    String::new()
+                },
+                status: stands.then_some(SavedDatEvidenceStatus::OlderRevision),
                 remote,
             });
     }
@@ -2017,6 +2035,26 @@ fn is_numbered(version: Option<&str>) -> bool {
     version.is_some_and(|version| version.starts_with('#'))
 }
 
+/// A revision of a list, with its version and what it says.
+type Revision<'a> = (&'a crate::database::InstalledList, Option<String>, Entries);
+
+/// The newest of these revisions, and what it says.
+fn newest_of<'a, 'b>(
+    having: &[&'b Revision<'a>],
+) -> Option<(
+    (&'a crate::database::InstalledList, Option<String>),
+    &'b Entries,
+)> {
+    having
+        .iter()
+        .map(|(list, version, entries)| ((*list, version.clone()), entries))
+        .reduce(
+            |best, one| {
+                if is_newer(&one.0, &best.0) { one } else { best }
+            },
+        )
+}
+
 /// The form of its list a result goes to, with what that calls the dump.
 ///
 /// The dated and the numbered form name every game differently: a result stays
@@ -2025,7 +2063,7 @@ fn is_numbered(version: Option<&str>) -> bool {
 /// the very same entry, and the newest counts (an older one may be kept for what
 /// the newer lacks); or the newest has a corrected name for the very same dump.
 fn list_for<'a>(
-    same: &[(&'a crate::database::InstalledList, Option<String>, Entries)],
+    same: &[Revision<'a>],
     result: &'a crate::database::GoneResult,
     before: &mut ListsBefore,
 ) -> Option<crate::database::EntryMove<'a>> {
@@ -2047,26 +2085,16 @@ fn list_for<'a>(
         })
         .filter(|having: &Vec<_>| !having.is_empty())
         .collect();
-    let newest = |having: &[&(&'a crate::database::InstalledList, Option<String>, Entries)]| {
-        having
-            .iter()
-            .map(|(list, version, entries)| ((*list, version.clone()), entries))
-            .reduce(
-                |best, one| {
-                    if is_newer(&one.0, &best.0) { one } else { best }
-                },
-            )
-    };
     for having in &forms {
         if having
             .iter()
             .all(|(.., entries)| still_the_only_entry(entries, &key, result, before))
         {
-            let ((list, revision), _) = newest(having)?;
+            let ((list, revision), _) = newest_of(having)?;
             return Some((result, list, revision, None));
         }
     }
-    let ((list, revision), entries) = newest(forms.first()?)?;
+    let ((list, revision), entries) = newest_of(forms.first()?)?;
     let named = entries.named(&key, result);
     let [(game, rom)] = named.as_slice() else {
         return None;
@@ -4270,7 +4298,9 @@ fn carry_not_listed(
     let db = Database::open_read_only(database_path).map_err(|e| e.to_string())?;
     let rules = RuleDates::read(database_path);
     let mut by_set: BTreeMap<String, Vec<crate::database::CatalogueSetNoMatch>> = BTreeMap::new();
-    for item in group.items.iter().filter(|item| !item.remote) {
+    // One that is verified by an older revision is asked afresh.
+    let unanswered = |item: &&ReauditItem| !item.remote && item.status.is_none();
+    for item in group.items.iter().filter(unanswered) {
         unless_stopped(Some(cancel))?;
         let Some(record) = db
             .catalogue_set_no_match_for(item.archive_id)
@@ -5169,6 +5199,25 @@ fn run_locked(
                 .and_then(|t| t.save_withheld.clone())
             {
                 report.warnings.push(withheld);
+            }
+            // Its system's only list has answered: no older result is left.
+            if group.pool.is_empty()
+                && outcome.totals.is_some()
+                && let Some(sha256) = &outcome.catalogue_sha256
+            {
+                let asked: Vec<i64> = (set.iter())
+                    .filter(|item| item.status == Some(SavedDatEvidenceStatus::OlderRevision))
+                    .map(|item| item.archive_id)
+                    .collect();
+                if !asked.is_empty()
+                    && let Err(error) = Database::open_existing(database_path).and_then(|mut db| {
+                        db.end_older_results_answered_by(&group.source_id, sha256, &asked)
+                    })
+                {
+                    report.warnings.push(format!(
+                        "Results by an earlier revision could not be ended: {error}"
+                    ));
+                }
             }
             // The notes explain, after a restart, why a row is still not
             // current. Failing to write one never undoes a saved set, but

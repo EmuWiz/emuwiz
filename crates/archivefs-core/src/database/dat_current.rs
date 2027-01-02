@@ -753,6 +753,52 @@ fn judge_whether_current(
 /// none" being saved. Every other state does both.
 const UNLISTED_STATES: &str = "('no_match', 'no_usable_evidence')";
 
+/// The rows of a game that stand by an older revision: of one of the lists in
+/// ?2 (`[[id, digest], ...]`), or of one that is gone.
+const STANDS_BY_OLDER: &str = "archive_id = ?1 \
+     AND verification_state = 'verified_single_match' AND revision_marked_stale = 0 \
+     AND (dat_source_id LIKE 'kept-list:%' \
+       OR EXISTS (SELECT 1 FROM json_each(?2) list \
+            WHERE json_extract(list.value, '$[0]') = dat_source_id \
+              AND json_extract(list.value, '$[1]') <> \
+                json_extract(CAST(facts_json AS TEXT), '$.source.catalogue_sha256')))";
+
+/// All the lists of a game's system have answered: what it had from older
+/// revisions of them goes to the history.
+fn end_older_results(
+    tx: &rusqlite::Transaction<'_>,
+    game: i64,
+    lists: &[(String, String)],
+    now: &str,
+) -> Result<()> {
+    let failed = |error| db_error("failed to end a result of an older revision", error);
+    let lists = serde_json::json!(lists).to_string();
+    let kept = tx
+        .execute(
+            &format!(
+                "INSERT INTO library_dat_identity_history \
+                 (archive_id, archive_path, dat_source_id, verification_state, completeness, \
+                  audited_at, revision_marked_stale, facts_json, row_created_at, \
+                  row_updated_at, replaced_at, replaced_by_state) \
+                 SELECT archive_id, (SELECT absolute_path_cached FROM archives WHERE id = ?1), \
+                        dat_source_id, verification_state, completeness, audited_at, \
+                        revision_marked_stale, facts_json, created_at, updated_at, ?3, \
+                        'answered_by_all_lists' \
+                 FROM library_dat_identities WHERE {STANDS_BY_OLDER}"
+            ),
+            params![game, lists, now],
+        )
+        .map_err(failed)?;
+    if kept > 0 {
+        tx.execute(
+            &format!("DELETE FROM library_dat_identities WHERE {STANDS_BY_OLDER}"),
+            params![game, lists],
+        )
+        .map_err(failed)?;
+    }
+    Ok(())
+}
+
 impl Database {
     /// For each library game with saved DAT results, the catalogues they
     /// came from.
@@ -776,6 +822,73 @@ impl Database {
             sources.entry(archive_id).or_default().insert(source_id);
         }
         Ok(sources)
+    }
+
+    /// The games and catalogues whose saved, unmarked match was found in
+    /// other content than the catalogue has now: it stands by that revision.
+    pub(crate) fn verified_by_other_content(
+        &self,
+        catalogues: &HashMap<String, ConfiguredCatalogue>,
+    ) -> Result<std::collections::HashSet<(i64, String)>> {
+        let failed = |error| db_error("failed to read results of older revisions", error);
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT archive_id, dat_source_id, \
+                   json_extract(CAST(facts_json AS TEXT), '$.source.catalogue_sha256') \
+                 FROM library_dat_identities \
+                 WHERE verification_state = 'verified_single_match' \
+                   AND revision_marked_stale = 0",
+            )
+            .map_err(failed)?;
+        let mut rows = statement.query([]).map_err(failed)?;
+        let mut older = std::collections::HashSet::new();
+        while let Some(row) = rows.next().map_err(failed)? {
+            let (game, source): (i64, String) =
+                (row.get(0).map_err(failed)?, row.get(1).map_err(failed)?);
+            let then: Option<String> = row.get(2).map_err(failed)?;
+            let now = catalogues
+                .get(&source)
+                .and_then(|list| list.sha256.as_ref());
+            if source.starts_with(KEPT_LIST)
+                || (now.is_some() && then.is_some() && now != then.as_ref())
+            {
+                older.insert((game, source));
+            }
+        }
+        Ok(older)
+    }
+
+    /// Ends what these games still had from older revisions, where this list,
+    /// the only one of their system, now has its own answer saved.
+    pub(crate) fn end_older_results_answered_by(
+        &mut self,
+        source_id: &str,
+        sha256: &str,
+        games: &[i64],
+    ) -> Result<()> {
+        let now = now_utc_string();
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| db_error("failed to start ending older results", error))?;
+        for game in games {
+            let answered: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM library_dat_identities \
+                     WHERE archive_id = ?1 AND dat_source_id = ?2 \
+                       AND json_extract(CAST(facts_json AS TEXT), \
+                             '$.source.catalogue_sha256') = ?3)",
+                    params![game, source_id, sha256],
+                    |row| row.get(0),
+                )
+                .map_err(|error| db_error("failed to look for the new answer", error))?;
+            if answered {
+                end_older_results(&tx, *game, &[], &now)?;
+            }
+        }
+        tx.commit()
+            .map_err(|error| db_error("failed to end older results", error))
     }
 
     /// The games and catalogues whose saved result is one of
@@ -1591,6 +1704,9 @@ fn status_reason(status: SavedDatEvidenceStatus) -> &'static str {
             "the catalogue that checked this game is not available now, or has no system"
         }
         S::DoesNotApply => "the saved check does not apply to this game",
+        S::OlderRevision | S::OlderRevisionUnconfirmed => {
+            "verified by an earlier revision of its catalogue; it is checked again with the one in use now"
+        }
     }
 }
 
@@ -2593,6 +2709,7 @@ impl Database {
         };
         for id in matched {
             answered(*id)?;
+            end_older_results(&tx, *id, &set.catalogues, &now)?;
         }
         let mut written = Vec::new();
         if !no_match.is_empty() {
@@ -2608,15 +2725,19 @@ impl Database {
                 continue;
             }
             let mut has_result = false;
-            for (source_id, _) in &set.catalogues {
+            for (source_id, sha256) in &set.catalogues {
                 has_result |= tx
                     .query_row(
                         &format!(
                             "SELECT EXISTS(SELECT 1 FROM library_dat_identities \
                              WHERE archive_id = ?1 AND dat_source_id = ?2 \
-                             AND verification_state NOT IN {UNLISTED_STATES})"
+                             AND verification_state NOT IN {UNLISTED_STATES} \
+                             AND NOT (verification_state = 'verified_single_match' \
+                               AND revision_marked_stale = 0 \
+                               AND IFNULL(json_extract(CAST(facts_json AS TEXT), \
+                                     '$.source.catalogue_sha256'), ?3) <> ?3))"
                         ),
-                        params![archive_id, source_id],
+                        params![archive_id, source_id, sha256],
                         |row| row.get::<_, bool>(0),
                     )
                     .map_err(|error| db_error("failed to check saved DAT results", error))?;
@@ -2651,6 +2772,7 @@ impl Database {
                 .map_err(|error| db_error("failed to record a catalogue-set result", error))?;
             if inserted == 1 {
                 answered(*archive_id)?;
+                end_older_results(&tx, *archive_id, &set.catalogues, &now)?;
                 written.push(*archive_id);
             }
         }

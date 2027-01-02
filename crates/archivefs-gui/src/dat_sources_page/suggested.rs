@@ -51,8 +51,8 @@ struct Record {
     /// Lists that were saved and whose results are not carried over yet.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     still_to_carry: BTreeSet<String>,
-    /// Of those: an earlier list was put back in their place (Undo), so no
-    /// result stands by what they were before.
+    /// Of those: an earlier list was put back in their place (Undo), or none
+    /// was in use there, so no result stands by what they were before.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     taken_back: BTreeSet<String>,
 }
@@ -67,6 +67,8 @@ pub(super) struct Suggested {
     /// The lists in `still_to_mark` could not be noted: only this run of
     /// EmuWiz knows of them.
     not_noted: bool,
+    /// `taken_back` has something that is not written down yet.
+    to_note: bool,
     said: Option<Result<String, String>>,
     /// What the check of their games came to.
     outcome: Option<String>,
@@ -171,23 +173,20 @@ impl Suggested {
         self.record.taken_back.clone()
     }
 
-    /// Whether the save that is being finished puts earlier lists back. It is
-    /// written down with [`Self::carrying`].
-    pub(super) fn takes_back(&mut self, ids: &[String], back: bool) {
-        for id in ids {
-            if back {
-                self.record.taken_back.insert(id.clone());
-            } else {
-                self.record.taken_back.remove(id);
-            }
-        }
+    /// Of the lists just saved: those whose earlier results do not stand by
+    /// what the list was before. Written down with [`Self::carrying`], and
+    /// true until that is done.
+    pub(super) fn takes_back(&mut self, ids: Vec<String>) {
+        let before = self.record.taken_back.len();
+        self.record.taken_back.extend(ids);
+        self.to_note |= self.record.taken_back.len() != before;
     }
 
     /// As [`Self::marking`], for lists whose results are carried over first.
     pub(super) fn carrying(&mut self, config_path: &Path, ids: &[String]) {
         let before = self.record.still_to_carry.len();
         self.record.still_to_carry.extend(ids.iter().cloned());
-        if self.record.still_to_carry.len() != before {
+        if self.record.still_to_carry.len() != before || std::mem::take(&mut self.to_note) {
             self.not_noted = self.write(config_path, &self.record).is_err();
         }
     }

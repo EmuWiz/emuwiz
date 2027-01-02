@@ -642,6 +642,7 @@ pub fn run_background_pass_reusing(
     apart(&mut all.first.plan, sure);
     order_by_yield(&mut all.first.plan, &yields, sure);
     all.first.saved_checksums_first();
+    all.first.older_revisions_last();
     log::info!(
         "pass: systems in order of expected names per GB read: {}",
         all.first
