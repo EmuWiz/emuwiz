@@ -5822,7 +5822,7 @@ mod tests {
                 .configure_for_test(f.root.join("nes"), journal.clone());
             match super::super::backend::load_repair_history(&journal, &[]) {
                 super::super::backend::Payload::RepairHistory { organisations, .. } => {
-                    app.canonical_organisation_history = organisations;
+                    app.canonical_organisation_history = organisations.into();
                 }
                 _ => unreachable!("load_repair_history returns the history payload"),
             }
@@ -5882,6 +5882,131 @@ mod tests {
         assert!(
             games.iter().all(|g| g.path.exists()),
             "History's Undo restored every batch"
+        );
+        let (_, app) = restarted();
+        assert_eq!(app.history_view.entries.len(), 1);
+        assert_eq!(app.history_view.entries[0].outcome, Outcome::Undone);
+    }
+
+    /// Owner 2027-01-02: one rename stood in History as two, the games that
+    /// traded names beside the rest. One press of Rename is one row that says
+    /// every game once, and its one Undo puts all of them back.
+    #[test]
+    fn blue_history_shows_games_that_trade_names_in_the_row_of_their_rename() {
+        use super::super::history_view::Outcome;
+        use archivefs_core::dat::rom_organisation::name_sources::CandidateName;
+        let (f, games) = fixture_with(
+            &[
+                ("", "alpha.nes"),
+                ("", "beta.nes"),
+                ("", "gamma.nes"),
+                ("", "delta.nes"),
+            ],
+            &[
+                ("alpha.nes", "alpha"),
+                ("beta.nes", "beta"),
+                ("gamma.nes", "gamma"),
+                ("delta.nes", "delta"),
+            ],
+        );
+        let nes = f.root.join("nes");
+        let mut state = state_for(&f);
+        state.kind = RuleKind::FindReplace;
+        state.find = "never-matches".into();
+        for (game, stem) in games.iter().zip(["beta", "alpha", "gamma 2", "delta 2"]) {
+            state.overrides.insert(
+                game.path.clone(),
+                NameSource::Candidate(CandidateName {
+                    stem: stem.into(),
+                    label: "Verified catalogue".into(),
+                    status: CandidateStatus::Applicable,
+                    audited: None,
+                    disc_tracks: Vec::new(),
+                }),
+            );
+        }
+        let holds = |name: &str| std::fs::read_to_string(nes.join(name)).unwrap_or_default();
+        state.apply_chunk = 1;
+        state.start_preview(games);
+        wait(&mut state);
+        state.start_apply();
+        wait(&mut state);
+        assert_eq!(holds("beta.nes"), "alpha", "{:?}", state.message);
+        assert_eq!(holds("gamma 2.nes"), "gamma");
+
+        let journal = f.temp.path().join("journal");
+        let restarted = || {
+            let context = egui::Context::default();
+            let mut app = super::super::tests::fixture(&context);
+            app.canonical_organisation
+                .configure_for_test(nes.clone(), journal.clone());
+            match super::super::backend::load_repair_history(&journal, &[]) {
+                super::super::backend::Payload::RepairHistory { organisations, .. } => {
+                    app.canonical_organisation_history = organisations.into();
+                }
+                _ => unreachable!("load_repair_history returns the history payload"),
+            }
+            app.refresh_history_model();
+            (context, app)
+        };
+        let (context, mut app) = restarted();
+        assert_eq!(app.history_view.entries.len(), 1, "one row");
+        let row = &app.history_view.entries[0];
+        assert!(row.summary.contains("4 games"), "{}", row.summary);
+        let heading = crate::rom_organisation_page::undo_confirmation_heading(&row.transaction);
+        assert!(heading.contains("puts 4 file(s) back"), "{heading}");
+        assert!(heading.contains("bulk rename of 4 games"), "{heading}");
+        assert!(super::super::history_view::check_undo_safety(row).safe());
+
+        let undo = |context: &egui::Context, app: &mut App| {
+            let id = app.history_view.entries[0].transaction_id.clone();
+            app.undo_organisation_from_history(&id);
+            assert_eq!(app.history_view.notice, None);
+            let started = std::time::Instant::now();
+            while app.canonical_organisation_job.is_some() {
+                assert!(started.elapsed().as_secs() < 60, "Undo did not finish");
+                app.poll(context);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        // Another file took the old name of a game of the one group: the
+        // games of the other group go back all the same, the row stays and
+        // says so, and its Undo finishes once the name is free.
+        std::fs::write(nes.join("gamma.nes"), "in the way").unwrap();
+        undo(&context, &mut app);
+        assert_eq!(holds("alpha.nes"), "alpha");
+        assert_eq!(holds("beta.nes"), "beta");
+        assert_eq!(holds("gamma 2.nes"), "gamma");
+        assert_eq!(holds("gamma.nes"), "in the way");
+        let said: Vec<_> = app
+            .history_view
+            .undo_attempts
+            .values()
+            .map(|job| app.activity.jobs[job].summary.clone())
+            .collect();
+        assert!(
+            said.iter().any(|words| {
+                words.starts_with("Partly undone: 3 of 4 games are back under their old names.")
+                    && words.contains("Still renamed: gamma 2.nes.")
+            }),
+            "the game left is named: {said:?}"
+        );
+        let (context, mut app) = restarted();
+        assert_eq!(app.history_view.entries.len(), 1, "still one row");
+        assert_eq!(
+            app.history_view.entries[0].outcome,
+            Outcome::PartlyPutBack { back: 3, still: 1 }
+        );
+        std::fs::remove_file(nes.join("gamma.nes")).unwrap();
+        undo(&context, &mut app);
+        for name in ["alpha", "beta", "gamma", "delta"] {
+            assert_eq!(holds(&format!("{name}.nes")), name);
+        }
+        // A step's parking name is no game to check again.
+        let jobs: Vec<_> = app.activity.jobs.values().map(|job| &job.title).collect();
+        assert!(
+            !jobs.iter().any(|title| title.contains("Re-checking")),
+            "{jobs:?}"
         );
         let (_, app) = restarted();
         assert_eq!(app.history_view.entries.len(), 1);
@@ -5948,7 +6073,7 @@ mod tests {
                 .configure_for_test(f.root.join("nes"), journal.clone());
             match super::super::backend::load_repair_history(&journal, &[]) {
                 super::super::backend::Payload::RepairHistory { organisations, .. } => {
-                    app.canonical_organisation_history = organisations;
+                    app.canonical_organisation_history = organisations.into();
                 }
                 _ => unreachable!("load_repair_history returns the history payload"),
             }
@@ -6050,7 +6175,7 @@ mod tests {
         for files in [2, 1] {
             match super::super::backend::load_repair_history(&journal, &[]) {
                 super::super::backend::Payload::RepairHistory { organisations, .. } => {
-                    app.canonical_organisation_history = organisations;
+                    app.canonical_organisation_history = organisations.into();
                 }
                 _ => unreachable!("load_repair_history returns the history payload"),
             }
@@ -6123,7 +6248,7 @@ mod tests {
         let undo = |app: &mut App, id: &str| {
             match super::super::backend::load_repair_history(&journal, &[]) {
                 super::super::backend::Payload::RepairHistory { organisations, .. } => {
-                    app.canonical_organisation_history = organisations;
+                    app.canonical_organisation_history = organisations.into();
                 }
                 _ => unreachable!("load_repair_history returns the history payload"),
             }
@@ -6180,7 +6305,7 @@ mod tests {
         let undo = |app: &mut App, id: &str| {
             match super::super::backend::load_repair_history(&journal, &[]) {
                 super::super::backend::Payload::RepairHistory { organisations, .. } => {
-                    app.canonical_organisation_history = organisations;
+                    app.canonical_organisation_history = organisations.into();
                 }
                 _ => unreachable!("load_repair_history returns the history payload"),
             }
@@ -6477,7 +6602,7 @@ mod tests {
             .configure_for_test(f.root.join("nes"), journal.clone());
         match super::super::backend::load_repair_history(&journal, &[]) {
             super::super::backend::Payload::RepairHistory { organisations, .. } => {
-                app.canonical_organisation_history = organisations;
+                app.canonical_organisation_history = organisations.into();
             }
             _ => unreachable!("load_repair_history returns the history payload"),
         }

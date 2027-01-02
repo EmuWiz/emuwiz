@@ -204,7 +204,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         repair_preview: None,
         repair_confirm: false,
         repair_job: None,
-        repair_history: Vec::new(),
+        repair_history: Default::default(),
         // Tests start with the rename history read, as after the first answer.
         repair_history_read: true,
         history_looked_again: None,
@@ -215,8 +215,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         undo_generation: 0,
         repair_result: None,
         playing_library: crate::playing_library_page::PlayingLibraryPageState::load(),
-        playing_library_history: Vec::new(),
-        journal_evidence: Vec::new(),
+        playing_library_history: Default::default(),
+        journal_evidence: Default::default(),
         playing_library_job: None,
         playing_library_generation: 0,
         organisation: super::organisation::OrganisationState::default(),
@@ -244,7 +244,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         recently_played: Default::default(),
         play_history: Default::default(),
         canonical_organisation_generation: 0,
-        canonical_organisation_history: Vec::new(),
+        canonical_organisation_history: Default::default(),
+        history_building: None,
         history_settled_seen: (0, 0),
         interrupted_renames: Vec::new(),
         interrupted_rename_told: false,
@@ -2779,7 +2780,8 @@ fn equivalent_duplicate_undo_follows_its_own_record_when_history_reorders() {
             TransactionState::RolledBack,
             EntryState::RolledBack,
         ),
-    ];
+    ]
+    .into();
     app.router.current = Route::Section(Section::Duplicates);
     let _ = frame(&context, &mut app, [1280.0, 1400.0]);
     let strings = text(&frame(&context, &mut app, [1280.0, 1400.0]));
@@ -12932,7 +12934,7 @@ mod history_page {
     fn app_with(org: Vec<RenameTransaction>) -> App {
         let context = egui::Context::default();
         let mut app = fixture(&context);
-        app.canonical_organisation_history = org;
+        app.canonical_organisation_history = org.into();
         app
     }
 
@@ -13351,7 +13353,7 @@ mod history_page {
             "no journal was written"
         );
         assert_eq!(
-            app.canonical_organisation_history,
+            *app.canonical_organisation_history,
             vec![before],
             "history is untouched"
         );
@@ -14356,7 +14358,7 @@ fn gui_v2_history_undoes_an_rvz_conversion_after_a_restart() {
     // A new session: nothing in memory but what was read from disk.
     let context = egui::Context::default();
     let mut app = fixture(&context);
-    app.canonical_organisation_history = journals;
+    app.canonical_organisation_history = journals.into();
     app.storage.recompress.locations = Some(fx.locations());
     app.go(Route::Section(Section::History));
     let has = |strings: &[String], needle: &str| strings.iter().any(|s| s.contains(needle));

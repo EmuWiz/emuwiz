@@ -1529,6 +1529,21 @@ fn a_partly_undone_or_stopped_bulk_rename_says_what_is_back() {
     );
 }
 
+/// Games that were put back were renamed once: an undone rename is not said to
+/// have "not started".
+#[test]
+fn an_undone_bulk_rename_is_not_called_not_started() {
+    let steps = ["a", "b", "c", "d"].map(|id| bulk_step("bulk-1", id, 1, EntryState::RolledBack));
+    let rows = build_entries(&sources(&steps, &[]), None);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].outcome, Outcome::Undone);
+    assert!(
+        rows[0].summary.ends_with("in one bulk rename"),
+        "{}",
+        rows[0].summary
+    );
+}
+
 /// Resume renames in a later part what the stopped part never reached or had
 /// to put back first: each game counts once, renamed and undone.
 #[test]
@@ -1832,4 +1847,137 @@ fn an_entry_asked_for_is_in_the_list_whatever_was_filtered() {
     let at = rows.iter().position(|e| e.transaction_id == "rename-0");
     assert_eq!(at, Some(rows.len() - 1));
     assert_eq!(view.shown, rows.len());
+}
+
+/// Owner 2027-01-02: a change is found by an old or a new name, by the system
+/// of its games and by when it was; what has no time is not "recent".
+#[test]
+fn history_is_narrowed_by_name_system_and_date() {
+    let mut old = tx(
+        "old",
+        TransactionState::Applied,
+        renames(3, EntryState::Applied),
+    );
+    old.created_at_unix = 1_000;
+    for entry in &mut old.entries {
+        entry.applied_at_unix = Some(1_060);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut recent = tx(
+        "recent",
+        TransactionState::Applied,
+        vec![item(
+            "/library/first.adf",
+            "/library/Second.adf",
+            EntryState::Applied,
+        )],
+    );
+    recent.created_at_unix = now - 90;
+    recent.entries[0].applied_at_unix = Some(now - 60);
+    let org = vec![old, recent];
+    let mut entries = build_entries(&sources(&org, &[]), None);
+    for entry in &mut entries {
+        let system = if entry.transaction_id == "old" {
+            "Game Boy Advance"
+        } else {
+            "Amiga"
+        };
+        entry.systems = vec![system.into()];
+    }
+    let found = |state: HistoryViewState| -> Vec<String> {
+        filter_entries(&entries, &state, None)
+            .map(|rows| rows.iter().map(|row| row.transaction_id.clone()).collect())
+            .unwrap_or_default()
+    };
+    for (words, id) in [("old2.gba", "old"), ("new 1", "old"), ("second", "recent")] {
+        let state = HistoryViewState {
+            search: words.into(),
+            ..Default::default()
+        };
+        assert_eq!(found(state), [id], "{words}");
+    }
+    let state = HistoryViewState {
+        system: Some("Amiga".into()),
+        ..Default::default()
+    };
+    assert_eq!(found(state), ["recent"]);
+    let state = HistoryViewState {
+        days: Some(7),
+        ..Default::default()
+    };
+    assert_eq!(found(state), ["recent"]);
+    let old = entries.iter().find(|e| e.transaction_id == "old").unwrap();
+    assert_eq!(old.ran, Some((1_000, 1_060)));
+    assert_eq!(
+        old.done.map(|done| (done.total, done.renamed)),
+        Some((3, 3))
+    );
+}
+
+/// A large history is made into entries on a worker. The list shown before
+/// stays meanwhile, and an Undo about to be confirmed survives only when its
+/// entry is still the same.
+#[test]
+fn the_list_is_made_on_a_worker_and_the_old_one_stays_until_then() {
+    let mut app = crate::gui_v2::tests::fixture(&egui::Context::default());
+    let one = tx(
+        "one",
+        TransactionState::Applied,
+        renames(3, EntryState::Applied),
+    );
+    let two = tx(
+        "two",
+        TransactionState::Applied,
+        renames(2, EntryState::Applied),
+    );
+    app.canonical_organisation_history = vec![one.clone(), two.clone()].into();
+    app.start_history_build(1);
+    assert!(
+        app.history_not_there_yet(),
+        "nothing to show is no answer yet"
+    );
+    app.wait_history_build();
+    app.refresh_history_model();
+    assert!(app.history_building.is_none());
+    assert_eq!(app.history_view.entries.len(), 2);
+
+    app.history_view.confirm_undo = Some("one".into());
+    let mut undone = two.clone();
+    undone.state = TransactionState::RolledBack;
+    for entry in &mut undone.entries {
+        entry.state = EntryState::RolledBack;
+    }
+    app.canonical_organisation_history = vec![one.clone(), undone].into();
+    app.start_history_build(2);
+    let outcome = |app: &crate::gui_v2::App, id: &str| {
+        let entry = app
+            .history_view
+            .entries
+            .iter()
+            .find(|e| e.transaction_id == id);
+        entry.map(|entry| entry.outcome)
+    };
+    assert_eq!(
+        outcome(&app, "two"),
+        Some(Outcome::Completed),
+        "the old list"
+    );
+    app.wait_history_build();
+    app.refresh_history_model();
+    assert_eq!(outcome(&app, "two"), Some(Outcome::Undone));
+    assert_eq!(app.history_view.confirm_undo.as_deref(), Some("one"));
+
+    let mut undone = one;
+    undone.state = TransactionState::RolledBack;
+    for entry in &mut undone.entries {
+        entry.state = EntryState::RolledBack;
+    }
+    app.canonical_organisation_history = vec![undone].into();
+    app.start_history_build(3);
+    app.wait_history_build();
+    app.refresh_history_model();
+    assert_eq!(app.history_view.confirm_undo, None, "it changed");
 }

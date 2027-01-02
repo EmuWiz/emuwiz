@@ -89,15 +89,19 @@ pub(crate) mod hero_panel;
 mod hex_view;
 mod hex_workshop;
 mod hex_workshop_large;
+mod history_build;
+mod history_changes;
 mod history_discovery_import;
 mod history_duckstation;
 mod history_emulator_versions;
 mod history_follow;
+mod history_kinds;
 mod history_link_repair;
 mod history_newest;
 mod history_removed_catalogues;
 mod history_retroarch_cheats;
 mod history_save_restores;
+mod history_still;
 mod history_system_choices;
 mod history_view;
 mod home_blue;
@@ -894,7 +898,7 @@ pub(super) struct App {
     repair_preview: Option<DuplicateRepairPreview>,
     repair_confirm: bool,
     repair_job: Option<u64>,
-    repair_history: Vec<DuplicateRepairRecord>,
+    repair_history: history_build::Shared<DuplicateRepairRecord>,
     /// The rename history has been read once: until then History shows
     /// [`history_view::CHECKING_RENAME_HISTORY`] and offers no Undo.
     repair_history_read: bool,
@@ -910,10 +914,12 @@ pub(super) struct App {
     undo_generation: u64,
     repair_result: Option<String>,
     playing_library: PlayingLibraryPageState,
-    playing_library_history: Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
+    playing_library_history:
+        history_build::Shared<archivefs_core::dat::rename_apply::model::RenameTransaction>,
     /// History records that are shown but never undone (legacy, unsealed,
     /// changed or unreadable).
-    journal_evidence: Vec<archivefs_core::dat::rename_apply::seal::JournalEvidence>,
+    journal_evidence:
+        history_build::Shared<archivefs_core::dat::rename_apply::seal::JournalEvidence>,
     playing_library_job: Option<PlayingLibraryJob>,
     playing_library_generation: u64,
     organisation: organisation::OrganisationState,
@@ -954,7 +960,9 @@ pub(super) struct App {
     disc_play: disc_play_settings::State,
     canonical_organisation_generation: u64,
     canonical_organisation_history:
-        Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
+        history_build::Shared<archivefs_core::dat::rename_apply::model::RenameTransaction>,
+    /// The list of History being made again on a worker.
+    history_building: Option<history_build::Building>,
     /// Settled-journal counts (any folder, this folder) History was read after (see
     /// [`archivefs_core::dat::rename_apply::settled_generation`]).
     history_settled_seen: (u64, u64),
@@ -1167,7 +1175,7 @@ impl App {
             repair_preview: None,
             repair_confirm: false,
             repair_job: None,
-            repair_history: Vec::new(),
+            repair_history: Default::default(),
             repair_history_read: false,
             history_looked_again: None,
             history_asked_again: false,
@@ -1177,8 +1185,8 @@ impl App {
             undo_generation: 0,
             repair_result: None,
             playing_library: PlayingLibraryPageState::load(),
-            playing_library_history: Vec::new(),
-            journal_evidence: Vec::new(),
+            playing_library_history: Default::default(),
+            journal_evidence: Default::default(),
             playing_library_job: None,
             playing_library_generation: 0,
             organisation: organisation::OrganisationState::default(),
@@ -1211,7 +1219,8 @@ impl App {
             naming: Default::default(),
             disc_play: Default::default(),
             canonical_organisation_generation: 0,
-            canonical_organisation_history: Vec::new(),
+            canonical_organisation_history: Default::default(),
+            history_building: None,
             history_settled_seen: (0, 0),
             interrupted_renames: Vec::new(),
             interrupted_rename_told: false,
@@ -3456,6 +3465,12 @@ impl App {
                     {
                         "Not undone yet: a save is in the way. History says which and what to do."
                     }
+                    // In plain words already: how many, which, why, what now.
+                    CanonicalOrganisationJobKind::Rollback
+                        if error.starts_with("Partly undone: ") =>
+                    {
+                        error.split(" Technical details: ").next().unwrap_or(&error)
+                    }
                     CanonicalOrganisationJobKind::Rollback => {
                         "Undo could not finish safely. The operation needs review."
                     }
@@ -3496,6 +3511,10 @@ impl App {
                         .iter()
                         .find(|item| item.transaction_id == id)
                 })
+                // A step of a bulk rename is not one game's rename, and where
+                // games trade names its old name is only a parking place.
+                && archivefs_core::dat::rom_organisation::game_rename::rename_group_of(undone)
+                    .is_none_or(|group| group.games <= 1)
                 // The one library game (saves renamed with it have no row).
                 && let [entry] = undone
                     .entries
@@ -4528,10 +4547,10 @@ impl App {
                                     self.repair_history_read = true;
                                     self.history_asked_again = false;
                                     self.repair_history_failed = None;
-                                    self.journal_evidence = evidence;
-                                    self.repair_history = duplicates;
-                                    self.playing_library_history = playing_libraries;
-                                    self.canonical_organisation_history = organisations;
+                                    self.journal_evidence = evidence.into();
+                                    self.repair_history = duplicates.into();
+                                    self.playing_library_history = playing_libraries.into();
+                                    self.canonical_organisation_history = organisations.into();
                                     self.organisation.mame_reconstruction.history =
                                         mame_reconstructions;
                                 }

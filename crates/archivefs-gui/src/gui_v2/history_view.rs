@@ -79,9 +79,9 @@ pub(super) enum Family {
 impl Family {
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::VerificationRename => "Verification / Rename",
-            Self::Repair => "Repair",
-            Self::Organisation => "Rename / organise",
+            Self::VerificationRename => "Renamed and moved files",
+            Self::Repair => "Repairs and conversions",
+            Self::Organisation => "Links and copies",
             Self::Mame => "MAME",
         }
     }
@@ -230,7 +230,16 @@ pub(super) struct HistoryEntry {
     pub outcome: Outcome,
     /// Unix seconds, only when the receipt records one.
     pub when: Option<u64>,
+    /// When it was begun, and when its last file was changed: both only when
+    /// the record says so.
+    pub ran: Option<(u64, u64)>,
     pub undone_when: Option<u64>,
+    /// The systems of its games, by the library's names for them.
+    pub systems: Vec<String>,
+    /// Each renamed or moved file by its old and new name.
+    pub names: super::history_changes::Names,
+    /// For a rename: how many games it was for, and how each ended.
+    pub done: Option<archivefs_core::dat::rom_organisation::game_rename::GamesDone>,
     /// Neutral target context (file/set/folder), never a guessed game.
     pub target: Option<String>,
     /// Games whose catalogue path exactly equals a recorded receipt path.
@@ -981,6 +990,14 @@ impl HistoryEntry {
             .max()
             .and_then(nonzero)
             .or_else(|| nonzero(transaction.created_at_unix));
+        let last = transaction
+            .entries
+            .iter()
+            .filter_map(|entry| entry.applied_at_unix)
+            .max();
+        let ran = nonzero(transaction.created_at_unix)
+            .zip(last)
+            .filter(|(begun, last)| begun <= last && settled(transaction.state));
         let undone_when =
             if source == Source::DuplicateQuarantine && !transaction.is_fully_rolled_back() {
                 None
@@ -1063,7 +1080,12 @@ impl HistoryEntry {
                 outcome_of(transaction, source)
             },
             when,
+            ran,
             undone_when,
+            systems: Vec::new(),
+            done: (family == Family::VerificationRename)
+                .then(|| archivefs_core::dat::rom_organisation::game_rename::games_done(&netted)),
+            names: Default::default(),
             target: target_of(&netted, source),
             games: Vec::new(),
             undo,
@@ -1090,19 +1112,14 @@ impl HistoryEntry {
         }
     }
 
-    /// Paths this receipt records, bounded. Used only for exact catalogue
-    /// matching.
+    /// Paths this receipt records. Used only for exact catalogue matching.
     fn recorded_paths(&self) -> impl Iterator<Item = &Path> {
-        self.transaction
-            .entries
-            .iter()
-            .take(MAX_EVIDENCE_ENTRIES)
-            .flat_map(|entry| {
-                [
-                    entry.source_path.as_path(),
-                    entry.destination_path.as_path(),
-                ]
-            })
+        self.transaction.entries.iter().flat_map(|entry| {
+            [
+                entry.source_path.as_path(),
+                entry.destination_path.as_path(),
+            ]
+        })
     }
 }
 
@@ -1310,18 +1327,24 @@ fn undo_followers(record: Option<&Result<PlaylistRecord, String>>) -> Option<&'s
         )
 }
 
-/// The journals of bulk renames that were applied in several steps: each
-/// bulk rename is ONE History row with one Undo, after a restart too. A step
-/// that did not finish normally keeps its own row, so its recovery is not
+/// The journals of bulk renames that were applied in several steps: what one
+/// press of Rename did is ONE History row with one Undo, after a restart too,
+/// also when the games that trade names were renamed as a group of their own
+/// (owner 2027-01-02: one rename of 147 games stood here as 145 and 2). Every
+/// step records the Apply it is from, and nothing else joins two of them. A
+/// step that did not finish normally keeps its own row, so its recovery is not
 /// hidden. Journals that record no group are never grouped by guesswork.
 struct BulkRenames<'a> {
-    groups: BTreeMap<String, Vec<(usize, &'a RenameTransaction)>>,
+    /// By Apply, its steps in the order they were renamed.
+    groups: BTreeMap<String, Vec<&'a RenameTransaction>>,
 }
 
 impl<'a> BulkRenames<'a> {
     fn of(transactions: &'a [RenameTransaction]) -> Self {
-        use archivefs_core::dat::rom_organisation::game_rename::rename_group_of;
-        let mut groups: BTreeMap<String, Vec<(usize, &RenameTransaction)>> = BTreeMap::new();
+        use archivefs_core::dat::rom_organisation::game_rename::{
+            in_order_of_rename, rename_operation_of,
+        };
+        let mut groups: BTreeMap<String, Vec<&RenameTransaction>> = BTreeMap::new();
         for transaction in transactions {
             let grouped = match transaction.state {
                 TransactionState::Applied | TransactionState::RollbackFailed => true,
@@ -1330,16 +1353,13 @@ impl<'a> BulkRenames<'a> {
             };
             if grouped
                 && source_of(transaction) == Source::CanonicalOrganisation
-                && let Some(group) = rename_group_of(transaction)
+                && let Some(operation) = rename_operation_of(transaction)
             {
-                groups
-                    .entry(group.id)
-                    .or_default()
-                    .push((group.step, transaction));
+                groups.entry(operation).or_default().push(transaction);
             }
         }
         for steps in groups.values_mut() {
-            steps.sort_by_key(|(step, _)| *step);
+            in_order_of_rename(steps);
         }
         Self { groups }
     }
@@ -1348,32 +1368,36 @@ impl<'a> BulkRenames<'a> {
         self.groups
             .values()
             .flatten()
-            .any(|(_, step)| step.transaction_id == transaction.transaction_id)
+            .any(|step| step.transaction_id == transaction.transaction_id)
     }
 
     fn entries(&self, all: &[RenameTransaction]) -> Vec<HistoryEntry> {
-        use archivefs_core::dat::rom_organisation::game_rename::rename_group_of;
+        use archivefs_core::dat::rom_organisation::game_rename::rename_operation_of;
+        use archivefs_core::dat::rom_organisation::swap_groups::netted_for_display;
         let mut entries = Vec::new();
         for (id, steps) in &self.groups {
             // The step Undo is opened on: the newest one still renamed, else
             // the newest whose Undo did not finish, else the newest.
-            let newest = |wanted: TransactionState| {
-                steps.iter().rev().find(|(_, step)| step.state == wanted)
-            };
+            let newest =
+                |wanted: TransactionState| steps.iter().rev().find(|step| step.state == wanted);
             let representative = newest(TransactionState::Applied)
                 .or_else(|| newest(TransactionState::RollbackFailed))
                 .or_else(|| steps.last());
-            let Some((_, representative)) = representative else {
+            let Some(representative) = representative else {
                 continue;
             };
-            if rename_group_of(representative).is_none() {
-                continue;
-            }
             // Every step's files, so counts, games, the Undo preview and its
             // confirmation are those of the whole bulk rename.
             let mut whole = (*representative).clone();
             whole.entries = each_file_once(steps);
-            let states = |wanted| steps.iter().any(|(_, step)| step.state == wanted);
+            // It began with its first step.
+            whole.created_at_unix = steps
+                .iter()
+                .map(|step| step.created_at_unix)
+                .filter(|at| *at > 0)
+                .min()
+                .unwrap_or(0);
+            let states = |wanted| steps.iter().any(|step| step.state == wanted);
             whole.state = if states(TransactionState::RollbackFailed) {
                 TransactionState::RollbackFailed
             } else if states(TransactionState::Applied) {
@@ -1385,8 +1409,11 @@ impl<'a> BulkRenames<'a> {
                 HistoryEntry::from_transaction(&whole, Source::CanonicalOrganisation, None);
             // Games (a disc set once, saves not at all); a game whose Undo
             // failed or was held is still under its new name.
-            let (back, _) = games_back(&whole);
-            let total = games_moved(&whole);
+            // A game that went by a temporary name is one game.
+            let (back, total) = {
+                let games = netted_for_display(&whole);
+                (games_back(&games).0, games_moved(&games))
+            };
             if back > 0 && back < total {
                 entry.outcome = Outcome::PartlyPutBack {
                     back,
@@ -1396,24 +1423,29 @@ impl<'a> BulkRenames<'a> {
             entry.summary.push_str(" in one bulk rename");
             let journals = all
                 .iter()
-                .filter(|other| rename_group_of(other).is_some_and(|g| g.id == *id))
+                .filter(|other| rename_operation_of(other).as_ref() == Some(id))
                 .count();
             // The run's own totals: the same numbers as the recovery card.
             let counts =
                 archivefs_core::dat::rom_organisation::game_rename::run_counts(all, id, None);
-            if counts.parts_done < counts.parts_total || counts.not_started > 0 {
+            if counts.parts_done < counts.parts_total || counts.not_started > counts.put_back {
                 entry
                     .summary
                     .push_str(&format!("; {}", super::organise::run_words(&counts)));
             }
             if journals > steps.len() {
                 entry.summary.push_str(&format!(
-                    "; {} listed separately because {} not finish normally",
+                    "; {} listed separately because {} not finish normally (Undo here includes {})",
                     plural(journals - steps.len(), "step is", "steps are"),
                     if journals - steps.len() == 1 {
                         "it did"
                     } else {
                         "they did"
+                    },
+                    if journals - steps.len() == 1 {
+                        "it"
+                    } else {
+                        "them"
                     },
                 ));
             }
@@ -1421,7 +1453,7 @@ impl<'a> BulkRenames<'a> {
                 "Bulk rename journals".into(),
                 steps
                     .iter()
-                    .map(|(_, step)| step.transaction_id.as_str())
+                    .map(|step| step.transaction_id.as_str())
                     .collect::<Vec<_>>()
                     .join(", "),
             ));
@@ -1437,9 +1469,9 @@ impl<'a> BulkRenames<'a> {
 /// again they made 500 games "521", and a whole Undo "500 of 521 games back"
 /// (window demonstration 2026-12-27).
 fn each_file_once(
-    steps: &[(usize, &RenameTransaction)],
+    steps: &[&RenameTransaction],
 ) -> Vec<archivefs_core::dat::rename_apply::TransactionEntry> {
-    let every = || steps.iter().flat_map(|(_, step)| step.entries.iter());
+    let every = || steps.iter().flat_map(|step| step.entries.iter());
     let mut last: HashMap<&Path, usize> = HashMap::new();
     for (at, entry) in every().enumerate() {
         if entry.state != EntryState::Skipped {
@@ -1457,9 +1489,9 @@ fn each_file_once(
 }
 
 fn attach_games(entries: &mut [HistoryEntry], library: &Library) {
-    let wanted: HashSet<PathBuf> = entries
+    let wanted: HashSet<&Path> = entries
         .iter()
-        .flat_map(|entry| entry.recorded_paths().map(Path::to_path_buf))
+        .flat_map(HistoryEntry::recorded_paths)
         .collect();
     if wanted.is_empty() {
         return;
@@ -1485,6 +1517,12 @@ fn attach_games(entries: &mut [HistoryEntry], library: &Library) {
             }
         }
         entry.games = seen.into_values().collect();
+        let systems: std::collections::BTreeSet<_> = entry
+            .games
+            .iter()
+            .map(|game| archivefs_core::platform::display_name_for(&game.platform).to_string())
+            .collect();
+        entry.systems = systems.into_iter().collect();
     }
 }
 
@@ -1528,6 +1566,12 @@ impl std::fmt::Debug for LibrarySnapshot {
 pub(super) struct HistoryViewState {
     pub status: StatusFilter,
     pub family: Option<Family>,
+    /// The kind of change the whole page shows.
+    pub kind: super::history_kinds::Kind,
+    /// Only what was done to games of this system.
+    pub system: Option<String>,
+    /// Only what was done in the last so many days.
+    pub days: Option<u64>,
     pub search: String,
     pub shown: usize,
     /// The entry asked for among the newest changes: brought into view once.
@@ -1575,12 +1619,61 @@ pub(super) struct HeldAfterUndo {
 }
 
 impl HistoryViewState {
+    fn clear_filters(&mut self) {
+        self.status = StatusFilter::All;
+        self.family = self.kind.family();
+        self.system = None;
+        self.days = None;
+        self.search.clear();
+    }
+
+    pub(super) fn is_built_for(&self, key: u64, library: &std::sync::Arc<Library>) -> bool {
+        self.built_for == Some(key)
+            && (self.built_library.as_ref())
+                .is_some_and(|snapshot| std::sync::Arc::ptr_eq(&snapshot.0, library))
+    }
+
+    pub(super) fn mark_built(&mut self, key: u64, library: std::sync::Arc<Library>) {
+        self.built_library = Some(LibrarySnapshot(library));
+        self.built_for = Some(key);
+    }
+
+    /// Takes a list made again. A preview, or an Undo about to be confirmed,
+    /// stays only when its entry is still exactly the same. Returns the list
+    /// shown before.
+    pub(super) fn take_up(&mut self, entries: Vec<HistoryEntry>) -> Vec<HistoryEntry> {
+        let previous = std::mem::replace(&mut self.entries, entries);
+        let same = |id: &String| {
+            (self.entries.iter())
+                .filter(|new| new.transaction_id == *id && new.undo == UndoStatus::Available)
+                .any(|new| {
+                    previous.iter().any(|old| {
+                        old.source == new.source
+                            && old.transaction_id == *id
+                            && old.transaction == new.transaction
+                    })
+                })
+        };
+        let gone: Vec<String> = (self.previews.keys())
+            .chain(&self.confirm_undo)
+            .filter(|id| !same(id))
+            .cloned()
+            .collect();
+        self.previews.retain(|id, _| !gone.contains(id));
+        if self
+            .confirm_undo
+            .as_ref()
+            .is_some_and(|id| gone.contains(id))
+        {
+            self.confirm_undo = None;
+        }
+        previous
+    }
+
     /// Makes sure the list shows this entry: no filter hides it and enough
     /// rows are drawn.
     fn bring_in(&mut self, id: &str) {
-        self.status = StatusFilter::All;
-        self.family = None;
-        self.search.clear();
+        self.clear_filters();
         if let Some(at) = self.entries.iter().position(|e| e.transaction_id == id) {
             self.shown = self.shown.max(at + 1);
         }
@@ -1708,6 +1801,12 @@ pub(super) fn filter_entries<'a>(
         return Err(EmptyCause::NoGameHistory);
     }
     let needle = state.search.trim().to_lowercase();
+    let since = state.days.map(|days| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |now| now.as_secs());
+        now.saturating_sub(days * 24 * 60 * 60)
+    });
     let narrowed: Vec<&HistoryEntry> = scoped
         .into_iter()
         .filter(|entry| match state.status {
@@ -1725,6 +1824,12 @@ pub(super) fn filter_entries<'a>(
         })
         .filter(|entry| state.family.is_none_or(|family| entry.family == family))
         .filter(|entry| {
+            let wanted = state.system.as_ref();
+            wanted.is_none_or(|system| entry.systems.contains(system))
+        })
+        // One whose time is not recorded is not said to be recent.
+        .filter(|entry| since.is_none_or(|since| entry.when.is_some_and(|at| at >= since)))
+        .filter(|entry| {
             needle.is_empty()
                 || entry.summary.to_lowercase().contains(&needle)
                 || entry
@@ -1736,12 +1841,18 @@ pub(super) fn filter_entries<'a>(
                     .iter()
                     .any(|g| g.title.to_lowercase().contains(&needle))
                 || entry.family.label().to_lowercase().contains(&needle)
+                || (entry.family == Family::VerificationRename
+                    && entry.names.hold(&entry.transaction, &needle))
         })
         .collect();
     if narrowed.is_empty() {
-        return Err(match (state.status, state.family, needle.is_empty()) {
-            (StatusFilter::UndoAvailable, None, true) => EmptyCause::NoUndoable,
-            (StatusFilter::Failed, None, true) => EmptyCause::NoFailed,
+        let others = (state.family.is_some() && state.family != state.kind.family())
+            || state.system.is_some()
+            || state.days.is_some()
+            || !needle.is_empty();
+        return Err(match (state.status, others) {
+            (StatusFilter::UndoAvailable, false) => EmptyCause::NoUndoable,
+            (StatusFilter::Failed, false) => EmptyCause::NoFailed,
             _ => EmptyCause::NoMatches,
         });
     }
@@ -2154,19 +2265,42 @@ pub(super) fn fingerprint(sources: &HistorySources<'_>, library_games: usize) ->
 
 impl super::App {
     pub(super) fn history(&mut self, ui: &mut egui::Ui) {
-        let everything = self.router.current.game().is_none();
+        let whole_page = self.router.current.game().is_none();
         super::frame_watch::timed("history: list", || self.refresh_history_model());
+        if self.history_building.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
         self.history_follow
             .poll(ui.ctx(), &mut self.history_view.entries);
-        if everything {
+        use super::history_still::mark;
+        if whole_page {
+            self.history_kind_choice(ui);
+            if self.history_of_kind(ui) {
+                return;
+            }
+        } else if self.history_view.kind != Default::default() {
+            self.history_view.kind = Default::default();
+            self.history_view.family = None;
+        }
+        // One kind was chosen: only the operations list follows.
+        let every_kind = self.history_view.kind == Default::default();
+        if whole_page && every_kind {
+            mark(ui, "put back");
             super::history_system_choices::show_put_back(ui, self);
+            mark(ui, "picture repairs");
             self.repair_notes.show_history(ui);
+            mark(ui, "newest");
             self.newest_changes(ui);
         }
-        super::library_cleanup_ui::history_section(ui);
-        self.organisation
-            .r2
-            .show(ui, self.canonical_organisation.r2_selection(), true);
+        if every_kind {
+            mark(ui, "clean-ups");
+            super::library_cleanup_ui::history_section(ui);
+            mark(ui, "protection");
+            self.organisation
+                .r2
+                .show(ui, self.canonical_organisation.r2_selection(), true);
+        }
         if std::mem::take(&mut self.organisation.r2.refresh_list) {
             // Read again by the next Preview, on its worker: never here.
             self.canonical_organisation.mark_sources_not_scanned();
@@ -2177,9 +2311,11 @@ impl super::App {
             .game()
             .and_then(|id| self.library.game(id))
             .map(|g| g.archive.absolute_path.clone());
-        if self
-            .discovery_import_history
-            .show(ui, None, false, game_path.as_deref())
+        mark(ui, "imports");
+        if every_kind
+            && self
+                .discovery_import_history
+                .show(ui, None, false, game_path.as_deref())
         {
             self.load(false);
             if let Some(w) = &mut self.native_workflows {
@@ -2206,14 +2342,16 @@ impl super::App {
             || self.tools.database.upgrading()
             || self.tools.homebrew_browser.changing_library()
             || self.activity.running() > 0;
-        if self.database_recovery.show(ui, database_busy) {
+        mark(ui, "database");
+        if every_kind && self.database_recovery.show(ui, database_busy) {
             // The live database file was replaced; the library in memory is
             // stale.
             self.load(false);
         }
         let has_database_recovery = self.database_recovery.has_records();
+        mark(ui, "conversions");
         let has_conversion_records =
-            super::wiiu_disc::show_conversion_history(ui, game_path.as_deref());
+            every_kind && super::wiiu_disc::show_conversion_history(ui, game_path.as_deref());
         let scoped_game = match &self.router.current {
             Route::Task {
                 section: Section::History,
@@ -2257,13 +2395,11 @@ impl super::App {
         self.link_repair_history.ensure_fresh(ui.ctx(), false);
 
         // Above the operations list, which can be many screens long.
-        if scoped_game.is_none() && self.title_history.show(ui, None) {
-            self.game_rename.reload_pending = true;
-            // Rename Games no longer says that they are changed.
-            if self.rename_rule.titles.said.take() == self.rename_rule.message {
-                self.rename_rule.message = None;
-            }
+        mark(ui, "titles");
+        if scoped_game.is_none() && every_kind {
+            self.title_changes_section(ui);
         }
+        mark(ui, "operations");
         ui.label("This is a record of what EmuWiz did earlier. It is history, not the current state of your files. Browsing it changes nothing.");
         if let Some(error) = self.repair_history_failed.clone() {
             ui.horizontal_wrapped(|ui| {
@@ -2279,7 +2415,7 @@ impl super::App {
                     }
                 }
             });
-        } else if !self.repair_history_read {
+        } else if self.history_not_there_yet() {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.weak(CHECKING_RENAME_HISTORY);
@@ -2290,6 +2426,7 @@ impl super::App {
         let mut go: Option<Route> = None;
         let mut select_organisation: Option<String> = None;
         self.history_follow.show(ui);
+        let not_there_yet = self.history_not_there_yet();
         let mut view = std::mem::take(&mut self.history_view);
 
         if let Some(game_id) = scoped_game {
@@ -2321,7 +2458,8 @@ impl super::App {
                 .review
                 .history_emulator_versions
                 .known_entries(ui.ctx());
-            other_sections(known, versions, self.title_history.has_entries())
+            let titles = self.title_history.has_entries();
+            other_sections(known && self.title_history.known(), versions, titles)
         };
         match result {
             Err(EmptyCause::NoGameHistory) if has_trainer_history || has_bezel_history => {}
@@ -2342,8 +2480,8 @@ impl super::App {
                     || self.organisation.r2.has_state()
                     || has_conversion_records => {}
             // Not "no history" before the rename history has answered.
-            Err(EmptyCause::NoHistory)
-                if !self.repair_history_read || self.repair_history_failed.is_some() => {}
+            Err(EmptyCause::NoHistory) if not_there_yet || self.repair_history_failed.is_some() => {
+            }
             // The card only when no section has anything: another section's
             // entries (installed versions, title changes) are listed below.
             Err(EmptyCause::NoHistory) if other_sections_say == OtherSections::NotKnownYet => {}
@@ -2361,9 +2499,7 @@ impl super::App {
                     None,
                 );
                 if cause == EmptyCause::NoMatches && ui.button("Clear filters").clicked() {
-                    view.status = StatusFilter::All;
-                    view.family = None;
-                    view.search.clear();
+                    view.clear_filters();
                 }
             }
             Ok(rows) => {
@@ -2379,6 +2515,7 @@ impl super::App {
                 // (sandbox pass 2026-12-04).
                 ui.scope(|ui| {
                     for entry in rows.iter().take(limit) {
+                        mark(ui, ("operation", &entry.transaction_id));
                         if find.as_ref() == Some(&entry.transaction_id) {
                             ui.scroll_to_cursor(Some(egui::Align::TOP));
                         }
@@ -2436,16 +2573,19 @@ impl super::App {
             }
         }
 
+        mark(ui, "after the operations");
         // DuckStation cheat operations: one row each, deep-linked to the
         // Cheats workflow that owns the single Undo.
         let mut refresh = false;
-        if let Some(route) = super::history_duckstation::show(
-            ui,
-            self.duckstation_history.operations(),
-            &self.library,
-            self.duckstation_history.is_loading(),
-            &mut refresh,
-        ) {
+        if every_kind
+            && let Some(route) = super::history_duckstation::show(
+                ui,
+                self.duckstation_history.operations(),
+                &self.library,
+                self.duckstation_history.is_loading(),
+                &mut refresh,
+            )
+        {
             go = Some(self.open_duckstation_undo(route));
         }
         if refresh {
@@ -2454,25 +2594,29 @@ impl super::App {
 
         // RetroArch cheat files (Cheat Finder): Undo runs here, through the
         // existing exact-match rollback.
-        if scoped_game.is_none() {
+        if scoped_game.is_none() && every_kind {
             self.retroarch_cheat_history.show(ui);
             // Link repairs: the same receipts and Undo as the Repair links
             // screen.
             self.link_repair_history.show(ui);
             // Save restores: the Saves page's own receipts and Undo job.
+            mark(ui, "save restores");
             super::history_save_restores::show(ui, self);
+            mark(ui, "system choices");
             // System choices: the library's own assignment history, undone
             // by the Review identity page's own actions.
             super::history_system_choices::show(ui, self);
             // Playlist repairs: one entry for each, with its own Undo.
+            mark(ui, "playlists");
             super::playlist_repair_card::history_section(ui);
+            mark(ui, "emulator versions");
             if let Some(route) = super::history_emulator_versions::show(ui, self) {
                 go = Some(route);
             }
             super::history_removed_catalogues::show(ui, self);
         }
 
-        if scoped_game.is_none() {
+        if scoped_game.is_none() && every_kind {
             let open_cheats = self
                 .native_workflows
                 .as_ref()
@@ -2492,7 +2636,8 @@ impl super::App {
         // Specialised record types (ScummVM trainers, bezels) share one fold
         // instead of each getting its own prominent section. It starts open so
         // these records are never hidden; the player can fold it away.
-        if let Some(workflows) = self.native_workflows.as_mut() {
+        mark(ui, "specialised");
+        if every_kind && let Some(workflows) = self.native_workflows.as_mut() {
             egui::CollapsingHeader::new("Specialised records (ScummVM trainers, bezels)")
                 .default_open(true)
                 .show(ui, |ui| {
@@ -2998,81 +3143,6 @@ impl super::App {
         self.history_looked_again = Some(std::time::Instant::now());
         self.history_asked_again = self.send(0, super::Command::LoadRepairHistory);
     }
-
-    /// Rebuilds the cached model only when the receipts or library changed.
-    /// No filesystem access: what followed each rename is read by
-    /// [`super::history_follow`], away from the window.
-    pub(super) fn refresh_history_model(&mut self) {
-        let sources = HistorySources {
-            quarantine: &self.repair_history,
-            playing_library: &self.playing_library_history,
-            organisation: &self.canonical_organisation_history,
-            mame: &self.organisation.mame_reconstruction.history,
-            evidence: &self.journal_evidence,
-        };
-        let key = fingerprint(&sources, self.library.games.len())
-            .wrapping_add(archivefs_core::dat::rom_organisation::by_name_follow::changes());
-        if self.history_view.built_for == Some(key)
-            && self
-                .history_view
-                .built_library
-                .as_ref()
-                .is_some_and(|snapshot| std::sync::Arc::ptr_eq(&snapshot.0, &self.library))
-        {
-            return;
-        }
-        let mut entries = build_entries(&sources, Some(&self.library));
-        let journals = self.canonical_organisation.journal_dir();
-        let journals = if journals.as_os_str().is_empty() && !cfg!(test) {
-            archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir().ok()
-        } else {
-            (!journals.as_os_str().is_empty()).then(|| journals.to_path_buf())
-        };
-        if let Some(journals) = journals {
-            self.history_follow.list_changed(
-                &mut entries,
-                &self.canonical_organisation_history,
-                &journals,
-            );
-            #[cfg(test)]
-            self.history_follow.finish(&mut entries);
-        }
-        let previous = std::mem::replace(&mut self.history_view.entries, entries);
-        self.history_view.built_library = Some(LibrarySnapshot(self.library.clone()));
-        self.history_view.built_for = Some(key);
-        let previous: HashMap<_, _> = previous
-            .iter()
-            .map(|entry| {
-                (
-                    (entry.source, entry.transaction_id.as_str()),
-                    &entry.transaction,
-                )
-            })
-            .collect();
-        let valid: HashSet<&str> = self
-            .history_view
-            .entries
-            .iter()
-            .filter(|entry| matches!(entry.undo, UndoStatus::Available))
-            .filter(|entry| {
-                previous
-                    .get(&(entry.source, entry.transaction_id.as_str()))
-                    .is_some_and(|old| *old == &entry.transaction)
-            })
-            .map(|entry| entry.transaction_id.as_str())
-            .collect();
-        self.history_view
-            .previews
-            .retain(|id, _| valid.contains(id.as_str()));
-        if self
-            .history_view
-            .confirm_undo
-            .as_ref()
-            .is_some_and(|id| !valid.contains(id.as_str()))
-        {
-            self.history_view.confirm_undo = None;
-        }
-    }
 }
 
 fn show_filters(ui: &mut egui::Ui, view: &mut HistoryViewState) {
@@ -3097,7 +3167,7 @@ fn show_filters(ui: &mut egui::Ui, view: &mut HistoryViewState) {
         families.dedup();
         families
     };
-    if present.len() > 1 {
+    if present.len() > 1 && view.kind == Default::default() {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .selectable_label(view.family.is_none(), "Every kind")
@@ -3115,11 +3185,39 @@ fn show_filters(ui: &mut egui::Ui, view: &mut HistoryViewState) {
             }
         });
     }
+    let systems: std::collections::BTreeSet<&String> = view
+        .entries
+        .iter()
+        .flat_map(|entry| &entry.systems)
+        .collect();
+    ui.horizontal_wrapped(|ui| {
+        const DAYS: [(Option<u64>, &str); 4] = [
+            (None, "Any time"),
+            (Some(1), "Last 24 hours"),
+            (Some(7), "Last 7 days"),
+            (Some(30), "Last 30 days"),
+        ];
+        for (days, label) in DAYS {
+            ui.selectable_value(&mut view.days, days, label);
+        }
+        // Kept when its games are gone from the library, so that it can be
+        // taken off again.
+        if systems.len() > 1 || view.system.is_some() {
+            egui::ComboBox::from_id_salt("history-system")
+                .selected_text(view.system.as_deref().unwrap_or("Every system"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut view.system, None, "Every system");
+                    for system in systems {
+                        ui.selectable_value(&mut view.system, Some(system.clone()), system);
+                    }
+                });
+        }
+    });
     ui.horizontal(|ui| {
         ui.label("Search:");
         let search = ui.add(
             egui::TextEdit::singleline(&mut view.search)
-                .hint_text("operation, file or game")
+                .hint_text("operation, game, old or new name")
                 .id_salt("v2_history_search"),
         );
         crate::gui_v2::shortcuts::register_search(&search);
@@ -3157,6 +3255,15 @@ fn show_row(
                 .map(format_time)
                 .unwrap_or_else(|| "Time not recorded".into());
             ui.label(format!("{} · {}", entry.outcome.label(), when));
+            if let Some(line) = super::history_changes::ran_line(entry.ran) {
+                ui.label(line);
+            }
+            if let Some(line) = super::history_changes::done_line(entry.done) {
+                ui.label(line);
+            }
+            if !entry.systems.is_empty() {
+                ui.label(format!("System: {}", entry.systems.join(", ")));
+            }
             if let Some(game) = entry.games.first() {
                 let extra = entry.games.len().saturating_sub(1);
                 ui.label(if extra == 0 {
@@ -3352,6 +3459,10 @@ fn show_row(
                         ));
                     }
                 });
+            }
+
+            if entry.family == Family::VerificationRename {
+                super::history_changes::show(ui, &entry.names, &entry.transaction);
             }
 
             ui.collapsing("Advanced details", |ui| {

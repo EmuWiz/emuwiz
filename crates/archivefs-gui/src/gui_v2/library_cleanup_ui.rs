@@ -256,7 +256,7 @@ impl RunsRead {
 }
 
 /// One clean-up of the lists last read.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum RunAt {
     Folders(usize),
     Older(usize),

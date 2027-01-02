@@ -1599,7 +1599,7 @@ fn a_file_removed_for_good_frees_space_and_the_rest_can_still_come_back() {
 
     let context = egui::Context::default();
     let mut app = fixture(&context);
-    app.repair_history = history;
+    app.repair_history = history.into();
     let id = app
         .activity
         .queue("Removing", Route::Section(Section::Duplicates), true);

@@ -1086,6 +1086,7 @@ impl NativeWorkflows {
         if crate::ratarmount_install::take_installed() {
             self.recheck_readiness_in_place(context);
         }
+        super::frame_watch::checkpoint("loop: workflows, questions");
         self.scummvm_trainer.poll();
         self.poll_texture_jobs(context);
         self.poll_cheat_catalogues(context);
@@ -1096,7 +1097,9 @@ impl NativeWorkflows {
             self.app.close_romm_configuration();
         }
         self.native_romm.poll(context, activity);
+        super::frame_watch::checkpoint("loop: workflows, cheats and RomM");
         app_polling::poll_and_reconcile(&mut self.app, context);
+        super::frame_watch::checkpoint("loop: workflows, answers");
         self.poll_discovery_import_undo(context);
         crate::pcsx2_page::poll_save_vault(context);
         self.poll_native_repairs(context);
@@ -1108,6 +1111,7 @@ impl NativeWorkflows {
             .emulator_inventory_page
             .sync_blue(emulator_running);
 
+        super::frame_watch::checkpoint("loop: workflows, emulators and repairs");
         self.app.launch_standalone.show_disc_progress(context);
         // A launch pressed on a card since the last frame is noted before its
         // answer is taken: a refusal is often there already, and one never
@@ -1133,6 +1137,7 @@ impl NativeWorkflows {
             // a second, whatever page is open.
             context.request_repaint_after(std::time::Duration::from_secs(1));
         }
+        super::frame_watch::checkpoint("loop: workflows, launches");
         self.observe_launch_activity(activity);
         self.observe_readiness_activity_now(activity);
         self.observe_source_activity(activity);

@@ -55,6 +55,21 @@ pub(crate) fn note_page_top(ui: &egui::Ui) {
     ui.data_mut(|data| data.insert_temp(page_top_id(), top));
 }
 
+/// Where the page begins in this picture, as far as it was noted.
+pub(crate) fn page_top(ui: &egui::Ui) -> Option<f32> {
+    let noted: Option<(u64, f32)> = ui.data(|data| data.get_temp(page_top_id()));
+    noted
+        .filter(|(pass, _)| *pass == ui.ctx().cumulative_pass_nr())
+        .map(|(_, top)| top)
+}
+
+/// A part of the page is held: see [`keep_page_long`]. `moved_down`: how much
+/// further down it is in this picture.
+pub(crate) fn hold_length(ui: &egui::Ui, moved_down: f32) {
+    let room = (ui.ctx().cumulative_pass_nr(), moved_down.max(0.0));
+    ui.data_mut(|data| data.insert_temp(room_id(), room));
+}
+
 fn room_id() -> egui::Id {
     egui::Id::new("page-content-room")
 }
@@ -85,9 +100,7 @@ impl InPlace {
         let before = std::mem::replace(&mut self.window_height, height);
         self.resized = before > 0.0 && (before - height).abs() > 0.5;
         let jumps = jumps || self.resized;
-        let noted: Option<(u64, f32)> = ui.data(|data| data.get_temp(page_top_id()));
-        let known = noted.filter(|(pass, _)| *pass == ui.ctx().cumulative_pass_nr());
-        self.page_top = known.map_or(ui.max_rect().top(), |(_, top)| top);
+        self.page_top = page_top(ui).unwrap_or(ui.max_rect().top());
         self.before = self.now.take().filter(|_| !jumps);
         self.keep = std::mem::take(&mut self.aim) == Aim::Pressed
             && !self.resized
@@ -115,8 +128,7 @@ impl InPlace {
     /// Ends a picture, once all parts are drawn; see [`keep_page_long`].
     pub(super) fn end(&self, ui: &egui::Ui) {
         if self.now.is_some() && !self.resized {
-            let room = (ui.ctx().cumulative_pass_nr(), self.moved_down);
-            ui.data_mut(|data| data.insert_temp(room_id(), room));
+            hold_length(ui, self.moved_down);
         }
     }
 

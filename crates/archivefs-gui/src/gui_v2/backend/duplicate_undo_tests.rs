@@ -1118,6 +1118,48 @@ fn history_page_text(app: &mut super::super::App) -> String {
     text
 }
 
+/// Choosing a kind leaves the other kinds out, and everything comes back.
+#[test]
+fn history_shows_one_kind_when_it_is_chosen() {
+    use crate::gui_v2::history_kinds::Kind;
+    use crate::gui_v2::history_view::Family;
+    use crate::gui_v2::history_view::tests::tx;
+    let mut app = super::super::tests::fixture(&egui::Context::default());
+    app.repair_history_read = true;
+    app.canonical_organisation_history = vec![tx(
+        "one",
+        archivefs_core::dat::rename_apply::model::TransactionState::Applied,
+        vec![],
+    )]
+    .into();
+    let everything = history_page_text(&mut app);
+    assert!(everything.contains("It is history, not the current state"));
+    for (kind, has_list) in [
+        (Kind::Titles, false),
+        (Kind::Catalogues, false),
+        (Kind::Pictures, false),
+        (Kind::Files, true),
+        (Kind::Repairs, true),
+    ] {
+        app.history_view.kind = kind;
+        app.history_view.family = kind.family();
+        let text = history_page_text(&mut app);
+        assert!(text.contains("Everything"), "{kind:?}: {text}");
+        assert_eq!(
+            text.contains("It is history, not the current state"),
+            has_list,
+            "{kind:?}: {text}"
+        );
+        assert!(!text.contains("Specialised records"), "{kind:?}: {text}");
+    }
+    assert_eq!(Kind::Files.family(), Some(Family::VerificationRename));
+    // An entry asked for from another page is shown, whatever was chosen.
+    app.history_view.find = Some("one".into());
+    history_page_text(&mut app);
+    assert_eq!(app.history_view.kind, Kind::Everything);
+    assert_eq!(app.history_view.family, None);
+}
+
 fn dispatch_history_undo(
     record: DuplicateRepairRecord,
     disconnected: bool,
@@ -1237,7 +1279,7 @@ fn history_page_shows_pending_undo_only_on_the_matching_receipt() {
     let (requests, rx) = mpsc::channel();
     let (_answers, events) = mpsc::channel();
     app.backend = Backend::with_channels(requests, events);
-    app.repair_history = vec![other.record.clone(), fx.record.clone()];
+    app.repair_history = vec![other.record.clone(), fx.record.clone()].into();
     app.undo_history_entry(&fx.record.transaction.transaction_id);
     let (id, _) = rx.recv().unwrap();
     app.activity.jobs.get_mut(&id).unwrap().summary =

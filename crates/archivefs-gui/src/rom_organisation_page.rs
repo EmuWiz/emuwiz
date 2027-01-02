@@ -1906,40 +1906,93 @@ impl RomOrganisationPageState {
     }
 }
 
+/// The files of games in `whole` that still have their new name.
+fn names_still_new(whole: &archivefs_core::dat::rename_apply::RenameTransaction) -> Vec<String> {
+    use archivefs_core::dat::rename_apply::model::EntryState;
+    whole
+        .entries
+        .iter()
+        .filter(|entry| entry.unknown.contains_key("organisation_catalogue_v1"))
+        .filter(|entry| {
+            matches!(
+                entry.state,
+                EntryState::Applied | EntryState::RollbackFailed
+            )
+        })
+        .filter_map(|entry| entry.destination_path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// `why` counts the games of the one group that stopped; a person asked for
+/// the whole rename back, and wants to know which games are left.
+fn of_the_whole_rename(why: &str, back: usize, all: usize, left: &[String]) -> String {
+    const BACK: &str = " games are back under their old names.";
+    let Some((_, rest)) = why
+        .strip_prefix("Partly undone: ")
+        .and_then(|why| why.split_once(BACK))
+    else {
+        return why.to_string();
+    };
+    let more = left.len().saturating_sub(3);
+    let named = match left {
+        [] => String::new(),
+        left => format!(" Still renamed: {}", left[..left.len() - more].join(", ")),
+    };
+    let named = match more {
+        0 if named.is_empty() => named,
+        0 => named + ".",
+        more => format!("{named} and {more} more."),
+    };
+    format!("Partly undone: {back} of {all}{BACK}{named}{rest}")
+}
+
 impl RomOrganisationPageState {
-    /// Undo of a whole bulk rename, last step first, from the sealed journals
-    /// (or of a rename that was one step, which records no group).
+    /// Undo of everything one Apply renamed, last step first, from the sealed
+    /// journals (or of a rename that was one step, which records no group).
     fn rollback_bulk_rename(
         &mut self,
         transaction: archivefs_core::dat::rename_apply::RenameTransaction,
     ) {
         use archivefs_core::dat::rename_apply::journal::list_journals;
         use archivefs_core::dat::rom_organisation::game_rename::{
-            games_back, never_changed, rename_group_of, undo_rename_group_with_held,
+            games_back, in_order_of_rename, never_changed, rename_operation_of,
+            undo_rename_groups_with_held,
         };
         use archivefs_core::dat::rom_organisation::playlist_follow as follow;
+        use archivefs_core::dat::rom_organisation::swap_groups::netted_for_display;
         let journal = self.applied_journal.clone();
-        let group = rename_group_of(&transaction).map(|group| group.id);
+        let operation = rename_operation_of(&transaction);
         let steps = || {
             let mut steps = list_journals(&journal).0;
-            steps.retain(|other| match &group {
-                Some(id) => rename_group_of(other).is_some_and(|g| g.id == *id),
+            steps.retain(|other| match &operation {
+                Some(id) => rename_operation_of(other).as_ref() == Some(id),
                 None => other.transaction_id == transaction.transaction_id,
             });
             steps
         };
         let before = steps();
-        let (result, held) = undo_rename_group_with_held(
+        let (report, held) = undo_rename_groups_with_held(
             &journal,
-            &transaction.transaction_id,
+            std::slice::from_ref(&transaction.transaction_id),
             &std::sync::atomic::AtomicBool::new(false),
         );
+        let result = if report.failed {
+            Err(report.words)
+        } else {
+            Ok(report.words)
+        };
         let after = steps();
-        // Games across every step: how many are back, of how many.
-        let (back_games, all_games) = after
-            .iter()
-            .map(games_back)
-            .fold((0, 0), |(b, t), (back, total)| (b + back, t + total));
+        // Games across every step: how many are back, of how many, and the
+        // names of those that are not.
+        let (back_games, all_games, left_names) =
+            after.first().map_or((0, 0, Vec::new()), |first| {
+                let mut whole = first.clone();
+                whole.entries = after.iter().flat_map(|s| s.entries.clone()).collect();
+                let whole = netted_for_display(&whole);
+                let (back, all) = games_back(&whole);
+                (back, all, names_still_new(&whole))
+            });
         // RetroArch playlists, artwork and stored pictures follow what this
         // Undo put back. Never part of the Undo: a failure is only reported.
         let home = (!cfg!(test)).then(follow::home_folder).flatten();
@@ -1959,18 +2012,20 @@ impl RomOrganisationPageState {
                 self.persist_approved_set();
             }
             Err(why) => {
+                let why = of_the_whole_rename(&why, back_games, all_games, &left_names);
                 // Keep Undo on a step that is still renamed, so it can retry:
                 // the same step History's row opens.
                 use archivefs_core::dat::rename_apply::model::TransactionState;
-                self.applied = after
-                    .into_iter()
+                let mut left: Vec<_> = after
+                    .iter()
                     .filter(|step| !never_changed(step) && !step.is_fully_rolled_back())
-                    .max_by_key(|step| {
-                        (
-                            step.state == TransactionState::Applied,
-                            rename_group_of(step).map(|g| g.step),
-                        )
-                    })
+                    .collect();
+                in_order_of_rename(&mut left);
+                // Of equals the last one is taken.
+                self.applied = left
+                    .into_iter()
+                    .max_by_key(|step| step.state == TransactionState::Applied)
+                    .cloned()
                     .or(Some(transaction));
                 // The games held back, each with why, for History's row
                 // (opened on the same step as Undo here).
@@ -4532,6 +4587,9 @@ pub(crate) fn undo_confirmation_heading(
     transaction: &archivefs_core::dat::rename_apply::RenameTransaction,
 ) -> String {
     use archivefs_core::dat::rename_apply::ObjectKind;
+    // A game that went by a temporary name is one file put back, not two.
+    let transaction =
+        &*archivefs_core::dat::rom_organisation::swap_groups::netted_for_display(transaction);
     let affected = undo_affected_entries(transaction);
     let removed = affected.iter().filter(|e| undo_removes(e)).count();
     let links_back = affected
@@ -4555,12 +4613,12 @@ pub(crate) fn undo_confirmation_heading(
             "It puts {files_back} file(s) back under their earlier names."
         ));
     }
-    if let Some(group) =
-        archivefs_core::dat::rom_organisation::game_rename::rename_group_of(transaction)
+    use archivefs_core::dat::rom_organisation::game_rename as rename;
+    if rename::rename_group_of(transaction).is_some()
+        && let Some((games, steps)) = rename::games_and_steps_said(transaction)
     {
         parts.push(format!(
-            "This is a bulk rename of {} games applied in {} steps; Undo puts every step back.",
-            group.games, group.of
+            "This is a bulk rename of {games} games applied in {steps} steps; Undo puts every step back."
         ));
     }
     format!(
@@ -4575,6 +4633,8 @@ pub(crate) fn undo_confirmation_lines(
     transaction: &archivefs_core::dat::rename_apply::RenameTransaction,
     limit: usize,
 ) -> Vec<String> {
+    let transaction =
+        &*archivefs_core::dat::rom_organisation::swap_groups::netted_for_display(transaction);
     let affected = undo_affected_entries(transaction);
     let mut lines: Vec<String> = affected
         .iter()

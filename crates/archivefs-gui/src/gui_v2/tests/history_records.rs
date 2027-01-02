@@ -219,8 +219,8 @@ fn legacy_records_keep_their_facts_are_searchable_and_never_offer_undo() {
     else {
         panic!("history payload");
     };
-    app.canonical_organisation_history = organisations;
-    app.journal_evidence = evidence;
+    app.canonical_organisation_history = organisations.into();
+    app.journal_evidence = evidence.into();
     app.refresh_history_model();
     let entries = app.history_view.entries.clone();
     assert_eq!(entries.len(), 2 + 141);
@@ -325,8 +325,8 @@ fn a_record_whose_drive_did_not_answer_never_offers_undo_and_is_asked_about_agai
         transaction: Some(transaction),
         status,
     });
-    app.canonical_organisation_history = organisations;
-    app.journal_evidence = evidence;
+    app.canonical_organisation_history = organisations.into();
+    app.journal_evidence = evidence.into();
     app.repair_history_read = true;
     app.refresh_history_model();
     let shown: Vec<_> = (app.history_view.entries.iter())
