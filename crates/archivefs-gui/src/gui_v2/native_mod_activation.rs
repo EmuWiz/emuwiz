@@ -23,11 +23,11 @@ impl NativeWorkflows {
         selected: Option<&crate::gui_v2::library::Game>,
         activity: &mut Activity,
     ) -> Option<Route> {
-        ui.heading("Enable / disable supported runtime patches");
-        ui.label("This control uses RPCS3's native patch configuration. It does not enable ordinary file replacement packages, texture packs or a generic mod stack. Those retain their existing installation and Undo workflows in Available packages.");
-        ui.label("No load-order editing is available: arranging records or plans does not prove emulator precedence. A configured patch is not proof of an in-game effect.");
+        ui.heading("RPCS3 patches");
+        ui.label("Turn RPCS3's own patches for this game on or off. Patch files and mods of your own are added under This game.");
+        ui.label("A patch that is on may still do nothing in the game: start the game to see.");
         let Some(game) = selected else {
-            ui.label("Choose a game before inspecting installed runtime patches.");
+            ui.label("Choose a game to see its patches.");
             return ui
                 .button("Choose a game")
                 .clicked()
@@ -38,14 +38,14 @@ impl NativeWorkflows {
                 && report.platform != IdentityPlatform::PlayStation3
                 && report.platform != IdentityPlatform::Other
         }) {
-            ui.label("Enable / disable is unsupported for this platform's mod formats. Use the existing package installation and guarded Undo workflows; no emulator activation contract is assumed.");
+            ui.label("This page is only for PlayStation 3 games. Patches for this game are added and undone under This game.");
             return None;
         }
         if !supported_identity(
             game.archive.identity_report.as_ref(),
             &game.archive.absolute_path,
         ) {
-            ui.label("Activation is unavailable for this game: this slice requires a structural PS3 title ID for the selected game. Filenames, catalogue labels and installation records cannot authorize activation.");
+            ui.label("EmuWiz has not found this game's PlayStation 3 ID (like BLES01234) inside its files yet. RPCS3's patches are made for one ID, so none can be shown.");
             return ui
                 .button("Review identity")
                 .clicked()
@@ -57,11 +57,11 @@ impl NativeWorkflows {
         match self.app.cheat_workflow.as_ref() {
             Some(workflow) if workflow.archive_path == game.archive.absolute_path => {}
             Some(workflow) => {
-                ui.label(format!("Previous game's workflow is still retained: {}. Return to that game to review its completion and History before switching. No activation or Undo controls are available for this selection.", workflow.display_name));
+                ui.label(format!("You are still working on another game: {}. Go back to it and finish there first, then return to this one.", workflow.display_name));
                 return None;
             }
             None => {
-                ui.label("This selection could not be bound to a game workflow. Refresh the library and try again; no activation controls are available.");
+                ui.label("This game could not be opened here. Refresh the library and try again.");
                 return None;
             }
         }
@@ -71,7 +71,7 @@ impl NativeWorkflows {
             .as_ref()
             .is_some_and(crate::cheats_mods::rpcs3::is_rpcs3_route)
         {
-            ui.label("The selected Launch route does not provide supported RPCS3 activation. Resolve Launch Readiness first; this control will not change your emulator selection.");
+            ui.label("This game is not set to start with an RPCS3 whose patches EmuWiz can switch. Check how it starts first. Your choice of emulator is not changed here.");
             return ui
                 .button("Review Launch Readiness")
                 .clicked()
@@ -232,7 +232,7 @@ mod tests {
         let (mut workflows, mut game) = bridge_fixture(&context);
         game.archive.identity_report.as_mut().unwrap().platform = IdentityPlatform::PlayStation2;
         let text = render(&context, &mut workflows, &game);
-        assert!(text.contains("Enable / disable is unsupported for this platform"));
+        assert!(text.contains("This page is only for PlayStation 3 games"));
         assert!(!text.contains("Review identity"));
         assert!(!text.contains("RPCS3 local patches"));
         assert!(
@@ -266,7 +266,7 @@ mod tests {
             game.archive.absolute_path.clone();
         let text = render(&context, &mut workflows, &game);
         assert!(
-            text.contains("Previous game's workflow is still retained"),
+            text.contains("You are still working on another game"),
             "{text}"
         );
         assert!(!text.contains("RPCS3 local patches"));

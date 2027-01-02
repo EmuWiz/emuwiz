@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 use archivefs_core::apollo::pcsx2::{Pcsx2Stores, patches};
-use archivefs_core::enhancements::{EnhancementList, EnhancementState};
+use archivefs_core::enhancements::{Confidence, EnhancementList, EnhancementState};
 use eframe::egui;
 
 use super::ps2_style;
@@ -251,6 +251,13 @@ fn body(ui: &mut egui::Ui, state: &mut EnhancementsState, view: &View, game_id: 
     ui.label(egui::RichText::new(
         "Patches PCSX2 already has for this exact version of the game, found on your computer. Switching one on saves one line in PCSX2's settings for this game.",
     ).weak());
+    match &list.confidence {
+        Confidence::Exact => super::game_changes::Fit::ThisVersion.chip(ui),
+        Confidence::Suggestion(why) => {
+            super::game_changes::Fit::Experimental.chip(ui);
+            ui.label(why);
+        }
+    }
     for item in &list.items {
         ui.add_space(2.0);
         ui.horizontal_wrapped(|ui| {

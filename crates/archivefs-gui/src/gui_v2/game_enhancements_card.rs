@@ -463,6 +463,28 @@ struct Scope {
     stem: String,
 }
 
+/// The pages that draw this card for a game: its own and its Mods page.
+fn shows(route: &super::routes::Route, id: i64) -> bool {
+    use super::routes::{Route, Section};
+    match route {
+        Route::Game(game)
+        | Route::Task {
+            section: Section::Mods,
+            game,
+        } => *game == id,
+        _ => false,
+    }
+}
+
+/// What the card had for the game it was last drawn for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Offer {
+    NotForSystem,
+    Looking,
+    NoneInstalled,
+    Shown,
+}
+
 type ActionReply = (Result<String, String>, Vec<Install>);
 
 #[derive(Default)]
@@ -493,12 +515,18 @@ impl State {
     }
 
     pub(super) fn retain_route(&mut self, route: &super::routes::Route) {
-        if self
-            .scope
-            .as_ref()
-            .is_some_and(|s| !matches!(route, super::routes::Route::Game(id) if *id == s.id))
-        {
+        if self.scope.as_ref().is_some_and(|s| !shows(route, s.id)) {
             *self = Self::default();
+        }
+    }
+
+    /// For a page that says why the card is not there.
+    pub(super) fn offer(&self) -> Offer {
+        match (&self.scope, &self.installs) {
+            (None, _) => Offer::NotForSystem,
+            (Some(_), None) => Offer::Looking,
+            (Some(_), Some(found)) if found.is_empty() => Offer::NoneInstalled,
+            (Some(_), Some(_)) => Offer::Shown,
         }
     }
 
@@ -612,7 +640,7 @@ impl State {
                     continue;
                 }
                 ui.label(format!("Now: {}", install.state_line()));
-                ui.small("Not tested with this game");
+                super::game_changes::Fit::Experimental.chip(ui);
                 ui.horizontal_wrapped(|ui| {
                     for preset in &install.presets {
                         let plan = presets::plan(&install.key, *preset, &install.current);
