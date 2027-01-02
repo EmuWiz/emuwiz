@@ -430,11 +430,13 @@ fn gather(
     let named =
         named_entries(&db, &archives, &historical, &rows_by_game).map_err(|e| e.to_string())?;
     crate::phase_log::mark("count: names of the games");
-    // A decision stands for the file and the names it was made on. A library
-    // without the table (an older one, read as it is) has no decisions.
+    // A decision stands for the file and the names it was made on. Nothing
+    // ever saved is no decisions; decisions that cannot be read now are not:
+    // the count fails like for any other read, and no game is asked about
+    // again because of it.
     let name_decided: HashSet<i64> = db
         .all_name_candidates()
-        .unwrap_or_default()
+        .map_err(|e| e.to_string())?
         .into_iter()
         // (Whether a row is about the very file the library has now is the
         // reader's to say: it follows a rename and drops another game's.)

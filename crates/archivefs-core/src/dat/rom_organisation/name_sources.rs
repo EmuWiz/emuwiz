@@ -1281,9 +1281,9 @@ impl Drop for SavedChecksReadAhead {
 /// one game at a time, so no other game's file is looked at. An answer that
 /// cannot be read is not used: the game is asked about as before.
 fn chosen_name(database: &crate::Database, id: i64, path: &Path) -> Option<String> {
+    // Returned only while the file there is the one the names were noted for.
     let saved = database.name_candidates(id).ok().flatten()?;
-    let now = crate::dat::name_candidates::file_key(path)?;
-    if saved.path != path || !crate::database::same_file(&now, &saved.file) {
+    if saved.path != path {
         return None;
     }
     let name = saved.chosen()?.entry_name.as_str();

@@ -88,6 +88,8 @@ pub(super) struct Shown {
     pub region: String,
     pub revision: String,
     pub source: String,
+    /// Which file of an archive this name is for, where the check noted it.
+    pub member: Option<String>,
 }
 
 /// The saved names of a game as shown.
@@ -101,6 +103,7 @@ pub(super) fn shown_saved(game: &SavedNameCandidates) -> Vec<Shown> {
                 region: region.unwrap_or_else(|| NOT_STATED.to_owned()),
                 revision: revision.unwrap_or_else(|| NOT_STATED.to_owned()),
                 source: candidate.catalogue.clone(),
+                member: candidate.member.clone(),
             }
         })
         .collect()
@@ -122,6 +125,7 @@ pub(super) fn shown_row(row: &RuleRow) -> Vec<Shown> {
                     .strip_prefix("catalogue ")
                     .unwrap_or(&candidate.label)
                     .to_owned(),
+                member: None,
             }
         })
         .collect()
@@ -176,6 +180,8 @@ pub(super) fn region_and_revision(candidate: &CandidateName) -> (String, String)
         sha1: None,
         md5: None,
         crc: None,
+        member: None,
+        member: None,
     };
     let (region, revision) = shared.region_and_revision();
     (
@@ -211,6 +217,9 @@ pub(super) fn show(ui: &mut egui::Ui, names: &[Shown]) -> Option<Answer> {
                     fact(ui, "Region", &shown.region);
                     fact(ui, "Revision", &shown.revision);
                     fact(ui, "Source", &shown.source);
+                    if let Some(member) = &shown.member {
+                        fact(ui, "File in the archive", member);
+                    }
                     if ui.button(USE).clicked() {
                         answer = Some(Answer::Use(at));
                     }
@@ -279,6 +288,7 @@ mod tests {
             sha1: None,
             md5: None,
             crc: None,
+            member: None,
         };
         let candidates = vec![
             candidate("1", "Made Up Game (World)"),
