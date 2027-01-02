@@ -182,7 +182,8 @@ const NO_USABLE_RESULT: &str = "Audit has no usable exact result";
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Guidance {
     /// What was checked, when and with what, for a game whose last check
-    /// saved no result.
+    /// saved no result. For a verified game: when the file was last read, and
+    /// whether the result was saved without reading it ([`last_read`]).
     pub checked: Option<String>,
     pub reason: &'static str,
     pub explanation: String,
@@ -443,8 +444,16 @@ fn load(
                 format_exclusion,
             );
             let found = unless_answered(found, answered.as_ref());
-            if found.reason == "Verified" && only_short_codes(game, database) {
-                return without_a_name(&game.platform, &catalogues);
+            if found.reason == "Verified" {
+                let found = if only_short_codes(game, database) {
+                    without_a_name(&game.platform, &catalogues)
+                } else {
+                    found
+                };
+                return Guidance {
+                    checked: last_read(game, database),
+                    ..found
+                };
             }
             if Outcome::of(found.reason) == Outcome::NotCheckedYet {
                 checked_already(game, database, &catalogues).unwrap_or(found)
@@ -462,6 +471,32 @@ fn load(
             None,
         ),
     }
+}
+
+/// When the file of a verified game was last read, in a person's words. A
+/// result saved from an earlier checksum says so: it knows the game, but only
+/// reading the file checks what is in it now.
+pub(super) fn last_read(game: &Game, database: &Database) -> Option<String> {
+    use archivefs_core::dat::library_identity_summary::DatVerificationState as State;
+    let saved = database
+        .library_dat_identities_for_item(game.archive.id)
+        .ok()?;
+    let verified: Vec<_> = saved
+        .iter()
+        .filter(|row| matches!(row.verification_state, State::VerifiedSingleMatch { .. }))
+        .collect();
+    let read = verified.iter().map(|row| row.audited_at.as_str()).max()?;
+    let day = read.get(..10)?;
+    let reused = verified
+        .iter()
+        .any(|row| row.saved_without_read_at.is_some());
+    Some(if reused {
+        format!(
+            "EmuWiz last read this file on {day}. It was not read again for the newest result, because its size and dates show no change since. To read it again, use Re-check this game."
+        )
+    } else {
+        format!("EmuWiz read this file on {day}.")
+    })
 }
 
 /// Whether every catalogue that verified the game names games by short codes
@@ -841,7 +876,7 @@ impl super::App {
             .cloned();
         // The card already says what the last check found. A count that still
         // says "not checked" is older than an answer that holds.
-        let said = guidance.checked.is_some();
+        let said = guidance.checked.is_some() && !dat_verified_now(game, Some(&guidance));
         let answered_since = guidance.action == Action::AddCatalogue
             && check
                 .as_ref()
