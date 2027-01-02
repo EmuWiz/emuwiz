@@ -902,6 +902,25 @@ impl Database {
             .map_err(|error| db_error("failed to end older results", error))
     }
 
+    /// Ends what these games still had from older revisions of `lists`, which
+    /// all gave a final answer that leaves no result (it is noted).
+    pub(crate) fn end_older_results_settled_by(
+        &mut self,
+        lists: &[(String, String)],
+        games: &[i64],
+    ) -> Result<()> {
+        let now = now_utc_string();
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|error| db_error("failed to start ending older results", error))?;
+        for game in games {
+            end_older_results(&tx, *game, lists, true, &now)?;
+        }
+        tx.commit()
+            .map_err(|error| db_error("failed to end older results", error))
+    }
+
     /// The games and catalogues whose saved result is one of
     /// [`UNLISTED_STATES`].
     pub fn saved_dat_unlisted_sources(&self) -> Result<std::collections::HashSet<(i64, String)>> {

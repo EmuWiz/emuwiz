@@ -1258,6 +1258,54 @@ fn a_list_switched_off_or_removed_leaves_no_match_that_stands() {
     }
 }
 
+/// EmuWiz was closed before the results of a switched-off list were looked at:
+/// the next start still knows that none of them stands.
+#[test]
+fn a_switched_off_list_is_remembered_over_a_restart() {
+    for noted in [true, false] {
+        let (fixture, _games, database_path) = audited();
+        let newer = fixture.write(
+            "newer/redump.dat",
+            &dat().replace(DISCS[0].3[1], &"7".repeat(40)),
+        );
+        // Saved without a library: nothing has looked at the results yet.
+        let mut page = fixture.page_with_library(vec![fixture.root.join("games")]);
+        page.database_path = None;
+        let entry = page.draft.get_mut("redump").unwrap();
+        entry.enabled = false;
+        entry.path = newer;
+        page.apply(DatSourcesPageAction::Save);
+        assert!(page.action_error.is_none(), "{:?}", page.action_error);
+        drop(page);
+        let note = if noted {
+            r#"{"still_to_carry":["redump"],"taken_back":["redump"]}"#
+        } else {
+            r#"{"still_to_carry":["redump"]}"#
+        };
+        std::fs::write(
+            fixture.config_path.with_file_name("suggested_systems.json"),
+            note,
+        )
+        .unwrap();
+        let mut page = fixture
+            .page_with_library(vec![fixture.root.join("games")])
+            .with_database_path(Some(database_path.clone()));
+        assert!(page.results_are_moving());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while page.results_are_moving() {
+            assert!(std::time::Instant::now() < until, "it ends");
+            page.poll();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let database = archivefs_core::Database::open_read_only(&database_path).unwrap();
+        let evidence = database
+            .current_library_dat_evidence(&catalogues(&fixture))
+            .unwrap();
+        // Without that note they would be taken for a list an import let go.
+        assert_eq!(evidence.exact.is_empty(), noted);
+    }
+}
+
 /// Both discs are verified; then `from` is `to` in the catalogue, and the
 /// safe matches are applied. `older`: the discs that wait for a check.
 fn applied_after_a_changed_catalogue(
