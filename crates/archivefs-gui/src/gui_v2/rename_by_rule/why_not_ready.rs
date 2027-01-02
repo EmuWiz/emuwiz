@@ -24,8 +24,10 @@ use crate::ui::page_kit;
 pub(super) enum Cause {
     /// Not checked against a catalogue yet.
     NotChecked,
-    /// Checked before; its lists or its file changed since.
+    /// Checked before; its lists changed since.
     CheckedBefore,
+    /// Checked before; the file itself changed since.
+    FileChanged,
     /// No usable catalogue for the system is installed.
     NoCatalogue,
     /// An installed catalogue would name it, but it is not used for the system.
@@ -98,6 +100,11 @@ pub(super) fn lines(state: &RuleState) -> Vec<Line> {
         let Some(cause) = catalogue_route::state_of(state, row).and_then(cause_of) else {
             continue;
         };
+        // The pill of a changed file is its own, and so is its line.
+        let cause = match super::not_ready(state, row) {
+            Some(super::NotReady::VerificationRequired) => Cause::FileChanged,
+            _ => cause,
+        };
         let platform = state.platform_of(&row.source).to_owned();
         let line = grouped
             .entry((platform.clone(), cause))
@@ -138,6 +145,9 @@ pub(super) fn sentence(line: &Line) -> String {
     match line.cause {
         Cause::NotChecked => format!("{system}: {n} awaiting first check."),
         Cause::CheckedBefore => format!("{system}: {n} checked before, to be checked again."),
+        Cause::FileChanged => {
+            format!("{system}: {n} changed since the last check, to be checked again.")
+        }
         Cause::NoCatalogue => {
             format!("{system}: no catalogue for it is in use yet, so {n} cannot be checked.")
         }
@@ -228,7 +238,7 @@ fn button(ui: &mut egui::Ui, state: &RuleState, line: &Line, busy: bool) -> Opti
         format!("Check these {} games", line.games)
     };
     match line.cause {
-        Cause::NotChecked | Cause::CheckedBefore => ui
+        Cause::NotChecked | Cause::CheckedBefore | Cause::FileChanged => ui
             .add_enabled(!busy, egui::Button::new(check_label))
             .clicked()
             .then(|| WhyAction::Check(line.paths.clone())),
@@ -642,7 +652,14 @@ mod tests {
             .iter()
             .map(|line| (line.cause, line.games))
             .collect();
-        assert_eq!(lines, [(Cause::NotChecked, 1), (Cause::CheckedBefore, 3)]);
+        assert_eq!(
+            lines,
+            [
+                (Cause::NotChecked, 1),
+                (Cause::CheckedBefore, 2),
+                (Cause::FileChanged, 1),
+            ]
+        );
         // One check takes them all.
         let asked =
             check_games::unchecked_paths_whenever(&state.rows, &state.excluded, &state.check_games);

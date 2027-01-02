@@ -749,13 +749,16 @@ pub fn waits_for_a_check(reason: &str) -> bool {
 /// What the game's saved checks say when none of them names it: the current
 /// "not in any catalogue", or the last answer from before its lists or its
 /// file changed. `None` for a game never checked. `note` is its last check
-/// that saved no result, when that was an answer about this very file.
+/// that saved no result, when that was an answer about this very file;
+/// `several_lists` says whether its system's checks ask more than one list
+/// (asked only where that decides, as telling it can take a while).
 fn saved_answer(
     database: &crate::Database,
     archive_id: i64,
     game: &RuleGame,
     catalogues: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
     note: Option<crate::dat::reaudit::CheckedWithoutResult>,
+    several_lists: impl FnOnce() -> bool,
 ) -> Option<String> {
     use crate::database::SavedDatEvidenceStatus as S;
     let day = |at: &str| at.chars().take(10).collect::<String>();
@@ -773,7 +776,19 @@ fn saved_answer(
             .map(|row| day(&row.audited_at))
             .max()
     {
-        return Some(checked_not_listed(&date));
+        // One list's answer, and its system has several now: the others were
+        // never asked, so it is checked again. A game on network storage is
+        // not read by itself, so its answer stays.
+        let others_wait = !matches!(database.catalogue_set_no_match_for(archive_id), Ok(Some(_)))
+            && !crate::identity_source::hashing::is_remote(&game.path)
+            && several_lists();
+        return Some(if others_wait {
+            format!(
+                "{CHECKED_BEFORE}{LISTS_CHANGED}the list there was did not have it (checked {date})."
+            )
+        } else {
+            checked_not_listed(&date)
+        });
     }
     // A current match that gives no name stays what it was: not this.
     if rows.iter().any(|row| row.status == S::Current) {
@@ -829,6 +844,7 @@ fn saved_answer(
             let why = match row.status {
                 S::FileChanged => FILE_CHANGED,
                 S::CatalogueChanged => LISTS_CHANGED,
+                S::CatalogueUnavailable if row.about_its_system => LISTS_CHANGED,
                 S::MissingProof | S::ContentUnconfirmed => NOT_CONFIRMED,
                 _ => return None,
             };
@@ -1615,6 +1631,7 @@ fn preview_by_rule_streaming_inner(
         }),
     );
     let choice_now = |system: &str, path: &Path| choices.get(system, path);
+    let mut several_lists: HashMap<ChoiceKey, bool> = HashMap::new();
     let read_ahead = match wanted {
         None => SavedChecksReadAhead::start(database, games),
         Some(_) => None,
@@ -1732,7 +1749,19 @@ fn preview_by_rule_streaming_inner(
                         let before = (checked.as_ref())
                             .and_then(|checked| checked.get(id, &game.path))
                             .filter(|note| note.settled);
-                        Err(saved_answer(database, id, game, catalogues, before).unwrap_or(why))
+                        // Worked out once for a system, not once per game.
+                        let several = || {
+                            *several_lists
+                                .entry(SystemChoices::key(&game.platform, &game.path))
+                                .or_insert_with(|| {
+                                    choice_now(&game.platform, &game.path)
+                                        .is_some_and(|(key, _)| key.starts_with("catalogue-set:"))
+                                })
+                        };
+                        Err(
+                            saved_answer(database, id, game, catalogues, before, several)
+                                .unwrap_or(why),
+                        )
                     }
                 }
             }

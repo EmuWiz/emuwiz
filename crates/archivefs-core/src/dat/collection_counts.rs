@@ -981,12 +981,13 @@ fn placed(facts: &Facts<'_>) -> Placed {
     } else if plan.checked_before_catalogues_changed.contains(&id)
         || (ready.contains(&id)
             && rows.iter().any(|row| {
-                row.status == S::CatalogueUnavailable
-                    && row.saved_verdict == "verified_single_match"
+                row.about_its_system
+                    && (row.status == S::CatalogueUnavailable
+                        || (row.status == S::Current && row.saved_verdict == "no_match"))
             }))
     {
         // Checked, and only the catalogues changed since (the list that
-        // verified it was replaced, or a list arrived): it is checked again,
+        // answered was replaced, or another one arrived): it is checked again,
         // but it is never "not checked yet".
         Placed::NeedsCheckingAgain {
             later: *later || plan.retry_later.contains(&id),

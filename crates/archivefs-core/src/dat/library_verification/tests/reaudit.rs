@@ -2772,6 +2772,88 @@ mod first_matching {
             assert_eq!(gone[2], NO_VERIFIED_NAME);
         }
 
+        /// Only one list was asked and did not have the game; then another one
+        /// arrives, or the first goes: checked before, in the count and in
+        /// the rename list alike. An answer from another system's list says
+        /// nothing, so that game still awaits its first check.
+        #[test]
+        fn one_lists_no_before_another_list_arrives_is_checked_before_but_not_from_another_system()
+        {
+            use crate::dat::collection_counts::collection_counts_since_change;
+            use crate::dat::rom_organisation::name_sources::{self as names, NO_VERIFIED_NAME};
+            let f = Fixture::new();
+            let first: List<'_> = (
+                PS3_LIST,
+                Some("PS3"),
+                &[("Own Title (Europe)", "pkg", b"a PS3 package")],
+            );
+            let second: List<'_> = (
+                PSP_LIST,
+                Some("PSP"),
+                &[("Fighter, The (Europe)", "pkg", b"a PSP package")],
+            );
+            f.add(3, "unlisted.pkg", Some(b"in no list"), Some("PS3"));
+            f.add(6, "moved.pkg", Some(b"of another system"), Some("PS3"));
+            check(&f, &registry(&f, &[first]));
+            let states: Vec<_> = results(&f).into_iter().map(|row| (row.0, row.2)).collect();
+            assert_eq!(
+                states,
+                [(3, "no_match".to_string()), (6, "no_match".to_string())]
+            );
+            let mut db = Database::open_or_create(&f.db).unwrap();
+            db.set_manual_platform(6, "PSP").unwrap();
+
+            let lists = registry(&f, &[first, second]);
+            let inputs = inputs_for(&lists, &f);
+            let (counts, _) = collection_counts_since_change(
+                &f.db,
+                inputs,
+                &AtomicBool::new(false),
+                &f.dir.path().join("note"),
+                &f.dir.path().join("outdated"),
+            )
+            .unwrap();
+            assert_eq!(
+                (counts.all.needs_checking_again, counts.all.ready_to_check),
+                (1, 1)
+            );
+            let mut configured = crate::dat::configured_catalogues::configured_catalogues(inputs);
+            for with_the_first in [true, false] {
+                if !with_the_first {
+                    configured.remove("list-0");
+                }
+                let reason = |name: &str, platform: &str| {
+                    let game = names::RuleGame {
+                        path: f.root.join(name),
+                        title: "title".into(),
+                        platform: platform.into(),
+                    };
+                    names::preview_by_rule(
+                        &db,
+                        &[game],
+                        &names::NameSource::Catalogue,
+                        &Default::default(),
+                        &configured,
+                        1,
+                        &Default::default(),
+                        false,
+                    )
+                    .remove(0)
+                    .preview
+                    .unwrap_err()
+                };
+                let before = reason("unlisted.pkg", "PS3");
+                // Which lists the system uses is the installation's, not the
+                // fixture's: with the first list there, its own answer stands.
+                if with_the_first {
+                    assert!(before.contains("(checked "), "{before}");
+                } else {
+                    assert!(names::is_checked_before(&before), "{before}");
+                }
+                assert_eq!(reason("moved.pkg", "PSP"), NO_VERIFIED_NAME);
+            }
+        }
+
         #[test]
         fn a_package_takes_its_title_from_another_playstations_list_and_keeps_its_system() {
             let f = Fixture::new();
