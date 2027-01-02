@@ -5143,15 +5143,14 @@ impl App {
         {
             ui.label("Saved artwork · stale record. RomM's game association needs a refresh. Any displayed picture is saved provider evidence.");
         }
-        let resolved_winner =
-            index
-                .filter(|index| !index.own_cover_held_back(game))
-                .and_then(|index| index.resolved.get(&game))
-                .and_then(|resolved| {
-                    resolved
-                        .artwork
-                        .get(&archivefs_core::metadata_aggregation::AssetKind::CoverFront)
-                });
+        let resolved_winner = index
+            .filter(|index| !index.own_cover_held_back(game))
+            .and_then(|index| index.resolved.get(&game))
+            .and_then(|resolved| {
+                resolved
+                    .artwork
+                    .get(&archivefs_core::metadata_aggregation::AssetKind::CoverFront)
+            });
         if let Some(candidate) = resolved_winner {
             ui.label(format!("Using: {}", candidate.provenance.provider.label()));
             ui.monospace(format!("Source file: {}", candidate.path.display()));
@@ -5168,7 +5167,9 @@ impl App {
                 Source::Remote { .. } => "Using RomM artwork".to_string(),
             });
         }
-        if screenscraper.is_some() && index.is_none_or(|index| index.source(game, Kind::Cover).is_none()) {
+        if screenscraper.is_some()
+            && index.is_none_or(|index| index.source(game, Kind::Cover).is_none())
+        {
             ui.label("ScreenScraper metadata is saved for this game.");
         }
         if index.is_some_and(|index| {
