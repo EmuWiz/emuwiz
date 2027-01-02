@@ -2917,7 +2917,8 @@ pub(super) fn show_sources_discovery_tab(
         })
         .unwrap_or(0);
     let esde_state = match es_de_media.state() {
-        crate::es_de_media_state::EsDeProviderState::NotStarted => "Not configured",
+        crate::es_de_media_state::EsDeProviderState::NotStarted
+        | crate::es_de_media_state::EsDeProviderState::NotConfigured => "Not configured",
         crate::es_de_media_state::EsDeProviderState::Loading => "Loading",
         crate::es_de_media_state::EsDeProviderState::Ready(_) => "Ready",
         crate::es_de_media_state::EsDeProviderState::Error(_) => "Last refresh failed",

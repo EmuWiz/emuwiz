@@ -5487,7 +5487,8 @@ impl NativeWorkflows {
             ui.strong("ES-DE");
             ui.label("Local provider · no credentials required · discovered only when this page is opened.");
             match self.app.artwork_media.es_de_media.state() {
-                crate::es_de_media_state::EsDeProviderState::NotStarted => {
+                crate::es_de_media_state::EsDeProviderState::NotStarted
+                | crate::es_de_media_state::EsDeProviderState::NotConfigured => {
                     ui.label("Not configured");
                 }
                 crate::es_de_media_state::EsDeProviderState::Loading => {
@@ -5782,20 +5783,16 @@ impl NativeWorkflows {
                     ],
                 )
             }
-            crate::es_de_media_state::EsDeProviderState::Error(error) => {
-                let status = if error.starts_with("ES-DE root is not configured") {
-                    SourceStatus::NeedsSetup
-                } else {
-                    SourceStatus::Unavailable
-                };
-                let reason = if status == SourceStatus::NeedsSetup {
-                    "The local ES-DE folder was not found. Check the path in your ES-DE setup."
-                        .into()
-                } else {
-                    "ES-DE data could not be read. Review the reason under Advanced details.".into()
-                };
-                (status, reason, vec![format!("error={error}")])
-            }
+            crate::es_de_media_state::EsDeProviderState::Error(error) => (
+                SourceStatus::Unavailable,
+                "ES-DE data could not be read. Review the reason under Advanced details.".into(),
+                vec![format!("error={error}")],
+            ),
+            crate::es_de_media_state::EsDeProviderState::NotConfigured => (
+                SourceStatus::NeedsSetup,
+                "No ES-DE folder was found. You only need one if you use ES-DE.".into(),
+                vec!["Expected local folder: ~/ES-DE".into()],
+            ),
         };
         cards.push(ProviderCard {
             id: "es-de",
@@ -6151,22 +6148,25 @@ impl NativeWorkflows {
             activity.start(job);
             self.provider_job = Some(job);
         } else if !loading && let Some(job) = self.provider_job.take() {
+            let media = &self.app.artwork_media;
             let errors = [
-                self.app.artwork_media.es_de_media.error(),
-                self.app.artwork_media.launchbox_local_media.error(),
+                ("ES-DE", media.es_de_media.error()),
+                ("LaunchBox", media.launchbox_local_media.error()),
             ]
             .into_iter()
-            .flatten()
+            .filter_map(|(provider, error)| Some(format!("{provider}: {}", error?)))
             .collect::<Vec<_>>();
-            activity.finish(
-                job,
-                if errors.is_empty() {
-                    "Local artwork providers are ready.".into()
-                } else {
-                    "Provider refresh finished with items needing attention.".into()
-                },
-                (!errors.is_empty()).then(|| errors.join("\n")),
-            );
+            let summary = if !errors.is_empty() {
+                errors.join("; ")
+            } else if media.es_de_media.snapshot().is_none()
+                && media.launchbox_local_media.snapshot().is_none()
+            {
+                "No ES-DE or LaunchBox artwork on this computer. Nothing to do.".into()
+            } else {
+                "Local artwork providers are ready.".into()
+            };
+            let failed = (!errors.is_empty()).then(|| errors.join("\n"));
+            activity.finish(job, summary, failed);
             self.artwork_reload = true;
         }
     }
@@ -7262,6 +7262,9 @@ mod launch_input_memo_tests;
 #[cfg(test)]
 #[path = "native_workflows/launch_recovery_tests.rs"]
 mod launch_recovery_tests;
+#[cfg(test)]
+#[path = "native_workflows/provider_refresh_tests.rs"]
+mod provider_refresh_tests;
 #[cfg(test)]
 #[path = "native_workflows/saved_sources_tests.rs"]
 mod saved_sources_tests;

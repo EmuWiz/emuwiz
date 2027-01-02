@@ -11,15 +11,21 @@ use archivefs_core::emulator_environment::es_de_metadata::EsDeProviderCollection
 #[derive(Debug)]
 pub(crate) enum EsDeProviderState {
     NotStarted,
+    /// Looked: there is no ES-DE folder. Most people have none, so this is no
+    /// failure.
+    NotConfigured,
     Loading,
     Ready(EsDeProviderCollection),
     Error(String),
 }
 
+/// What the worker answers; `None` when there is no ES-DE folder.
+type Found = Result<Option<EsDeProviderCollection>, String>;
+
 pub(crate) struct EsDeMediaState {
     state: EsDeProviderState,
     snapshot: Option<EsDeProviderCollection>,
-    receiver: Option<Receiver<Result<EsDeProviderCollection, String>>>,
+    receiver: Option<Receiver<Found>>,
     generation: u64,
     /// When set, `start` never reads the user's `~/ES-DE`. Test builds default
     /// to this so a frame can never start a real scan whose completion lands
@@ -64,16 +70,16 @@ impl EsDeMediaState {
         let generation = self.generation.wrapping_add(1);
         self.generation = generation;
         std::thread::spawn(move || {
-            let result = if root.is_dir() {
-                Ok(archivefs_core::emulator_environment::es_de_metadata::
-                    discover_provider_snapshot_with_rom_root(
-                        &root,
-                        generation,
-                        canonical_rom_root.as_deref(),
-                    ))
-            } else {
-                Err(format!("ES-DE root is not configured: {}", root.display()))
-            };
+            let result = folder_is_there(&root).map(|there| {
+                there.then(|| {
+                    archivefs_core::emulator_environment::es_de_metadata::
+                        discover_provider_snapshot_with_rom_root(
+                            &root,
+                            generation,
+                            canonical_rom_root.as_deref(),
+                        )
+                })
+            });
             let _ = sender.send(result);
             repaint.request_repaint();
         });
@@ -86,7 +92,17 @@ impl EsDeMediaState {
             return false;
         };
         match receiver.try_recv() {
-            Ok(Ok(snapshot)) => {
+            Ok(Ok(None)) => {
+                // Read before and gone now is worth telling; never there is not.
+                self.state = if self.snapshot.is_some() {
+                    EsDeProviderState::Error("the ES-DE folder is no longer there".into())
+                } else {
+                    EsDeProviderState::NotConfigured
+                };
+                self.receiver = None;
+                false
+            }
+            Ok(Ok(Some(snapshot))) => {
                 self.snapshot = Some(snapshot.clone());
                 self.state = EsDeProviderState::Ready(snapshot);
                 self.receiver = None;
@@ -99,7 +115,8 @@ impl EsDeMediaState {
             }
             Err(TryRecvError::Empty) => false,
             Err(TryRecvError::Disconnected) => {
-                self.state = EsDeProviderState::Error("ES-DE provider worker stopped".to_string());
+                self.state =
+                    EsDeProviderState::Error("the check stopped before it was done".to_string());
                 self.receiver = None;
                 false
             }
@@ -117,12 +134,39 @@ impl EsDeMediaState {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn answer_for_test(&mut self, root: &std::path::Path) {
+        let (sender, receiver) = mpsc::channel();
+        let found = folder_is_there(root).map(|there| {
+            there.then(|| EsDeProviderCollection {
+                root: root.to_path_buf(),
+                generation: 1,
+                indexes: Vec::new(),
+                warnings: Vec::new(),
+            })
+        });
+        sender.send(found).unwrap();
+        self.state = EsDeProviderState::Loading;
+        self.receiver = Some(receiver);
+    }
+
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
 
     pub(crate) fn state(&self) -> &EsDeProviderState {
         &self.state
+    }
+}
+
+/// Whether the ES-DE folder exists. The reasons name no path: they are shown
+/// in Activity.
+fn folder_is_there(root: &std::path::Path) -> Result<bool, String> {
+    match std::fs::metadata(root) {
+        Ok(found) if found.is_dir() => Ok(true),
+        Ok(_) => Err("a file is where the ES-DE folder should be".into()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("the ES-DE folder could not be read: {error}")),
     }
 }
 
@@ -171,9 +215,8 @@ mod tests {
 
     #[test]
     fn late_generation_cannot_replace_the_current_refresh_snapshot() {
-        let (old_sender, old_receiver) = mpsc::channel::<Result<EsDeProviderCollection, String>>();
-        let (current_sender, current_receiver) =
-            mpsc::channel::<Result<EsDeProviderCollection, String>>();
+        let (old_sender, old_receiver) = mpsc::channel::<Found>();
+        let (current_sender, current_receiver) = mpsc::channel::<Found>();
         let old = fixture_snapshot(1);
         let current = fixture_snapshot(2);
         let mut state = EsDeMediaState {
@@ -184,8 +227,8 @@ mod tests {
             disabled: true,
         };
         state.receiver = Some(current_receiver);
-        assert!(old_sender.send(Ok(old)).is_err());
-        current_sender.send(Ok(current)).unwrap();
+        assert!(old_sender.send(Ok(Some(old))).is_err());
+        current_sender.send(Ok(Some(current))).unwrap();
         assert!(state.poll());
         assert_eq!(state.snapshot().map(|value| value.generation), Some(2));
     }
