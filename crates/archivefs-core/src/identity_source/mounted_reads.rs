@@ -36,8 +36,17 @@ static MOUNTS: Mutex<Option<MountsLoaded>> = Mutex::new(None);
 static INDEXES: Mutex<Vec<Listed>> = Mutex::new(Vec::new());
 /// The archives a file is being read from now ([`Member::wait_for_turn`]).
 static READING: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+/// The archives Play waits for ([`Member::turn_to_play`]).
+static PLAY_WAITS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// How long Play waits for a game that is being read.
+const PLAY_WAITS_FOR: Duration =
+    Duration::from_secs(if cfg!(any(test, feature = "test-support")) {
+        1
+    } else {
+        15
+    });
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 thread_local! {
     pub(crate) static PRETENDED: std::cell::RefCell<Option<Arc<ArchiveMounts>>> =
         const { std::cell::RefCell::new(None) };
@@ -119,7 +128,7 @@ fn holds_uncompressed(archive: &Path) -> bool {
 }
 
 fn mounts_now() -> Arc<ArchiveMounts> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     if let Some(mounts) = PRETENDED.with_borrow(Clone::clone) {
         return mounts;
     }
@@ -144,9 +153,9 @@ pub(crate) struct Member {
 /// `path` as its archive knows it; `None` when it is not in an archive mount
 /// or it cannot be told which one archive it is from.
 pub(crate) fn member_at(path: &Path, cancel: Option<&AtomicBool>) -> Option<Member> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let pretended = PRETENDED.with_borrow(Option::is_some);
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     let pretended = false;
     if !pretended && super::hashing::filesystem_type(path) != Some(FUSE) {
         return None;
@@ -204,14 +213,56 @@ impl Member {
             if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
                 return None;
             }
-            let free = READING
+            // Play goes first: a check of many games takes one after the other.
+            let play_waits = PLAY_WAITS
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(self.archive.clone());
-            if free {
-                return Some(Turn(Some(self.archive.clone())));
+                .contains(&self.archive);
+            if !play_waits && let Some(turn) = self.take() {
+                return Some(turn);
             }
             std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    fn take(&self) -> Option<Turn> {
+        READING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(self.archive.clone())
+            .then(|| Turn(Some(self.archive.clone())))
+    }
+
+    /// The turn for Play, which a check of other games must not hold up: it
+    /// goes before those that wait, and waits a short while at most. After
+    /// `None` the game is read all the same; [`Self::agrees`] protects.
+    pub(crate) fn turn_to_play(&self) -> Option<Turn> {
+        struct Waits<'a>(&'a PathBuf);
+        impl Drop for Waits<'_> {
+            fn drop(&mut self) {
+                let mut waits = PLAY_WAITS.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(at) = waits.iter().position(|archive| archive == self.0) {
+                    waits.swap_remove(at);
+                }
+            }
+        }
+        if !self.one_at_a_time {
+            return Some(Turn(None));
+        }
+        PLAY_WAITS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(self.archive.clone());
+        let _waits = Waits(&self.archive);
+        let until = Instant::now() + PLAY_WAITS_FOR;
+        loop {
+            if let Some(turn) = self.take() {
+                return Some(turn);
+            }
+            if Instant::now() >= until {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -224,7 +275,7 @@ impl Member {
 }
 
 /// Test-only: folder `point` stands for a mount that shows archive `zip`.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn pretend(point: &Path, zip: &Path) {
     let mounts = ArchiveMounts::parse_with(
         &format!(
@@ -242,7 +293,7 @@ pub(crate) fn pretend(point: &Path, zip: &Path) {
     PRETENDED.set(Some(Arc::new(mounts)));
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn stored_zip(path: &Path, files: &[(&str, &[u8])]) {
     use std::io::Write as _;
     let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
@@ -253,6 +304,31 @@ pub(crate) fn stored_zip(path: &Path, files: &[(&str, &[u8])]) {
         zip.write_all(bytes).unwrap();
     }
     zip.finish().unwrap();
+}
+
+/// Test-only: a mounted ZIP of which another game is being read.
+#[cfg(any(test, feature = "test-support"))]
+pub mod for_tests {
+    use super::*;
+
+    /// The other game is read until this is dropped.
+    pub struct Reading(#[allow(dead_code)] Turn);
+
+    /// From now on folder `point` stands, on this thread, for the mount of a
+    /// new archive `zip` with `files` stored uncompressed, and `name`, one of
+    /// them, is being read.
+    pub fn another_game_is_read(
+        point: &Path,
+        zip: &Path,
+        files: &[(&str, &[u8])],
+        name: &str,
+    ) -> Reading {
+        stored_zip(zip, files);
+        pretend(point, zip);
+        let member = member_at(&point.join(name), None).expect("in the mount");
+        assert!(member.one_at_a_time);
+        Reading(member.wait_for_turn(None).expect("nobody else reads it"))
+    }
 }
 
 #[cfg(test)]
@@ -311,6 +387,55 @@ mod tests {
         pretend(&point, &small);
         let _first = member("A.bin").wait_for_turn(None).unwrap();
         assert!(member("B.bin").wait_for_turn(None).is_some());
+    }
+
+    /// Play waits a short while, goes before a check of other games, and what
+    /// it read without its turn is not remembered.
+    #[test]
+    fn play_goes_first_and_never_waits_for_a_whole_check() {
+        use crate::identity_source::hashing::{hash_file_to_play, session_read};
+        let dir = tempfile::tempdir().unwrap();
+        let (point, zip) = (dir.path().join("view"), dir.path().join("games.zip"));
+        std::fs::create_dir(&point).unwrap();
+        std::fs::write(point.join("B.iso"), b"the game").unwrap();
+        stored_zip(&zip, &[("A.iso", &[7; 9000]), ("B.iso", b"the game")]);
+        pretend(&point, &zip);
+        let member = |name: &str| member_at(&point.join(name), None).expect("in the mount");
+        let play = || hash_file_to_play(&point.join("B.iso"), &TrustedRoots::none());
+
+        let read = member("A.iso").wait_for_turn(None).unwrap();
+        let started = Instant::now();
+        assert!(play().is_ok(), "read without its turn");
+        assert!(started.elapsed() >= PLAY_WAITS_FOR);
+        assert!(started.elapsed() < Duration::from_secs(20));
+        assert!(session_read(&point.join("B.iso")).is_none());
+        // Wrong bytes are not taken for the game, with a turn or without.
+        std::fs::write(point.join("B.iso"), b"the gone").unwrap();
+        assert!(play().unwrap_err().detail().contains("not reliable"));
+
+        // A check that waits for its next game lets Play in before it.
+        let (next, mine) = (member("A.iso"), member("B.iso"));
+        let (sent, got) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let play_sent = sent.clone();
+            scope.spawn(move || {
+                let turn = mine.turn_to_play();
+                play_sent.send(("play", turn.is_some())).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+            });
+            while !PLAY_WAITS.lock().unwrap().contains(&zip) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            scope.spawn(move || {
+                let turn = next.wait_for_turn(None);
+                sent.send(("check", turn.is_some())).unwrap();
+            });
+            std::thread::sleep(Duration::from_millis(40));
+            drop(read);
+            let soon = Duration::from_secs(20);
+            assert_eq!(got.recv_timeout(soon), Ok(("play", true)));
+            assert_eq!(got.recv_timeout(soon), Ok(("check", true)));
+        });
     }
 
     /// A TAR keeps no checksums, and listing it would read all of it.

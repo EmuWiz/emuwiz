@@ -44,7 +44,7 @@ pub(super) fn verify_from_paths(
     path: &Path,
     dat_paths: &[PathBuf],
 ) -> Result<CanonicalIdentityStatus, String> {
-    use archivefs_core::identity_source::hashing::hash_file;
+    use archivefs_core::identity_source::hashing::hash_file_to_play;
     use archivefs_core::safe_read::TrustedRoots;
     if !path.is_absolute() || std::fs::canonicalize(path).ok().as_deref() != Some(path) {
         return Err("Select a real absolute non-symlink disc path, then check again.".into());
@@ -56,7 +56,7 @@ pub(super) fn verify_from_paths(
         return Err("Native optical catalogue review currently supports direct ISO only; descriptor/track identity is not inferred.".into());
     }
     let hashes =
-        hash_file(path, &TrustedRoots::none(), None).map_err(|e| e.detail().to_string())?;
+        hash_file_to_play(path, &TrustedRoots::none()).map_err(|e| e.detail().to_string())?;
     let mut platforms = BTreeSet::new();
     for dat_path in dat_paths {
         // Validate source path as well as content; a broken enabled source is
