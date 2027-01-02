@@ -209,7 +209,8 @@ type SharedQueue = Arc<(Mutex<Queue>, Condvar)>;
 #[cfg(test)]
 pub(super) type Indexer = Arc<dyn Fn(&SharedLibrary) -> MediaIndex + Send + Sync>;
 /// Builds the index; ends early once the flag is set.
-type StoppableIndexer = Arc<dyn Fn(&SharedLibrary, &AtomicBool) -> MediaIndex + Send + Sync>;
+/// The flag asks for every picture folder, also those on slow storage.
+type StoppableIndexer = Arc<dyn Fn(&SharedLibrary, &AtomicBool, bool) -> MediaIndex + Send + Sync>;
 
 /// One index to build.
 struct IndexRequest {
@@ -289,9 +290,15 @@ impl Artwork {
         Self::with_stoppable_indexer(
             context,
             cache,
-            Arc::new(|library: &SharedLibrary, stop: &AtomicBool| {
-                MediaIndex::discover_until(library, stop)
-            }),
+            Arc::new(
+                |library: &SharedLibrary, stop: &AtomicBool, everything: bool| {
+                    if everything {
+                        MediaIndex::discover_everything_until(library, stop)
+                    } else {
+                        MediaIndex::discover_until(library, stop)
+                    }
+                },
+            ),
         )
     }
     /// The index builder is injected so tests never read a developer's real
@@ -305,7 +312,7 @@ impl Artwork {
         Self::with_stoppable_indexer(
             context,
             cache,
-            Arc::new(move |library: &SharedLibrary, _: &AtomicBool| indexer(library)),
+            Arc::new(move |library: &SharedLibrary, _: &AtomicBool, _: bool| indexer(library)),
         )
     }
     fn with_stoppable_indexer(
@@ -336,7 +343,7 @@ impl Artwork {
                     }
                     trim_owed |= request.trim;
                     let index = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        indexer(&request.library, &request.stop)
+                        indexer(&request.library, &request.stop, false)
                     }))
                     .unwrap_or_else(|_| MediaIndex {
                         warnings: vec![
@@ -376,20 +383,49 @@ impl Artwork {
                     // The index is in use now. Folders beside the games that
                     // still have to be listed are read after it, so a slow
                     // drive never holds the index back.
-                    let late = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        crate::gui_v2::media_sources::late_beside_games(
-                            &index,
-                            &request.library,
-                            &request.stop,
-                        )
-                    }))
-                    .unwrap_or_default();
-                    if !request.stop.load(Ordering::Relaxed)
-                        && !late.is_empty()
-                        && index.late.set(late).is_ok()
-                    {
-                        context.request_repaint();
+                    let add_late = |index: &MediaIndex| {
+                        let late = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            crate::gui_v2::media_sources::late_beside_games(
+                                index,
+                                &request.library,
+                                &request.stop,
+                            )
+                        }))
+                        .unwrap_or_default();
+                        if !request.stop.load(Ordering::Relaxed)
+                            && !late.is_empty()
+                            && index.late.set(late).is_ok()
+                        {
+                            context.request_repaint();
+                        }
+                    };
+                    add_late(&index);
+                    if !index.left_for_later || request.stop.load(Ordering::Relaxed) {
+                        continue;
                     }
+                    // Last, the folders on a network share or the like: the
+                    // index is built again with them and takes the place of
+                    // the one in use. Failing leaves that one as it is.
+                    let Ok(full) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        indexer(&request.library, &request.stop, true)
+                    })) else {
+                        continue;
+                    };
+                    if request.stop.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let full = Arc::new(full);
+                    if index_answers
+                        .send(Reply::Index {
+                            generation: request.generation,
+                            index: full.clone(),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    context.request_repaint();
+                    add_late(&full);
                 }
             });
         }
@@ -547,6 +583,13 @@ impl Artwork {
         self.wanted.clear();
         match self.index_replies.try_recv() {
             Ok(Reply::Index { generation, index }) if generation == self.generation => {
+                // A fuller index of the same library: "no picture" is asked
+                // again, pictures already shown stay.
+                if self.index.is_some() {
+                    self.late_taken = false;
+                    self.pictures
+                        .retain(|_, picture| !matches!(picture, Picture::Missing));
+                }
                 self.index = Some(index);
                 self.index_loading = false;
                 context.request_repaint();
@@ -2161,7 +2204,7 @@ mod tests {
         let mut artwork = Artwork::with_stoppable_indexer(
             context.clone(),
             None,
-            Arc::new(move |_: &SharedLibrary, stop: &AtomicBool| {
+            Arc::new(move |_: &SharedLibrary, stop: &AtomicBool, _: bool| {
                 let first = count.fetch_add(1, Ordering::SeqCst) == 0;
                 began.send(first).unwrap();
                 // The first build never ends by itself.
@@ -2182,6 +2225,50 @@ mod tests {
             artwork.begin_frame(&context);
         }
         assert!(artwork.index.is_some());
+    }
+
+    #[test]
+    fn folders_on_slow_storage_are_added_by_a_second_build() {
+        let context = egui::Context::default();
+        let (began, builds) = mpsc::channel();
+        let (let_go, held) = mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let mut artwork = Artwork::with_stoppable_indexer(
+            context.clone(),
+            None,
+            Arc::new(move |_: &SharedLibrary, _: &AtomicBool, everything: bool| {
+                began.send(everything).unwrap();
+                if everything {
+                    // The slow storage answers only when the test says so.
+                    let _ = held.lock().unwrap().recv_timeout(Duration::from_secs(20));
+                }
+                MediaIndex {
+                    left_for_later: !everything,
+                    ..MediaIndex::default()
+                }
+            }),
+        );
+        artwork.reload_read_only(Arc::default());
+        let wait_for = |artwork: &mut Artwork, done: &dyn Fn(&Artwork) -> bool| {
+            let asked = Instant::now();
+            while !done(artwork) {
+                assert!(asked.elapsed() < Duration::from_secs(20), "it arrives");
+                std::thread::sleep(Duration::from_millis(5));
+                artwork.begin_frame(&context);
+            }
+        };
+        // The first index is in use while the slow storage is still waited for.
+        wait_for(&mut artwork, &|artwork| artwork.index.is_some());
+        assert!(!artwork.index_loading);
+        assert!(artwork.index.as_ref().unwrap().left_for_later);
+        assert_eq!(builds.recv_timeout(Duration::from_secs(20)), Ok(false));
+        assert_eq!(builds.recv_timeout(Duration::from_secs(20)), Ok(true));
+        let_go.send(()).unwrap();
+        wait_for(&mut artwork, &|artwork| {
+            !artwork.index.as_ref().unwrap().left_for_later
+        });
+        // Nothing was left out of that one: it is not built a third time.
+        assert!(builds.recv_timeout(Duration::from_millis(200)).is_err());
     }
 
     #[test]

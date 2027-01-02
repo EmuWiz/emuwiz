@@ -19,6 +19,7 @@
 //! were mounted is remembered, so one that is not there now keeps its
 //! pictures.
 
+use crate::dat::archive_mounts::{ArchiveMounts, StorageKind};
 use crate::metadata_aggregation::AssetKind;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -60,6 +61,8 @@ pub struct BesideGames {
     own: HashMap<PathBuf, Vec<OwnRename>>,
     /// Mounted archive collections, now or when last seen.
     mounts: BTreeSet<PathBuf>,
+    /// What storage a path is on.
+    storage: ArchiveMounts,
     systems: HashMap<PathBuf, Vec<Listing>>,
     /// Media folders left unlisted because listing was not asked for.
     pub waiting: usize,
@@ -108,7 +111,7 @@ const PICTURE_FOLDERS: [&str; 15] = [
 /// The picture folders beside the games in `folder`, or one level down under
 /// `assets` or `media`. Asked for by name: the folder of the games itself,
 /// which can hold tens of thousands of files, is never listed.
-fn picture_folders(folder: &Path) -> Vec<PathBuf> {
+fn picture_folders(folder: &Path, mounts: &BTreeSet<PathBuf>) -> Vec<PathBuf> {
     let is_dir =
         |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir());
     let mut found = Vec::new();
@@ -117,7 +120,7 @@ fn picture_folders(folder: &Path) -> Vec<PathBuf> {
         folder.join("assets"),
         folder.join("media"),
     ] {
-        if base != folder && !is_dir(&base) {
+        if base != folder && (mounts.contains(&base) || !is_dir(&base)) {
             continue;
         }
         for name in PICTURE_FOLDERS {
@@ -458,15 +461,11 @@ impl BesideGames {
             let _ = crate::homebrew_library::write_atomic(&store.join(KNOWN_FOLDERS), &bytes);
             // A place that is an ordinary folder with files in it now is no
             // mount any more. An empty one may only be waiting for its mount.
-            let live: BTreeSet<PathBuf> = crate::external_collections::external_collections(&[])
-                .into_iter()
-                .map(|collection| collection.mount_point)
-                .collect();
             let mounts: BTreeSet<&PathBuf> = self
                 .mounts
                 .iter()
                 .filter(|place| {
-                    live.contains(*place)
+                    self.storage.kind(place) != StorageKind::LocalDisk
                         || !std::fs::read_dir(place)
                             .is_ok_and(|mut entries| entries.next().is_some())
                 })
@@ -489,6 +488,7 @@ impl BesideGames {
         Self {
             own: store.as_deref().map(read_own_renames).unwrap_or_default(),
             mounts: store.as_deref().map(read_mounts).unwrap_or_default(),
+            storage: ArchiveMounts::load(),
             store,
             local_only: false,
             list_now: true,
@@ -510,6 +510,13 @@ impl BesideGames {
         self.systems.get(folder).map(Vec::as_slice).unwrap_or(&[])
     }
 
+    /// Whether a folder may be listed here: on a disk of this computer, by
+    /// the mount table, also where a link leads. What cannot be told is not.
+    fn on_a_local_disk(&self, folder: &Path) -> bool {
+        let local = |path: &Path| self.storage.kind(path) == StorageKind::LocalDisk;
+        local(folder) && std::fs::canonicalize(folder).is_ok_and(|real| local(&real))
+    }
+
     fn read_system(&mut self, folder: &Path) -> Vec<Listing> {
         let media_folders = if self.list_now {
             None
@@ -518,18 +525,18 @@ impl BesideGames {
         } else {
             return Vec::new();
         };
-        if self.local_only && crate::identity_source::hashing::is_remote(folder) {
+        if self.local_only && !self.on_a_local_disk(folder) {
             return Vec::new();
         }
         let mut out = Vec::new();
-        for media in media_folders.unwrap_or_else(|| picture_folders(folder)) {
+        for media in media_folders.unwrap_or_else(|| picture_folders(folder, &self.mounts)) {
             let Some(kind) = kind_of(&media) else {
                 continue;
             };
             // A mount can itself be called "media" or "covers": nothing in
             // one is ever listed, whatever its name.
             if media.ancestors().any(|folder| self.mounts.contains(folder))
-                || (self.local_only && crate::identity_source::hashing::is_remote(&media))
+                || (self.local_only && !self.on_a_local_disk(&media))
             {
                 continue;
             }
@@ -562,6 +569,9 @@ impl BesideGames {
                 // Kept only when the folder did not change while it was read.
                 if let (Some(store), Some(before)) = (&self.store, changed)
                     && !truncated
+                    // Some filesystems (FAT, exFAT) do not show every change
+                    // in the folder's time: listed afresh each time.
+                    && crate::identity_source::hashing::storage_shows_every_change(&media)
                     && changed_at(&media) == Some(before)
                 {
                     keep(store, &media, before, &names);

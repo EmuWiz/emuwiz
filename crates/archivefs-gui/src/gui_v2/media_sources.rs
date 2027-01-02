@@ -202,6 +202,21 @@ pub(super) struct MediaIndex {
     /// Pictures from folders beside the games that had to be listed first:
     /// filled in once, after the index is in use, for games with none.
     pub(super) late: std::sync::OnceLock<Late>,
+    /// A picture folder on a network share or the like was left out, so that
+    /// the index did not wait for it. A build that takes everything follows.
+    pub(super) left_for_later: bool,
+}
+
+/// Whether reading `path` means waiting for something other than this
+/// computer's own disks, by the mount table alone. What cannot be told is read
+/// as it always was. A link is followed to the folder it names.
+fn waits_on(mounts: &archivefs_core::dat::archive_mounts::ArchiveMounts, path: &Path) -> bool {
+    use archivefs_core::dat::archive_mounts::StorageKind;
+    let far = |path: &Path| {
+        let kind = mounts.kind(path);
+        kind != StorageKind::NotKnown && !kind.is_local()
+    };
+    far(path) || std::fs::canonicalize(path).is_ok_and(|real| far(&real))
 }
 
 /// See [`MediaIndex::late`].
@@ -558,23 +573,34 @@ impl MediaIndex {
         }
     }
     pub fn discover(library: &Library) -> Self {
-        Self::discover_until(library, &AtomicBool::new(false))
+        Self::discover_everything_until(library, &AtomicBool::new(false))
     }
 
     /// [`Self::discover`] that ends early, incomplete, once `stop` is set:
     /// the library was read again and this answer is no longer wanted.
     pub(super) fn discover_until(library: &Library, stop: &AtomicBool) -> Self {
-        Self::discover_impl(library, false, stop)
+        Self::discover_impl(library, false, stop, true)
+    }
+
+    /// The build that follows when [`Self::left_for_later`] is set: every
+    /// picture folder, however long its storage takes.
+    pub(super) fn discover_everything_until(library: &Library, stop: &AtomicBool) -> Self {
+        Self::discover_impl(library, false, stop, false)
     }
 
     /// Same result as [`Self::discover`], plus the provider-side near-miss
     /// statistics used by the developer report (extra work, never on the GUI's
     /// normal indexing path).
     pub fn discover_with_stats(library: &Library) -> Self {
-        Self::discover_impl(library, true, &AtomicBool::new(false))
+        Self::discover_impl(library, true, &AtomicBool::new(false), false)
     }
 
-    fn discover_impl(library: &Library, collect_stats: bool, stop: &AtomicBool) -> Self {
+    fn discover_impl(
+        library: &Library,
+        collect_stats: bool,
+        stop: &AtomicBool,
+        only_near: bool,
+    ) -> Self {
         let start = Instant::now();
         let mut index = Self::default();
         log::debug!(
@@ -592,9 +618,23 @@ impl MediaIndex {
         // EmuWiz `master_rom_root` stays as a second candidate (it is what
         // EmuWiz's own ES-DE export is relative to). A gamelist entry is only
         // ever matched by an exact platform + full-path key under one of them.
+        let mounts = archivefs_core::dat::archive_mounts::ArchiveMounts::load();
+        let left_for_later = std::cell::Cell::new(false);
+        let take = |root: &Path| {
+            let now = !(only_near
+                && (waits_on(&mounts, root)
+                    || ["downloaded_media", "gamelists", "Images"]
+                        .iter()
+                        .any(|inside| waits_on(&mounts, &root.join(inside)))));
+            if !now {
+                left_for_later.set(true);
+            }
+            now
+        };
         let es_de_root = home
             .as_ref()
             .map(|home| home.join("ES-DE"))
+            .filter(|root| take(root))
             .filter(|root| root.is_dir());
         let local_folders = super::local_artwork_folders::configured();
         let custom_esde: Vec<_> = local_folders
@@ -602,6 +642,7 @@ impl MediaIndex {
             .filter(|folder| {
                 folder.enabled
                     && folder.layout == super::local_artwork_folders::Layout::EsDe
+                    && take(&folder.path)
                     && super::local_artwork_folders::safe_existing(folder)
             })
             .map(|folder| (folder.path.clone(), folder.rom_root.clone()))
@@ -694,6 +735,7 @@ impl MediaIndex {
                 .filter(|folder| {
                     folder.enabled
                         && folder.layout == super::local_artwork_folders::Layout::LaunchBox
+                        && take(&folder.path)
                         && super::local_artwork_folders::safe_existing(folder)
                 })
                 .map(|folder| folder.path.clone()),
@@ -702,7 +744,7 @@ impl MediaIndex {
         launchbox_roots.retain(|root| seen_launchbox_roots.insert(root.clone()));
         let launchbox: Vec<_> = launchbox_roots
             .into_iter()
-            .filter(|root| root.is_dir())
+            .filter(|root| take(root) && root.is_dir())
             .filter_map(|root| {
                 match archivefs_core::identity_source::launchbox_local::discover_launchbox_local(
                     &root, 1,
@@ -717,7 +759,11 @@ impl MediaIndex {
             .collect();
         // Thumbnails the libretro front end already keeps, used in place by
         // the verified catalogue name only.
-        let local_thumbnails = local_thumbnail_index();
+        let (local_thumbnails, thumbnails_left) =
+            archivefs_core::metadata_engine::local_thumbnails::LocalThumbnails::discover_where(
+                |root| !(only_near && waits_on(&mounts, root)),
+            );
+        index.left_for_later = left_for_later.get() || thumbnails_left;
         if local_thumbnails.truncated {
             index.warnings.push(
                 "RetroArch's thumbnail folder holds more pictures than were read; some may not be shown."
@@ -1561,10 +1607,6 @@ pub(super) fn wrapper_record_matches(
 /// The thumbnail folders of every RetroArch installation the existing
 /// environment discovery finds, indexed by file name. Read-only; a failed
 /// discovery simply means no such pictures.
-fn local_thumbnail_index() -> archivefs_core::metadata_engine::local_thumbnails::LocalThumbnails {
-    archivefs_core::metadata_engine::local_thumbnails::LocalThumbnails::discover()
-}
-
 /// Pictures from RetroArch's thumbnail folders, shown where they are.
 pub(super) fn local_thumbnail_candidates(
     found: Vec<archivefs_core::metadata_engine::local_thumbnails::LocalThumbnail>,
@@ -1697,6 +1739,26 @@ fn custom_esde_rom_roots(
         roots.push(None);
     }
     roots
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+
+    #[test]
+    fn only_storage_that_is_not_this_computers_own_is_waited_for() {
+        let mounts = archivefs_core::dat::archive_mounts::ArchiveMounts::parse(
+            "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+             21 20 0:50 / /remote-pictures rw - nfs4 server:/pictures rw\n",
+        );
+        assert!(!waits_on(&mounts, Path::new("/home/user/ES-DE")));
+        assert!(waits_on(&mounts, Path::new("/remote-pictures/ES-DE")));
+        // A folder that is only called "remote" is an ordinary folder.
+        assert!(!waits_on(&mounts, Path::new("/remote/ES-DE")));
+        // An unreadable mount table changes nothing.
+        let unknown = archivefs_core::dat::archive_mounts::ArchiveMounts::parse("");
+        assert!(!waits_on(&unknown, Path::new("/remote-pictures/ES-DE")));
+    }
 }
 
 #[cfg(test)]
