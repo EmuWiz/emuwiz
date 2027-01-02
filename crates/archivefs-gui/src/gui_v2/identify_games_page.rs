@@ -25,6 +25,10 @@ pub(super) const PURPOSE: &str = "Check your games against trusted catalogues, s
 
 /// The one big action on a system's card.
 pub(super) const IDENTIFY: &str = "Identify these games";
+/// The same place on a card or page whose games no check here can name: an
+/// "Identify" button never stands where pressing it checks nothing.
+pub(super) const SHOW_GAMES: &str = "Show these games";
+pub(super) const SET_UP_LIST: &str = "Set up its catalogue";
 
 /// Which library and which count something was worked out from.
 type Made = (usize, u64);
@@ -162,6 +166,12 @@ impl Card {
             ),
         }
     }
+}
+
+/// Whether pressing "Identify" can check a game of this system. Arcade sets
+/// are checked as whole sets, from their own page.
+fn can_be_checked(platform: &str, tally: &Tally) -> bool {
+    !platform.eq_ignore_ascii_case("Arcade") && (!tally.counted || tally.not_checked > 0)
 }
 
 /// The plain-words result for one system, in a sentence a player can read
@@ -511,13 +521,17 @@ impl App {
                 }
             });
             ui.add_space(6.0);
-            if page_kit::primary_button(ui, IDENTIFY).clicked() {
+            let label = if can_be_checked(&card.platform, &card.tally) {
+                IDENTIFY
+            } else {
+                SHOW_GAMES
+            };
+            if page_kit::primary_button(ui, label).clicked() {
                 pressed = Some(Pressed::Identify(card.platform.clone()));
             }
         });
         match pressed {
-            // The system's own page: its numbers and its games.
-            Some(Pressed::Identify(platform)) => self.check_platform(platform),
+            Some(Pressed::Identify(platform)) => self.identify_system(platform, ui.ctx()),
             Some(Pressed::SetUpArcade(platform)) => {
                 // The same guided page the readiness card opens, with the
                 // workflows started if this is the first time they are needed.
@@ -529,6 +543,73 @@ impl App {
                 self.go(super::Route::PlatformCheck(platform));
             }
             None => {}
+        }
+    }
+
+    /// The one press of "Identify": the system's own page opens, and its games
+    /// are checked there when a check can name any.
+    fn identify_system(&mut self, platform: String, context: &egui::Context) {
+        let tally = self.system_tally(&platform, context);
+        if can_be_checked(&platform, &tally) {
+            self.auto_identify.check_system(&platform);
+        }
+        self.check_platform(platform);
+    }
+
+    /// The system's action on its own page: the check with its progress and
+    /// result, or the way to set up what it needs first.
+    pub(super) fn identify_action(&mut self, ui: &mut egui::Ui, platform: &str, tally: &Tally) {
+        use super::auto_identify::SystemCheck;
+        let check = self.auto_identify.system_check(platform);
+        let words = match &check {
+            Some(SystemCheck::Running { done, planned }) => {
+                let (done_words, planned_words) = (
+                    super::job_card::count(*done as u64),
+                    super::job_card::count(*planned as u64),
+                );
+                if *planned > 0 {
+                    ui.add(
+                        egui::ProgressBar::new(*done as f32 / *planned as f32).desired_width(360.0),
+                    );
+                    format!("Checking: {done_words} of {planned_words}. Your files are only read.")
+                } else {
+                    "Getting ready\u{2026}".into()
+                }
+            }
+            Some(SystemCheck::Waiting(why)) => why.clone(),
+            Some(SystemCheck::Ended(words)) => words.clone(),
+            None => String::new(),
+        };
+        if !words.is_empty() {
+            ui.label(words);
+        }
+        if matches!(
+            check,
+            Some(SystemCheck::Running { .. } | SystemCheck::Waiting(_))
+        ) {
+            ui.horizontal(|ui| {
+                if page_kit::secondary_button(ui, "Stop")
+                    .on_hover_text("Games already checked keep their result.")
+                    .clicked()
+                {
+                    self.auto_identify.stop_system_check();
+                }
+                if self.auto_identify.held_by_game().is_some()
+                    && !self.auto_identify.in_gaming_mode()
+                    && page_kit::secondary_button(ui, super::auto_identify::ANYWAY).clicked()
+                {
+                    self.auto_identify
+                        .identify_anyway(std::time::Instant::now());
+                }
+            });
+        } else if can_be_checked(platform, tally) {
+            if page_kit::primary_button(ui, IDENTIFY).clicked() {
+                self.auto_identify.check_system(platform);
+            }
+        } else if tally.not_checked + tally.no_catalogue > 0
+            && page_kit::primary_button(ui, SET_UP_LIST).clicked()
+        {
+            self.go(super::Route::PlatformCheck(platform.to_string()));
         }
     }
 
@@ -554,7 +635,7 @@ impl App {
         if super::wizzy_line::wizzy_line(ui, &advice.words, label) {
             match advice.opens {
                 Some(Opens::List(listed)) => self.identify_games.listed = Some(listed),
-                Some(Opens::System(platform)) => self.check_platform(platform),
+                Some(Opens::System(platform)) => self.identify_system(platform, ui.ctx()),
                 Some(Opens::Catalogues) => {
                     self.go(super::routes::Route::Section(super::routes::Section::Dat));
                 }
