@@ -625,6 +625,45 @@ struct Advice {
     opens: Option<Opens>,
 }
 
+/// What else waits while a decision is asked for, as figures only: the button
+/// stays the decision's. Arcade sets are left out, as in [`advice`].
+fn also_waiting(cards: &[Card]) -> String {
+    let (mut first, mut again, mut no_list) = (0, 0, 0);
+    for card in cards {
+        if !card.platform.eq_ignore_ascii_case("Arcade") {
+            first += card
+                .tally
+                .not_checked
+                .saturating_sub(card.tally.check_again);
+            again += card.tally.check_again;
+            no_list += card.tally.no_catalogue;
+        }
+    }
+    let mut words = String::new();
+    if first > 0 {
+        words.push_str(&format!(
+            " {} {} awaiting {} first check.",
+            lists::games(first),
+            if first == 1 { "is" } else { "are" },
+            if first == 1 { "its" } else { "their" },
+        ));
+    }
+    if again > 0 {
+        words.push_str(&format!(
+            " {} {} checking again because a file or a list changed.",
+            lists::games(again),
+            if again == 1 { "needs" } else { "need" },
+        ));
+    }
+    if no_list > 0 {
+        words.push_str(&format!(
+            " No suitable catalogue is available for {}; add a list under DAT Catalogues.",
+            lists::games(no_list)
+        ));
+    }
+    words
+}
+
 /// One next step: what only the person can decide, then unchecked games.
 /// `decisions` is the titles to choose, the folders without a system and the
 /// games in them; `None` before the games are counted.
@@ -646,7 +685,10 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
             ("Show the folders", Listed::Folders)
         };
         return Some(Advice {
-            words: format!("{needed} Nothing else needs a decision from you."),
+            words: format!(
+                "{needed} Nothing else needs a decision from you.{}",
+                also_waiting(cards)
+            ),
             button: button.into(),
             opens: Some(Opens::List(listed)),
         });
