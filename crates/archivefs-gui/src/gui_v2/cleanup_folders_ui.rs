@@ -1654,7 +1654,7 @@ fn draw_list(ui: &mut egui::Ui, list: &FolderList, chosen: &mut BTreeSet<String>
 }
 
 /// The parts that are not zero, as one line.
-fn parts_words(parts: [(usize, &str, &str); 3]) -> String {
+fn parts_words<const N: usize>(parts: [(usize, &str, &str); N]) -> String {
     let said: Vec<_> = parts
         .into_iter()
         .filter(|(count, ..)| *count > 0)
@@ -1671,9 +1671,14 @@ fn parts_words(parts: [(usize, &str, &str); 3]) -> String {
 fn run_words(run: &FolderCleanupRun) -> String {
     let done = parts_words([
         (
-            run.combined,
+            if run.scummvm_parts { 0 } else { run.combined },
             "moved game joined with its new place",
             "moved games joined with their new place",
+        ),
+        (
+            if run.scummvm_parts { run.combined } else { 0 },
+            "file joined with the ScummVM game it is part of",
+            "files joined with the ScummVM games they are part of",
         ),
         (
             run.retired,
@@ -1686,7 +1691,9 @@ fn run_words(run: &FolderCleanupRun) -> String {
             "empty folders removed",
         ),
     ]);
-    if run.automatic {
+    if run.scummvm_parts {
+        format!("{done} (by EmuWiz after a scan)")
+    } else if run.automatic {
         format!("{done} (by EmuWiz after a scan; proven moves only)")
     } else if run.everything {
         done
@@ -1937,6 +1944,7 @@ mod everything_tests {
             stopped: None,
             automatic: false,
             everything: true,
+            scummvm_parts: false,
             undone: false,
         };
         assert_eq!(
@@ -1947,6 +1955,12 @@ mod everything_tests {
         assert!(run_words(&run).ends_with(", 1 old entry removed from the list"));
         (run.combined, run.retired) = (0, 0);
         assert_eq!(run_words(&run), "nothing was changed");
+        (run.combined, run.scummvm_parts) = (30, true);
+        (run.everything, run.automatic) = (false, true);
+        assert_eq!(
+            run_words(&run),
+            "30 files joined with the ScummVM games they are part of (by EmuWiz after a scan)"
+        );
     }
 
     #[test]
@@ -1980,6 +1994,7 @@ mod everything_tests {
             stopped: Some("stopped".into()),
             automatic,
             everything,
+            scummvm_parts: false,
             undone: false,
         };
         let runs = [run(true, false), run(false, true), run(false, false)];

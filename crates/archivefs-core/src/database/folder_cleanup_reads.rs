@@ -6,6 +6,33 @@ use std::os::unix::ffi::OsStrExt;
 
 use super::*;
 
+/// An entry of a game folder that has ScummVM games.
+pub(crate) struct EntryBesideGames {
+    pub(crate) id: i64,
+    pub(crate) source: i64,
+    pub(crate) path: PathBuf,
+    /// A folder listed as a ScummVM game, not a file.
+    pub(crate) scummvm_game: bool,
+    pub(crate) title: String,
+    /// The library knows it as a game of its own ([`KNOWN_ON_ITS_OWN`]).
+    pub(crate) known_on_its_own: bool,
+}
+
+/// What shows that the entry `o` of `archives` is a game of its own, although
+/// it lies in the folder of a ScummVM game: a catalogue, its contents, an
+/// import or ScreenScraper named it, or its system is another one. That its
+/// folder is a ScummVM folder says nothing. (`dat_set_audit_results` has no
+/// index by entry: it is read once, not for every entry.)
+pub(crate) const KNOWN_ON_ITS_OWN: &str = "(\
+    EXISTS (SELECT 1 FROM library_dat_identities d WHERE d.archive_id = o.id \
+            AND d.verification_state NOT IN ('no_match', 'no_usable_evidence')) \
+    OR o.id IN (SELECT archive_id FROM dat_set_audit_results WHERE archive_id IS NOT NULL) \
+    OR EXISTS (SELECT 1 FROM verified_identity_facts d WHERE d.archive_id = o.id) \
+    OR EXISTS (SELECT 1 FROM screenscraper_enrichments d WHERE d.archive_id = o.id) \
+    OR EXISTS (SELECT 1 FROM discovery_import_records d WHERE d.archive_id = o.id) \
+    OR EXISTS (SELECT 1 FROM platform_assignments d WHERE d.archive_id = o.id \
+            AND d.is_current = 1 AND d.platform <> 'ScummVM'))";
+
 impl Database {
     /// Every record id in the library.
     pub(crate) fn all_record_ids(&self) -> Result<Vec<i64>> {
@@ -148,6 +175,75 @@ impl Database {
             ids.extend(found);
         }
         Ok(ids.into_iter().collect())
+    }
+
+    /// The listed ScummVM games, and every file listed in the same game folders.
+    pub(crate) fn entries_beside_scummvm_games(&self) -> Result<Vec<EntryBesideGames>> {
+        let mut statement = self
+            .connection
+            .prepare(&format!(
+                "SELECT o.id, o.source_folder_id, o.absolute_path_cached, \
+                        o.archive_kind = 'scummvm_directory', o.display_name, \
+                        o.archive_kind <> 'scummvm_directory' AND {KNOWN_ON_ITS_OWN} \
+                 FROM archives o JOIN source_folders s ON s.id = o.source_folder_id \
+                 WHERE s.removed_from_config_at IS NULL \
+                   AND o.archive_kind <> 'installed_game' \
+                   AND (o.archive_kind <> 'scummvm_directory' \
+                        OR o.last_verified_missing_at IS NULL) \
+                   AND o.source_folder_id IN (SELECT source_folder_id FROM archives \
+                        WHERE archive_kind = 'scummvm_directory' \
+                          AND last_verified_missing_at IS NULL)",
+            ))
+            .map_err(|error| db_error("list files of ScummVM games", error))?;
+        statement
+            .query_map([], |row| {
+                Ok(EntryBesideGames {
+                    id: row.get(0)?,
+                    source: row.get(1)?,
+                    path: PathBuf::from(
+                        <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(
+                            row.get(2)?,
+                        ),
+                    ),
+                    scummvm_game: row.get(3)?,
+                    title: row.get(4)?,
+                    known_on_its_own: row.get(5)?,
+                })
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<_>>())
+            .map_err(|error| db_error("list files of ScummVM games", error))
+    }
+
+    /// The files of the source at `source` that are listed as games of their
+    /// own ([`KNOWN_ON_ITS_OWN`]): a scan goes on listing them where they lie
+    /// in the folder of a ScummVM game. Left out, one would lose the system
+    /// its own header gave it.
+    pub(crate) fn files_known_on_their_own(&self, source: &Path) -> Result<HashSet<PathBuf>> {
+        let mut statement = self
+            .connection
+            .prepare(&format!(
+                "SELECT o.absolute_path_cached FROM archives o \
+                 JOIN source_folders s ON s.id = o.source_folder_id \
+                 WHERE s.path = ?1 \
+                   AND o.archive_kind NOT IN ('scummvm_directory', 'installed_game') \
+                   AND {KNOWN_ON_ITS_OWN}"
+            ))
+            .map_err(|error| db_error("list games in ScummVM folders", error))?;
+        statement
+            .query_map([source.as_os_str().as_bytes()], |row| {
+                row.get::<_, Vec<u8>>(0)
+            })
+            .and_then(|rows| {
+                rows.map(|row| {
+                    row.map(|path| {
+                        PathBuf::from(
+                            <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(path),
+                        )
+                    })
+                })
+                .collect::<rusqlite::Result<_>>()
+            })
+            .map_err(|error| db_error("list games in ScummVM folders", error))
     }
 
     /// The records the scan run `scan_run_id` added.

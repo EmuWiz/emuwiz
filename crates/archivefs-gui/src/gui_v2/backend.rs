@@ -1705,6 +1705,17 @@ pub(super) fn execute(
                         None => said,
                     });
                 }
+                if scan_stopped_at.is_none()
+                    && summary
+                        .as_ref()
+                        .is_some_and(|done| done.scummvm.games_found > 0)
+                    && let Some(said) = join_scummvm_parts(&cancel)
+                {
+                    scan_note = Some(match scan_note {
+                        Some(note) => format!("{note}\n{said}"),
+                        None => said,
+                    });
+                }
                 if let Some(done) = summary.as_ref() {
                     folder_links_not_followed = done.folder_links_not_followed.clone();
                 }
@@ -2737,6 +2748,38 @@ fn member_keys_for(
 /// reason: "reconnect the drive" is wrong when the drive is present.
 /// Set when an automatic reconciliation failed: no further one this session.
 static RECONCILE_STOPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// After a scan that found ScummVM games: files of theirs that an earlier
+/// scan listed on their own become part of the game's entry. What to tell the
+/// person, if anything was done.
+fn join_scummvm_parts(cancel: &std::sync::atomic::AtomicBool) -> Option<String> {
+    use archivefs_core::library_cleanup::{folders, scummvm_parts};
+    let done = (|| -> Result<Option<folders::FolderCleanup>, String> {
+        let places = folders::Places::live()?;
+        let path = default_database_path().map_err(|error| error.to_string())?;
+        let mut db =
+            archivefs_core::Database::open_existing(path).map_err(|error| error.to_string())?;
+        let gate = archivefs_core::bounded_paths::PathGate::new();
+        scummvm_parts::join_after_scan(&mut db, &gate, &places, cancel)
+            .map_err(|error| error.to_string())
+    })();
+    match done {
+        Ok(done) => done.filter(|done| done.combined > 0).map(|done| {
+            let files = match done.combined {
+                1 => "1 file that was listed on its own is now part of its ScummVM game".into(),
+                many => format!(
+                    "{many} files that were listed on their own are now part of their ScummVM games"
+                ),
+            };
+            format!("{files}. Undo is in History, under Library clean-ups.")
+        }),
+        Err(why) => {
+            // The entries stay as they are; the next scan tries again.
+            log::warn!("gui_v2 library: files of ScummVM games were not joined: {why}");
+            None
+        }
+    }
+}
 
 /// After a finished scan: combines the proven moves among what it changed
 /// (`archivefs_core::library_cleanup::folders::reconcile_proven_moves_after_scan`).
