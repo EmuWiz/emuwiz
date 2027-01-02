@@ -46,6 +46,7 @@ mod doctor_storage;
 mod documents;
 mod dreamcast_ipbin;
 mod duplicate_undo;
+mod folder_names_look;
 pub(crate) use duplicate_undo::undo_quarantine_journal;
 mod duplicates_bulk;
 mod duplicates_known;
@@ -4499,11 +4500,15 @@ impl App {
                                     self.activity.settle(id, note, settled);
                                     self.finish_folder_systems(Ok(found));
                                 }
-                                Payload::FolderNamesLooked { note, packages } => {
+                                Payload::FolderNamesLooked {
+                                    note,
+                                    packages,
+                                    read_again,
+                                } => {
+                                    self.folder_names_reload |= read_again;
                                     if packages > 0 {
                                         self.packages_notice = Some(packages);
                                         self.review.history_choices.read_again();
-                                        self.folder_names_reload = true;
                                     }
                                     match note {
                                         Some(summary) => {
@@ -4515,9 +4520,6 @@ impl App {
                                                 activity::Settled::Done,
                                             );
                                             self.folder_systems.loaded = false;
-                                            // Shown at once: the library is read
-                                            // again quietly.
-                                            self.folder_names_reload = true;
                                         }
                                         None => {
                                             self.folder_names_running = false;

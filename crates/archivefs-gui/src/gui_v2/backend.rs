@@ -773,6 +773,8 @@ pub(super) enum Payload {
         note: Option<String>,
         /// PlayStation packages put back under the system of their folder.
         packages: usize,
+        /// The library on screen does not hold what the look changed.
+        read_again: bool,
     },
     LibraryFolders(super::library_folders_page::LibraryFolders),
     Library(SharedLibrary),
@@ -1762,9 +1764,21 @@ pub(super) fn execute(
                     wake_window();
                     // The rows on screen stay; the complete read uses the
                     // newly listed installed games.
-                    let (shown, rest) = if installed_look() {
+                    // Systems from folder names too, unless the library waits
+                    // for its upgrade: nothing is written to it then.
+                    let named =
+                        shown.upgrade.is_none() && super::folder_names_look::before_read(&path);
+                    let (shown, rest) = if installed_look() || named {
+                        // Taken before the rows are read: the library as the
+                        // looks left it.
+                        let stamp = Database::open_read_only(&path)
+                            .ok()
+                            .and_then(|database| super::start_page::stamp(&path, &database));
                         match library_first_rows(&path)? {
-                            (again, Some(rest)) => (Arc::new(again), rest),
+                            (mut again, Some(rest)) => {
+                                again.start_stamp = stamp;
+                                (Arc::new(again), rest)
+                            }
                             (_, None) => {
                                 return Err("The library database is no longer there.".into());
                             }
@@ -1924,12 +1938,15 @@ pub(super) fn execute(
             // Never an error: the look is done quietly, and the window must
             // learn that it ended either way.
             let path = default_database_path().ok();
-            let packages = path
-                .as_deref()
-                .map_or(0, super::confirmed_folders_page::put_packages_back);
-            let note =
-                path.and_then(|path| super::confirmed_folders_page::look_at_folder_names(&path));
-            Ok(Payload::FolderNamesLooked { note, packages })
+            let (note, packages, read_again) = path.map_or((None, 0, false), |path| {
+                let (looked, read_again) = super::folder_names_look::for_window(&path);
+                (looked.note, looked.packages, read_again)
+            });
+            Ok(Payload::FolderNamesLooked {
+                note,
+                packages,
+                read_again,
+            })
         }
         Command::LibraryFolders { action } => {
             super::library_folders_page::run(&action).map(Payload::LibraryFolders)
