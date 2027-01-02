@@ -495,21 +495,18 @@ fn show_one(
             ui.weak("…");
         }
     }
-    let lines = provider_lines(row, view);
-    if !lines.is_empty() {
-        egui::Grid::new(("your-systems-providers", &row.name))
-            .num_columns(5)
-            .min_col_width(120.0)
-            .show(ui, |ui| {
-                for line in &lines {
-                    ui.label(format!("    {}", line.provider.label()));
-                    ui.label(&line.lists);
-                    ui.label(&line.entries);
-                    ui.label(&line.coverage);
-                    ui.weak(&line.updates);
-                    ui.end_row();
+    for line in &provider_lines(row, view) {
+        // Wraps: a row wider than the window pushes the whole page out.
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 16.0;
+            ui.label(format!("    {}", line.provider.label()));
+            for part in [&line.lists, &line.entries, &line.coverage] {
+                if !part.is_empty() {
+                    ui.label(part);
                 }
-            });
+            }
+            ui.weak(&line.updates);
+        });
     }
     if let Some(files) = row.tally.map(|tally| tally.kind_not_listed)
         && files > 0
@@ -846,6 +843,51 @@ mod tests {
             card_height(&["Amiga", "NES", "SNES", "Game Boy", "PlayStation"]),
         );
         assert!(more > few + 30.0, "{few} {more}");
+    }
+
+    /// A row wider than the window widens the page, and then every sentence
+    /// below it is cut off as well.
+    #[test]
+    fn a_long_provider_line_stays_within_the_window() {
+        let mut row = covered("PlayStation");
+        row.games = 3_000;
+        row.lists.installed = vec![InstalledList {
+            provider: ListProvider::Redump,
+            name: "Sony - PlayStation".into(),
+            entries: Some(10_992),
+            checked_unix: Some(1_766_016_000),
+            managed: None,
+            left_out: None,
+        }];
+        let folder = tempfile::tempdir().unwrap();
+        let mut view = DatSourcesPageState::load_with_transaction_dir(
+            folder.path().join("dat_sources.toml"),
+            Vec::new(),
+            TrustedRoots::none(),
+            folder.path().to_path_buf(),
+        )
+        .view();
+        view.catalogue_coverage = vec![row];
+        let mut ui_state = DatSourcesPageUi::default();
+        let context = egui::Context::default();
+        let (mut room, mut taken) = (0.0, 0.0);
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(460.0, 900.0),
+                )),
+                ..Default::default()
+            };
+            let _ = context.run(input, |context| {
+                egui::CentralPanel::default().show(context, |ui| {
+                    room = ui.max_rect().right();
+                    let shown = ui.scope(|ui| show(ui, &view, &mut ui_state));
+                    taken = shown.response.rect.right();
+                });
+            });
+        }
+        assert!(taken <= room + 1.0, "{taken} of {room}");
     }
 
     #[test]

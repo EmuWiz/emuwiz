@@ -240,6 +240,9 @@ impl DatSourcesPageState {
                 import.used = Some(found);
                 self.update_all.activity_notes.push(sentence(import));
             }
+            // The lists are saved and checked by now: "Your systems" shows
+            // the ones from before until it is read again.
+            self.refresh_catalogue_coverage();
             return true;
         }
         let Some(import) = self

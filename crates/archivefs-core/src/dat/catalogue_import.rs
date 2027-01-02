@@ -15,7 +15,9 @@ use sha2::{Digest, Sha256};
 
 use super::catalogue_overview::catalogue_date;
 use super::catalogue_recognition::{CatalogueRecognition, recognise_catalogue, same_platform};
-use super::catalogue_selection::CatalogueInventoryInputs;
+use super::catalogue_selection::{
+    CatalogueInventoryInputs, CatalogueRef, list_installed_catalogues,
+};
 use super::consulted_lists::consulted_lists;
 use super::limits::DatLimits;
 use super::model::{DatEcosystem, DatSource};
@@ -168,16 +170,25 @@ pub fn how_used(inputs: CatalogueInventoryInputs<'_>, ids: &BTreeSet<String>) ->
         .chain(&all.no_system)
         .map(|(why, name)| (&**name, why.words()))
         .collect();
+    // Two lists of one name are told apart there by more than their name.
+    let shown: BTreeMap<String, String> = list_installed_catalogues(inputs)
+        .into_iter()
+        .filter_map(|row| match row.reference {
+            CatalogueRef::Local { source_id, .. } => Some((source_id, row.display_name)),
+            CatalogueRef::ManagedCurrent { .. } => None,
+        })
+        .collect();
     let mut found = Use::default();
     for entry in ids.iter().filter_map(|id| inputs.local_registry.get(id)) {
         let name = &*entry.display_name;
+        let listed = shown.get(&entry.id).map_or(name, |listed| listed);
         let header = entry.health.current_header();
         let recognised =
             header.map(|header| recognise_catalogue(header.name.as_deref(), header.ecosystem));
         let unset = entry.platform.is_none();
         let why = if !entry.enabled {
             "Off: your library has no games of its system yet, or you turned it off."
-        } else if asked.contains(name) {
+        } else if asked.contains(listed) {
             found.used += 1;
             continue;
         } else if let Some(
@@ -190,7 +201,7 @@ pub fn how_used(inputs: CatalogueInventoryInputs<'_>, ids: &BTreeSet<String>) ->
         } else if unset && matches!(recognised, Some(CatalogueRecognition::NotRecognised { .. })) {
             "No system known: EmuWiz has none of this name. Files can still be checked against it."
         } else {
-            left_out.get(name).copied().unwrap_or("Not checked yet.")
+            left_out.get(listed).copied().unwrap_or("Not checked yet.")
         };
         found.not_used.push((name.to_string(), why.to_string()));
     }

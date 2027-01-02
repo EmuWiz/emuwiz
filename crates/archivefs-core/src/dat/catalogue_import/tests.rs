@@ -425,6 +425,24 @@ fn used(bench: &Bench) -> Use {
     )
 }
 
+/// EmuWiz's own list and the person's often have the same name. Both are asked,
+/// so the import must not say that one of them is not used.
+#[test]
+fn a_list_with_the_name_of_another_is_said_to_be_used() {
+    let mut bench = Bench::new();
+    let text = redump("Sony - PlayStation", "2026-12-01 01-02-03")
+        .replace("crc=", &format!("sha1=\"{}\" crc=", "a".repeat(40)));
+    let source = bench.folder_of("redump", &[("list.dat", text)]);
+    bench.import("1", &source);
+    assert_eq!(used(&bench).used, 1);
+    let mut twin = bench.registry.entries()[0].clone();
+    twin.id = "twin".into();
+    bench.registry.add(twin).unwrap();
+    let found = used(&bench);
+    assert_eq!(found.used, 2, "{found:?}");
+    assert!(found.not_used.is_empty(), "{found:?}");
+}
+
 /// As Redump hands them out: one ZIP per list, all in one folder. They are in
 /// the set identification asks as soon as they are entered.
 #[test]
