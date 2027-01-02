@@ -344,6 +344,11 @@ pub(super) struct State {
     wanted: Option<String>,
     /// Not before this moment (it gave way to other work).
     wanted_from: Option<Instant>,
+    /// `wanted` was not pressed in this session: its check was cut off when
+    /// EmuWiz last ended, and goes on first.
+    going_on: bool,
+    /// The system such a check was cut off in; replaced by tests.
+    cut_off: fn() -> Option<String>,
     /// The system the running pass is for; `None`: an automatic pass.
     system_now: Option<String>,
     /// What the check of `wanted` has read so far, over all its passes.
@@ -433,6 +438,8 @@ impl Default for State {
             lists_counted: None,
             wanted: None,
             wanted_from: None,
+            going_on: false,
+            cut_off: one_system::cut_off_now,
             system_now: None,
             system_read: Totals::default(),
             system_result: None,
@@ -610,6 +617,7 @@ impl State {
             // The first load is what the first count reads, not a reload.
             self.seen_first_load = true;
             self.ask(now + FIRST_DELAY);
+            self.go_on_with_what_was_cut_off(now);
         } else if self.was_loading && !frame.loading && self.seen_first_load {
             // A scan, a catalogue change or another page reloaded the library.
             if !std::mem::take(&mut self.own_reload) {
@@ -1411,6 +1419,9 @@ impl State {
         }
         if enabled {
             self.ask(now);
+        } else if self.going_on {
+            // It was never asked for in this session.
+            self.stop_system_check();
         } else if self.system_now.is_none() {
             // A check the person asked for goes on.
             self.request_stop();
@@ -1624,6 +1635,14 @@ impl State {
             )
         };
         if let (Some(system), Some(running)) = (&self.system_now, &self.running) {
+            if self.going_on {
+                return format!(
+                    "Going on with {}, which was being checked when EmuWiz last closed: {} of the {} games left. What was checked before is kept.",
+                    archivefs_core::platform::display_name_for(system),
+                    count(running.done),
+                    count(running.planned)
+                );
+            }
             return format!(
                 "Checking {} because you asked: {} of {}.",
                 archivefs_core::platform::display_name_for(system),
@@ -1710,8 +1729,14 @@ impl State {
                 totals(&self.totals)
             );
         }
+        if let Some(system) = self.wanted.as_deref().filter(|_| self.going_on) {
+            return format!(
+                "Going on with {} in a moment: its check was cut off when EmuWiz last closed.",
+                archivefs_core::platform::display_name_for(system)
+            );
+        }
         if self.due.is_some() && self.waits_for_the_plan() {
-            return "Counting your games first. Starts by itself right after that.".into();
+            return "Counting your games first: EmuWiz looks at every game's file once, which can take several minutes on a slow or busy drive. Checking starts by itself right after that.".into();
         }
         "Starts shortly after the library loads.".into()
     }
@@ -2529,6 +2554,10 @@ impl super::App {
             (Some(_), None) => {
                 self.auto_identify.activity_system = self.auto_identify.system_now.clone();
                 let title = match &self.auto_identify.activity_system {
+                    Some(system) if self.auto_identify.going_on => format!(
+                        "Going on with {}",
+                        archivefs_core::platform::display_name_for(system)
+                    ),
                     Some(system) => format!(
                         "Identifying {}",
                         archivefs_core::platform::display_name_for(system)

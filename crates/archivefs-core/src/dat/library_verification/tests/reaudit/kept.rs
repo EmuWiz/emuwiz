@@ -3,6 +3,7 @@
 //! operation finishes." What a check has read is saved when it is stopped,
 //! when EmuWiz closes, and for the most part also when it is killed.
 use super::*;
+use crate::dat::unfinished_check::cut_off;
 
 const CLOSE_DIR: &str = "EMUWIZ_TEST_REAUDIT_CLOSE_DIR";
 
@@ -127,6 +128,50 @@ fn closing_while_games_are_read_saves_them_and_starts_no_others() {
     assert!((2..120).contains(&saved), "{saved}");
     assert_eq!(current(&f), saved);
     assert_eq!(f.plan().games(), 120 - saved);
+    assert_eq!(
+        cut_off(&f.db),
+        Some("ZX Spectrum"),
+        "the next start goes on"
+    );
+}
+
+/// Closing and a crash leave the note of the system that was being checked
+/// (see the test above for closing); the end of it and a person's Stop do not.
+#[test]
+fn the_system_being_checked_is_noted_until_it_is_done_or_stopped() {
+    let f = Fixture::legacy_library(60);
+    let cancel = AtomicBool::new(false);
+    let noted = Cell::new(None);
+    let note = |p: ReauditProgress| {
+        if matches!(p, ReauditProgress::SetSaved { .. }) && noted.get().is_none() {
+            // What a crash at this moment would leave.
+            noted.set(Some(cut_off(&f.db)));
+            cancel.store(true, Ordering::Relaxed);
+        }
+    };
+    let report = run(&f, &f.plan(), &cancel, &note);
+    assert!(report.not_reached > 0);
+    assert_eq!(noted.take(), Some(Some("ZX Spectrum")));
+    assert_eq!(cut_off(&f.db), None, "stopped");
+
+    cancel.store(false, Ordering::Relaxed);
+    let seen = Cell::new(false);
+    run(&f, &f.plan(), &cancel, &|_| {
+        seen.set(seen.get() || cut_off(&f.db).is_some());
+    });
+    assert_eq!(current(&f), 60);
+    assert!(seen.get());
+    assert_eq!(cut_off(&f.db), None, "done");
+}
+
+/// A check that fits in one block has nothing to go on with.
+#[test]
+fn a_check_of_a_few_games_leaves_no_note() {
+    let f = Fixture::legacy_library(3);
+    run(&f, &f.plan(), &AtomicBool::new(false), &|_| {
+        assert_eq!(cut_off(&f.db), None);
+    });
+    assert_eq!(current(&f), 3);
 }
 
 #[test]

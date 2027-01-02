@@ -2340,6 +2340,11 @@ pub fn finish_for_closing() {
     CLOSING.store(true, Ordering::SeqCst);
 }
 
+/// Whether [`finish_for_closing`] was asked for.
+pub fn closing() -> bool {
+    CLOSING.load(Ordering::SeqCst)
+}
+
 /// Whether a check still has a set open whose results are not saved yet. A
 /// closing EmuWiz waits for it, for a bounded time.
 pub fn set_open() -> bool {
@@ -4770,6 +4775,7 @@ fn run_locked(
             ..group.clone()
         };
         let mut rest = group.items.as_slice();
+        let mut underway = super::unfinished_check::Underway::new(database_path, &group.platform);
         while !rest.is_empty() {
             // Counted as open before the last look: a closing EmuWiz either
             // stops this set here or waits for it.
@@ -4780,6 +4786,9 @@ fn run_locked(
             }
             let (set, after) = rest.split_at(next_set(rest, pace.limits(group_limits)));
             rest = after;
+            if !rest.is_empty() {
+                underway.more_to_come();
+            }
             let began = std::time::Instant::now();
             crate::phase_log::mark(&format!(
                 "set before this one ({}: {} games next)",
