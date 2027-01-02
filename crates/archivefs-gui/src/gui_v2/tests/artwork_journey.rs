@@ -122,6 +122,96 @@ fn job36_all_screenshots_from_selected_local_source_are_scheduled() {
 }
 
 #[test]
+fn a_chosen_cover_stays_while_the_same_picture_goes_from_the_other_games() {
+    // A process of its own, as above: a full index build reads the profile.
+    const CHILD: &str = "EMUWIZ_SHARED_COVER_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "gui_v2::tests::artwork_journey::a_chosen_cover_stays_while_the_same_picture_goes_from_the_other_games", "--nocapture"])
+            .env(CHILD, "1").output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    use archivefs_core::metadata_engine::{
+        default_engine_root, evidence::GameKey, store::MetadataStore,
+    };
+    let home = archivefs_core::test_environment::private_home_for_fixtures();
+    let system = home.join("shared-cover/nes");
+    let covers = system.join("covers");
+    fs::create_dir_all(&covers).unwrap();
+    let titles = ["Diveman", "Five Kids", "Gardman", "Wonder Rabbit"];
+    let mut rows = Vec::new();
+    for (id, title) in (1..).zip(titles) {
+        let name = format!("{title} (Asia)");
+        let mut row = archive(id, &name, Some("NES"));
+        row.absolute_path = system.join(format!("{name}.nes"));
+        fs::write(&row.absolute_path, title).unwrap();
+        image::RgbaImage::from_pixel(16, 12, image::Rgba([50, 20, 30, 255]))
+            .save(covers.join(format!("{name}.png")))
+            .unwrap();
+        rows.push(row);
+    }
+    let chosen = covers.join("Gardman (Asia).png");
+    let game = rows[2].absolute_path.clone();
+    let library = Library::new(rows);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let build = || {
+        let index = MediaIndex::discover(&library);
+        let before = [1, 2, 3, 4].map(|id| index.source(id, Kind::Cover).is_some());
+        let late = super::super::media_sources::late_beside_games(&index, &library, &stop);
+        assert!(index.late.set(late).is_ok());
+        let after = [1, 2, 3, 4].map(|id| index.source(id, Kind::Cover).is_some());
+        (index, before, after)
+    };
+    // The folder is listed and compared by the later look.
+    assert_eq!(build().2, [false; 4]);
+    // The kept listing as an older version leaves it: not compared.
+    let data = archivefs_core::default_database_path().unwrap();
+    let kept = data.parent().unwrap().join("cache/artwork-beside-games");
+    let mut made_old = 0;
+    for entry in fs::read_dir(&kept).unwrap() {
+        let path = entry.unwrap().path();
+        let mut value: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let removed = (value.as_object_mut()).and_then(|all| all.remove("of_other_games"));
+        if removed.is_some() {
+            fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+            made_old += 1;
+        }
+    }
+    assert_eq!(made_old, 1);
+    // What "Use it anyway" stores.
+    let store = MetadataStore::new(&default_engine_root().unwrap());
+    let key = GameKey::from_path(&game);
+    store
+        .update(&key, |record| {
+            record.set_manual_asset(AssetKind::CoverFront, &chosen, 1);
+            Ok(())
+        })
+        .unwrap();
+    store.link_path(&game, &key).unwrap();
+    // Shown by the quick index, and gone after the later look: all but the
+    // chosen one. The next start has it right from the beginning.
+    for before in [[true; 4], [false, false, true, false]] {
+        let (index, first, after) = build();
+        assert_eq!(first, before);
+        assert_eq!(after, [false, false, true, false]);
+        assert_eq!(
+            index.cover_set_aside(3),
+            Some((chosen.as_path(), true)),
+            "offered for giving up"
+        );
+        let other = covers.join("Diveman (Asia).png");
+        assert_eq!(index.cover_set_aside(1), Some((other.as_path(), false)));
+    }
+}
+
+#[test]
 fn job36_thumbnail_survives_process_restart_and_source_replacement() {
     const ROOT: &str = "EMUWIZ_JOB36_CACHE_FIXTURE";
     if let Some(root) = std::env::var_os(ROOT) {
