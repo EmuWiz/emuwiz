@@ -1116,10 +1116,15 @@ impl Library {
     }
 
     /// The games of each system whose title is known and not verified. Their
-    /// sum is [`VerificationCounts::title_known`].
-    pub(super) fn titles_known(&self) -> BTreeMap<&str, usize> {
+    /// sum is [`VerificationCounts::title_known`]. `open`: whether a count of
+    /// the collection has the game among those not verified, so that no game
+    /// is in two parts of it.
+    pub(super) fn titles_known(&self, open: impl Fn(i64) -> bool) -> BTreeMap<&str, usize> {
         let mut systems = BTreeMap::new();
-        for game in self.games.iter().filter(|g| g.only_its_title_is_known()) {
+        for game in &self.games {
+            if !game.only_its_title_is_known() || !open(game.archive.id) {
+                continue;
+            }
             *systems.entry(game.platform.as_str()).or_default() += 1;
         }
         systems

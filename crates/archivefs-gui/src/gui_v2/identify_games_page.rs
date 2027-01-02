@@ -153,8 +153,13 @@ struct Card {
     installed: usize,
 }
 
-fn know_titles(cards: &mut [Card], library: &super::library::Library) {
-    let known = library.titles_known();
+fn know_titles(
+    cards: &mut [Card],
+    library: &super::library::Library,
+    counts: Option<&CollectionCounts>,
+) {
+    let known =
+        library.titles_known(|id| counts.is_none_or(|counts| counts.by_game.contains_key(&id)));
     for card in cards {
         card.tally.title_known = known.get(card.platform.as_str()).copied().unwrap_or(0);
     }
@@ -316,7 +321,7 @@ impl App {
                         ),
                     })
                     .collect();
-                know_titles(&mut cards, &self.library);
+                know_titles(&mut cards, &self.library, None);
                 if waiting {
                     // Not kept: the numbers are still being worked out.
                     return cards;
@@ -324,7 +329,11 @@ impl App {
                 cards
             }
         };
-        know_titles(&mut cards, &self.library);
+        know_titles(
+            &mut cards,
+            &self.library,
+            self.auto_identify.counts.as_ref(),
+        );
         self.identify_games.cards = Some((made, cards.clone()));
         cards
     }
