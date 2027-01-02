@@ -83,7 +83,7 @@ pub fn advice_for(platform: &str, extension: &str) -> String {
             Some("A TOSEC \"Commodore Amiga - Games - [ADF]\" catalogue lists floppy images.")
         }
         ("Amiga" | "AmigaCD32", "hdf") => Some(
-            "No public catalogue lists Amiga hard-disk images (.hdf), so these cannot be verified by catalogue.",
+            "No public catalogue lists Amiga hard-disk images (.hdf), so these cannot be verified by catalogue. For a WHDLoad image EmuWiz reads the game name and install version from inside the file instead.",
         ),
         ("NES", "fds") => Some(
             "A No-Intro Famicom Disk System catalogue lists .fds files, but library copies are often stored differently from its entries. EmuWiz cannot yet verify .fds files reliably.",

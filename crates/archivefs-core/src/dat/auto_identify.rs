@@ -111,8 +111,15 @@ pub enum AutoPhase {
 
 #[derive(Clone, Debug)]
 pub enum AutoPassProgress {
-    Phase { phase: AutoPhase, games: usize },
+    Phase {
+        phase: AutoPhase,
+        games: usize,
+    },
     Run(ReauditProgress),
+    /// The pass has checked its games and goes on with other work: what
+    /// [`AutoPassReport::games_saved`] will say. Sent by the caller, and only
+    /// when something was saved.
+    GamesSaved(Option<Vec<i64>>),
 }
 
 /// Why a pass did not start, or stopped before reading everything planned.
@@ -153,6 +160,8 @@ pub struct AutoPassReport {
     /// An update of the catalogues arrived during the pass: what it planned
     /// is out of date, so the next pass plans afresh (set by the caller).
     pub catalogues_changed: bool,
+    /// Titles read from inside files beside the pass (set by the caller).
+    pub titles_read: u64,
     /// The line logged when the pass ended: why, what it read and settled,
     /// and whether its plan was kept.
     pub end_line: String,
@@ -282,6 +291,15 @@ impl AutoPassReport {
     /// Rows written to the library: the caller reloads it when non-zero.
     pub fn saved(&self) -> usize {
         self.reports().map(|r| r.saved).sum()
+    }
+    /// The games those rows are about; `None` when more than single games
+    /// can read differently now (the catalogues themselves changed).
+    pub fn games_saved(&self) -> Option<Vec<i64>> {
+        (!self.catalogues_changed).then(|| {
+            self.reports()
+                .flat_map(|r| r.saved_games.iter().copied())
+                .collect()
+        })
     }
     /// Whether another pass straight away would find more to read. Only
     /// after a pass that saved something, or that kept the rest of its plan:

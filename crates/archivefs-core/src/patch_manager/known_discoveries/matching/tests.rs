@@ -36,6 +36,28 @@ fn only(system: &str, entry: &str, game: &str) -> Option<MatchGap> {
 }
 
 #[test]
+fn a_package_shows_the_original_games_discoveries_and_never_as_verified() {
+    let list = list(&[
+        ("p", "PSP", "Fighter, The (Europe)", SHA, ""),
+        ("other", "PSP", "Racer (Europe)", OTHER, ""),
+    ]);
+    let mut game = KnownGame {
+        catalogue_names: vec!["Fighter, The (Europe)".into()],
+        sha1s: vec![OTHER.into()],
+        content_hashed: true,
+        ..file("PS3", "NPEH00000")
+    };
+    assert!(list.for_game(&game).is_empty());
+    game.made_for = Some("PSP".into());
+    let found = list.for_game(&game);
+    assert_eq!(found.len(), 1);
+    assert!(!found[0].verified());
+    assert_eq!(found[0].fit(), Fit::Other);
+    let why = found[0].gap.as_ref().unwrap().explain();
+    assert!(why.contains("the original PSP game"), "{why}");
+}
+
+#[test]
 fn only_the_complete_checksum_verifies_whatever_the_file_is_called() {
     let list = list(&[("e", GBA, "Wario Land 4 (USA, Europe)", SHA, "")]);
     let mut game = file("Game Boy Advance", "renamed by hand");

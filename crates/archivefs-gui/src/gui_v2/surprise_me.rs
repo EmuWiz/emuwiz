@@ -423,7 +423,12 @@ impl App {
                         .italics()
                         .color(theme::SECONDARY_TEXT),
                 );
-                super::title_fit::title_label(ui, &game.title, theme::TextRole::SectionTitle, 2);
+                super::title_fit::title_label(
+                    ui,
+                    game.title_to_read(),
+                    theme::TextRole::SectionTitle,
+                    2,
+                );
                 ui.label(RichText::new(game.system_name()).color(theme::SECONDARY_TEXT));
                 ui.small(game.status());
                 ui.add_space(theme::SPACE_SM);
