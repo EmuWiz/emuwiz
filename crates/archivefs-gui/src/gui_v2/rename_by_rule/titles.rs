@@ -430,6 +430,30 @@ pub(super) fn mark_read_only_for_tests(path: &Path) {
 }
 
 /// Title only for no other reason than read-only storage.
+/// What is said once above a list in which no game gets a new file name and
+/// one reason holds for all of them. `None` when the reasons differ or have
+/// words of their own (arcade sets, files holding several versions).
+pub(super) fn all_keep_their_names(rows: &[RuleRow]) -> Option<&'static str> {
+    if rows.is_empty() {
+        return None;
+    }
+    if rows.iter().all(|row| {
+        row_title_only(row)
+            && !super::arcade_set(row)
+            && !super::several_entries(row)
+            && !only_read_only(&row.source)
+    }) {
+        return Some(
+            "These games keep their file names (games in collection archives, and 7z or RAR files that EmuWiz has not matched to one game). Change their library titles instead.",
+        );
+    }
+    rows.iter()
+        .all(|row| only_read_only(&row.source) && !super::arcade_set(row))
+        .then_some(
+            "These files are read-only here, so they keep their names. Their library titles can change.",
+        )
+}
+
 fn only_read_only(path: &Path) -> bool {
     known_read_only(path)
         && scummvm_reason(path).is_none()

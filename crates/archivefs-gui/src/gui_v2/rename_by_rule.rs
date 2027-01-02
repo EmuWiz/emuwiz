@@ -4857,6 +4857,28 @@ mod tests {
         );
     }
 
+    /// The sentence above a list names its own reason: never "collection
+    /// archives and 7z files" for arcade sets or for a mixed list.
+    #[test]
+    fn the_line_for_a_list_that_keeps_its_names_gives_the_right_reason() {
+        use archivefs_core::dat::rom_organisation::name_sources as names;
+        let kept = |file: &str, why: &str| {
+            let mut row = synthetic_row(1, Vec::new());
+            row.source = format!("/library/{file}").into();
+            row.preview = Err(why.into());
+            row
+        };
+        let arcade = kept("madeup.zip", names::ARCADE_SET_NAMED_ROW);
+        let inside = kept("ratarmount/a.nes", names::IN_COLLECTION_ARCHIVE);
+        let said = |rows: &[RuleRow]| titles::all_keep_their_names(rows);
+        assert_eq!(said(&[]), None);
+        assert_eq!(said(std::slice::from_ref(&arcade)), None);
+        assert!(
+            said(std::slice::from_ref(&inside)).is_some_and(|w| w.contains("collection archives"))
+        );
+        assert_eq!(said(&[inside, arcade]), None);
+    }
+
     /// A 7z or RAR that may not be renamed is no fault of the file either.
     #[test]
     fn a_7z_or_rar_that_keeps_its_name_needs_no_review() {

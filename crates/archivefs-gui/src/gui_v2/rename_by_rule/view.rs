@@ -1114,17 +1114,14 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
         ui.horizontal_wrapped(|ui| rename_button(ui, state, busy, actions));
     }
     if state.ready_count() == 0
-        && !state.rows.is_empty()
-        && state.memoised("all title only".to_owned(), || {
-            state.rows.iter().all(super::titles::row_title_only)
+        && let Some(words) = state.memoised("all title only".to_owned(), || {
+            super::titles::all_keep_their_names(&state.rows)
         })
     {
         ui.label(
-            egui::RichText::new(
-                "These games keep their file names (games in collection archives, and 7z or RAR files that EmuWiz has not matched to one game). Change their library titles instead.",
-            )
-            .size(page_kit::SMALL)
-            .color(blue::SECONDARY_TEXT),
+            egui::RichText::new(words)
+                .size(page_kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
         );
     } else {
         let kept = crate::gui_v2::frame_watch::timed("header: kept names", || {
