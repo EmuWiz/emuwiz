@@ -313,6 +313,9 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut 
         egui::ScrollArea::both()
             .id_salt("your-systems")
             .max_height(320.0)
+            // Low on the page no height is left over, and the rows would be
+            // cut off below the headings.
+            .min_scrolled_height(320.0)
             .show(ui, |ui| {
                 egui::Grid::new("your-systems-grid")
                     .striped(true)
@@ -588,6 +591,47 @@ mod tests {
         assert!(!matches(&rows[0], "amiga", Filter::All));
         assert!(!matches(&rows[0], "", Filter::HasUnidentified));
         assert!(!matches(&rows[0], "", Filter::NeedsChoice));
+    }
+
+    #[test]
+    fn the_rows_are_drawn_when_the_table_is_low_on_the_page() {
+        let card_height = |systems: &[&str]| {
+            let folder = tempfile::tempdir().unwrap();
+            let mut view = DatSourcesPageState::load_with_transaction_dir(
+                folder.path().join("dat_sources.toml"),
+                Vec::new(),
+                TrustedRoots::none(),
+                folder.path().to_path_buf(),
+            )
+            .view();
+            view.catalogue_coverage = systems.iter().map(|system| covered(system)).collect();
+            let mut ui_state = DatSourcesPageUi::default();
+            let context = egui::Context::default();
+            let mut height = 0.0;
+            // The later frames have the sizes the first one measured.
+            for _ in 0..3 {
+                let _ = context.run(egui::RawInput::default(), |context| {
+                    egui::CentralPanel::default().show(context, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(40.0)
+                            .show(ui, |ui| {
+                                height = ui
+                                    .scope(|ui| show(ui, &view, &mut ui_state))
+                                    .response
+                                    .rect
+                                    .height();
+                            });
+                    });
+                });
+            }
+            height
+        };
+        // Each further row makes the card taller; cut off, they would not.
+        let (few, more) = (
+            card_height(&["Amiga", "NES", "SNES"]),
+            card_height(&["Amiga", "NES", "SNES", "Game Boy", "PlayStation"]),
+        );
+        assert!(more > few + 30.0, "{few} {more}");
     }
 
     #[test]
