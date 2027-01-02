@@ -250,18 +250,20 @@ impl App {
     /// only that game's results, and nothing when it has none.
     pub(super) fn museum_research_results(&mut self, ui: &mut egui::Ui) {
         let open_game = self.cheats_centre.known.museum_game();
-        let collection = match &self.rosetta.bridge {
-            Ok(bridge) => bridge.collection_root(),
-            Err(why) => {
-                if open_game.is_none() {
-                    heading(ui);
-                    small(ui, bridge_problem_text(why));
-                    ui.add_space(kit::GAP);
-                }
-                return;
-            }
+        // Reading results needs the folder only: tools that are out of date or
+        // not working must not make results that are there disappear.
+        let (root, problem) = match &self.rosetta.bridge {
+            Ok(bridge) => (bridge.collection_root(), None),
+            Err(why) => (None, Some(bridge_problem_text(why))),
         };
-        let Some(collection) = collection else {
+        let folder = self.rosetta.folder.trim();
+        let root = root.or_else(|| (!folder.is_empty()).then(|| PathBuf::from(folder)));
+        let Some(collection) = root else {
+            if let (None, Some(problem)) = (open_game, problem) {
+                heading(ui);
+                small(ui, problem);
+                ui.add_space(kit::GAP);
+            }
             return;
         };
         let library = self.library.clone();
@@ -280,7 +282,19 @@ impl App {
             .iter()
             .filter(|game| open_game.is_none() || game.library == open_game)
             .collect();
-        if open_game.is_some() && games.is_empty() {
+        if let Some(problem) = problem
+            && look.games.is_empty()
+            && look.unfinished == 0
+        {
+            // No tools and no results: the folder has not been set up.
+            if open_game.is_none() {
+                heading(ui);
+                small(ui, problem);
+                ui.add_space(kit::GAP);
+            }
+            return;
+        }
+        if open_game.is_some() && games.is_empty() && look.unavailable.is_empty() {
             return;
         }
         heading(ui);

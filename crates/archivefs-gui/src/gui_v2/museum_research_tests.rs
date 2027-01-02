@@ -136,3 +136,30 @@ fn a_run_that_stopped_early_is_not_called_nothing_found() {
     assert!(row_words(&look.games[0]).ends_with("nothing found"));
     assert!(unfinished_words(look.unfinished).starts_with("1 research run stopped"));
 }
+
+/// Tools that do not work must not make results that are there disappear:
+/// reading them needs the folder only.
+#[test]
+fn results_stay_listed_when_the_research_tools_do_not_work() {
+    use crate::gui_v2::tests::{fixture, frame, text_pos};
+    let folder = tempfile::tempdir().unwrap();
+    let run = (folder.path())
+        .join("systems/snes/moss-kingdom/01234567")
+        .join("local-20261230T100000Z");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(run.join("SHA1"), SHA).unwrap();
+    std::fs::write(run.join("REPORT.md"), "# Moss Kingdom\n").unwrap();
+    std::fs::write(run.join("recipes.json"), r#"[{"title":"Level select"}]"#).unwrap();
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    assert!(app.rosetta.bridge.is_err());
+    app.rosetta.folder = folder.path().display().to_string();
+    app.router.current = Route::Tool(ToolPage::RosettaMuseum);
+    let size = [1280.0, 4000.0];
+    let shown = (0..100).any(|_| {
+        let output = frame(&context, &mut app, size);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        text_pos(&output, "Level select").is_some()
+    });
+    assert!(shown, "the finding is listed without working tools");
+}
