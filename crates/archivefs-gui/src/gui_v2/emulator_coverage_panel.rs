@@ -216,7 +216,7 @@ fn chip(state: &CoverageState) -> (&'static str, Chip) {
     match state {
         // An emulator that is there is not yet a game that plays.
         CoverageState::Working { .. } | CoverageState::Alternative { .. } => {
-            ("Not tried yet", Chip::Neutral)
+            ("Not confirmed yet", Chip::Neutral)
         }
         CoverageState::NeedsBios { .. } => ("Needs BIOS", Chip::Attention),
         CoverageState::Available { .. } => ("Not set up", Chip::Attention),
@@ -271,6 +271,38 @@ fn has_emulator(state: &CoverageState) -> bool {
     )
 }
 
+/// The line of one system: what is there, and what is missing and where it
+/// belongs.
+fn row_line(row: &SystemCoverage, rom_folder: Option<&std::path::Path>) -> String {
+    let words = match &row.state {
+        CoverageState::NeedsBios { .. } => format!(
+            "{}. {}",
+            describe(&row.state),
+            super::mame_software_setup::where_it_belongs(rom_folder)
+        ),
+        CoverageState::Unsupported if row.system == DRAGON => {
+            "EmuWiz can start this system's .cas tapes in XRoar, once XRoar and the computer's own ROM file are set up. It cannot start other file types yet.".to_string()
+        }
+        state => describe(state),
+    };
+    format!("{} ({}): {words}", row.system, row.items)
+}
+
+/// Has a route of its own (XRoar, tapes only), which the table does not list.
+const DRAGON: &str = "Dragon / Tandy CoCo";
+
+/// What Play says is wrong with the emulator a system uses, if anything is.
+/// Only where no RetroArch core could play the system either: a system that
+/// plays is never marked for an emulator it does not need.
+fn not_ready<'a>(system: &str, play: Option<&'a super::environment::PlayState>) -> Option<&'a str> {
+    let only_this = archivefs_core::emulator_coverage::SYSTEM_PREFERENCES
+        .iter()
+        .any(|row| row.system.eq_ignore_ascii_case(system) && row.cores.is_empty());
+    play.filter(|_| only_this)
+        .filter(|play| play.kind != super::environment::PlayStateKind::Ready)
+        .map(|play| play.sentence.as_str())
+}
+
 /// The chip of one system: "Launch-tested" only on the person's own word, and
 /// only while the emulator it was given for is the one there now.
 fn row_chip(state: &CoverageState, tested: Option<&Tested>) -> (&'static str, Chip) {
@@ -297,7 +329,7 @@ fn steps_line(
         None => "checked when you open a game",
     };
     let launch = tested.map_or_else(
-        || "not yet. Play a game, then press \"It worked\" on its page".to_string(),
+        || "not confirmed yet. Play works as usual; after a game worked, press \"It worked\" on its page".to_string(),
         |tested| {
             let mut words = super::played_page::when_local(tested.unix);
             if !tested.emulator.is_empty() {
@@ -319,14 +351,14 @@ fn steps_line(
 
 /// Play's answer for the emulator a system uses: `None` where Play has none
 /// of its own (RetroArch cores, for example).
-fn configured(state: &CoverageState, environment: &EnvironmentSnapshot) -> Option<bool> {
+fn play_of<'a>(
+    state: &CoverageState,
+    environment: &'a EnvironmentSnapshot,
+) -> Option<&'a super::environment::PlayState> {
     let (CoverageState::Working { via } | CoverageState::Alternative { via, .. }) = state else {
         return None;
     };
-    environment
-        .play_states
-        .get(&via.to_ascii_lowercase())
-        .map(|play| play.kind == super::environment::PlayStateKind::Ready)
+    environment.play_states.get(&via.to_ascii_lowercase())
 }
 
 fn summary(rows: &[SystemCoverage], tested: &BTreeMap<String, Tested>) -> String {
@@ -459,29 +491,37 @@ impl App {
                     "Every game system",
                     false,
                     |ui| {
+                        let rom_folder = super::mame_software_setup::rom_folder();
                         for row in &rows {
+                            let play = play_of(&row.state, environment);
+                            let wrong = not_ready(&row.system, play);
                             ui.horizontal_wrapped(|ui| {
-                                let (label, kind) = if unread.is_some() && has_emulator(&row.state)
+                                let (label, kind) = if wrong.is_some() {
+                                    ("Needs attention", Chip::Attention)
+                                } else if row.state == CoverageState::Unsupported
+                                    && row.system == DRAGON
                                 {
+                                    ("Tapes only", Chip::Neutral)
+                                } else if unread.is_some() && has_emulator(&row.state) {
                                     ("Emulator installed", Chip::Neutral)
                                 } else {
                                     row_chip(&row.state, tested.get(&row.system))
                                 };
                                 status_chip(ui, label, kind);
                                 ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} ({}): {}",
-                                        row.system,
-                                        row.items,
-                                        describe(&row.state)
-                                    ))
-                                    .size(page_kit::SMALL),
+                                    egui::RichText::new(row_line(row, rom_folder.as_deref()))
+                                        .size(page_kit::SMALL),
                                 );
                             });
+                            if let Some(wrong) = wrong.filter(|words| !words.is_empty()) {
+                                ui.label(egui::RichText::new(wrong).size(page_kit::SMALL));
+                            }
                             if unread.is_none()
                                 && let Some(steps) = steps_line(
                                     &row.state,
-                                    configured(&row.state, environment),
+                                    play.map(|play| {
+                                        play.kind == super::environment::PlayStateKind::Ready
+                                    }),
                                     tested.get(&row.system),
                                 )
                             {
@@ -604,7 +644,7 @@ mod tests {
         let label = |row: &SystemCoverage| row_chip(&row.state, tested.get(&row.system)).0;
         assert_eq!(label(&rows[0]), "Launch-tested");
         assert_eq!(label(&rows[1]), "Tested before a change");
-        assert_eq!(label(&rows[2]), "Not tried yet");
+        assert_eq!(label(&rows[2]), "Not confirmed yet");
         let said = summary(&rows, &tested);
         assert!(
             said.starts_with("You have seen a game work on 1 of your 3 game systems."),
@@ -613,7 +653,10 @@ mod tests {
         assert!(said.contains("2 others have an emulator"), "{said}");
         let steps = steps_line(&rows[2].state, Some(false), None).unwrap();
         assert!(steps.contains("Configured: no"), "{steps}");
-        assert!(steps.contains("Launch-tested: not yet"), "{steps}");
+        assert!(
+            steps.contains("Launch-tested: not confirmed yet"),
+            "{steps}"
+        );
         // No emulator any more: an old word does not make it ready.
         let gone = CoverageState::NoLaunchSupport;
         assert_eq!(
@@ -621,6 +664,51 @@ mod tests {
             "EmuWiz can't start it yet"
         );
         assert_eq!(steps_line(&gone, None, tested.get("PSP")), None);
+    }
+
+    /// The owner's Archimedes, Dragon and Switch: what is missing, and where.
+    #[test]
+    fn a_system_that_cannot_start_says_what_is_missing_and_where_it_belongs() {
+        use super::super::environment::{PlayState, PlayStateKind};
+        let needs = SystemCoverage {
+            system: "Acorn Archimedes".into(),
+            items: 588,
+            state: CoverageState::NeedsBios {
+                via: "MAME".into(),
+                file: "aa310.zip".into(),
+            },
+        };
+        let said = row_line(&needs, Some(std::path::Path::new("/games/mame/roms")));
+        assert!(said.contains("Needs BIOS: aa310.zip"), "{said}");
+        assert!(said.contains("Put it in /games/mame/roms"), "{said}");
+        assert!(row_line(&needs, None).contains("the ROM folder MAME is set to use"));
+        let dragon = SystemCoverage {
+            system: DRAGON.into(),
+            items: 2,
+            state: CoverageState::Unsupported,
+        };
+        assert!(row_line(&dragon, None).contains(".cas tapes in XRoar"));
+
+        let switch = CoverageState::Working {
+            via: "Ryujinx".into(),
+        };
+        let mut environment = EnvironmentSnapshot::default();
+        assert_eq!(not_ready("Switch", play_of(&switch, &environment)), None);
+        environment.play_states.insert(
+            "ryujinx".into(),
+            PlayState {
+                kind: PlayStateKind::NeedsAttention,
+                sentence: "no keys yet".into(),
+                starts: None,
+            },
+        );
+        assert_eq!(
+            not_ready("Switch", play_of(&switch, &environment)),
+            Some("no keys yet")
+        );
+        // RetroArch plays the C64 too: nothing is marked there.
+        let play = environment.play_states.get("ryujinx");
+        assert_eq!(not_ready("Commodore 64", play), None);
     }
 
     #[test]

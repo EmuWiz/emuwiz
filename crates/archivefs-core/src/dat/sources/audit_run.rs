@@ -855,6 +855,7 @@ pub fn run_dat_audit_with_targets(
         request.platform.as_deref(),
         trusted,
         cancel,
+        &mut unhashed,
     );
     unhashed.extend(match_raw_disks_with_dim_images(
         &mut report.entries,
@@ -1354,6 +1355,16 @@ fn match_zipped_raw_disks_with_dim_images(
     changed
 }
 
+/// A file whose second read, for the bytes after its header, failed.
+fn header_not_read_again(path: &Path) -> UnhashedFile {
+    UnhashedFile {
+        detail: "the game could not be read again to compare it without its header; it is read \
+                 again later"
+            .into(),
+        ..crate::dat::dim_contents::not_read_again(path)
+    }
+}
+
 /// S03-05 for one catalogue. `platform` is the request's platform: the
 /// catalogue's assigned system, or the system library verification proved
 /// from the catalogue's own header. Without one, or for a platform with no
@@ -1370,6 +1381,7 @@ fn match_one_catalogue_after_header_removal(
     platform: Option<&str>,
     trusted: &TrustedRoots,
     cancel: &AtomicBool,
+    unread: &mut Vec<UnhashedFile>,
 ) -> std::collections::BTreeMap<String, crate::dat::header_match::HeaderRemovalMatch> {
     use crate::dat::header_match::{
         HeaderHashOutcome, extension_fits_kind, hash_after_header, header_kind_for_platform,
@@ -1393,10 +1405,15 @@ fn match_one_catalogue_after_header_removal(
         let Some(fingerprint) = fingerprints.get(&entry.local_path) else {
             continue;
         };
-        let HeaderHashOutcome::Hashed(header_match) =
-            hash_after_header(path, trusted, cancel, kind, fingerprint)
-        else {
-            continue;
+        let header_match = match hash_after_header(path, trusted, cancel, kind, fingerprint) {
+            HeaderHashOutcome::Hashed(found) => found,
+            HeaderHashOutcome::Rejected(_) => continue,
+            HeaderHashOutcome::Refused => {
+                // Not read is not "in no catalogue".
+                entry.verdict = AuditVerdict::NoUsableEvidence;
+                unread.push(header_not_read_again(path));
+                continue;
+            }
         };
         let headerless = KnownFileEvidence::new(entry.local_path.clone(), &entry.local_filename)
             .with_size(header_match.headerless_size)
@@ -1816,6 +1833,7 @@ pub fn run_combined_dat_audit_with_targets(
             verdict: combined.verdict,
         });
     }
+    let mut unread = Vec::new();
     let header_matches = match_after_header_removal(
         &mut entries,
         &mut evidence_sources,
@@ -1823,6 +1841,7 @@ pub fn run_combined_dat_audit_with_targets(
         &loaded,
         trusted,
         cancel,
+        &mut unread,
     );
     if cancelled(cancel) {
         return Err(DatAuditError::Cancelled);
@@ -1900,7 +1919,11 @@ pub fn run_combined_dat_audit_with_targets(
         evidence_sources,
         archives,
         sets: Vec::new(),
-        unhashed: hashed.unhashed,
+        unhashed: {
+            let mut unhashed = hashed.unhashed;
+            unhashed.append(&mut unread);
+            unhashed
+        },
         files_scanned: hashed.scan.files.len(),
         bytes_hashed: hashed.bytes_hashed,
         archive_bytes_hashed,
@@ -1944,6 +1967,7 @@ fn match_after_header_removal(
     loaded: &[LoadedCombinedCatalogue],
     trusted: &TrustedRoots,
     cancel: &AtomicBool,
+    unread: &mut Vec<UnhashedFile>,
 ) -> std::collections::BTreeMap<String, crate::dat::header_match::HeaderRemovalMatch> {
     use crate::dat::header_match::{
         HeaderHashOutcome, extension_fits_kind, hash_after_header, header_kind_for_platform,
@@ -1988,10 +2012,15 @@ fn match_after_header_removal(
         else {
             continue;
         };
-        let HeaderHashOutcome::Hashed(header_match) =
-            hash_after_header(path, trusted, cancel, *kind, fingerprint)
-        else {
-            continue;
+        let header_match = match hash_after_header(path, trusted, cancel, *kind, fingerprint) {
+            HeaderHashOutcome::Hashed(found) => found,
+            HeaderHashOutcome::Rejected(_) => continue,
+            HeaderHashOutcome::Refused => {
+                // Not read is not "in no catalogue".
+                entry.verdict = AuditVerdict::NoUsableEvidence;
+                unread.push(header_not_read_again(path));
+                continue;
+            }
         };
         let headerless = KnownFileEvidence::new(entry.local_path.clone(), &entry.local_filename)
             .with_size(header_match.headerless_size)
@@ -5756,6 +5785,49 @@ game (
             "{:?}",
             only_verdict(&outcome)
         );
+    }
+
+    /// A mounted archive that returns other bytes on the second read: the
+    /// game was not read, which is not "in no catalogue".
+    #[test]
+    fn s03_05_an_unreliable_second_read_is_not_a_missing_game() {
+        use crate::identity_source::hashing::FileFingerprint;
+        use crate::identity_source::mounted_reads::{pretend, stored_zip};
+        let (right, _) = nes_file(1, 0, 16 * 1024);
+        let mut wrong = right.clone();
+        *wrong.last_mut().unwrap() ^= 1;
+        let tree = tempfile::tempdir().unwrap();
+        let (view, zip) = (tree.path().join("view"), tree.path().join("games.zip"));
+        std::fs::create_dir(&view).unwrap();
+        stored_zip(&zip, &[("game.nes", &right)]);
+        pretend(&view, &zip);
+        let path = view.join("game.nes");
+        let dat = tree.path().join("catalogue.dat");
+        std::fs::write(&dat, headerless_dat(&[("Other", "Other.nes", b"other")])).unwrap();
+        let index = DatIndex::build(&parse_dat_file(&dat, DatLimits::default()).unwrap().dat);
+        let verdict = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            let name = path.to_str().unwrap().to_string();
+            let mut entries = vec![AuditEntry {
+                local_path: name.clone(),
+                local_filename: "game.nes".into(),
+                verdict: AuditVerdict::NotInDat,
+            }];
+            let seen = [(name, FileFingerprint::observe(&path).unwrap())].into();
+            let mut unread = Vec::new();
+            match_one_catalogue_after_header_removal(
+                &mut entries,
+                &seen,
+                &index,
+                Some("NES"),
+                &TrustedRoots::none(),
+                &AtomicBool::new(false),
+                &mut unread,
+            );
+            (entries.remove(0).verdict, unread.len())
+        };
+        assert_eq!(verdict(&right), (AuditVerdict::NotInDat, 0));
+        assert_eq!(verdict(&wrong), (AuditVerdict::NoUsableEvidence, 1));
     }
 
     #[test]

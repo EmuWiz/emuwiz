@@ -316,6 +316,7 @@ pub use database::{
     INSTALLED_GAME_ARCHIVE_KIND, INSTALLED_GAME_PLATFORM_SOURCE, INSTALLED_GAMES_SOURCE_ROLE,
     InstalledCheck, InstalledGameRow, InstalledInventory, InstalledSyncOutcome,
 };
+pub use database::{InsideTitlesRun, SavedInsideTitle, inside_titles_path, read_inside_titles};
 pub use database::{KeptElsewhere, SourceRecordsPreview, SourceRecordsRemoved};
 pub use database::{MAX_SCAN_HISTORY_RUNS, RecordedScanCounts, ScanRunCoverage, ScanRunRecord};
 pub use database::{MemberKeyEvidence, MemberKeyScope, StoredMemberKey, member_key_from_saved};

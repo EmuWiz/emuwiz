@@ -40,6 +40,8 @@ struct RunCache {
     sidecars: HashMap<PathBuf, Result<Sidecars, String>>,
     journals: HashMap<PathBuf, Journals>,
     saves: SaveSearchIndex,
+    /// The run only makes a list of proposals (see [`proposing`]).
+    proposes: bool,
     present_names: Option<NameIndex>,
 }
 
@@ -88,6 +90,35 @@ pub(crate) fn scoped<T>(work: impl FnOnce() -> T) -> T {
     }
     let _end = End(started);
     work()
+}
+
+/// Marks the running scope as one that only proposes names. It may take from
+/// the library that a linked game is a file instead of following the link:
+/// games can be links into remote storage, and asking there about every link
+/// of a folder took 19 s for one game. An Apply never runs in such a scope,
+/// so it looks at every link itself.
+pub(crate) fn proposing() {
+    RUN.with(|run| {
+        if let Some(run) = run.borrow_mut().as_mut() {
+            run.proposes = true;
+        }
+    });
+}
+
+/// In a scope that only proposes: tells the save search which links in
+/// `folder` the library knows as files. Does nothing anywhere else.
+pub(crate) fn note_linked_files(database: &crate::Database, folder: &Path) {
+    if !RUN.with(|run| run.borrow().as_ref().is_some_and(|run| run.proposes)) {
+        return;
+    }
+    with_save_index(|index| {
+        let links = index.links_to_judge(folder);
+        if !links.is_empty()
+            && let Ok(files) = database.paths_recorded_as_files(&links)
+        {
+            index.take_as_files(files);
+        }
+    });
 }
 
 fn active() -> bool {
