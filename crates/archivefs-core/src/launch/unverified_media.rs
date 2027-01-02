@@ -300,10 +300,12 @@ fn cached(path: &Path, platform_id: &str) -> Option<ResolvedIdentity> {
             game_key,
         });
     }
-    // No turn to read it is no answer, so it is not remembered as one.
-    let _turn = crate::identity_source::mounted_reads::turn_for_a_short_read(path).ok()?;
+    // Read without its turn, the answer is not remembered.
+    let turn = crate::identity_source::mounted_reads::turn_for_a_short_read(path);
     let derived = platform_media_key(path, platform_id);
-    if let Ok(mut guard) = cache().lock() {
+    if turn.is_ok()
+        && let Ok(mut guard) = cache().lock()
+    {
         if guard.len() >= CACHE_LIMIT {
             guard.clear();
         }
@@ -333,9 +335,7 @@ pub enum MediaSystemEvidence {
 /// compares them with `platform_id`.
 pub fn media_system_evidence(path: &Path, platform_id: &str) -> MediaSystemEvidence {
     use crate::platform::detect::{DetectionRequest, DetectionSource, detect_platform_report};
-    let Ok(_turn) = crate::identity_source::mounted_reads::turn_for_a_short_read(path) else {
-        return MediaSystemEvidence::Silent;
-    };
+    let _turn = crate::identity_source::mounted_reads::turn_for_a_short_read(path);
     let same = |other: &str| {
         other == platform_id
             || crate::platform::equivalent_platform_ids(platform_id).contains(&other)
@@ -520,12 +520,12 @@ pub fn media_system_evidence_cached(path: &Path, platform_id: &str) -> MediaSyst
     {
         return *hit;
     }
-    // Not remembered when the file could not be read in its turn.
-    let Ok(_turn) = crate::identity_source::mounted_reads::turn_for_a_short_read(path) else {
-        return MediaSystemEvidence::Silent;
-    };
+    // Read without its turn, the answer is not remembered.
+    let turn = crate::identity_source::mounted_reads::turn_for_a_short_read(path);
     let answer = media_system_evidence(path, platform_id);
-    if let Ok(mut guard) = cache.lock() {
+    if turn.is_ok()
+        && let Ok(mut guard) = cache.lock()
+    {
         if guard.len() >= CACHE_LIMIT {
             guard.clear();
         }
@@ -594,7 +594,8 @@ pub fn platform_lists_extension(platform_id: &str, extension: &str) -> bool {
 }
 
 fn platform_media_key(path: &Path, platform_id: &str) -> Option<String> {
-    let _turn = crate::identity_source::mounted_reads::turn_for_a_short_read(path).ok()?;
+    // Without the turn it is read all the same: Play compares the answer.
+    let _turn = crate::identity_source::mounted_reads::turn_for_a_short_read(path);
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)

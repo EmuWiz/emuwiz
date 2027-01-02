@@ -49,6 +49,8 @@ const PAGE_FIRST: Duration = Duration::from_millis(1500);
 /// How long a short read waits for its turn. A long read gives way between two
 /// blocks, so only a mount that has stopped answering takes this long.
 const SHORT_READ_WAITS: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
+/// How long a wait in vain counts for the next short reads of the archive.
+const WAITED_LASTS: Duration = Duration::from_secs(30);
 /// For each file a page asked for: the archive it is read from one at a time,
 /// if that is so, and when this was looked up.
 static LOOKED_UP: Mutex<Option<LookedUp>> = Mutex::new(None);
@@ -273,12 +275,13 @@ fn take(archive: &Path, file: &Path) -> Option<Turn> {
 #[derive(Debug)]
 pub(crate) struct NotNow;
 
-pub(crate) const NOT_NOW: &str = "Another game in the same mounted archive was being read, so this one could not be read reliably. Nothing about it was decided; try again in a moment.";
+pub(crate) const NOT_NOW: &str = "Another game in the same mounted archive was being read, so this one may not have been read reliably. Nothing was saved about it; try again in a moment.";
 
 /// The turn for a short read of `path` (who is this game: Play's own checks,
 /// Game Details, a scan), on a thread that may wait. It goes before a long
-/// read, which lets it in between two blocks. Nothing of the file may be
-/// concluded from [`NotNow`].
+/// read, which lets it in between two blocks. After [`NotNow`] the file may be
+/// read to compare it with what is known; nothing found so is saved, and what
+/// is not found says nothing.
 pub(crate) fn turn_for_a_short_read(path: &Path) -> Result<Option<Turn>, NotNow> {
     short_read_within(path, SHORT_READ_WAITS)
 }
@@ -287,17 +290,28 @@ fn short_read_within(path: &Path, limit: Duration) -> Result<Option<Turn>, NotNo
     let Some(member) = member_at(path, None).filter(|member| member.one_at_a_time) else {
         return Ok(None);
     };
-    let until = Instant::now() + limit;
+    // One Play asks several times: it waits for the same archive once.
+    static GAVE_UP: Mutex<Option<(PathBuf, Instant)>> = Mutex::new(None);
+    let gave_up = || GAVE_UP.lock().unwrap_or_else(PoisonError::into_inner);
+    let waited = gave_up()
+        .as_ref()
+        .is_some_and(|(archive, at)| *archive == member.archive && at.elapsed() < WAITED_LASTS);
+    let until = Instant::now() + if waited { Duration::ZERO } else { limit };
     loop {
         {
             let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(turn) = take(&member.archive, &member.file) {
                 asked.take_if(|(waited_for, _)| *waited_for == member.archive);
+                drop(asked);
+                gave_up().take_if(|(archive, _)| *archive == member.archive);
                 return Ok(Some(turn));
             }
             *asked = Some((member.archive.clone(), Instant::now()));
         }
         if Instant::now() >= until {
+            if !waited {
+                *gave_up() = Some((member.archive, Instant::now()));
+            }
             return Err(NotNow);
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -570,14 +584,13 @@ mod tests {
         let held = member_at(&a, None).unwrap().wait_for_turn(None).unwrap();
         assert!(matches!(short(&a), Ok(Some(_))), "the same game");
         assert!(short(&b).is_err());
-        let report = {
-            std::fs::create_dir(&point).unwrap();
-            std::fs::write(&b, b"b").unwrap();
-            crate::game_identity::inspect_catalogued_game_identity(&b, Some("PlayStation"))
-        };
-        assert!(!report.complete);
-        assert_eq!(report.warnings, [NOT_NOW]);
+        std::fs::create_dir(&point).unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        let inspect =
+            || crate::game_identity::inspect_catalogued_game_identity(&b, Some("PlayStation"));
+        assert!(inspect().read_out_of_turn());
         drop(held);
+        assert!(!inspect().read_out_of_turn());
         assert!(matches!(short(&b), Ok(Some(_))));
     }
 

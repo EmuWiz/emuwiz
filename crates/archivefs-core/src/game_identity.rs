@@ -767,6 +767,15 @@ mod path_bytes_serde {
 }
 
 impl GameIdentityReport {
+    /// The file was read while another of its mounted archive was being read:
+    /// what was found can be compared with what is known, never saved, and
+    /// what was not found says nothing.
+    pub(crate) fn read_out_of_turn(&self) -> bool {
+        self.warnings
+            .iter()
+            .any(|warning| warning == crate::identity_source::mounted_reads::NOT_NOW)
+    }
+
     /// Records a DAT-verified Atari ST / Amstrad CPC identity on this report.
     /// The only producer of [`IdentityKind::TosecWholeFileMatch`]: the value is
     /// the identity's platform-scoped hash key, never a filename or title.
@@ -1184,16 +1193,14 @@ fn inspect_game_identity_with_platform_trust_and_budget(
     add_filename_candidate(&mut report);
 
     // A game in a mounted archive is read in its turn. When that does not come
-    // the report stays incomplete: nothing about the game was decided.
-    let _turn = match crate::identity_source::mounted_reads::turn_for_a_short_read(path) {
-        Ok(turn) => turn,
-        Err(_) => {
-            report
-                .warnings
-                .push(crate::identity_source::mounted_reads::NOT_NOW.into());
-            return report;
-        }
-    };
+    // it is read all the same, so Play is never stopped by the waiting, and
+    // the report says so: it is not saved over an earlier one.
+    let turn = crate::identity_source::mounted_reads::turn_for_a_short_read(path);
+    if turn.is_err() {
+        report
+            .warnings
+            .push(crate::identity_source::mounted_reads::NOT_NOW.into());
+    }
 
     // Commodore tape formats are handled by their bounded structural
     // observer. The shared `.tap` extension is not enough to enter this

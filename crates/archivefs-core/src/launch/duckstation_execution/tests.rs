@@ -395,6 +395,35 @@ fn fresh_identity_revalidates_a_real_ps1_chd() {
         error.kind,
         DuckStationLaunchPreflightErrorKind::CandidateNotReady
     );
+
+    // The same game in a mounted archive of which another game is being read
+    // all the while: Play gets exactly as far (a game that started before the
+    // turns were taken starts with them), and nothing found so is saved.
+    use crate::identity_source::mounted_reads::{PRETENDED, member_at, pretend, stored_zip};
+    let zip = root.join("games.zip");
+    stored_zip(&zip, &[("other.chd", &[7; 9000]), ("game.chd", b"x")]);
+    pretend(&root.join("games"), &zip);
+    let held = member_at(&root.join("games/other.chd"), None)
+        .unwrap()
+        .wait_for_turn(None)
+        .unwrap();
+    let error = preflight_duckstation_launch(&request, &roots, &[]).unwrap_err();
+    assert_eq!(
+        error.kind,
+        DuckStationLaunchPreflightErrorKind::CandidateNotReady
+    );
+    let report = crate::game_identity::inspect_catalogued_game_identity(
+        &request.selected_content_path,
+        Some("PSX"),
+    );
+    assert!(report.read_out_of_turn());
+    // A game it cannot tell says why, not that it is another game.
+    let mut other = request;
+    other.expected_game_key = "SLUS-99999".into();
+    let error = preflight_duckstation_launch(&other, &roots, &[]).unwrap_err();
+    assert_eq!(error.detail, crate::identity_source::mounted_reads::NOT_NOW);
+    drop(held);
+    PRETENDED.set(None);
     std::fs::remove_dir_all(root).unwrap();
 }
 

@@ -25,7 +25,7 @@ pub struct ReadingTurn(#[allow(dead_code)] Option<crate::identity_source::mounte
 
 /// The turn to read `path` when it is shown by an archive of which one file is
 /// read at a time; nothing to wait for anywhere else. The error is for the
-/// person: nothing about the file was decided.
+/// person: what a read without the turn does not find says nothing.
 pub fn turn_to_read(path: &Path) -> Result<ReadingTurn, &'static str> {
     crate::identity_source::mounted_reads::turn_for_a_short_read(path)
         .map(ReadingTurn)

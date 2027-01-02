@@ -10137,6 +10137,9 @@ impl Database {
         archive: &Archive,
         report: Option<&GameIdentityReport>,
     ) -> Result<()> {
+        if report.is_some_and(GameIdentityReport::read_out_of_turn) {
+            return Ok(());
+        }
         let json = report
             .map(serde_json::to_vec)
             .transpose()
@@ -12069,6 +12072,15 @@ impl Database {
             identity_confidence_to_db, identity_kind_to_db, persistable_verified_facts,
         };
 
+        if report.read_out_of_turn() {
+            return Ok(VerifiedIdentityFactPersistOutcome {
+                inserted: 0,
+                updated: 0,
+                removed: 0,
+                inspection_complete: false,
+                preserved_incomplete: true,
+            });
+        }
         let facts = persistable_verified_facts(report);
         let now = now_utc_string();
         let modified = file_identity.modified.and_then(system_time_to_unix_seconds);
