@@ -119,3 +119,18 @@ fn one_operation_reads_the_history_once() {
     drop(whole);
     assert_eq!(lib.ask().0.len(), 2);
 }
+
+#[test]
+fn moves_come_in_the_order_of_their_times_not_of_their_names() {
+    let lib = Lib::new();
+    let mut later = lib.journal("1-0", "a/one", "b/one", "applied");
+    later.created_at_unix = 20;
+    let mut earlier = lib.journal("2-0", "b/one", "c/one", "applied");
+    earlier.created_at_unix = 10;
+    lib.write(&later);
+    lib.write(&earlier);
+    assert_eq!(
+        applied_moves_in_order(std::slice::from_ref(&lib.journals)),
+        vec![lib.a_move("b/one", "c/one"), lib.a_move("a/one", "b/one")]
+    );
+}
