@@ -1360,7 +1360,9 @@ impl App {
     /// "Earlier results": what the research tools already found for this system, read from their run folders.
     /// Findings are experimental until the person confirms them; the model's own words never change that.
     fn research_earlier_results(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        use archivefs_core::research_results::{ResultsScan, Trust};
+        use archivefs_core::research_results::{
+            ResultsScan, Trust, stopped_runs_text, with_results,
+        };
         let system = self.rosetta.research.system.clone();
         if (!self.rosetta.results_loaded || self.rosetta.results_for != system)
             && self.rosetta.busy == 0
@@ -1419,7 +1421,14 @@ impl App {
                     kit::BODY,
                 );
             }
-            Some(ResultsScan::Runs(runs)) => {
+            Some(ResultsScan::Runs(all)) => {
+                let (runs, stopped) = with_results(&all);
+                if stopped > 0 {
+                    wrapped(ui, stopped_runs_text(stopped), kit::SMALL);
+                }
+                if runs.is_empty() {
+                    wrapped(ui, "No run has left a result yet.", kit::BODY);
+                }
                 if runs.len() > SHOWN_RUNS {
                     wrapped(
                         ui,

@@ -59,6 +59,32 @@ pub struct RunSummary {
     pub has_report: bool,
 }
 
+impl RunSummary {
+    /// The run left a report or a finding. One that stopped before that says nothing about its game.
+    pub fn left_a_result(&self) -> bool {
+        self.has_report || !self.findings.is_empty()
+    }
+}
+
+/// The runs that left a result, in the same order, and how many stopped before they wrote anything.
+pub fn with_results(runs: &[RunSummary]) -> (Vec<&RunSummary>, usize) {
+    let kept: Vec<&RunSummary> = runs.iter().filter(|r| r.left_a_result()).collect();
+    let stopped = runs.len() - kept.len();
+    (kept, stopped)
+}
+
+/// The one sentence pages show instead of listing the runs that stopped early. Empty when there are none.
+pub fn stopped_runs_text(runs: usize) -> String {
+    match runs {
+        0 => String::new(),
+        1 => "1 research run stopped before it wrote a report, so it says nothing about its game. It is not listed here."
+            .into(),
+        n => format!(
+            "{n} research runs stopped before they wrote a report, so they say nothing about their games. They are not listed here."
+        ),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResultsScan {
     /// The results could not be looked at (plain reason). This is not "no results".
@@ -300,7 +326,12 @@ pub fn scan(collection: &Path, system_id: &str) -> ResultsScan {
         ));
     }
     runs.sort_by(|a, b| b.when.cmp(&a.when).then_with(|| a.game.cmp(&b.game)));
-    runs.truncate(MAX_RUNS);
+    // The limit counts real results only: runs that stopped early never push one out, and their number stays true.
+    let mut kept = 0;
+    runs.retain(|r| {
+        kept += usize::from(r.left_a_result());
+        kept <= MAX_RUNS || !r.left_a_result()
+    });
     ResultsScan::Runs(runs)
 }
 
@@ -468,5 +499,25 @@ mod tests {
             scan(dir.path(), "../etc"),
             ResultsScan::Unavailable(_)
         ));
+    }
+
+    #[test]
+    fn runs_that_stopped_early_are_counted_and_never_hide_an_older_result() {
+        let dir = tempfile::tempdir().unwrap();
+        make_run(dir.path(), "20261201T000000Z", &["real"]);
+        for i in 0..MAX_RUNS + 5 {
+            let f = make_run(dir.path(), &format!("20261230T{i:06}Z"), &[]);
+            fs::remove_file(f.join("REPORT.md")).unwrap();
+        }
+        let ResultsScan::Runs(runs) = scan(dir.path(), "megadrive") else {
+            panic!()
+        };
+        let (kept, stopped) = with_results(&runs);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].when, "20261201T000000Z");
+        assert_eq!(stopped, MAX_RUNS + 5);
+        assert!(stopped_runs_text(0).is_empty());
+        assert!(stopped_runs_text(1).starts_with("1 research run stopped"));
+        assert!(stopped_runs_text(3).contains("They are not listed here"));
     }
 }
