@@ -382,6 +382,13 @@ fn a_header_one_list_leaves_out_does_not_make_the_lists_disagree() {
         Settled::Match(indexes) => assert_eq!(indexes, vec![1]),
         other => panic!("expected a match, got {}", describe(&other)),
     }
+    // Two regions stay a question, also when the first name states none.
+    let three = [
+        v(DatEcosystem::Tosec, "Rampage (1989)(Activision)"),
+        plain.clone(),
+        v(DatEcosystem::Tosec, "Rampage (1989)(Activision)(EU)"),
+    ];
+    assert!(matches!(settle_of(&three), Settled::Ambiguous(_)));
     // A bad dump flag, another region, or a match by MD5 alone is not settled.
     for (other, algorithm) in [
         ("Rampage (1989)(Activision)(NTSC)[b]", "SHA-1"),
