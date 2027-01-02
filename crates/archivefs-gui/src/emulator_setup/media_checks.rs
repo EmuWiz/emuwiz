@@ -127,8 +127,9 @@ enum Answer {
     Facts(Option<Facts>),
 }
 
-/// What the file system says about a path, links not followed. A read of it
-/// waits for the disk like any other.
+/// What the file system says about a path. A game kept as a link is the file or
+/// folder it leads to, where the launchers' own gate accepts the link; any other
+/// link is neither. A read of it waits for the disk like any other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Facts {
     len: u64,
@@ -150,7 +151,14 @@ fn changed(_: &std::fs::Metadata) -> Option<(i64, i64)> {
 
 impl Facts {
     fn read(path: &Path) -> Option<Self> {
-        let metadata = std::fs::symlink_metadata(path).ok()?;
+        let mut metadata = std::fs::symlink_metadata(path).ok()?;
+        if metadata.file_type().is_symlink()
+            && let Ok(content) =
+                archivefs_core::launch::linked_content::resolve_launch_content(path)
+            && let Ok(target) = std::fs::symlink_metadata(&content.real)
+        {
+            metadata = target;
+        }
         Some(Self {
             len: metadata.len(),
             times: metadata.modified().ok().map(|at| (at, changed(&metadata))),
@@ -807,6 +815,46 @@ pub(crate) mod tests {
             });
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    /// A game kept as a link is the file it leads to: it used to read as "can't
+    /// start this game file as it is stored". A link that leads nowhere, or to
+    /// another file than the one checked, still starts nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_game_kept_as_a_link_is_runnable_and_a_broken_link_is_not() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let real = root.join("elsewhere.rvz");
+        std::fs::write(&real, b"RVZ\x01 a disc").unwrap();
+        let link = root.join("game.rvz");
+        symlink(&real, &link).unwrap();
+        let broken = root.join("broken.rvz");
+        symlink(root.join("gone.rvz"), &broken).unwrap();
+        let other = root.join("other.rvz");
+        std::fs::write(&other, b"RVZ\x01 another disc").unwrap();
+        while_drawing(move || {
+            let kind = ArchiveKind::DirectGameImage;
+            let found = until_known(|| facts(&link)).unwrap();
+            assert!(found.is_file && !found.is_dir);
+            assert!(crate::emulator_setup::catalogued_content_shape_ok(
+                kind, &link
+            ));
+            let content = until_known(|| loose_content(kind, &link)).unwrap();
+            assert_eq!(content.resolved_path.as_deref(), Some(link.as_path()));
+            let promise = promise(&link).unwrap();
+            assert!(promise.kept());
+            std::fs::remove_file(&link).unwrap();
+            symlink(&other, &link).unwrap();
+            assert!(!promise.kept(), "the link leads elsewhere now");
+
+            let found = until_known(|| facts(&broken)).unwrap();
+            assert!(!found.is_file && !found.is_dir);
+            assert!(!crate::emulator_setup::catalogued_content_shape_ok(
+                kind, &broken
+            ));
+        });
     }
 
     /// Status reads wait for the disk too: before the first worker answers,
