@@ -5786,14 +5786,37 @@ mod tests {
         assert!(heading.contains("bulk rename of 4 games"), "{heading}");
         assert!(super::super::history_view::check_undo_safety(row).safe());
 
-        let id = row.transaction_id.clone();
-        app.undo_organisation_from_history(&id);
-        let started = std::time::Instant::now();
-        while app.canonical_organisation_job.is_some() {
-            assert!(started.elapsed().as_secs() < 60, "Undo did not finish");
-            app.poll(&context);
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        let undo = |context: &egui::Context, app: &mut App| {
+            let id = app.history_view.entries[0].transaction_id.clone();
+            app.undo_organisation_from_history(&id);
+            assert_eq!(app.history_view.notice, None);
+            let started = std::time::Instant::now();
+            while app.canonical_organisation_job.is_some() {
+                assert!(started.elapsed().as_secs() < 60, "Undo did not finish");
+                app.poll(context);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        // Another file took the old name of a game of the one group: the
+        // games of the other group go back all the same, the row stays and
+        // says so, and its Undo finishes once the name is free.
+        std::fs::write(nes.join("gamma.nes"), "in the way").unwrap();
+        undo(&context, &mut app);
+        assert_eq!(holds("alpha.nes"), "alpha");
+        assert_eq!(holds("beta.nes"), "beta");
+        assert_eq!(holds("gamma 2.nes"), "gamma");
+        assert_eq!(holds("gamma.nes"), "in the way");
+        let held: Vec<_> = app.history_view.held.values().collect();
+        assert_eq!(held.len(), 1);
+        assert_eq!((held[0].back, held[0].total), (3, 4), "{held:?}");
+        let (context, mut app) = restarted();
+        assert_eq!(app.history_view.entries.len(), 1, "still one row");
+        assert_eq!(
+            app.history_view.entries[0].outcome,
+            Outcome::PartlyPutBack { back: 3, still: 1 }
+        );
+        std::fs::remove_file(nes.join("gamma.nes")).unwrap();
+        undo(&context, &mut app);
         for name in ["alpha", "beta", "gamma", "delta"] {
             assert_eq!(holds(&format!("{name}.nes")), name);
         }

@@ -4360,6 +4360,32 @@ pub fn games_moved(transaction: &RenameTransaction) -> usize {
         .count()
 }
 
+/// What a rename did with its games, from its journal: how many it was for,
+/// and how many were renamed, failed, and left as they were.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GamesDone {
+    pub total: usize,
+    pub renamed: usize,
+    pub failed: usize,
+    pub left: usize,
+}
+
+pub fn games_done(transaction: &RenameTransaction) -> GamesDone {
+    use crate::dat::rename_apply::model::EntryState;
+    let mut done = GamesDone::default();
+    for entry in transaction.entries.iter().filter(|e| is_game_entry(e)) {
+        done.total += 1;
+        if was_moved(entry) {
+            done.renamed += 1;
+        } else if entry.state == EntryState::ApplyFailed {
+            done.failed += 1;
+        } else {
+            done.left += 1;
+        }
+    }
+    done
+}
+
 /// "Partly undone: 4 of 5 games are back. Not undone yet: …" (or "Not
 /// undone yet: …" when none is), each held game with its own reason.
 pub fn held_message(transaction: &RenameTransaction, held: &[HeldGame], notice: &str) -> String {

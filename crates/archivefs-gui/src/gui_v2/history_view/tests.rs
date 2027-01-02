@@ -1833,3 +1833,71 @@ fn an_entry_asked_for_is_in_the_list_whatever_was_filtered() {
     assert_eq!(at, Some(rows.len() - 1));
     assert_eq!(view.shown, rows.len());
 }
+
+/// Owner 2027-01-02: a change is found by an old or a new name, by the system
+/// of its games and by when it was; what has no time is not "recent".
+#[test]
+fn history_is_narrowed_by_name_system_and_date() {
+    let mut old = tx(
+        "old",
+        TransactionState::Applied,
+        renames(3, EntryState::Applied),
+    );
+    old.created_at_unix = 1_000;
+    for entry in &mut old.entries {
+        entry.applied_at_unix = Some(1_060);
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut recent = tx(
+        "recent",
+        TransactionState::Applied,
+        vec![item(
+            "/library/first.adf",
+            "/library/Second.adf",
+            EntryState::Applied,
+        )],
+    );
+    recent.created_at_unix = now - 90;
+    recent.entries[0].applied_at_unix = Some(now - 60);
+    let org = vec![old, recent];
+    let mut entries = build_entries(&sources(&org, &[]), None);
+    for entry in &mut entries {
+        let system = if entry.transaction_id == "old" {
+            "Game Boy Advance"
+        } else {
+            "Amiga"
+        };
+        entry.systems = vec![system.into()];
+    }
+    let found = |state: HistoryViewState| -> Vec<String> {
+        filter_entries(&entries, &state, None)
+            .map(|rows| rows.iter().map(|row| row.transaction_id.clone()).collect())
+            .unwrap_or_default()
+    };
+    for (words, id) in [("old2.gba", "old"), ("new 1", "old"), ("second", "recent")] {
+        let state = HistoryViewState {
+            search: words.into(),
+            ..Default::default()
+        };
+        assert_eq!(found(state), [id], "{words}");
+    }
+    let state = HistoryViewState {
+        system: Some("Amiga".into()),
+        ..Default::default()
+    };
+    assert_eq!(found(state), ["recent"]);
+    let state = HistoryViewState {
+        days: Some(7),
+        ..Default::default()
+    };
+    assert_eq!(found(state), ["recent"]);
+    let old = entries.iter().find(|e| e.transaction_id == "old").unwrap();
+    assert_eq!(old.ran, Some((1_000, 1_060)));
+    assert_eq!(
+        old.done.map(|done| (done.total, done.renamed)),
+        Some((3, 3))
+    );
+}

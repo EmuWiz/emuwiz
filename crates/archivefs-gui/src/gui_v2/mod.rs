@@ -88,6 +88,7 @@ pub(crate) mod hero_panel;
 mod hex_view;
 mod hex_workshop;
 mod hex_workshop_large;
+mod history_changes;
 mod history_discovery_import;
 mod history_duckstation;
 mod history_emulator_versions;

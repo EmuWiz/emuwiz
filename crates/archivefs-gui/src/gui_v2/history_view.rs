@@ -79,9 +79,9 @@ pub(super) enum Family {
 impl Family {
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::VerificationRename => "Verification / Rename",
-            Self::Repair => "Repair",
-            Self::Organisation => "Rename / organise",
+            Self::VerificationRename => "Renamed and moved files",
+            Self::Repair => "Repairs and conversions",
+            Self::Organisation => "Links and copies",
             Self::Mame => "MAME",
         }
     }
@@ -230,7 +230,16 @@ pub(super) struct HistoryEntry {
     pub outcome: Outcome,
     /// Unix seconds, only when the receipt records one.
     pub when: Option<u64>,
+    /// When it was begun, and when its last file was changed: both only when
+    /// the record says so.
+    pub ran: Option<(u64, u64)>,
     pub undone_when: Option<u64>,
+    /// The systems of its games, by the library's names for them.
+    pub systems: Vec<String>,
+    /// Each renamed or moved file by its old and new name.
+    pub changes: Vec<super::history_changes::Change>,
+    /// For a rename: how many games it was for, and how each ended.
+    pub done: Option<archivefs_core::dat::rom_organisation::game_rename::GamesDone>,
     /// Neutral target context (file/set/folder), never a guessed game.
     pub target: Option<String>,
     /// Games whose catalogue path exactly equals a recorded receipt path.
@@ -981,6 +990,14 @@ impl HistoryEntry {
             .max()
             .and_then(nonzero)
             .or_else(|| nonzero(transaction.created_at_unix));
+        let last = transaction
+            .entries
+            .iter()
+            .filter_map(|entry| entry.applied_at_unix)
+            .max();
+        let ran = nonzero(transaction.created_at_unix)
+            .zip(last)
+            .filter(|(begun, last)| begun <= last && settled(transaction.state));
         let undone_when =
             if source == Source::DuplicateQuarantine && !transaction.is_fully_rolled_back() {
                 None
@@ -1063,7 +1080,16 @@ impl HistoryEntry {
                 outcome_of(transaction, source)
             },
             when,
+            ran,
             undone_when,
+            systems: Vec::new(),
+            done: (family == Family::VerificationRename)
+                .then(|| archivefs_core::dat::rom_organisation::game_rename::games_done(&netted)),
+            changes: if family == Family::VerificationRename {
+                super::history_changes::of(&netted)
+            } else {
+                Vec::new()
+            },
             target: target_of(&netted, source),
             games: Vec::new(),
             undo,
@@ -1090,19 +1116,14 @@ impl HistoryEntry {
         }
     }
 
-    /// Paths this receipt records, bounded. Used only for exact catalogue
-    /// matching.
+    /// Paths this receipt records. Used only for exact catalogue matching.
     fn recorded_paths(&self) -> impl Iterator<Item = &Path> {
-        self.transaction
-            .entries
-            .iter()
-            .take(MAX_EVIDENCE_ENTRIES)
-            .flat_map(|entry| {
-                [
-                    entry.source_path.as_path(),
-                    entry.destination_path.as_path(),
-                ]
-            })
+        self.transaction.entries.iter().flat_map(|entry| {
+            [
+                entry.source_path.as_path(),
+                entry.destination_path.as_path(),
+            ]
+        })
     }
 }
 
@@ -1373,6 +1394,13 @@ impl<'a> BulkRenames<'a> {
             // confirmation are those of the whole bulk rename.
             let mut whole = (*representative).clone();
             whole.entries = each_file_once(steps);
+            // It began with its first step.
+            whole.created_at_unix = steps
+                .iter()
+                .map(|step| step.created_at_unix)
+                .filter(|at| *at > 0)
+                .min()
+                .unwrap_or(0);
             let states = |wanted| steps.iter().any(|step| step.state == wanted);
             whole.state = if states(TransactionState::RollbackFailed) {
                 TransactionState::RollbackFailed
@@ -1411,12 +1439,17 @@ impl<'a> BulkRenames<'a> {
             }
             if journals > steps.len() {
                 entry.summary.push_str(&format!(
-                    "; {} listed separately because {} not finish normally",
+                    "; {} listed separately because {} not finish normally (Undo here includes {})",
                     plural(journals - steps.len(), "step is", "steps are"),
                     if journals - steps.len() == 1 {
                         "it did"
                     } else {
                         "they did"
+                    },
+                    if journals - steps.len() == 1 {
+                        "it"
+                    } else {
+                        "them"
                     },
                 ));
             }
@@ -1460,9 +1493,9 @@ fn each_file_once(
 }
 
 fn attach_games(entries: &mut [HistoryEntry], library: &Library) {
-    let wanted: HashSet<PathBuf> = entries
+    let wanted: HashSet<&Path> = entries
         .iter()
-        .flat_map(|entry| entry.recorded_paths().map(Path::to_path_buf))
+        .flat_map(HistoryEntry::recorded_paths)
         .collect();
     if wanted.is_empty() {
         return;
@@ -1488,6 +1521,12 @@ fn attach_games(entries: &mut [HistoryEntry], library: &Library) {
             }
         }
         entry.games = seen.into_values().collect();
+        let systems: std::collections::BTreeSet<_> = entry
+            .games
+            .iter()
+            .map(|game| archivefs_core::platform::display_name_for(&game.platform).to_string())
+            .collect();
+        entry.systems = systems.into_iter().collect();
     }
 }
 
@@ -1531,6 +1570,10 @@ impl std::fmt::Debug for LibrarySnapshot {
 pub(super) struct HistoryViewState {
     pub status: StatusFilter,
     pub family: Option<Family>,
+    /// Only what was done to games of this system.
+    pub system: Option<String>,
+    /// Only what was done in the last so many days.
+    pub days: Option<u64>,
     pub search: String,
     pub shown: usize,
     /// The entry asked for among the newest changes: brought into view once.
@@ -1578,12 +1621,18 @@ pub(super) struct HeldAfterUndo {
 }
 
 impl HistoryViewState {
+    fn clear_filters(&mut self) {
+        self.status = StatusFilter::All;
+        self.family = None;
+        self.system = None;
+        self.days = None;
+        self.search.clear();
+    }
+
     /// Makes sure the list shows this entry: no filter hides it and enough
     /// rows are drawn.
     fn bring_in(&mut self, id: &str) {
-        self.status = StatusFilter::All;
-        self.family = None;
-        self.search.clear();
+        self.clear_filters();
         if let Some(at) = self.entries.iter().position(|e| e.transaction_id == id) {
             self.shown = self.shown.max(at + 1);
         }
@@ -1711,6 +1760,12 @@ pub(super) fn filter_entries<'a>(
         return Err(EmptyCause::NoGameHistory);
     }
     let needle = state.search.trim().to_lowercase();
+    let since = state.days.map(|days| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |now| now.as_secs());
+        now.saturating_sub(days * 24 * 60 * 60)
+    });
     let narrowed: Vec<&HistoryEntry> = scoped
         .into_iter()
         .filter(|entry| match state.status {
@@ -1728,6 +1783,12 @@ pub(super) fn filter_entries<'a>(
         })
         .filter(|entry| state.family.is_none_or(|family| entry.family == family))
         .filter(|entry| {
+            let wanted = state.system.as_ref();
+            wanted.is_none_or(|system| entry.systems.contains(system))
+        })
+        // One whose time is not recorded is not said to be recent.
+        .filter(|entry| since.is_none_or(|since| entry.when.is_some_and(|at| at >= since)))
+        .filter(|entry| {
             needle.is_empty()
                 || entry.summary.to_lowercase().contains(&needle)
                 || entry
@@ -1739,12 +1800,17 @@ pub(super) fn filter_entries<'a>(
                     .iter()
                     .any(|g| g.title.to_lowercase().contains(&needle))
                 || entry.family.label().to_lowercase().contains(&needle)
+                || entry.changes.iter().any(|change| change.names(&needle))
         })
         .collect();
     if narrowed.is_empty() {
-        return Err(match (state.status, state.family, needle.is_empty()) {
-            (StatusFilter::UndoAvailable, None, true) => EmptyCause::NoUndoable,
-            (StatusFilter::Failed, None, true) => EmptyCause::NoFailed,
+        let others = state.family.is_some()
+            || state.system.is_some()
+            || state.days.is_some()
+            || !needle.is_empty();
+        return Err(match (state.status, others) {
+            (StatusFilter::UndoAvailable, false) => EmptyCause::NoUndoable,
+            (StatusFilter::Failed, false) => EmptyCause::NoFailed,
             _ => EmptyCause::NoMatches,
         });
     }
@@ -2376,9 +2442,7 @@ impl super::App {
                     None,
                 );
                 if cause == EmptyCause::NoMatches && ui.button("Clear filters").clicked() {
-                    view.status = StatusFilter::All;
-                    view.family = None;
-                    view.search.clear();
+                    view.clear_filters();
                 }
             }
             Ok(rows) => {
@@ -3138,11 +3202,39 @@ fn show_filters(ui: &mut egui::Ui, view: &mut HistoryViewState) {
             }
         });
     }
+    let systems: std::collections::BTreeSet<&String> = view
+        .entries
+        .iter()
+        .flat_map(|entry| &entry.systems)
+        .collect();
+    ui.horizontal_wrapped(|ui| {
+        const DAYS: [(Option<u64>, &str); 4] = [
+            (None, "Any time"),
+            (Some(1), "Last 24 hours"),
+            (Some(7), "Last 7 days"),
+            (Some(30), "Last 30 days"),
+        ];
+        for (days, label) in DAYS {
+            ui.selectable_value(&mut view.days, days, label);
+        }
+        // Kept when its games are gone from the library, so that it can be
+        // taken off again.
+        if systems.len() > 1 || view.system.is_some() {
+            egui::ComboBox::from_id_salt("history-system")
+                .selected_text(view.system.as_deref().unwrap_or("Every system"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut view.system, None, "Every system");
+                    for system in systems {
+                        ui.selectable_value(&mut view.system, Some(system.clone()), system);
+                    }
+                });
+        }
+    });
     ui.horizontal(|ui| {
         ui.label("Search:");
         let search = ui.add(
             egui::TextEdit::singleline(&mut view.search)
-                .hint_text("operation, file or game")
+                .hint_text("operation, game, old or new name")
                 .id_salt("v2_history_search"),
         );
         crate::gui_v2::shortcuts::register_search(&search);
@@ -3180,6 +3272,15 @@ fn show_row(
                 .map(format_time)
                 .unwrap_or_else(|| "Time not recorded".into());
             ui.label(format!("{} · {}", entry.outcome.label(), when));
+            if let Some(line) = super::history_changes::ran_line(entry.ran) {
+                ui.label(line);
+            }
+            if let Some(line) = super::history_changes::done_line(entry.done) {
+                ui.label(line);
+            }
+            if !entry.systems.is_empty() {
+                ui.label(format!("System: {}", entry.systems.join(", ")));
+            }
             if let Some(game) = entry.games.first() {
                 let extra = entry.games.len().saturating_sub(1);
                 ui.label(if extra == 0 {
@@ -3376,6 +3477,8 @@ fn show_row(
                     }
                 });
             }
+
+            super::history_changes::show(ui, &entry.changes);
 
             ui.collapsing("Advanced details", |ui| {
                 egui::Grid::new(("history-advanced", &entry.transaction_id))
