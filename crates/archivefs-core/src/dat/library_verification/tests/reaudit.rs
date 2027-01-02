@@ -5723,6 +5723,105 @@ mod first_matching {
             }
         }
 
+        /// After the lists of a system changed, its games are taken in this
+        /// order: those a saved checksum answers, those never checked, those
+        /// that have to be read a second time, and last those an older
+        /// revision verified. What the page calls "awaiting first check" is
+        /// what goes second, a game only another system's list was asked
+        /// about included.
+        #[test]
+        fn games_never_checked_come_before_those_read_a_second_time() {
+            use crate::dat::sources::archive_reads::let_files_settle;
+            use crate::identity_source::hashing::{FILESYSTEM_TYPE, FileFingerprint};
+            FILESYSTEM_TYPE.set(Some(0xef53));
+            let mut c = c64();
+            c.dats.truncate(2);
+            c.f.add(8, "saved.tap", Some(&tape("Saved")), Some(C64));
+            c.f.zip("saved.zip", "saved.tap", &tape("In a ZIP"));
+            c.f.add(51, "saved.zip", None, Some(C64));
+            let_files_settle();
+            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+            let conn = rusqlite::Connection::open(&c.f.db).unwrap();
+            // Game 5 as it was recorded before the date of a read was kept.
+            let undated = conn
+                .execute(
+                    "UPDATE dat_catalogue_set_no_matches SET facts_json = \
+                     CAST(json_set(CAST(facts_json AS TEXT), '$.audited_at', 'preview') AS BLOB) \
+                     WHERE archive_id = 5",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(undated, 1);
+
+            // Packed games with a saved checksum, which is the pack's own:
+            // 52 was asked of a list of the C64, 63 of a Spectrum list only.
+            for (id, name) in [(52, "before.7z"), (63, "elsewhere.7z")] {
+                c.f.add(id, name, Some(&tape(name)), Some(C64));
+                let path = c.f.root.join(name);
+                let file = FileFingerprint::observe(&path).unwrap();
+                let mut facts: serde_json::Value = serde_json::from_slice(
+                    &conn
+                        .query_row(
+                            "SELECT facts_json FROM dat_catalogue_set_no_matches \
+                             WHERE archive_id = 8",
+                            [],
+                            |row| row.get::<_, Vec<u8>>(0),
+                        )
+                        .unwrap(),
+                )
+                .unwrap();
+                facts["source"] = c.f.facts(1)["source"].clone();
+                let source = if id == 63 {
+                    facts["source"]["catalogue_names"] =
+                        serde_json::json!(["Sinclair ZX Spectrum - Games - [TAP]"]);
+                    "zx-list"
+                } else {
+                    "c64-adventure"
+                };
+                facts["source"]["source_id"] = source.into();
+                facts["audited_hashes"]["size_bytes"] = file.size_bytes.into();
+                facts["audit_file"] = serde_json::to_value(&file).unwrap();
+                conn.execute_batch(
+                    "CREATE TEMP TABLE other AS SELECT * FROM library_dat_identities \
+                     WHERE archive_id = 1;",
+                )
+                .unwrap();
+                conn.execute(
+                    "UPDATE other SET id = NULL, archive_id = ?1, dat_source_id = ?2, \
+                     verification_state = 'no_match', facts_json = ?3",
+                    rusqlite::params![id, source, serde_json::to_vec(&facts).unwrap()],
+                )
+                .unwrap();
+                conn.execute_batch(
+                    "INSERT INTO library_dat_identities SELECT * FROM other; DROP TABLE other;",
+                )
+                .unwrap();
+            }
+            c.f.add(61, "never.tap", Some(&tape("Never")), Some(C64));
+            c.f.zip("never.zip", "never.tap", &tape("Never, in a ZIP"));
+            c.f.add(62, "never.zip", None, Some(C64));
+
+            // The list that verified game 1 has a new revision, and one joins.
+            c.dats[0].2.push(("Newly Listed".into(), tape("Newly")));
+            add_list(
+                &mut c,
+                "c64-new-pack",
+                "Puzzle",
+                ("Another Game", tape("A game none of the others is")),
+            );
+            let mut plan = c.plan();
+            plan.saved_checksums_first();
+            plan.older_revisions_last();
+            let order: Vec<i64> = (plan.plan.groups.iter())
+                .flat_map(|group| group.items.iter().map(|item| item.archive_id))
+                .filter(|id| [1, 5, 8].contains(id) || *id > 50)
+                .collect();
+            let awaiting = counts_of(&c).ready_to_check;
+            FILESYSTEM_TYPE.set(None);
+            assert_eq!(order, [8, 51, 61, 62, 63, 5, 52, 1]);
+            assert_eq!(awaiting, 3, "the page says the same of 61, 62 and 63");
+        }
+
         /// Owner, 2027-01-02: "Automatically reconsider affected games using
         /// saved identification evidence when catalogues are added or
         /// improved", without reading the games again. A list that joins or

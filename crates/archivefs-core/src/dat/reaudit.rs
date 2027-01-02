@@ -33,7 +33,7 @@ use super::sources::DatSourceKind;
 use super::sources::audit_run::DatAuditProgress;
 use super::sources::audit_targets::{RemoteCount, remote_cost};
 use crate::Database;
-use crate::database::SavedDatEvidenceStatus;
+use crate::database::{SavedDatEvidenceRow, SavedDatEvidenceStatus};
 use crate::safe_read::TrustedRoots;
 
 mod answered;
@@ -716,6 +716,11 @@ pub struct FirstMatchPlan {
     /// ([`super::saved_checksum`]). They are looked up first
     /// ([`Self::saved_checksums_first`]).
     pub checksum_saved: BTreeSet<i64>,
+    /// Planned games with an earlier answer from the lists of their own
+    /// system, whatever those lists held then. The same games the collection
+    /// counts call "checked before, to be checked again"; a game only another
+    /// system's list was asked about is not one of them.
+    pub asked_before: BTreeSet<i64>,
     /// Planned games whose only saved results are from other catalogues
     /// (another system's, or one since removed). Those rows are kept as they
     /// are; the game is matched against its own system's catalogue.
@@ -770,6 +775,10 @@ impl FirstMatchPlan {
     /// gets its answer at once, for the cost of a look. Nothing has to ask for
     /// it: a changed set of lists makes the earlier answers lapse, and the
     /// next plan has those games again.
+    ///
+    /// The others follow with the games never checked ahead of those that
+    /// were: a game that has to be read a second time never keeps one waiting
+    /// that has no answer at all.
     pub fn saved_checksums_first(&mut self) {
         let mut rest = ReauditPlan {
             groups: std::mem::take(&mut self.plan.groups),
@@ -777,6 +786,12 @@ impl FirstMatchPlan {
         };
         let saved = &self.checksum_saved;
         rest.last(|_, id| !saved.contains(&id));
+        rest.last(|_, id| {
+            !saved.contains(&id)
+                && (self.asked_before.contains(&id)
+                    || self.checked_before_catalogues_changed.contains(&id)
+                    || self.retry.contains(&id))
+        });
         self.plan.groups = rest.groups;
     }
 
@@ -1244,21 +1259,30 @@ pub fn plan_first_matching_in(
         } else if saved_here.is_some() {
             first.checked_elsewhere += 1;
         }
-        // Only a check against several lists looks a saved checksum up. What is
-        // compared of a CHD or an RVZ is the disc inside, not the file, so the
-        // file's own checksum does not answer for them.
-        let disc_inside = archive.absolute_path.extension().is_some_and(|ext| {
-            ["chd", "rvz"]
-                .iter()
-                .any(|packed| ext.eq_ignore_ascii_case(packed))
-        });
-        if !pool.is_empty() && !disc_inside {
+        if saved_here.is_some()
+            && db
+                .saved_dat_evidence_status_for(catalogues, archive.id)
+                .is_ok_and(|rows| rows.iter().any(answered_for_its_system))
+        {
+            first.asked_before.insert(archive.id);
+        }
+        // Only a check against several lists looks a saved checksum up, and it
+        // is the file's own: for a file compared by what is inside it, or in
+        // another form, it answers nothing and the game has to be read. A ZIP
+        // that was in no list is asked through its directory; the few the new
+        // lists could have are read after all, so a large one waits its turn.
+        let by_checksum =
+            super::carried_answers::own_checksum_answers(platform, &archive.absolute_path);
+        let zip = is_zip(&archive.absolute_path);
+        let small = size_bytes.is_some_and(|size| size <= SMALL_ZIP);
+        if !pool.is_empty() && by_checksum && (!zip || small) {
             let usable = |saved: &PersistedLibraryDatIdentity| {
                 super::saved_checksum::reason_to_read(&archive.absolute_path, saved).is_none()
             };
             let in_no_list = not_listed.get(&archive.id);
             if in_no_list.is_some_and(|record| usable(&record.facts))
-                || (saved_here.is_some()
+                || (!zip
+                    && saved_here.is_some()
                     && db
                         .library_dat_identities_for_item(archive.id)
                         .is_ok_and(|saved| saved.iter().any(usable)))
@@ -1387,6 +1411,21 @@ impl PlanTimes {
             s(self.storage),
             s(rest)
         )
+    }
+}
+
+/// A ZIP up to this size is read in about a second.
+const SMALL_ZIP: u64 = 64 * 1024 * 1024;
+
+/// Whether a saved result is an answer, or what is left of one, from a list
+/// of the game's own system: what the collection counts call checked before.
+fn answered_for_its_system(row: &SavedDatEvidenceRow) -> bool {
+    use SavedDatEvidenceStatus as S;
+    match row.status {
+        S::Current | S::CatalogueUnavailable => row.about_its_system,
+        S::MissingProof | S::FileChanged | S::ContentUnconfirmed | S::CatalogueChanged => true,
+        S::OlderRevision | S::OlderRevisionUnconfirmed => true,
+        S::DoesNotApply | S::FileUnavailable => false,
     }
 }
 
