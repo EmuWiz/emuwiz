@@ -514,6 +514,13 @@ fn plan_from_rows(
             S::DoesNotApply => Some(ReauditBlock::DoesNotApply),
             S::FileUnavailable => Some(ReauditBlock::FileUnavailable),
             S::CatalogueUnavailable => Some(ReauditBlock::CatalogueUnavailable),
+            // A title the person chose is kept by the check of its own list;
+            // all lists together would only say that several entries fit.
+            S::OlderRevision | S::OlderRevisionUnconfirmed
+                if row.person_chose && catalogue.is_some_and(|list| !list.needs_system) =>
+            {
+                None
+            }
             S::OlderRevision | S::OlderRevisionUnconfirmed => Some(ReauditBlock::AsksAllLists),
             S::ContentUnconfirmed | S::MissingProof | S::FileChanged | S::CatalogueChanged => None,
         };

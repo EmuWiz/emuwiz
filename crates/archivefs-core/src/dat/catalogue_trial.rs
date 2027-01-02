@@ -1001,6 +1001,7 @@ mod tests {
             audited_at: format!("2026-12-30T00:00:0{game}Z"),
             status,
             about_its_system: true,
+            person_chose: false,
         }
     }
 

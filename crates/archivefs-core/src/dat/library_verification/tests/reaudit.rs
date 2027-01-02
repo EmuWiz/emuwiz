@@ -4936,6 +4936,55 @@ mod first_matching {
             )
         }
 
+        /// A title the person chose among two entries of a list stays theirs
+        /// when that list gets new contents, also when a better list has the
+        /// dump once, under another name.
+        #[test]
+        fn a_chosen_title_outlasts_a_new_revision_of_its_list() {
+            for better in [false, true] {
+                let mut c = c64_checked_against_one_list();
+                let (title, content) = c.dats[0].2[0].clone();
+                let second = format!("{title} (Alt)");
+                let choice = serde_json::json!({
+                    "title": title, "offered": [title, second], "chosen_at": "2026-12-23",
+                });
+                rusqlite::Connection::open(&c.f.db)
+                    .unwrap()
+                    .execute(
+                        "UPDATE library_dat_identities SET facts_json = CAST(json_set( \
+                         CAST(facts_json AS TEXT), '$.person_choice', json(?1)) AS BLOB) \
+                         WHERE archive_id = 1",
+                        [choice.to_string()],
+                    )
+                    .unwrap();
+                let then = c.f.facts(1)["source"]["catalogue_sha256"].clone();
+                c.dats[0].1 = "Commodore C64 - Games - Homebrew - [TAP]".into();
+                c.dats[0].2.push((second, content.clone()));
+                // A list beside it, so that the system has several.
+                let other = if better { content } else { tape("Nobody") };
+                add_list(&mut c, "c64-better", "Arcade", ("Another Name", other));
+                assert_eq!(counts_of(&c).verified_by_older, 1);
+
+                let registry = c.registry();
+                let lists = crate::dat::configured_catalogues::configured_catalogues(inputs_for(
+                    &registry, &c.f,
+                ));
+                assert!(!is_planned(&c.plan(), 1), "its own list is asked first");
+                c.run(
+                    &plan_reaudit(&c.f.db, &lists).unwrap(),
+                    &AtomicBool::new(false),
+                    &|_| {},
+                );
+                c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+                let rows = rows_of(&c, 1);
+                assert_eq!(rows.len(), 1, "{better}: {rows:?}");
+                let facts = c.f.facts(1);
+                assert_eq!(facts["person_choice"]["title"], title.as_str());
+                assert_ne!(facts["source"]["catalogue_sha256"], then);
+                assert_eq!(counts_of(&c).verified_by_older, 0);
+            }
+        }
+
         /// A "not found" game is checked again while a list added since has
         /// not been asked, counted as checked before and not as awaiting its
         /// first check, and is not found again once that list has answered. So
