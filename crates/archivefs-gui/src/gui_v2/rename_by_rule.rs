@@ -4097,7 +4097,7 @@ mod tests {
         })
     }
 
-    fn all_text_rects(output: &egui::FullOutput, prefix: &str) -> Vec<egui::Rect> {
+    pub(super) fn all_text_rects(output: &egui::FullOutput, prefix: &str) -> Vec<egui::Rect> {
         fn walk(shape: &egui::Shape, prefix: &str, out: &mut Vec<egui::Rect>) {
             match shape {
                 egui::Shape::Text(text) if text.galley.text().starts_with(prefix) => {

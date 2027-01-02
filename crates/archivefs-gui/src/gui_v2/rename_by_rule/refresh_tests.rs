@@ -233,6 +233,35 @@ fn a_check_started_by_either_button_refreshes_the_rows() {
     }
 }
 
+/// The first check of a system starts with nothing ready to rename. How far it
+/// is and its Stop were shown only once a game was ready.
+#[test]
+fn a_running_check_shows_its_progress_and_stop_with_nothing_ready() {
+    let (_f, mut state) = previewed(&["a.nes", "b.nes"], |state| {
+        state.kind = RuleKind::Catalogue;
+    });
+    assert_eq!(state.ready_count(), 0);
+    let ctx = eframe::egui::Context::default();
+    let shown = |state: &mut RuleState, text: &str| {
+        let (output, _) = super::tests::card_frame(&ctx, state, Vec::new());
+        super::tests::all_text_rects(&output, text).len()
+    };
+    shown(&mut state, "Stop");
+    assert_eq!(shown(&mut state, "Stop"), 0);
+    let paths: Vec<_> = state.rows.iter().map(|row| row.source.clone()).collect();
+    let scope = super::check_games::scope_key(&state.rows);
+    let (_running, told) = state.check_games.start_held(paths, scope);
+    told.note(&archivefs_core::dat::reaudit::ReauditProgress::SetStarted {
+        source_id: "set".into(),
+        platform: "NES".into(),
+        games: 1,
+        done: 0,
+        planned: 2,
+    });
+    assert_eq!(shown(&mut state, "Stop"), 1);
+    assert_eq!(shown(&mut state, "Checking N"), 1);
+}
+
 /// The names a check has found are shown while it goes on: not only after the
 /// last game, and not after the discs are put in order.
 #[test]
