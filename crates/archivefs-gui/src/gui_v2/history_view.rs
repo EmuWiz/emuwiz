@@ -243,7 +243,7 @@ pub(super) struct HistoryEntry {
     pub journal_dir: Option<PathBuf>,
     /// RetroArch playlist changes made for this entry (read-only), from the
     /// record kept beside the journals. `Err` when that record is unreadable.
-    pub playlists: Option<Result<PlaylistRecord, String>>,
+    pub playlists: Option<std::sync::Arc<Result<PlaylistRecord, String>>>,
     /// What became of RetroArch's cheat files and play-time logs of these
     /// games, in words (`None`: there were none).
     pub by_name: Option<String>,
@@ -1021,6 +1021,9 @@ impl HistoryEntry {
         } else {
             None
         };
+        // A bulk rename is netted once for the three texts that name files.
+        let netted =
+            archivefs_core::dat::rom_organisation::swap_groups::netted_for_display(transaction);
         let undo = match coordinated {
             Ok(false) => undo_status_of(transaction, source),
             // A completed combined operation is undone here, as one.
@@ -1042,7 +1045,7 @@ impl HistoryEntry {
             summary: if owned {
                 "RetroDECK projection: links and game list".into()
             } else {
-                summary_of(transaction, source)
+                summary_of(&netted, source)
             },
             outcome: if owned {
                 match combined_phase {
@@ -1061,12 +1064,12 @@ impl HistoryEntry {
             },
             when,
             undone_when,
-            target: target_of(transaction, source),
+            target: target_of(&netted, source),
             games: Vec::new(),
             undo,
             handoff: handoff_of(transaction, source, family),
             failure: failure_facts(transaction, source),
-            advanced: advanced_of(transaction, journal_dir),
+            advanced: advanced_of(&netted, journal_dir),
             transaction: transaction.clone(),
             journal_dir: journal_dir.map(Path::to_path_buf),
             playlists: journal_dir.and_then(|dir| {
@@ -1075,6 +1078,7 @@ impl HistoryEntry {
                     &transaction.transaction_id,
                 )
                 .transpose()
+                .map(std::sync::Arc::new)
             }),
             by_name: journal_dir.and_then(|dir| {
                 archivefs_core::dat::rom_organisation::by_name_follow::account(
@@ -1292,60 +1296,6 @@ fn one_selection(all: &[&DuplicateRepairRecord]) -> Option<HistoryEntry> {
         Source::DuplicateQuarantine,
         Some(&shown.journal_dir),
     ))
-}
-
-/// What followed each rename (artwork, manuals, game lists, playlists) from
-/// the records beside its journals: every step's for a bulk rename's one row.
-fn attach_follow_records(
-    entries: &mut [HistoryEntry],
-    renames: &[RenameTransaction],
-    journal_dir: &Path,
-) {
-    use archivefs_core::dat::rom_organisation::game_rename::rename_group_of;
-    let folder = playlist_follow::record_folder(journal_dir);
-    let mut groups: BTreeMap<String, Vec<&RenameTransaction>> = BTreeMap::new();
-    for transaction in renames {
-        if let Some(group) = rename_group_of(transaction) {
-            groups.entry(group.id).or_default().push(transaction);
-        }
-    }
-    for entry in entries
-        .iter_mut()
-        .filter(|entry| entry.source == Source::CanonicalOrganisation && entry.playlists.is_none())
-    {
-        let Some(own) = renames
-            .iter()
-            .find(|t| t.transaction_id == entry.transaction_id)
-        else {
-            continue;
-        };
-        // The bulk row carries every step's files; a step listed on its own
-        // carries only its own.
-        let steps = rename_group_of(own)
-            .filter(|_| entry.transaction.entries.len() > own.entries.len())
-            .and_then(|group| groups.get(&group.id).cloned())
-            .unwrap_or_else(|| vec![own]);
-        let mut events = Vec::new();
-        let mut problem = None;
-        for step in steps {
-            match playlist_follow::load_record(&folder, &step.transaction_id) {
-                Ok(Some(record)) => events.extend(record.events),
-                Ok(None) => {}
-                Err(why) => problem = Some(why),
-            }
-        }
-        events.sort_by_key(|event| event.at_unix);
-        entry.playlists = match problem {
-            Some(why) => Some(Err(why)),
-            None => (!events.is_empty()).then(|| {
-                Ok(PlaylistRecord {
-                    version: 1,
-                    history_id: entry.transaction_id.clone(),
-                    events,
-                })
-            }),
-        };
-    }
 }
 
 /// What Undo also puts back, said before it is confirmed.
@@ -2205,7 +2155,9 @@ pub(super) fn fingerprint(sources: &HistorySources<'_>, library_games: usize) ->
 impl super::App {
     pub(super) fn history(&mut self, ui: &mut egui::Ui) {
         let everything = self.router.current.game().is_none();
-        self.refresh_history_model();
+        super::frame_watch::timed("history: list", || self.refresh_history_model());
+        self.history_follow
+            .poll(ui.ctx(), &mut self.history_view.entries);
         if everything {
             super::history_system_choices::show_put_back(ui, self);
             self.repair_notes.show_history(ui);
@@ -2333,6 +2285,7 @@ impl super::App {
 
         let mut go: Option<Route> = None;
         let mut select_organisation: Option<String> = None;
+        self.history_follow.show(ui);
         let mut view = std::mem::take(&mut self.history_view);
 
         if let Some(game_id) = scoped_game {
@@ -2798,6 +2751,7 @@ impl super::App {
                 })
         {
             let busy = self.canonical_organisation_job.is_some();
+            let reading = self.history_follow.reading();
             let mut confirmed = false;
             let mut cancelled = false;
             let mut check_again = false;
@@ -2865,7 +2819,7 @@ impl super::App {
                         view.entries
                             .iter()
                             .find(|entry| entry.transaction_id == id)
-                            .and_then(|entry| entry.playlists.as_ref()),
+                            .and_then(|entry| entry.playlists.as_deref()),
                     ) {
                         ui.label(line);
                     }
@@ -2882,12 +2836,17 @@ impl super::App {
                     if busy {
                         ui.label(ORGANISATION_UNDO_BUSY);
                     }
+                    // What goes back with the games is said in full, or the
+                    // question is not put yet.
+                    if reading {
+                        ui.label(super::history_follow::READING_FOR_UNDO);
+                    }
                     ui.horizontal(|ui| {
                         match &confirm_label {
                             Some(label) => {
                                 if ui
                                     .add_enabled(
-                                        !busy && !checking,
+                                        !busy && !checking && !reading,
                                         egui::Button::new(label.as_str()),
                                     )
                                     .clicked()
@@ -3034,7 +2993,8 @@ impl super::App {
     }
 
     /// Rebuilds the cached model only when the receipts or library changed.
-    /// Pure: no filesystem access.
+    /// No filesystem access: what followed each rename is read by
+    /// [`super::history_follow`], away from the window.
     pub(super) fn refresh_history_model(&mut self) {
         let sources = HistorySources {
             quarantine: &self.repair_history,
@@ -3062,11 +3022,13 @@ impl super::App {
             (!journals.as_os_str().is_empty()).then(|| journals.to_path_buf())
         };
         if let Some(journals) = journals {
-            attach_follow_records(
+            self.history_follow.list_changed(
                 &mut entries,
                 &self.canonical_organisation_history,
                 &journals,
             );
+            #[cfg(test)]
+            self.history_follow.finish(&mut entries);
         }
         let previous = std::mem::replace(&mut self.history_view.entries, entries);
         self.history_view.built_library = Some(LibrarySnapshot(self.library.clone()));
@@ -3357,7 +3319,7 @@ fn show_row(
             if let Some(record) = &entry.playlists {
                 ui.collapsing("Artwork, game lists, playlists and RomM", |ui| {
                     let lines = playlist_lines(record);
-                    if let Ok(record) = record
+                    if let Ok(record) = &**record
                         && record.events.len() > 1
                         && let Some(whole) = playlist_follow::summarise(&record.events, &[])
                     {

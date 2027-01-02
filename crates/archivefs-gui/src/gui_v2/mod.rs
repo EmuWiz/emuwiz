@@ -87,6 +87,7 @@ mod hex_workshop_large;
 mod history_discovery_import;
 mod history_duckstation;
 mod history_emulator_versions;
+mod history_follow;
 mod history_link_repair;
 mod history_newest;
 mod history_removed_catalogues;
@@ -888,6 +889,8 @@ pub(super) struct App {
     canonical_organisation: crate::rom_organisation_page::RomOrganisationPageState,
     canonical_organisation_job: Option<CanonicalOrganisationJob>,
     history_view: history_view::HistoryViewState,
+    /// What followed each rename, read away from the window.
+    history_follow: history_follow::HistoryFollow,
     /// Background Undo checks by job, for clearing "Checking…" on failure.
     undo_checks: std::collections::BTreeMap<u64, String>,
     discovery_import_history: history_discovery_import::State,
@@ -1148,6 +1151,7 @@ impl App {
                 crate::rom_organisation_page::RomOrganisationPageState::load_deferred(),
             canonical_organisation_job: None,
             history_view: Default::default(),
+            history_follow: Default::default(),
             undo_checks: Default::default(),
             discovery_import_history: Default::default(),
             database_recovery: Default::default(),
@@ -5145,6 +5149,7 @@ impl eframe::App for App {
             self.vmu_window.set_fallback_icon(&ctx, &key, &icon);
         }
         self.vmu_window.show(ui.ctx());
+        frame_watch::checkpoint("loop: mods, museum and VMU window");
         // Every frame, whatever page is open, so a session's end is always
         // read and its slot emptied.
         self.poll_finder_and_report();
@@ -5156,6 +5161,7 @@ impl eframe::App for App {
         self.waiting_settings.poll_start(ui.ctx());
         self.waiting_settings
             .poll(&mut self.notice, &mut self.activity);
+        frame_watch::checkpoint("loop: cheat finder, repair and settings");
         let mut reasons: Vec<&'static str> = Vec::new();
         let mut reload_artwork = false;
         if let Some(workflows) = &mut self.native_workflows {
@@ -5173,19 +5179,23 @@ impl eframe::App for App {
                 reload_artwork = workflows.take_artwork_reload();
             }
         }
+        frame_watch::checkpoint("loop: workflows");
         saves_states::poll_completed_sessions(self);
         // A finished one-game check saves new evidence even when its page is
         // no longer showing; reload so Game Details reads it.
         self.game_dat_check.poll();
         self.poll_get_catalogue(ui.ctx());
         self.poll_session_checks(ui.ctx());
+        frame_watch::checkpoint("loop: game checks");
         self.poll_rename_rule(ui.ctx());
         self.poll_rename_recheck();
         self.poll_romm_title();
         self.saved_recheck.poll();
+        frame_watch::checkpoint("loop: rename page");
         // On every page: "Resume" is pressed where no picture is shown.
         self.catch_up_refresh_if_found();
         self.poll_auto_identify(ui.ctx());
+        frame_watch::checkpoint("loop: catch-up and identification");
         self.note_quiet(ui.ctx());
         self.sync_organise_lockout();
         self.folder_check.poll();
@@ -5207,6 +5217,7 @@ impl eframe::App for App {
             self.folder_check.picked_files.clear();
             self.folder_check.picked_folders.clear();
         }
+        frame_watch::checkpoint("loop: folder check and organising");
         self.hasheous_check.poll();
         if self.load_job.is_none() && self.game_dat_check.take_saved() {
             reasons.push("one-game catalogue check saved");
@@ -5269,6 +5280,7 @@ impl eframe::App for App {
         if optical_patch_apply::take_reload_request(ui.ctx()) {
             reasons.push("disc patch applied");
         }
+        frame_watch::checkpoint("loop: library changes");
         // Why the library is read again (r4 could not tell; a log line only).
         if !reasons.is_empty() {
             log::info!("gui_v2 library: reload asked by {}", reasons.join(", "));
@@ -5313,6 +5325,7 @@ impl eframe::App for App {
         if reload_artwork {
             self.refresh_artwork_index();
         }
+        frame_watch::checkpoint("loop: library and artwork reload");
         frame_watch::timed("app poll", || self.poll(ui.ctx()));
         self.note_window_resize(ui.ctx());
         frame_watch::timed("pages and shell", || self.show_with_shortcuts(ui.ctx()));
