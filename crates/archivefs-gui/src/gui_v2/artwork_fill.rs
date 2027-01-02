@@ -298,6 +298,7 @@ enum Went {
 }
 
 type Tell<'a> = dyn FnMut(&Wanted, Answer) -> bool + 'a;
+type Ask<'a> = dyn FnMut(&[Wanted], &mut Tell<'_>) -> Result<Went, String> + 'a;
 
 /// Works through `games`. `ask` is given the games still to do, a group at a
 /// time, tells each answer, and ends the group when told `false`.
@@ -305,7 +306,7 @@ fn pass(
     kept: &mut Kept,
     games: Vec<Wanted>,
     now: &dyn Fn() -> u64,
-    ask: &mut dyn FnMut(&[Wanted], &mut Tell<'_>) -> Result<Went, String>,
+    ask: &mut Ask<'_>,
 ) -> Result<Ended, String> {
     let games = kept.in_order(games);
     let (mut at, mut nobody) = (0, 0);
