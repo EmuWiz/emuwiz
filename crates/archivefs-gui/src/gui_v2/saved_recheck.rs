@@ -27,7 +27,7 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 #[cfg(test)]
 #[path = "saved_recheck_tests.rs"]
-mod tests;
+pub(super) mod tests;
 
 pub(super) const TITLE: &str = "Saved results that need checking again";
 pub(super) const NOT_A_PROMISE: &str = "Verified means the file matches its catalogue entry exactly. It does not promise that an emulator will run it.";
@@ -78,6 +78,8 @@ pub(super) struct State {
     cancel: Option<Arc<AtomicBool>>,
     /// New evidence was saved: the library must be read again.
     saved: bool,
+    /// The list being made may have read the results as they were before.
+    list_again: bool,
     /// The "Technical details" under the plain sentence are open.
     pub(super) details: bool,
 }
@@ -203,6 +205,23 @@ impl State {
         self.list_scope(false);
     }
 
+    /// Whether a list is there to be shown (test seam).
+    #[cfg(test)]
+    pub(super) fn has_list(&self) -> bool {
+        matches!(self.stage, Stage::Listed(_))
+    }
+
+    /// Saved results may have changed (carried over to updated lists, or saved
+    /// by another check): a list made before that would offer to check games
+    /// whose results hold. It is made again when the card is next shown.
+    pub(super) fn results_changed(&mut self) {
+        match self.stage {
+            Stage::Listing => self.list_again = true,
+            Stage::Listed(_) | Stage::Confirm(_) => self.stage = Stage::NotLoaded,
+            _ => {}
+        }
+    }
+
     /// `include_remote` also lists the games on network and archive-mounted
     /// storage; their number and size are confirmed before any is read.
     fn list_scope(&mut self, include_remote: bool) {
@@ -308,6 +327,10 @@ impl State {
                 Message::Plan(result) => {
                     self.receiver = None;
                     self.cancel = None;
+                    if std::mem::take(&mut self.list_again) {
+                        self.stage = Stage::NotLoaded;
+                        return;
+                    }
                     self.stage = match result {
                         Ok(plan) => Stage::Listed(Arc::new(plan)),
                         Err(error) if error.starts_with("database error") => {

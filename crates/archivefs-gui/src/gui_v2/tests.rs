@@ -2845,6 +2845,43 @@ fn a_finished_upgrade_reload_waits_for_a_load_already_in_flight() {
     );
 }
 
+/// The library was read while results of an updated list were still being
+/// carried over: it is read again, or the page says "0 verified" beside a
+/// count that knows better.
+#[test]
+fn the_library_is_read_again_once_results_were_carried_over() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.backend = super::backend::Backend::disconnected();
+    app.load_job = Some(99);
+    app.auto_identify
+        .results_moved_flag()
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    // As the application's loop asks, which `frame` does not run.
+    let due = |app: &mut App| {
+        let asked = app.take_results_carried_over();
+        app.library_reload_due(asked)
+    };
+    assert!(!due(&mut app), "not while a read is under way");
+    assert!(app.library_reload_wanted, "kept until the first read ends");
+    app.load_job = None;
+    assert!(due(&mut app), "read again");
+    assert!(!due(&mut app), "once");
+}
+
+/// The automatic pass checks a game and the library is read again: the box of
+/// games to check again no longer says what it said before the pass.
+#[test]
+fn the_box_of_games_to_check_again_follows_each_reading_of_the_library() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.backend = super::backend::Backend::disconnected();
+    app.saved_recheck = super::saved_recheck::tests::listed(4, 0, 0);
+    assert!(app.saved_recheck.has_list());
+    app.complete_library_is_in();
+    assert!(!app.saved_recheck.has_list(), "made again when next shown");
+}
+
 #[test]
 fn gui_v2_every_sidebar_route_has_a_purpose_and_action() {
     let mut unique = std::collections::HashSet::new();

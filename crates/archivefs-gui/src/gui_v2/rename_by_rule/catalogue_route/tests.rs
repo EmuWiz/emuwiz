@@ -441,6 +441,28 @@ fn a_check_done_again_is_seen_although_the_number_of_outcomes_is_the_same() {
     });
 }
 
+/// A finished list whose counts take long to work out: the page kept drawing
+/// for ever, because the first count was old again before the last was done.
+#[test]
+fn a_finished_long_list_is_not_drawn_again_and_again() {
+    use std::time::Duration;
+    let mut state = long_page();
+    let before = waiting(&state, CDTV);
+    let secs = Duration::from_secs;
+    state.answers_cost(secs(15), secs(40), secs(20));
+    let looks = state.worked_out();
+    assert_eq!(waiting(&state, CDTV), before);
+    assert_eq!(state.worked_out(), looks);
+    assert_eq!(state.drawn_again_in(), None, "nothing changed");
+
+    // Something did change: drawn again when its turn comes, not ten times a
+    // second until then.
+    state.rows.push(row("/g/more.bin"));
+    assert_eq!(waiting(&state, CDTV), before, "not its turn yet");
+    let wait = state.drawn_again_in().expect("its turn will come");
+    assert!(wait > secs(15) && wait <= secs(20), "{wait:?}");
+}
+
 /// While a preview adds rows, and when rows are made again, the counts of a
 /// moment ago stand for a moment and then follow; how many games a rename
 /// covers is never old.
