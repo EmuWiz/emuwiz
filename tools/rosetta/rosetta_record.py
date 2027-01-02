@@ -79,7 +79,7 @@ class Record:
         return None
 
     def begin(s, earlier=None):
-        for kept in ('findings', 'candidates'):   # results and tested candidates are kept, never dropped by a new attempt
+        for kept in ('findings', 'candidates', 'runs', 'retries'):   # results, tested candidates and the folders of earlier runs are kept, never dropped by a new attempt
             if earlier and earlier.get(kept): s.doc[kept] = earlier[kept]
         s.doc['started_at'] = _now(); s._t0 = datetime.datetime.now(); s.set('queued')
 

@@ -10,6 +10,7 @@ import local_researcher as R
 import rosetta_research as RR
 import rosetta_providers as P
 import rosetta_systems as RS
+import rosetta_context as C
 import rosetta_lease as L
 import rosetta_record as JR
 import rosetta_verify as V
@@ -79,6 +80,35 @@ def big_brain(lease, prov, minutes, game, pname):
         R.gpu_decision = L.decision   # while Big Brain's model is used, its controller alone says when a game has priority
         event(ev='resources', game=game, profile=pname, state='ready', gaming=False, waiting=False, text='Big Brain\'s model is ready.')
     return lease, (None if ok else why)
+
+def keep_findings(rec, runs):
+    """What earlier or cut-off runs of this job recorded goes into the record (experimental); what is there already is left alone."""
+    for run in runs:
+        try:
+            with open(os.path.join(R.ROOT, run, 'recipes.json')) as f: rec.add_findings(run, json.load(f))
+        except (OSError, ValueError): pass
+
+def investigate(rec, lease, fname, minutes, **how):
+    """The engine's investigation with this job's own conversation: less is sent at each step, a model that does not answer is asked
+    again inside the budget, and the run's folder is in the record from its first moment, so a killed job loses nothing."""
+    game, ask, gate = R.Game, R.ask, R.gate; runs = rec.doc.setdefault('runs', [])
+    def started(*a, **k):
+        g = game(*a, **k); runs.append(os.path.relpath(g.out, R.ROOT)); rec._write(); return g
+    def again(count, wait, why):
+        rec.doc['retries'] = rec.doc.get('retries', 0) + 1
+        rec.progress(f'The model did not answer; asking again in {wait} seconds.'); event(ev='retry', count=rec.doc['retries'], text=why)
+    def ready():
+        if os.path.exists(RR.STOP): raise RR.Stop()
+        waiting()   # a game that has just started: wait for its end, outside the budget
+        if lease is not None and lease.held: lease.again(min(60, max(1, talk.until - time.time())))
+    def waiting(): t = gate(); talk.until += t; return t
+    talk = C.Talk(ask, time.time() + minutes * 60, lambda: os.path.join(R.ROOT, runs[-1]) if runs else None, again=again, ready=ready,
+                  step=lambda n: rec.progress(f'The model is investigating the game in the emulator (step {n}).'))
+    R.Game, R.ask, R.gate = started, talk, waiting
+    try: return R.investigate(fname, minutes=minutes, **how)
+    finally:
+        R.Game, R.ask, R.gate = game, ask, gate; keep_findings(rec, runs)
+        if talk.tokens: rec.doc['tokens_per_step'] = round(sum(talk.tokens) / len(talk.tokens))
 
 def close_record(rec, r, minutes):
     """After a run: its findings go into the record as experimental, then the targeted check, then the final state. A screen that
@@ -181,10 +211,15 @@ def main(jobfile):
                     obj = job.get('objective') or {}
                     if obj.get('instruction'):   # what the person asked to look for, in addition to the usual search; the emulator still decides what counts
                         known += "\n\nTHE PERSON'S OBJECTIVE FOR THIS GAME (" + str(obj.get('kind', ''))[:20] + "): " + str(obj['instruction'])[:700]
-                    try: r = R.investigate(fname, minutes=minutes, max_turns=job.get('max_turns') or prov['max_turns'], known=known, system=job['system'])
+                    if before and before.get('state') in ('running', 'verifying'):   # cut off: the minutes it used still count
+                        used = float((before.get('progress') or {}).get('minutes_used') or 0); rec.already_used(used); minutes -= used
+                        if minutes < 1: rec.set('stopped', JR.BUDGET_USED, outcome='budget_used'); continue
+                    keep_findings(rec, rec.doc.get('runs') or []); known += C.earlier_work(R.ROOT, rec.doc.get('runs') or [])
+                    try: r = investigate(rec, lease, fname, minutes, max_turns=job.get('max_turns') or prov['max_turns'], known=known, system=job['system'])
                     except RR.Stop: raise   # the person pressed Stop: that is not an error
                     except Exception as ex:
-                        text = f'{type(ex).__name__}: {P.redact(ex, prov)}'[:300]; rec.set('failed', text); event(ev='error', game=fname, profile=pname, text=text); continue
+                        gone = isinstance(ex, C.ModelGone) or C.passing(ex)
+                        text = (P.redact(ex, prov) if gone else f'{type(ex).__name__}: {P.redact(ex, prov)}')[:300]; rec.set('failed', text, failure_kind='model' if gone else 'other'); event(ev='error', game=fname, profile=pname, text=text); continue
                     close_record(rec, r, minutes)
                 try: r['catalogued'] = add_to_discoveries(r) if mode != 'documented' else 0
                 except Exception as ex: r['catalogued'] = 0; print('   catalogue note not written:', ex, flush=True)

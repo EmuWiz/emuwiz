@@ -133,10 +133,13 @@ class RunnerTest(unittest.TestCase):
         lr = types.ModuleType('local_researcher'); lr.ROOT = root; lr.hashlib = hashlib; lr.stem = lambda f: os.path.splitext(os.path.basename(f))[0]
         lr.set_provider = lambda p: None; lr.start_model = lambda: None
         def investigate(fname, minutes, max_turns, known, system):
-            test.ran += 1; out = f'research/run-{test.ran}'; os.makedirs(f'{root}/{out}')
+            test.ran += 1; test.known = known; test.minutes = minutes; out = lr.Game(fname, system).out[len(root) + 1:]
             with open(f'{root}/{out}/recipes.json', 'w') as f: json.dump([dict(x, revision_sha1=test.sha, description='') for x in test.found], f)
             return {'file': fname, 'out': out, 'seconds': test.seconds, 'findings': len(test.found), 'reproduced': 0, 'model': 'm'}
-        lr.investigate = investigate
+        lr.investigate = investigate; lr.gate = lambda: 0; lr.ask = lambda messages, tools: {'choices': [{'message': {}}], 'usage': {'prompt_tokens': 100}}
+        class Game:
+            def __init__(s, fname, system): s.out = f'{root}/research/run-{test.ran}'; os.makedirs(s.out)
+        lr.Game = Game; self.lr = lr
         pv = types.ModuleType('rosetta_providers'); self.prov = {'base_url': 'http://127.0.0.1:1/v1', 'minutes_per_game': 12, 'max_turns': 5, 'tools_ok': True}
         pv.get = lambda name: self.prov; pv.redact = lambda e, p: str(e)
         rs = types.ModuleType('rosetta_systems'); rs.PROFILES = {'megadrive': {'name': 'Mega Drive'}}
@@ -212,6 +215,34 @@ class RunnerTest(unittest.TestCase):
         self.run_job()
         self.assertEqual(self.ran, 2)
         self.assertEqual([(f['id'], f['proof']) for f in self.record()['findings'] if f['id'] == 'old#1'], [('old#1', 'experimental')])
+
+    def test_a_model_that_stops_answering_is_a_model_failure_that_loses_nothing_and_goes_on_later(self):
+        whole, self.found = self.lr.investigate, [{'title': 'Seen before the cut', 'status': 'unverified lead'}]
+        def cut(fname, minutes, max_turns, known, system):
+            whole(fname, minutes, max_turns, known, system)
+            with open(f'{self.root}/research/run-1/experiments.json', 'w') as f:
+                json.dump({'exp01': {'spec': {'script': 'start w600 shot'}, 'result': {'checkpoints': [{'screen_percent_different': 2.0}]}}}, f)
+            def dead(messages, tools): raise ConnectionRefusedError('no model')
+            self.job.R.ask._ask = dead; self.job.R.ask.pause = lambda s: None; self.job.R.ask.until = self.job.time.time() + 30
+            self.job.R.ask([{'role': 'user', 'content': 'x'}], [])
+        self.lr.investigate = cut
+        from unittest import mock
+        with mock.patch.object(self.job.C, 'WAITS', (10, 1000)): self.run_job()
+        d = self.record()
+        self.assertEqual((d['state'], d['failure_kind'], d['can_retry'], d['retries'], d['runs']), ('failed', 'model', True, 1, ['research/run-1']))
+        self.assertEqual([f['title'] for f in d['findings']], ['Seen before the cut'])
+        self.assertIn('did not answer, after 2 tries', d['reason']); self.assertIs(self.lr.ask, self.job.R.ask); self.assertNotIsInstance(self.lr.ask, self.job.C.Talk)
+        self.lr.investigate, self.found = whole, []; self.run_job(); d = self.record()
+        self.assertIn('start w600 shot', self.known); self.assertEqual((d['state'], d['runs'], len(d['findings'])), ('done', ['research/run-1', 'research/run-2'], 1))
+
+    def test_a_cut_off_job_keeps_its_used_minutes(self):
+        self.run_job(); path = f"{self.root}/research/jobs/{JR.job_key(self.sha, None)}/job.json"
+        d = self.record(); d.update(state='running', progress={'minutes_used': 5})
+        with open(path, 'w') as f: json.dump(d, f)
+        self.run_job(); self.assertEqual(self.minutes, 7)
+        d = self.record(); d.update(state='running', progress={'minutes_used': 11.5})
+        with open(path, 'w') as f: json.dump(d, f)
+        self.run_job(); self.assertEqual((self.ran, self.record()['reason']), (2, JR.BUDGET_USED))
 
     def test_a_used_up_budget_stops_the_look_for_good(self):
         self.seconds = 5 * 60
