@@ -49,6 +49,58 @@ struct Listing {
     kind: AssetKind,
     label: String,
     files: HashMap<String, String>,
+    /// The same files by title, made when a title is first asked for.
+    titles: std::cell::OnceCell<HashMap<String, TitleFile>>,
+}
+
+/// The files of a media folder that have one title.
+enum TitleFile {
+    One(String),
+    /// Several editions: which, by its tags, or none when two share those.
+    Several(Vec<(BTreeSet<String>, String)>),
+}
+
+impl Listing {
+    /// The file named with `title`: the only one, or the one of the same
+    /// edition. None when nothing settles which.
+    fn by_title(&self, title: &str) -> Option<&str> {
+        use crate::emulator_environment::es_de_title_match::title_parts;
+        let wanted = title_parts(title);
+        if wanted.title.chars().count() < 3 {
+            return None;
+        }
+        let titles = self.titles.get_or_init(|| {
+            let mut by: HashMap<String, Vec<(BTreeSet<String>, String)>> = HashMap::new();
+            for (stem, name) in &self.files {
+                let mut parts = title_parts(stem);
+                // Two years are two games with one name.
+                parts.edition.extend(parts.year);
+                by.entry(parts.title)
+                    .or_default()
+                    .push((parts.edition, name.clone()));
+            }
+            by.into_iter()
+                .map(|(title, mut files)| {
+                    let file = if files.len() == 1 {
+                        TitleFile::One(files.remove(0).1)
+                    } else {
+                        TitleFile::Several(files)
+                    };
+                    (title, file)
+                })
+                .collect()
+        });
+        let mut edition = wanted.edition;
+        edition.extend(wanted.year);
+        match titles.get(&wanted.title)? {
+            TitleFile::One(name) => Some(name),
+            TitleFile::Several(files) => {
+                let mut same = files.iter().filter(|(tags, _)| *tags == edition);
+                let (_, name) = same.next()?;
+                same.next().is_none().then_some(name.as_str())
+            }
+        }
+    }
 }
 
 /// The pictures beside the games, listed folder by folder as they are asked for.
@@ -677,6 +729,7 @@ impl BesideGames {
                 kind,
                 label,
                 files,
+                titles: Default::default(),
             });
         }
         out
@@ -747,6 +800,49 @@ impl BesideGames {
         found
     }
 
+    /// The pictures named with the known `title` of the game at `game`, in the
+    /// same folders as [`Self::for_game`]. For a game that has none there
+    /// under its own name; a likely match, like those.
+    pub fn for_title(&mut self, game: &Path, title: &str) -> Vec<BesidePicture> {
+        let Some(parent) = game.parent() else {
+            return Vec::new();
+        };
+        let mount = parent
+            .ancestors()
+            .find(|folder| self.mounts.contains(*folder))
+            .map(|mount| mount.parent().map(Path::to_path_buf));
+        let folders: Vec<PathBuf> = match mount {
+            Some(system) => system.into_iter().collect(),
+            None => [Some(parent), parent.parent()]
+                .into_iter()
+                .flatten()
+                .map(Path::to_path_buf)
+                .collect(),
+        };
+        for folder in folders {
+            let mut found: Vec<BesidePicture> = Vec::new();
+            for listing in self.system(&folder) {
+                if found.iter().any(|picture| picture.kind == listing.kind) {
+                    continue;
+                }
+                if let Some(name) = listing.by_title(title) {
+                    found.push(BesidePicture {
+                        kind: listing.kind,
+                        path: listing.folder.join(name),
+                        detail: format!(
+                            "Picture in the \"{}\" folder beside the game, matched by title",
+                            listing.label
+                        ),
+                    });
+                }
+            }
+            if !found.is_empty() {
+                return found;
+            }
+        }
+        Vec::new()
+    }
+
     fn find_in(&mut self, system: &Path, stems: &[&str]) -> Vec<BesidePicture> {
         let mut found: Vec<BesidePicture> = Vec::new();
         for listing in self.system(system) {
@@ -779,6 +875,28 @@ mod tests {
     fn touch(path: &Path) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, b"x").unwrap();
+    }
+
+    #[test]
+    fn a_known_title_finds_the_picture_a_set_name_cannot_and_never_guesses() {
+        let folder = tempfile::tempdir().unwrap();
+        let system = folder.path().join("arcade");
+        let game = system.join("sf2.zip");
+        touch(&game);
+        touch(&system.join("covers/Street Fighter II_ The World Warrior (World).png"));
+        touch(&system.join("covers/Twin Title (USA).png"));
+        touch(&system.join("covers/Twin Title (Japan).png"));
+        let mut beside = BesideGames::with_store(None);
+        assert!(beside.for_game(&game).is_empty());
+        let found = beside.for_title(&game, "Street Fighter II: The World Warrior (World 910522)");
+        assert_eq!(found.len(), 1);
+        assert!(found[0].detail.ends_with("matched by title"));
+        // Two editions: the one of the same edition, otherwise none.
+        let twin = beside.for_title(&game, "Twin Title (Japan)");
+        assert!(twin[0].path.ends_with("Twin Title (Japan).png"));
+        assert!(beside.for_title(&game, "Twin Title (Europe)").is_empty());
+        // A sequel is another game.
+        assert!(beside.for_title(&game, "Twin Title 2").is_empty());
     }
 
     #[test]

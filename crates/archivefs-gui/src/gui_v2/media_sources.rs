@@ -214,6 +214,10 @@ pub(super) struct MediaIndex {
     pub(super) romm_list: RommList,
     /// Games whose cover was matched by a file name or a title alone.
     pub(super) by_name: HashSet<i64>,
+    /// Covers named with the known title of a game that has none otherwise.
+    /// Asked last, so none of them ever stands in another one's place, in
+    /// whatever order the folders were read.
+    pub(super) titled: HashMap<i64, Source>,
     /// Covers found since, a link for each batch.
     pub(super) found: std::sync::OnceLock<Box<FoundCovers>>,
 }
@@ -373,6 +377,16 @@ pub(super) fn late_beside_games(
                 }
                 _ => {}
             }
+        }
+        if !cover
+            && !late.covers.contains_key(&id)
+            && let Some(title) = game.title_for_matching()
+            && let Some(picture) = beside
+                .for_title(&game.archive.absolute_path, title)
+                .into_iter()
+                .find(|picture| picture.kind == AssetKind::CoverFront)
+        {
+            late.covers.insert(id, Source::Local(picture.path));
         }
         if !cover
             && !late.covers.contains_key(&id)
@@ -572,7 +586,9 @@ impl MediaIndex {
             report.total += 1;
             let row = report.by_platform.entry(game.platform.clone()).or_default();
             row.0 += 1;
-            if self.covers.contains_key(&game.archive.id) {
+            if self.covers.contains_key(&game.archive.id)
+                || self.titled.contains_key(&game.archive.id)
+            {
                 report.have += 1;
                 continue;
             }
@@ -630,7 +646,10 @@ impl MediaIndex {
         let mut out = String::new();
         for game in &library.games {
             let id = game.archive.id;
-            let Some(source) = self.covers.get(&id).or_else(|| more.get(&id)) else {
+            let Some(source) = (self.covers.get(&id))
+                .or_else(|| more.get(&id))
+                .or_else(|| self.titled.get(&id))
+            else {
                 continue;
             };
             let (place, what) = match source {
@@ -740,9 +759,10 @@ impl MediaIndex {
         let (cached, need_network) = self.romm_cover_cache_split();
         let mut out = String::new();
         out.push_str(&format!(
-            "games={} covers={} screenshot_groups={} descriptions={}\n",
+            "games={} covers={} by_title={} screenshot_groups={} descriptions={}\n",
             library.games.len(),
             self.covers.len(),
+            self.titled.len(),
             self.screenshots.len(),
             self.descriptions.len()
         ));
@@ -768,7 +788,8 @@ impl MediaIndex {
                 .covers
                 .get(&game)
                 .or_else(|| self.late.get()?.covers.get(&game))
-                .or_else(|| self.found_cover(game)),
+                .or_else(|| self.found_cover(game))
+                .or_else(|| self.titled.get(&game)),
             Kind::Screenshot(index) => match self.screenshots.get(&game) {
                 Some(found) => found.get(index),
                 None => self.late.get()?.screenshots.get(&game)?.get(index),
@@ -784,6 +805,9 @@ impl MediaIndex {
                     .late
                     .get()
                     .is_some_and(|late| late.covers.contains_key(&game)))
+            || (self.titled.contains_key(&game)
+                && !self.covers.contains_key(&game)
+                && self.found_cover(game).is_none())
     }
 
     /// Adds covers to an index in use, without making it again.
@@ -1670,6 +1694,38 @@ impl MediaIndex {
             index.by_name.remove(&id);
         }
         lend_then_fill(&stands_for, &mut index.screenshots, beside_screenshots);
+        // Last of all, and only for a game that still has no cover: a picture
+        // named with its known title, see `titled`. So a title that came or
+        // changed never takes away or replaces a cover.
+        for (position, game) in library.games.iter().enumerate() {
+            if position % PACE_EVERY == 0 {
+                archivefs_core::dat::auto_identify::pace_for_a_person(&mut since, stop);
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return index;
+                }
+            }
+            let id = game.archive.id;
+            if index.covers.contains_key(&id) {
+                continue;
+            }
+            let Some(title) = game.title_for_matching() else {
+                continue;
+            };
+            let found = cover_by_title(
+                title,
+                esde_titles.get(game.platform.as_str()),
+                || beside_games.for_title(&game.archive.absolute_path, title),
+                || {
+                    local_thumbnails.find(
+                        game.made_for.unwrap_or(&game.platform),
+                        std::slice::from_ref(&title.to_string()),
+                    )
+                },
+            );
+            if let Some(path) = found {
+                index.titled.insert(id, Source::Local(path));
+            }
+        }
         lend_to_the_copy_that_stayed(&stands_for, &mut index.descriptions);
         let mut counted_entries = HashSet::<String>::new();
         for provider in esde_collections.iter().filter(|_| collect_stats) {
@@ -1823,6 +1879,7 @@ pub(super) fn inputs_of(library: &Library) -> u64 {
         game.archive.absolute_path.hash(&mut hasher);
         game.archive.size_bytes.hash(&mut hasher);
         game.title.hash(&mut hasher);
+        game.title_for_matching().hash(&mut hasher);
         game.platform.hash(&mut hasher);
         game.dat_exact.is_some().hash(&mut hasher);
         if let Some(hashes) = &game.dat_exact_hashes {
@@ -2904,6 +2961,36 @@ fn lend_to_the_copy_that_stayed<T: Clone>(
     }
 }
 
+/// A cover on this computer that is named with a game's known title: from a
+/// folder beside the game (first here and in [`late_beside_games`], so every
+/// start gives the same), then from ES-DE, then from RetroArch's thumbnails.
+/// Where ES-DE has different pictures for the title, none.
+fn cover_by_title(
+    title: &str,
+    esde: Option<&TitleIndex>,
+    beside: impl FnOnce() -> Vec<archivefs_core::metadata_engine::beside_games::BesidePicture>,
+    thumbnails: impl FnOnce() -> Vec<archivefs_core::metadata_engine::local_thumbnails::LocalThumbnail>,
+) -> Option<PathBuf> {
+    let beside = (beside().into_iter())
+        .find(|picture| picture.kind == AssetKind::CoverFront)
+        .map(|picture| picture.path);
+    if beside.is_some() {
+        return beside;
+    }
+    match esde.map_or(TitleMatch::None, |titles| titles.lookup_title(title)) {
+        TitleMatch::One(entry) => {
+            if let Some(cover) = entry.entry.media.cover {
+                return Some(cover);
+            }
+        }
+        TitleMatch::Ambiguous => return None,
+        TitleMatch::None => {}
+    }
+    (thumbnails().into_iter())
+        .find(|picture| picture.kind == AssetKind::CoverFront)
+        .map(|picture| picture.path)
+}
+
 /// Lends as [`lend_to_the_copy_that_stayed`] does, then gives what was found
 /// beside a game to those that still have nothing. Returns the others.
 fn lend_then_fill<T: Clone>(
@@ -2926,6 +3013,38 @@ fn lend_then_fill<T: Clone>(
 #[cfg(test)]
 mod same_file_cover_tests {
     use super::*;
+
+    #[test]
+    fn a_title_finds_a_cover_beside_first_then_in_the_thumbnails() {
+        use archivefs_core::metadata_engine::beside_games::BesidePicture;
+        use archivefs_core::metadata_engine::local_thumbnails::LocalThumbnail;
+        let beside = |kind| BesidePicture {
+            kind,
+            path: "beside.png".into(),
+            detail: String::new(),
+        };
+        let thumbnail = || LocalThumbnail {
+            kind: AssetKind::CoverFront,
+            path: "thumbnail.png".into(),
+            detail: String::new(),
+        };
+        let path = |found: Option<PathBuf>| found.map(|path| path.display().to_string());
+        let cover = || vec![beside(AssetKind::CoverFront)];
+        assert_eq!(
+            path(cover_by_title("A Game", None, cover, || vec![thumbnail()])).as_deref(),
+            Some("beside.png")
+        );
+        // A screenshot is no cover.
+        let screenshot = || vec![beside(AssetKind::Screenshot)];
+        assert_eq!(
+            path(cover_by_title("A Game", None, screenshot, || vec![
+                thumbnail()
+            ]))
+            .as_deref(),
+            Some("thumbnail.png")
+        );
+        assert_eq!(cover_by_title("A Game", None, Vec::new, Vec::new), None);
+    }
 
     #[test]
     fn the_copy_that_stayed_shows_the_quarantined_copys_picture_only_without_its_own() {
@@ -3052,6 +3171,12 @@ mod same_file_cover_tests {
             .covers
             .insert(2, Source::Local("/media/two.png".into()));
         index.by_name.insert(2);
+        // 1 and 5 have one named with their title: shown for 5 only.
+        for game in [1, 5] {
+            index
+                .titled
+                .insert(game, Source::Local("/titled/picture.png".into()));
+        }
         let mut late = Late::default();
         for game in [1, 3] {
             late.covers
@@ -3060,8 +3185,14 @@ mod same_file_cover_tests {
         assert!(index.late.set(late).is_ok());
         // 1 has its own cover, so the later one is not the one shown.
         assert_eq!(
-            [1, 2, 3, 4].map(|game| index.cover_by_name(game)),
-            [false, true, true, false]
+            [1, 2, 3, 4, 5].map(|game| index.cover_by_name(game)),
+            [false, true, true, false, true]
         );
+        let shown = |game| match index.source(game, Kind::Cover) {
+            Some(Source::Local(path)) => path.display().to_string(),
+            _ => "none".into(),
+        };
+        assert_eq!(shown(1), "/media/one.png");
+        assert_eq!(shown(5), "/titled/picture.png");
     }
 }
