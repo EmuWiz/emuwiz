@@ -16,6 +16,15 @@ const XBOX_360: &str = "Xbox360";
 const FROM_A_FOLDER: &str = "('folder_alias', 'folder_name_auto', 'custom_folder_alias', \
      'source_assignment', 'confirmed_folder', 'heuristic-path-detector', 'registry_detector')";
 
+/// Whether a game's recorded system (its `platform_assignments.source`) says
+/// only where the game lies. Anything else (its disc, its header, what is in
+/// its archive, a catalogue match, the person's own choice, a source this
+/// build does not know) is not put in question by a folder's name.
+#[must_use]
+pub fn system_is_only_from_a_folder(source: &str) -> bool {
+    FROM_A_FOLDER.contains(&format!("'{source}'"))
+}
+
 impl Database {
     /// The ZIPs listed under the Xbox only because of where they are. Whether
     /// one is an Xbox 360 disc is for [`xbox_disc_in_zip`] to say.

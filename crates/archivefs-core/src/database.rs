@@ -95,6 +95,7 @@ mod arrivals;
 pub mod automatic_titles;
 mod cd32_installs;
 mod disc_layout;
+pub use disc_layout::system_is_only_from_a_folder;
 mod library_platforms;
 pub mod library_titles;
 mod new_folder;
