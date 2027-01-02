@@ -12015,7 +12015,7 @@ fn import_with_its_use(page: &mut DatSourcesPageState) -> Arc<super::import_list
     let deadline = Instant::now() + JOB_TIMEOUT;
     loop {
         page.poll();
-        let import = page.view().lists_import.expect("a report");
+        let import = page.view().lists_import.pop().expect("a report");
         if import.used.is_some() {
             return import;
         }

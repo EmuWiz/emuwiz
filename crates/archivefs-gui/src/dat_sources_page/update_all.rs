@@ -41,8 +41,11 @@ pub(super) struct Coordinator {
     /// What the last one-step pack import did, in plain English.
     pub(super) pack_notice: Option<String>,
     pub(super) pack_undo_available: bool,
-    /// What the last folder or ZIP of lists brought.
-    pub(super) lists_import: Option<std::sync::Arc<import_lists::ListsImport>>,
+    /// What each folder or ZIP of lists brought, since the person last chose
+    /// one; the last is the one under way.
+    pub(super) lists_import: Vec<std::sync::Arc<import_lists::ListsImport>>,
+    /// The No-Intro pack that was offered when a folder was taken in.
+    pub(super) pack_offered: Option<PathBuf>,
     /// The import under way changed the list.
     pub(super) import_changed: bool,
     /// Counts which of the imported lists identification asks.
@@ -1105,7 +1108,7 @@ pub(super) fn show_outcome(
     if view.update_all_report.iter().any(|line| line.failed) {
         ui.weak("Other catalogues were not affected. No Internet route? Download the catalogue from the provider's site and add it here.");
     }
-    if let Some(import) = &view.lists_import {
+    for import in &view.lists_import {
         import_lists::show(ui, import);
     }
     if let Some(notice) = &view.pack_notice {

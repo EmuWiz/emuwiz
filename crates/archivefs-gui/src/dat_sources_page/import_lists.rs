@@ -58,13 +58,15 @@ impl DatSourcesPageState {
         self.add_catalogues(path);
     }
 
-    pub(super) fn import_lists(&mut self, path: PathBuf) {
+    pub(super) fn import_lists(&mut self, path: PathBuf, by_itself: bool) {
         // The import saves the list, and with it what nobody has decided yet.
         if self.is_dirty() {
             self.action_error = Some("Save or discard your changes to the list first.".to_string());
             return;
         }
-        self.update_all.lists_import = None;
+        if !by_itself {
+            self.update_all.lists_import.clear();
+        }
         self.update_all.pack_notice = None;
         self.no_intro_question = None;
         let registry = self.saved.clone();
@@ -108,7 +110,7 @@ impl DatSourcesPageState {
                 }
             }
         }
-        self.update_all.lists_import = Some(Arc::new(ListsImport {
+        self.update_all.lists_import.push(Arc::new(ListsImport {
             from,
             report: read.report,
             no_intro_open: read.no_intro,
@@ -117,6 +119,10 @@ impl DatSourcesPageState {
             used: None,
         }));
         if read.no_intro > 0 {
+            self.update_all.pack_offered = self
+                .no_intro_selected_pack
+                .take()
+                .filter(|offered| *offered != path);
             self.apply(DatSourcesPageAction::ChooseNoIntroPack { path });
             self.use_chosen_no_intro_pack();
             if self.tosec_job.is_some() {
@@ -170,16 +176,27 @@ impl DatSourcesPageState {
                 found => found.ok(),
             };
             self.update_all.import_use = None;
-            if let (Some(import), Some(found)) = (self.update_all.lists_import.as_mut(), found) {
-                Arc::make_mut(import).used = Some(found);
+            let counted = self
+                .update_all
+                .lists_import
+                .iter_mut()
+                .find(|import| import.used.is_none());
+            if let (Some(import), Some(found)) = (counted, found) {
+                let import = Arc::make_mut(import);
+                import.used = Some(found);
+                self.update_all.activity_notes.push(sentence(import));
             }
             return true;
         }
-        let Some(import) = self.update_all.lists_import.as_ref() else {
+        let Some(import) = self
+            .update_all
+            .lists_import
+            .iter()
+            .find(|import| import.used.is_none())
+        else {
             return false;
         };
-        if import.used.is_some()
-            || self.is_busy()
+        if self.is_busy()
             || self.is_dirty()
             || self.pack_reconcile.is_some()
             || self.pack_detect.is_some()
@@ -236,7 +253,7 @@ impl DatSourcesPageState {
     /// Adds the No-Intro lists to what the import says, once it is settled what
     /// becomes of them.
     pub(super) fn report_no_intro_lists(&mut self, verdict: &PackVerdict) {
-        let Some(import) = self.update_all.lists_import.as_mut() else {
+        let Some(import) = self.update_all.lists_import.last_mut() else {
             return;
         };
         let import = Arc::make_mut(import);
@@ -332,10 +349,10 @@ pub(super) fn show(ui: &mut egui::Ui, import: &ListsImport) {
     ui.label(sentence(import));
     let report = &import.report;
     egui::CollapsingHeader::new("Show which")
-        .id_salt("lists-import")
+        .id_salt(("lists-import", &import.from))
         .show(ui, |ui| {
             egui::ScrollArea::vertical()
-                .id_salt("lists-import-names")
+                .id_salt(("lists-import-names", &import.from))
                 .max_height(260.0)
                 .show(ui, |ui| {
                     let none = Vec::new();

@@ -1010,8 +1010,8 @@ pub(crate) struct DatSourcesPageView {
         Option<std::sync::Arc<std::collections::BTreeMap<String, crate::gui_v2::Tally>>>,
     pub(crate) coverage_unreadable: bool,
     pub(crate) pack_notice: Option<String>,
-    /// What the last folder or ZIP of lists brought.
-    pub(crate) lists_import: Option<std::sync::Arc<import_lists::ListsImport>>,
+    /// What each folder or ZIP of lists brought.
+    pub(crate) lists_import: Vec<std::sync::Arc<import_lists::ListsImport>>,
     pub(crate) unfinished_imports:
         Vec<archivefs_core::dat::tosec_release_pack::attempts::ImportAttempt>,
     /// A replace-in-place update can be undone in one step.
@@ -5584,7 +5584,7 @@ impl DatSourcesPageState {
             DatSourcesPageAction::AddCatalogues { path } => self.add_catalogues(path),
             DatSourcesPageAction::UseChosenNoIntroPack => {
                 if let Some(path) = self.no_intro_selected_pack.take() {
-                    self.import_lists(path);
+                    self.import_lists(path, false);
                 }
             }
             DatSourcesPageAction::KeepNoIntroPack => {

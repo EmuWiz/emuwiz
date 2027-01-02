@@ -132,7 +132,7 @@ impl DatSourcesPageState {
                 return;
             }
             Ok(Added::Lists) => {
-                self.import_lists(path);
+                self.import_lists(path, by_itself);
                 return;
             }
             Ok(Added::Whdload) => {
@@ -185,7 +185,7 @@ impl DatSourcesPageState {
             self.check_imported_lists();
             return;
         }
-        self.no_intro_selected_pack = None;
+        self.no_intro_selected_pack = self.update_all.pack_offered.take();
         let verdict = judge_no_intro(
             self.no_intro_staged_comparison,
             self.no_intro_installed.as_ref(),
