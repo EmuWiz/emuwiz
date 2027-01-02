@@ -99,9 +99,12 @@ impl App {
             let paths = group.members.iter().map(|m| m.path.clone()).collect();
             evidence.identical.push((paths, why));
         }
+        // Discs are only likely the same until their comparison is strict
+        // enough to move one, so they are not counted as proven copies.
         let forms = optical
             .into_iter()
             .flatten()
+            .filter(|_| crate::exact_duplicate_review_page::DISC_MOVES_OFFERED)
             .map(|group| (&group.preferred, &group.quarantine_candidates))
             .chain(
                 n64.into_iter()
