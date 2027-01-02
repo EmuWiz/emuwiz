@@ -28,6 +28,9 @@ pub(super) struct State {
     choose_folder: bool,
     /// Chosen while other folder work was running; added when that ends.
     add_next: Option<PathBuf>,
+    /// Search for Games was pressed while the library was being read or
+    /// changed; the search starts when that ends.
+    search_next: bool,
     pub loaded: bool,
     /// The library changed while the folders were being read: that answer is
     /// outdated and they are read again.
@@ -288,6 +291,9 @@ fn force_rescan_choice(ui: &mut egui::Ui, folder: &Path, can: bool) -> Option<Pa
     chosen
 }
 
+const SEARCH_WAITS: &str =
+    "EmuWiz searches for games as soon as your library has finished loading or changing.";
+
 impl App {
     /// Reads one game of the library again, although its file is the same.
     pub(super) fn force_rescan_game(&mut self, game: i64) {
@@ -328,7 +334,9 @@ impl App {
             QuickTarget::Rescan => {
                 self.go(Route::LibraryFolders);
                 self.library_folders.stale = true;
-                self.load(true);
+                // A running search is what was asked for.
+                self.library_folders.search_next = self.scan_job.is_none();
+                self.start_waiting_search();
             }
             QuickTarget::AddFolder => {
                 self.go(Route::LibraryFolders);
@@ -340,6 +348,21 @@ impl App {
             | QuickTarget::SurpriseMe
             | QuickTarget::Pending(_) => {}
         }
+    }
+
+    /// Starts the search that was asked for, once nothing else reads or
+    /// changes the library; says whether it did.
+    pub(super) fn start_waiting_search(&mut self) -> bool {
+        if !self.library_folders.search_next
+            || self.library_scan_running()
+            || self.catalogue_being_changed()
+            || self.library_upgrade.running()
+        {
+            return false;
+        }
+        self.library_folders.search_next = false;
+        self.load(true);
+        true
     }
 
     /// The person picks a folder (the system's own dialog, which only waits
@@ -489,8 +512,7 @@ impl App {
             "Manage Existing Folders",
             "The folders EmuWiz looks in for your games.",
             Some("Search for Games"),
-        ) && !busy
-        {
+        ) {
             self.quick_target(QuickTarget::Rescan);
         }
         if busy {
@@ -498,6 +520,9 @@ impl App {
                 ui.spinner();
                 ui.label("Working: progress and Cancel are in Activity.");
             });
+        }
+        if self.library_folders.search_next {
+            ui.label(SEARCH_WAITS);
         }
         if let Some(folder) = &self.library_folders.add_next {
             ui.label(format!(
@@ -1030,6 +1055,33 @@ mod tests {
         app.force_rescan_game(game);
         assert!(app.library_folders.job.is_some());
         assert_eq!(app.router.current, Route::LibraryFolders);
+    }
+
+    /// A press while the library is still loading is kept, not lost.
+    #[test]
+    fn search_for_games_pressed_while_the_library_loads_starts_afterwards() {
+        let context = egui::Context::default();
+        let mut app = crate::gui_v2::tests::fixture(&context);
+        app.load_job = Some(1);
+        app.quick_target(QuickTarget::Rescan);
+        assert_eq!(app.router.current, Route::LibraryFolders);
+        assert_eq!((app.load_job, app.scan_job), (Some(1), None));
+        assert!(!app.start_waiting_search(), "the library is still loading");
+        app.library_folders.loaded = true;
+        let output = context.run(Default::default(), |context| {
+            egui::CentralPanel::default().show(context, |ui| app.library_folders_page(ui));
+        });
+        assert!(text(&output).iter().any(|line| line.contains(SEARCH_WAITS)));
+
+        app.load_job = None;
+        assert!(app.start_waiting_search());
+        let search = app.scan_job;
+        assert!(search.is_some() && app.load_job == search);
+
+        // Pressed again during the search: no second one follows it.
+        app.quick_target(QuickTarget::Rescan);
+        (app.load_job, app.scan_job) = (None, None);
+        assert!(!app.start_waiting_search());
     }
 
     /// One Escape closes the check of a folder and nothing more; the next one
