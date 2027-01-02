@@ -1392,23 +1392,26 @@ impl RuleState {
             self.system,
             self.excluded.len()
         );
-        self.memoised_exact(name, || {
-            std::rc::Rc::new(
-                self.listed()
-                    .iter()
-                    .filter_map(|index| self.rows.get(*index))
-                    .map(|row| &row.source)
-                    .filter(|path| !self.excluded.contains(*path))
-                    .cloned()
-                    .collect(),
-            )
-        })
+        self.memoised_exact(name, || std::rc::Rc::new(self.to_read_again_now()))
+    }
+
+    /// [`Self::to_read_again`] worked out now. Its kept answer knows only how
+    /// many games are left out: one game put back and another left out would
+    /// read the wrong one.
+    fn to_read_again_now(&self) -> Vec<std::path::PathBuf> {
+        self.listed()
+            .iter()
+            .filter_map(|index| self.rows.get(*index))
+            .map(|row| &row.source)
+            .filter(|path| !self.excluded.contains(*path))
+            .cloned()
+            .collect()
     }
 
     /// Reads the files of the listed games again, on a worker; the rows follow
     /// what is found ([`Self::poll`]).
     pub fn start_reading_again(&mut self) {
-        let paths = self.to_read_again().to_vec();
+        let paths = self.to_read_again_now();
         match self.locations() {
             Ok((database, _, _)) => {
                 let scope = check_games::scope_key(&self.rows);

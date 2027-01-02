@@ -11,7 +11,9 @@
 //! and checked again afterwards, so a file that changed meanwhile is not
 //! described.
 
-use std::path::Path;
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::AtomicBool;
 
@@ -107,9 +109,25 @@ static KEPT: Mutex<
     )>,
 > = Mutex::new(None);
 
-fn kept_lookup(path: &Path) -> Option<Read> {
+#[cfg(test)]
+thread_local! {
+    /// A test's own store, for its own thread.
+    pub(crate) static KEPT_FOR_TEST: RefCell<Option<super::chd_evidence_cache::ChdEvidenceCache>> =
+        const { RefCell::new(None) };
+}
+
+/// The kept reads, opened on first use; saved afterwards when `f` says so and
+/// the last save is not moments ago.
+fn with_kept<T>(
+    changes: bool,
+    f: impl FnOnce(&mut super::chd_evidence_cache::ChdEvidenceCache) -> T,
+) -> T {
+    #[cfg(test)]
+    if KEPT_FOR_TEST.with_borrow(Option::is_some) {
+        return KEPT_FOR_TEST.with_borrow_mut(|kept| f(kept.as_mut().unwrap()));
+    }
     let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (cache, _) = kept.get_or_insert_with(|| {
+    let (cache, last_save) = kept.get_or_insert_with(|| {
         let cache = if cfg!(test) {
             super::chd_evidence_cache::ChdEvidenceCache::disabled()
         } else {
@@ -123,7 +141,84 @@ fn kept_lookup(path: &Path) -> Option<Read> {
         };
         (cache, std::time::Instant::now())
     });
-    cache.lookup(path)
+    let result = f(cache);
+    if changes && last_save.elapsed() >= std::time::Duration::from_secs(2) {
+        cache.save();
+        *last_save = std::time::Instant::now();
+    }
+    result
+}
+
+fn kept_lookup(path: &Path) -> Option<Read> {
+    with_kept(false, |kept| kept.lookup(path))
+}
+
+thread_local! {
+    /// While a person's own read runs: the discs it has read so far.
+    static AFRESH: RefCell<Option<HashSet<PathBuf>>> = const { RefCell::new(None) };
+}
+
+/// While this is alive, this thread reads every disc it audits once more, and
+/// neither a read of an earlier run nor a recent one stands in for it: a
+/// person asked for the file to be read. All the lists of that run then share
+/// the one fresh read, which also replaces what was kept.
+pub struct ReadingAfresh {
+    began_here: bool,
+}
+
+impl ReadingAfresh {
+    pub fn begin() -> Self {
+        Self {
+            began_here: AFRESH.with_borrow_mut(|read| {
+                let began_here = read.is_none();
+                read.get_or_insert_default();
+                began_here
+            }),
+        }
+    }
+}
+
+impl Drop for ReadingAfresh {
+    fn drop(&mut self) {
+        if self.began_here {
+            AFRESH.with_borrow_mut(|read| *read = None);
+        }
+    }
+}
+
+/// How far earlier reads of a disc may be used for this audit.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Earlier {
+    Usual,
+    /// A person asked for a read and this disc has not had it yet.
+    None,
+    /// It has: that read serves every further list.
+    ThisRuns,
+}
+
+fn earlier_reads(path: &Path) -> Earlier {
+    AFRESH.with_borrow(|read| match read {
+        None => Earlier::Usual,
+        Some(read) if read.contains(path) => Earlier::ThisRuns,
+        Some(_) => Earlier::None,
+    })
+}
+
+/// The fresh read of `path` was made: the run's further lists share it.
+fn read_afresh(path: &Path) {
+    AFRESH.with_borrow_mut(|read| {
+        if let Some(read) = read {
+            read.insert(path.to_path_buf());
+        }
+    });
+}
+
+fn forget_reads(path: &Path) {
+    RECENT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|(hashes, _, _)| hashes.fingerprint.path != path);
+    with_kept(true, |kept| kept.remove(path));
 }
 
 /// Why a CHD cannot be compared with a catalogue of raw tracks, in plain
@@ -151,14 +246,7 @@ fn cause_of_tracks(tracks: &[ObservedTrack]) -> Option<String> {
 }
 
 fn kept_insert(read: &Read) {
-    let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((cache, last_save)) = kept.as_mut() {
-        cache.insert(read);
-        if last_save.elapsed() >= std::time::Duration::from_secs(2) {
-            cache.save();
-            *last_save = std::time::Instant::now();
-        }
-    }
+    with_kept(true, |kept| kept.insert(read));
 }
 
 /// Writes any read not yet saved. Called when a run ends.
@@ -174,8 +262,9 @@ pub fn save_kept_reads() {
 pub(crate) static DECODED: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
 
 /// Judge `path` against one catalogue. `reuse` allows a recent complete read
-/// of the same unchanged file (screening); a save passes `false` and always
-/// reads the disc afresh.
+/// of the same unchanged file (screening). Whatever `reuse` says, a read kept
+/// by an earlier run of the very same file serves too, also for a save; only
+/// while [`ReadingAfresh`] is alive is the disc read.
 pub fn audit_chd_tracks(
     path: &Path,
     trusted: &TrustedRoots,
@@ -273,8 +362,9 @@ fn audit_chd(
             .map(SafeFile::into_file)
             .filter(|file| fingerprint.describes_open(file))
     };
+    let earlier = earlier_reads(path);
     let find_recent = || {
-        reuse
+        (earlier == Earlier::ThisRuns || (reuse && earlier == Earlier::Usual))
             .then(|| FileFingerprint::observe(path))
             .flatten()
             .and_then(|now| {
@@ -291,10 +381,10 @@ fn audit_chd(
     let mut recent = find_recent();
     // An earlier run's read of the same unchanged file serves a save too: it
     // is trusted exactly as far as the fingerprint check below allows.
-    if recent.is_none() {
+    if recent.is_none() && earlier != Earlier::None {
         recent = kept_lookup(path).filter(|(hashes, _, _)| open_as(&hashes.fingerprint).is_some());
     }
-    if recent.is_none() && known_unreadable(path).is_some() {
+    if recent.is_none() && earlier != Earlier::None && known_unreadable(path).is_some() {
         return unread(AuditVerdict::NoUsableEvidence);
     }
     // Only one heavy read per drive at a time. A reader that waited re-checks
@@ -344,12 +434,19 @@ fn audit_chd(
                         _ => NoDisc::Unreadable,
                     };
                     note_unreadable(&container.fingerprint, why);
+                    if earlier == Earlier::None {
+                        // What was kept says something this read does not bear
+                        // out.
+                        forget_reads(path);
+                        read_afresh(path);
+                    }
                     return unread(AuditVerdict::NoUsableEvidence);
                 }
             };
             if FileFingerprint::observe(path).as_ref() != Some(&container.fingerprint) {
                 return unread(AuditVerdict::NoUsableEvidence);
             }
+            read_afresh(path);
             let mut recent = RECENT
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());

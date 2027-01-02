@@ -1523,6 +1523,18 @@ impl VerificationPreview {
         self.persist(evaluated)
     }
 
+    /// [`Self::execute`] for a person who asked for the check: every disc is
+    /// read, and no read kept from an earlier check stands in for it.
+    pub fn execute_reading_afresh(
+        self,
+        trusted: &TrustedRoots,
+        cancel: &AtomicBool,
+        progress: &dyn Fn(DatAuditProgress),
+    ) -> Result<VerificationTotals, String> {
+        let _afresh = super::chd_track_audit::ReadingAfresh::begin();
+        self.execute(trusted, cancel, progress)
+    }
+
     /// [`Self::execute`], but saves nothing unless every confirmed row reads
     /// exactly as `expected` says (the same result, from the same file
     /// object and content, as an earlier [`Self::screen`]). A row without a

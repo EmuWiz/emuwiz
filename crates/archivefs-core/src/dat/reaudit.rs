@@ -4718,6 +4718,8 @@ fn run_locked(
         read_again,
         ..Default::default()
     };
+    // Discs are read afresh as well, each once for the whole run.
+    let _afresh = read_again.then(super::chd_track_audit::ReadingAfresh::begin);
     // Loose-file hashes shared by the catalogues of one set; private to this
     // run and removed with it.
     let hash_cache = if plan.groups.iter().any(|g| !g.pool.is_empty()) {

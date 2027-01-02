@@ -580,7 +580,7 @@ impl State {
         self.receiver = Some(receiver);
         crate::gui_v2::backend::spawn_worker(move || {
             let progress = sender.clone();
-            let result = preview.execute(&trusted, &cancel, &|p| {
+            let result = preview.execute_reading_afresh(&trusted, &cancel, &|p| {
                 let _ = progress.send(Message::Progress(progress_text(p)));
             });
             let result = result.map(|totals| {
@@ -1079,6 +1079,7 @@ pub(super) fn show(
                 ui.label(format!("File: {}", path.display()));
             }
             ui.label(format!("Bytes to read: {}", preview.bytes));
+            ui.label("The file is read now from start to end, also when it was read before. A large disc can take several minutes.");
             ui.label("Only this game's result is saved. Its previous saved result for this catalogue is replaced.");
             ui.horizontal(|ui| {
                 if ui.button("Confirm check").clicked() {
