@@ -2756,7 +2756,11 @@ mod first_matching {
             let own: List<'_> = (
                 PS3_LIST,
                 Some("PS3"),
-                &[("Something Else (Europe)", "pkg", b"never here")],
+                &[
+                    ("Something Else (Europe)", "pkg", b"never here"),
+                    // Discs are only looked at when a list holds any.
+                    ("Another Disc (Europe)", "iso", b"no such disc"),
+                ],
             );
             // Listed in none is saved as such when several lists were asked.
             let second: List<'_> = (
