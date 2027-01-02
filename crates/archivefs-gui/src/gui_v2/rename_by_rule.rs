@@ -1489,14 +1489,12 @@ impl RuleState {
                         with_folder,
                         Some(&control),
                         &mut |mut chunk| {
-                            if let Some(lists) = &lists {
-                                archivefs_core::dat::arcade_titles::name_rows(
-                                    &mut chunk,
-                                    |path| systems_of.get(path).map(String::as_str),
-                                    lists,
-                                    &catalogues,
-                                );
-                            }
+                            archivefs_core::dat::arcade_titles::name_rows(
+                                &mut chunk,
+                                |path| systems_of.get(path).map(String::as_str),
+                                lists.as_ref(),
+                                &catalogues,
+                            );
                             titles::read_package_kinds(&chunk);
                             titles::probe_read_only(&chunk);
                             let _ = sender.send(PreviewMsg::Rows(chunk));

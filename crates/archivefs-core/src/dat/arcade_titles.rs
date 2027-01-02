@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use super::configured_catalogues::ConfiguredCatalogue;
 use super::model::DatGameEntry;
@@ -52,11 +53,15 @@ impl ArcadeTitles {
             return;
         };
         let title = self.title_of(set);
+        // A name from the catalogue is the short set name again. What the
+        // person's own rule or answer made stays.
+        if row.proposed == row.agreed {
+            row.proposed = None;
+        }
         let verified = row
             .agreed
             .take()
             .filter(|found| found.stem == set && found.status == CandidateStatus::Applicable);
-        row.proposed = None;
         row.agreed = title.map(|title| match verified {
             Some(found) => CandidateName {
                 stem: title.to_owned(),
@@ -84,35 +89,53 @@ fn lists_mark(configured: &HashMap<String, ConfiguredCatalogue>) -> Vec<(String,
     mark
 }
 
-type Kept = HashMap<String, (Vec<(String, Option<String>)>, Arc<ArcadeTitles>)>;
+/// What was read for one system: the lists in use then, its titles, and for a
+/// system with no one usable list, when that was found.
+type Kept = HashMap<
+    String,
+    (
+        Vec<(String, Option<String>)>,
+        Arc<ArcadeTitles>,
+        Option<Instant>,
+    ),
+>;
 
-/// The titles of an arcade system's list, or `None` when the system is not an
-/// arcade one or has no list in use. An arcade list is large: it is read once
-/// and kept until the lists in use change. Call it on a worker.
+/// How long "no usable list" is believed while the lists in use are the same.
+const NONE_KEPT_FOR: Duration = Duration::from_secs(60);
+
+/// The titles of an arcade system's list; none when it has no list in use, or
+/// several that fit it. An arcade list is large: it is read once and kept
+/// until the lists in use change. Call it on a worker.
 pub fn titles_for(
     platform: &str,
     catalogues: &ReauditCatalogues,
     configured: &HashMap<String, ConfiguredCatalogue>,
-) -> Option<Arc<ArcadeTitles>> {
+) -> Arc<ArcadeTitles> {
     static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
     if !system_keeps_file_names(Some(platform)) {
-        return None;
+        return Arc::default();
     }
     let mark = lists_mark(configured);
     let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
     let kept = kept.get_or_insert_with(Default::default);
-    if let Some((of, titles)) = kept.get(platform)
+    if let Some((of, titles, none_since)) = kept.get(platform)
         && *of == mark
+        && none_since.is_none_or(|since| since.elapsed() < NONE_KEPT_FOR)
     {
-        return Some(Arc::clone(titles));
+        return Arc::clone(titles);
     }
-    let list = catalogues.for_platform(platform).ok()?;
-    let titles = Arc::new(ArcadeTitles::from_games(
-        &list.display_name,
-        &list.parsed.games,
-    ));
-    kept.insert(platform.to_owned(), (mark, Arc::clone(&titles)));
-    Some(titles)
+    let (titles, none_since) = match catalogues.for_platform(platform) {
+        Ok(list) => (
+            Arc::new(ArcadeTitles::from_games(
+                &list.display_name,
+                &list.parsed.games,
+            )),
+            None,
+        ),
+        Err(_) => (Arc::default(), Some(Instant::now())),
+    };
+    kept.insert(platform.to_owned(), (mark, Arc::clone(&titles), none_since));
+    titles
 }
 
 /// Whether `path`'s row is one [`ArcadeTitles::name_row`] is for.
@@ -125,19 +148,21 @@ pub fn is_arcade_row(row: &RuleRow) -> bool {
 }
 
 /// Gives the arcade rows of a preview their full titles. `platform_of` says
-/// which system a game is in.
+/// which system a game is in. Every arcade row goes through here, also with no
+/// list to ask: the short set name its check proved is never a title to
+/// change to, and would otherwise be offered in place of a better one.
 pub fn name_rows<'a>(
     rows: &mut [RuleRow],
     platform_of: impl Fn(&Path) -> Option<&'a str>,
-    catalogues: &ReauditCatalogues,
+    catalogues: Option<&ReauditCatalogues>,
     configured: &HashMap<String, ConfiguredCatalogue>,
 ) {
     for row in rows.iter_mut().filter(|row| is_arcade_row(row)) {
-        if let Some(platform) = platform_of(&row.source)
-            && let Some(titles) = titles_for(platform, catalogues, configured)
-        {
-            titles.name_row(row);
-        }
+        platform_of(&row.source)
+            .zip(catalogues)
+            .map(|(platform, lists)| titles_for(platform, lists, configured))
+            .unwrap_or_default()
+            .name_row(row);
     }
 }
 
@@ -217,6 +242,17 @@ mod tests {
             other.agreed.expect("title").status,
             CandidateStatus::SuggestionOnly
         );
+        // No usable list at all: a better title is not offered back to the
+        // short name, and what the person's own rule made is left alone.
+        let mut rows = [
+            row("madeup", Some(proved("madeup"))),
+            row("madeup", Some(proved("madeup"))),
+        ];
+        rows[1].proposed = Some(proved("My own title"));
+        name_rows(&mut rows, |_| None, None, &HashMap::new());
+        assert!(rows.iter().all(|row| row.agreed.is_none()));
+        assert!(rows[0].proposed.is_none());
+        assert_eq!(rows[1].proposed, Some(proved("My own title")));
         for set in ["plain", "silent", "unknown"] {
             let mut none = row(set, Some(proved(set)));
             list().name_row(&mut none);

@@ -429,7 +429,6 @@ pub(super) fn mark_read_only_for_tests(path: &Path) {
         .insert(path.to_path_buf());
 }
 
-/// Title only for no other reason than read-only storage.
 /// What is said once above a list in which no game gets a new file name and
 /// one reason holds for all of them. `None` when the reasons differ or have
 /// words of their own (arcade sets, files holding several versions).
@@ -454,6 +453,7 @@ pub(super) fn all_keep_their_names(rows: &[RuleRow]) -> Option<&'static str> {
         )
 }
 
+/// Title only for no other reason than read-only storage.
 fn only_read_only(path: &Path) -> bool {
     known_read_only(path)
         && scummvm_reason(path).is_none()

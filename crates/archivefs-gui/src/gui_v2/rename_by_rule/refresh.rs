@@ -358,14 +358,12 @@ impl RuleState {
                     with_folder,
                     &theirs,
                     &mut |mut made| {
-                        if let Some(lists) = &lists {
-                            archivefs_core::dat::arcade_titles::name_rows(
-                                &mut made,
-                                |path| systems_of.get(path).map(String::as_str),
-                                lists,
-                                &catalogues,
-                            );
-                        }
+                        archivefs_core::dat::arcade_titles::name_rows(
+                            &mut made,
+                            |path| systems_of.get(path).map(String::as_str),
+                            lists.as_ref(),
+                            &catalogues,
+                        );
                         super::titles::read_package_kinds(&made);
                         super::titles::probe_read_only(&made);
                         let _ = rows.send(Msg::Rows(made));
