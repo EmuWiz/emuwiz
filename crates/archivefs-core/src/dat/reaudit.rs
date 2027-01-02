@@ -3015,12 +3015,21 @@ pub(crate) fn no_catalogue_lists_kind(
 /// then no part of what the first list vouches for, so names that differ in
 /// region, revision or a dump flag such as `[b]` stay a disagreement. TOSEC's
 /// `[a]` does not: it only says that TOSEC lists another file of that release
-/// too, and the first list proves which contents these are.
+/// too, and the first list proves which contents these are. A name with that
+/// mark is then never the one chosen.
 fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
     let mut best: Vec<(usize, &str)> = Vec::new();
     let mut best_rank = u8::MAX;
     let mut all: Vec<&str> = Vec::new();
     let mut without_header = false;
+    let proven_without_header = seen.iter().any(|answer| {
+        matches!(answer, Seen::Verified(identity) if matches!(
+            &identity.verification_state,
+            DatVerificationState::VerifiedSingleMatch { algorithm }
+                if super::header_match::FULL_HASHES_AFTER_HEADER_REMOVAL
+                    .contains(&algorithm.as_str())
+        ))
+    });
     for (index, answer) in seen.iter().enumerate() {
         match answer {
             Seen::Verified(identity) => {
@@ -3037,6 +3046,9 @@ fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
                 }
                 without_header |= headerless;
                 all.push(name);
+                if proven_without_header && without_alternate_mark(name) != name {
+                    continue;
+                }
                 let rank = *ranks.get(index)?;
                 if rank < best_rank {
                     best.clear();

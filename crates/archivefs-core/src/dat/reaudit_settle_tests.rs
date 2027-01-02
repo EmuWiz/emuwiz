@@ -414,6 +414,18 @@ fn a_header_one_list_leaves_out_does_not_make_the_lists_disagree() {
             settled => panic!("{other}: {}", describe(&settled)),
         }
     }
+    // The marked name is never the one chosen, whichever list ranks first.
+    let marked = [
+        v(DatEcosystem::NoIntro, "Rampage (USA)[a]"),
+        with_algorithm(
+            v(DatEcosystem::Tosec, "Rampage (1989)(Activision)(NTSC)"),
+            "SHA-1 after header removal",
+        ),
+    ];
+    match settle_of(&marked) {
+        Settled::Match(indexes) => assert_eq!(indexes, vec![1]),
+        other => panic!("expected the unmarked name, got {}", describe(&other)),
+    }
     // A bad dump flag, another region, or a match by MD5 alone is not settled,
     // nor is any other flag beside the `[a]`.
     for (other, algorithm) in [
