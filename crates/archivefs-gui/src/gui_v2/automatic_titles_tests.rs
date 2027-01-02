@@ -448,3 +448,25 @@ fn the_library_is_read_once_more_after_a_change_and_not_after_none() {
     assert!(app.take_automatic_titles_reload());
     assert!(!app.take_automatic_titles_reload(), "once");
 }
+
+/// The window still shows the library from before the titles were set, and
+/// the person undoes them while the next look is already under way.
+#[test]
+fn an_undo_during_a_look_stays_too() {
+    let f = fixture(&["StuntRacer_v1.lha"]);
+    let before = f.titles();
+    let library = f.library(&INSIDE);
+    assert_eq!(f.pass(&library).set.len(), 1);
+    assert_ne!(f.titles(), before);
+    let undo = || {
+        let mut database = Database::open_existing(f.database()).unwrap();
+        for receipt in title_receipts(&f.receipts()) {
+            let _ = database.undo_title_changes(&f.receipts(), &receipt.id);
+        }
+        Ok(())
+    };
+    // Asked just before titles are saved, after the records were read.
+    let done = f.pass_with(&library, &undo, &|_| Ok(()), false).unwrap();
+    assert!(done.set.is_empty());
+    assert_eq!(f.titles(), before);
+}

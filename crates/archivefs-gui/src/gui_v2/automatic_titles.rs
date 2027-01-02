@@ -121,6 +121,9 @@ fn another_set(game: &Game, set: &str) -> bool {
         .is_some_and(|found| !found.names.is_empty() && !found.names.iter().any(|n| n == set))
 }
 
+/// No game has it: one looked up by its file's name only.
+const NO_ID: i64 = -1;
+
 /// Goes through the library once and sets what may be set. Reads no game.
 pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left> {
     let give_way = || {
@@ -318,8 +321,15 @@ pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left>
                 }
                 return Ok(done);
             }
+            // What was undone since this look began stays undone.
+            let facts = TitleFacts::read(around.receipts);
+            let requests: Vec<_> = (requests.iter())
+                .filter(|request| facts.held_back(NO_ID, &request.path).is_none())
+                .cloned()
+                .collect();
             let began = Instant::now();
-            let applied = match database.apply_automatic_titles(around.receipts, system, requests) {
+            let applied = match database.apply_automatic_titles(around.receipts, system, &requests)
+            {
                 Ok(applied) => applied,
                 Err(why) if done.set.is_empty() => return Err(Left::Later(why)),
                 Err(why) => {
