@@ -483,3 +483,33 @@ fn an_aftermarket_homebrew_or_translation_list_never_goes_before_an_official_one
         }
     }
 }
+
+/// List names as No-Intro and TOSEC publish them. No installed list or pack
+/// says "translation"; that one name is made up.
+#[test]
+fn published_list_names_are_told_apart_as_official_or_not() {
+    use crate::dat::release_names::lists_unofficial_releases;
+    for unofficial in [
+        "Atari - Atari 7800 (A78) (Aftermarket)",
+        "Amstrad - CPC (Flux) (Aftermarket)",
+        "NEC - PC Engine - TurboGrafx-16 (Aftermarket)",
+        "Atari Lynx - Homebrew - Games - [LNX]",
+        "SNK Neo-Geo CD - Homebrew - Games",
+        "Commodore Amiga - Games - [Unofficial IPF]",
+        "Unofficial - Sony - PlayStation 4 (PSN)",
+        "Synthetic System - Translations",
+    ] {
+        assert!(lists_unofficial_releases(unofficial), "{unofficial}");
+    }
+    for official in [
+        // "Shack" is no hack.
+        "Tandy Radio Shack TRS-80 Model III - Applications - [DCT]",
+        "Tandy Radio Shack TRS-80 Model 4 - Applications - [FIX]",
+        "Commodore C64 - Public Domain - [G64]",
+        "Atari - Atari 7800 (A78)",
+        "NEC - PC Engine - TurboGrafx-16",
+        "Commodore - Amiga CD - Datfile (607)",
+    ] {
+        assert!(!lists_unofficial_releases(official), "{official}");
+    }
+}
