@@ -242,7 +242,6 @@ pub mod wizzy_saves;
 /// Mr Wizzy's friendly lines around an answer.
 pub mod wizzy_voice;
 pub use database::ComparedFiles;
-pub use database::{CHOICES_DAMAGED, SavedNameCandidates};
 #[cfg(any(test, feature = "test-support"))]
 pub use database::database_restore_fault_injection;
 pub use database::library_titles;
@@ -299,6 +298,7 @@ pub use database::{
     restore_archived, verify_backup,
 };
 pub use database::{Arrived, list_arrivals_at, list_arrivals_at_start};
+pub use database::{CHOICES_DAMAGED, SavedNameCandidates};
 pub use database::{
     CollectionItemKey, CollectionReanchor, DiscoveryImportExclusion, DiscoveryImportItem,
     DiscoveryImportOperation, DiscoveryImportUndoPreview, DiscoveryImportUndoResult,
