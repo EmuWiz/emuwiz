@@ -20,7 +20,7 @@ class RecordTest(unittest.TestCase):
         self.assertEqual(JR.canonical({'kind': 'question', 'text': 'Is There A Level Select?'}), 'question:is there a level select?')
         self.assertEqual(JR.canonical({'kind': 'something new'}), 'hidden_content')
         self.assertNotEqual(JR.job_key(SHA, None), JR.job_key(SHA, {'kind': 'goal', 'goal_id': 'lives'}))
-        self.assertNotEqual(JR.job_key(SHA, None), JR.job_key(SHA, None, engine='2'))
+        self.assertNotEqual(JR.job_key(SHA, None), JR.job_key(SHA, None, engine='another'))
 
     def test_a_record_is_written_where_the_page_looks_and_follows_the_states(self):
         r = self.rec(); r.begin()

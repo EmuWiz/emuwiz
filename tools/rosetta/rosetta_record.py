@@ -10,7 +10,7 @@ that word is set only by verify(), and verify() accepts only an explicit pass fr
 import datetime, hashlib, ipaddress, json, os
 from urllib.parse import urlsplit
 
-ENGINE_VERSION = '1'   # part of the job key: raise it when the research engine changes enough that an old result should not block a new look
+ENGINE_VERSION = '2'   # 2: values are searched by comparing memory, without a model (rosetta_value_job.py), so an earlier look that found nothing may be made again. part of the job key: raise it when the research engine changes enough that an old result should not block a new look
 STATES = ('queued', 'waiting_for_resources', 'running', 'verifying', 'paused', 'done', 'stopped', 'failed')
 BUDGET_USED = 'stopped: budget used, nothing verified'
 # How a job ended, for the page, in five plain cases (and None while it runs or when the person stopped it):
@@ -84,6 +84,10 @@ class Record:
         if ended: s.doc['ended_at'] = _now()
         s.doc['can_retry'] = ended and outcome not in ('budget_used', 'nothing_found', 'found_verified')
         s._write()
+
+    def already_used(s, minutes):
+        """Minutes an interrupted earlier part of this same job has used: they count towards its budget."""
+        if s._t0: s._t0 -= datetime.timedelta(minutes=minutes)
 
     def progress(s, step, candidates_left=None):
         """What the job is doing now, in one plain sentence, written at every step so the page and a restart see the same thing."""
