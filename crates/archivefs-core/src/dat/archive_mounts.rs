@@ -412,9 +412,9 @@ impl ArchiveMounts {
     /// mount whose archives are on local storage, and the mount answered its
     /// quick look. Call [`Self::probe`] first.
     pub fn readable(&self, path: &Path) -> bool {
-        self.mounts.iter().any(|mount| {
-            path.starts_with(&mount.point) && self.read_in_background(mount)
-        })
+        self.mounts
+            .iter()
+            .any(|mount| path.starts_with(&mount.point) && self.read_in_background(mount))
     }
 
     /// The mount points [`Self::readable`] answers yes for.
