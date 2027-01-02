@@ -24,13 +24,54 @@ pub(crate) fn is_archive_mount(fs_type: &str, source: &str) -> bool {
             .any(|known| source.eq_ignore_ascii_case(known))
 }
 
-/// Filesystems the archives behind a mount must not live on.
-fn is_network_or_fuse(fs_type: &str) -> bool {
-    fs_type.starts_with("fuse")
-        || matches!(
-            fs_type,
-            "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "9p" | "ceph" | "afs" | "coda" | "sshfs"
+/// What storage a path is on, by the mount table alone ([`ArchiveMounts::kind`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StorageKind {
+    /// A disk of this computer, also where a folder of it is mounted a
+    /// second time (a bind mount), and NTFS through its FUSE driver.
+    LocalDisk,
+    /// A network share, also through FUSE (rclone, sshfs and the like).
+    Network,
+    /// FUSE that does not say what is behind it (mergerfs, a download
+    /// service): never taken for local.
+    OtherFuse,
+    /// Inside an archive shown as a folder (Ratarmount and the like). Its
+    /// content is read-only.
+    ArchiveCollection {
+        /// Every archive behind it is on a disk of this computer, so it is
+        /// as quick as that disk. `false` also when that cannot be told.
+        local: bool,
+    },
+    /// Not in the mount table, or the table could not be read.
+    NotKnown,
+}
+
+impl StorageKind {
+    /// On this computer's own disks, as itself or inside an archive there.
+    pub fn is_local(self) -> bool {
+        matches!(
+            self,
+            Self::LocalDisk | Self::ArchiveCollection { local: true }
         )
+    }
+}
+
+/// The kind of a filesystem by its type as the mount table names it, for
+/// every place that asks; archive mounts are told apart by [`is_archive_mount`].
+pub(crate) fn kind_of_type(fs_type: &str) -> StorageKind {
+    match fs_type {
+        // A disk of this computer whose driver runs as a program (NTFS).
+        "fuseblk" => StorageKind::LocalDisk,
+        "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "9p" | "ceph" | "afs" | "coda" | "ncpfs"
+        | "glusterfs" | "lustre" | "sshfs" | "fuse.rclone" | "fuse.sshfs" | "fuse.s3fs"
+        | "fuse.davfs" | "fuse.davfs2" | "fuse.glusterfs" | "fuse.smbnetfs" | "fuse.gvfsd-fuse" => {
+            StorageKind::Network
+        }
+        // Mounted when first looked at: what it will be is not known yet.
+        "autofs" => StorageKind::NotKnown,
+        other if other.starts_with("fuse") => StorageKind::OtherFuse,
+        _ => StorageKind::LocalDisk,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -304,7 +345,32 @@ impl ArchiveMounts {
             .iter()
             .filter(|(point, _)| path.starts_with(point))
             .max_by_key(|(point, _)| point.as_os_str().len())
-            .is_some_and(|(_, kind)| !is_network_or_fuse(kind))
+            .is_some_and(|(_, kind)| kind_of_type(kind) == StorageKind::LocalDisk)
+    }
+
+    /// What storage `path` is on: the one answer for every part of EmuWiz
+    /// (owner, 2027-01-02: "determine storage characteristics from actual
+    /// mount information, filesystem type and backing devices, not directory
+    /// names."). Only the mount table already read is used; the storage
+    /// itself is never touched, so this cannot wait for a stalled drive, and
+    /// says nothing about whether it answers now. A link is judged by where
+    /// it lies, not where it leads: resolve it first.
+    pub fn kind(&self, path: &Path) -> StorageKind {
+        let Some((point, fs_type)) = self
+            .all
+            .iter()
+            .filter(|(point, _)| path.starts_with(point))
+            .max_by_key(|(point, _)| point.as_os_str().len())
+        else {
+            return StorageKind::NotKnown;
+        };
+        // The mount made last at a place is the one seen there.
+        match self.mounts.iter().rev().find(|mount| mount.point == *point) {
+            Some(mount) if fs_type.starts_with("fuse") => StorageKind::ArchiveCollection {
+                local: mount.local_backing,
+            },
+            _ => kind_of_type(fs_type),
+        }
     }
 
     /// Whether `path` is inside an archive mount.
@@ -788,6 +854,69 @@ mod tests {
         assert!(
             !backed("unknown/ratarmount"),
             "unknown archives are not local"
+        );
+    }
+
+    /// Owner, 2027-01-02: "Distinguish local storage, bind mounts, network
+    /// storage, FUSE mounts and archive-mounted collections correctly."
+    #[test]
+    fn storage_is_told_by_its_mount_and_never_by_its_folder_name() {
+        let info = "\
+36 35 98:0 / / rw - ext4 /dev/sda1 rw
+40 36 8:33 /remote-pack-mnt /mnt/remote/pack rw - ext4 /dev/sdc1 rw
+41 36 0:61 / /mnt/local-pack rw - fuse.rclone cloud: rw
+42 36 0:62 / /mnt/pool rw - fuse.mergerfs mergerfs rw
+43 36 8:81 / /mnt/windows rw - fuseblk /dev/sdf1 rw
+44 36 0:63 / /mnt/share rw - nfs4 server:/games rw
+45 36 0:64 / /mnt/later rw - autofs systemd-1 rw
+50 36 8:49 / /mnt/usb rw - ext4 /dev/sdd1 rw
+51 50 0:71 / /mnt/usb/remote/view rw - fuse FuseMount rw
+52 50 0:72 / /mnt/usb/cloud/view rw - fuse FuseMount rw
+53 50 0:73 / /mnt/usb/unknown/view rw - fuse FuseMount rw
+";
+        let served = |archive: &str, point: &str| {
+            cmd(&[
+                "/usr/bin/python3",
+                "/usr/local/bin/ratarmount",
+                archive,
+                point,
+            ])
+        };
+        let mounts = ArchiveMounts::parse_with(
+            info,
+            &[
+                served("/mnt/remote/pack/Pack.zip", "/mnt/usb/remote/view"),
+                served("/mnt/local-pack/Pack.zip", "/mnt/usb/cloud/view"),
+            ],
+        );
+        for (path, expected) in [
+            ("/home/user/a.gb", StorageKind::LocalDisk),
+            // A bind mount of a folder on a local disk.
+            ("/mnt/remote/pack/a.gb", StorageKind::LocalDisk),
+            ("/mnt/local-pack/a.gb", StorageKind::Network),
+            ("/mnt/pool/a.gb", StorageKind::OtherFuse),
+            ("/mnt/windows/a.gb", StorageKind::LocalDisk),
+            ("/mnt/share/a.gb", StorageKind::Network),
+            ("/mnt/later/a.gb", StorageKind::NotKnown),
+            (
+                "/mnt/usb/remote/view/a.gb",
+                StorageKind::ArchiveCollection { local: true },
+            ),
+            (
+                "/mnt/usb/cloud/view/a.gb",
+                StorageKind::ArchiveCollection { local: false },
+            ),
+            (
+                "/mnt/usb/unknown/view/a.gb",
+                StorageKind::ArchiveCollection { local: false },
+            ),
+            ("/mnt/usb/remote/viewer.gb", StorageKind::LocalDisk),
+        ] {
+            assert_eq!(mounts.kind(Path::new(path)), expected, "{path}");
+        }
+        assert_eq!(
+            ArchiveMounts::parse("").kind(Path::new("/a")),
+            StorageKind::NotKnown
         );
     }
 
