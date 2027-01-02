@@ -238,6 +238,14 @@ fn carried_decision(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (id, old_file, old_candidates, decision, decided_at, old_path) in rows {
+        let Ok(mut decision) = serde_json::from_slice::<OwnerDecision>(&decision) else {
+            continue;
+        };
+        // A decision left in the row after another file took the game's
+        // place is not about the file the row names now: never carried on.
+        if !same_file(&decision.file, &old_file) {
+            continue;
+        }
         let old_candidates: Vec<NameCandidate> =
             serde_json::from_slice(&old_candidates).unwrap_or_default();
         let same_bytes = same_file(&old_file, file)
@@ -274,9 +282,6 @@ fn carried_decision(
                 continue;
             }
         }
-        let Ok(mut decision) = serde_json::from_slice::<OwnerDecision>(&decision) else {
-            continue;
-        };
         decision.file = file.to_owned();
         let Ok(json) = serde_json::to_vec(&decision) else {
             continue;
@@ -846,6 +851,42 @@ mod tests {
             save(&mut db, now.clone());
             let saved = db.name_candidates(1).unwrap().unwrap();
             assert_eq!(saved.standing_decision().is_some(), kept, "{size_too}");
+        }
+    }
+
+    /// Another file put in the game's place never takes its decision over,
+    /// however often it is checked, with and without a checksum.
+    #[test]
+    fn a_replaced_file_never_takes_over_the_decision_on_a_later_check() {
+        for checksum in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let mut db = library(root, &[(1, "one.zip")]);
+            let path = root.join("one.zip");
+            let check = |db: &mut Database, sha1: &str| {
+                let file = crate::dat::name_candidates::file_key(&path).unwrap();
+                let found = names(sha1)
+                    .into_iter()
+                    .map(|one| NameCandidate {
+                        sha1: one.sha1.filter(|_| checksum),
+                        ..one
+                    })
+                    .collect();
+                db.save_name_candidates(&[(1, path.clone(), file, found)])
+                    .unwrap();
+                db.name_candidates(1)
+                    .unwrap()
+                    .unwrap()
+                    .standing_decision()
+                    .is_some()
+            };
+            assert!(!check(&mut db, "aa"));
+            use_first(&mut db, 1);
+            assert!(check(&mut db, "aa"), "the same file keeps it");
+            std::fs::write(&path, b"another game with the same names").unwrap();
+            for again in 0..3 {
+                assert!(!check(&mut db, "bb"), "check {again}, {checksum}");
+            }
         }
     }
 
