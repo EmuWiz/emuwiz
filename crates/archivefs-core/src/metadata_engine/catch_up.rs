@@ -134,15 +134,10 @@ mod tests {
         without.set_consent(Provider::TheGamesDb, false);
         let asked = settings.may_ask_with(&without, &|_| true);
         assert!(!asked.contains(&Provider::TheGamesDb));
-        // One that was never allowed is not asked; one that was needs nothing
-        // more.
-        let mut more = policy.clone();
-        more.order.push(Provider::MobyGames);
-        for allowed in [false, true] {
-            more.set_consent(Provider::MobyGames, allowed);
-            let asked = settings.may_ask_with(&more, &|_| true);
-            assert_eq!(asked.contains(&Provider::MobyGames), allowed);
-        }
+        // One with a key that they allow again needs nothing more.
+        without.set_consent(Provider::TheGamesDb, true);
+        let asked = settings.may_ask_with(&without, &|_| true);
+        assert!(asked.contains(&Provider::TheGamesDb));
         // Without its key it is not among them, so saving the key is a change
         // and every game is asked about again.
         let keyless = settings.may_ask_with(&policy, &|provider| provider != Provider::SteamGridDb);

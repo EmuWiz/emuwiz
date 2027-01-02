@@ -1544,8 +1544,9 @@ mod tests {
         let (asked, ended) = one_pass(root.path(), 0..100, |_| Answer::Refused);
         assert_eq!(asked.len(), 1);
         assert_eq!(ended, Ended::NotBefore(1000 + 7200));
+        // Those it asked about wait a day; the others are due.
         // One that somebody answered for in between is no failure in a row.
-        let (asked, ended) = one_pass(root.path(), 0..100, |id| {
+        let (asked, ended) = one_pass(root.path(), 100..200, |id| {
             if id % 2 == 0 {
                 Answer::Nobody
             } else {
