@@ -907,6 +907,12 @@ pub fn run_dat_audit_with_targets(
             )
             .map_err(|_| DatAuditError::Cancelled)?;
             let local_path = path.to_string_lossy().into_owned();
+            if judged.not_read && !unhashed.iter().any(|known| known.path == local_path) {
+                unhashed.push(UnhashedFile {
+                    detail: "the disc could not be read completely; it is read again later".into(),
+                    ..crate::dat::dim_contents::not_read_again(path)
+                });
+            }
             chd_entries.push(AuditEntry {
                 local_path: local_path.clone(),
                 local_filename: file_name_of(path),

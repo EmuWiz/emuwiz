@@ -8,7 +8,7 @@
 //! read as the other checksums; only the archive's own index is read besides,
 //! once per archive.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -21,6 +21,8 @@ use crate::dat::archive_mounts::ArchiveMounts;
 const FUSE: u32 = 0x6573_5546;
 /// How long the mount table is taken as read.
 const MOUNTS_KEPT: Duration = Duration::from_secs(10);
+/// The same for a page, which does not wait for a new look.
+const LOADED_AGAIN_AFTER: Duration = Duration::from_secs(30);
 /// Archives whose index is kept at a time.
 const INDEXES_KEPT: usize = 8;
 /// An uncompressed file up to this size is returned in one piece.
@@ -30,8 +32,18 @@ static MOUNTS: Mutex<Option<(Instant, Arc<ArchiveMounts>)>> = Mutex::new(None);
 /// With `None` for an archive that could not be listed, so that it is not
 /// tried again for each of its games.
 static INDEXES: Mutex<Vec<(PathBuf, Stamp, Option<Arc<Index>>)>> = Mutex::new(Vec::new());
-/// The archives a file is being read from now ([`Member::wait_for_turn`]).
-static READING: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+/// The archives a file is being read from now ([`Member::wait_for_turn`]),
+/// with that file and how many hold it.
+static READING: Mutex<BTreeMap<PathBuf, (PathBuf, usize)>> = Mutex::new(BTreeMap::new());
+/// The archive a page could not read from just now ([`turn_now`]).
+static ASKED: Mutex<Option<(PathBuf, Instant)>> = Mutex::new(None);
+/// How long a check of many games lets a page that asked go first.
+const PAGE_FIRST: Duration = Duration::from_millis(1500);
+/// For each file a page asked for: the archive it is read from one at a time,
+/// if that is so, and when this was looked up.
+static LOOKED_UP: Mutex<Option<HashMap<PathBuf, (Option<PathBuf>, Instant)>>> = Mutex::new(None);
+const LOOKED_UP_LASTS: Duration = Duration::from_secs(600);
+const LOOKED_UP_AT_MOST: usize = 4096;
 
 #[cfg(test)]
 thread_local! {
@@ -119,19 +131,21 @@ fn mounts_now() -> Arc<ArchiveMounts> {
     if let Some(mounts) = PRETENDED.with_borrow(Clone::clone) {
         return mounts;
     }
-    let mut kept = MOUNTS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((at, mounts)) = kept.as_ref()
+    let kept = || MOUNTS.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((at, mounts)) = kept().as_ref()
         && at.elapsed() < MOUNTS_KEPT
     {
         return mounts.clone();
     }
+    // Loaded with the lock released: a page looks at what is kept meanwhile.
     let mounts = Arc::new(ArchiveMounts::load());
-    *kept = Some((Instant::now(), mounts.clone()));
+    *kept() = Some((Instant::now(), mounts.clone()));
     mounts
 }
 
 /// A file seen through an archive mount, with what its archive says of it.
 pub(crate) struct Member {
+    file: PathBuf,
     archive: PathBuf,
     crc32: Option<u32>,
     one_at_a_time: bool,
@@ -159,6 +173,7 @@ pub(crate) fn member_at(path: &Path, cancel: Option<&AtomicBool>) -> Option<Memb
             Some(_) if found.is_some() => return None,
             Some(crc32) => {
                 found = Some(Member {
+                    file: path.to_path_buf(),
                     crc32: *crc32,
                     one_at_a_time: index.uncompressed,
                     archive: origin.file,
@@ -172,15 +187,111 @@ pub(crate) fn member_at(path: &Path, cancel: Option<&AtomicBool>) -> Option<Memb
 }
 
 /// Held while a file of one archive is read.
+#[derive(Debug)]
 pub(crate) struct Turn(Option<PathBuf>);
+
+/// The same file may be taken again: a worker that holds its turn for a game
+/// calls others that take it too.
+fn take(archive: &Path, file: &Path) -> Option<Turn> {
+    let mut reading = READING.lock().unwrap_or_else(PoisonError::into_inner);
+    match reading.get_mut(archive) {
+        Some((now, holders)) if now == file => *holders += 1,
+        Some(_) => return None,
+        None => {
+            reading.insert(archive.to_path_buf(), (file.to_path_buf(), 1));
+        }
+    }
+    Some(Turn(Some(archive.to_path_buf())))
+}
+
+/// A page's answer to "may `path` be read now?".
+pub(crate) enum Now {
+    /// Yes; keep the turn while reading.
+    Yes(Option<Turn>),
+    /// Another file of the same archive is being read.
+    Busy,
+    /// It has to be looked up first, off this thread ([`look_up`]).
+    NotKnown,
+}
+
+/// For a page, which must not wait: reads nothing of any drive.
+pub(crate) fn turn_now(path: &Path) -> Now {
+    #[cfg(test)]
+    if PRETENDED.with_borrow(Option::is_none) {
+        return Now::Yes(None);
+    }
+    let held = MOUNTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    #[cfg(test)]
+    let held = held.filter(|_| false);
+    let mounts = match held {
+        Some((at, mounts)) => {
+            static LOADING: AtomicBool = AtomicBool::new(false);
+            // A mount made since then is seen from the next question on.
+            if at.elapsed() >= LOADED_AGAIN_AFTER && !LOADING.swap(true, Ordering::Relaxed) {
+                std::thread::spawn(|| {
+                    mounts_now();
+                    LOADING.store(false, Ordering::Relaxed);
+                });
+            }
+            mounts
+        }
+        None => mounts_now(),
+    };
+    if !mounts.covers(path) {
+        return Now::Yes(None);
+    }
+    let looked_up = LOOKED_UP.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some((archive, _)) = looked_up
+        .as_ref()
+        .and_then(|all| all.get(path))
+        .filter(|(_, at)| at.elapsed() < LOOKED_UP_LASTS)
+    else {
+        return Now::NotKnown;
+    };
+    let Some(archive) = archive else {
+        return Now::Yes(None);
+    };
+    let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+    match take(archive, path) {
+        Some(turn) => {
+            asked.take_if(|(waited_for, _)| waited_for == archive);
+            Now::Yes(Some(turn))
+        }
+        None => {
+            *asked = Some((archive.clone(), Instant::now()));
+            Now::Busy
+        }
+    }
+}
+
+/// Looks up what [`turn_now`] has to know of `path`. Reads the archive's
+/// index, so never on the window's thread.
+pub(crate) fn look_up(path: &Path) {
+    mounts_now();
+    let archive = member_at(path, None)
+        .filter(|member| member.one_at_a_time)
+        .map(|member| member.archive);
+    let mut looked_up = LOOKED_UP.lock().unwrap_or_else(PoisonError::into_inner);
+    let all = looked_up.get_or_insert_default();
+    if all.len() >= LOOKED_UP_AT_MOST {
+        all.clear();
+    }
+    all.insert(path.to_path_buf(), (archive, Instant::now()));
+}
 
 impl Drop for Turn {
     fn drop(&mut self) {
         if let Some(archive) = &self.0 {
-            READING
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .remove(archive);
+            let mut reading = READING.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((_, holders)) = reading.get_mut(archive) {
+                *holders -= 1;
+                if *holders == 0 {
+                    reading.remove(archive);
+                }
+            }
         }
     }
 }
@@ -200,12 +311,24 @@ impl Member {
             if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
                 return None;
             }
-            let free = READING
+            // A page that asked goes first, except before a reader that
+            // already holds this very file.
+            let page_first = ASKED
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .insert(self.archive.clone());
-            if free {
-                return Some(Turn(Some(self.archive.clone())));
+                .as_ref()
+                .is_some_and(|(archive, at)| *archive == self.archive && at.elapsed() < PAGE_FIRST);
+            let ours = || {
+                READING
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .get(&self.archive)
+                    .is_some_and(|(file, _)| *file == self.file)
+            };
+            if (!page_first || ours())
+                && let Some(turn) = take(&self.archive, &self.file)
+            {
+                return Some(turn);
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -307,6 +430,38 @@ mod tests {
         pretend(&point, &small);
         let _first = member("A.bin").wait_for_turn(None).unwrap();
         assert!(member("B.bin").wait_for_turn(None).is_some());
+    }
+
+    /// A page is told at once, goes before the next game of a long check, and
+    /// may read on through others that take the turn for the same game.
+    #[test]
+    fn a_page_waits_for_nothing_and_goes_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let (point, zip) = (dir.path().join("view"), dir.path().join("games.zip"));
+        stored_zip(&zip, &[("A.bin", &[7; 9000]), ("B.bin", b"b")]);
+        pretend(&point, &zip);
+        let (a, b) = (point.join("A.bin"), point.join("B.bin"));
+        assert!(matches!(turn_now(&zip), Now::Yes(None)), "not in a mount");
+        assert!(matches!(turn_now(&b), Now::NotKnown));
+        look_up(&b);
+        let member = |path: &Path| member_at(path, None).unwrap();
+        let checking = member(&a).wait_for_turn(None).unwrap();
+        assert!(matches!(turn_now(&b), Now::Busy));
+        drop(checking);
+        // The check would take its next game now: the page comes first.
+        let (sent, got) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let next = member(&a);
+            scope.spawn(move || sent.send(next.wait_for_turn(None).is_some()).unwrap());
+            let Now::Yes(Some(page)) = turn_now(&b) else {
+                panic!("the page may read");
+            };
+            let again = member(&b).wait_for_turn(None).unwrap();
+            drop(page);
+            assert!(got.recv_timeout(Duration::from_millis(300)).is_err());
+            drop(again);
+            assert_eq!(got.recv_timeout(Duration::from_secs(20)), Ok(true));
+        });
     }
 
     /// A TAR keeps no checksums, and listing it would read all of it.

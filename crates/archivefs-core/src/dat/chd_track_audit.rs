@@ -43,6 +43,8 @@ pub const TRACK_SHA1: &str = "track-sha1";
 pub struct ChdTrackAudit {
     pub verdict: AuditVerdict,
     pub hashes: Option<AuditedFileHashes>,
+    /// Reading it failed in a way that can pass: nothing is known of it.
+    pub not_read: bool,
 }
 
 /// The check was stopped; nothing about the file is concluded.
@@ -216,6 +218,15 @@ fn audit_chd(
         Ok(ChdTrackAudit {
             verdict,
             hashes: None,
+            not_read: false,
+        })
+    };
+    // Not a word about the disc: it is read again later.
+    let not_read = || {
+        Ok(ChdTrackAudit {
+            verdict: AuditVerdict::NoUsableEvidence,
+            hashes: None,
+            not_read: true,
         })
     };
     // Every read, a remembered one too, goes through this run's read policy
@@ -270,7 +281,7 @@ fn audit_chd(
             let container = match hash_file(path, trusted, Some(cancel)) {
                 Ok(hashes) => hashes,
                 Err(HashRefusal::Cancelled) => return Err(Cancelled),
-                Err(_) => return unread(AuditVerdict::NoUsableEvidence),
+                Err(_) => return not_read(),
             };
             // Decode from a handle that is the very object hashed above, so a
             // path that briefly led elsewhere cannot lend another file's
@@ -279,7 +290,15 @@ fn audit_chd(
                 return unread(AuditVerdict::NoUsableEvidence);
             };
             let advised = file.try_clone().ok();
+            // A second read: in an archive mount it can go wrong although the
+            // first was right. The CHD's own checksum of each block shows it.
+            let member = crate::identity_source::mounted_reads::member_at(path, Some(cancel));
+            let turn = match &member {
+                Some(member) => Some(member.wait_for_turn(Some(cancel)).ok_or(Cancelled)?),
+                None => None,
+            };
             let decoded = verify_open_chd_with(file, &[], cancel, &mut |_| {});
+            drop(turn);
             if let Some(advised) = &advised {
                 crate::identity_source::hashing::drop_cached_pages(
                     advised,
@@ -296,6 +315,9 @@ fn audit_chd(
                     report.whole_disc_sha1,
                 ),
                 Err(ChdRedumpError::Cancelled) => return Err(Cancelled),
+                Err(ChdRedumpError::Block(_) | ChdRedumpError::Io(_)) if member.is_some() => {
+                    return not_read();
+                }
                 Err(_) => {
                     note_unreadable(&container.fingerprint);
                     return unread(AuditVerdict::NoUsableEvidence);
@@ -330,7 +352,11 @@ fn audit_chd(
         Listing::Tracks => judge(&observed, games, index),
         Listing::Files => judge_files(&observed, whole_disc.as_deref(), games, index),
     };
-    Ok(ChdTrackAudit { verdict, hashes })
+    Ok(ChdTrackAudit {
+        verdict,
+        hashes,
+        not_read: false,
+    })
 }
 
 /// Whether a catalogue lists discs as the files a person holds (a `.cue`,

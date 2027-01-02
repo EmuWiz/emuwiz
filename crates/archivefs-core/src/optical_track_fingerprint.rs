@@ -256,6 +256,7 @@ pub fn fingerprint_chd_tracks(
                 )
             }
             ChdRedumpError::LogicalReader(detail) => chd_reader_refusal(detail),
+            ChdRedumpError::Block(detail) => OpticalFingerprintError::LogicalRead(detail),
             ChdRedumpError::Io(detail) => OpticalFingerprintError::Io(detail),
             ChdRedumpError::Cancelled => stopped(),
         },

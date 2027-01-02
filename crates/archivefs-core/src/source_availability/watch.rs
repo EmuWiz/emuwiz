@@ -22,11 +22,12 @@ use super::{
     SourceProber,
 };
 use crate::bounded_paths::PathGate;
+use crate::identity_source::mounted_reads::{Now, Turn, look_up, member_at, turn_now};
 use crate::save_library::storage::{FolderMemo, Mounts, OwnDisks, Place, Storage};
 use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -80,16 +81,22 @@ impl<T> Held<T> {
 #[derive(Debug)]
 pub struct Permit {
     counted: Option<(Slot, u64)>,
+    /// Its turn to read from an archive that is read one file at a time.
+    _turn: Option<Turn>,
 }
 
 impl Permit {
     pub(super) fn local() -> Self {
-        Self { counted: None }
+        Self {
+            counted: None,
+            _turn: None,
+        }
     }
 
     pub(super) fn counted(slot: Slot, id: u64) -> Self {
         Self {
             counted: Some((slot, id)),
+            _turn: None,
         }
     }
 }
@@ -196,6 +203,8 @@ struct State {
     probing: HashSet<PathBuf>,
     /// Files found inside a local archive collection by their last probe.
     local_archive: HashSet<PathBuf>,
+    /// Files whose archive is being looked up ([`look_up`]).
+    looking_up: HashSet<PathBuf>,
     /// When to ask again about a file whose last answer was temporary.
     backoff: HashMap<PathBuf, crate::storage_state::Backoff>,
     /// Second disks: the one thread each has, and what waits for it.
@@ -681,10 +690,48 @@ impl StorageWatch {
         if in_place(&place) {
             return Ok(Permit::local());
         }
-        self.0
+        let turn = self.turn(path, &place)?;
+        let mut permit = self
+            .0
             .prober
             .permit_at(&place, overdue)
-            .map_err(|_| Refused::BudgetSpent)
+            .map_err(|_| Refused::BudgetSpent)?;
+        permit._turn = turn;
+        Ok(permit)
+    }
+
+    /// The turn to read `path`, in an archive of which one file is read at a
+    /// time. Busy or not looked up yet: [`Refused::Checking`], and the waker
+    /// is called when it is worth asking again.
+    fn turn(&self, path: &Path, place: &Place) -> Result<Option<Turn>, Refused> {
+        if place.storage != Storage::Remote {
+            return Ok(None);
+        }
+        match turn_now(path) {
+            Now::Yes(turn) => return Ok(turn),
+            Now::Busy => {
+                static WAITING: AtomicBool = AtomicBool::new(false);
+                if !WAITING.swap(true, Ordering::Relaxed) {
+                    let watch = self.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(500));
+                        WAITING.store(false, Ordering::Relaxed);
+                        watch.wake();
+                    });
+                }
+            }
+            Now::NotKnown => {
+                if self.state().looking_up.insert(path.to_path_buf()) {
+                    let (watch, path) = (self.clone(), path.to_path_buf());
+                    self.enqueue(Box::new(move || {
+                        look_up(&path);
+                        watch.state().looking_up.remove(&path);
+                        watch.wake();
+                    }));
+                }
+            }
+        }
+        Err(Refused::Checking)
     }
 
     /// The facts of `path` (`follow`: of what it leads to), for a caller
@@ -1204,6 +1251,14 @@ impl StorageWatch {
         also: u64,
         evidence: ChangeEvidence,
     ) -> Bounded<JobAnswer> {
+        // The child reads the file: its turn is kept here. Stopped while
+        // waiting: the job is told so as well.
+        let member = (place.storage == Storage::Remote)
+            .then(|| member_at(path, cancel))
+            .flatten();
+        let _turn = member
+            .as_ref()
+            .and_then(|member| member.wait_for_turn(cancel));
         let answer = self
             .0
             .prober
