@@ -2113,6 +2113,18 @@ fn a_removed_list_put_back_keeps_its_results_only_with_the_same_file() {
     }
 }
 
+#[test]
+fn work_on_a_pack_names_its_file() {
+    assert_eq!(
+        no_intro_pack_work("Preparing", Some(Path::new("/home/user/No-Intro.zip"))),
+        "Preparing the No-Intro pack \"No-Intro.zip\". The window stays usable."
+    );
+    assert_eq!(
+        no_intro_pack_work("Activating", None),
+        "Activating the No-Intro pack. The window stays usable."
+    );
+}
+
 /// Pack ids come from positions in the pack, so putting one list back after
 /// the pack was swapped could mix two packs.
 #[test]

@@ -3942,6 +3942,8 @@ pub(crate) struct DatSourcesPageState {
     /// The view above is being read again.
     tosec_managed_reading: Option<Receiver<TosecManagedLifecycleView>>,
     no_intro_selected_pack: Option<PathBuf>,
+    /// The file or folder the prepared pack was read from in this session.
+    no_intro_staged_from: Option<PathBuf>,
     /// The pack being read is used straight away when that is certain.
     no_intro_one_press: bool,
     no_intro_question: Option<String>,
@@ -4387,6 +4389,7 @@ impl DatSourcesPageState {
             tosec_managed_view: TosecManagedLifecycleView::empty(),
             tosec_managed_reading: None,
             no_intro_selected_pack: None,
+            no_intro_staged_from: None,
             no_intro_one_press: false,
             no_intro_question: None,
             no_intro_replaced: false,
@@ -6587,23 +6590,21 @@ impl DatSourcesPageState {
             self.no_intro_action_error = Some("Choose a No-Intro ZIP first.".to_string());
             return;
         };
-        self.start_tosec_worker(
-            "Preparing the No-Intro pack. The window stays usable.",
-            move || {
-                let staged = stage_no_intro_pack(&path).map_err(|error| error.to_string());
-                let result = staged.map(|report| {
-                    let root = archivefs_core::app_dirs::data_path("no_intro_pack").ok();
-                    let comparison = root
-                        .as_deref()
-                        .and_then(|root| compare_staged_no_intro_pack_at(root).ok().flatten());
-                    let delta = root
-                        .as_deref()
-                        .and_then(|root| compare_staged_no_intro_entries_at(root).ok().flatten());
-                    (report, comparison, delta)
-                });
-                tosec_job::TosecJobResult::NoIntroStaged(Box::new(result))
-            },
-        );
+        self.no_intro_staged_from = Some(path.clone());
+        self.start_tosec_worker(&no_intro_pack_work("Preparing", Some(&path)), move || {
+            let staged = stage_no_intro_pack(&path).map_err(|error| error.to_string());
+            let result = staged.map(|report| {
+                let root = archivefs_core::app_dirs::data_path("no_intro_pack").ok();
+                let comparison = root
+                    .as_deref()
+                    .and_then(|root| compare_staged_no_intro_pack_at(root).ok().flatten());
+                let delta = root
+                    .as_deref()
+                    .and_then(|root| compare_staged_no_intro_entries_at(root).ok().flatten());
+                (report, comparison, delta)
+            });
+            tosec_job::TosecJobResult::NoIntroStaged(Box::new(result))
+        });
     }
 
     fn finish_no_intro_stage(
@@ -6624,7 +6625,10 @@ impl DatSourcesPageState {
                 self.no_intro_staged_comparison = comparison;
                 self.no_intro_delta = delta;
             }
-            Err(error) => self.no_intro_action_error = Some(error),
+            Err(error) => {
+                self.no_intro_staged_from = None;
+                self.no_intro_action_error = Some(error);
+            }
         }
     }
 
@@ -6640,7 +6644,7 @@ impl DatSourcesPageState {
         };
         let database_path = self.database_path.clone();
         self.start_tosec_worker(
-            "Activating the No-Intro pack. The window stays usable.",
+            &no_intro_pack_work("Activating", self.no_intro_staged_from.as_deref()),
             move || {
                 tosec_job::TosecJobResult::NoIntroActivated(Box::new(
                     activate_staged_no_intro_pack_at(&root)
@@ -12421,6 +12425,16 @@ fn no_intro_classification_label(classification: NoIntroPackClassification) -> &
         NoIntroPackClassification::Mixed => "Mixed No-Intro pack",
         NoIntroPackClassification::Unknown => "No-Intro pack with unknown variant",
     }
+}
+
+/// What is being done, with the pack's file or folder name: two may follow
+/// each other.
+fn no_intro_pack_work(doing: &str, source: Option<&Path>) -> String {
+    let name = source
+        .and_then(Path::file_name)
+        .map(|name| format!(" \"{}\"", name.to_string_lossy()))
+        .unwrap_or_default();
+    format!("{doing} the No-Intro pack{name}. The window stays usable.")
 }
 
 fn inspection_from_import_report(
