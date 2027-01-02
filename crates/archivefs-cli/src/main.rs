@@ -95,6 +95,7 @@ mod continuity;
 mod dat;
 mod diagnose_launch;
 mod discovery;
+mod gaming_mode;
 mod inspect;
 mod journal_recovery;
 mod launch_history;
@@ -107,6 +108,7 @@ mod metadata;
 mod picture_preview;
 mod platform_artwork;
 mod play_history;
+mod playlist_preview;
 mod read_only_status;
 mod recovery;
 mod repair;
@@ -224,6 +226,7 @@ fn is_read_only_invocation(cli: &CliArgs) -> bool {
             | "diagnose-launch"
             | "launch-history"
             | "play-history"
+            | "gaming-mode"
             | "saves"
             | "memory-cards"
             | "metadata"
@@ -242,6 +245,7 @@ fn is_read_only_invocation(cli: &CliArgs) -> bool {
             | "database-check"
             | "database-recover-journal"
             | "rename-picture-preview"
+            | "playlist-repair-preview"
     )
 }
 
@@ -422,6 +426,7 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         "diagnose-launch" => diagnose_launch::run(args.collect())?,
         "launch-history" => launch_history::run(args.collect())?,
         "play-history" => play_history::run(args.collect())?,
+        "gaming-mode" => gaming_mode::run(args.collect())?,
         "discovery" => discovery::run(args)?,
         "saves" => saves::run(args.collect())?,
         "memory-cards" => memory_cards::run(args.collect())?,
@@ -1459,6 +1464,15 @@ fn run(cli: CliArgs) -> Result<(), Box<dyn std::error::Error>> {
         }
         "rename-picture-preview" => {
             print!("{}", picture_preview::run(args.collect())?);
+        }
+        "playlist-repair-preview" => {
+            print!("{}", playlist_preview::run(args.collect())?);
+        }
+        "playlist-repair-apply" => {
+            print!("{}", playlist_preview::apply(args.collect())?);
+        }
+        "playlist-repair-undo" => {
+            print!("{}", playlist_preview::undo(args.collect())?);
         }
         "rename-picture-repair" => {
             print!("{}", picture_preview::repair(args.collect())?);
@@ -6695,6 +6709,7 @@ fn print_help() {
     println!("{}", diagnose_launch::HELP);
     println!("{}", launch_history::HELP);
     println!("{}", play_history::HELP);
+    println!("{}", gaming_mode::HELP);
     println!(
         "  recovery <capabilities|diagnose|prepare|list|verify|remove|clean>  Why a game cannot start, and verified preparation of a playable copy (new files only; the game file is only read). See `emuwiz-cli recovery help`."
     );
@@ -8149,12 +8164,22 @@ mod tests {
             &["play-history"],
             &["play-history", "clear", "--yes"],
             &["play-history", "off"],
+            &["gaming-mode", "on"],
             &[
                 "rename-picture-preview",
                 "--journal",
                 "/j",
                 "--operation",
                 "x",
+            ],
+            &[
+                "playlist-repair-preview",
+                "--lists",
+                "/l",
+                "--library",
+                "/d",
+                "--journal",
+                "/j",
             ],
         ] {
             assert!(invocation(read_only), "{read_only:?}");

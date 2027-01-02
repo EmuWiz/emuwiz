@@ -97,6 +97,7 @@ mod newer_schema;
 #[cfg(test)]
 #[path = "database/newer_schema_tests.rs"]
 mod newer_schema_tests;
+mod package_put_back;
 #[cfg(test)]
 #[path = "database/page_cache_tests.rs"]
 mod page_cache_tests;
@@ -113,6 +114,7 @@ pub use discovery_import::{
     DiscoveryImportExclusion, DiscoveryImportItem, DiscoveryImportOperation,
     DiscoveryImportUndoPreview, DiscoveryImportUndoResult,
 };
+pub use package_put_back::{PackagesPutBack, PutBackPackage};
 mod catalogue_health;
 mod checks_follow_drive;
 #[cfg(test)]
@@ -140,6 +142,7 @@ mod chd_redump_tests;
 #[path = "database/cue_bin_tests.rs"]
 mod cue_bin_tests;
 mod dat_current;
+pub(crate) use dat_current::{FileStamp, file_stamp};
 mod dat_relink;
 #[cfg(test)]
 pub(crate) use dat_relink::ListedEntry;
@@ -7196,6 +7199,11 @@ impl Database {
             if provenance_priority(current_source) > provenance_priority(source) {
                 return Ok(());
             }
+            if source == PlatformProvenance::HeaderIdentity.as_source_str()
+                && self.package_keeps_its_playstation(archive_id, current_platform, platform)?
+            {
+                return Ok(());
+            }
         }
         self.replace_current_platform(archive_id, platform, source)
     }
@@ -7309,6 +7317,11 @@ impl Database {
                     // resolver.
                     return Ok(PlatformIdentityApplyOutcome::Unchanged);
                 };
+                if let Some((listed, _)) = &current
+                    && self.package_keeps_its_playstation(archive_id, listed, platform)?
+                {
+                    return Ok(PlatformIdentityApplyOutcome::Unchanged);
+                }
                 if current
                     .as_ref()
                     .is_some_and(|(current_platform, current_source)| {
@@ -7339,6 +7352,28 @@ impl Database {
                 Ok(PlatformIdentityApplyOutcome::Applied)
             }
         }
+    }
+
+    /// See [`crate::package_kind::keeps_its_playstation`].
+    fn package_keeps_its_playstation(
+        &self,
+        archive_id: i64,
+        listed: &str,
+        other: &str,
+    ) -> Result<bool> {
+        let path: Option<Vec<u8>> = self
+            .connection
+            .query_row(
+                "SELECT CAST(absolute_path_cached AS BLOB) FROM archives WHERE id = ?1",
+                params![archive_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| db_error("failed to read a package's path", error))?;
+        Ok(path.is_some_and(|path| {
+            let path = PathBuf::from(OsString::from_vec(path));
+            crate::package_kind::keeps_its_playstation(&path, listed, other)
+        }))
     }
 
     /// Enriches catalogue rows addressed by a published RomM cache. The cache
@@ -10822,7 +10857,7 @@ impl Database {
                 .map_err(ArchiveFsError::Database)?;
         }
         let now = now_utc_string();
-        let projection =
+        let mut projection =
             match crate::dat::library_identity_projection::project_dat_audit_for_library_identity(
                 outcome, &now,
             ) {
@@ -10834,6 +10869,15 @@ impl Database {
                     });
                 }
             };
+        // A game whose saved checksum stood in for the read keeps the date
+        // of that read, and says it was saved without one
+        // ([`crate::dat::saved_checksum`]).
+        for item in &mut projection.items {
+            if let Some(read_at) = outcome.cache.reused_reads.get(&item.local_path) {
+                item.identity.audited_at = read_at.clone();
+                item.identity.saved_without_read_at = Some(now.clone());
+            }
+        }
 
         // Resolve archive ids against the transaction's library snapshot.
         let mut resolved = Vec::with_capacity(projection.items.len());
@@ -27535,6 +27579,7 @@ echo "$out"
                 disc_member_hashes: Vec::new(),
                 audit_file: None,
                 raw_disks_as_dim: false,
+                saved_without_read_at: None,
                 also_listed_as: Vec::new(),
                 person_choice: None,
             }
@@ -27564,6 +27609,7 @@ echo "$out"
                 disc_member_hashes: Vec::new(),
                 audit_file: None,
                 raw_disks_as_dim: false,
+                saved_without_read_at: None,
                 also_listed_as: Vec::new(),
                 person_choice: None,
             }

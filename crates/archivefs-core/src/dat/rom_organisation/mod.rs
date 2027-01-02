@@ -32,6 +32,7 @@
 //! untouched regular sources.
 
 pub mod bulk_request;
+pub mod by_name_follow;
 pub mod disc_set_rename;
 pub mod disc_sets;
 pub mod follow_left;

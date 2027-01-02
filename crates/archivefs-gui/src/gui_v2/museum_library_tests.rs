@@ -143,3 +143,27 @@ fn the_copies_of_one_game_are_one_row_in_the_museum_list() {
     assert_eq!(same_game_title("Mr. Nutz"), "mr. nutz");
     assert_eq!(same_game_title("Game [!].z64"), "game [!]");
 }
+
+fn found(id: i64, platform: &str, title: &str) -> Found {
+    Found {
+        id,
+        title: title.into(),
+        platform: platform.into(),
+        verified: 1,
+        possible: 0,
+        other: 0,
+        copies: 1,
+    }
+}
+
+/// The selected game opens its exhibits when the Museum has a row for it, also
+/// when the row is another copy of the same game; any other game does not.
+#[test]
+fn the_museum_knows_whether_it_has_something_for_the_selected_game() {
+    let rows = [found(4, "snes", "Moss Kingdom (World).sfc")];
+    assert!(has_row(&rows, 4, "snes", "Moss Kingdom (World).sfc"));
+    assert!(has_row(&rows, 9, "snes", "Moss Kingdom (World)"));
+    assert!(!has_row(&rows, 9, "megadrive", "Moss Kingdom (World)"));
+    assert!(!has_row(&rows, 9, "snes", "Tin Robot Parade (Europe)"));
+    assert!(!has_row(&[], 4, "snes", "Moss Kingdom (World).sfc"));
+}

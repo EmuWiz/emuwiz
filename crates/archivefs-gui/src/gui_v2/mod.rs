@@ -114,7 +114,7 @@ mod ps4_package_check;
 mod research_coverage;
 mod retroachievements_panel;
 mod running_work;
-mod setup_target;
+pub(crate) mod setup_target;
 mod thegamesdb_panel;
 mod untested_leads_view;
 mod waiting_settings;
@@ -146,8 +146,10 @@ mod media_sets;
 mod museum_copies;
 mod museum_explore;
 mod museum_library;
+mod museum_own;
 mod museum_starts;
 mod page_reads;
+mod playlist_repair_card;
 #[cfg(test)]
 pub(crate) use media_sets::{
     confirm_as_the_page_does, launch_context_after_blue_start, picker_rows,
@@ -270,6 +272,7 @@ mod scan_pause;
 mod scan_stopped;
 #[cfg(test)]
 mod scummvm_journey_tests;
+mod selected_game;
 mod session_tracking;
 mod setup_portability;
 #[cfg(test)]
@@ -774,6 +777,10 @@ pub(super) struct App {
     /// Picture totals for this session, shown on one grouped Activity entry.
     artwork_totals: activity::ArtworkTotals,
     index_job: Option<u64>,
+    /// What the library said when the artwork index was last started
+    /// ([`media_sources::inputs_of`]): a library read again that says the
+    /// same keeps the index.
+    artwork_built_from: Option<u64>,
     /// Set by the worker that looked at held matches again when it found something.
     catch_up_done: Arc<std::sync::atomic::AtomicBool>,
     /// Wakes the window when that worker is done.
@@ -1000,6 +1007,8 @@ pub(super) struct App {
     /// What the look at folder names just did, shown once on Home and the
     /// Library with Show and Undo, until it is used or hidden.
     folder_names_notice: Option<String>,
+    /// How many PlayStation packages this start put back, until hidden.
+    packages_notice: Option<usize>,
     library_folders: library_folders_page::State,
     identify_games: identify_games_page::State,
     multi: media_sets::MultiDiscState,
@@ -1059,6 +1068,7 @@ impl App {
             artwork_job: None,
             artwork_totals: activity::ArtworkTotals::default(),
             index_job: None,
+            artwork_built_from: None,
             catch_up_done: Default::default(),
             browse_play: Default::default(),
             library_selection: Default::default(),
@@ -1221,6 +1231,7 @@ impl App {
             folder_names_running: false,
             folder_names_reload: false,
             folder_names_notice: None,
+            packages_notice: None,
             library_folders: Default::default(),
             identify_games: Default::default(),
             multi: Default::default(),
@@ -1489,10 +1500,12 @@ impl App {
         }
         self.review.verification_guidance.invalidate();
         self.detail_failed = None;
-        if let Some(index) = self.artwork.index.take() {
-            free_later::free_shared_large(index);
+        // These rows have no catalogue results yet, so they cannot say
+        // whether the artwork index is still right: the complete library
+        // decides. An index of a library never completed goes now.
+        if self.artwork_built_from.is_none() {
+            self.drop_artwork_index();
         }
-        self.artwork_index_given_up();
     }
 
     /// The rest of the load failed: the rows stay where they are, no longer
@@ -1551,10 +1564,9 @@ impl App {
         // Games that have just become verified: held matches are looked at again, on a worker,
         // using what the old index still says is held.
         self.catch_up_newly_verified(&was_exact);
-        // An index someone asked for meanwhile lacks the ScreenScraper data.
-        if self.artwork.index.is_some() && !self.artwork.index_loading {
-            self.refresh_artwork_index();
-        }
+        // An index built from other rows than these is made again when a
+        // page next asks; one built from the same is kept as it is.
+        self.drop_artwork_index_unless_same_library();
     }
 
     /// Applies a finished library load or scan: the catalogue, the
@@ -1721,10 +1733,7 @@ impl App {
         // Starting it here made a 132k-game load overlap the library
         // projection and could retain several full provider indexes.
         self.catch_up_newly_verified(&was_exact);
-        if let Some(index) = self.artwork.index.take() {
-            free_later::free_shared_large(index);
-        }
-        self.artwork_index_given_up();
+        self.drop_artwork_index_unless_same_library();
         // "Find duplicates" pressed while the results were unavailable.
         if std::mem::take(&mut self.duplicates_after_checks) {
             self.start_duplicate_scan();
@@ -2492,6 +2501,24 @@ impl App {
             );
         }
     }
+    fn drop_artwork_index(&mut self) {
+        self.artwork_built_from = None;
+        if let Some(index) = self.artwork.index.take() {
+            free_later::free_shared_large(index);
+        }
+        self.artwork_index_given_up();
+    }
+    /// The complete library is in. The index, built or under way, stays when
+    /// the library says the same about every game as when it was started:
+    /// reading the library again is then no reason to prepare artwork again.
+    fn drop_artwork_index_unless_same_library(&mut self) {
+        if self.artwork_built_from.is_some()
+            && self.artwork_built_from == Some(media_sources::inputs_of(&self.library))
+        {
+            return;
+        }
+        self.drop_artwork_index();
+    }
     fn refresh_artwork_index(&mut self) {
         self.start_artwork_index("Refreshing metadata and artwork");
     }
@@ -2502,6 +2529,7 @@ impl App {
         if self.artwork.index_loading || self.artwork.index_unavailable() {
             return;
         }
+        self.artwork_built_from = Some(media_sources::inputs_of(&self.library));
         self.artwork.reload(self.library.clone());
         let id = self
             .activity
@@ -2651,6 +2679,8 @@ impl App {
             }
         } else {
             self.parked_museum_game = None;
+            // Entered from another page: the selected game's exhibits open.
+            self.cheats_centre.known.in_library.entered();
         }
         // A held "Close the game window?" belongs to the page just left.
         self.finder_leave = None;
@@ -4492,30 +4522,37 @@ impl App {
                                     self.activity.settle(id, note, settled);
                                     self.finish_folder_systems(Ok(found));
                                 }
-                                Payload::FolderNamesLooked(note) => match note {
-                                    Some(summary) => {
-                                        self.folder_names_running = false;
-                                        self.folder_names_notice = Some(summary.clone());
-                                        self.activity.settle(
-                                            id,
-                                            summary.clone(),
-                                            activity::Settled::Done,
-                                        );
-                                        self.folder_systems.loaded = false;
-                                        // Shown at once: the library is read
-                                        // again quietly.
+                                Payload::FolderNamesLooked { note, packages } => {
+                                    if packages > 0 {
+                                        self.packages_notice = Some(packages);
+                                        self.review.history_choices.read_again();
                                         self.folder_names_reload = true;
                                     }
-                                    None => {
-                                        self.folder_names_running = false;
-                                        self.activity.settle(
-                                            id,
-                                            String::new(),
-                                            activity::Settled::Done,
-                                        );
-                                        self.activity.forget_quiet(id);
+                                    match note {
+                                        Some(summary) => {
+                                            self.folder_names_running = false;
+                                            self.folder_names_notice = Some(summary.clone());
+                                            self.activity.settle(
+                                                id,
+                                                summary.clone(),
+                                                activity::Settled::Done,
+                                            );
+                                            self.folder_systems.loaded = false;
+                                            // Shown at once: the library is read
+                                            // again quietly.
+                                            self.folder_names_reload = true;
+                                        }
+                                        None => {
+                                            self.folder_names_running = false;
+                                            self.activity.settle(
+                                                id,
+                                                String::new(),
+                                                activity::Settled::Done,
+                                            );
+                                            self.activity.forget_quiet(id);
+                                        }
                                     }
-                                },
+                                }
                                 Payload::LibraryFolders(found) => {
                                     let arrived = found.arrived.as_ref();
                                     let note = arrived.map(|a| new_arrivals::said(a).join(" "));

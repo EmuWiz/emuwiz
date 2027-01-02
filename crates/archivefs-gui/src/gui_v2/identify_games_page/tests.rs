@@ -274,7 +274,13 @@ fn wizzy_says_what_needs_the_person_then_what_is_unchecked() {
     let folders = advice(&cards, Some((0, 1, 2))).unwrap();
     assert_eq!(folders.opens, Some(Opens::List(Listed::Folders)));
     let unchecked = advice(&cards, Some((0, 0, 0))).unwrap();
-    assert!(unchecked.words.starts_with("4 games have not been checked"));
+    assert!(
+        unchecked
+            .words
+            .starts_with("4 games are awaiting their first check."),
+        "{}",
+        unchecked.words
+    );
     assert_eq!(unchecked.opens, Some(Opens::System("Dreamcast".into())));
     let done = advice(&[card("PSX", 0)], Some((0, 0, 0))).unwrap();
     assert_eq!(done.opens, None);
@@ -521,4 +527,159 @@ fn every_opened_list_has_its_own_name_in_the_trail() {
     let names: std::collections::BTreeSet<_> = all.iter().map(|listed| listed.crumb()).collect();
     assert_eq!(names.len(), all.len());
     assert!(names.iter().all(|name| !name.trim().is_empty()));
+}
+
+/// Games awaiting a first check were told to "Check again". Mr Wizzy says
+/// "again" only for games that were checked before, sends games no list covers to DAT Catalogues, and never
+/// offers another check for games that were checked without a match.
+#[test]
+fn wizzy_never_says_check_again_for_games_never_checked_or_without_a_list() {
+    let with = |change: fn(&mut Tally)| {
+        let mut one = card("Amiga", 0);
+        change(&mut one.tally);
+        [one]
+    };
+    let first = advice(&with(|t| t.not_checked = 1_500), Some((0, 0, 0))).unwrap();
+    assert!(
+        first
+            .words
+            .starts_with("1,500 games are awaiting their first check."),
+        "{}",
+        first.words
+    );
+    assert!(
+        !first.words.to_lowercase().contains("again"),
+        "{}",
+        first.words
+    );
+    assert!(first.button.starts_with("Identify "), "{}", first.button);
+
+    let again = advice(
+        &with(|t| (t.not_checked, t.check_again) = (7, 7)),
+        Some((0, 0, 0)),
+    )
+    .unwrap();
+    assert!(
+        again.words.starts_with("7 games need checking again:"),
+        "{}",
+        again.words
+    );
+    assert!(!again.words.contains("first check"), "{}", again.words);
+    assert!(
+        again.button.starts_with("Check ") && again.button.ends_with(" again"),
+        "{}",
+        again.button
+    );
+
+    let both = advice(
+        &with(|t| (t.not_checked, t.check_again, t.no_catalogue) = (10, 3, 5)),
+        Some((0, 0, 0)),
+    )
+    .unwrap();
+    assert!(
+        both.words
+            .starts_with("7 games are awaiting their first check."),
+        "{}",
+        both.words
+    );
+    assert!(
+        both.words.contains("Another 3 games need checking again"),
+        "{}",
+        both.words
+    );
+    assert!(
+        both.words
+            .contains("No suitable catalogue is available for another 5 games"),
+        "{}",
+        both.words
+    );
+
+    let no_list = advice(&with(|t| t.no_catalogue = 40), Some((0, 0, 0))).unwrap();
+    assert!(
+        no_list
+            .words
+            .starts_with("No suitable catalogue is available for 40 games"),
+        "{}",
+        no_list.words
+    );
+    assert!(
+        !no_list.words.to_lowercase().contains("again"),
+        "{}",
+        no_list.words
+    );
+    assert_eq!(no_list.opens, Some(Opens::Catalogues));
+
+    let no_match = advice(&with(|t| t.not_listed = 12), Some((0, 0, 0))).unwrap();
+    assert!(
+        no_match
+            .words
+            .contains("12 games were checked, no catalogue match: checking again will not change"),
+        "{}",
+        no_match.words
+    );
+    assert_eq!(no_match.opens, None);
+}
+
+/// Arcade sets are never sent through the ordinary check: Mr Wizzy names no
+/// arcade system in his button and points to the Arcade card instead.
+#[test]
+fn wizzy_never_offers_the_ordinary_check_for_arcade_sets() {
+    let cards = [card("Arcade", 9), card("Dreamcast", 2)];
+    let mixed = advice(&cards, Some((0, 0, 0))).unwrap();
+    assert!(
+        mixed
+            .words
+            .starts_with("2 games are awaiting their first check."),
+        "{}",
+        mixed.words
+    );
+    assert_eq!(mixed.opens, Some(Opens::System("Dreamcast".into())));
+    assert!(
+        mixed.words.contains("on the Arcade card"),
+        "{}",
+        mixed.words
+    );
+
+    let only = advice(&[card("Arcade", 9)], Some((0, 0, 0))).unwrap();
+    assert_eq!(only.opens, None);
+    assert!(only.button.is_empty());
+    assert!(
+        only.words.contains("Arcade sets are checked as whole sets"),
+        "{}",
+        only.words
+    );
+    assert!(
+        !only.words.contains("Nothing needs you here"),
+        "{}",
+        only.words
+    );
+}
+
+/// Two folders without a system must not hide that games still wait for a
+/// check or for a list: the figures follow, and the button stays the folders'.
+#[test]
+fn a_decision_does_not_hide_the_games_that_wait_for_something_else() {
+    let mut psx = card("PSX", 5);
+    psx.tally.check_again = 1;
+    psx.tally.no_catalogue = 3;
+    let cards = [psx, card("Arcade", 9)];
+    let asked = advice(&cards, Some((0, 2, 6))).unwrap();
+    assert_eq!(asked.opens, Some(Opens::List(Listed::Folders)));
+    assert!(
+        asked.words.ends_with(
+            "Nothing else needs a decision from you. 4 games are awaiting their first check. \
+             1 game needs checking again because a file or a list changed. No suitable \
+             catalogue is available for 3 games; add a list under DAT Catalogues."
+        ),
+        "{}",
+        asked.words
+    );
+    let settled = advice(&[card("PSX", 0), card("Arcade", 9)], Some((0, 2, 6))).unwrap();
+    assert!(
+        settled
+            .words
+            .ends_with("Nothing else needs a decision from you."),
+        "{}",
+        settled.words
+    );
 }

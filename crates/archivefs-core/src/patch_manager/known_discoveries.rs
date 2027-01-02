@@ -550,7 +550,50 @@ impl Tier {
     }
 }
 
+/// Whether an entry was seen working. The one pair of words every page uses
+/// for a discovery: only the verified tier is [`Proof::Verified`]; a research
+/// finding, a lead, a published code nobody tested here and an entry of an
+/// unknown tier are all [`Proof::Experimental`]. Whether an entry fits the
+/// player's own copy is a separate fact ([`Fit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Proof {
+    Verified,
+    Experimental,
+}
+
+impl Proof {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Verified => "Verified",
+            Self::Experimental => "Experimental",
+        }
+    }
+
+    /// The heading of a list of such entries.
+    pub fn heading(self) -> &'static str {
+        match self {
+            Self::Verified => "Verified",
+            Self::Experimental => "Experimental (not verified)",
+        }
+    }
+}
+
+impl Tier {
+    pub fn proof(self) -> Proof {
+        match self {
+            Self::Verified => Proof::Verified,
+            Self::ResearchNote | Self::Lead | Self::KnownUntested => Proof::Experimental,
+        }
+    }
+}
+
 impl KnownDiscovery {
+    /// Verified only for the verified tier; anything else, an unknown tier
+    /// included, is experimental.
+    pub fn proof(&self) -> Proof {
+        self.tier().map_or(Proof::Experimental, Tier::proof)
+    }
+
     /// Version 1 entries carry only a status; those marked untested are the
     /// "known, not tested" tier.
     pub fn tier(&self) -> Option<Tier> {
@@ -1298,6 +1341,20 @@ impl KnownDiscoveries {
         self.browse_in(query, kind, None, limit)
     }
 
+    /// Every entry, in the list's own order.
+    pub fn iter(&self) -> impl Iterator<Item = &KnownDiscovery> {
+        self.entries.iter()
+    }
+
+    /// How many entries are verified and how many experimental: together,
+    /// every entry of the list.
+    pub fn proof_counts(&self) -> (usize, usize) {
+        let verified = (self.entries.iter())
+            .filter(|entry| entry.proof() == Proof::Verified)
+            .count();
+        (verified, self.entries.len() - verified)
+    }
+
     /// Like [`Self::browse`], also only entries of one exact `system` name.
     pub fn browse_in(
         &self,
@@ -1306,11 +1363,25 @@ impl KnownDiscoveries {
         system: Option<&str>,
         limit: usize,
     ) -> Vec<&KnownDiscovery> {
+        self.browse_proved(query, kind, system, None, limit)
+    }
+
+    /// Like [`Self::browse_in`], also only verified or only experimental
+    /// entries.
+    pub fn browse_proved(
+        &self,
+        query: &str,
+        kind: Option<MuseumKind>,
+        system: Option<&str>,
+        proof: Option<Proof>,
+        limit: usize,
+    ) -> Vec<&KnownDiscovery> {
         let words: Vec<String> = query.split_whitespace().map(normalise).collect();
         let mut found: Vec<&KnownDiscovery> = self
             .entries
             .iter()
             .filter(|entry| kind.is_none_or(|k| entry.has_kind(k)))
+            .filter(|entry| proof.is_none_or(|p| entry.proof() == p))
             .filter(|entry| system.is_none_or(|name| entry.system == name))
             .filter(|entry| {
                 let hay = normalise(&format!(
@@ -1374,6 +1445,51 @@ mod tests {
 
     fn v2() -> KnownDiscoveries {
         parse_known_discoveries(V2.as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn only_the_verified_tier_is_verified_and_everything_else_is_experimental() {
+        let proof = |tier: &str, status: &str| {
+            let entry: KnownDiscovery = serde_json::from_value(serde_json::json!({
+                "system": "S", "game": "G", "title": "T", "kind": "code",
+                "tier": tier, "status": status, "verification": "retroarch_verified",
+            }))
+            .unwrap();
+            entry.proof()
+        };
+        assert_eq!(proof("verified", ""), Proof::Verified);
+        // A research finding, a lead, a published code, a tier this version
+        // does not know, and an entry that only claims a verification.
+        for (tier, status) in [
+            ("research_note", ""),
+            ("lead", ""),
+            ("known_untested", ""),
+            ("", "published_untested"),
+            ("confirmed", ""),
+            ("", "confirmed_by_owner"),
+            ("", ""),
+        ] {
+            assert_eq!(proof(tier, status), Proof::Experimental, "{tier} {status}");
+        }
+        assert_eq!(Proof::Experimental.heading(), "Experimental (not verified)");
+        assert!(Proof::Verified < Proof::Experimental);
+    }
+
+    #[test]
+    fn every_entry_is_counted_once_and_can_be_browsed_by_its_proof() {
+        let list = parse_known_discoveries(V2.as_bytes()).unwrap();
+        let (verified, experimental) = list.proof_counts();
+        assert_eq!((verified, experimental), (1, list.len() - 1));
+        let ids = |proof| -> Vec<&str> {
+            (list.browse_proved("", None, None, proof, 99).into_iter())
+                .map(|entry| entry.id.as_str())
+                .collect()
+        };
+        assert_eq!(ids(Some(Proof::Verified)), ["v"]);
+        assert_eq!(ids(Some(Proof::Experimental)).len(), experimental);
+        assert!(!ids(Some(Proof::Experimental)).contains(&"v"));
+        assert_eq!(ids(None).len(), list.len());
+        assert_eq!(list.iter().count(), list.len());
     }
 
     #[test]

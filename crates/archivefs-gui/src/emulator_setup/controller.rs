@@ -449,11 +449,18 @@ impl ArchiveFsApp {
             self.start_retroarch_profile_scan(context.clone());
         }
         self.revalidate_retroarch_installation(context);
-        widgets::workflow_header(
-            ui,
-            "Emulators",
-            "Check which emulators are installed and ready.",
-        );
+        // One emulator's own page (opened from its tile or a game) leaves out
+        // what belongs to the others.
+        use crate::gui_v2::setup_target::{hides, is_alone};
+        if is_alone(context) {
+            ui.heading("Setup");
+        } else {
+            widgets::workflow_header(
+                ui,
+                "Emulators",
+                "Check which emulators are installed and ready.",
+            );
+        }
         let setup_action = emulator_setup_page::show(
             ui,
             &mut self.emulator_readiness.emulator_setup_page,
@@ -493,18 +500,24 @@ impl ArchiveFsApp {
         }
         // Below the main controls on purpose, and shut: these two read-outs are
         // technical detail; the card above is what Play really does.
-        egui::CollapsingHeader::new("Advanced details")
-            .id_salt("emulator-setup-advanced-details")
-            // Tests read the panels inside, so they start open there.
-            .default_open(cfg!(test))
-            .show(ui, |ui| {
-                ui.label(
-                    "How EmuWiz looked at DuckStation and PPSSPP. For your information only: \
+        if !(hides(context, "duckstation") && hides(context, "ppsspp")) {
+            egui::CollapsingHeader::new("Advanced details")
+                .id_salt("emulator-setup-advanced-details")
+                // Tests read the panels inside, so they start open there.
+                .default_open(cfg!(test))
+                .show(ui, |ui| {
+                    ui.label(
+                        "How EmuWiz looked at DuckStation and PPSSPP. For your information only: \
                      the cards above show what happens when you press Play.",
-                );
-                self.show_duckstation_profile_resolution(ui, context);
-                self.show_ppsspp_profile_resolution(ui, context);
-            });
+                    );
+                    if !hides(context, "duckstation") {
+                        self.show_duckstation_profile_resolution(ui, context);
+                    }
+                    if !hides(context, "ppsspp") {
+                        self.show_ppsspp_profile_resolution(ui, context);
+                    }
+                });
+        }
         ui.add_space(theme::SECTION_GAP);
         // The managed-emulator download catalogue is always shown: a beginner
         // must be able to see whether an emulator is installed, available to
@@ -522,7 +535,8 @@ impl ArchiveFsApp {
             .emulator_readiness
             .retroarch_core_folder_rejected_pick
             .is_some();
-        if retroarch_needs_attention {
+        let retroarch_here = !hides(context, "retroarch");
+        if retroarch_needs_attention && retroarch_here {
             self.show_retroarch_core_folder_card(ui, context, focus_retroarch);
             ui.add_space(theme::SECTION_GAP);
         }
@@ -530,7 +544,7 @@ impl ArchiveFsApp {
             self.emulator_download_page.handle(action, context.clone());
         }
         ui.add_space(theme::SECTION_GAP);
-        if !retroarch_needs_attention {
+        if !retroarch_needs_attention && retroarch_here {
             self.show_retroarch_core_folder_card(ui, context, focus_retroarch);
             ui.add_space(theme::SECTION_GAP);
         }

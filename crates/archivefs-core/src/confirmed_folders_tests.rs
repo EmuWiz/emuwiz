@@ -869,3 +869,58 @@ fn a_confirmation_that_kept_no_archive_is_never_renewed_by_itself() {
     assert_eq!(renewed(&lib, &archive), 0);
     assert_eq!(state(&rules.rules[0]), RuleState::Renumbered);
 }
+
+/// Two folders of one system, one of them a link to another drive: each is
+/// its own question, the link can be answered, and the answer stays until the
+/// link leads somewhere else.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_is_a_link_is_confirmed_once_and_only_for_where_it_leads() {
+    let mut lib = Lib::new();
+    let away = lib.root.parent().unwrap().join("fast");
+    std::fs::create_dir_all(away.join("one")).unwrap();
+    std::fs::create_dir_all(away.join("two")).unwrap();
+    let link = lib.root.join("c64");
+    std::os::unix::fs::symlink(away.join("one"), &link).unwrap();
+    let plain = lib.root.join("C64");
+    let first = lib.game("C64/Ant.d64", Some((C64, "folder_alias")));
+    let second = lib.game("c64/Bee.d64", Some((C64, "folder_alias")));
+    confirm(&mut lib.db, &lib.store, &[(plain.clone(), C64.into())]).unwrap();
+
+    let waiting = |lib: &Lib| -> Vec<PathBuf> {
+        preview(&lib.db, &lib.store)
+            .unwrap()
+            .into_iter()
+            .filter(|c| !c.already_confirmed && c.games > 0)
+            .map(|c| c.folder)
+            .collect()
+    };
+    assert_eq!(waiting(&lib), vec![link.clone()], "only the other folder");
+    let done = confirm(&mut lib.db, &lib.store, &[(link.clone(), C64.into())]).unwrap();
+    assert_eq!(done.confirmed, 1);
+    assert!(waiting(&lib).is_empty(), "both are settled");
+    assert_eq!(link_target(&plain), None);
+    assert!(link_target(&link).is_some_and(|to| to.ends_with("fast/one")));
+
+    // As after a restart: the saved file alone decides.
+    let bee = link.join("Bee.d64");
+    assert!(still_applies(&lib.store, &bee, C64));
+    apply(&mut lib.db, &lib.store).unwrap();
+    assert!(waiting(&lib).is_empty());
+    for id in [first, second] {
+        assert_eq!(
+            lib.current(id),
+            Some((C64.into(), CONFIRMED_FOLDER_SOURCE.into()))
+        );
+    }
+
+    // The link leads to another folder now: that one was never confirmed.
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(away.join("two"), &link).unwrap();
+    assert!(!still_applies(&lib.store, &bee, C64));
+    // And while the drive behind it is away, nothing is taken for granted.
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(away.join("gone"), &link).unwrap();
+    assert!(!still_applies(&lib.store, &bee, C64));
+    assert!(still_applies(&lib.store, &plain.join("Ant.d64"), C64));
+}

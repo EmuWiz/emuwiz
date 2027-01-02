@@ -233,8 +233,27 @@ fn save_file(store: &Path, rules: &Rules) -> crate::Result<()> {
     crate::atomic_write_text(store, &text)
 }
 
+/// What a confirmation of `folder` is tied to. A folder that is a link (a
+/// system moved to another drive with a link left in its place) is tied to
+/// the place the link leads to: a link that leads elsewhere later, or another
+/// drive at that place, is not what was confirmed.
+fn binding_of(folder: &Path) -> Option<SourceRootBinding> {
+    match link_target(folder) {
+        Some(target) => SourceRootBinding::inspect(&target),
+        None => SourceRootBinding::inspect(folder),
+    }
+}
+
+/// The place `folder` leads to when it is itself a link, every link followed.
+pub fn link_target(folder: &Path) -> Option<PathBuf> {
+    std::fs::symlink_metadata(folder)
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+        .then(|| std::fs::canonicalize(folder).ok())
+        .flatten()
+}
+
 pub fn state(rule: &Rule) -> RuleState {
-    match (SourceRootBinding::inspect(&rule.folder), &rule.binding) {
+    match (binding_of(&rule.folder), &rule.binding) {
         (None, _) => RuleState::Away,
         (Some(now), Some(then)) if now.same_storage(then) => RuleState::Active,
         (Some(now), Some(then)) => {
@@ -309,13 +328,11 @@ fn renew_where(
         if !archives_agree(rule, archives.as_deref()) {
             continue;
         }
-        let Some(now) = SourceRootBinding::inspect(&rule.folder) else {
+        let Some(now) = binding_of(&rule.folder) else {
             continue;
         };
         // The same mount before and after the look.
-        if holds(&rule.folder, &rule.contents)
-            && SourceRootBinding::inspect(&rule.folder).as_ref() == Some(&now)
-        {
+        if holds(&rule.folder, &rule.contents) && binding_of(&rule.folder).as_ref() == Some(&now) {
             rule.binding = Some(now);
             rule.archives = archives.unwrap_or_default();
             renewed.push(rule.folder.clone());
@@ -492,7 +509,7 @@ fn save_rules_for(
     let now = crate::dat::sources::now_unix();
     let mut mounts = None;
     for (folder, platform) in folders {
-        let binding = SourceRootBinding::inspect(folder).ok_or_else(|| {
+        let binding = binding_of(folder).ok_or_else(|| {
             crate::ArchiveFsError::Database(format!(
                 "{} cannot be reached, so it cannot be confirmed now",
                 folder.display()

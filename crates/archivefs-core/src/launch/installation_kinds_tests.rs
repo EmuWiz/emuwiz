@@ -399,10 +399,25 @@ fn a_flatpak_wrapper_script_is_not_a_native_emulator_and_the_real_flatpak_is_bou
 fn a_detected_but_unbindable_install_is_distinct_from_ready_and_from_missing() {
     let m = machine();
     // A third PCSX2 AppImage: with the first it makes two programs for the one
-    // default profile, so Play cannot tell which one is meant.
+    // default profile, so Play asks which one is meant, and each of them can
+    // be the answer.
     exe(&m.home.join("Applications/emulators/PCSX2-v9.AppImage"));
+    // One more whose file cannot be run: found, and no answer to that.
+    let broken = m.home.join("Applications/emulators/PCSX2-v8.AppImage");
+    exe(&broken);
+    fs::set_permissions(&broken, fs::Permissions::from_mode(0o644)).unwrap();
     let a = assess(&m.roots);
-    let binding = appimage(m.home.join("Applications/emulators/PCSX2-v9.AppImage"));
+    for path in [
+        "Applications/PCSX2/PCSX2.AppImage",
+        "Applications/emulators/PCSX2-v9.AppImage",
+    ] {
+        assert_eq!(
+            a.support_for("PCSX2", &appimage(m.home.join(path))),
+            launchable(InstallationKind::AppImage),
+            "{path}"
+        );
+    }
+    let binding = appimage(broken);
     match a.support_for("PCSX2", &binding) {
         LaunchSupport::NotLaunchableYet { .. } => {}
         other => panic!("expected NotLaunchableYet, got {other:?}"),

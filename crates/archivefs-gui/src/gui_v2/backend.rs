@@ -769,7 +769,11 @@ pub(super) enum Payload {
     TitlesSaved(super::identify_games_page::TitlesSaved),
     FolderSystems(super::confirmed_folders_page::FolderSystems),
     /// What the quiet look at folder names did, if anything.
-    FolderNamesLooked(Option<String>),
+    FolderNamesLooked {
+        note: Option<String>,
+        /// PlayStation packages put back under the system of their folder.
+        packages: usize,
+    },
     LibraryFolders(super::library_folders_page::LibraryFolders),
     Library(SharedLibrary),
     Environment(crate::gui_v2::environment::EnvironmentSnapshot),
@@ -1919,10 +1923,13 @@ pub(super) fn execute(
         Command::LookAtFolderNames => {
             // Never an error: the look is done quietly, and the window must
             // learn that it ended either way.
-            let note = default_database_path()
-                .ok()
-                .and_then(|path| super::confirmed_folders_page::look_at_folder_names(&path));
-            Ok(Payload::FolderNamesLooked(note))
+            let path = default_database_path().ok();
+            let packages = path
+                .as_deref()
+                .map_or(0, super::confirmed_folders_page::put_packages_back);
+            let note =
+                path.and_then(|path| super::confirmed_folders_page::look_at_folder_names(&path));
+            Ok(Payload::FolderNamesLooked { note, packages })
         }
         Command::LibraryFolders { action } => {
             super::library_folders_page::run(&action).map(Payload::LibraryFolders)
@@ -3510,12 +3517,16 @@ fn small_picture(bytes: &[u8]) -> Option<eframe::egui::ColorImage> {
 fn load_detail(game: &Game) -> Result<Detail, String> {
     // A mount that does not answer is given up after a few seconds (the file
     // then counts as changed: no saved region), never holding the lane.
-    let path = game.archive.absolute_path.clone();
-    let metadata = archivefs_core::bounded_paths::PathGate::new()
+    let (path, platform) = (game.archive.absolute_path.clone(), game.platform.clone());
+    let (metadata, other_systems) = archivefs_core::bounded_paths::PathGate::new()
         .ask(&game.archive.absolute_path, move || {
-            fs::metadata(&path).ok()
+            let metadata = fs::metadata(&path).ok()?;
+            let others = archivefs_core::ipf_info::other_systems(&path, &platform);
+            Some((metadata, others))
         })
-        .flatten();
+        .flatten()
+        .unzip();
+    let other_systems = other_systems.flatten();
     let unchanged = metadata.as_ref().is_some_and(|metadata| {
         Some(metadata.len()) == game.archive.size_bytes
             && metadata
@@ -3595,6 +3606,7 @@ fn load_detail(game: &Game) -> Result<Detail, String> {
         package,
         package_picture,
         missing_files,
+        other_systems,
         disk_format,
         format_about,
         technical: format!(

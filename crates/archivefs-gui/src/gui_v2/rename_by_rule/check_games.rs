@@ -897,13 +897,19 @@ fn known_without_catalogue(state: &RuleState) -> bool {
 /// Mr Wizzy's line for that dead end: it agrees with what the check just said.
 pub(super) fn no_catalogue_wizzy_line(unchecked: usize) -> String {
     format!(
-        "I can't name {} yet: there is no catalogue for {} system. Add one under DAT Catalogues, then check again.",
+        "I can't name {} yet: there is no catalogue for {} system. Add a list under DAT Catalogues; {} then {} first check.",
         if unchecked == 1 {
             "this game"
         } else {
             "these games"
         },
         if unchecked == 1 { "its" } else { "their" },
+        if unchecked == 1 { "it" } else { "they" },
+        if unchecked == 1 {
+            "gets its"
+        } else {
+            "get their"
+        },
     )
 }
 

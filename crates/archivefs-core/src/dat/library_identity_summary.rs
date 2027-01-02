@@ -780,6 +780,13 @@ pub struct PersistedLibraryDatIdentity {
     /// a "not in this catalogue" among those is read once more.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub raw_disks_as_dim: bool,
+    /// When this result was saved from a checksum EmuWiz read earlier, the
+    /// file unread at the save (see [`crate::dat::saved_checksum`]).
+    /// [`Self::audited_at`] is then still the time of that read: the result
+    /// identifies the game, and says nothing about the file's bytes since.
+    /// Absent on a result saved from a read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_without_read_at: Option<String>,
     /// Set when a person chose the title of a file whose exact bytes match
     /// several entries (see [`crate::dat::title_choice`]). The contents are
     /// verified by the hash; only the title is the person's.
@@ -1048,6 +1055,7 @@ impl PersistedLibraryDatIdentity {
             disc_member_hashes: Vec::new(),
             audit_file: None,
             raw_disks_as_dim: false,
+            saved_without_read_at: None,
             also_listed_as: Vec::new(),
             person_choice: None,
         }

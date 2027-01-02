@@ -1203,6 +1203,8 @@ impl App {
                     {
                         self.simple.all_tools = false;
                     }
+                    self.auto_identify
+                        .gaming_mode_control(ui, std::time::Instant::now());
                     // Keep the popup inside the window; the list scrolls when it cannot fit.
                     let popup_height = (ui.ctx().content_rect().height() - 90.0).max(120.0);
                     ui.menu_button("Jump to…", |ui| {
@@ -1321,6 +1323,8 @@ impl App {
                                 self.open_all_tools();
                             }
                         }
+                        self.auto_identify
+                            .gaming_mode_control(ui, std::time::Instant::now());
                     });
                 });
             });
@@ -2423,9 +2427,10 @@ impl App {
     /// `Library` and artwork worker as Games and Game Details; it must never
     /// open the legacy `ArchiveFsApp` or maintain a second catalogue.
     pub(super) fn museum(&mut self, ui: &mut egui::Ui) {
-        if self.artwork.index.is_none() && !self.artwork.index_loading {
-            self.refresh_artwork_index();
-        }
+        // Like every other page: built once, from the complete library. Built
+        // earlier, it lacked the results still being read and was thrown away
+        // and made a second time when they arrived.
+        self.ensure_artwork_index();
 
         let library = self.library.clone();
         // The titles below and every number follow the same choice as Games.
@@ -4367,6 +4372,21 @@ impl App {
             }
             ui.add_space(theme::SPACE_MD);
         }
+        // The game's enhancements belong with its patches: shown here, in
+        // place, instead of only on the game's page in Game Library.
+        if self.mods.on_game_view()
+            && let Some(game) = game_id.and_then(|id| self.library.game(id)).cloned()
+            && super::enhancements_panel::applies_to_platform(&game.platform)
+        {
+            super::enhancements_panel::show_in_place(
+                ui,
+                &mut self.enhancements,
+                game.archive.id,
+                &game.archive.absolute_path,
+                &game.title,
+            );
+            ui.add_space(theme::SPACE_MD);
+        }
         let selected = game_id.and_then(|id| self.library.game(id));
         let workflows = self.native_workflows.get_or_insert_with(|| {
             Box::new(super::native_workflows::NativeWorkflows::new(
@@ -4497,11 +4517,27 @@ impl App {
     }
 
     fn emulator_setup(&mut self, ui: &mut egui::Ui) {
+        let environment = self.environment.clone();
+        let alone = super::setup_target::open_page(ui.ctx(), |is| {
+            use archivefs_core::launch::LAUNCH_COMPATIBILITY;
+            environment
+                .as_ref()
+                .is_some_and(|environment| environment.lifecycle.iter().any(|p| is(&p.emulator_id)))
+                || LAUNCH_COMPATIBILITY
+                    .iter()
+                    .any(|system| system.standalone_adapters.iter().any(|id| is(id)))
+                || is("RetroArch")
+        });
+        if let Some(emulator) = &alone
+            && let Some(route) =
+                super::emulator_centre::one_emulator_header(ui, emulator, environment.as_ref())
+        {
+            self.go(route);
+        }
         // First: without this step nothing else here makes Play work.
         if let Some(route) = self.fetched_first_start_section(ui) {
             self.go(route);
         }
-        let environment = self.environment.clone();
         let workflows = self.native_workflows.get_or_insert_with(|| {
             Box::new(super::native_workflows::NativeWorkflows::new(
                 ui.ctx().clone(),
@@ -4524,8 +4560,12 @@ impl App {
         // The shared page owns wheel input and keyboard focus reveal.
         // A program chosen since the last setup check is checked again on
         // the check's worker; the card shows "Checking…" until then.
-        if workflows.show_setup(ui, environment.as_ref()) {
+        let answer = workflows.show_setup(ui, environment.as_ref());
+        if answer.recheck {
             self.refresh_environment(ui.ctx());
+        }
+        if answer.open_bios {
+            self.go(Route::Section(Section::Firmware));
         }
         self.setup_panel_action(ui.ctx(), panel);
     }
@@ -4863,9 +4903,10 @@ impl App {
     }
 
     fn artwork_metadata(&mut self, ui: &mut egui::Ui, selected: Option<i64>) {
-        if self.artwork.index.is_none() && !self.artwork.index_loading {
-            self.refresh_artwork_index();
-        }
+        // Like every other page: built once, from the complete library. Built
+        // earlier, it lacked the results still being read and was thrown away
+        // and made a second time when they arrived.
+        self.ensure_artwork_index();
         let library = self.library.clone();
         let mut metadata_changed = false;
         ui.vertical(|ui| {

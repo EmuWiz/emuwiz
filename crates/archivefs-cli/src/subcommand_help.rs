@@ -72,11 +72,20 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
         "List, clear and switch EmuWiz's local record of the games it started.",
         crate::play_history::HELP,
     ),
+    detailed(
+        "gaming-mode",
+        "Say by hand that somebody is playing: background work waits, and it ends by itself.",
+        crate::gaming_mode::HELP,
+    ),
     brief(
         "discovery",
         "Read-only native Discovery preparation: discovery preview-paths --request FILE --sha256 PIN [--database FILE] [--config FILE] --save FILE",
     ),
     brief("saves", "Headless, read-only saves and states reporting."),
+    brief(
+        "amiga-trainer-run",
+        "Apply an Amiga trainer file to a running Amiberry: amiga-trainer-run --image <adf|ipf> --trainers <json> --socket <path> [--seconds N] [--amiga]",
+    ),
     detailed(
         "memory-cards",
         "Read memory cards; creates only new files (backups, exports, new cards).",
@@ -311,6 +320,18 @@ pub(crate) const SUBCOMMANDS: &[Subcommand] = &[
     brief(
         "rename-picture-preview",
         "Read-only: lists where the artwork and manuals of a rename in which games traded names lie, and where they belong; writes and fetches nothing.",
+    ),
+    brief(
+        "playlist-repair-preview",
+        "Read-only: lists, for each RetroArch playlist entry whose game file is gone, where the game went and how sure that is; changes no playlist and scans nothing.",
+    ),
+    brief(
+        "playlist-repair-apply",
+        "Re-points the ticked RetroArch playlist entries exactly as one preview showed (--fingerprint); keeps a copy of each list; refuses while RetroArch runs.",
+    ),
+    brief(
+        "playlist-repair-undo",
+        "Takes a playlist repair back: each list returns byte for byte from its copy.",
     ),
     brief(
         "rename-picture-repair",

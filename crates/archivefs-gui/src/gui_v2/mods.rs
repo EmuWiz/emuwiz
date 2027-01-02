@@ -31,7 +31,9 @@ use crate::ui::theme;
 /// One plain sentence for each workshop tab, shown when the pointer rests on it.
 fn tab_explanation(tab: Tab) -> &'static str {
     match tab {
-        Tab::Installed => "What is already applied to this game, and how to take it back.",
+        Tab::Installed => {
+            "What is already applied to this game, what collides, and what can be added, in one view."
+        }
         Tab::Add => {
             "Patches, translations and fixes you can add. Each one is previewed before anything changes."
         }
@@ -139,6 +141,11 @@ pub(super) const FINDER_OFFER_RETRY: Duration = Duration::from_secs(5);
 const FINDER_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl ModsPageState {
+    /// The one-view tab of a game is showing (not cheats, not a single list).
+    pub(super) fn on_game_view(&self) -> bool {
+        self.tab == Tab::Installed
+    }
+
     /// Test only: puts a finder session into the slot, as G3's page will.
     #[cfg(test)]
     pub(super) fn set_finder_for_test(&mut self, finder: FinderLane) {
@@ -731,7 +738,7 @@ pub(super) fn show_mods_page(
             );
 
             let tabs = [
-                (Tab::Installed, "Installed"),
+                (Tab::Installed, "This game"),
                 (Tab::Add, "Available packages"),
                 (Tab::Stack, "Recorded changes"),
                 (Tab::Conflicts, "Conflicts"),
@@ -828,24 +835,26 @@ pub(super) fn show_mods_page(
                 }
                 workshop_lanes(ui, &mut state.tab);
                 match state.tab {
-                    Tab::Installed => installed(ui, state.history.as_ref(), &scope),
-                    Tab::Add => {
-                        patch_disc(ui, selected_game);
-                        super::mod_discovery::show(
-                            ui,
-                            &mut state.discovery,
-                            discovery_identity(selected_game),
-                        );
-                        add_package(ui, &mut state.local, selected_game);
-                        if let Some(emulator) = state.local.take_open_setup() {
-                            super::setup_target::request(ui.ctx(), emulator);
-                            destination = Some(Route::Section(Section::Emulators));
+                    // One view of the game: what is on it now, any two
+                    // changes that collide, and what can be added.
+                    Tab::Installed => {
+                        installed(ui, state.history.as_ref(), &scope);
+                        if has_conflicts(state.history.as_ref(), &scope) {
+                            ui.add_space(theme::SPACE_SM);
+                            conflicts(ui, state.history.as_ref(), &scope);
                         }
-                        super::patch_composition::show(
-                            ui,
-                            &mut state.patch_composition,
-                            selected_game,
-                        );
+                        ui.add_space(theme::SPACE_MD);
+                        ui.separator();
+                        ui.heading("Available for this game");
+                        ui.label("Nothing here is installed until you preview it and confirm. Your game file is only read.");
+                        if let Some(route) = available(ui, state, selected_game) {
+                            destination = Some(route);
+                        }
+                    }
+                    Tab::Add => {
+                        if let Some(route) = available(ui, state, selected_game) {
+                            destination = Some(route);
+                        }
                     }
                     Tab::Stack => stack(ui, state.history.as_ref(), &scope),
                     Tab::Conflicts => conflicts(ui, state.history.as_ref(), &scope),
@@ -1490,6 +1499,48 @@ fn receipt_is_for(receipt: &ModReceiptSummary, scope: &GameScope) -> bool {
         | GameScope::InsideArchive { .. }
         | GameScope::FileUnavailable { .. } => false,
     }
+}
+
+/// What can be added to the game: a patched copy of a disc, packages found
+/// for it, a local package, and patches combined. Each previews first.
+fn available(
+    ui: &mut egui::Ui,
+    state: &mut ModsPageState,
+    selected_game: Option<&crate::gui_v2::library::Game>,
+) -> Option<Route> {
+    let mut destination = None;
+    patch_disc(ui, selected_game);
+    super::mod_discovery::show(ui, &mut state.discovery, discovery_identity(selected_game));
+    add_package(ui, &mut state.local, selected_game);
+    // The cards above and below refuse a game that is not verified; the way
+    // to verify it is offered right here, not on another page to be found.
+    if let Some(game) = selected_game
+        && needs_identity_check(game)
+        && ui.button("Check this game now").clicked()
+    {
+        destination = Some(Route::ReviewIdentity(game.archive.id));
+    }
+    if let Some(emulator) = state.local.take_open_setup() {
+        super::setup_target::request(ui.ctx(), emulator);
+        destination = Some(Route::Section(Section::Emulators));
+    }
+    super::patch_composition::show(ui, &mut state.patch_composition, selected_game);
+    destination
+}
+
+/// A game the patch cards will refuse: no identity report, or no saved
+/// exact catalogue match.
+fn needs_identity_check(game: &crate::gui_v2::library::Game) -> bool {
+    game.archive.identity_report.is_none() || game.dat_exact.is_none()
+}
+
+/// Whether two recorded changes to this game write the same place.
+fn has_conflicts(history: Option<&ModHistory>, scope: &GameScope) -> bool {
+    history.is_some_and(|history| {
+        for_scope(history, scope)
+            .iter()
+            .any(|receipt| !receipt.conflicts.is_empty())
+    })
 }
 
 fn installed(ui: &mut egui::Ui, history: Option<&ModHistory>, scope: &GameScope) {

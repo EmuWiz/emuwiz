@@ -497,6 +497,9 @@ impl EmulatorDownloadPageState {
             });
         }
         for spec in Self::managed_specs() {
+            if crate::gui_v2::setup_target::hides(ui.ctx(), spec.id) {
+                continue;
+            }
             ui.push_id(("side-by-side",spec.id),|ui| {
                 ui.group(|ui| {
                     ui.horizontal_wrapped(|ui| {

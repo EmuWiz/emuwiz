@@ -185,10 +185,17 @@ fn archive_matching_corrupt_and_wrong_representation() {
     let t = f.run();
     assert_eq!((t.verified, t.no_match, t.not_checked), (1, 1, 2));
     assert_eq!(t.unchecked.len(), 2);
+    // A file that is not a zip at all has no list of contents: it is said
+    // to be incomplete, in those words, not as one vague sentence.
     assert!(
         t.unchecked
             .iter()
-            .any(|item| item.reason.contains("unreadable"))
+            .any(|item| item.reason == super::INCOMPLETE_DOWNLOAD),
+        "{:?}",
+        t.unchecked
+            .iter()
+            .map(|item| &item.reason)
+            .collect::<Vec<_>>()
     );
     assert_eq!(t.catalogue_sha256, digest(&f.dat).unwrap());
     let db = Database::open_read_only(&f.db).unwrap();

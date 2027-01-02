@@ -1788,15 +1788,17 @@ fn the_newest_change_stands_on_top_whatever_its_kind() {
         ("2023-11-14T22:30:00Z".to_owned(), RunAt::Older(0)),
         ("2023-11-14T20:00:00Z".to_owned(), RunAt::Folders(0)),
     ];
+    // A repair of playlists stands among them; one with no time does not.
+    let repairs = vec![(1_700_000_600, "pr-1".to_owned()), (0, "pr-0".to_owned())];
     let listed = |n: u32| Newest::Listed(format!("rename-{n}"));
     assert_eq!(
-        newest(&titles, runs, &entries),
+        newest(&titles, runs, repairs, &entries),
         [
             Newest::CleanUp(RunAt::Older(0)),
+            Newest::Playlists("pr-1".into()),
             Newest::Titles("titles".into()),
             listed(99),
             listed(98),
-            listed(97),
         ]
     );
 }

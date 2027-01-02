@@ -561,7 +561,9 @@ fn the_museum_tile_shows_verified_exhibits_and_opens_them_at_every_scale() {
             "{percent}%: {strings:?}"
         );
         // Leaving it for Cheats & Mods (the card's route) and coming Back
-        // brings the same game back; the sidebar shows the whole Museum.
+        // brings the same game back. The sidebar opens the selected game too
+        // (one selected game for every page); with none selected, the whole
+        // Museum is shown.
         app.go(Route::Section(crate::gui_v2::routes::Section::Mods));
         settled(&context, &mut app, size);
         assert_eq!(app.cheats_centre.known.museum_game(), None, "{percent}%");
@@ -578,10 +580,20 @@ fn the_museum_tile_shows_verified_exhibits_and_opens_them_at_every_scale() {
         settled(&context, &mut app, size);
         assert_eq!(
             app.cheats_centre.known.museum_game(),
-            None,
-            "{percent}%: any other way in shows the whole Museum"
+            Some(GAME),
+            "{percent}%: the selected game is not picked again"
         );
-        // Opened another way, the Museum is whole again.
+        app.go(Route::Section(crate::gui_v2::routes::Section::Mods));
+        settled(&context, &mut app, size);
+        app.clear_selected_game();
+        app.go(Route::Tool(crate::gui_v2::routes::ToolPage::RosettaMuseum));
+        settled(&context, &mut app, size);
+        assert_eq!(
+            app.cheats_centre.known.museum_game(),
+            None,
+            "{percent}%: with no selected game the whole Museum is shown"
+        );
+        // Leaving the Museum closes it.
         app.go(Route::Home);
         settled(&context, &mut app, size);
         assert_eq!(app.cheats_centre.known.museum_game(), None, "{percent}%");

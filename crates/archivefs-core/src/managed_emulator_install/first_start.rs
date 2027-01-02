@@ -118,6 +118,20 @@ pub fn open_fetched_once(data_root: &Path, emulator: &str) -> Result<WatchedProc
     open_with(data_root, emulator, first_start_settings(emulator))
 }
 
+/// Opens the player's own copy so that it makes its settings, without a game.
+/// Only its program is started; nothing is installed, chosen or changed.
+pub fn open_own_copy_once(program: &Path) -> Result<WatchedProcess, String> {
+    if !std::fs::symlink_metadata(program).is_ok_and(|found| found.is_file()) {
+        return Err("Its program is not there any more, so nothing was started.".into());
+    }
+    spawn_watched_process(&PreparedProcessCommand {
+        executable: program.to_path_buf(),
+        arguments: Vec::new(),
+        working_directory: None,
+    })
+    .map_err(|error| format!("It could not be started: {error}"))
+}
+
 fn open_with(
     data_root: &Path,
     emulator: &str,
@@ -154,6 +168,15 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_copy_that_is_gone_or_only_a_link_is_not_opened() {
+        let folder = tempfile::tempdir().unwrap();
+        let gone = folder.path().join("PCSX2.AppImage");
+        assert!(open_own_copy_once(&gone).is_err());
+        std::os::unix::fs::symlink("/bin/true", &gone).unwrap();
+        assert!(open_own_copy_once(&gone).is_err());
+    }
 
     fn ppsspp_roots(home: &Path) -> pm::PpssppProfileDiscoveryRoots {
         pm::PpssppProfileDiscoveryRoots {

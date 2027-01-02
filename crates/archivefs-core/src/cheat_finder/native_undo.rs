@@ -325,7 +325,7 @@ fn entry_line(line: &str) -> Option<(&str, u32, &str)> {
         .then_some((&line[..start], index, rest))
 }
 
-pub(super) fn history_options(data_dir: &Path) -> CheatHistoryOptions {
+pub(crate) fn history_options(data_dir: &Path) -> CheatHistoryOptions {
     CheatHistoryOptions {
         journal_root: data_dir.join(CHEAT_INSTALL_RUNS_DIRECTORY_NAME),
         backup_root: data_dir.join(CHEAT_INSTALL_BACKUPS_DIRECTORY_NAME),
@@ -439,7 +439,7 @@ pub fn records(data_dir: &Path) -> (Vec<CheatFileRecord>, Vec<String>) {
             {
                 (
                     UndoState::Refused,
-                    vec!["The file was removed since, so EmuWiz leaves it removed.".to_string()],
+                    vec!["The file no longer has this name: it was removed, or renamed with its game. EmuWiz leaves it as it is.".to_string()],
                 )
             }
             CheatRollbackAvailability::BlockedDestinationChanged => {
