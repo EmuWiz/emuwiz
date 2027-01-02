@@ -117,7 +117,11 @@ impl App {
             }
         };
         let mut open = None;
-        if own.is_empty() {
+        let looking = !self.library_ready_for_saves()
+            || (!library.games.is_empty() && !self.cheats_centre.saved_known);
+        if own.is_empty() && looking {
+            small(ui, "Looking at your saved cheats\u{2026}");
+        } else if own.is_empty() {
             ui.horizontal_wrapped(|ui| {
                 small(ui, "No cheats are saved for a game in your library yet.");
                 if kit::secondary_button(ui, "Open the Cheats Centre").clicked() {
@@ -220,5 +224,16 @@ mod tests {
         }
         assert!(!CONFIRMED_BY_YOU.to_lowercase().contains("verified"));
         assert!(EXPERIMENTAL.contains("not verified"));
+    }
+
+    /// Opened before the library is read, the Museum does not count: an answer
+    /// of "none" then would be wrong and would stand until the next count.
+    #[test]
+    fn saved_cheats_are_not_counted_before_the_library_is_read() {
+        let mut centre = crate::gui_v2::cheats_centre::CheatsCentre::default();
+        let nothing = std::sync::Arc::new(crate::gui_v2::library::Library::default());
+        centre.count_saved(&egui::Context::default(), &nothing);
+        assert!(!centre.saved_known);
+        assert!(!centre.is_counting());
     }
 }
