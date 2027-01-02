@@ -802,7 +802,16 @@ fn a_reconcile_sets_certain_systems_says_so_and_undo_is_remembered() {
 
     let reconciled = reconcile_catalogues(&automatic, &config, None);
     assert_eq!(reconciled.systems_set, 1);
-    assert!(state.take_reconciled(&reconciled));
+    let list = state.list_known().read_now(&config);
+    let told = state.identity_enrichment_generation;
+    let (answer, receiver) = std::sync::mpsc::channel();
+    state.pack_reconcile = Some(receiver);
+    answer.send((reconciled, Some(list))).unwrap();
+    assert!(state.poll_pack_reconcile());
+    assert!(state.identity_enrichment_generation > told);
+    // What it changed itself does not start it again.
+    assert!(!state.poll_pack_reconcile());
+    assert!(state.pack_reconcile.is_none());
     assert_eq!(
         saved_platforms(&config)[0].1.as_deref(),
         Some("Game Boy Color")
@@ -1001,7 +1010,9 @@ fn what_a_look_finds_after_the_switch_went_off_is_left_alone() {
     state.auto_card.turn(&automatic, false, &context);
     state.poll();
     let found = vec![found_pack(dir.path())];
-    sender.send((None, found, Default::default())).unwrap();
+    sender
+        .send((None, found, Default::default(), None))
+        .unwrap();
     look(&mut state);
     assert!(state.update_all.found_pack.is_none());
     assert!(!state.is_busy());

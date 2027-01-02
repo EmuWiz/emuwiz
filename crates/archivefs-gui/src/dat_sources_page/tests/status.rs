@@ -1348,3 +1348,59 @@ fn a_changed_list_is_read_away_from_the_page_and_taken_only_when_it_fits() {
     assert!(page.saved.get("second").is_some());
     assert!(!page.take_up_background_check(), "taken up once");
 }
+
+/// The checks of an import are saved on another thread. Meanwhile the page is
+/// busy, an edit made then stays, and a Save pressed then follows that one.
+#[test]
+fn checks_are_saved_away_from_the_page_and_a_save_pressed_meanwhile_follows() {
+    let fixture = Fixture::new();
+    let entry = |id: &str| {
+        let file = fixture.write(&format!("{id}.dat"), super::TOSEC_AMIGA_FLOPPY);
+        DatSourceEntry::new(id.into(), id.into(), file, DatSourceKind::File)
+    };
+    let mut page = fixture.page();
+    page.draft.add(entry("imported")).unwrap();
+    let told = page.identity_enrichment_generation;
+    page.start_list_saving();
+    assert!(page.is_busy());
+    page.draft.add(entry("mine")).unwrap();
+    page.save();
+    assert!(!page.is_busy() && !page.is_dirty());
+    assert!(page.identity_enrichment_generation > told);
+    let on_disk = fixture.page().saved.clone();
+    assert!(on_disk.get("imported").is_some() && on_disk.get("mine").is_some());
+
+    // The file was changed elsewhere: nothing of that is overwritten.
+    let mut other = fixture.page();
+    let mut registry = other.saved.clone();
+    registry.add(entry("other")).unwrap();
+    assert!(other.save_registry(registry, &[]));
+    page.draft.add(entry("late")).unwrap();
+    page.start_list_saving();
+    page.end_list_saving();
+    assert!(matches!(page.save_state, DatSaveState::Failed(_)));
+    assert!(page.is_dirty(), "the edit is still there");
+    let on_disk = fixture.page().saved.clone();
+    assert!(on_disk.get("other").is_some() && on_disk.get("late").is_none());
+}
+
+/// A worker that changed the list hands over what it read. When the page saved
+/// meanwhile, that is older than the page's list and is not taken.
+#[test]
+fn a_list_read_by_a_worker_never_replaces_a_newer_one() {
+    let fixture = Fixture::new();
+    let entry = |id: &str| {
+        let file = fixture.write(&format!("{id}.dat"), super::TOSEC_AMIGA_FLOPPY);
+        DatSourceEntry::new(id.into(), id.into(), file, DatSourceKind::File)
+    };
+    let mut page = fixture.page();
+    let read = page.list_known().read_now(&fixture.config_path);
+    page.draft.add(entry("newer")).unwrap();
+    page.save();
+    page.take_list_of_worker(Some(read));
+    assert!(page.saved.get("newer").is_some());
+
+    let read = page.list_known().read_now(&fixture.config_path);
+    page.take_list_of_worker(Some(read));
+    assert!(page.saved.get("newer").is_some() && page.draft.get("newer").is_some());
+}

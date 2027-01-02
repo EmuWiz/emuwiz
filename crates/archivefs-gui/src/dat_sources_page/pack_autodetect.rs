@@ -10,6 +10,7 @@
 //! download is acted on once. A ZIP of Redump DATs is never detected here;
 //! the libretro mirror's Redump lists come from the automatic catalogue run
 //! ([`archivefs_core::dat::auto_catalogues`]); redump.org is never fetched.
+use super::list_reading::{Known, ReadByWorker};
 use super::*;
 use archivefs_core::dat::auto_catalogues::{self, AutoState};
 use archivefs_core::dat::pack_detect::{DetectedPack, DetectedPackKind, detect_packs};
@@ -67,7 +68,24 @@ pub(super) type FoundAtStart = (
     Option<attempts::ImportAttempt>,
     Vec<DetectedPack>,
     Reconciled,
+    Option<ReadByWorker>,
 );
+
+/// What a reconcile changed, and the list after it when it changed something.
+pub(super) type ReconciledAndRead = (Reconciled, Option<ReadByWorker>);
+
+/// [`reconcile_catalogues`] on a worker, and the list read again when that
+/// changed it: the window takes over what was read.
+pub(super) fn reconcile_and_read(
+    state_path: &Path,
+    registry_path: &Path,
+    database_path: Option<&Path>,
+    known: Known,
+) -> ReconciledAndRead {
+    let reconciled = reconcile_catalogues(state_path, registry_path, database_path);
+    let list = (reconciled.notice().is_some()).then(|| known.read_now(registry_path));
+    (reconciled, list)
+}
 
 impl DatSourcesPageState {
     /// The switch for automatic catalogues was turned: on, everything waits
@@ -123,6 +141,7 @@ impl DatSourcesPageState {
         let packs_path = self.tosec_packs_path.clone();
         let database_path = self.database_path.clone();
         let registry_path = self.config_path.clone();
+        let known = self.list_known();
         let (sender, receiver) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("catalogue-pack-detect".to_string())
@@ -141,15 +160,20 @@ impl DatSourcesPageState {
                 } else {
                     None
                 };
-                let (packs, reconciled) = match folder.filter(|_| enabled) {
+                let (packs, (reconciled, list)) = match folder.filter(|_| enabled) {
                     Some(folder) => (
                         detect_packs(&folder),
-                        reconcile_catalogues(&state_path, &registry_path, database_path.as_deref()),
+                        reconcile_and_read(
+                            &state_path,
+                            &registry_path,
+                            database_path.as_deref(),
+                            known,
+                        ),
                     ),
                     None => Default::default(),
                 };
                 note_not_imported(&state_path, &packs_path, &packs);
-                let _ = sender.send((again, packs, reconciled));
+                let _ = sender.send((again, packs, reconciled, list));
                 if let Some(context) = context {
                     context.request_repaint();
                 }
@@ -171,9 +195,9 @@ impl DatSourcesPageState {
                     self.pack_reconcile = None;
                     false
                 }
-                Ok(reconciled) => {
+                Ok((reconciled, list)) => {
                     self.pack_reconcile = None;
-                    let took = self.take_reconciled(&reconciled);
+                    let took = self.take_reconciled(&reconciled, list);
                     if took {
                         self.pack_reconcile_seen = self.identity_enrichment_generation;
                     }
@@ -197,14 +221,16 @@ impl DatSourcesPageState {
         };
         let database_path = self.database_path.clone();
         let registry_path = self.config_path.clone();
+        let known = self.list_known();
         let (sender, receiver) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("catalogue-pack-reconcile".to_string())
             .spawn(move || {
-                let _ = sender.send(reconcile_catalogues(
+                let _ = sender.send(reconcile_and_read(
                     &state_path,
                     &registry_path,
                     database_path.as_deref(),
+                    known,
                 ));
             });
         if spawned.is_ok() {
@@ -216,7 +242,11 @@ impl DatSourcesPageState {
     /// Shows what a reconcile changed in the saved list, and lets
     /// identification look at the games again. Unsaved edits are never
     /// dropped for it: they keep the page as it is.
-    pub(super) fn take_reconciled(&mut self, reconciled: &Reconciled) -> bool {
+    pub(super) fn take_reconciled(
+        &mut self,
+        reconciled: &Reconciled,
+        list: Option<ReadByWorker>,
+    ) -> bool {
         let Some(notice) = reconciled.notice() else {
             return false;
         };
@@ -224,7 +254,7 @@ impl DatSourcesPageState {
             return false;
         }
         let signalled = self.identity_enrichment_generation;
-        self.reload_setup();
+        self.take_list_of_worker(list);
         self.signal_identification_since(signalled);
         self.update_all.pack_notice = Some(notice);
         true
@@ -243,10 +273,8 @@ impl DatSourcesPageState {
                 saved.health = entry.health.clone();
             }
         }
-        if checked.to_config() == self.draft.to_config() {
-            let signalled = self.identity_enrichment_generation;
-            self.save();
-            self.signal_identification_since(signalled);
+        if checked == self.draft || checked.to_config() == self.draft.to_config() {
+            self.save_in_background();
         }
     }
 
@@ -277,7 +305,7 @@ impl DatSourcesPageState {
         let Some(receiver) = self.pack_detect.as_ref() else {
             return false;
         };
-        let (again, found, reconciled) = match receiver.try_recv() {
+        let (again, found, reconciled, list) = match receiver.try_recv() {
             Ok(found) => found,
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -288,7 +316,7 @@ impl DatSourcesPageState {
         self.pack_detect = None;
         // The look at Downloads may have noted one that is not imported yet.
         self.update_all.attempts = attempts::load(&self.tosec_packs_path);
-        let took = self.take_reconciled(&reconciled) | self.import_again(again);
+        let took = self.take_reconciled(&reconciled, list) | self.import_again(again);
         self.auto_card
             .looked(reconciled != Reconciled::default() || !found.is_empty());
         if self.is_busy() {

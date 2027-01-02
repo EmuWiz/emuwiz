@@ -964,6 +964,7 @@ struct CatalogueCheck {
     finished: std::sync::mpsc::Receiver<(
         archivefs_core::dat::sources::auto_validate::AutoValidation,
         pack_autodetect::Reconciled,
+        list_reading::ReadByWorker,
     )>,
     /// How many were read, of how many.
     numbers: Arc<(AtomicUsize, AtomicUsize)>,
@@ -3995,6 +3996,8 @@ pub(crate) struct DatSourcesPageState {
     seen_check_generation: u64,
     /// The saved list being read again after a background check.
     list_reading: Option<list_reading::ListReading>,
+    /// The list being saved on a worker; the page is busy until then.
+    list_saving: Option<list_reading::ListSaving>,
     /// Changes workers made to the saved list, not taken up yet.
     list_changes: Vec<archivefs_core::dat::sources::ListChange>,
     /// The worker that makes them is not done.
@@ -4080,7 +4083,7 @@ pub(crate) struct DatSourcesPageState {
     automatic_turned_on: bool,
     /// The library change the left-off catalogues were last reconciled for.
     pack_reconcile_seen: u64,
-    pack_reconcile: Option<Receiver<pack_autodetect::Reconciled>>,
+    pack_reconcile: Option<Receiver<pack_autodetect::ReconciledAndRead>>,
     /// The running check is of a pack just imported into a saved list: its
     /// results are saved when it ends.
     pack_checks_autosave: bool,
@@ -4455,6 +4458,7 @@ impl DatSourcesPageState {
             put_back: Vec::new(),
             seen_check_generation: 0,
             list_reading: None,
+            list_saving: None,
             list_changes: Vec::new(),
             more_list_changes: false,
             list_changed: false,
@@ -4593,6 +4597,7 @@ impl DatSourcesPageState {
         let database_path = self.database_path.clone();
         let automatic = self.automatic_catalogues_path();
         let limits = self.limits;
+        let known = self.list_known();
         let (sender, finished) = std::sync::mpsc::channel();
         let numbers: Arc<(AtomicUsize, AtomicUsize)> = Default::default();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -4626,7 +4631,7 @@ impl DatSourcesPageState {
                 }
                 _ => Default::default(),
             };
-            let _ = sender.send((checked, reconciled));
+            let _ = sender.send((checked, reconciled, known.read_now(&path)));
         });
     }
 
@@ -4649,15 +4654,23 @@ impl DatSourcesPageState {
         // A cancel after the last request is meant for that one too.
         let again = check.again.is_some_and(|earlier| earlier || !stopped);
         self.catalogue_check = None;
-        let (checked, reconciled) = answer.unwrap_or_default();
+        let (checked, reconciled, list) = match answer {
+            Ok((checked, reconciled, list)) => (checked, reconciled, Some(list)),
+            Err(_) => Default::default(),
+        };
         if checked.not_saved && !stopped && attempt < 3 {
             // The list was changed meanwhile: once more, with the new one.
             self.try_catalogue_check(attempt + 1);
             return true;
         }
-        if !self.is_dirty() && !self.take_reconciled(&reconciled) {
+        let set = reconciled.notice().is_some();
+        if self.is_dirty() {
+            // Edits that are not saved are never replaced.
+        } else if set {
+            self.take_reconciled(&reconciled, list);
+        } else {
             let signalled = self.identity_enrichment_generation;
-            self.reload_setup();
+            self.take_list_of_worker(list);
             if checked.checked_any() && !checked.not_saved {
                 self.signal_identification_since(signalled);
             }
@@ -4725,6 +4738,7 @@ impl DatSourcesPageState {
             || self.update_health.job.is_some()
             || self.update_all.job.is_some()
             || self.status_counts.putting_back()
+            || self.list_saving.is_some()
     }
 
     pub(crate) fn background_activity(&self) -> Option<DatBackgroundActivity> {
@@ -5210,7 +5224,7 @@ impl DatSourcesPageState {
     }
 
     fn poll_work(&mut self) -> bool {
-        let mut changed = self.poll_apply();
+        let mut changed = self.poll_apply() | self.poll_list_saving();
         changed |= self.recovery_cleanup.take_finished();
         if let Some(turned) = self.auto_card.take_turned() {
             self.automatic_catalogues_turned(turned);
@@ -5556,7 +5570,8 @@ impl DatSourcesPageState {
             self.finish_import_autosave();
             self.finish_pack_checks();
         }
-        if results_ready {
+        // The list being saved has these results already.
+        if results_ready && self.list_saving.is_none() {
             self.record_validation_results();
         }
         changed
@@ -7624,6 +7639,7 @@ impl DatSourcesPageState {
         &mut self,
         outcome: archivefs_core::dat::tosec_release_pack::TosecRegistrationOutcome,
         pack_id: &str,
+        list: list_reading::ReadByWorker,
     ) {
         self.tosec_last_apply = Some(TosecApplyView {
             pack_id: pack_id.to_string(),
@@ -7634,19 +7650,10 @@ impl DatSourcesPageState {
             conflicts: outcome.conflicts.len(),
             failed: outcome.failed.len(),
         });
-        match load_dat_sources_config_with_revision(&self.config_path) {
-            Ok((config, revision)) => {
-                let (registry, problems) = DatSourceRegistry::from_config(&config);
-                self.saved = registry.clone();
-                self.saved_revision = Some(revision);
-                self.draft = registry;
-                self.load_problems = problems;
-            }
-            Err(error) => {
-                self.tosec_action_error = Some(format!(
-                    "TOSEC snapshot activated, but the local catalogue list could not be reloaded: {error}"
-                ))
-            }
+        if let Err(error) = self.take_list_as_it_is(list) {
+            self.tosec_action_error = Some(format!(
+                "TOSEC snapshot activated, but the local catalogue list could not be reloaded: {error}"
+            ));
         }
         if !outcome.failed.is_empty() {
             self.tosec_action_error = Some(format!(
@@ -8154,6 +8161,7 @@ impl DatSourcesPageState {
     }
 
     fn save(&mut self) {
+        self.end_list_saving();
         if self.load_error.is_some() {
             self.save_state = DatSaveState::Failed(
                 "Not saving: the existing catalogue list could not be read, and overwriting it \
@@ -8169,6 +8177,17 @@ impl DatSourcesPageState {
     /// changes for another look, and says whether it was saved. `same_file`
     /// names lists returning with exactly the file their results came from.
     fn save_registry(&mut self, next: DatSourceRegistry, same_file: &[String]) -> bool {
+        let result = self.save_checked(&next);
+        self.registry_saved(next, same_file, result)
+    }
+
+    /// What follows a save of `next`, which ended with `result`.
+    fn registry_saved(
+        &mut self,
+        next: DatSourceRegistry,
+        same_file: &[String],
+        result: Result<(), String>,
+    ) -> bool {
         let stale_sources = next
             .entries()
             .iter()
@@ -8212,7 +8231,7 @@ impl DatSourcesPageState {
             .filter(|id| !by_person(id))
             .collect();
         let signalled = self.identity_enrichment_generation;
-        match self.save_checked(&next) {
+        match result {
             Ok(()) => {
                 let before = self.saved.clone();
                 self.take_saved(next);

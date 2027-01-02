@@ -15,6 +15,8 @@ use archivefs_core::dat::sources::{
 
 use super::{DatSaveState, DatSourcesPageState};
 
+const NOT_FINISHED: &str = "the save did not finish";
+
 /// The list as it was read: once for the page's saved list, once for its draft.
 pub(super) struct ListRead {
     saved: DatSourceRegistry,
@@ -37,16 +39,60 @@ impl ListRead {
     }
 }
 
+/// What the page knew of the list when a worker began.
+#[derive(Clone)]
+pub(super) struct Known {
+    held: Option<DatSourcesRevision>,
+    /// The changes that waited then: they were saved, so a reading after that
+    /// has them.
+    waiting: Vec<DatSourcesRevision>,
+}
+
+impl Known {
+    /// For a worker that changed the list itself: the list as it is now.
+    pub(super) fn read_now(self, config_path: &Path) -> ReadByWorker {
+        ReadByWorker {
+            read: ListRead::of(config_path),
+            known: self,
+        }
+    }
+}
+
+/// The list as a worker left it, read by that worker.
+pub(super) struct ReadByWorker {
+    known: Known,
+    read: Result<Box<ListRead>, String>,
+}
+
 /// A reading at work, and what the page knew when it began.
 pub(super) struct ListReading {
     answer: Receiver<Result<Box<ListRead>, String>>,
     generation: u64,
-    held: Option<DatSourcesRevision>,
-    /// The changes that waited then: they were saved, so the reading has them.
-    waiting: Vec<DatSourcesRevision>,
+    known: Known,
 }
 
 impl DatSourcesPageState {
+    pub(super) fn list_known(&self) -> Known {
+        Known {
+            held: self.saved_revision.clone(),
+            waiting: self.waiting_changes(),
+        }
+    }
+
+    /// Takes over the list a worker read after its own work. Read again here
+    /// when there is none, or when the page saved or read the list meanwhile.
+    pub(super) fn take_list_of_worker(&mut self, by_worker: Option<ReadByWorker>) {
+        if self.is_busy() {
+            return;
+        }
+        match by_worker {
+            Some(done) if done.known.held == self.saved_revision => {
+                self.take_list(done.read, &done.known.waiting);
+            }
+            _ => self.reload_setup(),
+        }
+    }
+
     /// Begins to read the list for the background check `generation`.
     pub(super) fn start_list_reading(&mut self, generation: u64) {
         let config_path = self.config_path.clone();
@@ -61,8 +107,7 @@ impl DatSourcesPageState {
                 self.list_reading = Some(ListReading {
                     answer,
                     generation,
-                    held: self.saved_revision.clone(),
-                    waiting: self.waiting_changes(),
+                    known: self.list_known(),
                 });
             }
             Err(error) => {
@@ -90,7 +135,7 @@ impl DatSourcesPageState {
         let Some(reading) = self.list_reading.take() else {
             return false;
         };
-        if self.is_dirty() || self.is_busy() || self.saved_revision != reading.held {
+        if self.is_dirty() || self.is_busy() || self.saved_revision != reading.known.held {
             return false;
         }
         self.seen_check_generation = reading.generation;
@@ -101,7 +146,7 @@ impl DatSourcesPageState {
             Ok(read) => !same_headers(&self.saved, &read.saved),
             Err(_) => false,
         };
-        self.take_list(read, &reading.waiting);
+        self.take_list(read, &reading.known.waiting);
         if told {
             self.signal_identification_since(signalled);
         }
@@ -130,6 +175,88 @@ impl DatSourcesPageState {
         }
     }
 
+    /// The list as an activation or its Undo left it, whatever the page holds;
+    /// what follows from it is told by the caller.
+    pub(super) fn take_list_as_it_is(&mut self, by_worker: ReadByWorker) -> Result<(), String> {
+        let read = if by_worker.known.held == self.saved_revision {
+            by_worker.read
+        } else {
+            ListRead::of(&self.config_path)
+        }?;
+        self.saved = read.saved;
+        self.saved_revision = Some(read.revision);
+        self.draft = read.draft;
+        self.load_problems = read.problems;
+        Ok(())
+    }
+
+    /// Saves the draft on a worker, and then lets identification look again.
+    /// The list is refused as by any save when its file changed meanwhile.
+    pub(super) fn save_in_background(&mut self) {
+        self.start_list_saving();
+        // A test sees the list as it is once the worker is through.
+        if cfg!(test) {
+            self.end_list_saving();
+        }
+    }
+
+    pub(super) fn start_list_saving(&mut self) {
+        let Some(revision) = (self.saved_revision.clone()).filter(|_| self.load_error.is_none())
+        else {
+            let signalled = self.identity_enrichment_generation;
+            self.save();
+            return self.signal_identification_since(signalled);
+        };
+        let (next, config_path) = (self.draft.clone(), self.config_path.clone());
+        let (sender, answer) = std::sync::mpsc::channel();
+        let list = next.clone();
+        let spawned = std::thread::Builder::new()
+            .name("catalogue-list-save".into())
+            .spawn(move || {
+                let saved = save_dat_sources_config_if_unchanged(
+                    &config_path,
+                    &revision,
+                    &list.to_config(),
+                );
+                let _ = sender.send(saved.map_err(|error| error.to_string()));
+            });
+        match spawned {
+            Ok(_) => self.list_saving = Some(ListSaving { answer, next }),
+            Err(error) => self.save_state = DatSaveState::Failed(error.to_string()),
+        }
+    }
+
+    pub(super) fn poll_list_saving(&mut self) -> bool {
+        let Some(saving) = self.list_saving.as_ref() else {
+            return false;
+        };
+        let answer = match saving.answer.try_recv() {
+            Err(TryRecvError::Empty) => return false,
+            Ok(answer) => answer,
+            Err(TryRecvError::Disconnected) => Err(NOT_FINISHED.to_string()),
+        };
+        self.list_saved(answer);
+        true
+    }
+
+    /// The person saves now: first the save that is at work ends.
+    pub(super) fn end_list_saving(&mut self) {
+        if let Some(saving) = self.list_saving.as_ref() {
+            let answer = saving.answer.recv();
+            self.list_saved(answer.unwrap_or_else(|_| Err(NOT_FINISHED.to_string())));
+        }
+    }
+
+    fn list_saved(&mut self, answer: Result<DatSourcesRevision, String>) {
+        let Some(saving) = self.list_saving.take() else {
+            return;
+        };
+        let signalled = self.identity_enrichment_generation;
+        let result = answer.map(|revision| self.saved_revision = Some(revision));
+        self.registry_saved(saving.next, &[], result);
+        self.signal_identification_since(signalled);
+    }
+
     /// Waits until the answer is there; [`Self::poll_list_reading`] takes it.
     #[cfg(test)]
     pub(super) fn wait_list_reading(&mut self) {
@@ -141,6 +268,12 @@ impl DatSourcesPageState {
             reading.answer = answer;
         }
     }
+}
+
+/// A save at work, and the list it saves.
+pub(super) struct ListSaving {
+    answer: Receiver<Result<DatSourcesRevision, String>>,
+    next: DatSourceRegistry,
 }
 
 /// Whether every catalogue says the same about itself in both lists.

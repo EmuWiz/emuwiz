@@ -5,6 +5,7 @@
 //! thread; the window only starts the job and later applies its result, so a
 //! multi-gigabyte pack never freezes the page. Nothing here reads or changes a
 //! game file; the staged snapshot still needs an explicit activation.
+use super::list_reading::ReadByWorker;
 use super::*;
 use archivefs_core::dat::tosec_release_pack as tosec;
 use archivefs_core::dat::tosec_release_pack::attempts::{self, AttemptState};
@@ -57,9 +58,12 @@ pub(super) enum TosecJobResult {
     /// The person cancelled an import; nothing of it was kept.
     Cancelled,
     Refreshed(super::update_all::RefreshedPacks),
-    Activated(Box<Result<Activated, String>>),
+    Activated(Box<Result<Activated, String>>, ReadByWorker),
     /// An earlier release is in use again, and what that did to the list.
-    RolledBack(Box<Result<tosec::TosecRegistrationOutcome, String>>),
+    RolledBack(
+        Box<Result<tosec::TosecRegistrationOutcome, String>>,
+        ReadByWorker,
+    ),
     /// What the person chose to add is this.
     Recognised {
         path: PathBuf,
@@ -547,6 +551,7 @@ impl DatSourcesPageState {
                 return;
             }
         };
+        let known = self.list_known();
         let config_path = self.config_path.clone();
         let pack_id = pack_id.to_string();
         self.start_tosec_worker(
@@ -595,7 +600,7 @@ impl DatSourcesPageState {
                         noted,
                     })
                 })();
-                TosecJobResult::Activated(Box::new(result))
+                TosecJobResult::Activated(Box::new(result), known.read_now(&config_path))
             },
         );
         if let Some(job) = self.tosec_job.as_mut() {
@@ -620,6 +625,7 @@ impl DatSourcesPageState {
             }
         };
         let config_path = self.config_path.clone();
+        let known = self.list_known();
         let hash = hash.to_string();
         self.start_tosec_worker(
             "Going back to an earlier release. The window stays usable.",
@@ -630,15 +636,19 @@ impl DatSourcesPageState {
                         store.register_active_snapshot_to_registry(&config_path, unix_now())
                     })
                     .map_err(|error| error.to_string());
-                TosecJobResult::RolledBack(Box::new(result))
+                TosecJobResult::RolledBack(Box::new(result), known.read_now(&config_path))
             },
         );
     }
 
-    fn finish_tosec_rollback(&mut self, result: Result<tosec::TosecRegistrationOutcome, String>) {
+    fn finish_tosec_rollback(
+        &mut self,
+        result: Result<tosec::TosecRegistrationOutcome, String>,
+        list: ReadByWorker,
+    ) {
         match result {
             Ok(outcome) => {
-                self.reload_registry_after_tosec_activation(outcome, "rollback");
+                self.reload_registry_after_tosec_activation(outcome, "rollback", list);
                 self.identity_enrichment_generation += 1;
                 self.tosec_managed_staged = None;
                 self.tosec_managed_preview = None;
@@ -649,7 +659,7 @@ impl DatSourcesPageState {
                 // It may have ended after the list was changed.
                 let signalled = self.identity_enrichment_generation;
                 let before = self.saved_revision.clone();
-                self.reload_setup();
+                self.take_list_of_worker(Some(list));
                 if self.saved_revision != before {
                     self.signal_identification_since(signalled);
                 }
@@ -660,7 +670,7 @@ impl DatSourcesPageState {
         self.refresh_tosec_managed_view();
     }
 
-    fn finish_tosec_activation(&mut self, result: Result<Activated, String>) {
+    fn finish_tosec_activation(&mut self, result: Result<Activated, String>, list: ReadByWorker) {
         match result {
             Ok(done) => {
                 let refused = done.outcome.failed.iter();
@@ -673,7 +683,7 @@ impl DatSourcesPageState {
                 // By the pack and file, not the id: a catalogue that took over
                 // an older one's place carries that one's id now.
                 let added: Vec<_> = registered.map(|dat| dat.entry.ownership.clone()).collect();
-                self.reload_registry_after_tosec_activation(done.outcome, &done.pack_id);
+                self.reload_registry_after_tosec_activation(done.outcome, &done.pack_id, list);
                 // The catalogue set changed: the library reloads and the
                 // automatic identification looks again at games no catalogue
                 // listed before (its not-listed notes are keyed to the set).
@@ -750,7 +760,7 @@ impl DatSourcesPageState {
                 // It may have ended after the list was changed.
                 let signalled = self.identity_enrichment_generation;
                 let before = self.saved_revision.clone();
-                self.reload_setup();
+                self.take_list_of_worker(Some(list));
                 if self.saved_revision != before {
                     self.signal_identification_since(signalled);
                 }
@@ -869,8 +879,12 @@ impl DatSourcesPageState {
 
     pub(super) fn apply_tosec_job_result(&mut self, result: TosecJobResult) {
         match result {
-            TosecJobResult::Activated(result) => self.finish_tosec_activation(*result),
-            TosecJobResult::RolledBack(result) => self.finish_tosec_rollback(*result),
+            TosecJobResult::Activated(result, list) => {
+                self.finish_tosec_activation(*result, list);
+            }
+            TosecJobResult::RolledBack(result, list) => {
+                self.finish_tosec_rollback(*result, list);
+            }
             TosecJobResult::Recognised { path, what } => self.add_recognised(path, what),
             TosecJobResult::ListsRead { path, read } => self.lists_read(path, *read),
             TosecJobResult::NoIntroStaged(result) => {
