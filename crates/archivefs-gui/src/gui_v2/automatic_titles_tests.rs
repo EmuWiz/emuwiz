@@ -397,8 +397,8 @@ fn one_plain_sentence_says_what_changed_and_where_undo_is() {
         put_back: 0,
     };
     assert_eq!(
-        said(&done(&[("Amiga", 2400), ("Arcade", 28897)])).unwrap(),
-        "28,897 Arcade and 2,400 Amiga games now show their real titles. File names were not \
+        said(&done(&[("Amiga", 2400), ("Arcade", 12345)])).unwrap(),
+        "12,345 Arcade and 2,400 Amiga games now show their real titles. File names were not \
          changed. Undo is in History."
     );
     let many = [("A", 50), ("B", 7), ("C", 900), ("D", 30), ("E", 1000)];
