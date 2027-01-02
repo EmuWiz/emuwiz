@@ -39,6 +39,10 @@ static READING: Mutex<BTreeMap<PathBuf, (PathBuf, usize)>> = Mutex::new(BTreeMap
 static ASKED: Mutex<Option<(PathBuf, Instant)>> = Mutex::new(None);
 /// How long a check of many games lets a page that asked go first.
 const PAGE_FIRST: Duration = Duration::from_millis(1500);
+
+/// How long a short read waits for its turn. A long read gives way between two
+/// blocks, so only a mount that has stopped answering takes this long.
+const SHORT_READ_WAITS: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 15 });
 /// For each file a page asked for: the archive it is read from one at a time,
 /// if that is so, and when this was looked up.
 static LOOKED_UP: Mutex<Option<HashMap<PathBuf, (Option<PathBuf>, Instant)>>> = Mutex::new(None);
@@ -257,6 +261,41 @@ fn take(archive: &Path, file: &Path) -> Option<Turn> {
         }
     }
     Some(Turn(Some((archive.to_path_buf(), file.to_path_buf()))))
+}
+
+/// Another file of the archive was being read all the while.
+#[derive(Debug)]
+pub(crate) struct NotNow;
+
+pub(crate) const NOT_NOW: &str = "Another game in the same mounted archive was being read, so this one could not be read reliably. Nothing about it was decided; try again in a moment.";
+
+/// The turn for a short read of `path` (who is this game: Play's own checks,
+/// Game Details, a scan), on a thread that may wait. It goes before a long
+/// read, which lets it in between two blocks. Nothing of the file may be
+/// concluded from [`NotNow`].
+pub(crate) fn turn_for_a_short_read(path: &Path) -> Result<Option<Turn>, NotNow> {
+    short_read_within(path, SHORT_READ_WAITS)
+}
+
+fn short_read_within(path: &Path, limit: Duration) -> Result<Option<Turn>, NotNow> {
+    let Some(member) = member_at(path, None).filter(|member| member.one_at_a_time) else {
+        return Ok(None);
+    };
+    let until = Instant::now() + limit;
+    loop {
+        {
+            let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(turn) = take(&member.archive, &member.file) {
+                asked.take_if(|(waited_for, _)| *waited_for == member.archive);
+                return Ok(Some(turn));
+            }
+            *asked = Some((member.archive.clone(), Instant::now()));
+        }
+        if Instant::now() >= until {
+            return Err(NotNow);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// A page's answer to "may `path` be read now?".
@@ -509,6 +548,31 @@ mod tests {
             drop(again);
             assert_eq!(got.recv_timeout(Duration::from_secs(20)), Ok(true));
         });
+    }
+
+    /// Play's own check waits a while for its turn, and says so when it does
+    /// not come; the turn its caller holds for the same game is no obstacle.
+    #[test]
+    fn a_short_read_waits_for_its_turn_and_says_when_it_did_not_come() {
+        let dir = tempfile::tempdir().unwrap();
+        let (point, zip) = (dir.path().join("view"), dir.path().join("games.zip"));
+        stored_zip(&zip, &[("A.bin", &[7; 9000]), ("B.bin", b"b")]);
+        pretend(&point, &zip);
+        let (a, b) = (point.join("A.bin"), point.join("B.bin"));
+        let short = |path: &Path| short_read_within(path, Duration::from_millis(100));
+        assert!(matches!(short(&zip), Ok(None)), "not in a mount");
+        let held = member_at(&a, None).unwrap().wait_for_turn(None).unwrap();
+        assert!(matches!(short(&a), Ok(Some(_))), "the same game");
+        assert!(short(&b).is_err());
+        let report = {
+            std::fs::create_dir(&point).unwrap();
+            std::fs::write(&b, b"b").unwrap();
+            crate::game_identity::inspect_catalogued_game_identity(&b, Some("PlayStation"))
+        };
+        assert!(!report.complete);
+        assert_eq!(report.warnings, [NOT_NOW]);
+        drop(held);
+        assert!(matches!(short(&b), Ok(Some(_))));
     }
 
     /// A long read stops between two blocks for a page, then goes on.

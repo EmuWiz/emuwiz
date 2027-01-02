@@ -17,6 +17,21 @@ mod watch;
 
 pub use watch::{Held, Permit, Refused, StorageWatch};
 
+/// Held while a file is read on a thread that may wait, from before the first
+/// byte to the last (see [`turn_to_read`]).
+#[must_use]
+#[derive(Debug)]
+pub struct ReadingTurn(#[allow(dead_code)] Option<crate::identity_source::mounted_reads::Turn>);
+
+/// The turn to read `path` when it is shown by an archive of which one file is
+/// read at a time; nothing to wait for anywhere else. The error is for the
+/// person: nothing about the file was decided.
+pub fn turn_to_read(path: &Path) -> Result<ReadingTurn, &'static str> {
+    crate::identity_source::mounted_reads::turn_for_a_short_read(path)
+        .map(ReadingTurn)
+        .map_err(|_| crate::identity_source::mounted_reads::NOT_NOW)
+}
+
 use crate::save_library::storage::{Mounts, Place, Storage};
 use std::collections::HashMap;
 use std::ffi::OsString;

@@ -653,7 +653,15 @@ fn fresh_identity_status(
         CanonicalIdentityStatus::Unknown | CanonicalIdentityStatus::Conflicting => {
             return Err(preflight_error(
                 DuckStationLaunchPreflightErrorKind::IdentityUnresolved,
-                format!("fresh identity re-inspection produced {identity_status:?}"),
+                if report
+                    .warnings
+                    .iter()
+                    .any(|warning| warning == crate::identity_source::mounted_reads::NOT_NOW)
+                {
+                    crate::identity_source::mounted_reads::NOT_NOW.into()
+                } else {
+                    format!("fresh identity re-inspection produced {identity_status:?}")
+                },
             ));
         }
     }

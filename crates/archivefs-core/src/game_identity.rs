@@ -1183,6 +1183,18 @@ fn inspect_game_identity_with_platform_trust_and_budget(
     ));
     add_filename_candidate(&mut report);
 
+    // A game in a mounted archive is read in its turn. When that does not come
+    // the report stays incomplete: nothing about the game was decided.
+    let _turn = match crate::identity_source::mounted_reads::turn_for_a_short_read(path) {
+        Ok(turn) => turn,
+        Err(_) => {
+            report
+                .warnings
+                .push(crate::identity_source::mounted_reads::NOT_NOW.into());
+            return report;
+        }
+    };
+
     // Commodore tape formats are handled by their bounded structural
     // observer. The shared `.tap` extension is not enough to enter this
     // path: a valid C64-TAPE-RAW header is required, while T64's directory
