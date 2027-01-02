@@ -8456,6 +8456,11 @@ impl DatSourcesPageState {
             if !stale_sources.is_empty() {
                 self.signal_identification_since(signalled);
             }
+            let off = (stale_sources.iter())
+                .filter(|id| !self.saved.get(id).is_some_and(|list| list.enabled))
+                .cloned()
+                .collect();
+            self.suggested.takes_back(off);
             self.mark_results_stale(&stale_sources);
         }
     }
