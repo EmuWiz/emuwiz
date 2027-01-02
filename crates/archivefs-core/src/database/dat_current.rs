@@ -907,6 +907,54 @@ impl Database {
             .map_err(|error| db_error("failed to end older results", error))
     }
 
+    /// A check was cut off after it had saved a game's new match, before the
+    /// result under an id of its own was ended: ends that now. The game has a
+    /// later match by a list as it is (`now`: digest by id), so it stays
+    /// verified. A title the person chose stays theirs.
+    pub(crate) fn end_kept_results_matched_since(
+        &mut self,
+        now: &HashMap<&str, &str>,
+    ) -> Result<usize> {
+        let failed = |error| db_error("failed to look for results already answered", error);
+        let found: Vec<(i64, String, Option<String>)> = self
+            .connection
+            .prepare(
+                "SELECT d.archive_id, r.dat_source_id, \
+                   json_extract(CAST(r.facts_json AS TEXT), '$.source.catalogue_sha256') \
+                 FROM library_dat_identities d JOIN library_dat_identities r \
+                   ON r.archive_id = d.archive_id AND r.id <> d.id \
+                 WHERE d.dat_source_id LIKE 'kept-list:%' AND d.revision_marked_stale = 0 \
+                   AND d.verification_state = 'verified_single_match' \
+                   AND r.revision_marked_stale = 0 \
+                   AND r.verification_state = 'verified_single_match' \
+                   AND r.audited_at > d.updated_at",
+            )
+            .map_err(failed)?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .and_then(Iterator::collect)
+            .map_err(failed)?;
+        let games: std::collections::BTreeSet<i64> = found
+            .iter()
+            .filter(|(_, list, sha256)| {
+                sha256.is_some() && now.get(list.as_str()).copied() == sha256.as_deref()
+            })
+            .map(|(game, ..)| *game)
+            .collect();
+        if games.is_empty() {
+            return Ok(0);
+        }
+        let at = now_utc_string();
+        let tx = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(failed)?;
+        for game in &games {
+            end_older_results(&tx, *game, &[], true, &at)?;
+        }
+        tx.commit().map_err(failed)?;
+        Ok(games.len())
+    }
+
     /// The games and catalogues whose saved result is one of
     /// [`UNLISTED_STATES`].
     pub fn saved_dat_unlisted_sources(&self) -> Result<std::collections::HashSet<(i64, String)>> {

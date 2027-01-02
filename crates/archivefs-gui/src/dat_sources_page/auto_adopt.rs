@@ -76,6 +76,7 @@ impl DatSourcesPageState {
             saved.take_up(&change);
             self.draft.take_up(&change);
             self.saved = saved;
+            self.update_all.coverage_outdated = true;
             self.list_changed = true;
             self.saved_revision = Some(change.after);
             self.remember_way_back(&before);

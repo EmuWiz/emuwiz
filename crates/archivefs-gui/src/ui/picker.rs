@@ -964,6 +964,7 @@ pub(crate) mod tests {
         ("cheats_mods/melonds.rs", 1),
         ("cheats_mods/mgba.rs", 1),
         ("dolphin_texture_mod_page.rs", 4),
+        ("gui_v2/cleanup_folders_ui.rs", 1),
         ("gui_v2/save_manager.rs", 2),
         ("local_mod_package_page.rs", 6),
         ("pcsx2_texture_mod_page.rs", 1),

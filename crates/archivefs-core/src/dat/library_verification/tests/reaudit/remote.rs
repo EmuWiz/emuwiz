@@ -887,6 +887,35 @@ fn a_real_ratarmount_collection_of_a_local_archive_is_checked() {
     assert_eq!(std::fs::read(&archive).unwrap(), before);
 }
 
+/// An archive there is not even asked what is in it, unless the person wants it
+/// checked.
+#[test]
+fn a_large_archive_on_remote_storage_is_not_opened_unasked() {
+    use crate::dat::library_verification::tests::{ASKED_FOR_CONTENTS, SIZES_INSIDE};
+    let w = World::new(false).unwrap();
+    let zip = crate::synthetic_media::stored_zip(&[("game.tap", body(1).as_slice())]);
+    std::fs::write(w.remote.join("large.zip"), zip).unwrap();
+    w.f.add(4, "remote/large.zip", None, Some("ZX Spectrum"));
+    let reason = |p: &VerificationPreview| {
+        let of = p.exclusions.iter().find(|e| e.path.ends_with("large.zip"));
+        of.expect("it is listed").reason.clone()
+    };
+    SIZES_INSIDE.set(Some((0, 5)));
+    let by_itself = w.preview_scoped(false, true);
+    let opened_by_itself = ASKED_FOR_CONTENTS.get();
+    let asked = w.preview_scoped(true, true);
+    SIZES_INSIDE.set(None);
+    assert_eq!((opened_by_itself, ASKED_FOR_CONTENTS.get()), (0, 1));
+    assert_eq!(reason(&by_itself), REMOTE_NOT_READ);
+    assert_eq!(by_itself.remote_skipped.games, 3);
+    assert!(
+        reason(&asked).contains("the limit is"),
+        "{}",
+        reason(&asked)
+    );
+    assert_eq!(asked.remote_included.games, 2);
+}
+
 /// A game link into remote storage is treated like a game file kept there
 /// (owner, 2027-01-02: links to authorised game storage are followed): a check
 /// of many games leaves it alone, and it is read where the person asked.

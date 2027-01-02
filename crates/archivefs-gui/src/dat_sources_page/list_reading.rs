@@ -185,6 +185,7 @@ impl DatSourcesPageState {
             ListRead::of(&self.config_path)
         }?;
         self.saved = read.saved;
+        self.update_all.coverage_outdated = true;
         self.saved_revision = Some(read.revision);
         self.draft = read.draft;
         self.load_problems = read.problems;

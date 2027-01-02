@@ -711,7 +711,8 @@ impl Database {
     /// other content than the list has now; all of a list without a known
     /// content. What was carried over names the new content and stays as it is,
     /// and a verified one stands by its older revision, except for the lists in
-    /// `taken_back`.
+    /// `taken_back`. So does a complete set, but not one of an arcade list:
+    /// nothing checks those again by itself.
     pub fn mark_results_of_other_content(
         &mut self,
         lists: &[(String, Option<String>)],
@@ -741,8 +742,11 @@ impl Database {
                 transaction
                     .execute(
                         "UPDATE dat_set_audit_results SET stale = 1 \
-                         WHERE source_id = ?1 AND stale = 0",
-                        params![source_id],
+                         WHERE source_id = ?1 AND stale = 0 \
+                           AND (?2 OR set_state_json <> '\"complete\"' \
+                             OR coalesce(ecosystem, '') NOT IN \
+                               ('\"no_intro\"', '\"redump\"', '\"tosec\"'))",
+                        params![source_id, taken_back.contains(source_id)],
                     )
                     .map_err(failed)?;
             }

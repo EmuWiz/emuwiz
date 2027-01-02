@@ -3,6 +3,7 @@
 //! what became of each. No-Intro's lists go on to the No-Intro pack import.
 use super::add_any::PackVerdict;
 use super::*;
+use crate::ui::layout::NestedScroll;
 use archivefs_core::dat::catalogue_import::{
     self, ImportReport, ListsRead, Use, how_used, read_lists, why_not_supported,
 };
@@ -229,6 +230,8 @@ impl DatSourcesPageState {
                 found => found.ok(),
             };
             self.update_all.import_use = None;
+            // The end of an import, also of one that changed nothing.
+            crate::gui_v2::free_later::hand_back_soon();
             let counted = self
                 .update_all
                 .lists_import
@@ -463,7 +466,7 @@ pub(super) fn show(ui: &mut egui::Ui, import: &ListsImport) {
         .show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt(("lists-import-names", &import.from))
-                .max_height(260.0)
+                .boxed(260.0)
                 .show(ui, |ui| {
                     let none = Vec::new();
                     let not_used = import.used.as_ref().map_or(&none, |found| &found.not_used);

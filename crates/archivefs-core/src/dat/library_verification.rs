@@ -58,6 +58,9 @@ const UNAVAILABLE: &str = "Unavailable file";
 /// folder nor the catalogues change.
 pub const GAME_IS_A_FOLDER: &str =
     "This game is a folder. Catalogues list single files, so there is nothing to compare it with";
+/// What is inside an archive is above [`super::archive::limits::MAX_MEMBER_LOGICAL_BYTES`].
+/// The reason goes on with the size and the limit ([`too_large_inside`]).
+pub const GAME_TOO_LARGE: &str = "The game inside this archive is larger than EmuWiz can check";
 pub const NO_DEFINITIVE_RESULT: &str =
     "No definitive content identity; catalogue hash coverage or available evidence is insufficient";
 
@@ -337,6 +340,79 @@ pub(crate) fn same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
         && a.mtime_nsec() == b.mtime_nsec()
         && a.ctime() == b.ctime()
         && a.ctime_nsec() == b.ctime_nsec()
+}
+
+/// Archives smaller than the first are not asked for their contents: reading
+/// one costs little. No file inside one is unpacked above the second.
+fn sizes_inside_archives() -> (u64, u64) {
+    #[cfg(test)]
+    if let Some(sizes) = tests::SIZES_INSIDE.with(std::cell::Cell::get) {
+        return sizes;
+    }
+    (1 << 29, super::archive::limits::MAX_MEMBER_LOGICAL_BYTES)
+}
+
+fn the_limit_is(limit: u64) -> String {
+    format!("; the limit is {})", gigabytes(limit))
+}
+
+fn gigabytes(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / 1e9)
+}
+
+/// Why no game in the archive at `path` can be checked, when its own list of
+/// contents says that each is too large to be unpacked. Nothing else of the
+/// archive is read. Files that are no games (a text, a picture) do not count,
+/// and one game small enough has the archive read as before.
+fn too_large_inside(path: &Path) -> Option<String> {
+    let limit = sizes_inside_archives().1;
+    let smallest = smallest_game_inside(path)?;
+    (smallest > limit).then(|| {
+        let (size, limit) = (gigabytes(smallest), the_limit_is(limit));
+        format!("{GAME_TOO_LARGE} ({size}{limit}")
+    })
+}
+
+/// The size of the smallest game in the archive, by its list of contents.
+fn smallest_game_inside(path: &Path) -> Option<u64> {
+    use crate::identity_source::hashing::HashAllowance;
+    #[cfg(test)]
+    tests::ASKED_FOR_CONTENTS.with(|asked| asked.set(asked.get() + 1));
+    let cancel = AtomicBool::new(false);
+    let contents: Vec<(String, Option<u64>)> = if ext(path) == "7z" {
+        // Opened by the usual limits, one with a file above them is refused
+        // without its contents.
+        super::archive::sevenz::SevenZArchiveSource::open(
+            path,
+            &crate::scan_links::library_link_roots(path),
+            super::archive::limits::ArchiveLimits::allowing(HashAllowance::asked()),
+            &cancel,
+        )
+        .ok()?
+        .member_metadata()
+        .map(|(name, size)| (name.to_string(), Some(size)))
+        .collect()
+    } else {
+        let listing = crate::archive_member::list_members(path, &cancel).ok()?;
+        if listing.truncated {
+            return None;
+        }
+        let members = listing.members.into_iter();
+        members.map(|member| (member.name, member.size)).collect()
+    };
+    let games = contents.into_iter().filter(|(name, _)| {
+        let extension = ext(Path::new(name));
+        !name.ends_with('/')
+            && !crate::ingestion::discovery::is_known_non_game_extension(&extension)
+    });
+    let sizes: Option<Vec<u64>> = games.map(|(_, size)| size).collect();
+    sizes?.into_iter().min()
+}
+
+/// Whether `reason` is [`too_large_inside`]'s for the limit of this version:
+/// a version with a higher one asks the game again.
+pub(super) fn is_too_large_now(reason: &str) -> bool {
+    reason.starts_with(GAME_TOO_LARGE) && reason.ends_with(&the_limit_is(sizes_inside_archives().1))
 }
 
 /// Whether `platform` is a system whose games are arcade machines
@@ -1197,6 +1273,25 @@ fn preview_verification(
             continue;
         }
         let metadata = metadata.unwrap();
+        // Only an archive that will be read is asked what is in it: one whose
+        // storage has the game left alone gets that answer further down. A list
+        // that names archives of this kind compares the archive itself.
+        let ask_for_contents = metadata.len() >= sizes_inside_archives().0
+            && matches!(ext(&path).as_str(), "zip" | "7z" | "rar")
+            && !preview.formats.contains(&ext(&path))
+            && (preview.links_followed.contains(&path)
+                || !crate::identity_source::hashing::is_remote(&path)
+                || if in_local_archive(&path) {
+                    reads_local_archive(row.id)
+                } else {
+                    reads_remote(row.id)
+                });
+        if ask_for_contents && let Some(reason) = too_large_inside(&path) {
+            preview
+                .exclusions
+                .push(VerificationExclusion { path, reason });
+            continue;
+        }
         // Last, so only games this check could otherwise read are counted.
         if link_into_archive {
             preview

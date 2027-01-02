@@ -5644,6 +5644,8 @@ fn persist_library_dat_identity_row(
 /// The file was just read and holds something else than the results other
 /// catalogues saved for it, though its size and times show no change. They no
 /// longer count as proven: their games need checking again. The results stay.
+/// A file whose size or time did change shows that by itself, so what was
+/// saved about the one before it is left as it is.
 fn withdraw_proof_of_other_content(
     conn: &Connection,
     archive_id: i64,
@@ -5673,11 +5675,15 @@ fn withdraw_proof_of_other_content(
         let Ok(mut other) = serde_json::from_slice::<Saved>(&facts) else {
             continue;
         };
-        let same_path = match (&other.audit_file, &read.audit_file) {
-            (Some(theirs), Some(ours)) => theirs.path == ours.path,
+        let looks_the_same = match (&other.audit_file, &read.audit_file) {
+            (Some(theirs), Some(ours)) => {
+                theirs.path == ours.path
+                    && theirs.size_bytes == ours.size_bytes
+                    && theirs.modified_unix_seconds == ours.modified_unix_seconds
+            }
             _ => false,
         };
-        if !same_path || !read.audited_hashes.contradict(&other.audited_hashes) {
+        if !looks_the_same || !read.audited_hashes.contradict(&other.audited_hashes) {
             continue;
         }
         other.audit_file = None;
@@ -11177,14 +11183,23 @@ impl Database {
                     continue;
                 }
                 let written = persist_library_dat_identity_row(tx, *archive_id, persisted, &now)?;
-                withdraw_proof_of_other_content(tx, *archive_id, persisted, &now)?;
                 if matches!(
                     written,
                     LibraryDatIdentityPersistOutcome::Inserted
                         | LibraryDatIdentityPersistOutcome::Updated
-                ) && persisted.carries_identity()
-                {
-                    identified_rows.push(*archive_id);
+                ) {
+                    // Only together with a saved new answer, in this one
+                    // transaction: both stand, or neither.
+                    // An archive that could not be read completely gives none.
+                    if persisted.carries_identity()
+                        || persisted.completeness
+                            == crate::dat::library_identity_summary::DatAuditCompleteness::Exhaustive
+                    {
+                        withdraw_proof_of_other_content(tx, *archive_id, persisted, &now)?;
+                    }
+                    if persisted.carries_identity() {
+                        identified_rows.push(*archive_id);
+                    }
                 }
                 match written {
                     LibraryDatIdentityPersistOutcome::Inserted => inserted += 1,

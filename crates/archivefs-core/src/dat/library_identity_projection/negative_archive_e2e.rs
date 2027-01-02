@@ -344,3 +344,96 @@ fn incomplete_archive_cannot_overwrite_protected_exact_or_other_source_history()
         Some("Game Boy")
     );
 }
+
+/// Three lists of the same contents, each with its saved match of the archive.
+fn three_lists() -> (Fixture, [&'static str; 3]) {
+    let mut fx = same_system(&[("renamed.gb", GAME)]);
+    let lists = [SOURCE_ID, "second-list", "third-list"];
+    save_for_each(&mut fx, &lists);
+    (fx, lists)
+}
+
+fn save_for_each(fx: &mut Fixture, lists: &[&str]) {
+    let outcome = fx.audit();
+    for list in lists {
+        let mut one = outcome.clone();
+        one.source_id = (*list).into();
+        save(fx, &one);
+    }
+}
+
+fn saved_for(
+    fx: &Fixture,
+    list: &str,
+) -> crate::dat::library_identity_summary::PersistedLibraryDatIdentity {
+    fx.database
+        .library_dat_identity_for_item(fx.archive_id(), list)
+        .unwrap()
+        .unwrap()
+}
+
+fn replace_keeping_time(fx: &Fixture, body: &[u8]) {
+    let time = std::fs::metadata(&fx.archive).unwrap().modified().unwrap();
+    std::fs::write(&fx.archive, body).unwrap();
+    let file = std::fs::File::options().write(true).open(&fx.archive);
+    file.unwrap().set_modified(time).unwrap();
+}
+
+/// The file changed and was checked: what all lists had saved stays as it was
+/// and says that the file changed. Put back, it is asked again, and all lists
+/// answer.
+#[test]
+fn a_changed_file_leaves_every_lists_record_and_put_back_all_answer_again() {
+    use crate::dat::library_identity_summary::DiscFileState;
+    let (mut fx, lists) = three_lists();
+    let before = lists.map(|list| saved_for(&fx, list));
+    let original = std::fs::read(&fx.archive).unwrap();
+
+    replace_keeping_time(&fx, b"PK\x03\x04broken");
+    let failed = fx.audit();
+    save(&mut fx, &failed);
+    for (list, before) in lists.iter().zip(&before) {
+        let now = saved_for(&fx, list);
+        assert_eq!(&now, before, "{list}");
+        let state = now.file_state_for_path(&fx.archive);
+        assert!(
+            matches!(state, DiscFileState::Changed(_)),
+            "{list}: {state:?}"
+        );
+    }
+
+    replace_keeping_time(&fx, &original);
+    save_for_each(&mut fx, &lists);
+    for list in lists {
+        let now = saved_for(&fx, list);
+        assert!(now.carries_identity(), "{list}");
+        let state = now.file_state_for_path(&fx.archive);
+        assert_eq!(state, DiscFileState::Unchanged, "{list}");
+    }
+}
+
+/// The archive was replaced by a broken one of the same size and time. Its
+/// check gives no new answer, so no list loses its proof: neither where the
+/// list asked has its match, nor where it has nothing yet and is noted as not
+/// examined completely.
+#[test]
+fn a_check_without_an_answer_withdraws_no_other_lists_proof() {
+    use crate::dat::library_identity_summary::DatAuditCompleteness;
+    let (mut fx, lists) = three_lists();
+    let before = lists.map(|list| saved_for(&fx, list));
+    let size = std::fs::metadata(&fx.archive).unwrap().len() as usize;
+    let mut body = b"PK\x03\x04".to_vec();
+    body.resize(size, b'x');
+    replace_keeping_time(&fx, &body);
+    let mut failed = fx.audit();
+    save(&mut fx, &failed);
+    failed.source_id = "fourth-list".into();
+    save(&mut fx, &failed);
+    let unfinished = saved_for(&fx, "fourth-list");
+    assert!(!unfinished.carries_identity());
+    assert_eq!(unfinished.completeness, DatAuditCompleteness::Partial);
+    for (list, before) in lists.iter().zip(&before) {
+        assert!(before.audit_file.is_some(), "{list} had its proof");
+        assert_eq!(&saved_for(&fx, list), before, "{list}");
+    }
+}

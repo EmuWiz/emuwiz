@@ -320,6 +320,23 @@ fn wait_for_coverage(page: &mut DatSourcesPageState) {
     }
 }
 
+/// "No systems yet" stood there while the library was still to be counted.
+#[test]
+fn a_library_still_to_be_counted_is_not_said_to_be_empty() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut page = page(temp.path());
+    page.database_path = Some(temp.path().join("library.sqlite3"));
+    let before = coverage_text(&page);
+    assert!(before.contains("Counting"), "{before}");
+    assert!(!before.contains("No systems yet"), "{before}");
+
+    page.update_all.coverage_loaded = true;
+    page.read_coverage_with(|| Some(Vec::new()));
+    wait_for_coverage(&mut page);
+    let empty = coverage_text(&page);
+    assert!(empty.contains("No systems yet"), "{empty}");
+}
+
 /// Counting the library read its whole index on the window thread.
 #[test]
 fn counting_the_library_runs_on_a_worker_and_the_page_says_so() {
@@ -387,6 +404,97 @@ fn a_library_that_cannot_be_counted_is_said_and_keeps_the_earlier_figures() {
     wait_for_coverage(&mut page);
     assert_eq!(page.update_all.coverage, vec![earlier]);
     assert!(coverage_text(&page).contains("figures from before"));
+}
+
+/// "Your systems" kept the lists from before an import and after its Undo.
+#[test]
+fn a_changed_catalogue_list_has_the_systems_read_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut page = page(temp.path());
+    page.database_path = Some(temp.path().join("missing.sqlite3"));
+    page.poll_update_all();
+    wait_for_coverage(&mut page);
+    page.poll_update_all();
+    wait_for_coverage(&mut page);
+    page.poll_update_all();
+    assert!(!page.coverage_loading(), "nothing changed, nothing is read");
+
+    page.take_saved(page.saved.clone());
+    page.native_verification_busy = true;
+    page.poll_update_all();
+    assert!(!page.coverage_loading(), "the import is still at work");
+    page.native_verification_busy = false;
+    page.poll_update_all();
+    assert!(page.coverage_loading());
+    wait_for_coverage(&mut page);
+    page.poll_update_all();
+    assert!(!page.coverage_loading(), "read once");
+}
+
+/// "Your library could not be read just now" stood until the next start when
+/// the results of an import were being saved at that moment.
+#[test]
+fn a_library_that_was_busy_is_read_again_by_itself() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut page = page(temp.path());
+    page.database_path = Some(temp.path().join("missing.sqlite3"));
+    page.poll_update_all();
+    wait_for_coverage(&mut page);
+    page.poll_update_all();
+    assert!(!page.coverage_loading(), "not at once");
+    let now = std::time::Instant::now();
+    assert!(page.update_all.coverage_retry.is_some_and(|at| at > now));
+
+    page.update_all.coverage_retry = Some(now);
+    let moved = page.results_move_for_test();
+    page.poll_update_all();
+    assert!(!page.coverage_loading(), "results are still being saved");
+    moved.send(Ok(())).unwrap();
+    page.poll_marking_stale();
+    page.poll_update_all();
+    assert!(page.coverage_loading());
+
+    page.read_coverage_with(|| Some(Vec::new()));
+    wait_for_coverage(&mut page);
+    assert!(!page.update_all.coverage_unreadable);
+    assert!(page.update_all.coverage_retry.is_none());
+}
+
+/// Each import left hundreds of MB behind that the program no longer used.
+#[test]
+fn an_import_that_ends_asks_to_give_its_free_memory_back() {
+    let asked = || crate::gui_v2::free_later::ASKED.with(std::cell::Cell::get);
+    let temp = tempfile::tempdir().unwrap();
+    let mut page = page(temp.path());
+    let run = |page: &mut DatSourcesPageState, work: Box<dyn FnOnce() + Send>| {
+        let before = asked();
+        page.start_tosec_worker("Reading", move || {
+            work();
+            tosec_job::TosecJobResult::ListsRead {
+                path: "lists".into(),
+                read: Box::new(Err("not readable".into())),
+            }
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !page.poll_tosec_job() {
+            assert!(std::time::Instant::now() < deadline, "it never ended");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        asked() - before
+    };
+    assert_eq!(run(&mut page, Box::new(|| {})), 1, "nothing was added");
+    let stops = Box::new(|| panic!("the work stops"));
+    assert_eq!(run(&mut page, stops), 1, "stopped");
+
+    // The last step, once it is known which lists are used.
+    let before = asked();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    page.update_all.import_use = Some(receiver);
+    assert!(!page.poll_import_use());
+    assert_eq!(asked(), before, "still at work");
+    sender.send(Default::default()).unwrap();
+    assert!(page.poll_import_use());
+    assert_eq!(asked(), before + 1);
 }
 
 /// A pack ZIP of three catalogues; `mark` makes their contents differ.

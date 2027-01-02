@@ -1901,6 +1901,15 @@ pub fn relink_saved_results(
             log::warn!("results were not carried over by their entries: {error}");
         }
     }
+    let now = (installed.iter())
+        .map(|list| (list.source_id.as_str(), list.sha256.as_str()))
+        .collect();
+    match database.end_kept_results_matched_since(&now) {
+        Ok(0) => {}
+        Ok(ended) => log::info!("results of replaced lists ended, answered since: {ended}"),
+        // Nothing depends on it; the next start looks again.
+        Err(error) => log::warn!("results already answered were not ended: {error}"),
+    }
     Ok(report)
 }
 
@@ -2004,7 +2013,11 @@ pub fn carry_over_then_mark(
                 .lists_replaced(&ids, &content)?
                 .into_iter()
                 .filter_map(|list| {
-                    let now = list_now(&list, configured).map(str::to_string);
+                    // Of a list new under its id nothing found before stands:
+                    // what comes from another id must not be taken for that.
+                    let now = list_now(&list, configured)
+                        .filter(|id| !taken_back.contains(*id))
+                        .map(str::to_string);
                     (now.as_ref() != Some(&list.source_id)).then_some((list, now))
                 })
                 .collect();
@@ -3461,6 +3474,7 @@ pub(super) fn reason_is_definitive(reason: &str) -> bool {
         NO_LIST_NAMES_FORMAT,
     ]
     .contains(&reason)
+        || super::library_verification::is_too_large_now(reason)
         || reason.starts_with(CATALOGUES_DISAGREE)
         || reason.starts_with(super::dim_contents::PARTLY)
         || reason.ends_with(LISTED_MORE_THAN_ONCE)
@@ -4333,6 +4347,25 @@ fn settle_better_first(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled
 }
 
 fn settle_among(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
+    // A list that names archives themselves matched this one: that stands,
+    // although the other lists could not look at the game in it.
+    let too_large = |answer: &Seen| {
+        matches!(answer, Seen::Unsettled(why)
+            if why.starts_with(super::library_verification::GAME_TOO_LARGE))
+    };
+    if seen.iter().any(|s| matches!(s, Seen::Verified(_))) && seen.iter().any(too_large) {
+        let others: Vec<Seen> = seen
+            .iter()
+            .map(|one| {
+                if too_large(one) {
+                    Seen::NoEntry
+                } else {
+                    one.clone()
+                }
+            })
+            .collect();
+        return settle_among(&others, names, ranks);
+    }
     if let Some((index, Seen::Unsettled(why))) = seen
         .iter()
         .enumerate()
@@ -4341,6 +4374,7 @@ fn settle_among(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
         // What no list has a part in is said without naming one.
         if why == super::library_verification::REMOTE_NOT_READ
             || why == super::library_verification::GAME_IS_A_FOLDER
+            || why.starts_with(super::library_verification::GAME_TOO_LARGE)
         {
             return Settled::Unsettled(why.clone());
         }

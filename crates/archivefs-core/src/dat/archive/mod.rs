@@ -23,6 +23,7 @@ use std::sync::atomic::AtomicBool;
 
 use serde::Serialize;
 
+mod block_reader;
 pub mod chd;
 pub mod external_process;
 pub mod hash;

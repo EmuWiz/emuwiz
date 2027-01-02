@@ -101,6 +101,7 @@ use sevenz_rust2::{Archive, ArchiveEntry, ArchiveReader, Password};
 
 use crate::safe_read::{TrustedRoots, open_bounded_read};
 
+use super::block_reader::BlockReader;
 use super::hash::{MemberStreamError, hash_member_stream};
 use super::limits::{ARCHIVE_HASH_CHUNK_BYTES, ArchiveLimits};
 use super::{
@@ -148,7 +149,7 @@ struct MemberMeta {
 /// A bounded, read-only `.7z` archive source.
 pub struct SevenZArchiveSource {
     archive_path: std::path::PathBuf,
-    reader: ArchiveReader<std::fs::File>,
+    reader: ArchiveReader<BlockReader>,
     members: Vec<MemberMeta>,
     limits: ArchiveLimits,
 }
@@ -295,12 +296,12 @@ impl FileSnapshot {
 ///
 /// The password is always empty: encrypted members are refused, never
 /// decrypted.
-fn construct_reader(file: std::fs::File) -> Result<ArchiveReader<std::fs::File>, SevenZError> {
+fn construct_reader(file: std::fs::File) -> Result<ArchiveReader<BlockReader>, SevenZError> {
     #[cfg(test)]
     {
         READER_NEW_CALLS.with(|calls| calls.set(calls.get() + 1));
     }
-    let mut reader = ArchiveReader::new(file, Password::empty())?;
+    let mut reader = ArchiveReader::new(BlockReader::new(file), Password::empty())?;
     reader.set_thread_count(1);
     Ok(reader)
 }
@@ -1547,6 +1548,41 @@ mod tests {
             Ok(true)
         })?;
         Ok(out)
+    }
+
+    /// The decoder of older archives asks for single bytes: they come from
+    /// blocks, not from a call to the system each.
+    #[test]
+    fn an_older_seven_zip_is_read_in_blocks() {
+        let dir = tempdir().unwrap();
+        let mut step = 1_u64;
+        let data: Vec<u8> = (0..600_000)
+            .map(|_| {
+                step = step.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                (step >> 56) as u8
+            })
+            .collect();
+        let path = dir.path().join("older.7z");
+        let mut writer = ArchiveWriter::new(std::fs::File::create(&path).unwrap()).unwrap();
+        writer.set_content_methods(vec![EncoderMethod::LZMA.into()]);
+        let entry = fixture_entry("game.iso", data.len() as u64);
+        writer
+            .push_archive_entry(entry, Some(std::io::Cursor::new(&data)))
+            .unwrap();
+        writer.finish().unwrap();
+        let reads = || crate::dat::archive::block_reader::FILE_READS.with(std::cell::Cell::get);
+        let before = reads();
+        let trusted = trusted_for(dir.path());
+        let mut source =
+            SevenZArchiveSource::open(&path, &trusted, ArchiveLimits::default(), &TEST_NO_CANCEL)
+                .unwrap();
+        let found = collect(&mut source).unwrap();
+        let mut crc = crate::identity_source::hashing::Crc32::new();
+        crc.update(&data);
+        let hashes = found[0].hashes.as_ref().unwrap();
+        assert_eq!(hashes.crc32, format!("{:08x}", crc.finish()));
+        let read = reads() - before;
+        assert!(read < 60, "{read}");
     }
 
     #[test]

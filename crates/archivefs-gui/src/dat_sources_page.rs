@@ -1463,32 +1463,28 @@ fn catalogues_in_use(registry: &DatSourceRegistry) -> Vec<(&str, &Path, Option<&
 /// managed catalogue's audit results are persisted under (see
 /// [`archivefs_core::dat::catalogue_selection::managed_dat_audit_source_id`]),
 /// never `ManagedDatSourceId`'s own `Display`.
-/// Marks the saved identity and set-audit results checked against
-/// `source_id` stale unless they were checked against `current_revision`:
-/// what a person's own Update does after a catalogue changes.
+/// After a catalogue EmuWiz looks after got a new revision: what it had not
+/// verified is marked for another check. What it had verified stands by the
+/// older revision, as after an import, until all lists have answered.
 fn mark_dat_source_stale(
     database_path: &std::path::Path,
     source_id: &str,
-    current_revision: Option<&str>,
 ) -> archivefs_core::Result<()> {
-    let mut database = archivefs_core::Database::open_or_create(database_path)?;
-    database.mark_library_dat_identity_stale_for_source_revision(source_id, current_revision)?;
-    database.mark_dat_set_results_stale(source_id, current_revision)?;
+    archivefs_core::Database::open_or_create(database_path)?
+        .mark_results_of_other_content(&[(source_id.to_string(), None)], &Default::default())?;
     Ok(())
 }
 
 /// After an update of managed source `source_id` (manual or automatic):
 /// when it installed a new revision, the results saved against the old one
-/// are marked stale, exactly as the DAT page does.
+/// are treated exactly as the DAT page does.
 pub(crate) fn mark_stale_after_managed_update(
     database_path: &std::path::Path,
     source_id: &ManagedDatSourceId,
     result: &archivefs_core::Result<ManagedDatUpdateOutcome>,
 ) -> archivefs_core::Result<()> {
     match managed_update_stale_mark_target(source_id, result) {
-        Some((dat_source_id, revision)) => {
-            mark_dat_source_stale(database_path, &dat_source_id, Some(&revision))
-        }
+        Some((dat_source_id, _)) => mark_dat_source_stale(database_path, &dat_source_id),
         None => Ok(()),
     }
 }
@@ -4728,6 +4724,19 @@ impl DatSourcesPageState {
             || !self.marking_stale.is_empty()
     }
 
+    /// An import, its Undo or the saving of their results is under way.
+    fn lists_are_changing(&self) -> bool {
+        self.is_busy() || self.results_are_moving()
+    }
+
+    /// Results move until the sender answers.
+    #[cfg(test)]
+    fn results_move_for_test(&mut self) -> std::sync::mpsc::Sender<Result<(), String>> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.marking_stale.push((Vec::new(), receiver));
+        sender
+    }
+
     pub(crate) fn is_busy(&self) -> bool {
         self.job.is_some()
             || self.native_verification_busy
@@ -6601,11 +6610,7 @@ impl DatSourcesPageState {
                 self.save_state = DatSaveState::Saved;
                 self.action_error = None;
                 if let Some(database_path) = self.database_path.clone()
-                    && let Ok(mut database) =
-                        archivefs_core::Database::open_or_create(database_path)
-                    && let Err(error) = database
-                        .mark_library_dat_identities_stale_for_source(id)
-                        .and_then(|_| database.mark_dat_set_results_stale_for_source(id))
+                    && let Err(error) = mark_dat_source_stale(&database_path, id)
                 {
                     self.action_error = Some(format!(
                         "The catalogue was saved, but the results found with it could not be marked for another check: {error}. Until they are checked again, such games may still be shown as verified."
@@ -7749,13 +7754,10 @@ impl DatSourcesPageState {
         };
         match job.messages.try_recv() {
             Ok(message) => {
-                if let Some((dat_source_id, upstream_revision)) =
+                if let Some((dat_source_id, _)) =
                     managed_update_stale_mark_target(&message.source_id, &message.result)
                 {
-                    self.mark_dat_source_stale_after_update(
-                        &dat_source_id,
-                        Some(&upstream_revision),
-                    );
+                    self.mark_dat_source_stale_after_update(&dat_source_id);
                 }
                 let status = match message.result {
                     Ok(outcome) => managed_dat_status_from_outcome(outcome),
@@ -7783,15 +7785,11 @@ impl DatSourcesPageState {
         }
     }
 
-    fn mark_dat_source_stale_after_update(
-        &mut self,
-        source_id: &str,
-        current_revision: Option<&str>,
-    ) {
+    fn mark_dat_source_stale_after_update(&mut self, source_id: &str) {
         let Some(database_path) = self.database_path.clone() else {
             return;
         };
-        if let Err(error) = mark_dat_source_stale(&database_path, source_id, current_revision) {
+        if let Err(error) = mark_dat_source_stale(&database_path, source_id) {
             self.managed_action_error = Some(format!(
                 "Managed DAT updated, but existing audit results could not be marked stale: {error}"
             ));
@@ -8414,6 +8412,7 @@ impl DatSourcesPageState {
     fn take_saved(&mut self, registry: DatSourceRegistry) {
         let changed = catalogues_in_use(&self.saved) != catalogues_in_use(&registry);
         self.saved = registry;
+        self.update_all.coverage_outdated = true;
         if changed {
             self.identity_enrichment_generation += 1;
         }
@@ -9353,7 +9352,7 @@ impl DatSourcesPageState {
             update_all_report: self.update_all.report.clone(),
             update_all_running: self.update_all.job.is_some(),
             catalogue_coverage: self.update_all.coverage.clone(),
-            coverage_loading: self.coverage_loading(),
+            coverage_loading: self.coverage_awaited(),
             system_tallies: self.system_tallies.clone(),
             coverage_unreadable: self.update_all.coverage_unreadable,
             pack_notice: self.update_all.pack_notice.clone(),
