@@ -1124,6 +1124,8 @@ pub(super) struct RuleState {
     /// and how many library games that was read from.
     out_of_reach: std::collections::HashSet<std::path::PathBuf>,
     out_of_reach_from: (u64, usize),
+    /// That count is being made again, or waits for its turn.
+    counting_again: bool,
     /// The saved names and decisions for games their catalogues name
     /// differently, by the game's path.
     pub(super) saved_names: name_choice::Saved,
@@ -2474,6 +2476,7 @@ impl App {
     fn note_games_out_of_reach(&mut self) {
         use archivefs_core::dat::collection_counts::WaitingFor;
         use archivefs_core::dat::game_check::CheckWhy;
+        self.rename_rule.counting_again = self.auto_identify.counting_again();
         let Some(counts) = &self.auto_identify.counts else {
             return;
         };

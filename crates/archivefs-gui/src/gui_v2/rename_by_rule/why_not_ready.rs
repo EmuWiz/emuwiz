@@ -544,6 +544,14 @@ mod tests {
         state.set_out_of_reach([PathBuf::from("/g/new1.chd")].into());
         assert_eq!(state.times_made_again(), before + 1, "nothing changed");
         assert_eq!(count(&state, RowFilter::OutOfReach), 1);
+        // While the collection is counted again, the page says so.
+        assert_eq!(state.counts_line(), None);
+        state.counting_again = true;
+        assert!(
+            state
+                .counts_line()
+                .is_some_and(|line| line.contains("counted again"))
+        );
         assert_eq!(count(&state, RowFilter::NotChecked), waiting - 1);
         let parts = |state: &RuleState| {
             RowFilter::PARTS
