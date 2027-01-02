@@ -114,7 +114,7 @@ mod ps4_package_check;
 mod research_coverage;
 mod retroachievements_panel;
 mod running_work;
-mod setup_target;
+pub(crate) mod setup_target;
 mod thegamesdb_panel;
 mod untested_leads_view;
 mod waiting_settings;
@@ -2678,6 +2678,8 @@ impl App {
             }
         } else {
             self.parked_museum_game = None;
+            // Entered from another page: the selected game's exhibits open.
+            self.cheats_centre.known.in_library.entered();
         }
         // A held "Close the game window?" belongs to the page just left.
         self.finder_leave = None;

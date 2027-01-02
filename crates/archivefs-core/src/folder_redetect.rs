@@ -470,16 +470,6 @@ fn can_keep_a_rule_for(folder: &Path) -> bool {
     folder.to_str().is_some()
 }
 
-/// A system folder that is a link to another place (a system moved to
-/// another drive, with a link left in its place). A confirmed folder is tied
-/// to the folder itself (its drive and identity), which a link is not, so
-/// such a folder is left out of confirming by name and named, never a reason
-/// for every other folder to fail. Its games keep the system the scan gave
-/// them from the folder's name.
-fn is_a_link(folder: &Path) -> bool {
-    std::fs::symlink_metadata(folder).is_ok_and(|meta| meta.file_type().is_symlink())
-}
-
 /// Confirms, once each, the folders whose own name is the system's name
 /// (`.../amiga` for Amiga) and where every game agrees, so they are not asked
 /// about. Confirming never changes a game that stronger evidence or the
@@ -522,7 +512,9 @@ pub fn confirm_named_watched(
 ) -> crate::Result<Option<AutoConfirmed>> {
     let path = record_path(database_path);
     let mut record = load(&path)?;
-    let version = fingerprint(database)?;
+    // "links": folders that are links are confirmed too, so a library looked
+    // at before that is looked at once more.
+    let version = format!("{}:links", fingerprint(database)?);
     if record.unfinished {
         // Finish what a stopped run had begun: rows already set are skipped.
         let rest = folders::apply_stoppable(database, store, stop)?;
@@ -582,7 +574,7 @@ pub fn confirm_named_watched(
             skipped_away.push(candidate.folder);
             continue;
         }
-        if !can_keep_a_rule_for(&candidate.folder) || is_a_link(&candidate.folder) {
+        if !can_keep_a_rule_for(&candidate.folder) {
             left_out.push(candidate.folder);
             continue;
         }

@@ -1426,3 +1426,241 @@ fn a_save_kept_beside_the_game_is_backed_up_before_play_with_cheats() {
             .any(|s| s.manifest.original_save_path == beside)
     );
 }
+
+const GAMBATTE_STYLE: &str = "cheats = 2\ncheat0_desc = \"Infinite Health\"\ncheat0_code = \"8000AA00\"\ncheat0_enable = true\ncheat1_desc = \"Max Ammo\"\ncheat1_code = \"8000BB00\"\ncheat1_enable = false\n";
+
+#[test]
+fn a_plain_play_uses_exactly_the_cheats_switched_on_in_the_file_emuwiz_wrote() {
+    use super::installed_cheats::{Offer, offer_from};
+    use archivefs_core::patch_manager::WrittenCht;
+    let world = World::new("Genesis Plus GX");
+    let file = world.cheat_file(GAMBATTE_STYLE);
+    match offer_from(&world.request, WrittenCht::Ours(file.clone())) {
+        Offer::Use { choice, note } => {
+            // Only the switched-on one, reviewed by switching it on.
+            let ticked: Vec<_> = choice
+                .rows
+                .iter()
+                .filter(|r| r.ticked)
+                .map(|r| (r.candidate.title.as_str(), r.acknowledged))
+                .collect();
+            assert_eq!(ticked, [("Infinite Health", true)]);
+            assert!(
+                note.starts_with("Started with 1 cheat on: Infinite Health"),
+                "{note}"
+            );
+            assert!(choice.selections().is_ok());
+        }
+        other => panic!("{other:?}"),
+    }
+    // A changed file with a cheat on is not used, and says so; with none on it is silent.
+    let changed = |file: &Path| {
+        WrittenCht::Unusable {
+        file: file.to_path_buf(),
+        why: "this game's cheat file has changed since EmuWiz wrote it, so EmuWiz will not decide for it".into(),
+    }
+    };
+    match offer_from(&world.request, changed(&file)) {
+        Offer::Ordinary(why) => assert!(why.contains("changed since EmuWiz wrote it"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    // Nothing switched on: an ordinary Play with nothing to say.
+    let off = world.cheat_file(CHT);
+    assert!(matches!(
+        offer_from(&world.request, WrittenCht::Ours(off.clone())),
+        Offer::Nothing
+    ));
+    assert!(matches!(
+        offer_from(&world.request, WrittenCht::None),
+        Offer::Nothing
+    ));
+    assert!(matches!(
+        offer_from(&world.request, changed(&off)),
+        Offer::Nothing
+    ));
+}
+
+#[test]
+fn a_linked_disc_sheet_stays_on_the_ordinary_route_with_the_reason() {
+    use super::installed_cheats::{Offer, offer_from};
+    use archivefs_core::patch_manager::WrittenCht;
+    let real = World::new("Genesis Plus GX");
+    let dir = real.root.join("linked");
+    fs::create_dir_all(&dir).unwrap();
+    let target = dir.join("real.cue");
+    fs::write(&target, "FILE \"a.bin\" BINARY\n").unwrap();
+    let link = dir.join("game.cue");
+    symlink(&target, &link).unwrap();
+    assert!(archivefs_core::launch::linked_media::is_linked_descriptor(
+        &link
+    ));
+    let mut request = real.request.clone();
+    request.selected_content_path = link;
+    let file = real.cheat_file(GAMBATTE_STYLE);
+    match offer_from(&request, WrittenCht::Ours(file)) {
+        Offer::Ordinary(why) => assert!(why.contains("disc sheet is a link"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_file_of_an_earlier_version_asks_on_the_game_page_and_is_not_used_by_this_play() {
+    use super::installed_cheats::{
+        CardButton, InstalledState, Offer, PlayUse, card_words, offer_from,
+    };
+    use archivefs_core::patch_manager::WrittenCht;
+    let world = World::new("Genesis Plus GX");
+    let file = world.cheat_file(GAMBATTE_STYLE);
+    match offer_from(&world.request, WrittenCht::Ask(file.clone())) {
+        Offer::Ordinary(why) => assert!(why.contains("not as EmuWiz left it"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    let earlier = InstalledState {
+        written: WrittenCht::Ask(file.clone()),
+        on: vec!["Infinite Health".into()],
+        note: None,
+        play: PlayUse::Uses,
+    };
+    let (words, button) = card_words(&earlier).unwrap();
+    assert!(
+        words.contains("1 cheat (Infinite Health) is in this game's cheat file")
+            && words.ends_with("Use it for this game?"),
+        "{words}"
+    );
+    assert_eq!(button, CardButton::UseForThisGame);
+    let ours = InstalledState {
+        written: WrittenCht::Ours(file),
+        on: vec!["Infinite Health".into(), "Max Ammo".into()],
+        note: None,
+        play: PlayUse::Uses,
+    };
+    let (words, button) = card_words(&ours).unwrap();
+    assert!(
+        words.contains("2 cheats on: Infinite Health, Max Ammo"),
+        "{words}"
+    );
+    assert_eq!(button, CardButton::PlayWithoutCheats);
+    // Nothing switched on: the page says nothing.
+    assert!(
+        card_words(&InstalledState {
+            written: WrittenCht::None,
+            on: Vec::new(),
+            note: None,
+            play: PlayUse::Uses,
+        })
+        .is_none()
+    );
+}
+
+#[test]
+fn saying_the_cheats_are_for_this_game_takes_away_why_the_last_play_left_them_out() {
+    let world = World::new("Genesis Plus GX");
+    let content = world.request.selected_content_path.clone();
+    let mut state = super::RetroArchLaunchState::default();
+    let (_keep, receiver) = std::sync::mpsc::channel();
+    state.tracked = Some((
+        super::RetroArchLaunchKey::from_request(&world.request),
+        super::RetroArchLaunchStage::Starting { receiver },
+    ));
+    state.note_not_used(&world.request, "left out".into());
+    assert_eq!(state.cheat_notes_for_content(&content).len(), 1);
+    // Another game's answer changes nothing here.
+    state.forget_not_used(&world.root.join("Other.gg"));
+    assert_eq!(state.cheat_notes_for_content(&content).len(), 1);
+    state.forget_not_used(&content);
+    assert!(state.cheat_notes_for_content(&content).is_empty());
+}
+
+/// Owner: "when EmuWiz displays a cheat as Off, it must actually be off."
+#[test]
+fn a_retroarch_that_switches_cheats_on_itself_is_never_promised_to_play_without_them() {
+    use super::installed_cheats::{
+        CardButton, InstalledState, MAY_START_ANYWAY, Offer, PlayUse, card_words, offer_from,
+    };
+    use archivefs_core::patch_manager::WrittenCht;
+    let world = World::new("Genesis Plus GX");
+    let file = world.cheat_file(GAMBATTE_STYLE);
+    let mut request = world.request.clone();
+    let settings = world.root.join("own.cfg");
+    request.expected_configuration_file = Some(settings.clone());
+    let said =
+        |request: &RetroArchLaunchRequest| match offer_from(request, WrittenCht::Ask(file.clone()))
+        {
+            Offer::Ordinary(why) => why,
+            other => panic!("{other:?}"),
+        };
+    fs::write(&settings, "apply_cheats_after_load = \"false\"\n").unwrap();
+    assert!(said(&request).contains("this Play does not use it"));
+    fs::write(&settings, "apply_cheats_after_load = \"true\"\n").unwrap();
+    assert_eq!(said(&request), MAY_START_ANYWAY);
+    let (words, button) = card_words(&InstalledState {
+        written: WrittenCht::Ours(file),
+        on: vec!["Infinite Health".into()],
+        note: None,
+        play: PlayUse::ByItself,
+    })
+    .unwrap();
+    assert!(words.contains("switch it off under Cheats"), "{words}");
+    assert_eq!(button, CardButton::None);
+}
+
+#[test]
+fn a_refused_start_never_says_started_with_cheats() {
+    let world = World::new("Genesis Plus GX");
+    let content = world.request.selected_content_path.clone();
+    let choice = world.choice(CHT, &["Infinite Lives"]);
+    // The file changes after it was read: the launch refuses.
+    fs::write(world.cheat_file(CHT), CHT.replace("8000AA00", "8000FF00")).unwrap();
+    let mut state = state_for(&world, choice.clone());
+    state.start_installed_cheats(
+        world.request.clone(),
+        choice,
+        "Started with 1 cheat on: Infinite Lives.".into(),
+    );
+    assert!(state.cheat_notes_for_content(&content).is_empty());
+    run_state(&mut state);
+    assert!(state.failure_detail().is_some());
+    assert!(state.cheat_notes_for_content(&content).is_empty());
+    assert!(!world.args().exists(), "RetroArch must not have started");
+}
+
+#[test]
+fn a_game_in_a_zip_says_before_play_that_its_cheats_are_not_started_yet() {
+    use super::installed_cheats::{CardButton, PlayUse, card_words, state};
+    let dir = tempfile::tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    let game = root.join("Game.zip");
+    fs::write(&game, b"zip bytes").unwrap();
+    let file = root.join("Game.cht");
+    fs::write(
+        &file,
+        "cheats = 1\ncheat0_desc = \"Infinite Lives\"\ncheat0_code = \"AAAA\"\ncheat0_enable = true\n",
+    )
+    .unwrap();
+    // Cheats & Mods wrote the file for this game.
+    archivefs_core::patch_manager::record_tie(&root.join("data"), &game, &file).unwrap();
+    let found = state(&game, &root.join("data"));
+    let (words, button) = card_words(&found).expect("the card says something");
+    assert!(
+        words.contains("1 cheat (Infinite Lives) is saved"),
+        "{words}"
+    );
+    assert!(words.contains("ZIP"), "{words}");
+    assert_eq!(button, CardButton::None);
+    // A loose game whose Play would leave them out never reads "1 cheat on".
+    let game = root.join("Game.gb");
+    fs::write(&game, b"game").unwrap();
+    archivefs_core::patch_manager::record_tie(&root.join("data"), &game, &file).unwrap();
+    let mut found = state(&game, &root.join("data"));
+    let words = |found: &_| card_words(found);
+    let (on, button) = words(&found).unwrap();
+    assert!(on.starts_with("1 cheat on: Infinite Lives"), "{on}");
+    assert_eq!(button, CardButton::PlayWithoutCheats);
+    found.play = PlayUse::Ordinary("Play starts another emulator.".into());
+    assert_eq!(
+        words(&found),
+        Some(("Play starts another emulator.".into(), CardButton::None))
+    );
+    found.play = PlayUse::NotReady;
+    assert_eq!(words(&found), None);
+}

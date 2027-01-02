@@ -232,7 +232,7 @@ fn disc_links(neighbours: &[&Game], game: i64, guidance: &DiscGuidance) -> Vec<(
 
 pub(super) fn facts(game: &Game, sources: Sources<'_>) -> Vec<Fact> {
     let mut rows = vec![
-        system(game, sources),
+        with_other_systems(system(game, sources), sources),
         region(game, sources),
         format(game, sources),
         size(game),
@@ -268,6 +268,33 @@ fn plain(label: &'static str, value: String, note: Option<String>) -> Fact {
         tone: Tone::Plain,
         about: None,
     }
+}
+
+/// Names the other systems a disk says it is for. Information only: the
+/// game's system and where that came from stay as they are.
+fn with_other_systems(mut row: Fact, sources: Sources<'_>) -> Fact {
+    let Some(others) = sources
+        .detail
+        .and_then(|detail| detail.other_systems.as_ref())
+    else {
+        return row;
+    };
+    let names = others
+        .named
+        .iter()
+        .map(|id| archivefs_core::platform::display_name_for(id))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    let says = if others.this_too {
+        format!("The disk is also for {names}")
+    } else {
+        format!("The disk itself says it is for {names}")
+    };
+    row.note = Some(match row.note.take() {
+        Some(note) => format!("{}. {says}.", note.trim_end_matches('.')),
+        None => format!("{says}."),
+    });
+    row
 }
 
 fn system(game: &Game, sources: Sources<'_>) -> Fact {

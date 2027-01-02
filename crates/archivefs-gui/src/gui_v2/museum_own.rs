@@ -69,6 +69,8 @@ impl App {
         else {
             return;
         };
+        // The game whose exhibits are open is the selected game elsewhere too.
+        self.select_game(game.archive.id);
         ui.horizontal_wrapped(|ui| {
             small(
                 ui,
@@ -104,11 +106,12 @@ impl App {
             Err(why) => {
                 small(
                     ui,
-                    format!(
-                        "Your saved cheats could not be read just now, so they are not listed \
-                         here. They have not been changed. ({why})"
-                    ),
+                    "Your saved cheats could not be read just now, so they are not listed here. \
+                     They have not been changed.",
                 );
+                egui::CollapsingHeader::new("Technical details")
+                    .id_salt("museum_own_unreadable")
+                    .show(ui, |ui| small(ui, why));
                 ui.add_space(kit::GAP);
                 return;
             }
@@ -170,6 +173,8 @@ impl App {
         ui.add_space(kit::GAP);
         if let Some(game) = open {
             if let Some(game) = game {
+                // The same game on every page: it is not picked again there.
+                self.select_game(game);
                 self.cheats_centre.pick(game);
             }
             self.go(Route::Section(Section::CheatsMods));

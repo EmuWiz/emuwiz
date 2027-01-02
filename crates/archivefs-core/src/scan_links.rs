@@ -190,13 +190,14 @@ struct Mount {
     remote: bool,
 }
 
-/// Filesystem types whose lookups can stall on the network.
+/// Filesystem types whose lookups can stall on the network: whatever is not
+/// a disk of this computer by the shared answer.
 fn remote_fs_type(fs_type: &str) -> bool {
-    fs_type.starts_with("fuse")
-        || matches!(
-            fs_type,
-            "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "9p" | "ceph" | "glusterfs" | "afs"
-        )
+    use crate::dat::archive_mounts::{StorageKind, kind_of_type};
+    matches!(
+        kind_of_type(fs_type),
+        StorageKind::Network | StorageKind::OtherFuse
+    )
 }
 
 fn parse_mount_table(table: &str) -> Vec<Mount> {

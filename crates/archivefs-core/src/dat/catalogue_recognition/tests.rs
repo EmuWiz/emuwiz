@@ -338,7 +338,6 @@ fn unsupported_systems_are_not_mapped_to_a_neighbour() {
     for name in [
         "Sony - PlayStation Mobile (PSN)",
         "Epoch - Super Cassette Vision",
-        "Sega - SG-1000 - SC-3000",
         "Microsoft - Xbox One (Digital) (CDN)",
         "Totally Unknown Maker - Imaginary Console",
     ] {
@@ -820,7 +819,6 @@ fn different_or_extended_machines_get_no_system_by_themselves() {
         "Tangerine Oric Telestrat - Games",
         "Dragon Data Dragon Alpha - Applications",
         "Dragon Data Dragon Beta - Applications",
-        "Nintendo DSi - Games",
         "Atari Falcon030 - Games",
         "Commodore C64DTV - Games",
         "Commodore C65 - Games",
@@ -830,6 +828,32 @@ fn different_or_extended_machines_get_no_system_by_themselves() {
             !matches!(tosec(name), CatalogueRecognition::Games { .. }),
             "{name}"
         );
+    }
+}
+
+/// The DSi became a system of its own, so its list names that system and not
+/// the DS.
+#[test]
+fn a_dsi_list_is_the_dsis_own_not_the_ds() {
+    let recognition = tosec("Nintendo DSi - Games");
+    assert!(
+        matches!(
+            recognition,
+            CatalogueRecognition::Games { platform, .. } if platform == "Nintendo DSi"
+        ),
+        "{recognition:?}"
+    );
+}
+
+/// One No-Intro list for two systems: neither is picked for the person.
+#[test]
+fn the_sg_1000_and_sc_3000_list_names_both_and_picks_neither() {
+    match no_intro("Sega - SG-1000 - SC-3000") {
+        CatalogueRecognition::Ambiguous { mut platforms } => {
+            platforms.sort_unstable();
+            assert_eq!(platforms, ["SC-3000", "SG-1000"]);
+        }
+        other => panic!("{other:?}"),
     }
 }
 

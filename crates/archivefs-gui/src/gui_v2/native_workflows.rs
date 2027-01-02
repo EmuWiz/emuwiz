@@ -199,6 +199,9 @@ pub(super) struct NativeWorkflows {
     /// Stage B: the next Play is plain, without the cheats ("Play without
     /// cheats"). Consumed by that Play.
     plain_next: bool,
+    /// The cheats switched on in the file EmuWiz wrote for the game on screen
+    /// (read on a worker; see `launch_readiness_page::installed_cheats`).
+    installed: Option<InstalledEntry>,
     /// The game whose "Play once using …" set the in-memory one-time
     /// emulator choice. It is dropped as soon as that Play has started, was
     /// refused or stopped waiting, so the next Play asks again; nothing of
@@ -1018,6 +1021,7 @@ impl NativeWorkflows {
             choice_cancelled: None,
             copies_changed: None,
             plain_next: false,
+            installed: None,
             play_once_for: None,
             card_play_refused: None,
             saved_source_history: SavedSourceHistory::default(),
@@ -2245,7 +2249,45 @@ impl NativeWorkflows {
         }
         summary.attempt = self.launch_attempts.for_game(game_id).cloned();
         summary.cheat_notes = self.app.launch_retroarch.cheat_notes_for_content(path);
+        summary.cheats_line = self.cheats_line(context, path, &input);
+        if self.play_pending() == Some(game_id)
+            && self
+                .installed
+                .as_ref()
+                .is_some_and(|entry| entry.content == path && entry.pending.is_some())
+        {
+            summary
+                .warnings
+                .insert(0, "Checking the cheats that are on for this game…".into());
+        }
         (summary, input)
+    }
+
+    /// The line under Play: the cheats that are on in the file Cheats & Mods
+    /// keeps for this game, from the file as it is now.
+    fn cheats_line(
+        &mut self,
+        context: &egui::Context,
+        path: &Path,
+        input: &launch_readiness_page::LaunchReadinessInput,
+    ) -> Option<(String, Option<ReadinessAction>)> {
+        use launch_readiness_page::installed_cheats::{CardButton, card_words};
+        let state = self
+            .installed_for(
+                context,
+                path,
+                std::time::Duration::from_secs(5),
+                true,
+                Some(input),
+            )?
+            .clone();
+        let (words, button) = card_words(&state)?;
+        let action = match button {
+            CardButton::PlayWithoutCheats => Some(ReadinessAction::PlayWithoutCheats),
+            CardButton::UseForThisGame => Some(ReadinessAction::UseSavedCheats),
+            CardButton::None => None,
+        };
+        Some((words, action))
     }
 
     /// The switches of the game at `path`, while it runs with cheats.
@@ -2319,6 +2361,16 @@ impl NativeWorkflows {
         }
         if action == ReadinessAction::PlayWithoutCheats {
             return self.play_without_cheats(context, game_id);
+        }
+        if action == ReadinessAction::UseSavedCheats {
+            let path = self
+                .selected
+                .clone()
+                .filter(|_| self.selected_game == Some(game_id));
+            if let Some(path) = path {
+                self.use_earlier_cheats(context, &path);
+            }
+            return None;
         }
         if action == ReadinessAction::PlayFromZip {
             self.press_play_from_zip(context, game_id);
@@ -2640,6 +2692,151 @@ impl NativeWorkflows {
         PlayOutcome::Started
     }
 
+    /// What the cheat file EmuWiz keeps for this game has switched on. Read on
+    /// a worker (the game file is fingerprinted there, never on the window's
+    /// thread). An answer no older than `fresh` is returned; an older one is
+    /// read again, and is still returned meanwhile when `stale_ok` (the game's
+    /// page keeps showing the last answer; Play never uses a stale one).
+    /// With `input`, also what Play does with them as the game is set up now;
+    /// an answer for another route is never shown.
+    pub(super) fn installed_for(
+        &mut self,
+        context: &egui::Context,
+        content: &Path,
+        fresh: std::time::Duration,
+        stale_ok: bool,
+        input: Option<&launch_readiness_page::LaunchReadinessInput>,
+    ) -> Option<&launch_readiness_page::installed_cheats::InstalledState> {
+        // A drive that does not answer must not hold Play for ever.
+        const PATIENCE: std::time::Duration = std::time::Duration::from_secs(15);
+        if self.installed.as_ref().is_some_and(|entry| {
+            entry.content != content || (input.is_some() && entry.route != route_of(input))
+        }) {
+            self.installed = None;
+        }
+        if let Some(entry) = self.installed.as_mut() {
+            let polled = entry.pending.as_ref().map(|(_, rx)| rx.try_recv());
+            match polled {
+                Some(Ok(state)) => {
+                    entry.state = Some(state);
+                    entry.took = entry
+                        .pending
+                        .as_ref()
+                        .map_or(std::time::Duration::ZERO, |(began, _)| began.elapsed());
+                    entry.at = std::time::Instant::now();
+                    entry.pending = None;
+                }
+                Some(Err(TryRecvError::Empty)) => {
+                    if entry
+                        .pending
+                        .as_ref()
+                        .is_some_and(|(at, _)| at.elapsed() > PATIENCE)
+                    {
+                        entry.pending = None;
+                        entry.at = std::time::Instant::now();
+                        entry.state = Some(storage_did_not_answer());
+                    }
+                }
+                Some(Err(TryRecvError::Disconnected)) => entry.pending = None,
+                None => {}
+            }
+        }
+        let written_now = launch_readiness_page::installed_cheats::CHEAT_FILE_WRITES
+            .load(std::sync::atomic::Ordering::SeqCst);
+        // The page looks again seldom when a look is slow (a large game on
+        // slow storage), so that an open page does not keep a drive busy.
+        let fresh = match &self.installed {
+            Some(entry) if stale_ok => fresh.max(entry.took * 50),
+            _ => fresh,
+        };
+        let needs = match &self.installed {
+            None => true,
+            Some(entry) => {
+                entry.pending.is_none()
+                    && (entry.at.elapsed() > fresh || entry.writes != written_now)
+            }
+        };
+        if needs {
+            self.spawn_installed(context, content, false, input);
+        }
+        let entry = self.installed.as_ref()?;
+        let current =
+            entry.pending.is_none() && entry.at.elapsed() <= fresh && entry.writes == written_now;
+        if current || stale_ok {
+            entry.state.as_ref()
+        } else {
+            None
+        }
+    }
+
+    fn spawn_installed(
+        &mut self,
+        context: &egui::Context,
+        content: &Path,
+        tie: bool,
+        input: Option<&launch_readiness_page::LaunchReadinessInput>,
+    ) {
+        let Ok(data_dir) = archivefs_core::app_dirs::data_dir() else {
+            return;
+        };
+        let writes = launch_readiness_page::installed_cheats::CHEAT_FILE_WRITES
+            .load(std::sync::atomic::Ordering::SeqCst);
+        // Counted against the storage's reader budget. None is free while the
+        // storage does not answer: the page asks again at a later look, and
+        // Play (which waits for this) is told so.
+        let Some(permit) = crate::storage_gate::permit(content) else {
+            if input.is_none() {
+                self.installed = Some(InstalledEntry {
+                    content: content.to_path_buf(),
+                    route: None,
+                    at: std::time::Instant::now(),
+                    writes,
+                    state: Some(storage_did_not_answer()),
+                    took: std::time::Duration::ZERO,
+                    pending: None,
+                });
+            }
+            return;
+        };
+        let (sender, receiver) = mpsc::channel();
+        let game = content.to_path_buf();
+        let repaint = context.clone();
+        let route = route_of(input);
+        let input = input.cloned();
+        std::thread::spawn(move || {
+            let _permit = permit;
+            if tie {
+                // The person said these cheats are for this game: tie them to
+                // the contents as they are now. A refusal shows in the state.
+                let _ = archivefs_core::patch_manager::tie_to_current_contents(&game, &data_dir);
+            }
+            let mut state = launch_readiness_page::installed_cheats::state(&game, &data_dir);
+            if let Some(input) = input.filter(|_| !state.on.is_empty()) {
+                state.play =
+                    launch_readiness_page::installed_cheats::play_use(&input, &state.written);
+            }
+            let _ = sender.send(state);
+            repaint.request_repaint();
+        });
+        let old = self.installed.take().and_then(|entry| entry.state);
+        self.installed = Some(InstalledEntry {
+            content: content.to_path_buf(),
+            route,
+            at: std::time::Instant::now(),
+            writes,
+            state: old,
+            took: std::time::Duration::ZERO,
+            pending: Some((std::time::Instant::now(), receiver)),
+        });
+    }
+
+    /// "Use them for this game": ties the cheat file to the game's contents as
+    /// they are now, after which Play uses it.
+    pub(super) fn use_earlier_cheats(&mut self, context: &egui::Context, content: &Path) {
+        self.app.launch_retroarch.forget_not_used(content);
+        self.spawn_installed(context, content, true, None);
+    }
+
     /// Stage B: Play once without the cheats turned on in Game Details
     /// (offered when the saves cannot be protected or the cheats not used).
     pub(super) fn play_without_cheats(
@@ -2773,6 +2970,29 @@ impl NativeWorkflows {
                 if !self.disc_saves_clear(&context, game_id, asked, &request) {
                     return PlayOutcome::Waiting;
                 }
+                // The cheats switched on in the file EmuWiz wrote for this game
+                // are read on a worker (the game file is fingerprinted there):
+                // Play waits for its answer, and "Play without cheats" does not.
+                let installed = match &*request {
+                    launch_readiness_page::TypedLaunchRequest::RetroArch(r, None)
+                        if !self.plain_next
+                            && !archivefs_core::archive_mount_stage::is_staged_request(
+                                &r.selected_content_path,
+                                &r.expected_platform_id,
+                            ) =>
+                    {
+                        // Never an old answer: a cheat may just have been written.
+                        let fresh = std::time::Duration::from_secs(2);
+                        match self
+                            .installed_for(&context, &r.selected_content_path, fresh, false, None)
+                            .cloned()
+                        {
+                            Some(found) => Some(found),
+                            None => return PlayOutcome::Waiting,
+                        }
+                    }
+                    _ => None,
+                };
                 self.play_asked = None;
                 self.play_shown_firmware = None;
                 // Stage B: cheats saved for this game in Game Details (those
@@ -2799,6 +3019,72 @@ impl NativeWorkflows {
                     );
                     self.app.launch_system_trial = None;
                     return PlayOutcome::Started;
+                }
+                // A cheat switched on in Cheats & Mods (RetroArch's own cheat
+                // file, written by EmuWiz for this game's exact contents and
+                // unchanged): RetroArch does not use it at a plain Play, so it
+                // goes through the same checked cheat launch, only with those
+                // cheats. Never after "Play without cheats"; a refusal says
+                // why and the plain Play stays.
+                let mut not_used = None;
+                // "Play without cheats" while RetroArch's own settings switch
+                // them on at every start: said, never passed over in silence.
+                if plain
+                    && let launch_readiness_page::TypedLaunchRequest::RetroArch(r, _) = &*request
+                    && self.installed.as_ref().is_some_and(|entry| {
+                        entry.content == r.selected_content_path
+                            && entry.state.as_ref().is_some_and(|state| {
+                                !state.on.is_empty()
+                                    && state.play
+                                        == launch_readiness_page::installed_cheats::PlayUse::ByItself
+                            })
+                    })
+                {
+                    not_used = Some((
+                        r.clone(),
+                        launch_readiness_page::installed_cheats::MAY_START_ANYWAY.into(),
+                    ));
+                }
+                if !plain
+                    && let launch_readiness_page::TypedLaunchRequest::RetroArch(r, None) = &*request
+                    && let Some(found) =
+                        installed.filter(|found| found.note.is_some() || !found.on.is_empty())
+                {
+                    if let Some(note) = found.note.clone() {
+                        not_used = Some((r.clone(), note));
+                    } else {
+                        match launch_readiness_page::installed_cheats::offer_from(r, found.written)
+                        {
+                            launch_readiness_page::installed_cheats::Offer::Use {
+                                choice,
+                                note,
+                            } => {
+                                let claim = launch_readiness_page::use_claim(
+                                    &input,
+                                    self.app.emulator_readiness.launch_choices.once.as_ref(),
+                                );
+                                launch_readiness_page::launch_choice::ClaimedStart::offer_claim(
+                                    &mut self.app.launch_retroarch,
+                                    claim,
+                                );
+                                self.app.launch_retroarch.start_installed_cheats(
+                                    r.clone(),
+                                    *choice,
+                                    note,
+                                );
+                                launch_readiness_page::launch_choice::ClaimedStart::offer_claim(
+                                    &mut self.app.launch_retroarch,
+                                    None,
+                                );
+                                self.app.launch_system_trial = None;
+                                return PlayOutcome::Started;
+                            }
+                            launch_readiness_page::installed_cheats::Offer::Ordinary(why) => {
+                                not_used = Some((r.clone(), why));
+                            }
+                            launch_readiness_page::installed_cheats::Offer::Nothing => {}
+                        }
+                    }
                 }
                 // The same for a PlayStation 2 disc: its turned-on cheats as
                 // this game's PNACH, through the checked PCSX2 cheat launch.
@@ -2836,6 +3122,9 @@ impl NativeWorkflows {
                     &mut self.app.launch_amiga_whdload,
                     claim,
                 );
+                if let Some((r, why)) = not_used {
+                    self.app.launch_retroarch.note_not_used(&r, why);
+                }
                 // A one-time "Try anyway" is consumed by this attempt.
                 self.app.launch_system_trial = None;
                 PlayOutcome::Started
@@ -3535,15 +3824,23 @@ impl NativeWorkflows {
         &mut self,
         ui: &mut egui::Ui,
         environment: Option<&EnvironmentSnapshot>,
-    ) -> bool {
+    ) -> SetupPageAnswer {
         // First, so it is seen without scrolling past every emulator.
-        self.app.emulator_readiness.show_xemu_drive(ui);
+        if !super::setup_target::hides(ui.ctx(), "xemu") {
+            self.app.emulator_readiness.show_xemu_drive(ui);
+        }
         let recheck = environment
             .is_some_and(|environment| lifecycle_setup_panel(ui, environment, &mut self.app));
         let context = ui.ctx().clone();
         self.app
             .navigate_to_main_view(crate::navigation::MainView::EmulatorSetup);
         self.app.show_emulator_setup_page(ui, &context);
+        let open_bios = super::setup_target::is_alone(&context)
+            && self
+                .app
+                .emulator_readiness
+                .bios_projection_page
+                .show_for_emulator(ui);
         // Updates sit below the page's own primary action so that action
         // stays visible without scrolling.
         ui.separator();
@@ -3554,7 +3851,7 @@ impl NativeWorkflows {
             .emulator_readiness
             .emulator_inventory_page
             .show_blue(ui, emulator_running);
-        recheck
+        SetupPageAnswer { recheck, open_bios }
     }
 
     fn poll_native_repairs(&mut self, context: &egui::Context) {
@@ -8532,6 +8829,36 @@ mod lifecycle_setup_journey_tests {
             }
         ));
     }
+
+    #[test]
+    fn the_setup_page_never_sends_people_to_itself() {
+        for (said, here) in [
+            (
+                "No PCSX2 that Play can start was found. Set one up in Emulator Setup.",
+                "No PCSX2 that Play can start was found. Set one up below.",
+            ),
+            (
+                "The Cemu you chose can't be used: it is gone. Open Emulator Setup to choose again.",
+                "The Cemu you chose can't be used: it is gone. Choose again.",
+            ),
+        ] {
+            assert_eq!(super::on_this_page(said), here);
+        }
+    }
+}
+
+/// What Emulator Setup asks of the window after a draw.
+pub(super) struct SetupPageAnswer {
+    /// A program was chosen since the last setup check.
+    pub recheck: bool,
+    pub open_bios: bool,
+}
+
+/// A sentence written for the Play page, on the page it sends people to.
+fn on_this_page(sentence: &str) -> String {
+    sentence
+        .replace("Open Emulator Setup to choose", "Choose")
+        .replace(" in Emulator Setup", " below")
 }
 
 fn lifecycle_setup_panel(
@@ -8539,8 +8866,13 @@ fn lifecycle_setup_panel(
     environment: &EnvironmentSnapshot,
     app: &mut ArchiveFsApp,
 ) -> bool {
-    ui.heading("Your emulators");
-    ui.label("Each emulator shows every copy EmuWiz found and which one starts your games. Press Use this installation to change it. EmuWiz installs or updates an emulator only after you confirm it, or by itself where you switched on automatic updates.");
+    let alone = super::setup_target::is_alone(ui.ctx());
+    ui.heading(if alone {
+        "Installed copies"
+    } else {
+        "Your emulators"
+    });
+    ui.label(if alone { "Every copy EmuWiz found, and which one starts your games. Press Use this installation to change it. Nothing is installed or updated until you confirm it, or by itself where you switched on automatic updates." } else { "Each emulator shows every copy EmuWiz found and which one starts your games. Press Use this installation to change it. EmuWiz installs or updates an emulator only after you confirm it, or by itself where you switched on automatic updates." });
     if let Some(copy) = crate::emulator_install_choice::unreadable_choices_file() {
         ui.colored_label(
             egui::Color32::from_rgb(235, 120, 100),
@@ -8943,21 +9275,78 @@ fn lifecycle_open_once(ui: &mut egui::Ui, copy: &crate::emulator_download_page::
     if first_time {
         ui.label("This version starts with its own empty settings. Open it once, then Play works.");
     }
+    let label = if !first_time {
+        "Open this version"
+    } else {
+        "Open this version once to set it up"
+    };
+    let (emulator_id, install_id) = (copy.emulator_id.clone(), copy.install_id.clone());
+    let closed = open_once_button(ui, &key, label, move || {
+        archivefs_core::app_dirs::data_dir()
+            .map_err(|error| error.to_string())
+            .and_then(|root| {
+                archivefs_core::managed_emulator_install::beside::open_beside_once(
+                    &root,
+                    &emulator_id,
+                    &install_id,
+                )
+            })
+    });
+    if closed {
+        // Look at the folders again after it was closed.
+        ui.data_mut(|data| data.remove_temp::<bool>(own_settings_key));
+    }
+}
+
+/// The player's own copy that Play can't use only because it was never
+/// opened: the button that does what the sentence above it asks for.
+fn lifecycle_open_own_once(
+    ui: &mut egui::Ui,
+    installation: &archivefs_core::emulator_lifecycle::EmulatorLifecycleInstallation,
+) {
+    let Some(program) = lifecycle_needs_first_start(installation) else {
+        return;
+    };
+    let program = program.to_path_buf();
+    open_once_button(
+        ui,
+        &format!("own/{}", program.display()),
+        "Open it once to make its settings",
+        move || archivefs_core::managed_emulator_install::first_start::open_own_copy_once(&program),
+    );
+}
+
+/// The program of a copy whose one missing step is its first start.
+fn lifecycle_needs_first_start(
+    installation: &archivefs_core::emulator_lifecycle::EmulatorLifecycleInstallation,
+) -> Option<&std::path::Path> {
+    use archivefs_core::launch::installation_support::{LaunchSupport, NEEDS_FIRST_START};
+    match &installation.launch_support {
+        LaunchSupport::NotLaunchableYet { reason } if reason == NEEDS_FIRST_START => {
+            lifecycle_executable_path(&installation.exact_binding)
+        }
+        _ => None,
+    }
+}
+
+/// One copy opened by itself: its button, and what is happening with it. The
+/// start runs on a worker. Returns whether the copy was closed just now.
+fn open_once_button(
+    ui: &mut egui::Ui,
+    key: &str,
+    label: &str,
+    open: impl FnOnce() -> Result<archivefs_core::launch::process_spawn::WatchedProcess, String>
+    + Send
+    + 'static,
+) -> bool {
     let mut start = false;
+    let mut closed_now = false;
     {
         let Ok(mut map) = OPEN_ONCE.lock() else {
-            return;
+            return false;
         };
-        let mut closed_now = false;
-        match map.get_mut(&key) {
-            None => {
-                let label = if !first_time {
-                    "Open this version"
-                } else {
-                    "Open this version once to set it up"
-                };
-                start = ui.button(label).clicked();
-            }
+        match map.get_mut(key) {
+            None => start = ui.button(label).clicked(),
             Some(OpenOnce::Opening) => {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -8988,31 +9377,20 @@ fn lifecycle_open_once(ui: &mut egui::Ui, copy: &crate::emulator_download_page::
             }
         }
         if closed_now {
-            // Look at the folders again after it was closed.
-            ui.data_mut(|data| data.remove_temp::<bool>(own_settings_key));
-            map.insert(key.clone(), OpenOnce::Closed);
+            map.insert(key.to_owned(), OpenOnce::Closed);
             note_installations_changed(ui.ctx());
         }
         if start {
-            map.insert(key.clone(), OpenOnce::Opening);
+            map.insert(key.to_owned(), OpenOnce::Opening);
         }
     }
     if start {
-        let (emulator_id, install_id) = (copy.emulator_id.clone(), copy.install_id.clone());
-        let context = ui.ctx().clone();
+        let (key, context) = (key.to_owned(), ui.ctx().clone());
         std::thread::spawn(move || {
-            let result = archivefs_core::app_dirs::data_dir()
-                .map_err(|error| error.to_string())
-                .and_then(|root| {
-                    archivefs_core::managed_emulator_install::beside::open_beside_once(
-                        &root,
-                        &emulator_id,
-                        &install_id,
-                    )
-                });
+            let result = open();
             if let Ok(mut map) = OPEN_ONCE.lock() {
                 map.insert(
-                    format!("{emulator_id}/{install_id}"),
+                    key,
                     match result {
                         Ok(process) => OpenOnce::Open(process),
                         Err(reason) => OpenOnce::Failed(reason),
@@ -9022,6 +9400,7 @@ fn lifecycle_open_once(ui: &mut egui::Ui, copy: &crate::emulator_download_page::
             context.request_repaint();
         });
     }
+    closed_now
 }
 
 /// "Another version" on one emulator's card: the copies EmuWiz installed beside
@@ -9342,7 +9721,9 @@ fn lifecycle_setup_installations(
     play_states: &BTreeMap<String, super::environment::PlayState>,
     app: &mut ArchiveFsApp,
 ) -> bool {
-    let (view, pending) = lifecycle_setup_view_checked(projections, choices, checked);
+    let (mut view, pending) = lifecycle_setup_view_checked(projections, choices, checked);
+    let alone = super::setup_target::is_alone(ui.ctx());
+    view.retain(|projection| !super::setup_target::hides(ui.ctx(), &projection.emulator_id));
     if let Some(emulator) = super::setup_target::take_not_installed(ui, |wanted| {
         view.iter()
             .find(|projection| wanted(&projection.emulator_id))
@@ -9421,14 +9802,14 @@ fn lifecycle_setup_installations(
                         },
                     ));
                 }
-                ui.label(&play.sentence);
+                ui.label(on_this_page(&play.sentence));
             }
             // One card per emulator, shut to its name and one state word; it
             // opens on its own for the emulator a button asked for, one that
             // needs a choice, and one whose chosen copy has gone.
             // With a button's request only that emulator opens (the others stay
             // one line each); without one, those that need a choice open.
-            let open_at_first = if test_opens_all_cards() {
+            let open_at_first = if alone || test_opens_all_cards() {
                 true
             } else if super::setup_target::any_requested(ui) {
                 super::setup_target::is_requested(ui, &projection.emulator_id)
@@ -9437,7 +9818,8 @@ fn lifecycle_setup_installations(
                     || (projection.installations.len() > 1 && projection.selected.is_none())
             };
             egui::CollapsingHeader::new("Copies found and settings")
-                .id_salt(("emulator-card-open", &projection.emulator_id))
+                // Its own page opens it whatever was shut in the full list.
+                .id_salt(("emulator-card-open", &projection.emulator_id, alone))
                 .default_open(open_at_first)
                 .show(ui, |ui| {
             if pending.contains(&projection.emulator_id) {
@@ -9570,6 +9952,7 @@ fn lifecycle_setup_installations(
                         ui.label(format!("Flatpak app: {app_id}"));
                     }
                     ui.label(installation.launch_support.label());
+                    lifecycle_open_own_once(ui, installation);
                     // Said before the choice is saved; the button stays, so
                     // the player may still choose it.
                     if let Some(note) =
@@ -10411,6 +10794,47 @@ fn pending_play_is_live(pending: Option<(i64, u64)>, game: i64, pass: u64) -> bo
     pending.is_some_and(|(pending_game, seen)| pending_game == game && pass <= seen + 2)
 }
 
+/// The route Play takes as the game is set up now.
+fn route_of(
+    input: Option<&launch_readiness_page::LaunchReadinessInput>,
+) -> Option<archivefs_core::launch::planning::LaunchTarget> {
+    let launch_readiness_page::LaunchReadinessInput::Plan { plan, .. } = input? else {
+        return None;
+    };
+    launch_readiness_summary::selected_candidate(plan).map(|candidate| candidate.target.clone())
+}
+
+fn storage_did_not_answer() -> launch_readiness_page::installed_cheats::InstalledState {
+    launch_readiness_page::installed_cheats::InstalledState {
+        written: archivefs_core::patch_manager::WrittenCht::None,
+        on: Vec::new(),
+        play: Default::default(),
+        note: Some(
+            "The game's storage did not answer in time, so its cheats were not checked.".into(),
+        ),
+    }
+}
+
+/// The record of one game's cheat file and when it was read.
+struct InstalledEntry {
+    content: PathBuf,
+    /// The launch route the answer's `play` is about.
+    route: Option<archivefs_core::launch::planning::LaunchTarget>,
+    at: std::time::Instant,
+    /// The write count when the read started; a later write makes it old.
+    writes: u64,
+    state: Option<launch_readiness_page::installed_cheats::InstalledState>,
+    /// How long the last look took.
+    took: std::time::Duration,
+    pending: Option<PendingRead>,
+}
+
+/// A read of the cheat file in progress: when it began, and its answer.
+type PendingRead = (
+    std::time::Instant,
+    mpsc::Receiver<launch_readiness_page::installed_cheats::InstalledState>,
+);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PlayOutcome {
     Started,
@@ -10425,6 +10849,7 @@ pub(super) fn route_for_action(action: ReadinessAction, game_id: i64) -> Option<
         ReadinessAction::RecheckReadiness
         | ReadinessAction::CancelCheck
         | ReadinessAction::LookUpOnline
+        | ReadinessAction::UseSavedCheats
         | ReadinessAction::PlayFromZip
         | ReadinessAction::InstallRatarmount
         | ReadinessAction::UseOtherCopy(_)
