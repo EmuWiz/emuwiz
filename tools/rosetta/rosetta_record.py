@@ -7,7 +7,7 @@ record up by that key; this runner is the only writer. A record is never removed
 
 A finding in a record is 'experimental', 'proven_in_emulator' when a targeted check passed, or 'verified' when promote() found all four
 requirements met. Nothing else in the tools may write 'verified':
-that word is set only by verify(), and verify() accepts only an explicit pass from the emulator check it is given."""
+that word is set only by promote(), and a proof comes only from an explicit pass of the emulator check."""
 import datetime, hashlib, ipaddress, json, os
 from urllib.parse import urlsplit
 
