@@ -49,7 +49,7 @@ impl State {
     }
 
     /// The system the pass about to start is for; `None` for an automatic one.
-    pub(super) fn begin_system(&mut self) -> Option<String> {
+    pub(in crate::gui_v2) fn begin_system(&mut self) -> Option<String> {
         self.system_now = self.wanted.clone();
         self.system_now.clone()
     }
