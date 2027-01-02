@@ -632,8 +632,20 @@ impl Artwork {
                 .is_some_and(|index| index.late.get().is_some())
         {
             self.late_taken = true;
-            self.pictures
-                .retain(|_, picture| !matches!(picture, Picture::Missing));
+            // One that is not to be shown by itself goes from the window too.
+            let held_back = (self.index.as_ref())
+                .map(|index| index.games_held_back())
+                .unwrap_or_default();
+            self.pictures.retain(|key, picture| {
+                !matches!(picture, Picture::Missing) && !held_back.contains(&key.game)
+            });
+            self.pending.retain(|key, cancel| {
+                let held_back = held_back.contains(&key.game);
+                if held_back {
+                    cancel.store(true, Ordering::Relaxed);
+                }
+                !held_back
+            });
             context.request_repaint();
         }
         // Bound uploads per frame; the bounded reply channel supplies backpressure.
@@ -1313,6 +1325,39 @@ mod tests {
             wait_for(&mut artwork, &context, second),
             "recovered cover never became ready"
         );
+    }
+
+    #[test]
+    fn a_cover_on_screen_goes_once_it_is_known_to_be_shared() {
+        let directory = tempfile::tempdir().unwrap();
+        let cover = directory.path().join("cover.png");
+        write_png(&cover);
+        let context = egui::Context::default();
+        let mut artwork =
+            Artwork::with_cache(context.clone(), Some(directory.path().join("cache")));
+        let mut index = MediaIndex::default();
+        for game in [3, 4] {
+            (index.covers).insert(game, Source::Local(cover.clone()));
+            index.by_name.insert(game);
+        }
+        artwork.index = Some(Arc::new(index));
+        for game in [3, 4] {
+            let key = artwork.request(game, Kind::Cover);
+            assert!(wait_for(&mut artwork, &context, key));
+        }
+        let mut late = crate::gui_v2::media_sources::Late::default();
+        late.set_aside.insert(3, cover);
+        assert!(artwork.index.as_ref().unwrap().late.set(late).is_ok());
+        artwork.begin_frame(&context);
+        let [gone, stays] = [3, 4].map(|game| artwork.request(game, Kind::Cover));
+        assert!(matches!(
+            artwork.pictures.get(&gone),
+            Some(Picture::Missing)
+        ));
+        assert!(matches!(
+            artwork.pictures.get(&stays),
+            Some(Picture::Ready { .. })
+        ));
     }
 
     #[test]

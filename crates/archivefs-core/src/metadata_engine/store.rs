@@ -550,6 +550,9 @@ impl GameRecord {
     }
 }
 
+/// The detail of a picture the person chose for the game.
+pub const CHOSEN_BY_HAND: &str = "your choice";
+
 #[derive(Debug, Clone)]
 pub struct MetadataStore {
     root: PathBuf,
@@ -1237,7 +1240,7 @@ pub fn add_candidates(
                     provider: Provider::Manual,
                     source_class: SourceClass::LocalOverride,
                     retrieved_at_unix_seconds: manual.set_at_unix_seconds,
-                    detail: "your choice".to_string(),
+                    detail: CHOSEN_BY_HAND.to_string(),
                     cache_path: Some(manual.path.clone()),
                 },
                 cached: true,

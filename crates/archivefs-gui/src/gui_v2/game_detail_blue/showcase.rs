@@ -248,8 +248,7 @@ impl App {
             .artwork
             .index
             .as_ref()
-            .and_then(|index| index.screenshots.get(&id))
-            .map_or(0, Vec::len);
+            .map_or(0, |index| index.screenshots_of(id).len());
         ui.add_space(theme::SPACE_MD);
         ui.label(theme::section_title("Screenshots"));
         if self.artwork.index.is_none() {

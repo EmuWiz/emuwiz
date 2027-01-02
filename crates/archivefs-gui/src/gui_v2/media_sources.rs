@@ -214,6 +214,8 @@ pub(super) struct MediaIndex {
     pub(super) romm_list: RommList,
     /// Games whose cover was matched by a file name or a title alone.
     pub(super) by_name: HashSet<i64>,
+    /// Games whose cover the person chose.
+    pub(super) chosen: HashSet<i64>,
     /// Covers found since, a link for each batch.
     pub(super) found: std::sync::OnceLock<Box<FoundCovers>>,
 }
@@ -279,6 +281,8 @@ pub(super) struct Late {
     /// Covers beside the games that are not shown by themselves, because the
     /// same picture is there for games with unrelated titles.
     pub set_aside: HashMap<i64, PathBuf>,
+    /// The same for screenshots.
+    pub screenshots_set_aside: HashMap<i64, PathBuf>,
 }
 
 impl Late {
@@ -287,6 +291,7 @@ impl Late {
             && self.screenshots.is_empty()
             && self.not_looked.is_empty()
             && self.set_aside.is_empty()
+            && self.screenshots_set_aside.is_empty()
     }
 
     /// Developer report: what the folders beside the games added to `index`.
@@ -382,6 +387,9 @@ pub(super) fn late_beside_games(
         }
         if let Some(picture) = beside.set_aside.take() {
             late.set_aside.insert(id, picture);
+        }
+        if let Some(picture) = beside.screenshot_set_aside.take() {
+            late.screenshots_set_aside.insert(id, picture);
         }
         if !cover
             && !late.covers.contains_key(&id)
@@ -774,15 +782,46 @@ impl MediaIndex {
     pub fn source(&self, game: i64, kind: Kind) -> Option<&Source> {
         match kind {
             Kind::Cover => self
-                .covers
-                .get(&game)
+                .own_cover(game)
                 .or_else(|| self.late.get()?.covers.get(&game))
                 .or_else(|| self.found_cover(game)),
-            Kind::Screenshot(index) => match self.screenshots.get(&game) {
-                Some(found) => found.get(index),
-                None => self.late.get()?.screenshots.get(&game)?.get(index),
-            },
+            Kind::Screenshot(index) => self.screenshots_of(game).get(index),
         }
+    }
+    /// The screenshots shown for the game.
+    pub(super) fn screenshots_of(&self, game: i64) -> &[Source] {
+        let late = self.late.get();
+        let aside = late.and_then(|late| late.screenshots_set_aside.get(&game));
+        match self.screenshots.get(&game).map(Vec::as_slice) {
+            // Found by name before the folder had been compared.
+            Some([Source::Local(shown)]) if Some(shown) == aside => &[],
+            Some(found) => found,
+            None => late
+                .and_then(|late| late.screenshots.get(&game))
+                .map_or(&[], Vec::as_slice),
+        }
+    }
+    /// The cover the index was made with. One found by name before the folder
+    /// had been compared is left out once [`Late::set_aside`] names it.
+    fn own_cover(&self, game: i64) -> Option<&Source> {
+        let cover = self.covers.get(&game)?;
+        let held_back = self.by_name.contains(&game)
+            && self.late.get().is_some_and(|late| {
+                matches!((late.set_aside.get(&game), cover),
+                    (Some(aside), Source::Local(shown)) if aside == shown)
+            });
+        (!held_back).then_some(cover)
+    }
+    /// Games with a picture beside them that is not shown by itself.
+    pub(super) fn games_held_back(&self) -> HashSet<i64> {
+        (self.late.get().into_iter())
+            .flat_map(|late| {
+                late.set_aside
+                    .keys()
+                    .chain(late.screenshots_set_aside.keys())
+            })
+            .copied()
+            .collect()
     }
     /// The cover beside the game that is not shown by itself, and whether the
     /// person chose it. `None` also when another cover is shown.
@@ -790,7 +829,9 @@ impl MediaIndex {
         let picture = self.late.get()?.set_aside.get(&game)?.as_path();
         match self.source(game, Kind::Cover) {
             None => Some((picture, false)),
-            Some(Source::Local(shown)) if shown == picture => Some((picture, true)),
+            Some(Source::Local(shown)) if shown == picture && self.chosen.contains(&game) => {
+                Some((picture, true))
+            }
             Some(_) => None,
         }
     }
@@ -798,8 +839,9 @@ impl MediaIndex {
     /// The game's cover was matched by a file name or a title alone: likely,
     /// but nothing about the game itself was checked.
     pub(super) fn cover_by_name(&self, game: i64) -> bool {
-        self.by_name.contains(&game)
-            || (!self.covers.contains_key(&game)
+        let own = self.own_cover(game).is_some();
+        own && self.by_name.contains(&game)
+            || (!own
                 && self
                     .late
                     .get()
@@ -1601,6 +1643,8 @@ impl MediaIndex {
                     detail.contains(archivefs_core::metadata_engine::beside_games::BY_NAME);
                 if beside || detail.ends_with(BY_TITLE) {
                     index.by_name.insert(id);
+                } else if detail == archivefs_core::metadata_engine::store::CHOSEN_BY_HAND {
+                    index.chosen.insert(id);
                 }
                 if let Some((_, source)) = artwork_candidates
                     .iter()
@@ -3069,11 +3113,31 @@ mod same_file_cover_tests {
         (index.covers).insert(2, Source::Local("/media/own.png".into()));
         index.covers.insert(3, Source::Local(aside.clone()));
         let mut late = Late::default();
-        for game in [1, 2, 3] {
+        index.chosen.insert(3);
+        // Found by name by an index made before the folder was compared, and
+        // one that a list of another program names for its game.
+        for game in [5, 6] {
+            index.covers.insert(game, Source::Local(aside.clone()));
+        }
+        index.by_name.insert(5);
+        let shot = Source::Local("/screenshots/aside.png".into());
+        for game in [1, 2] {
+            index.screenshots.insert(game, vec![shot.clone()]);
+        }
+        for game in [1, 2, 3, 5, 6] {
             late.set_aside.insert(game, aside.clone());
         }
+        (late.screenshots_set_aside).insert(1, "/screenshots/aside.png".into());
         assert!(!late.is_empty());
+        assert!(index.source(5, Kind::Cover).is_some());
         assert!(index.late.set(late).is_ok());
+        assert!(index.source(5, Kind::Cover).is_none());
+        assert!(!index.cover_by_name(5));
+        assert_eq!(index.cover_set_aside(5), Some((aside.as_path(), false)));
+        assert!(index.source(6, Kind::Cover).is_some());
+        assert_eq!(index.cover_set_aside(6), None);
+        assert!(index.source(1, Kind::Screenshot(0)).is_none());
+        assert_eq!(index.screenshots_of(2).len(), 1);
         assert_eq!(index.cover_set_aside(1), Some((aside.as_path(), false)));
         assert_eq!(index.cover_set_aside(2), None);
         assert_eq!(index.cover_set_aside(3), Some((aside.as_path(), true)));

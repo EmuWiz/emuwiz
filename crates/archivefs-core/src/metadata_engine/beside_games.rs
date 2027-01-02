@@ -90,7 +90,7 @@ pub struct BesideGames {
     /// because the same picture is there for games with unrelated titles.
     pub set_aside: Option<PathBuf>,
     /// The same for that game's screenshot.
-    screenshot_set_aside: bool,
+    pub screenshot_set_aside: Option<PathBuf>,
 }
 
 fn stem_of(game: &Path) -> Option<&str> {
@@ -784,7 +784,7 @@ impl BesideGames {
             reused: 0,
             truncated: false,
             set_aside: None,
-            screenshot_set_aside: false,
+            screenshot_set_aside: None,
         }
     }
 
@@ -1027,7 +1027,7 @@ impl BesideGames {
     /// system folder above, under the game's or its folder's name.
     pub fn for_game(&mut self, game: &Path) -> Vec<BesidePicture> {
         self.set_aside = None;
-        self.screenshot_set_aside = false;
+        self.screenshot_set_aside = None;
         let (Some(parent), Some(stem)) = (game.parent(), stem_of(game)) else {
             return Vec::new();
         };
@@ -1060,7 +1060,7 @@ impl BesideGames {
     fn find_in(&mut self, system: &Path, stems: &[&str]) -> Vec<BesidePicture> {
         let mut found: Vec<BesidePicture> = Vec::new();
         let mut set_aside = self.set_aside.take();
-        let mut screenshot_set_aside = self.screenshot_set_aside;
+        let mut screenshot_set_aside = self.screenshot_set_aside.take();
         for listing in self.system(system) {
             if found.iter().any(|picture| picture.kind == listing.kind) {
                 continue;
@@ -1069,22 +1069,27 @@ impl BesideGames {
             // what they have for this game is no better.
             let screenshot = listing.kind == AssetKind::Screenshot;
             if listing.kind == AssetKind::CoverFront && set_aside.is_some()
-                || screenshot && screenshot_set_aside
+                || screenshot && screenshot_set_aside.is_some()
             {
                 continue;
             }
-            if let Some(name) = (stems.iter()).find_map(|stem| listing.of_other_games.get(*stem)) {
-                if screenshot {
-                    screenshot_set_aside = true;
-                } else {
-                    set_aside = Some(listing.folder.join(name));
-                }
-                continue;
-            }
-            let Some(name) = stems.iter().find_map(|stem| listing.files.get(*stem)) else {
+            // Name by name: one shared under the folder's name does not take
+            // away what is there under the game's own.
+            let Some((name, shared)) = stems.iter().find_map(|stem| {
+                let own = listing.files.get(*stem).map(|name| (name, false));
+                own.or_else(|| Some((listing.of_other_games.get(*stem)?, true)))
+            }) else {
                 continue;
             };
             let path = listing.folder.join(name);
+            if shared {
+                if screenshot {
+                    screenshot_set_aside = Some(path);
+                } else {
+                    set_aside = Some(path);
+                }
+                continue;
+            }
             // Not looked at here: one look per picture is minutes on a slow
             // drive. Whoever opens the picture finds out if it went away.
             found.push(BesidePicture {
@@ -1285,6 +1290,15 @@ mod tests {
             assert_eq!(kinds("Felix Cat (World)"), [AssetKind::Screenshot]);
             // Only a cover is offered for choosing.
             assert_eq!(beside.set_aside, None);
+            beside.for_game(&system.join("Diveman (Asia).nes"));
+            let aside = system.join("screenshots/Diveman (Asia).jpg");
+            assert_eq!(beside.screenshot_set_aside, Some(aside));
+            // In a folder with such a name, but with its own picture.
+            let own = system.join("Diveman (Asia)/Felix Cat (World).nes");
+            let found = beside.for_game(&own);
+            let shown = system.join("screenshots/Felix Cat (World).jpg");
+            assert_eq!(found.last().map(|picture| &picture.path), Some(&shown));
+            assert_eq!(beside.screenshot_set_aside, None);
         }
     }
 
