@@ -1698,7 +1698,7 @@ impl SlowestGames {
         if self.games.len() < SLOWEST_KEPT || self.games.last().is_some_and(|last| total > last.0) {
             self.games
                 .push((total, index, path.to_path_buf(), step, took));
-            self.games.sort_by(|a, b| b.0.cmp(&a.0));
+            self.games.sort_by_key(|game| std::cmp::Reverse(game.0));
             self.games.truncate(SLOWEST_KEPT);
         }
     }
