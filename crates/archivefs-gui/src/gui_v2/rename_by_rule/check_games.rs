@@ -658,7 +658,18 @@ pub(super) fn advance_done(
 pub(super) const CARRYING_OVER: &str = "Carrying your earlier checks over\u{2026} the games will show their catalogue names in a moment; there is nothing to check yet.";
 
 /// What Mr Wizzy says when games wait for a check, in plain words.
-pub(super) fn wizzy_line(unchecked: usize, platform: Option<&str>) -> String {
+/// `all_before`: every one of them was checked before.
+pub(super) fn wizzy_line(unchecked: usize, platform: Option<&str>, all_before: bool) -> String {
+    if all_before {
+        let (subject, them) = match (unchecked, platform) {
+            (1, _) => ("This game was".to_owned(), "it"),
+            (n, Some(platform)) => (format!("These {n} {platform} games were"), "them"),
+            (n, None) => (format!("These {n} games were"), "them"),
+        };
+        return format!(
+            "{subject} checked before, but the lists or the files have changed since. Check {them} again, then rename."
+        );
+    }
     let subject = match (unchecked, platform) {
         (1, _) => "This game isn't".to_owned(),
         (n, Some(platform)) => format!("These {n} {platform} games aren't"),
@@ -1240,13 +1251,15 @@ mod tests {
 
     #[test]
     fn wizzy_says_what_to_do() {
-        let line = wizzy_line(32, Some("Dreamcast"));
+        let line = wizzy_line(32, Some("Dreamcast"), false);
         assert!(
             line.starts_with("These 32 Dreamcast games aren't checked"),
             "{line}"
         );
         assert!(line.contains("Check them now, then rename."), "{line}");
-        assert!(wizzy_line(1, None).starts_with("This game isn't checked"));
+        assert!(wizzy_line(1, None, false).starts_with("This game isn't checked"));
+        let before = wizzy_line(3066, Some("NEC PC-8801"), true);
+        assert!(before.starts_with("These 3066 NEC PC-8801 games were checked before"));
     }
 }
 

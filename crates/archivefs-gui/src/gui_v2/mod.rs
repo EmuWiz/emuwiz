@@ -5460,6 +5460,7 @@ impl eframe::App for App {
         if self.auto_identify.take_count_arrived() {
             self.rename_rule.count_arrived();
         }
+        self.show_counted_states();
         // Until the start has carried the earlier checks over, a check would
         // only repeat saved work: none is offered.
         let carrying = self.auto_identify.carrying_over();

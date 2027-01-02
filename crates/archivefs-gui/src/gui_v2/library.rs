@@ -388,6 +388,9 @@ pub(super) struct Game {
     /// The strongest other saved DAT evidence, when any applies (a negative
     /// only from this game's own platform's catalogue). `None`: not checked.
     pub dat_state: Option<archivefs_core::LibraryDatState>,
+    /// Where the collection's one count places a game without a verified
+    /// result ([`Library::take_counted`]); `None` until it is counted.
+    pub counted: Option<archivefs_core::dat::game_check::CheckState>,
     /// In memory only: this session's fresh per-game check established that
     /// the Library's earlier current match no longer holds. The database is
     /// unchanged; the next Library load re-derives everything from it.
@@ -703,6 +706,7 @@ impl Game {
         self.forget_title_without_read();
         self.saved_hashes = None;
         self.dat_state = None;
+        self.counted = None;
         self.dat_proof_invalidated = false;
         self.weak_storage = None;
     }
@@ -753,6 +757,7 @@ impl Game {
             title_doubt: None,
             saved_hashes: None,
             dat_state: None,
+            counted: None,
             dat_proof_invalidated: false,
             weak_storage: None,
             attention,
@@ -935,6 +940,7 @@ impl Game {
             return "Verified";
         }
         use archivefs_core::LibraryDatState;
+        use archivefs_core::dat::game_check::CheckState;
         match self.dat_state {
             Some(LibraryDatState::Verified) | Some(LibraryDatState::Probable) => "Possible match",
             Some(LibraryDatState::Ambiguous) => AMBIGUOUS_MATCH,
@@ -943,12 +949,16 @@ impl Game {
             }
             // Never "Verified": see `title_without_read_note`.
             Some(LibraryDatState::NoMatch) if self.counted_title().is_some() => "Title known",
-            Some(LibraryDatState::NoMatch) => "No catalogue match",
+            // That answer came from lists that have changed since.
+            Some(LibraryDatState::NoMatch) if self.counted == Some(CheckState::CheckedBefore) => {
+                CheckState::CheckedBefore.label()
+            }
+            Some(LibraryDatState::NoMatch) => CheckState::AbsentFromCatalogues.label(),
             None => match &self.weak_storage {
                 Some(found) => weak_storage_label(found.outcome),
                 // Never "Verified": see `title_without_read_note`.
                 None if self.title_without_read.is_some() => "Title known",
-                None => "Not checked",
+                None => self.counted.map_or("Not checked", CheckState::label),
             },
         }
     }
@@ -1067,6 +1077,8 @@ pub(super) struct Library {
     /// The start-up catalogue check's verdicts this was read with (see
     /// `dat_catalogue_picker::startup_verdicts_generation`).
     pub catalogue_verdicts: u64,
+    /// The count [`Game::counted`] was taken from (0: none yet).
+    pub counted_from: u64,
     /// Current catalogue rows only. A row that a current row confidently
     /// replaces is kept in [`Self::historical`], never listed as a second game.
     pub games: Vec<Game>,
@@ -1274,6 +1286,21 @@ impl Library {
         ));
     }
 
+    /// Takes over where the collection's count `made` places each game, so the
+    /// lists say what Identify Games and Rename Games say.
+    pub(super) fn take_counted(
+        &mut self,
+        made: u64,
+        states: &HashMap<i64, archivefs_core::dat::game_check::GameState>,
+    ) {
+        for game in &mut self.games {
+            game.counted = states
+                .get(&game.archive.id)
+                .and_then(archivefs_core::dat::game_check::GameState::open_state);
+        }
+        self.counted_from = made;
+    }
+
     /// Takes the split of `rebuilt` (which rows are listed, older locations
     /// and retired rows, with their indexes), keeping everything else this
     /// library already holds. Every listed row again waits for its checks
@@ -1296,6 +1323,7 @@ impl Library {
             ..
         } = rebuilt;
         self.games = games;
+        self.counted_from = 0;
         self.by_id = by_id;
         self.by_platform = by_platform;
         self.title_twins = title_twins;
@@ -2902,6 +2930,61 @@ mod tests {
             counts.text(),
             "1 verified · 1 verified this session · 1 previously matched"
         );
+    }
+
+    /// A game without a saved answer says on its card what the collection's one
+    /// count says of it; an answer saved since goes before an older count.
+    #[test]
+    fn a_game_without_an_answer_says_what_the_count_says() {
+        use archivefs_core::LibraryDatState::NoMatch;
+        use archivefs_core::dat::collection_counts::{Placed, RecheckCause, WaitingFor};
+        use archivefs_core::dat::game_check::{GameFacts, GameState};
+        let one = |placed| {
+            let game = Game::from_archive(fixture_archive());
+            let id = game.archive.id;
+            let mut library = super::Library {
+                games: vec![game],
+                ..Default::default()
+            };
+            let state = GameState {
+                placed,
+                facts: GameFacts::default(),
+            };
+            library.take_counted(7, &[(id, state)].into());
+            assert_eq!(library.counted_from, 7);
+            library.games.remove(0)
+        };
+        let again = || Placed::NeedsCheckingAgain {
+            later: false,
+            cause: RecheckCause::CatalogueChanged,
+        };
+        for (placed, label) in [
+            (Placed::Ready, "Awaiting first check"),
+            (again(), "Checked before"),
+            (
+                Placed::Waiting(WaitingFor::NetworkStorage),
+                "On network storage",
+            ),
+            (
+                Placed::Waiting(WaitingFor::KindNotListed),
+                "Kind of file not listed",
+            ),
+            (Placed::Waiting(WaitingFor::FileAccess), "Cannot be reached"),
+            // A count never makes a game verified.
+            (Placed::Verified, "Not checked"),
+        ] {
+            assert_eq!(one(placed).dat_identity_summary(), label);
+        }
+        let mut answered = one(Placed::Ready);
+        answered.dat_state = Some(NoMatch);
+        assert_eq!(answered.dat_identity_summary(), "No catalogue match");
+        answered.mark_dat_exact(None);
+        assert_eq!(answered.dat_identity_summary(), "Verified");
+        let mut before = one(again());
+        before.dat_state = Some(NoMatch);
+        assert_eq!(before.dat_identity_summary(), "Checked before");
+        before.forget_dat_evidence();
+        assert_eq!(before.dat_identity_summary(), "Not checked");
     }
 
     /// (id, title, platform, size, mtime, release year)

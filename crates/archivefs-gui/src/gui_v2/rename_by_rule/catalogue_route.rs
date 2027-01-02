@@ -147,7 +147,11 @@ pub(super) fn state_of(state: &RuleState, row: &RuleRow) -> Option<CheckState> {
             .err()
             .is_some_and(|why| why == NO_VERIFIED_NAME) =>
         {
-            CheckState::NotCheckedYet
+            state
+                .left_out_by_rule
+                .get(&row.source)
+                .copied()
+                .unwrap_or(CheckState::NotCheckedYet)
         }
         // Checked before (the saved check says so) and no installed list has
         // it: another list can change that, another check cannot.

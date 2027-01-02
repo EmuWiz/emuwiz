@@ -855,6 +855,7 @@ fn primary_category(b: &archivefs_core::dat::collection_counts::Buckets) -> &'st
         (b.needs_checking_again > 0, "recheck"),
         (waiting(WaitingFor::FileAccess), "waiting_file_access"),
         (waiting(WaitingFor::Catalogue), "no_catalogue"),
+        (waiting(WaitingFor::KindNotListed), "kind_not_listed"),
         (b.checked_unsettled > 0, "unsettled"),
         (b.ready_to_check > 0, "ready"),
         (b.tried_again_later > 0, "tried_again_later"),

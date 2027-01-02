@@ -90,9 +90,11 @@ pub(crate) struct Tally {
     /// `not_checked` wait for their first check.
     pub check_again: usize,
     /// Of `not_checked`: the file cannot be reached now
-    /// (`CheckState::StorageUnavailable`), so no check can start. A game on
-    /// network storage can be checked when asked: it awaits its first check.
+    /// (`CheckState::StorageUnavailable`), so no check can start.
     pub out_of_reach: usize,
+    /// Of `not_checked`: on network storage, read only when asked
+    /// (`CheckState::ReadWhenAsked`). None of them waits for its turn.
+    pub on_network: usize,
     /// No catalogue that could check them is installed.
     pub no_catalogue: usize,
     pub no_system: usize,
@@ -135,9 +137,11 @@ impl Tally {
             .unsettled_reasons
             .get(REASON_FORMAT_NOT_COVERED)
             .copied()
-            .unwrap_or_default();
+            .unwrap_or_default()
+            + waiting(WaitingFor::KindNotListed);
         self.out_of_reach += waiting(WaitingFor::FileAccess);
-        self.no_catalogue += waiting(WaitingFor::Catalogue);
+        self.on_network += waiting(WaitingFor::NetworkStorage);
+        self.no_catalogue += waiting(WaitingFor::Catalogue) + waiting(WaitingFor::KindNotListed);
         self.no_system += waiting(WaitingFor::SystemKnown);
         self.counted = true;
     }
@@ -145,7 +149,7 @@ impl Tally {
     /// The games awaiting their first check: what is left of `not_checked`.
     pub(crate) fn first_check(&self) -> usize {
         self.not_checked
-            .saturating_sub(self.check_again + self.out_of_reach)
+            .saturating_sub(self.check_again + self.out_of_reach + self.on_network)
     }
 
     fn before_the_count(games: usize, summary: &CheckSummary) -> Self {
@@ -234,6 +238,8 @@ fn can_be_checked(platform: &str, tally: &Tally) -> bool {
         && (!tally.counted || tally.not_checked > tally.out_of_reach)
 }
 
+/// Games that wait for the person, never for their turn.
+const ON_NETWORK: &str = "on network storage, read when you ask";
 pub(super) const NUMBERS_FOLLOW: &str = "The numbers follow when this check is done.";
 /// Beside a check whose results the numbers above do not hold yet.
 pub(super) const NUMBERS_BEFORE: &str = "The numbers above are from before this check.";
@@ -302,6 +308,7 @@ fn result_of_checks(tally: &Tally) -> String {
             tally.check_again,
             archivefs_core::dat::game_check::CHECKED_BEFORE,
         ),
+        (tally.on_network, ON_NETWORK),
         (tally.out_of_reach, "on storage that cannot be reached"),
         (tally.no_catalogue, "without a suitable catalogue"),
         (tally.not_listed, "checked, no catalogue match"),
@@ -613,6 +620,7 @@ impl App {
                         archivefs_core::dat::game_check::CHECKED_BEFORE,
                         Chip::Neutral,
                     ),
+                    (tally.on_network, ON_NETWORK, Chip::Neutral),
                     (tally.out_of_reach, "cannot be reached", Chip::Neutral),
                     (
                         tally.no_catalogue,
@@ -877,13 +885,14 @@ struct Advice {
 /// What else waits while a decision is asked for, as figures only: the button
 /// stays the decision's. Arcade sets are left out, as in [`advice`].
 fn also_waiting(cards: &[Card]) -> String {
-    let (mut first, mut again, mut no_list, mut away) = (0, 0, 0, 0);
+    let (mut first, mut again, mut no_list, mut away, mut network) = (0, 0, 0, 0, 0);
     for card in cards {
         if !card.platform.eq_ignore_ascii_case("Arcade") {
             first += card.tally.first_check();
             again += card.tally.check_again;
             no_list += card.tally.no_catalogue;
             away += card.tally.out_of_reach;
+            network += card.tally.on_network;
         }
     }
     let mut words = String::new();
@@ -908,8 +917,21 @@ fn also_waiting(cards: &[Card]) -> String {
             lists::games(no_list)
         ));
     }
+    words.push_str(&on_network_words(network));
     words.push_str(&out_of_reach_words(away));
     words
+}
+
+/// Games on network storage, which no background check reads by itself.
+fn on_network_words(games: usize) -> String {
+    if games == 0 {
+        return String::new();
+    }
+    format!(
+        " {} {} on network storage, which is read only when you ask.",
+        lists::games(games),
+        if games == 1 { "is" } else { "are" },
+    )
 }
 
 /// Games no check can get to now. Empty when there are none.
@@ -982,6 +1004,7 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
     let no_list: usize = cards.iter().map(|card| card.tally.no_catalogue).sum();
     let not_listed: usize = cards.iter().map(|card| card.tally.not_listed).sum();
     let away: usize = cards.iter().map(|card| card.tally.out_of_reach).sum();
+    let network: usize = cards.iter().map(|card| card.tally.on_network).sum();
     let no_list_too = |words: &mut String| {
         if no_list > 0 {
             words.push_str(&format!(
@@ -1008,6 +1031,7 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
             ));
         }
         no_list_too(&mut words);
+        words.push_str(&on_network_words(network));
         words.push_str(&out_of_reach_words(away));
         arcade_too(&mut words);
         return Some(Advice {
@@ -1027,6 +1051,7 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
             if again == 1 { "needs" } else { "need" },
         );
         no_list_too(&mut words);
+        words.push_str(&on_network_words(network));
         words.push_str(&out_of_reach_words(away));
         arcade_too(&mut words);
         return Some(Advice {
@@ -1045,6 +1070,7 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
              their first check.",
             lists::games(no_list),
         );
+        words.push_str(&on_network_words(network));
         words.push_str(&out_of_reach_words(away));
         arcade_too(&mut words);
         return Some(Advice {
@@ -1053,11 +1079,12 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
             opens: Some(Opens::Catalogues),
         });
     }
-    let mut words = if arcade_waits || away > 0 {
+    let mut words = if arcade_waits || away + network > 0 {
         "Everything I can check here now is checked.".to_owned()
     } else {
         "Everything I can check is checked. Nothing needs you here.".to_owned()
     };
+    words.push_str(&on_network_words(network));
     words.push_str(&out_of_reach_words(away));
     arcade_too(&mut words);
     if not_listed > 0 {

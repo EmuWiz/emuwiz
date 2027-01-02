@@ -415,6 +415,7 @@ pub(super) fn identity_wording(
     review: Option<&Review>,
 ) -> IdentityWording {
     use super::identity_review::{NoMatchReason, ReviewState};
+    use archivefs_core::dat::game_check::CheckState;
     let wording = |confidence, label, note: &'static str| IdentityWording {
         confidence,
         label,
@@ -517,7 +518,10 @@ pub(super) fn identity_wording(
                 "Unknown · system not known",
                 "No trusted system is on record for this file, so it cannot be looked up.",
             ),
-            ReviewState::NotCompared => hint("Not checked against a catalogue yet."),
+            ReviewState::NotCompared => hint(game.counted.map_or(
+                "Not checked against a catalogue yet.",
+                CheckState::no_answer_yet,
+            )),
             ReviewState::NoMatch(NoMatchReason::NotInData) => hint(
                 "Not in the installed catalogue for this system. That does not mean the file is bad.",
             ),

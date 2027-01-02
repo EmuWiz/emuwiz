@@ -2000,6 +2000,9 @@ pub(super) fn counts_text(c: &CollectionCounts) -> String {
             WaitingFor::Catalogue => {
                 "no catalogue available for this kind of game, nothing is read"
             }
+            WaitingFor::KindNotListed => {
+                "no installed catalogue covers this kind of file, nothing is read"
+            }
             WaitingFor::FileAccess => "file not reachable now",
             WaitingFor::NetworkStorage => {
                 "on network storage or an archive mount, read only when you opt in below or ask"
@@ -2066,6 +2069,12 @@ pub(super) fn system_lines(c: &CollectionCounts) -> Vec<String> {
         if let Some(n) = b.waiting.get(&WaitingFor::Catalogue) {
             why.push(format!(
                 "{} have no catalogue available for their system or kind of file: import one under Sources and Providers (nothing is read until one lists them)",
+                count(*n)
+            ));
+        }
+        if let Some(n) = b.waiting.get(&WaitingFor::KindNotListed) {
+            why.push(format!(
+                "{} are of a kind of file none of the installed catalogues covers: another list can change that, another check cannot",
                 count(*n)
             ));
         }

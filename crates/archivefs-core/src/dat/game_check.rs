@@ -94,11 +94,14 @@ pub enum CheckState {
     FileMissingFromDisk,
     /// The drive or folder the file lives on cannot be reached now.
     StorageUnavailable,
+    /// On network storage, which is read only when the person asks: it waits
+    /// for nobody's turn.
+    ReadWhenAsked,
     /// No catalogue for this system is installed.
     CatalogueNotInstalled,
     /// Catalogues that fit this system are installed, but none is assigned to it.
     CatalogueInstalledButUnassigned,
-    /// Read, but no installed catalogue lists this kind of file or checksum.
+    /// No installed catalogue lists this kind of file or checksum.
     FormatNotSupported,
     /// Read and compared, but the catalogues could not settle it.
     Inconclusive,
@@ -129,7 +132,7 @@ pub enum NextStep {
 impl CheckState {
     pub fn next_step(self) -> NextStep {
         match self {
-            Self::NotCheckedYet | Self::CheckedBefore => NextStep::CheckNow,
+            Self::NotCheckedYet | Self::CheckedBefore | Self::ReadWhenAsked => NextStep::CheckNow,
             Self::Verified => NextStep::Nothing,
             Self::FileMissingFromDisk | Self::StorageUnavailable => NextStep::ReconnectStorage,
             Self::CatalogueNotInstalled => NextStep::GetCatalogue,
@@ -137,6 +140,40 @@ impl CheckState {
             Self::FormatNotSupported => NextStep::AddCatalogueForFormat,
             Self::Inconclusive => NextStep::SeeEvidence,
             Self::AbsentFromCatalogues => NextStep::NameItYourself,
+        }
+    }
+
+    /// The few words a badge has room for, the same on every page.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NotCheckedYet => "Awaiting first check",
+            Self::CheckedBefore => "Checked before",
+            Self::FileMissingFromDisk => "File not found",
+            Self::StorageUnavailable => "Cannot be reached",
+            Self::ReadWhenAsked => "On network storage",
+            Self::CatalogueNotInstalled | Self::CatalogueInstalledButUnassigned => {
+                "No catalogue in use"
+            }
+            Self::FormatNotSupported => "Kind of file not listed",
+            Self::Inconclusive => "Checked, not settled",
+            Self::AbsentFromCatalogues => "No catalogue match",
+            Self::Verified => "Verified",
+        }
+    }
+
+    /// Why there is no answer yet, for a game without a saved result.
+    pub fn no_answer_yet(self) -> &'static str {
+        match self {
+            Self::CheckedBefore => "Checked before, to be checked again.",
+            Self::StorageUnavailable | Self::FileMissingFromDisk => {
+                "Its file cannot be reached now, so it cannot be checked."
+            }
+            Self::ReadWhenAsked => "On network storage: it is read when you ask.",
+            Self::FormatNotSupported => "No installed catalogue covers this kind of file.",
+            Self::CatalogueNotInstalled | Self::CatalogueInstalledButUnassigned => {
+                "No catalogue for this system is in use."
+            }
+            _ => "Awaiting its first check against a catalogue.",
         }
     }
 }
@@ -198,6 +235,10 @@ impl GameCheck {
                 "Not checked yet: no installed catalogue lists this kind of game, so nothing is read."
                     .into()
             }
+            CheckWhy::Waiting(WaitingFor::KindNotListed) => {
+                "Not checked yet: no installed catalogue covers this kind of file, so nothing is read. Another catalogue can change that, another check cannot."
+                    .into()
+            }
             CheckWhy::Waiting(WaitingFor::FileAccess) => {
                 "Not checked yet: the file cannot be reached right now (it is missing or its drive is not connected)."
                     .into()
@@ -236,8 +277,9 @@ impl GameCheck {
         match &self.why {
             CheckWhy::Ready
             | CheckWhy::TriedAgainLater
-            | CheckWhy::Waiting(WaitingFor::NetworkStorage)
             | CheckWhy::Waiting(WaitingFor::SystemKnown) => CheckState::NotCheckedYet,
+            CheckWhy::Waiting(WaitingFor::NetworkStorage) => CheckState::ReadWhenAsked,
+            CheckWhy::Waiting(WaitingFor::KindNotListed) => CheckState::FormatNotSupported,
             CheckWhy::NeedsCheckingAgain | CheckWhy::CheckedAgainLater => CheckState::CheckedBefore,
             CheckWhy::FileMoved => CheckState::FileMissingFromDisk,
             CheckWhy::Waiting(WaitingFor::FileAccess) => CheckState::StorageUnavailable,
@@ -277,7 +319,9 @@ impl GameCheck {
             }
             CheckWhy::Unsettled(_) => Some(CheckFix::SeeEvidence),
             CheckWhy::Waiting(WaitingFor::SystemKnown) => Some(CheckFix::SetSystem),
-            CheckWhy::Waiting(WaitingFor::Catalogue) => Some(CheckFix::AddCatalogue),
+            CheckWhy::Waiting(WaitingFor::Catalogue | WaitingFor::KindNotListed) => {
+                Some(CheckFix::AddCatalogue)
+            }
             CheckWhy::Waiting(WaitingFor::FileAccess) => Some(CheckFix::ReconnectStorage),
             CheckWhy::NoMatch | CheckWhy::FileMoved => None,
         }
@@ -334,6 +378,13 @@ impl GameState {
     /// arcade set or a game nothing could place.
     pub fn check(&self) -> Option<GameCheck> {
         self.placed.why().map(|why| GameCheck { why })
+    }
+
+    /// Where a game without a verified result stands, for a badge. [None] where
+    /// [`Self::check`] gives none: what verified it says more.
+    pub fn open_state(&self) -> Option<CheckState> {
+        self.check()
+            .map(|check| check.state(CatalogueSupply::NoneInstalled))
     }
 }
 
@@ -398,6 +449,7 @@ mod tests {
             (WaitingFor::Catalogue, CheckFix::AddCatalogue),
             (WaitingFor::FileAccess, CheckFix::ReconnectStorage),
             (WaitingFor::NetworkStorage, CheckFix::CheckNow),
+            (WaitingFor::KindNotListed, CheckFix::AddCatalogue),
         ] {
             let check = check_of(&one(|b| {
                 b.waiting.insert(wait, 1);
@@ -453,6 +505,7 @@ mod tests {
             CheckState::CheckedBefore,
             CheckState::FileMissingFromDisk,
             CheckState::StorageUnavailable,
+            CheckState::ReadWhenAsked,
             CheckState::CatalogueNotInstalled,
             CheckState::CatalogueInstalledButUnassigned,
             CheckState::FormatNotSupported,
@@ -462,7 +515,12 @@ mod tests {
         ] {
             assert_eq!(
                 state.next_step() == NextStep::CheckNow,
-                matches!(state, CheckState::NotCheckedYet | CheckState::CheckedBefore)
+                matches!(
+                    state,
+                    CheckState::NotCheckedYet
+                        | CheckState::CheckedBefore
+                        | CheckState::ReadWhenAsked
+                )
             );
         }
         let none = CatalogueSupply::NoneInstalled;
@@ -492,6 +550,15 @@ mod tests {
         assert_eq!(
             waiting(WaitingFor::FileAccess).state(none),
             CheckState::StorageUnavailable
+        );
+        // Left out by rule, each for its own reason: neither waits its turn.
+        assert_eq!(
+            waiting(WaitingFor::NetworkStorage).state(none),
+            CheckState::ReadWhenAsked
+        );
+        assert_eq!(
+            waiting(WaitingFor::KindNotListed).state(none),
+            CheckState::FormatNotSupported
         );
         let moved = check_of(&one(|b| b.file_moved = 1)).unwrap();
         assert_eq!(moved.state(none), CheckState::FileMissingFromDisk);

@@ -1060,8 +1060,9 @@ fn card_headline(why: &archivefs_core::dat::game_check::CheckWhy) -> &'static st
         }
         CheckWhy::Waiting(WaitingFor::SystemKnown) => "Needs a system",
         CheckWhy::Waiting(WaitingFor::Catalogue) => "No catalogue yet",
+        CheckWhy::Waiting(WaitingFor::KindNotListed) => "No catalogue for this kind of file",
         CheckWhy::Waiting(WaitingFor::FileAccess) => "File not reachable",
-        CheckWhy::Waiting(WaitingFor::NetworkStorage) => "Waiting to be read",
+        CheckWhy::Waiting(WaitingFor::NetworkStorage) => "On network storage",
     }
 }
 
@@ -1098,7 +1099,11 @@ fn verified_needs_no_catalogue(
 ) -> bool {
     use archivefs_core::dat::collection_counts::WaitingFor;
     use archivefs_core::dat::game_check::CheckWhy;
-    identity_verified && matches!(why, CheckWhy::Waiting(WaitingFor::Catalogue))
+    identity_verified
+        && matches!(
+            why,
+            CheckWhy::Waiting(WaitingFor::Catalogue | WaitingFor::KindNotListed)
+        )
 }
 
 /// What the card offers for a game that fits several entries.
