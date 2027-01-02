@@ -1649,14 +1649,27 @@ fn pool_set(platform: &str, pool: &[PoolCatalogue]) -> crate::database::Catalogu
     )
 }
 
+/// The system each of the person's lists is for, by list id.
+pub fn systems_of_lists(registry: &super::sources::DatSourceRegistry) -> HashMap<String, String> {
+    registry
+        .entries()
+        .iter()
+        .filter_map(|entry| Some((entry.id.clone(), entry.platform.clone()?)))
+        .collect()
+}
+
 /// Keeps saved results whose list got a new id but kept its content (a newer
 /// TOSEC pack names every list again): each moves to the installed list with
 /// the very same content digest, with no game read, one transaction and a
 /// history row for each. A result whose list changed or is unknown stays as
 /// it was and is checked again; it is never promoted here.
+///
+/// `systems` are the systems the person's lists are for, by list id
+/// ([`systems_of_lists`]).
 pub fn relink_saved_results(
     database_path: &Path,
     configured: &HashMap<String, ConfiguredCatalogue>,
+    systems: &HashMap<String, String>,
 ) -> Result<crate::database::RelinkReport, String> {
     let installed: Vec<crate::database::InstalledList> = configured
         .values()
@@ -1672,7 +1685,18 @@ pub fn relink_saved_results(
     let mut report = database
         .relink_results_to_unchanged_lists(&installed)
         .map_err(|e| e.to_string())?;
-    match database.clear_marks_of_moved_lists(&installed) {
+    // A list without a system may have lost it by the person's own Undo: what
+    // was checked with that choice stays marked.
+    let with_system: Vec<_> = installed
+        .iter()
+        .filter(|list| {
+            configured
+                .get(&list.source_id)
+                .is_some_and(|row| !row.needs_system)
+        })
+        .cloned()
+        .collect();
+    match database.clear_marks_of_moved_lists(&with_system, systems) {
         Ok(cleared) => report.relinked += cleared,
         Err(error) => log::warn!("results of moved lists were not kept: {error}"),
     }
@@ -1739,15 +1763,11 @@ fn relink_by_matched_entry(
             .or_default()
             .push(result);
     }
-    let revision = |list: &crate::database::InstalledList| {
-        let row = configured.get(&list.source_id);
-        row.and_then(|row| row.revision.clone())
-    };
     let mut moves: Vec<(i64, i64, &crate::database::InstalledList, Option<String>)> = Vec::new();
     for ((ecosystem, name), results) in by_list {
         let lower = name.to_ascii_lowercase();
         // Only lists whose name or file says they are this list are read.
-        let mut same: Vec<(&crate::database::InstalledList, Dumps)> = Vec::new();
+        let mut same: Vec<(&crate::database::InstalledList, Option<String>, Dumps)> = Vec::new();
         for list in installed {
             let Some(row) = configured.get(&list.source_id) else {
                 continue;
@@ -1775,7 +1795,8 @@ fn relink_by_matched_entry(
                 continue;
             }
             let entries = dumps_of(&parsed);
-            same.push((list, entries));
+            // What a check would record: the list's own version.
+            same.push((list, parsed.source.version.clone(), entries));
         }
         for result in results {
             // Every form of the list that has the dump gives the very same
@@ -1784,17 +1805,17 @@ fn relink_by_matched_entry(
             let key = dump_key(result);
             let having: Vec<_> = same
                 .iter()
-                .filter(|(_, all)| all.contains_key(&key))
+                .filter(|(.., all)| all.contains_key(&key))
                 .collect();
             if !having
                 .iter()
-                .all(|(_, entries)| still_the_only_entry(entries, result))
+                .all(|(.., entries)| still_the_only_entry(entries, result))
             {
                 continue;
             }
             let newest = having
                 .into_iter()
-                .map(|(list, _)| (*list, revision(list)))
+                .map(|(list, version, _)| (*list, version.clone()))
                 .reduce(|best, one| if is_newer(&one, &best) { one } else { best });
             if let Some((list, revision)) = newest {
                 moves.push((result.id, result.archive_id, list, revision));
@@ -1924,7 +1945,7 @@ fn keep_results_of_updated_lists(
             .ok()
             .and_then(|v| v.as_str().map(str::to_string));
         let entries = dumps_of(&parsed);
-        let revision = configured.get(id).and_then(|list| list.revision.clone());
+        let revision = parsed.source.version.clone();
         for result in results {
             // Still the same list: its own name and kind, as the result saw it.
             if parsed.source.name.as_deref() == Some(result.list.as_str())

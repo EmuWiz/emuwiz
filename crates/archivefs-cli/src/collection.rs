@@ -410,7 +410,11 @@ fn breakdown(args: Vec<String>) -> Outcome {
         // What the app's start does first: results whose list has the same
         // content under a new id move to it, unread. Writes the database
         // given, so only ever a copy.
-        let report = archivefs_core::dat::reaudit::relink_saved_results(&database, &configured)?;
+        let report = archivefs_core::dat::reaudit::relink_saved_results(
+            &database,
+            &configured,
+            &archivefs_core::dat::reaudit::systems_of_lists(catalogues.inputs().local_registry),
+        )?;
         println!(
             "{}",
             serde_json::json!({"kind": "carry_over", "relinked": report.relinked, "left": report.left(), "line": report.line()})

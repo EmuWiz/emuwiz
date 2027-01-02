@@ -204,9 +204,14 @@ impl Database {
     /// A list whose file moved (a pack taken in again is kept in a new place)
     /// had its results marked stale with the save. Where it has the very same
     /// content they are as good as before: the mark goes, and they name the new
-    /// place. A mark made for another reason, such as another system for the
-    /// list, finds the list where the result has it and stays.
-    pub fn clear_marks_of_moved_lists(&mut self, installed: &[InstalledList]) -> Result<usize> {
+    /// place. A mark made for another reason finds the list where the result
+    /// has it and stays, and so does one of a list that is for another system
+    /// (`systems`, by list id) than when the game was checked.
+    pub fn clear_marks_of_moved_lists(
+        &mut self,
+        installed: &[InstalledList],
+        systems: &std::collections::HashMap<String, String>,
+    ) -> Result<usize> {
         let failed = |error| db_error("failed to keep results of a moved list", error);
         let marked: HashSet<String> = self
             .connection
@@ -231,12 +236,15 @@ impl Database {
                      WHERE dat_source_id = ?1 AND revision_marked_stale = 1 \
                        AND json_extract(CAST(facts_json AS TEXT), \
                              '$.source.catalogue_sha256') = ?2 \
-                       AND json_extract(CAST(facts_json AS TEXT), '$.source.dat_path') <> ?3",
+                       AND json_extract(CAST(facts_json AS TEXT), '$.source.dat_path') <> ?3 \
+                       AND json_extract(CAST(facts_json AS TEXT), \
+                             '$.source.configured_platform') IS ?5",
                     params![
                         list.source_id,
                         list.sha256,
                         list.path.to_string_lossy(),
-                        now
+                        now,
+                        systems.get(&list.source_id)
                     ],
                 )
                 .map_err(failed)?;

@@ -154,7 +154,7 @@ fn run_beside(list_text: String, installed_id: &str, older: Option<String>) -> R
         list.sha256 = Some(crate::save_continuity::sha256_hex(older.as_bytes()));
         configured.insert("older".into(), list);
     }
-    let report = relink_saved_results(&db_path, &configured).unwrap();
+    let report = relink_saved_results(&db_path, &configured, &HashMap::new()).unwrap();
     Run {
         _root: root,
         db: db_path,
@@ -285,7 +285,7 @@ fn results_find_their_list_when_its_id_is_another_lists_now() {
         fs::write(&path, &text).unwrap();
         (path, crate::save_continuity::sha256_hex(text.as_bytes()))
     };
-    let list = |id: &str, name: &str, revision: &str, (path, sha256): &(PathBuf, String)| {
+    let list = |id: &str, name: &str, (path, sha256): &(PathBuf, String)| {
         (
             id.to_string(),
             ConfiguredCatalogue {
@@ -295,7 +295,8 @@ fn results_find_their_list_when_its_id_is_another_lists_now() {
                 path: path.clone(),
                 kind: DatSourceKind::File,
                 sha256: Some(sha256.clone()),
-                revision: Some(revision.into()),
+                // As in real use: a list file has its version inside only.
+                revision: None,
                 needs_system: false,
                 naming: Default::default(),
             },
@@ -308,14 +309,11 @@ fn results_find_their_list_when_its_id_is_another_lists_now() {
         .lines()
         .filter(|line| !line.contains("Alpha"))
         .collect();
-    let older = put("older", older);
+    let older = put("older", older.replace("2026-12-29", "2026-01-01"));
 
-    let before: HashMap<_, _> = [
-        list("0", "Another System", "2026-01-01", &other),
-        list("1", NAME, "2026-01-01", &first),
-    ]
-    .into();
-    relink_saved_results(&run.db, &before).unwrap();
+    let before: HashMap<_, _> =
+        [list("0", "Another System", &other), list("1", NAME, &first)].into();
+    relink_saved_results(&run.db, &before, &HashMap::new()).unwrap();
     let is = |game: usize, id: &str, list: &(PathBuf, String)| {
         assert_eq!(source_of(&run.db, run.ids[game]), id);
         let (digest, stale) = list_digest_of(&run.db, run.ids[game]);
@@ -327,12 +325,12 @@ fn results_find_their_list_when_its_id_is_another_lists_now() {
 
     // The lists in another order, and Beta's dump only in the older revision.
     let after: HashMap<_, _> = [
-        list("0", NAME, "2026-12-29", &newer),
-        list("1", "Another System", "2026-01-01", &other),
-        list("2", NAME, "2026-01-01", &older),
+        list("0", NAME, &newer),
+        list("1", "Another System", &other),
+        list("2", NAME, &older),
     ]
     .into();
-    relink_saved_results(&run.db, &after).unwrap();
+    relink_saved_results(&run.db, &after, &HashMap::new()).unwrap();
     is(0, "0", &newer);
     is(1, "2", &older);
     let revision: String = rusqlite::Connection::open(&run.db)
@@ -350,16 +348,16 @@ fn results_find_their_list_when_its_id_is_another_lists_now() {
         dat(BETA_THEN).replace(&format!(" sha1=\"{BETA_THEN}\""), ""),
     );
     let mut by_crc = after.clone();
-    by_crc.extend([list("0", NAME, "2026-12-30", &crc_only)]);
-    relink_saved_results(&run.db, &by_crc).unwrap();
+    by_crc.extend([list("0", NAME, &crc_only)]);
+    relink_saved_results(&run.db, &by_crc, &HashMap::new()).unwrap();
     is(0, "0", &crc_only);
     is(1, "2", &older);
-    relink_saved_results(&run.db, &after).unwrap();
+    relink_saved_results(&run.db, &after, &HashMap::new()).unwrap();
 
-    let again = relink_saved_results(&run.db, &after).unwrap();
+    let again = relink_saved_results(&run.db, &after, &HashMap::new()).unwrap();
     assert_eq!(again.relinked, 0, "{again:?}");
 
-    relink_saved_results(&run.db, &before).unwrap();
+    relink_saved_results(&run.db, &before, &HashMap::new()).unwrap();
     is(0, "1", &first);
     is(1, "1", &first);
 }
@@ -401,10 +399,19 @@ fn a_list_that_only_moved_keeps_its_results_current() {
     let moved = installed(&place("new"));
     mark();
     assert!(stale(0) && stale(1));
-    relink_saved_results(&run.db, &moved).unwrap();
+    // The person took the list's system back: nothing vouches for the games.
+    let mut without = moved.clone();
+    without.get_mut("pack-1").unwrap().needs_system = true;
+    relink_saved_results(&run.db, &without, &HashMap::new()).unwrap();
+    assert!(stale(0) && stale(1));
+    // For another system than when the games were checked: checked again.
+    let other = [("pack-1".to_string(), "Another".to_string())].into();
+    relink_saved_results(&run.db, &moved, &other).unwrap();
+    assert!(stale(0) && stale(1));
+    relink_saved_results(&run.db, &moved, &HashMap::new()).unwrap();
     assert!(!stale(0) && !stale(1));
 
     mark();
-    relink_saved_results(&run.db, &moved).unwrap();
+    relink_saved_results(&run.db, &moved, &HashMap::new()).unwrap();
     assert!(stale(0) && stale(1), "the list is where it was");
 }

@@ -2140,6 +2140,7 @@ fn carry_results_over(
     reported: &AtomicBool,
 ) {
     let started = Instant::now();
+    let systems = archivefs_core::dat::reaudit::systems_of_lists(inputs.local_registry);
     let configured = archivefs_core::dat::configured_catalogues::configured_catalogues(inputs);
     // Once per set of installed lists (r13): the start and the first count
     // both come here, and with the same lists the second finds nothing to
@@ -2158,7 +2159,7 @@ fn carry_results_over(
     let mut tries = 0;
     loop {
         tries += 1;
-        match archivefs_core::dat::reaudit::relink_saved_results(database, &configured) {
+        match archivefs_core::dat::reaudit::relink_saved_results(database, &configured, &systems) {
             Ok(report) => {
                 if let Ok(mut done) = CARRIED_FOR.lock() {
                     *done = Some(key);

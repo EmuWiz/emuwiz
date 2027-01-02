@@ -673,6 +673,7 @@ pub fn run(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         let kept = archivefs_core::dat::reaudit::relink_saved_results(
             &database,
             &catalogues.configured(),
+            &archivefs_core::dat::reaudit::systems_of_lists(catalogues.inputs().local_registry),
         )?;
         if kept.relinked > 0 || kept.left() > 0 {
             println!(
