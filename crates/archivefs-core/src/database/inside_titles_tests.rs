@@ -138,3 +138,26 @@ fn a_scan_saves_the_title_a_whdload_hard_disk_image_gives_and_verifies_nothing()
     assert!(database.inside_title(id).unwrap().is_none());
     assert!(database.all_inside_titles().unwrap().is_empty());
 }
+
+/// A game renamed outside EmuWiz gets a new row at the next scan. That scan
+/// reads the file again under its new name, so the title is there at once.
+#[test]
+fn a_scan_gives_the_title_back_to_an_image_renamed_outside_emuwiz() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("games");
+    let amiga = source.join("amiga");
+    fs::create_dir_all(&amiga).unwrap();
+    let (old, new) = (amiga.join("Old_v1.0.hdf"), amiga.join("New_v1.0.hdf"));
+    let slave = named_whdload_slave("Once Only", "1990 Nobody", "Version 1.0");
+    fs::write(&old, flat_whdload_hdf(&slave)).unwrap();
+    let mut database = Database::open_or_create(root.path().join("library.sqlite3")).unwrap();
+    let config = config(&source, root.path());
+    scan_and_persist(&mut database, &config, "test").unwrap();
+    fs::rename(&old, &new).unwrap();
+    scan_and_persist(&mut database, &config, "test").unwrap();
+
+    let (id, _, _) = id_of(&database, &new);
+    let saved = database.inside_title(id).unwrap().expect("read again");
+    assert_eq!(saved.inside.title, "Once Only");
+    assert_eq!(saved.path, new);
+}
