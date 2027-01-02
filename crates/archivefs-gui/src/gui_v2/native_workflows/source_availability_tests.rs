@@ -946,7 +946,7 @@ fn a_gamecube_archive_plays_once_with_dolphin_and_keeps_the_saved_choice() {
         workflows.app.catalogued_platform_hint = Some((path.clone(), "GameCube".to_string()));
         workflows.app.emulator_readiness.dolphin_local_profiles =
             crate::DolphinLocalProfilesState::Ready(
-                crate::emulator_setup::state::DolphinLocalProfilesReady { discovery, roots },
+                crate::emulator_setup::DolphinLocalProfilesReady { discovery, roots },
             );
         let saved = vec![LaunchPreference::system(
             "GameCube",
