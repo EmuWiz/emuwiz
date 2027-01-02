@@ -114,6 +114,9 @@ pub fn advice_for(platform: &str, extension: &str) -> String {
         "chd" => format!(
             "Catalogues list the disc inside a .chd file. EmuWiz can compare what it reads of the disc with them if a Redump list for {platform} is in use."
         ),
+        "rvz" if platform == super::rvz_disc::PLATFORM => format!(
+            "Catalogues list the disc inside an .rvz file. EmuWiz can compare that disc with them if a Redump list for {platform} is in use."
+        ),
         "rvz" | "cso" | "wbfs" | "gcz" => format!(
             "Catalogues list the original disc, not .{extension} files. These files are not yet checked by EmuWiz against a list."
         ),
@@ -141,12 +144,14 @@ mod tests {
         assert!(disc.contains("if a Redump list for PlayStation is in use"));
         assert!(!disc.contains("cannot"), "such games are verified");
         for packed in ["rvz", "cso", "wbfs", "gcz"] {
-            let said = advice_for("GameCube", packed);
+            let said = advice_for("Wii", packed);
             assert!(
                 said.contains("not yet checked by EmuWiz against a list"),
                 "{said}"
             );
         }
+        let disc = advice_for("GameCube", "rvz");
+        assert!(disc.contains("if a Redump list for GameCube is in use"));
         assert!(advice_for("Game Boy Color", "cia").contains("cannot yet"));
         assert!(advice_for("Some System", "xyz").contains("DAT Catalogues"));
     }

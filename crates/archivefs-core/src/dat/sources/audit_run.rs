@@ -781,6 +781,8 @@ pub fn run_dat_audit_with_targets(
 
     // ---- 2-3. Walk and hash once ----------------------------------------
     let mut cache = AuditHashCache::from_config(&cache_config);
+    // An `.rvz` is compared by the disc inside it (see `dat::rvz_disc`).
+    let rvz_discs = crate::dat::rvz_disc::lists_discs(&catalogue_games);
     let hashed = collect_loose_file_evidence(
         &request.scan_root,
         targets,
@@ -788,6 +790,7 @@ pub fn run_dat_audit_with_targets(
         cancel,
         on_progress,
         true,
+        rvz_discs,
         &mut cache,
     )?;
     let population = hashed.population;
@@ -879,11 +882,14 @@ pub fn run_dat_audit_with_targets(
     // pair report entries with `known` evidence by position.
     let mut chd_entries = Vec::new();
     let redump = catalogue_ecosystem == Some(DatEcosystem::Redump);
-    if redump || crate::dat::chd_track_audit::lists_disc_files(&catalogue_games) {
+    if redump || rvz_discs || crate::dat::chd_track_audit::lists_disc_files(&catalogue_games) {
         let chds: Vec<&PathBuf> = scan
             .files
             .iter()
-            .filter(|path| path.to_str().is_some() && is_chd_path(path))
+            .filter(|path| {
+                path.to_str().is_some()
+                    && (is_chd_path(path) || (rvz_discs && crate::dat::rvz_disc::is_rvz(path)))
+            })
             .collect();
         for (at, path) in chds.iter().enumerate() {
             on_progress(DatAuditProgress::Hashing {
@@ -891,7 +897,7 @@ pub fn run_dat_audit_with_targets(
                 total: chds.len(),
                 file_name: file_name_of(path),
             });
-            let audit = if redump {
+            let audit = if redump && is_chd_path(path) {
                 crate::dat::chd_track_audit::audit_chd_tracks
             } else {
                 crate::dat::chd_track_audit::audit_chd_files
@@ -1480,6 +1486,7 @@ struct HashedLocalScan {
         std::collections::BTreeMap<String, crate::identity_source::hashing::FileFingerprint>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_loose_file_evidence(
     scan_root: &Path,
     targets: &AuditTargets,
@@ -1487,6 +1494,8 @@ fn collect_loose_file_evidence(
     cancel: &AtomicBool,
     on_progress: &dyn Fn(DatAuditProgress),
     include_archive_outers: bool,
+    // `.rvz` files are left to the check of the disc inside them.
+    rvz_discs: bool,
     cache: &mut AuditHashCache,
 ) -> Result<HashedLocalScan, DatAuditError> {
     if cancelled(cancel) {
@@ -1608,6 +1617,7 @@ fn collect_loose_file_evidence(
                 continue;
             }
             let defer_container = is_chd_path(path)
+                || (rvz_discs && crate::dat::rvz_disc::is_rvz(path))
                 || (!include_archive_outers
                     && (is_zip_path(path) || is_sevenz_path(path) || is_rar_path(path)));
             if defer_container {
@@ -1803,6 +1813,7 @@ pub fn run_combined_dat_audit_with_targets(
         trusted,
         cancel,
         on_progress,
+        false,
         false,
         &mut cache,
     )?;

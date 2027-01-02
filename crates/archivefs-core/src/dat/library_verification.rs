@@ -1140,6 +1140,9 @@ fn preview_verification(
             && !(ext(&path) == "chd"
                 && (parsed.source.ecosystem == DatEcosystem::Redump
                     || super::chd_track_audit::lists_disc_files(&parsed.games)))
+            // A GameCube `.rvz` holds the `.iso` a Redump list names.
+            && !(super::rvz_disc::is_gamecube_rvz(&path, Some(&preview.platform))
+                && super::rvz_disc::lists_discs(&parsed.games))
         {
             Some(NOT_IN_CATALOGUE_FORMATS)
         } else {
@@ -1851,10 +1854,24 @@ impl VerificationPreview {
                 Some((archive.archive_path.clone(), read_failed(archive, cancel)?))
             })
             .collect();
+        let rvz_without_answer: BTreeSet<PathBuf> = outcome
+            .report
+            .entries
+            .iter()
+            .filter(|e| matches!(e.verdict, super::audit::AuditVerdict::NoUsableEvidence))
+            .map(|e| PathBuf::from(&e.local_path))
+            .filter(|path| super::rvz_disc::is_rvz(path))
+            .collect();
         outcome.report.entries.retain(|e| {
             // Companion hashes already fed the whole-disc judgement above.
             // They are evidence for that game, not additional Library games.
             if !self.scope.eligible.contains_key(Path::new(&e.local_path)) {
+                return false;
+            }
+            let rvz = super::rvz_disc::is_rvz(Path::new(&e.local_path));
+            // A disc that could not be read gets its own reason below, never
+            // "nothing to compare with".
+            if rvz && matches!(e.verdict, super::audit::AuditVerdict::NoUsableEvidence) {
                 return false;
             }
             // Existing exact/member positives stand. A definitive negative is
@@ -1867,6 +1884,9 @@ impl VerificationPreview {
                         && (self
                             .negative_formats
                             .contains(&ext(Path::new(&e.local_path)))
+                            // The whole disc was read and compared as the
+                            // `.iso` it is.
+                            || (rvz && self.negative_formats.contains("iso"))
                             || outcome
                                 .archives
                                 .iter()
@@ -1979,6 +1999,14 @@ impl VerificationPreview {
                 } else {
                     MEMBERS_WITHOUT_RESULT.into()
                 }
+            } else if rvz_without_answer.contains(path) {
+                use super::chd_track_audit::{NoDisc, known_unreadable};
+                match known_unreadable(path) {
+                    Some(NoDisc::Unreadable) => super::rvz_disc::NOT_READ,
+                    Some(NoDisc::NotSupported) => super::rvz_disc::NOT_SUPPORTED,
+                    None => "Could not read content: the file could not be read now",
+                }
+                .into()
             } else {
                 NO_DEFINITIVE_RESULT.into()
             };

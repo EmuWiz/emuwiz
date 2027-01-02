@@ -148,6 +148,15 @@ pub struct GameCheck {
 }
 
 impl GameCheck {
+    /// [`Self::sentence`] about the game at `path`: of an `.rvz` file the disc
+    /// inside was compared, not the file.
+    pub fn sentence_for(&self, path: &std::path::Path) -> String {
+        if self.why == CheckWhy::NoMatch && super::rvz_disc::is_rvz(path) {
+            return "Checked against your catalogues: this disc is in none of the lists.".into();
+        }
+        self.sentence()
+    }
+
     /// One plain sentence for an ordinary person.
     pub fn sentence(&self) -> String {
         match &self.why {

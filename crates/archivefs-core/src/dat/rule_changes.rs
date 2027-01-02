@@ -36,7 +36,6 @@ pub(crate) enum Answer<'a> {
 
 /// An earlier answer about one game. An entry about a format goes by the
 /// system and the file.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Earlier<'a> {
     pub(crate) platform: &'a str,
@@ -83,6 +82,12 @@ const CHANGES: &[RuleChange] = &[
         since: Since::FirstRun(|earlier| match earlier.answer {
             Answer::Note(reason) => super::reaudit::an_unofficial_list_was_in_doubt(reason),
             Answer::InNoList => false,
+        }),
+    },
+    RuleChange {
+        id: "gamecube-rvz-read-as-disc",
+        since: Since::FirstRun(|earlier| {
+            super::rvz_disc::is_gamecube_rvz(earlier.path, Some(earlier.platform))
         }),
     },
 ];
@@ -227,6 +232,27 @@ mod tests {
         let again = RuleDates::read_and_add(&library);
         assert_eq!(again.0, first.0);
         assert_eq!(RuleDates::read(&library).0, first.0);
+    }
+
+    /// A GameCube disc kept as `.rvz` was noted as a format no list has. Now
+    /// that the disc inside is read, it is asked again, once; a Wii disc and
+    /// another GameCube file are not.
+    #[test]
+    fn a_gamecube_rvz_noted_before_it_could_be_read_is_asked_once_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let dates = RuleDates::read_and_add(&dir.path().join("library.sqlite3"));
+        let of = |path: &str, when: &str| DatRecheckAttempt {
+            path: path.into(),
+            ..note(
+                "No catalogue of the system could give a definitive result for it",
+                when,
+            )
+        };
+        let before = "2026-12-30T10:00:00Z";
+        assert!(dates.outdated_note("GameCube", &of("/games/a.rvz", before)));
+        assert!(!dates.outdated_note("GameCube", &of("/games/a.rvz", "2999-01-01T00:00:00Z")));
+        assert!(!dates.outdated_note("GameCube", &of("/games/a.iso", before)));
+        assert!(!dates.outdated_note("Wii", &of("/games/a.rvz", before)));
     }
 
     /// The dates cannot be kept: nothing counts as outdated, or the same games

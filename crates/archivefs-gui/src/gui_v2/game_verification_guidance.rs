@@ -338,11 +338,23 @@ pub(super) fn file_state(game: &Game) -> (Option<std::fs::Metadata>, bool) {
 }
 
 /// `look`: false when the game's storage is not answering, and the file is
-/// then not looked at (it reads as not there now, never as changed).
+/// then not looked at (it reads as not there now, never as changed). A game
+/// kept as a link is the file it leads to, as for the scan and the check; the
+/// drive that file is on is asked, and not waited on when it does not answer.
 fn file_state_if(game: &Game, look: bool) -> (Option<std::fs::Metadata>, bool) {
+    let path = &game.archive.absolute_path;
     let metadata = look
-        .then(|| std::fs::symlink_metadata(&game.archive.absolute_path).ok())
-        .flatten();
+        .then(|| std::fs::symlink_metadata(path).ok())
+        .flatten()
+        .and_then(|own| {
+            if !own.is_symlink() {
+                return Some(own);
+            }
+            let leads_to = path.parent()?.join(std::fs::read_link(path).ok()?);
+            let asked = path.clone();
+            archivefs_core::look_through_a_gate(&leads_to, move || std::fs::metadata(asked).ok())
+                .flatten()
+        });
     let unchanged = metadata.as_ref().is_some_and(|m| {
         Some(m.len()) == game.archive.size_bytes
             && m.modified()
@@ -365,6 +377,21 @@ fn read_other_version(game: &Game) -> Option<OtherVersion> {
         .flatten()
 }
 
+/// Structural refusals already documented by the bounded verifier;
+/// catalogue-specific format exclusions remain with the preview owner.
+pub(super) fn cannot_be_checked(
+    path: &std::path::Path,
+    metadata: Option<&std::fs::Metadata>,
+) -> Option<&'static str> {
+    if metadata.is_some_and(|m| !m.is_file()) {
+        Some("the bounded verifier requires a regular file, not a directory or special file")
+    } else if path.to_str().is_none() {
+        Some("the current audit engine cannot represent this non-Unicode path")
+    } else {
+        None
+    }
+}
+
 fn read_game(game: &Game, look: bool) -> Guidance {
     let result = (|| -> Result<_, String> {
         let (metadata, unchanged) = file_state_if(game, look);
@@ -372,17 +399,7 @@ fn read_game(game: &Game, look: bool) -> Guidance {
             &archivefs_core::default_database_path().map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
-        // Structural refusals already documented by the bounded verifier;
-        // catalogue-specific format exclusions remain with the preview owner.
-        let unsupported = if metadata.as_ref().is_some_and(|m| !m.is_file()) {
-            Some(
-                "the bounded verifier requires a regular file, not a directory, symlink or special file",
-            )
-        } else if game.archive.absolute_path.to_str().is_none() {
-            Some("the current audit engine cannot represent this non-Unicode path")
-        } else {
-            None
-        };
+        let unsupported = cannot_be_checked(&game.archive.absolute_path, metadata.as_ref());
         Ok(load(
             game,
             &database,
@@ -443,6 +460,7 @@ fn load(
                 format_exclusion,
             );
             let found = unless_answered(found, answered.as_ref());
+            let found = about_the_disc(found, &game.archive.absolute_path);
             if found.reason == "Verified" && only_short_codes(game, database) {
                 return without_a_name(&game.platform, &catalogues);
             }
@@ -515,6 +533,19 @@ pub(super) fn unless_answered(found: Guidance, answered: Option<&AnsweredBefore>
     match answered {
         Some(answered) if could_repeat => nothing_new(answered),
         _ => found,
+    }
+}
+
+/// Of an `.rvz` file the disc inside was compared: "do not list this file" and
+/// "may not cover this kind of file" would both be wrong about it.
+fn about_the_disc(found: Guidance, path: &std::path::Path) -> Guidance {
+    let asked = found.checked.is_some() && found.reason == "No catalogue match";
+    if !(asked && archivefs_core::dat::rvz_disc::is_rvz(path)) {
+        return found;
+    }
+    Guidance {
+        explanation: "EmuWiz read the whole disc in this file: this disc is in none of the lists installed for its system. This does not prove that the disc is bad. EmuWiz checks it again by itself when a list is added or updated.".into(),
+        ..found
     }
 }
 
@@ -913,7 +944,7 @@ impl super::App {
                     _ if said => {}
                     // A reason with nothing to press (old location, no match).
                     Some(check) => {
-                        ui.add(eframe::egui::Label::new(card_sentence(check)).wrap());
+                        ui.add(eframe::egui::Label::new(no_match_or(check, game)).wrap());
                     }
                     // The reason is not known yet. If a running game is why,
                     // say so here, where the player is looking.
@@ -1044,6 +1075,16 @@ fn card_sentence(check: &archivefs_core::dat::game_check::GameCheck) -> String {
             "None of your catalogues covers this system yet.".into()
         }
         _ => check.sentence(),
+    }
+}
+
+/// [`card_sentence`], of an `.rvz` file about the disc inside it.
+fn no_match_or(check: &archivefs_core::dat::game_check::GameCheck, game: &Game) -> String {
+    match check.why {
+        archivefs_core::dat::game_check::CheckWhy::NoMatch => {
+            check.sentence_for(&game.archive.absolute_path)
+        }
+        _ => card_sentence(check),
     }
 }
 
