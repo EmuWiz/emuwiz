@@ -4,7 +4,7 @@
 //! download route, fetches a payload, extracts, installs or activates anything.
 //! The page contacts moddb.com only when the user presses the explicit lookup
 //! button; "Saved copy" never uses the network. Any package the user downloads
-//! themselves goes through the existing "Inspect a mod package" workflow.
+//! themselves goes through the existing "Add a mod you have" workflow.
 use std::{
     path::PathBuf,
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -224,7 +224,7 @@ pub(super) fn show(
 ) {
     state.poll();
     widgets::card(ui, |ui| {
-        ui.heading("Look up a mod on ModDB");
+        ui.heading("Read about a mod on ModDB");
         ui.label("Paste a ModDB page address to read its details. Nothing is downloaded, installed or changed. EmuWiz contacts moddb.com only when you press \"Look up on ModDB\".");
         ui.horizontal_wrapped(|ui| {
             ui.add(
@@ -343,7 +343,7 @@ fn show_record(
             ui.label(acquisition_text(file.download.mode));
         }
     }
-    ui.label("After downloading it yourself, use \"Inspect a mod package\" below. That is the only route that can preview or apply a mod.");
+    ui.label("After downloading it yourself, add it under \"Add a mod you have\" above. That is the only way a mod is previewed or applied.");
     widgets::technical_details(ui, "moddb_lookup_details", |ui| {
         ui.label(format!("Requested: {}", record.original_url));
         ui.label(format!("Canonical: {}", record.canonical_url));

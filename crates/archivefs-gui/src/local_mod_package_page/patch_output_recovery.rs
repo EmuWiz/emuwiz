@@ -50,13 +50,17 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut RecoveryPageState, game: &Path
     select_game(state, game, ui.ctx().clone());
     poll(state, ui.ctx());
 
+    // Looked for by itself when the game is opened; only a find is worth room.
+    if state.records.is_empty() && state.status.is_none() {
+        return;
+    }
     widgets::card(ui, |ui| {
-        ui.heading("Interrupted patch outputs");
-        ui.label("EmuWiz checks patch-operation journals beside this game. Assessment only reads files; age alone never makes an output disposable.");
+        ui.heading("A patch that did not finish");
+        ui.label("EmuWiz found the record of an earlier patch beside this game. Looking at it only reads files.");
         if state.loading.is_some() {
             ui.spinner();
             ui.label("Checking recorded patch operations…");
-        } else if ui.button("Refresh patch recovery check").clicked() {
+        } else if ui.button("Look again").clicked() {
             start_scan(state, game.to_path_buf(), ui.ctx().clone());
         }
         if let Some((success, message)) = &state.status {
@@ -74,9 +78,6 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut RecoveryPageState, game: &Path
                     widgets::StatusTone::Warning
                 },
             );
-        }
-        if state.loading.is_none() && state.records.is_empty() {
-            ui.label("No patch-output journals were found beside this game.");
         }
         for index in 0..state.records.len() {
             show_record(ui, state, index);

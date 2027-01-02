@@ -271,8 +271,7 @@ impl State {
 
 pub(super) fn show(ui: &mut egui::Ui, state: &mut State, game: Option<&Game>) {
     ui.separator();
-    ui.heading("Create a patched game copy");
-    ui.label("Uses a current exact DAT-verified game and a patch with an embedded source checksum. The original game is never changed. This does not prove the result plays.");
+    ui.heading("Put several patches on one copy");
     state.poll();
     let Some(game) = game else {
         ui.label("Select a game to compose a patch package.");
@@ -307,9 +306,10 @@ pub(super) fn show(ui: &mut egui::Ui, state: &mut State, game: Option<&Game>) {
             .and_then(|h| h.sha256.as_ref())
             .is_none()
     {
-        ui.label("A current exact DAT match with SHA-256 is required for this game.");
+        ui.label("Possible once this game is an exact match with a game catalogue, so that EmuWiz knows what the patches are put on.");
         return;
     }
+    ui.label("The first patch must say which game file it is for. Your game is never changed. EmuWiz does not test whether the copy plays.");
     let root = match output_root(
         game.dat_exact_hashes
             .as_ref()

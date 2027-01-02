@@ -783,9 +783,10 @@ pub(super) fn show_mods_page(
                     if game.dat_exact.is_some() {
                         // Verified by its saved exact match, but mod/cheat matching keys on
                         // the game's own identity data, which this file does not provide.
-                        ui.label("This game is verified. Changes made to this exact file are listed above; matching other mods and cheats also needs the game's own identity data (such as a title ID), which EmuWiz could not read from this file.");
+                        ui.label("This game is verified. Changes made to this exact file are listed under This game; matching other mods and cheats also needs the game's own identity data (such as a title ID), which EmuWiz could not read from this file.");
                         if ui.button("View evidence").clicked() { destination = Some(Route::ReviewIdentity(game.archive.id)); }
-                    } else {
+                    } else if state.tab != Tab::Installed {
+                        // The one view says this beside the game's version.
                         ui.label("We need to identify this game before cheats or mods can be matched safely.");
                         if ui.button("Review identity").clicked() { destination = Some(Route::ReviewIdentity(game.archive.id)); }
                     }
@@ -803,15 +804,15 @@ pub(super) fn show_mods_page(
             } else {
                 selected_game_strip(ui, selected_game);
                 let scope = state.scope(ui.ctx(), selected_game);
-                glance_card(
-                    ui,
-                    &glance(
-                        state.history.as_ref(),
-                        &scope,
-                        state.history_worker.is_some(),
-                        state.history_error.is_some(),
-                    ),
+                let glance = glance(
+                    state.history.as_ref(),
+                    &scope,
+                    state.history_worker.is_some(),
+                    state.history_error.is_some(),
                 );
+                if glance_adds_something(&glance, selected_game.is_some(), state.tab) {
+                    glance_card(ui, &glance);
+                }
                 if matches!(
                     state.file_hash,
                     Some(FileHash { state: FileHashState::Failed(_), .. })
@@ -848,8 +849,8 @@ pub(super) fn show_mods_page(
                         }
                         ui.add_space(theme::SPACE_MD);
                         ui.separator();
-                        ui.heading("Available for this game");
-                        ui.label("Nothing here is installed until you preview it and confirm. Your game file is only read.");
+                        ui.heading("Add a patch or a mod");
+                        ui.label("You see what a file would change, and nothing is installed until you confirm. Your game file is only read.");
                         if let Some(route) = available(ui, state, selected_game) {
                             destination = Some(route);
                         }
@@ -877,8 +878,6 @@ pub(super) fn show_mods_page(
             }
             ui.add_space(theme::SPACE_SM);
             ui.horizontal_wrapped(|ui| {
-                ui.strong("Change history & recovery");
-                ui.label("Review what was changed, and use undo only where EmuWiz reports it is safe.");
                 if ui.add_enabled(state.history_worker.is_none(), egui::Button::new("Refresh history")).clicked() {
                     state.refresh_history(ui.ctx());
                 }
@@ -1176,6 +1175,17 @@ fn hash_selected_file(
     archivefs_core::cheat_finder::play_cheats::file_sha256(path)
 }
 
+/// Whether the card says more than the page already does: a picked game's one
+/// view lists its changes itself, and says by its version when it is unknown.
+fn glance_adds_something(glance: &Glance, picked: bool, tab: Tab) -> bool {
+    !picked
+        || match glance {
+            Glance::Counts { caveat, .. } => caveat.is_some(),
+            Glance::NeedIdentity => tab != Tab::Installed,
+            _ => true,
+        }
+}
+
 fn glance_card(ui: &mut egui::Ui, glance: &Glance) {
     widgets::card(ui, |ui| {
         ui.strong("Mods at a glance");
@@ -1241,7 +1251,6 @@ fn glance_card(ui: &mut egui::Ui, glance: &Glance) {
 fn selected_game_strip(ui: &mut egui::Ui, game: Option<&crate::gui_v2::library::Game>) {
     // Blue shows the game, with its cover, at the top of the page.
     if game.is_some() && theme::blue_profile(ui) {
-        ui.label("Changes are scoped to this game and its supported emulator locations.");
         return;
     }
     widgets::card(ui, |ui| {
@@ -1409,32 +1418,18 @@ fn available(
 ) -> Option<Route> {
     let mut destination = None;
     patch_disc(ui, selected_game);
-    super::mod_discovery::show(ui, &mut state.discovery, discovery_identity(selected_game));
     add_package(ui, &mut state.local, selected_game);
-    // The cards above and below refuse a game that is not verified; the way
-    // to verify it is offered right here, not on another page to be found.
-    if let Some(game) = selected_game
-        && needs_identity_check(game)
-        && ui.button("Check this game now").clicked()
-    {
-        destination = Some(Route::ReviewIdentity(game.archive.id));
-    }
     if let Some(emulator) = state.local.take_open_setup() {
         super::setup_target::request(ui.ctx(), emulator);
         destination = Some(Route::Section(Section::Emulators));
     }
     super::patch_composition::show(ui, &mut state.patch_composition, selected_game);
+    super::mod_discovery::show(ui, &mut state.discovery, discovery_identity(selected_game));
     destination
 }
 
-/// A game the patch cards will refuse: no identity report, or no saved
-/// exact catalogue match.
-fn needs_identity_check(game: &crate::gui_v2::library::Game) -> bool {
-    game.archive.identity_report.is_none() || game.dat_exact.is_none()
-}
-
 /// RPCS3's own patches are the ones that can be switched here.
-fn is_ps3(game: &crate::gui_v2::library::Game) -> bool {
+pub(super) fn is_ps3(game: &crate::gui_v2::library::Game) -> bool {
     archivefs_core::canonical_platform_for_alias(&game.platform) == Some("PS3")
 }
 
@@ -1449,7 +1444,6 @@ fn has_conflicts(history: Option<&ModHistory>, scope: &GameScope) -> bool {
 
 fn installed(ui: &mut egui::Ui, history: Option<&ModHistory>, scope: &GameScope) {
     ui.heading("Installed mods");
-    ui.label("What EmuWiz installed for this game. A record here does not prove that the emulator uses it.");
     let Some(history) = history else {
         ui.label("Installed mod history is not available yet.");
         return;
@@ -1457,10 +1451,10 @@ fn installed(ui: &mut egui::Ui, history: Option<&ModHistory>, scope: &GameScope)
     let receipts = for_scope(history, scope);
     if receipts.is_empty() {
         ui.label(empty_reason(scope));
-        ui.label("Mods installed outside EmuWiz may not be recorded here.");
-        ui.label("What you can add is listed below.");
+        ui.label("Mods installed outside EmuWiz are not listed here.");
         return;
     }
+    ui.label("What EmuWiz installed for this game. A record here does not prove that the emulator uses it.");
     if receipts.len() > 1 {
         ui.label("The order of this list is not the order in which an emulator loads them.");
     }
@@ -1575,11 +1569,6 @@ fn add_package(
         });
         return;
     };
-    widgets::card(ui, |ui| {
-        ui.heading("Inspect a mod package");
-        ui.label(format!("Game: {} · {}", game.title, game.system_name()));
-        ui.label("Choose a local package or folder. Inspection is read-only and shows every file, conflict and compatibility decision before apply.");
-    });
     show_local_mod_package_panel_with_catalogue(
         ui,
         state,

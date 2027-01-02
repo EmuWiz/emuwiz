@@ -65,11 +65,6 @@ impl Version {
         }
     }
 
-    /// Whether changes can be matched to this version at all.
-    pub(super) fn known(&self) -> bool {
-        self.in_catalogue || self.game_id.is_some()
-    }
-
     pub(super) fn line(&self) -> &'static str {
         match (self.in_catalogue, self.game_id.is_some()) {
             (true, _) => {
@@ -94,7 +89,7 @@ fn version_card(ui: &mut egui::Ui, game: &Game) -> Option<Route> {
             ui.label(format!("Game ID: {id}"));
         }
         ui.label(version.line());
-        if !version.known() && ui.button("Check this game now").clicked() {
+        if !version.in_catalogue && ui.button("Check this game now").clicked() {
             go = Some(Route::ReviewIdentity(game.archive.id));
         }
     });
@@ -104,6 +99,8 @@ fn version_card(ui: &mut egui::Ui, game: &Game) -> Option<Route> {
 /// What the page says where a system has no enhancement EmuWiz can switch.
 const NO_SWITCHES: &str =
     "EmuWiz has no widescreen or frame-rate switch for this system's emulators yet.";
+/// PS3 games have these in RPCS3's own patch list, on the next view.
+const RPCS3_PATCHES: &str = "For PS3 games, frame-rate, widescreen and similar changes are RPCS3's own patches. Which ones exist depends on the game.";
 const NOTHING_INSTALLED: &str = "No emulator installed here offers a picture or widescreen setting EmuWiz can switch for this game.";
 
 impl super::App {
@@ -134,8 +131,16 @@ impl super::App {
                 Offer::NotForSystem => Some(NO_SWITCHES),
             };
             if let Some(line) = line {
+                let ps3 = super::mods::is_ps3(game);
                 super::game_detail_blue::side_card(ui, "Graphics and enhancements", |ui| {
-                    ui.label(line);
+                    if ps3 {
+                        ui.label(RPCS3_PATCHES);
+                        if ui.button("Show RPCS3 patches").clicked() {
+                            self.mods.select_activation();
+                        }
+                    } else {
+                        ui.label(line);
+                    }
                 });
             }
         }
@@ -170,9 +175,6 @@ mod tests {
 
     #[test]
     fn a_version_is_known_by_catalogue_or_by_its_own_id_and_says_which() {
-        assert!(version(true, None).known());
-        assert!(version(false, Some("SLES-00001")).known());
-        assert!(!version(false, None).known());
         assert!(version(true, None).line().contains("exact match"));
         assert!(
             version(false, Some("SLES-00001"))

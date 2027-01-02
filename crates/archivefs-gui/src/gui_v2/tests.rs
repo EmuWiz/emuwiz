@@ -10645,6 +10645,14 @@ fn cheats_and_mods_say_identify_first_and_offer_the_same_review() {
         section: Section::Mods,
         game: 1,
     };
+    // The one view says it beside the game's version, with its own button.
+    let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
+    assert!(
+        shows(&strings, "does not know which version this is"),
+        "{strings:?}"
+    );
+    assert!(shows(&strings, "Check this game now"));
+    app.mods.open_cheats();
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
     assert!(
         shows(

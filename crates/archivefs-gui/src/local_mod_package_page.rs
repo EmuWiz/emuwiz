@@ -605,15 +605,25 @@ fn show_rom_hack_catalogue(
     records: &[ModCatalogueRecord],
 ) {
     let merged = catalogue_records_for_view(records, &state.catalogue_records);
+    // Few people have such a list: a closed line until one is in use.
+    if merged.is_empty()
+        && state.catalogue_picker.is_none()
+        && state.catalogue_preview.is_none()
+        && !egui::CollapsingHeader::new("I have a list of ROM hacks")
+            .show(ui, |_| {})
+            .fully_open()
+    {
+        return;
+    }
     let facts = base_facts(archive_path).ok();
     widgets::card(ui, |ui| {
-        ui.heading("ROM Hacks catalogue");
+        ui.heading("ROM hacks from your list");
         ui.label(
             "Metadata imported from a local file only. Catalogue entries never download patches.",
         );
         if widgets::action_button(
             ui,
-            "Import local ROM-hack catalogue",
+            "Choose a ROM-hack list",
             widgets::ActionStyle::Secondary,
             state.catalogue_picker.is_none(),
         )
@@ -773,7 +783,7 @@ fn show_rom_hack_catalogue(
             });
         }
         if merged.is_empty() {
-            ui.label("No ROM-hack metadata is installed locally.");
+            ui.label("No list is in use yet.");
             return;
         }
         ui.heading("Known hacks");
@@ -906,22 +916,13 @@ fn show_standalone_patch_panel(
         state.evidence_changed = true;
     }
     state.evidence_key = Some(evidence_key);
-    widgets::section_header(
-        ui,
-        "Standalone ROM patches",
-        Some(
-            "Choose a local patch and preview a new derived ROM. Your original ROM is never changed.",
-        ),
-    );
     patch_output_recovery::show(ui, &mut state.recovery, archive_path);
-    show_rom_hack_catalogue(ui, state, archive_path, identity, catalogue_records);
     widgets::card(ui, |ui| {
-        ui.heading("Base ROM");
-        ui.label(archive_path.display().to_string());
-        ui.label(format!("Platform: {:?}. Source facts and representation are checked on the patch inspection worker.", identity.platform));
+        ui.heading("Use a patch file");
+        ui.label("For a translation, fix or ROM hack you downloaded, such as an IPS or BPS file. EmuWiz checks whether it fits and makes a patched copy beside your game.");
         if widgets::action_button(
             ui,
-            "Choose local patch file",
+            "Choose a patch file",
             widgets::ActionStyle::Secondary,
             state.picker.is_none() && state.applying.is_none(),
         )
@@ -949,6 +950,7 @@ fn show_standalone_patch_panel(
             );
         }
     });
+    show_rom_hack_catalogue(ui, state, archive_path, identity, catalogue_records);
     if state.candidates.is_empty() {
         return;
     }
@@ -1404,7 +1406,7 @@ pub(crate) fn show_local_mod_package_panel_with_evidence(
     dat_summaries: &[archivefs_core::dat::library_identity_summary::LibraryDatIdentitySummary],
 ) {
     let Some(identity) = identity else {
-        widgets::section_header(ui, "Ordinary game mods", None);
+        widgets::section_header(ui, "Add a mod you have", None);
         widgets::card(ui, |ui| {
             ui.label("Load exact game identity evidence before choosing a mod.");
         });
@@ -1415,7 +1417,7 @@ pub(crate) fn show_local_mod_package_panel_with_evidence(
         .filter(|path| path.is_dir())
         .map(PathBuf::from)
     else {
-        widgets::section_header(ui, "Ordinary game mods", None);
+        widgets::section_header(ui, "Add a mod you have", None);
         widgets::card(ui, |ui| {
             ui.label("EmuWiz cannot identify a safe game folder for this file, so it will not offer mod installation.");
         });
@@ -1428,11 +1430,6 @@ pub(crate) fn show_local_mod_package_panel_with_evidence(
         state.provider_selection = None;
         state.standalone = StandalonePatchPageState::default();
     }
-    widgets::section_header(
-        ui,
-        "Ordinary game mods",
-        Some("Choose a local mod folder. EmuWiz previews every file before anything changes."),
-    );
     crate::cemu_graphic_pack_page::show_cemu_graphic_pack_panel(
         ui,
         &mut state.cemu,
@@ -1464,9 +1461,11 @@ pub(crate) fn show_local_mod_package_panel_with_evidence(
         return;
     }
     if state.stage.is_none() {
+        ui.strong("Add a mod you have");
+        ui.label("EmuWiz shows every file it would add or replace before anything changes.");
         if widgets::action_button(
             ui,
-            "Choose local mod folder",
+            "Choose a mod folder",
             widgets::ActionStyle::Secondary,
             true,
         )
@@ -1487,7 +1486,7 @@ pub(crate) fn show_local_mod_package_panel_with_evidence(
         }
         if widgets::action_button(
             ui,
-            "Preview local ZIP package",
+            "Choose a ZIP file",
             widgets::ActionStyle::Secondary,
             true,
         )
@@ -1507,7 +1506,7 @@ pub(crate) fn show_local_mod_package_panel_with_evidence(
         }
         if widgets::action_button(
             ui,
-            "Preview local folder tree",
+            "Look through a folder",
             widgets::ActionStyle::Secondary,
             true,
         )
@@ -2173,7 +2172,7 @@ mod tests {
         let mut state = LocalModPackagePageState::default();
         let output = render(&mut state, &archive, Some(&id));
         assert!(text_contains(&output, "cannot identify a safe game folder"));
-        assert!(!text_contains(&output, "Choose local mod folder"));
+        assert!(!text_contains(&output, "Choose a mod folder"));
     }
 
     #[test]
@@ -2186,7 +2185,7 @@ mod tests {
         let id = identity(&archive);
         let mut state = LocalModPackagePageState::default();
         let output = render(&mut state, &archive, Some(&id));
-        assert!(text_contains(&output, "Choose local mod folder"));
+        assert!(text_contains(&output, "Choose a mod folder"));
         assert!(!text_contains(&output, "Confirm apply"));
         assert!(!text_contains(&output, "Mod apply finished"));
     }
