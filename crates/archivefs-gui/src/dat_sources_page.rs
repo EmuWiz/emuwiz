@@ -6587,23 +6587,20 @@ impl DatSourcesPageState {
             self.no_intro_action_error = Some("Choose a No-Intro ZIP first.".to_string());
             return;
         };
-        self.start_tosec_worker(
-            "Preparing the No-Intro pack. The window stays usable.",
-            move || {
-                let staged = stage_no_intro_pack(&path).map_err(|error| error.to_string());
-                let result = staged.map(|report| {
-                    let root = archivefs_core::app_dirs::data_path("no_intro_pack").ok();
-                    let comparison = root
-                        .as_deref()
-                        .and_then(|root| compare_staged_no_intro_pack_at(root).ok().flatten());
-                    let delta = root
-                        .as_deref()
-                        .and_then(|root| compare_staged_no_intro_entries_at(root).ok().flatten());
-                    (report, comparison, delta)
-                });
-                tosec_job::TosecJobResult::NoIntroStaged(Box::new(result))
-            },
-        );
+        self.start_tosec_worker(&self.no_intro_work("Preparing", &path), move || {
+            let staged = stage_no_intro_pack(&path).map_err(|error| error.to_string());
+            let result = staged.map(|report| {
+                let root = archivefs_core::app_dirs::data_path("no_intro_pack").ok();
+                let comparison = root
+                    .as_deref()
+                    .and_then(|root| compare_staged_no_intro_pack_at(root).ok().flatten());
+                let delta = root
+                    .as_deref()
+                    .and_then(|root| compare_staged_no_intro_entries_at(root).ok().flatten());
+                (report, comparison, delta)
+            });
+            tosec_job::TosecJobResult::NoIntroStaged(Box::new(result))
+        });
     }
 
     fn finish_no_intro_stage(
@@ -6628,6 +6625,18 @@ impl DatSourcesPageState {
         }
     }
 
+    /// Names the pack: the one in a registered folder and a newer one in
+    /// Downloads can follow each other.
+    fn no_intro_work(&self, doing: &str, pack: &Path) -> String {
+        let name = pack.file_name().unwrap_or_default().to_string_lossy();
+        let place = if self.saved.entries().iter().any(|entry| entry.path == pack) {
+            " in your registered folder"
+        } else {
+            ""
+        };
+        format!("{doing} the No-Intro pack \u{201c}{name}\u{201d}{place}. The window stays usable.")
+    }
+
     fn activate_no_intro_pack(&mut self) {
         self.no_intro_action_error = None;
         self.no_intro_question = None;
@@ -6639,19 +6648,20 @@ impl DatSourcesPageState {
             }
         };
         let database_path = self.database_path.clone();
-        self.start_tosec_worker(
-            "Activating the No-Intro pack. The window stays usable.",
-            move || {
-                tosec_job::TosecJobResult::NoIntroActivated(Box::new(
-                    activate_staged_no_intro_pack_at(&root)
-                        .map(|report| {
-                            let owned = update_all::owned_platforms(database_path.as_deref());
-                            (report, owned)
-                        })
-                        .map_err(|error| error.to_string()),
-                ))
-            },
-        );
+        let detail = match &self.no_intro_selected_pack {
+            Some(path) => self.no_intro_work("Activating", path),
+            None => "Activating the No-Intro pack. The window stays usable.".to_string(),
+        };
+        self.start_tosec_worker(&detail, move || {
+            tosec_job::TosecJobResult::NoIntroActivated(Box::new(
+                activate_staged_no_intro_pack_at(&root)
+                    .map(|report| {
+                        let owned = update_all::owned_platforms(database_path.as_deref());
+                        (report, owned)
+                    })
+                    .map_err(|error| error.to_string()),
+            ))
+        });
     }
 
     fn finish_no_intro_activation(
