@@ -2,7 +2,8 @@
 //! fingerprint supported by [`crate::optical_fingerprint`].
 //!
 //! This is deliberately a review adapter, not a second disc parser.  CUE
-//! layout and CHD content are fingerprinted by the existing optical module;
+//! layout and CHD content are fingerprinted by the existing optical modules
+//! (one cooked data track, or every track of a multi-track disc);
 //! this module only groups matching fingerprints and sends the complete
 //! CUE/BIN representation through the shared journaled Repair engine.
 
@@ -15,10 +16,11 @@ use crate::dat::rename_apply::identity::capture_identity;
 use crate::dat::sources::now_unix;
 use crate::ingestion::cue_bin::resolve_cue_layout;
 use crate::optical_fingerprint::{
-    CanonicalOpticalFingerprint, OpticalDiscStructure, OpticalFingerprintComparison,
-    OpticalRepresentation, compare_optical_fingerprints, fingerprint_chd,
-    fingerprint_cue_bin_exact,
+    CanonicalOpticalFingerprint, OpticalDiscStructure, OpticalExclusionKind,
+    OpticalFingerprintComparison, OpticalFingerprintError, OpticalRepresentation, OpticalTrackMode,
+    compare_optical_fingerprints, fingerprint_chd, fingerprint_cue_bin_exact,
 };
+use crate::optical_track_fingerprint::{fingerprint_chd_tracks, fingerprint_cue_bin_tracks};
 use crate::repair::exact_duplicate::hash_full_file_sha256;
 use crate::repair::execute::{
     RepairApplyExecution, RepairExecutionError, RepairExecutionOptions, RepairTransactionResult,
@@ -48,7 +50,10 @@ pub struct OpticalEquivalentRepresentation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpticalEquivalentGroup {
+    /// The copy proposed to set aside: a CUE/BIN set, or (its `kind` says
+    /// which) a second CHD that holds the same disc as [`Self::chd`].
     pub cue_bin: OpticalEquivalentRepresentation,
+    /// The copy that stays.
     pub chd: OpticalEquivalentRepresentation,
     pub structure: OpticalDiscStructure,
     pub canonical_sha256: String,
@@ -60,7 +65,44 @@ pub struct OpticalEquivalentGroup {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpticalExcludedCandidate {
     pub path: PathBuf,
+    /// The refusal as the reader raised it (kept for logs and tests).
     pub reason: String,
+    /// Which of the three groups the refusal belongs to.
+    pub kind: OpticalExclusionKind,
+    /// The refusal in plain words for the window.
+    pub plain_reason: String,
+}
+
+/// A refusal on its way into [`OpticalExcludedCandidate`].
+struct Refusal {
+    reason: String,
+    kind: OpticalExclusionKind,
+    plain_reason: String,
+}
+
+impl From<OpticalFingerprintError> for Refusal {
+    fn from(error: OpticalFingerprintError) -> Self {
+        Self {
+            reason: error.to_string(),
+            kind: error.exclusion_kind(),
+            plain_reason: error.plain_reason(),
+        }
+    }
+}
+
+impl From<crate::ingestion::cue_bin::CueError> for Refusal {
+    fn from(error: crate::ingestion::cue_bin::CueError) -> Self {
+        OpticalFingerprintError::Cue(error).into()
+    }
+}
+
+/// A file that could not be opened or hashed as a plain file.
+fn unreadable(reason: String) -> Refusal {
+    Refusal {
+        plain_reason: format!("The file could not be read ({reason})."),
+        reason,
+        kind: OpticalExclusionKind::CouldNotBeRead,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -101,34 +143,136 @@ fn safe_physical_file(
     })
 }
 
+/// A subchannel file (`.sbi`, `.sub`) kept beside a disc's files under the
+/// same name. It is part of that copy, is not compared, and would be left
+/// behind when the copy is set aside, so such a copy takes no part.
+fn refuse_subchannel_file_beside(files: &[OpticalEquivalentFile]) -> Result<(), Refusal> {
+    for file in files {
+        let (Some(folder), Some(stem)) = (file.path.parent(), file.path.file_stem()) else {
+            continue;
+        };
+        let entries = fs::read_dir(folder).map_err(|error| unreadable(error.to_string()))?;
+        for entry in entries {
+            let beside = entry.map_err(|error| unreadable(error.to_string()))?.path();
+            if matches!(extension(&beside).as_deref(), Some("sbi" | "sub"))
+                && beside
+                    .file_stem()
+                    .is_some_and(|other| other.eq_ignore_ascii_case(stem))
+            {
+                let name = beside.file_name().unwrap_or_default().to_string_lossy();
+                return Err(Refusal {
+                    reason: format!("the subchannel file {name} belongs to this copy"),
+                    kind: OpticalExclusionKind::NotSupportedForComparison,
+                    plain_reason: format!(
+                        "This copy has a separate subchannel file ({name}), which EmuWiz does not compare yet."
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A refusal that only says "not this narrow form": the disc may still be
+/// compared track by track.
+fn other_form(error: &OpticalFingerprintError) -> bool {
+    error.exclusion_kind() == OpticalExclusionKind::NotSupportedForComparison
+}
+
+/// A one-track `MODE1/2048` sheet keeps its cooked fingerprint. Every other
+/// sheet (several tracks, audio, stored pregaps, raw or MODE2 data) is hashed
+/// track by track, and all of its files belong to the representation.
 fn inspect_cue(
     path: &Path,
     trusted: &TrustedRoots,
-) -> Result<OpticalEquivalentRepresentation, String> {
-    let fingerprint = fingerprint_cue_bin_exact(path).map_err(|error| error.to_string())?;
-    let layout = resolve_cue_layout(path).map_err(|error| error.to_string())?;
-    let track = layout
-        .supported_single_mode1_2048()
-        .map_err(|error| error.to_string())?;
-    let cue = safe_physical_file(path, trusted)?;
-    let bin = safe_physical_file(&track.path, trusted)?;
+    cancel: Option<&AtomicBool>,
+) -> Result<OpticalEquivalentRepresentation, Refusal> {
+    let layout = resolve_cue_layout(path)?;
+    let cooked = fingerprint_cue_bin_exact(path).and_then(|fingerprint| {
+        layout
+            .supported_single_mode1_2048()
+            .map(|_| fingerprint)
+            .map_err(OpticalFingerprintError::Cue)
+    });
+    let fingerprint = match cooked {
+        Err(error) if other_form(&error) => fingerprint_cue_bin_tracks(path, cancel)?,
+        other => other?,
+    };
+    let mut files = vec![safe_physical_file(path, trusted).map_err(unreadable)?];
+    for track in &layout.tracks {
+        if !files.iter().any(|file| file.path == track.path) {
+            files.push(safe_physical_file(&track.path, trusted).map_err(unreadable)?);
+        }
+    }
+    refuse_subchannel_file_beside(&files)?;
     Ok(OpticalEquivalentRepresentation {
         kind: OpticalRepresentation::CueBin,
-        files: vec![cue, bin],
+        files,
         fingerprint,
     })
 }
 
+/// A CHD with one cooked-comparable data track keeps that fingerprint; any
+/// other CD or GD-ROM CHD is hashed track by track.
 fn inspect_chd(
     path: &Path,
     trusted: &TrustedRoots,
-) -> Result<OpticalEquivalentRepresentation, String> {
-    let fingerprint = fingerprint_chd(path).map_err(|error| error.to_string())?;
+    cancel: Option<&AtomicBool>,
+) -> Result<OpticalEquivalentRepresentation, Refusal> {
+    let fingerprint = match fingerprint_chd(path) {
+        Err(error) if other_form(&error) => fingerprint_chd_tracks(path, cancel)?,
+        other => other?,
+    };
+    let files = vec![safe_physical_file(path, trusted).map_err(unreadable)?];
+    refuse_subchannel_file_beside(&files)?;
     Ok(OpticalEquivalentRepresentation {
         kind: OpticalRepresentation::Chd,
-        files: vec![safe_physical_file(path, trusted)?],
+        files,
         fingerprint,
     })
+}
+
+/// The same CHD hashed track by track, for a sheet that was (a one-track
+/// raw sheet beside a CHD whose first fingerprint is the cooked one).
+fn chd_by_tracks(
+    chd: &OpticalEquivalentRepresentation,
+    cancel: Option<&AtomicBool>,
+) -> Option<OpticalEquivalentRepresentation> {
+    let fingerprint = fingerprint_chd_tracks(&chd.fingerprint.source, cancel).ok()?;
+    Some(OpticalEquivalentRepresentation {
+        fingerprint,
+        ..chd.clone()
+    })
+}
+
+/// The fingerprint taken again, the way the recorded one was taken.
+fn fingerprint_again(
+    recorded: &CanonicalOpticalFingerprint,
+) -> Result<CanonicalOpticalFingerprint, OpticalFingerprintError> {
+    match (recorded.structure.track_mode, recorded.representation) {
+        (OpticalTrackMode::Mode1_2048, OpticalRepresentation::CueBin) => {
+            fingerprint_cue_bin_exact(&recorded.source)
+        }
+        (OpticalTrackMode::Mode1_2048, OpticalRepresentation::Chd) => {
+            fingerprint_chd(&recorded.source)
+        }
+        (OpticalTrackMode::RawTracks, OpticalRepresentation::CueBin) => {
+            fingerprint_cue_bin_tracks(&recorded.source, None)
+        }
+        (OpticalTrackMode::RawTracks, OpticalRepresentation::Chd) => {
+            fingerprint_chd_tracks(&recorded.source, None)
+        }
+    }
+}
+
+impl OpticalEquivalentGroup {
+    /// Two CHDs hold the same disc; nothing proves one better than the
+    /// other. This is the same group with the other CHD kept, for a person
+    /// who prefers that one. [None] for a CUE/BIN set and its CHD.
+    pub fn keeping_the_other_chd(&self) -> Option<Self> {
+        (self.cue_bin.kind == OpticalRepresentation::Chd)
+            .then(|| group_of(&self.chd, &self.cue_bin))
+    }
 }
 
 fn group_for(
@@ -140,6 +284,15 @@ fn group_for(
     {
         return None;
     }
+    Some(group_of(cue_bin, chd))
+}
+
+/// The group of two representations already proven to match: `chd` stays,
+/// `cue_bin` (which may be a second CHD) is proposed to set aside.
+fn group_of(
+    cue_bin: &OpticalEquivalentRepresentation,
+    chd: &OpticalEquivalentRepresentation,
+) -> OpticalEquivalentGroup {
     let preferred = chd.fingerprint.source.clone();
     let quarantine_candidates = cue_bin
         .files
@@ -147,7 +300,7 @@ fn group_for(
         .map(|file| file.path.clone())
         .collect::<Vec<_>>();
     let projected_savings = cue_bin.files.iter().map(|file| file.size_bytes).sum();
-    Some(OpticalEquivalentGroup {
+    OpticalEquivalentGroup {
         cue_bin: cue_bin.clone(),
         chd: chd.clone(),
         structure: cue_bin.fingerprint.structure.clone(),
@@ -155,7 +308,7 @@ fn group_for(
         preferred,
         quarantine_candidates,
         projected_savings,
-    })
+    }
 }
 
 /// Scans only `.cue` and `.chd` files.  Unsupported or malformed candidates
@@ -176,10 +329,14 @@ pub fn scan_optical_equivalent_duplicates(
             continue;
         };
         let inspected = match kind.as_str() {
-            "cue" => inspect_cue(path, trusted),
-            "chd" => inspect_chd(path, trusted),
+            "cue" => inspect_cue(path, trusted, cancel),
+            "chd" => inspect_chd(path, trusted, cancel),
             _ => continue,
         };
+        // A disc the stop interrupted was not refused: it was not looked at.
+        if inspected.is_err() && cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            break;
+        }
         match inspected {
             Ok(value) => {
                 report.files_examined += 1;
@@ -189,15 +346,30 @@ pub fn scan_optical_equivalent_duplicates(
                     chds.push(value);
                 }
             }
-            Err(reason) => report.excluded.push(OpticalExcludedCandidate {
+            Err(refusal) => report.excluded.push(OpticalExcludedCandidate {
                 path: path.clone(),
-                reason,
+                reason: refusal.reason,
+                kind: refusal.kind,
+                plain_reason: refusal.plain_reason,
             }),
         }
     }
     let mut seen = BTreeMap::<String, bool>::new();
     for cue in &cues {
         for chd in &chds {
+            // A one-track raw sheet is hashed track by track; a CHD of the
+            // same length whose first fingerprint is the cooked one is
+            // hashed the same way before the two are compared.
+            let raw_sheet = cue.fingerprint.structure.track_mode == OpticalTrackMode::RawTracks;
+            let cooked_chd = chd.fingerprint.structure.track_mode == OpticalTrackMode::Mode1_2048;
+            let by_tracks = (raw_sheet
+                && cooked_chd
+                && cue.fingerprint.structure.track_count == 1
+                && cue.fingerprint.structure.logical_sector_count
+                    == chd.fingerprint.structure.logical_sector_count)
+                .then(|| chd_by_tracks(chd, cancel))
+                .flatten();
+            let chd = by_tracks.as_ref().unwrap_or(chd);
             if let Some(group) = group_for(cue, chd) {
                 let key = format!(
                     "{}:{}",
@@ -208,6 +380,20 @@ pub fn scan_optical_equivalent_duplicates(
                     report.groups.push(group);
                 }
             }
+        }
+    }
+    // Two CHDs that hold the same disc (the same one under two names, or
+    // compressed twice). The first of a set stays; each later one forms a
+    // group with it, so that no CHD is both kept in one group and set aside
+    // in another.
+    let mut first_of: Vec<&OpticalEquivalentRepresentation> = Vec::new();
+    for chd in &chds {
+        match first_of.iter().find(|first| {
+            compare_optical_fingerprints(&first.fingerprint, &chd.fingerprint)
+                == OpticalFingerprintComparison::Equivalent
+        }) {
+            Some(first) => report.groups.push(group_of(chd, first)),
+            None => first_of.push(chd),
         }
     }
     report
@@ -258,7 +444,12 @@ fn build_optical_plan(
             action: RepairAction::MovePath { destination },
             source_path: file.path.clone(),
             reason: format!(
-                "CUE/BIN representation is equivalent to preferred CHD '{}'",
+                "{} is equivalent to preferred CHD '{}'",
+                if group.cue_bin.kind == OpticalRepresentation::Chd {
+                    "This CHD"
+                } else {
+                    "CUE/BIN representation"
+                },
                 group.chd.fingerprint.source.display()
             ),
             evidence: vec![RepairEvidence::new(
@@ -305,13 +496,12 @@ pub fn apply_optical_equivalent_group(
     journal_dir: &Path,
     cancel: &AtomicBool,
 ) -> Result<RepairTransactionResult, RepairExecutionError> {
-    let fresh_cue =
-        fingerprint_cue_bin_exact(&group.cue_bin.fingerprint.source).map_err(|_error| {
-            RepairExecutionError::StaleSource {
-                source: group.cue_bin.fingerprint.source.clone(),
-            }
-        })?;
-    let fresh_chd = fingerprint_chd(&group.chd.fingerprint.source).map_err(|_error| {
+    let fresh_cue = fingerprint_again(&group.cue_bin.fingerprint).map_err(|_error| {
+        RepairExecutionError::StaleSource {
+            source: group.cue_bin.fingerprint.source.clone(),
+        }
+    })?;
+    let fresh_chd = fingerprint_again(&group.chd.fingerprint).map_err(|_error| {
         RepairExecutionError::StaleSource {
             source: group.chd.fingerprint.source.clone(),
         }

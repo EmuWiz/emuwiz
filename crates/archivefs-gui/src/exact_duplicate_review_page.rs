@@ -83,6 +83,14 @@ pub(crate) enum ScanStatus {
     Failed(String),
 }
 
+/// Whether a disc found in two formats may be moved to quarantine. Until the
+/// comparison of discs with several tracks is reviewed independently, such a
+/// pair is only shown, as likely the same disc.
+pub(crate) const DISC_MOVES_OFFERED: bool = false;
+/// Said where one would be moved.
+pub(crate) const DISC_MOVES_NOT_YET: &str =
+    "EmuWiz does not move discs found this way yet. Both copies stay where they are.";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum DuplicateReviewMode {
     #[default]
@@ -638,6 +646,10 @@ impl ExactDuplicateReviewPageState {
             return;
         }
         if self.mode == DuplicateReviewMode::EquivalentOptical {
+            if !DISC_MOVES_OFFERED {
+                self.apply_error = Some(DISC_MOVES_NOT_YET.to_string());
+                return;
+            }
             let Some(group) = self
                 .optical_report
                 .as_ref()
@@ -1361,7 +1373,9 @@ fn show_optical_group(ui: &mut egui::Ui, state: &mut ExactDuplicateReviewPageSta
                 file.physical_sha256
             ));
         }
-        if !state.applied_equivalent
+        if !DISC_MOVES_OFFERED {
+            ui.label(DISC_MOVES_NOT_YET);
+        } else if !state.applied_equivalent
             && widgets::action_button(
                 ui,
                 "Move redundant optical representation to quarantine",

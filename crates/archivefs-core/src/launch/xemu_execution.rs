@@ -894,7 +894,7 @@ pub fn xemu_other_startables(
     let mut found = Vec::new();
     for program in programs {
         if chosen_program
-            .is_some_and(|chosen| crate::emulator_install_choice::same_program(chosen, &program))
+            .is_some_and(|chosen| crate::emulator_install_choice::starts_chosen(chosen, &program))
         {
             continue;
         }
@@ -969,7 +969,7 @@ pub fn xemu_facts(roots: &XemuProfileDiscoveryRoots, inputs: XemuDecisionInputs<
             } else {
                 chosen_program.as_deref().is_some_and(|chosen| {
                     !is_flatpak_launcher(&one.program)
-                        && crate::emulator_install_choice::same_program(chosen, &one.program)
+                        && crate::emulator_install_choice::starts_chosen(chosen, &one.program)
                 })
             }
         })
@@ -1110,7 +1110,7 @@ pub fn decide_xemu_from(facts: &XemuFacts) -> XemuDecision {
                 .iter()
                 .filter(|one| {
                     facts.chosen_program.as_ref().is_some_and(|chosen| {
-                        crate::emulator_install_choice::same_program(chosen, &one.program)
+                        crate::emulator_install_choice::starts_chosen(chosen, &one.program)
                     })
                 })
                 .cloned()

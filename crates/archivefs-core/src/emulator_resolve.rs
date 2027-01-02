@@ -644,6 +644,29 @@ pub fn enrich_with(
                     VersionSource::PackageMetadata,
                     VersionConfidence::PackageMetadata,
                 );
+            } else if is_image
+                && (i.version.is_none() || i.version_source == VersionSource::FileName)
+                && let Some(named) = i
+                    .version
+                    .clone()
+                    .or_else(|| crate::emulator_inventory::version_from_file_name(&name))
+                && let Some(own) = appimage_version(&real)
+            {
+                // The program's own record before the name of its file, which
+                // anyone can change; said when the two disagree.
+                if own.trim_start_matches('v') != named {
+                    i.warnings.push(InventoryWarning {
+                        message: format!(
+                            "Its file name says {named}, but the program's own record says {own}."
+                        ),
+                    });
+                }
+                set_version(
+                    &mut i,
+                    own,
+                    VersionSource::PackageMetadata,
+                    VersionConfidence::PackageMetadata,
+                );
             } else if i.version.is_none() {
                 let named = crate::emulator_inventory::version_from_file_name(&name);
                 if let Some(v) = named {
@@ -1671,6 +1694,48 @@ mod tests {
 
     /// Cemu's AppImage lists only its first release in its own metadata
     /// (2.0) though it is 2.6: two witnesses disagree, so it is said, not guessed.
+    /// A file called `PPSSPP-1.19.0` that holds 1.20.4: the program's own
+    /// record is shown and the difference is said. Without a record the name
+    /// still counts.
+    #[test]
+    fn an_appimages_own_record_comes_before_its_file_name() {
+        let shown = |own: Option<&str>| {
+            let mut inv = EmulatorInventory::default();
+            let images = vec![(
+                "PPSSPP".to_string(),
+                PathBuf::from("/home/u/Applications/PPSSPP-1.19.0.AppImage"),
+                false,
+            )];
+            enrich_with(
+                &mut inv,
+                Some(Path::new("/home/u")),
+                &[],
+                &|_| None,
+                &images,
+                &|_| own.map(str::to_string),
+            );
+            inv.installations.remove(0)
+        };
+        let recorded = shown(Some("1.20.4"));
+        assert_eq!(recorded.version.as_deref(), Some("1.20.4"));
+        assert!(
+            recorded
+                .warnings
+                .iter()
+                .any(|w| w.message.contains("file name says 1.19.0")),
+            "{:?}",
+            recorded.warnings
+        );
+        let same = shown(Some("v1.19.0"));
+        assert!(
+            !same
+                .warnings
+                .iter()
+                .any(|w| w.message.contains("file name says"))
+        );
+        assert_eq!(shown(None).version.as_deref(), Some("1.19.0"));
+    }
+
     #[test]
     fn a_link_name_and_an_appimages_own_version_that_disagree_leave_it_unknown() {
         let dir = tempfile::tempdir().unwrap();

@@ -123,7 +123,7 @@ impl ViceFolders {
     }
 }
 
-fn read_text(path: &Path, limit: u64) -> Option<String> {
+pub(crate) fn read_text(path: &Path, limit: u64) -> Option<String> {
     let file = super::process_spawn::open_regular_file_nonblocking(path).ok()?;
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes).ok()?;
@@ -133,7 +133,7 @@ fn read_text(path: &Path, limit: u64) -> Option<String> {
 /// The words of a simple shell script, quotes and line continuations
 /// undone. Anything it computes (`$`, backquotes) stays as written, and is
 /// then never an absolute path.
-fn words(script: &str) -> Vec<String> {
+pub(crate) fn words(script: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word: Option<String> = None;
     let mut quote = None;

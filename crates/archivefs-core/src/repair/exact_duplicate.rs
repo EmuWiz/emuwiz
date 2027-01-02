@@ -326,7 +326,7 @@ impl ExactDuplicateMember {
         } else if self.linked_from.is_some() {
             Some("a link in the library points at it")
         } else if self.own_saves > 0 {
-            Some("your saves are found by its name and place")
+            Some("your saves, cheats or play time are found by its name and place")
         } else if let Some(listed) = &self.listed_in {
             Some(if listed.own_data {
                 "a game list holds something of yours for it (a favourite, play count, \

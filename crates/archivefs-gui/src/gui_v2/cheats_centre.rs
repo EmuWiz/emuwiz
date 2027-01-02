@@ -61,6 +61,8 @@ pub(super) struct CheatsCentre {
     /// Why the saved cheats could not be read, when they could not: shown as
     /// unavailable, never as "none saved".
     saved_unavailable: Option<String>,
+    /// The saved cheats have been looked at once: only then is "none" an answer.
+    pub(super) saved_known: bool,
     counting: Option<Receiver<Result<Vec<SavedGame>, String>>>,
     counted: Option<Instant>,
     /// Bring the game picker, or the saved cheats, into view once.
@@ -186,12 +188,18 @@ impl CheatsCentre {
             .collect())
     }
 
+    #[cfg(test)]
+    pub(super) fn is_counting(&self) -> bool {
+        self.counting.is_some() || self.counted.is_some()
+    }
+
     /// Counts the saved cheats away from the drawing thread, now and then.
     pub(super) fn count_saved(&mut self, context: &egui::Context, library: &Arc<Library>) {
         if let Some(counting) = &self.counting {
             match counting.try_recv() {
                 Ok(Ok(saved)) => {
                     self.saved = saved;
+                    self.saved_known = true;
                     self.saved_unavailable = None;
                     self.counting = None;
                 }
@@ -204,6 +212,11 @@ impl CheatsCentre {
             }
         }
         if self.counted.is_some_and(|at| at.elapsed() < COUNT_AGAIN) {
+            return;
+        }
+        // Before the library is read no saved cheat can be joined to a game:
+        // counting now would answer "none" until the next count.
+        if library.games.is_empty() || library.still_loading() {
             return;
         }
         self.counted = Some(Instant::now());

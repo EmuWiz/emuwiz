@@ -91,6 +91,9 @@ pub struct PoolCatalogue {
     pub rank: u8,
     /// Lower-case file extensions of the entries the list holds.
     pub kinds: BTreeSet<String>,
+    /// A list of another PlayStation's packages, in a set for packages only.
+    /// It decides only where no list of the system itself names the game.
+    pub packages_only: bool,
 }
 
 /// At most this many catalogues are matched together for one system. A
@@ -105,6 +108,19 @@ pub const MAX_BYTES_PER_POOL_SET: u64 = 512 * 1024 * 1024;
 /// The key re-check notes for a system's catalogue set are kept under.
 pub fn catalogue_set_key(platform: &str) -> String {
     format!("catalogue-set:{platform}")
+}
+
+/// The same for the packages of a PlayStation: they are compared with more
+/// lists than its discs ([`with_package_lists`]), so they are a set apart.
+pub fn package_set_key(platform: &str) -> String {
+    format!("catalogue-set:{platform}:packages")
+}
+
+/// Whether a file of `platform` is compared with the package lists of every
+/// PlayStation as well as with the lists of its own system.
+pub(crate) fn asks_package_lists(platform: &str, path: &Path) -> bool {
+    super::catalogue_recognition::is_package(path)
+        && super::catalogue_recognition::is_playstation(platform)
 }
 
 /// Why a saved row cannot be checked again right now.
@@ -921,7 +937,10 @@ pub fn plan_first_matching_in(
     // Every look at a game's file is bounded: a collection mount that stops
     // answering makes its games wait, never stops planning.
     let gate = crate::bounded_paths::PathGate::new();
-    let mut choice: BTreeMap<&'static str, Result<Choice, FirstMatchWait>> = BTreeMap::new();
+    // By system, and whether for its packages: only those are compared with
+    // the package lists of the other PlayStations.
+    let mut choice: BTreeMap<(&'static str, bool), Result<Choice, FirstMatchWait>> =
+        BTreeMap::new();
     let mut groups: BTreeMap<(String, &'static str), PlannedGroup> = BTreeMap::new();
     let mut waiting: BTreeMap<(Option<String>, FirstMatchWait), usize> = BTreeMap::new();
     for archive in archives {
@@ -953,8 +972,9 @@ pub fn plan_first_matching_in(
             continue;
         };
         let at = std::time::Instant::now();
-        let fresh = !choice.contains_key(platform);
-        let catalogue = choice.entry(platform).or_insert_with(|| {
+        let package = asks_package_lists(platform, &archive.absolute_path);
+        let fresh = !choice.contains_key(&(platform, package));
+        let own = choice.entry((platform, false)).or_insert_with(|| {
             catalogues_for(
                 platform,
                 catalogues,
@@ -965,6 +985,21 @@ pub fn plan_first_matching_in(
                 scope.sources,
             )
         });
+        let catalogue = if package {
+            let own = own.clone();
+            choice.entry((platform, true)).or_insert_with(|| {
+                with_package_lists(
+                    platform,
+                    own,
+                    catalogues,
+                    resolve,
+                    scope.stop,
+                    scope.sources,
+                )
+            })
+        } else {
+            own
+        };
         if fresh {
             spent.catalogues += at.elapsed();
         }
@@ -1240,6 +1275,16 @@ struct Choice {
     kinds: BTreeSet<String>,
 }
 
+impl Choice {
+    /// The catalogues it is made of.
+    fn source_ids(&self) -> Vec<&str> {
+        if self.pool.is_empty() {
+            return vec![&self.source_id];
+        }
+        self.pool.iter().map(|one| one.source_id.as_str()).collect()
+    }
+}
+
 /// A catalogue a re-check can resolve again by id, with a content digest to
 /// bind the results to: (source id, display name, digest).
 fn bindable(
@@ -1254,6 +1299,108 @@ fn bindable(
                 .clone()
                 .map(|sha| (source_id.to_string(), c.display_name.clone(), sha))
         })
+}
+
+/// The catalogue(s) the packages of `platform` are compared with: the
+/// system's own (`own`, of [`catalogues_for`]) and, for a PlayStation, the
+/// package lists of the others. A package is kept under the PlayStation it
+/// is played on, which is often not the one its game was made for; the list
+/// that names it gives its title and never its system. Its discs keep `own`
+/// alone: a package list says nothing about them, so one that is added or
+/// renewed never has them checked again.
+fn with_package_lists(
+    platform: &str,
+    own: Result<Choice, FirstMatchWait>,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+    resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+    sources: Option<&BTreeSet<String>>,
+) -> Result<Choice, FirstMatchWait> {
+    if !matches!(&own, Ok(_) | Err(FirstMatchWait::NoCatalogue)) {
+        return own;
+    }
+    let used: BTreeSet<&str> = own.iter().flat_map(Choice::source_ids).collect();
+    let mut packages = package_lists(platform, catalogues, resolve, &used, stop, sources)?;
+    if packages.is_empty() {
+        return own;
+    }
+    match own {
+        Ok(own) if own.pool.is_empty() => {
+            let resolved = resolve(&own.source_id).map_err(|why| {
+                FirstMatchWait::CatalogueUnusable(format!("{} cannot be read now: {why}", own.name))
+            })?;
+            packages.push(PoolCatalogue {
+                rank: super::release_names::naming_rank(resolved.ecosystem, &own.name),
+                source_id: own.source_id,
+                display_name: own.name,
+                sha256: own.sha256,
+                kinds: own.kinds,
+                packages_only: false,
+            });
+        }
+        Ok(own) => packages.extend(own.pool),
+        Err(_) => {}
+    }
+    packages.sort_by(|a, b| a.source_id.cmp(&b.source_id));
+    Ok(Choice {
+        source_id: package_set_key(platform),
+        name: format!("{} catalogues for {platform}", packages.len()),
+        sha256: pool_set(platform, &packages).sha256(),
+        kinds: packages
+            .iter()
+            .flat_map(|c| c.kinds.iter().cloned())
+            .collect(),
+        pool: packages,
+    })
+}
+
+/// The installed lists of PlayStation packages that are none of `platform`'s
+/// own. One that cannot be used now is left out: the system's own lists work
+/// without it.
+fn package_lists(
+    platform: &str,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+    resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
+    used: &BTreeSet<&str>,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+    sources: Option<&BTreeSet<String>>,
+) -> Result<Vec<PoolCatalogue>, FirstMatchWait> {
+    let mut lists = Vec::new();
+    for one in catalogues.values() {
+        if super::catalogue_recognition::playstation_package_list(&one.display_name).is_none()
+            || used.contains(one.source_id.as_str())
+            || sources.is_some_and(|only| !only.contains(&one.source_id))
+        {
+            continue;
+        }
+        if let Err(why) = unless_stopped(stop) {
+            return Err(FirstMatchWait::CatalogueUnusable(why));
+        }
+        let Some((source_id, display_name, sha256)) = bindable(&one.source_id, catalogues) else {
+            continue;
+        };
+        let Ok(resolved) = resolve(&source_id) else {
+            continue;
+        };
+        if !super::library_verification::is_for_packages_only(
+            &resolved.parsed,
+            resolved.assigned_platform.as_deref(),
+            resolved.chosen_platform(),
+            platform,
+        ) || super::library_verification::catalogue_fits_platform(&resolved, platform).is_err()
+        {
+            continue;
+        }
+        lists.push(PoolCatalogue {
+            rank: super::release_names::naming_rank(resolved.ecosystem, &display_name),
+            kinds: rom_kinds(&resolved, platform),
+            source_id,
+            display_name,
+            sha256,
+            packages_only: true,
+        });
+    }
+    Ok(lists)
 }
 
 /// The catalogue first-time matching may use for `platform`, or every
@@ -1389,6 +1536,7 @@ fn catalogues_for(
             sha256,
             rank,
             kinds,
+            packages_only: false,
         });
     }
     pool.sort_by(|a, b| a.source_id.cmp(&b.source_id));
@@ -1804,6 +1952,9 @@ pub struct ReauditReport {
     /// (catalogue, game) of every set whose results were saved: what a
     /// stopped run need not read again.
     pub finished: Vec<(String, i64)>,
+    /// Every game of a set that saved results, also of a set the run was
+    /// stopped in: what a list of games has to show again.
+    pub saved_games: Vec<i64>,
     pub stopped: Option<ReauditStop>,
     /// The one disc-order refresh after the last saved set.
     pub disc_order: Option<Result<crate::DatDiscOrderOutcome, String>>,
@@ -2093,6 +2244,15 @@ struct SetOutcome {
     /// disagree, say). Recorded like the other reasons, so a limited run
     /// takes it last next time, but already counted in the totals.
     settled_notes: Vec<(i64, PathBuf, String)>,
+    /// The names the catalogues gave each game they disagree on (id, path,
+    /// which file, names): saved so the pages can offer them without
+    /// another read.
+    name_candidates: Vec<(
+        i64,
+        PathBuf,
+        String,
+        Vec<super::name_preference::NameCandidate>,
+    )>,
 }
 
 /// Runs one set to a single transaction. A file that changes while it is
@@ -2121,6 +2281,7 @@ fn run_set(
         failure: None,
         group_only: false,
         settled_notes: Vec::new(),
+        name_candidates: Vec::new(),
     };
     let remote: BTreeSet<i64> = set
         .iter()
@@ -2262,9 +2423,14 @@ enum Seen {
     NotWhole,
     /// A definitive "not in this catalogue", with its proof.
     NoMatch(Box<PersistedLibraryDatIdentity>),
-    /// The catalogue was usable and the game was read, or its format is not
-    /// one the catalogue lists: no match, but no negative either.
+    /// The catalogue was usable and the game was read: no match, but no
+    /// negative either.
     NoEntry,
+    /// The catalogue names no file of this kind, so the game was set aside
+    /// before anything was read. Like [`Self::NoEntry`] beside other answers;
+    /// when every catalogue of the system says it, that is the answer
+    /// ([`NO_LIST_NAMES_FORMAT`]).
+    FormatNotListed,
     /// The game could not be (fully) read or checked against it.
     Unsettled(String),
 }
@@ -2294,13 +2460,9 @@ impl Seen {
         };
         if reason == EXACT_NOT_WHOLE {
             Self::NotWhole
-        } else if [
-            NOT_IN_CATALOGUE_FORMATS,
-            MEMBERS_WITHOUT_RESULT,
-            NO_DEFINITIVE_RESULT,
-        ]
-        .contains(&reason)
-        {
+        } else if reason == NOT_IN_CATALOGUE_FORMATS {
+            Self::FormatNotListed
+        } else if [MEMBERS_WITHOUT_RESULT, NO_DEFINITIVE_RESULT].contains(&reason) {
             Self::NoEntry
         } else {
             Self::Unsettled(reason.to_string())
@@ -2317,6 +2479,14 @@ const CATALOGUES_DISAGREE: &str = "Catalogues of the system name it differently:
 const ONLY_CRC_MATCH: &str = "Only a CRC match; not verified";
 const NO_CATALOGUE_DEFINITIVE: &str =
     "No catalogue of the system could give a definitive result for it";
+/// Every catalogue of the system set the game aside unread, because none
+/// names a file of its kind (an Amiga hard-disk image, say). Kept apart from
+/// the sentence above (owner, 2027-01-01: "Distinguish unsupported formats
+/// from genuinely unchecked games."): nothing was compared and no check of
+/// these catalogues can say more, so a page shows "no installed catalogue
+/// lists this kind of file", not "could not be settled".
+pub(crate) const NO_LIST_NAMES_FORMAT: &str =
+    "Format not represented by any catalogue of the system";
 /// Reworded, too: 7z archives with a packed list of contents gave this answer
 /// before EmuWiz could read them, and are read once more.
 const NO_USABLE_EVIDENCE: &str = "it gave nothing to compare with";
@@ -2457,6 +2627,7 @@ pub(super) fn reason_is_definitive(reason: &str) -> bool {
         NO_DEFINITIVE_RESULT,
         ONLY_CRC_MATCH,
         NO_CATALOGUE_DEFINITIVE,
+        NO_LIST_NAMES_FORMAT,
     ]
     .contains(&reason)
         || reason.starts_with(CATALOGUES_DISAGREE)
@@ -2505,6 +2676,20 @@ fn disagreement_before_dim_naming(note: &crate::database::DatRecheckAttempt) -> 
         && !note.reason.ends_with(DIM_IMAGES_COMPARED)
 }
 
+/// In every "catalogues disagree" note written since the names themselves
+/// are saved for the person to choose from (schema 34).
+const NAMES_NOTED: &str = " (names noted)";
+
+/// A "catalogues disagree" note written before that: the names it found
+/// were not kept, so a page could only say that the choice is the person's
+/// without offering one. Asked again like [`disagreement_before_dim_naming`]
+/// (the screen takes the checksums saved by the earlier read where the
+/// storage allows, so an unchanged file is not read), then settled by the
+/// marked note that leaves.
+fn disagreement_before_names_were_noted(note: &crate::database::DatRecheckAttempt) -> bool {
+    note.reason.starts_with(CATALOGUES_DISAGREE) && !note.reason.contains(NAMES_NOTED)
+}
+
 /// Disagreements saved in the wording used before exact hashes settled names
 /// (2026-12-18). They are asked again, and meanwhile they are "checked
 /// before", never "not checked yet".
@@ -2529,7 +2714,8 @@ fn checked_before_other_catalogues(
     let earlier_disagreement = EARLIER_DISAGREEMENT_WORDINGS
         .iter()
         .any(|wording| note.reason.starts_with(wording))
-        || disagreement_before_dim_naming(note);
+        || disagreement_before_dim_naming(note)
+        || disagreement_before_names_were_noted(note);
     (outdated_answer || earlier_disagreement)
         && !note_predates_chd_file_rules(path, &note.attempted_at)
         && !changed_since(path, &note.attempted_at)
@@ -2555,6 +2741,7 @@ pub fn prior_attempt(
     if catalogue_sha256 == Some(then)
         && reason_is_definitive(&note.reason)
         && !disagreement_before_dim_naming(note)
+        && !disagreement_before_names_were_noted(note)
     {
         return Some(PriorAttempt::Settled);
     }
@@ -2645,20 +2832,34 @@ pub fn checked_without_result(
 /// What a system's checks use right now, as (the key its notes of checks
 /// without a result are kept under, the digest of that choice): the key of the
 /// catalogue set, or the one catalogue's own, as [`ReauditPlan`] chooses. `None`
-/// when no catalogue can be chosen or it cannot be told.
-pub fn current_choice(catalogues: &ReauditCatalogues, platform: &str) -> Option<(String, String)> {
+/// when no catalogue can be chosen or it cannot be told. `path` is a game's:
+/// packages have more lists than discs.
+///
+/// `configured` is the list from [`ReauditCatalogues::configured`]: making it
+/// validates and digests every installed catalogue, which a run over many
+/// games or systems must do once, never once per system in the middle of its
+/// games.
+pub fn current_choice_in(
+    catalogues: &ReauditCatalogues,
+    configured: &HashMap<String, ConfiguredCatalogue>,
+    platform: &str,
+    path: &Path,
+) -> Option<(String, String)> {
     let platform = crate::canonical_platform_for_alias(platform)?;
-    let configured = catalogues.configured();
-    let chosen = catalogues_for(
+    let resolve = |id: &str| catalogues.resolve_in(configured, id);
+    let mut chosen = catalogues_for(
         platform,
-        &configured,
+        configured,
         &|p| catalogues.for_platform(p),
-        &|id| catalogues.resolve_in(&configured, id),
+        &resolve,
         &mut Vec::new(),
         None,
         None,
-    )
-    .ok()?;
+    );
+    if asks_package_lists(platform, path) {
+        chosen = with_package_lists(platform, chosen, configured, &resolve, None, None);
+    }
+    let chosen = chosen.ok()?;
     Some((chosen.source_id, chosen.sha256))
 }
 
@@ -2811,9 +3012,16 @@ pub(crate) fn no_catalogue_lists_kind(
 /// best rank names it. Two equally ranked catalogues that name it differently
 /// stay a disagreement, unless a release number in front is all that differs
 /// (`0123 - Game (Europe)` beside `Game (Europe)`): then the plain name.
+///
+/// A list that sums a cartridge without its header (No-Intro) and one that
+/// sums it with the header (TOSEC) matched the same file too. But the header is
+/// then no part of what the first list vouches for, so names that differ in
+/// region, revision or a dump flag such as `[b]` stay a disagreement.
 fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
     let mut best: Vec<(usize, &str)> = Vec::new();
     let mut best_rank = u8::MAX;
+    let mut all: Vec<&str> = Vec::new();
+    let mut without_header = false;
     for (index, answer) in seen.iter().enumerate() {
         match answer {
             Seen::Verified(identity) => {
@@ -2823,9 +3031,13 @@ fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
                     return None;
                 };
                 let name = identity.canonical.canonical_dat_name.as_deref()?;
-                if !exact_by_full_hash(algorithm) {
+                let headerless = super::header_match::FULL_HASHES_AFTER_HEADER_REMOVAL
+                    .contains(&algorithm.as_str());
+                if !headerless && !exact_by_full_hash(algorithm) {
                     return None;
                 }
+                without_header |= headerless;
+                all.push(name);
                 let rank = *ranks.get(index)?;
                 if rank < best_rank {
                     best.clear();
@@ -2838,6 +3050,17 @@ fn best_named_by_exact_hash(seen: &[Seen], ranks: &[u8]) -> Option<usize> {
             Seen::Probable(_) => return None,
             _ => {}
         }
+    }
+    if without_header
+        // Each with each: a name that states no region agrees with two that
+        // state different ones.
+        && all.iter().enumerate().any(|(index, a)| {
+            all[index + 1..]
+                .iter()
+                .any(|b| !super::name_preference::same_release(a, b))
+        })
+    {
+        return None;
     }
     let names: Vec<&str> = best.iter().map(|(_, name)| *name).collect();
     let plain = super::release_names::plain_name(&names)?;
@@ -2909,6 +3132,26 @@ fn listed_elsewhere(
         }
     }
     listed
+}
+
+/// What the lists said, with another PlayStation's list of packages set aside
+/// where a list of the system itself names the game.
+fn own_lists_first(seen: &[Seen], pool: &[PoolCatalogue]) -> Vec<Seen> {
+    let borrowed = |index: usize| pool.get(index).is_some_and(|one| one.packages_only);
+    let named = seen.iter().enumerate().any(|(index, answer)| {
+        !borrowed(index)
+            && !matches!(
+                answer,
+                Seen::NoMatch(_) | Seen::NoEntry | Seen::Unsettled(_)
+            )
+    });
+    seen.iter()
+        .enumerate()
+        .map(|(index, answer)| match answer {
+            _ if named && borrowed(index) => Seen::NoEntry,
+            answer => answer.clone(),
+        })
+        .collect()
 }
 
 /// A MAME software list only supports. When a catalogue that is no software
@@ -3077,6 +3320,9 @@ fn settle_among(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
         })
         .collect();
     let Some(first) = negatives.first() else {
+        if !seen.is_empty() && seen.iter().all(|s| matches!(s, Seen::FormatNotListed)) {
+            return Settled::Unsettled(NO_LIST_NAMES_FORMAT.into());
+        }
         return Settled::Unsettled(NO_CATALOGUE_DEFINITIVE.into());
     };
     if first.audit_file.is_none() && first.disc_members.is_empty() {
@@ -3207,7 +3453,18 @@ fn reuse_saved_hashes(db: &Database, rows: &BTreeMap<i64, PathBuf>, hash_cache: 
         let Ok(saved) = db.library_dat_identities_for_item(*id) else {
             continue;
         };
-        for identity in saved {
+        // A game listed in none of an earlier set of lists has no result
+        // row, only that record: its hashes are of the same file.
+        let of_the_set = db
+            .catalogue_set_no_match_for(*id)
+            .ok()
+            .flatten()
+            .map(|record| record.facts);
+        for identity in saved.into_iter().chain(of_the_set) {
+            // Dated only when a save may use it too ([`super::saved_checksum`]).
+            let read_at = super::saved_checksum::reason_to_read(path, &identity)
+                .is_none()
+                .then(|| identity.audited_at.clone());
             let hashes = identity.audited_hashes;
             let (Some(file), Some(crc32), Some(md5), Some(sha1)) =
                 (identity.audit_file, hashes.crc32, hashes.md5, hashes.sha1)
@@ -3215,7 +3472,7 @@ fn reuse_saved_hashes(db: &Database, rows: &BTreeMap<i64, PathBuf>, hash_cache: 
                 continue;
             };
             if &file.path == path && identity.disc_members.is_empty() && file.still_current() {
-                cache.insert(path, &file, crc32, md5, sha1);
+                cache.insert_read_at(path, &file, crc32, md5, sha1, read_at);
                 reused = true;
                 break;
             }
@@ -3261,7 +3518,11 @@ fn screen_pool(
         shas: Vec::new(),
     };
     // Every archive is unpacked once for all of them.
-    let _screening = super::sources::archive_reads::Screening::begin();
+    // And, between runs, not again while the file is the very same.
+    let _screening = match hash_cache.parent() {
+        Some(folder) => super::sources::archive_reads::Screening::begin_keeping(folder),
+        None => super::sources::archive_reads::Screening::begin(),
+    };
     let planned = group.pool.iter();
     let planned = planned.map(|c| (c.source_id.clone(), c.sha256.clone()));
     let _noting = note_long_reads(
@@ -3419,6 +3680,7 @@ fn run_pool_set(
         failure: None,
         group_only: false,
         settled_notes: Vec::new(),
+        name_candidates: Vec::new(),
     };
     let names: Vec<String> = group.pool.iter().map(|c| c.display_name.clone()).collect();
     let ranks: Vec<u8> = group.pool.iter().map(|c| c.rank).collect();
@@ -3531,6 +3793,7 @@ fn run_pool_set(
     let mut not_listed = Vec::new();
     let mut elsewhere = Vec::new();
     for (id, seen) in &screen.seen {
+        let seen = &own_lists_first(seen, &group.pool);
         let path = rows[id].clone();
         match settle(seen, &names, &ranks) {
             Settled::Match(verified) => {
@@ -3553,6 +3816,32 @@ fn run_pool_set(
                 // Marks an X68000 disagreement made by the rule that names a
                 // DIM image matched exactly by two lists: such a note stays
                 // settled; an unmarked older one is asked again.
+                if why.starts_with(CATALOGUES_DISAGREE) {
+                    let candidates: Vec<_> = seen
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, answer)| match answer {
+                            Seen::Verified(read) => super::name_candidates::candidate_of(read),
+                            Seen::Probable(Some(name)) => {
+                                Some(super::name_candidates::probable_candidate(
+                                    &group.pool[index].source_id,
+                                    &names[index],
+                                    name,
+                                ))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if let (false, Some(file)) = (
+                        candidates.is_empty(),
+                        super::name_candidates::file_key(&path),
+                    ) {
+                        outcome
+                            .name_candidates
+                            .push((*id, path.clone(), file, candidates));
+                    }
+                    why.push_str(NAMES_NOTED);
+                }
                 if super::dim_contents::is_x68000(Some(&group.platform))
                     && why.starts_with(CATALOGUES_DISAGREE)
                 {
@@ -3624,7 +3913,9 @@ fn run_pool_set(
                         catalogue.display_name
                     ));
                 }
-                preview.execute_expecting(
+                // Read again only where a saved checksum cannot stand in
+                // for it ([`super::saved_checksum`]).
+                preview.execute_expecting_reusing(
                     trusted,
                     cancel,
                     &|p| progress(ReauditProgress::Audit(p)),
@@ -3633,6 +3924,7 @@ fn run_pool_set(
                             .get(path)
                             .is_some_and(|screened| same_result(read, screened))
                     },
+                    hash_cache,
                 )
             });
         match saved {
@@ -3721,6 +4013,7 @@ fn run_pool_set(
     if stopped {
         // Settled-but-unsaved reasons are only kept for a finished set.
         outcome.settled_notes.clear();
+        outcome.name_candidates.clear();
         totals.ambiguous = 0;
         totals.unchecked.clear();
     }
@@ -3886,6 +4179,9 @@ fn run_locked(
                 report.ambiguous += totals.ambiguous;
                 report.saved += totals.saved;
                 report.sets_saved += 1;
+                report
+                    .saved_games
+                    .extend(set.iter().map(|item| item.archive_id));
                 // A set stopped during its saves is not finished: its games
                 // stay in a kept plan.
                 if !cancel.load(Ordering::Relaxed) {
@@ -3968,6 +4264,16 @@ fn run_locked(
             // The notes explain, after a restart, why a row is still not
             // current. Failing to write one never undoes a saved set, but
             // it is reported.
+            if !outcome.name_candidates.is_empty() {
+                let saved = Database::open_existing(database_path)
+                    .and_then(|mut db| db.save_name_candidates(&outcome.name_candidates));
+                if let Err(error) = saved {
+                    report.warnings.push(format!(
+                        "The names the catalogues give {} games could not be saved: {error}",
+                        outcome.name_candidates.len()
+                    ));
+                }
+            }
             if !notes.is_empty() || !outcome.settled_notes.is_empty() {
                 let all: Vec<_> = notes
                     .iter()

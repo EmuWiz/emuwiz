@@ -30,7 +30,27 @@ pub struct ShadPs4Adapter {
     /// is unusable. Off only where the saved choices must not be read.
     pub follow_choice: bool,
 }
+/// The program `path` starts: a link's real program when it can be followed
+/// safely (`path_alias::launcher_target`), else `path` itself, which the
+/// inspection then refuses with its own reason.
+fn real_program(path: &std::path::Path) -> PathBuf {
+    crate::path_alias::launcher_target(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 impl ShadPs4Adapter {
+    /// Whether the player named this very program: set by hand, or chosen in
+    /// Emulator Setup, by its own path or by a link to it.
+    fn named_by_player(&self, executable: &std::path::Path) -> bool {
+        self.configured
+            .iter()
+            .any(|path| real_program(path) == executable)
+            || (self.follow_choice && Self::is_the_chosen_link_target(executable))
+    }
+    fn is_the_chosen_link_target(executable: &std::path::Path) -> bool {
+        crate::emulator_install_choice::get_in_force("shadPS4")
+            .and_then(|choice| choice.path().map(real_program))
+            .is_some_and(|chosen| chosen == executable)
+    }
     /// Bind exactly the resolver's chosen executable/profile pair. A pin or
     /// preference is explicit AppImage selection, never publisher verification.
     pub fn bind(
@@ -61,7 +81,7 @@ impl ShadPs4Adapter {
         let profile = inspect_shadps4_profile(
             &ShadPs4DiscoveryCandidate {
                 executable: executable.clone(),
-                user_selected: explicitly_selected || self.configured.contains(executable),
+                user_selected: explicitly_selected || self.named_by_player(executable),
             },
             executable.parent().ok_or(BindError::Pairing)?,
             &self.roots.user_data,
@@ -88,6 +108,7 @@ impl ShadPs4Adapter {
                 PathBuf::as_path,
             )
             .is_empty()
+            && !Self::is_the_chosen_link_target(executable)
         {
             unusable.push(UnusableReason::NotTheChosenCopy);
         }
@@ -154,7 +175,7 @@ impl ShadPs4Adapter {
         if identity
             .executable
             .as_ref()
-            .is_some_and(|p| self.configured.contains(p))
+            .is_some_and(|p| self.configured.iter().any(|path| real_program(path) == *p))
         {
             evidence.push(SelectionEvidence::supports(
                 EvidenceKind::UserOverrideNamesIt,
@@ -222,7 +243,21 @@ impl EmulatorProfileAdapter for ShadPs4Adapter {
                 candidate.executable.as_path()
             });
         }
-        found
+        // A link (`Applications/shadPS4/shadps4` to the version in use) is
+        // followed to the real program, which is what is bound and started;
+        // one program reached two ways is one installation.
+        let mut programs: Vec<ShadPs4DiscoveryCandidate> = Vec::new();
+        for candidate in found {
+            let executable = real_program(&candidate.executable);
+            match programs.iter_mut().find(|p| p.executable == executable) {
+                Some(known) => known.user_selected |= candidate.user_selected,
+                None => programs.push(ShadPs4DiscoveryCandidate {
+                    executable,
+                    user_selected: candidate.user_selected,
+                }),
+            }
+        }
+        programs
             .into_iter()
             .map(|candidate| {
                 let portable = candidate
@@ -449,6 +484,57 @@ mod tests {
             ResolutionOutcome::NoInstallation { .. }
         ));
         assert_eq!(started(&following(), &pin_other), None);
+        set_in_memory_for_test("shadPS4", None);
+    }
+
+    /// The owner's machine: the chosen `Applications/shadPS4/shadps4` is a
+    /// link to the AppImage of the version in use, and the same link is set
+    /// by hand. It is one installation, ready, bound to the real file.
+    #[test]
+    fn a_chosen_link_to_an_appimage_is_that_program_and_an_unsafe_one_is_refused() {
+        use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+        let _guard = test_guard();
+        let lab = Lab::new();
+        let real = lab.executable("Applications/shadPS4/v0.22.0/Shadps4-sdl.AppImage", true);
+        let link = lab.dir.path().join("Applications/shadPS4/shadps4");
+        std::os::unix::fs::symlink("v0.22.0/Shadps4-sdl.AppImage", &link).unwrap();
+        let chosen_as = |path: &PathBuf| {
+            set_in_memory_for_test("shadPS4", Some(Choice::Path { path: path.clone() }));
+        };
+        chosen_as(&link);
+        for configured in [vec![link.clone()], vec![]] {
+            let adapter = ShadPs4Adapter {
+                follow_choice: true,
+                ..lab.adapter(configured)
+            };
+            let outcome = resolve_emulator_profile(&adapter, &EmulatorSelectionMode::Auto);
+            let resolution = outcome.resolved().unwrap_or_else(|| panic!("{outcome:?}"));
+            let identity = &resolution.profile.identity;
+            let real = std::fs::canonicalize(&real).unwrap();
+            assert_eq!(identity.executable.as_ref(), Some(&real));
+            // What Play does next: the same program, without a pin.
+            assert_eq!(adapter.bind(identity, false).unwrap().executable, real);
+        }
+        // Without a choice or a path set by hand nobody vouched for the
+        // AppImage: the link's name alone is still no proof.
+        set_in_memory_for_test("shadPS4", None);
+        let unasked = ShadPs4Adapter {
+            follow_choice: true,
+            ..lab.adapter(vec![])
+        };
+        assert!(
+            resolve_emulator_profile(&unasked, &EmulatorSelectionMode::Auto)
+                .resolved()
+                .is_none()
+        );
+        // A program other users can change is never followed to.
+        chosen_as(&link);
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o757)).unwrap();
+        assert!(
+            resolve_emulator_profile(&unasked, &EmulatorSelectionMode::Auto)
+                .resolved()
+                .is_none()
+        );
         set_in_memory_for_test("shadPS4", None);
     }
 

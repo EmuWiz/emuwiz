@@ -56,6 +56,7 @@ fn verified(ecosystem: DatEcosystem, name: &str) -> Seen {
         disc_member_hashes: Vec::new(),
         audit_file: None,
         raw_disks_as_dim: false,
+        saved_without_read_at: None,
         also_listed_as: Vec::new(),
         person_choice: None,
     }))
@@ -294,7 +295,8 @@ fn only_x68000_disagreements_saved_before_the_dim_naming_rule_are_asked_again() 
         catalogue_sha256: Some(catalogue.clone()),
     };
     let later = 2_000_000_000;
-    let disagree = format!("{CATALOGUES_DISAGREE}A says x; B says y");
+    let unmarked = format!("{CATALOGUES_DISAGREE}A says x; B says y");
+    let disagree = format!("{unmarked}{NAMES_NOTED}");
     // Written by the old code after any date: still asked again.
     let mut late = note(crate::dat::dim_contents::PLATFORM, disagree.clone());
     late.attempted_at = "2030-02-01T00:00:00Z".into();
@@ -318,6 +320,10 @@ fn only_x68000_disagreements_saved_before_the_dim_naming_rule_are_asked_again() 
         Some(PriorAttempt::RetryDue)
     );
     assert_eq!(ask(&note("N64", disagree)), Some(PriorAttempt::Settled));
+    // Any system: a disagreement whose names were not kept (written before
+    // they were saved for the person's choice) is asked again once, so the
+    // names get saved; the note that leaves is marked and settles it.
+    assert_eq!(ask(&note("N64", unmarked)), Some(PriorAttempt::RetryDue));
     assert_eq!(
         ask(&note(
             crate::dat::dim_contents::PLATFORM,
@@ -325,4 +331,92 @@ fn only_x68000_disagreements_saved_before_the_dim_naming_rule_are_asked_again() 
         )),
         Some(PriorAttempt::Settled)
     );
+}
+
+/// Owner, 2027-01-01: "Distinguish unsupported formats from genuinely
+/// unchecked games." A file of a kind no catalogue of the system names (an
+/// Amiga hard-disk image beside lists of floppy images and packages) is set
+/// aside by each before anything is read. That is its answer, in words a
+/// page shows as "its format is not covered": not the general "could not
+/// give a definitive result", which sent it round again for ever. One list
+/// that did compare it decides as before.
+#[test]
+fn a_format_no_catalogue_of_the_system_names_is_said_to_be_that() {
+    use crate::dat::collection_counts::{REASON_FORMAT_NOT_COVERED, plain_unsettled_reason};
+    use crate::dat::library_verification::{MEMBERS_WITHOUT_RESULT, NOT_IN_CATALOGUE_FORMATS};
+    let aside = || {
+        (
+            Seen::of_reason(NOT_IN_CATALOGUE_FORMATS),
+            DatEcosystem::Tosec,
+        )
+    };
+    let none = settle_of(&[aside(), aside(), aside()]);
+    let Settled::Unsettled(why) = &none else {
+        panic!("{}", describe(&none));
+    };
+    assert_eq!(why, NO_LIST_NAMES_FORMAT);
+    assert!(reason_is_definitive(why), "not tried again day after day");
+    assert_eq!(plain_unsettled_reason(why), REASON_FORMAT_NOT_COVERED);
+    // A list that looked inside and found nothing to compare is another
+    // matter: the general answer stays.
+    let mixed = settle_of(&[
+        aside(),
+        (Seen::of_reason(MEMBERS_WITHOUT_RESULT), DatEcosystem::Tosec),
+    ]);
+    let Settled::Unsettled(why) = &mixed else {
+        panic!("{}", describe(&mixed));
+    };
+    assert_eq!(why, NO_CATALOGUE_DEFINITIVE);
+    // And a list that names it verifies it, whatever the others cover.
+    let named = settle_of(&[aside(), v(DatEcosystem::NoIntro, "Game (Europe)")]);
+    assert!(matches!(named, Settled::Match(_)), "{}", describe(&named));
+}
+
+/// One file, matched by No-Intro without its header and by TOSEC with it.
+#[test]
+fn a_header_one_list_leaves_out_does_not_make_the_lists_disagree() {
+    let plain = with_algorithm(
+        v(DatEcosystem::NoIntro, "Rampage (USA)"),
+        "SHA-1 after header removal",
+    );
+    let seen = [
+        v(DatEcosystem::Tosec, "Rampage (1989)(Activision)(NTSC)"),
+        plain.clone(),
+    ];
+    match settle_of(&seen) {
+        Settled::Match(indexes) => assert_eq!(indexes, vec![1]),
+        other => panic!("expected a match, got {}", describe(&other)),
+    }
+    // Another title for the same bytes does not undo what the full hash of the
+    // game itself proves: the best ranked list names it.
+    let titled = [
+        v(DatEcosystem::Tosec, "Xenophobe (1989)(Activision)(NTSC)"),
+        plain.clone(),
+    ];
+    match settle_of(&titled) {
+        Settled::Match(indexes) => assert_eq!(indexes, vec![1]),
+        other => panic!("expected a match, got {}", describe(&other)),
+    }
+    // Two regions stay a question, also when the first name states none.
+    let three = [
+        v(DatEcosystem::Tosec, "Rampage (1989)(Activision)"),
+        plain.clone(),
+        v(DatEcosystem::Tosec, "Rampage (1989)(Activision)(EU)"),
+    ];
+    assert!(matches!(settle_of(&three), Settled::Ambiguous(_)));
+    // A bad dump flag, another region, or a match by MD5 alone is not settled.
+    for (other, algorithm) in [
+        ("Rampage (1989)(Activision)(NTSC)[b]", "SHA-1"),
+        ("Rampage (1989)(Activision)(EU)", "SHA-1"),
+        ("Rampage (1989)(Activision)(NTSC)", "MD5"),
+    ] {
+        let seen = [
+            plain.clone(),
+            with_algorithm(v(DatEcosystem::Tosec, other), algorithm),
+        ];
+        assert!(
+            matches!(settle_of(&seen), Settled::Ambiguous(_)),
+            "{other} {algorithm}"
+        );
+    }
 }

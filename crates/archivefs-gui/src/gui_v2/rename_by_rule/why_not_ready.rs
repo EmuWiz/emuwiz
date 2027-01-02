@@ -445,6 +445,15 @@ mod tests {
             )
             .is_empty()
         );
+        assert_eq!(
+            super::super::slow_game_words(
+                std::path::Path::new("/g/Pitfall.a26"),
+                std::time::Duration::from_secs(7)
+            )
+            .split(':')
+            .next(),
+            Some("Still on \u{201c}Pitfall.a26\u{201d} (7 s)")
+        );
         assert_eq!(super::super::arcade_sets_words(0, 0), None);
         let words = super::super::arcade_sets_words(28_904, 0).expect("words");
         assert!(words.starts_with("These 28904 arcade sets keep their file names"));
@@ -517,6 +526,75 @@ mod tests {
             pill(RowFilter::NotChecked),
             ["/g/new1.chd", "/g/new2.chd", "/g/left.chd"]
         );
+    }
+
+    /// A game the collection's count found out of reach is not "awaiting first
+    /// check": it has a pill of its own, no check is offered for it, and a
+    /// check that did read it since then speaks for it.
+    #[test]
+    fn a_game_out_of_reach_has_its_own_pill_on_rename_by_rule() {
+        use super::super::view::count_for_tests as count;
+        let mut state = page();
+        state.rows.retain(|row| !state.gone.contains(&row.source));
+        let waiting = count(&state, RowFilter::NotChecked);
+        let all = count(&state, RowFilter::All);
+        let before = state.times_made_again();
+        state.set_out_of_reach([PathBuf::from("/g/new1.chd")].into());
+        assert_eq!(state.times_made_again(), before + 1);
+        state.set_out_of_reach([PathBuf::from("/g/new1.chd")].into());
+        assert_eq!(state.times_made_again(), before + 1, "nothing changed");
+        assert_eq!(count(&state, RowFilter::OutOfReach), 1);
+        // While the collection is counted again, the page says so.
+        assert_eq!(state.counts_line(), None);
+        state.counting_again = true;
+        assert!(
+            state
+                .counts_line()
+                .is_some_and(|line| line.contains("counted again"))
+        );
+        assert_eq!(count(&state, RowFilter::NotChecked), waiting - 1);
+        let parts = |state: &RuleState| {
+            RowFilter::PARTS
+                .iter()
+                .map(|part| count(state, *part))
+                .sum::<usize>()
+        };
+        assert_eq!(parts(&state), all);
+        assert!(!super::super::check_again_paths(&state).contains(&PathBuf::from("/g/new1.chd")));
+        state
+            .check_games
+            .set_outcome("/g/new1.chd".into(), GameOutcome::NotInCatalogue);
+        assert_eq!(count(&state, RowFilter::OutOfReach), 0);
+        assert_eq!(parts(&state), all);
+    }
+
+    /// Every game is under exactly one pill, so the pills add up to All.
+    #[test]
+    fn every_game_is_counted_under_exactly_one_pill() {
+        let mut state = page();
+        state.rows.retain(|row| !state.gone.contains(&row.source));
+        let mut arcade = row("/g/arcade/pacman.zip");
+        arcade.preview =
+            Err(archivefs_core::dat::rom_organisation::name_sources::ARCADE_SET_NAMED_ROW.into());
+        let mut read_only = row("/g/ro.nes");
+        read_only.preview = Err(super::super::titles::READ_ONLY_SOURCE.into());
+        let mut other = row("/g/odd.nes");
+        other.preview = Err("A reason of its own".into());
+        state.rows.extend([arcade, read_only, other]);
+        let all = super::super::view::count_for_tests(&state, RowFilter::All);
+        let parts: Vec<(RowFilter, usize)> = RowFilter::PARTS
+            .iter()
+            .map(|part| (*part, super::super::view::count_for_tests(&state, *part)))
+            .collect();
+        assert_eq!(
+            parts.iter().map(|(_, games)| games).sum::<usize>(),
+            all,
+            "{parts:?}"
+        );
+        let games = |part| parts.iter().find(|(p, _)| *p == part).map(|(_, n)| *n);
+        assert_eq!(games(RowFilter::ArcadeSet), Some(1));
+        assert_eq!(games(RowFilter::ReadOnlyHere), Some(1));
+        assert!(games(RowFilter::NotChecked) >= Some(1) && games(RowFilter::NoMatch) >= Some(1));
     }
 
     /// Check Again takes the games a check can still help, never one already

@@ -16,7 +16,8 @@
 //!   are renamed with the game in the same journalled transaction (one Undo
 //!   puts both back). Nothing is guessed: a save another library game could
 //!   own, a save name already taken, an unreadable save folder or a running
-//!   RetroArch refuses the whole rename;
+//!   RetroArch refuses the whole rename. Cheat files and play-time logs are
+//!   found by the same name and follow afterwards ([`super::by_name_follow`]);
 //! - the preview lists the consequences it cannot carry out yet.
 
 use serde::{Deserialize, Serialize};
@@ -295,17 +296,77 @@ const EXTRA_COPY_LIMIT: u64 = 256 * 1024 * 1024;
 
 /// Why a plan entry was refused: its conflict, except that a name held by a
 /// file with exactly the same bytes is an extra copy, which needs no decision.
-fn refusal_kind(entry: &super::model::OrganisationPlanEntry, source: &Path) -> Option<RefusalKind> {
+fn refusal_kind(
+    database: &crate::Database,
+    entry: &super::model::OrganisationPlanEntry,
+    source: &Path,
+) -> Option<RefusalKind> {
     let conflict = entry.conflict?;
     if conflict == super::model::ConflictKind::DestinationExists {
-        if same_bytes_elsewhere(source, &entry.destination_path) {
-            return Some(RefusalKind::ExtraCopy);
-        }
-        if same_size_over_limit(source, &entry.destination_path) {
-            return Some(RefusalKind::PossibleExtraCopy);
+        let destination = &entry.destination_path;
+        // Over the comparing limit a copy is never called one here: a
+        // clean-up could not prove it, so Duplicates gets the pair to read.
+        let over_limit = same_size_over_limit(source, destination);
+        match same_by_saved_checks(database, source, destination) {
+            Some(false) => {}
+            _ if over_limit => return Some(RefusalKind::PossibleExtraCopy),
+            Some(true) => return Some(RefusalKind::ExtraCopy),
+            None if same_bytes_elsewhere(source, destination) => {
+                return Some(RefusalKind::ExtraCopy);
+            }
+            None => {}
         }
     }
     Some(RefusalKind::Conflict(conflict))
+}
+
+/// Whether two different files hold the same bytes by what their last checks
+/// read: the SHA-1 of each whole file, while neither changed since. `None`
+/// when either has no such check: only reading them tells. It decides what the
+/// list SAYS; a clean-up compares both files again before it names a copy
+/// ([`super::name_sources::RuleRow::extra_copy`]).
+fn same_by_saved_checks(database: &crate::Database, first: &Path, second: &Path) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let plain = |path: &Path| {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|found| found.is_file())
+    };
+    let (a, b) = (plain(first)?, plain(second)?);
+    if a.dev() == b.dev() && a.ino() == b.ino() {
+        return Some(false);
+    }
+    if a.len() != b.len() {
+        return Some(false);
+    }
+    Some(saved_sha1(database, first)? == saved_sha1(database, second)?)
+}
+
+/// The SHA-1 of the whole file at `path` as its saved checks recorded it, when
+/// every check that read the file as it is now agrees on it.
+fn saved_sha1(database: &crate::Database, path: &Path) -> Option<String> {
+    use crate::dat::library_identity_summary::DiscFileState;
+    let id = database
+        .find_archive_id_by_absolute_path(path)
+        .ok()
+        .flatten()?;
+    let mut found: Option<String> = None;
+    for saved in database.library_dat_identities_for_item(id).ok()? {
+        if !saved.disc_members.is_empty()
+            || saved.file_state_for_path(path) != DiscFileState::Unchanged
+        {
+            continue;
+        }
+        let Some(sha1) = saved.audited_hashes.sha1.as_deref() else {
+            continue;
+        };
+        let sha1 = sha1.to_ascii_lowercase();
+        if found.as_ref().is_some_and(|earlier| *earlier != sha1) {
+            return None;
+        }
+        found = Some(sha1);
+    }
+    found
 }
 
 /// Two different plain files of the same size, over the comparing limit:
@@ -323,6 +384,25 @@ fn same_size_over_limit(first: &Path, second: &Path) -> bool {
         && a.len() == b.len()
         && a.len() > EXTRA_COPY_LIMIT
         && !(a.dev() == b.dev() && a.ino() == b.ino())
+}
+
+/// How much is read of one file before the other, when two are compared.
+const PIECE: usize = 4 * 1024 * 1024;
+
+thread_local! {
+    /// How many pairs of files this thread read to compare them.
+    pub(super) static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// And how many bytes of them, both files together.
+    static COMPARED_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// What [`same_bytes_elsewhere`] read on this thread since the last call:
+/// pairs of files and bytes. Resets both.
+pub(crate) fn take_compared() -> (usize, u64) {
+    (
+        COMPARED.with(|pairs| pairs.replace(0)),
+        COMPARED_BYTES.with(|bytes| bytes.replace(0)),
+    )
 }
 
 /// True only when both are plain files, are not the same file, and hold the
@@ -345,7 +425,10 @@ pub(crate) fn same_bytes_elsewhere(first: &Path, second: &Path) -> bool {
     let (Ok(mut x), Ok(mut y)) = (std::fs::File::open(first), std::fs::File::open(second)) else {
         return false;
     };
-    let (mut left, mut right) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+    COMPARED.with(|compared| compared.set(compared.get() + 1));
+    // Large pieces: two files of one spinning disk are read in turn, and every
+    // change from one to the other moves its head.
+    let (mut left, mut right) = (vec![0u8; PIECE], vec![0u8; PIECE]);
     loop {
         let Ok(n) = x.read(&mut left) else {
             return false;
@@ -353,6 +436,7 @@ pub(crate) fn same_bytes_elsewhere(first: &Path, second: &Path) -> bool {
         if n == 0 {
             return y.read(&mut right).is_ok_and(|m| m == 0);
         }
+        COMPARED_BYTES.with(|bytes| bytes.set(bytes.get() + 2 * n as u64));
         if y.read_exact(&mut right[..n]).is_err() || left[..n] != right[..n] {
             return false;
         }
@@ -611,6 +695,154 @@ pub struct RetroArchSaveLocations {
     /// A RetroArch profile may write a game's first battery save beside the
     /// game (see [`first_save_lands_beside`]).
     pub first_save_beside: bool,
+    /// Files other than saves that RetroArch finds by the game's file name:
+    /// they follow a rename afterwards (see [`super::by_name_follow`]) and
+    /// never refuse one.
+    pub by_name: Vec<FilesByName>,
+}
+
+/// One folder where RetroArch keeps one file per game, named
+/// `<the game's file stem>.<ending>`, such as a core's folder of cheats.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilesByName {
+    pub folder: PathBuf,
+    /// The ending, in lower case (`cht`, `lrtl`).
+    pub ending: &'static str,
+    /// Endings of the games this folder's core plays, in lower case; empty
+    /// when not known. A game the core does not play only shares the name.
+    pub plays: Vec<String>,
+}
+
+impl FilesByName {
+    /// Where this folder keeps the file of a game with this file stem.
+    pub(super) fn file_named(&self, stem: &str) -> PathBuf {
+        self.folder.join(format!("{stem}.{}", self.ending))
+    }
+
+    /// [`Self::file_named`], when something is there.
+    pub(super) fn named(&self, stem: &str) -> Option<PathBuf> {
+        let file = self.file_named(stem);
+        std::fs::symlink_metadata(&file).ok().map(|_| file)
+    }
+
+    /// Whether this folder's core could play `game`; what cannot be told is
+    /// not ruled out.
+    pub(super) fn could_play(&self, game: &Path) -> bool {
+        let Some(ending) = game.extension().and_then(|ending| ending.to_str()) else {
+            return false;
+        };
+        let ending = ending.to_ascii_lowercase();
+        if self.plays.is_empty() || self.plays.contains(&ending) {
+            return true;
+        }
+        // A core plays what is inside an archive.
+        match ending.as_str() {
+            "zip" => {
+                let (zip, plays) = (game.to_path_buf(), self.plays.clone());
+                // Through the storage gate: a silent drive is not waited for.
+                crate::look_through_a_gate(game, move || {
+                    std::fs::File::open(zip)
+                        .ok()
+                        .and_then(|zip| crate::zip_open::open_zip(zip).ok())
+                        .is_none_or(|zip| {
+                            zip.file_names().any(|name| {
+                                // A name that cannot be read is not ruled out.
+                                let Ok(name) = name else { return true };
+                                name.rsplit_once('.').is_some_and(|(_, ending)| {
+                                    plays.contains(&ending.to_ascii_lowercase())
+                                })
+                            })
+                        })
+                })
+                .unwrap_or(true)
+            }
+            "7z" | "rar" => true,
+            _ => false,
+        }
+    }
+
+    /// This folder's file of `game`, when its core could play the game.
+    fn of(&self, game: &Path) -> Option<PathBuf> {
+        self.named(game.file_stem()?.to_str()?)
+            .filter(|_| self.could_play(game))
+    }
+}
+
+/// The cheat folder of every installed core: `<cheats>/<the core's own
+/// name>`, which is where RetroArch loads a game's cheats from. The folders
+/// of the downloaded cheat collection are named after systems and belong to
+/// no game, so they are never among these.
+fn cheat_folders(
+    report: &crate::emulator_environment::retroarch::RetroArchEnvironmentReport,
+) -> Vec<FilesByName> {
+    use crate::emulator_environment::retroarch::PathPurpose;
+    core_folders(report, PathPurpose::Cheats, None, "cht")
+}
+
+/// The play-time log folder of every installed core:
+/// `<playlists>/logs/<the core's own name>`, where RetroArch keeps
+/// `<game file stem>.lrtl`. A game's play time goes with it through a rename.
+fn play_log_folders(
+    report: &crate::emulator_environment::retroarch::RetroArchEnvironmentReport,
+) -> Vec<FilesByName> {
+    use crate::emulator_environment::retroarch::PathPurpose;
+    core_folders(report, PathPurpose::Playlists, Some("logs"), "lrtl")
+}
+
+/// `<the folder of `purpose`>[/below]/<core's own name>` for every installed
+/// core of every profile, each holding files ending `ending`.
+fn core_folders(
+    report: &crate::emulator_environment::retroarch::RetroArchEnvironmentReport,
+    purpose: crate::emulator_environment::retroarch::PathPurpose,
+    below: Option<&str>,
+    ending: &'static str,
+) -> Vec<FilesByName> {
+    use crate::emulator_environment::retroarch::CoreInfoFinding;
+    let mut out: Vec<FilesByName> = Vec::new();
+    for profile in &report.profiles {
+        let Some(root) = profile
+            .paths
+            .iter()
+            .find(|path| path.purpose == purpose)
+            .and_then(|path| path.resolved_path.as_ref())
+            .filter(|path| !path.lossy)
+        else {
+            continue;
+        };
+        for core in &profile.cores {
+            let CoreInfoFinding::Found {
+                core_name: Some(name),
+                supported_extensions,
+                ..
+            } = &core.info
+            else {
+                continue;
+            };
+            if name.is_empty() || name.contains('/') || name.starts_with('.') {
+                continue;
+            }
+            let mut folder = PathBuf::from(&root.display);
+            if let Some(below) = below {
+                folder.push(below);
+            }
+            folder.push(name);
+            let plays: Vec<String> = supported_extensions
+                .iter()
+                .map(|ending| ending.to_ascii_lowercase())
+                .collect();
+            match out.iter_mut().find(|known| known.folder == folder) {
+                // Two cores of one name: what either plays, or not known.
+                Some(known) if known.plays.is_empty() || plays.is_empty() => known.plays.clear(),
+                Some(known) => known.plays.extend(plays),
+                None => out.push(FilesByName {
+                    folder,
+                    ending,
+                    plays,
+                }),
+            }
+        }
+    }
+    out
 }
 
 /// A configured RetroArch folder whose drive is away, and where it is set.
@@ -1150,6 +1382,10 @@ impl RetroArchSaveLocations {
         };
         let mut locations = Self {
             first_save_beside: first_save_lands_beside(&report),
+            by_name: cheat_folders(&report)
+                .into_iter()
+                .chain(play_log_folders(&report))
+                .collect(),
             ..Self::default()
         };
         let away_at = |locations: &mut Self,
@@ -2595,7 +2831,7 @@ fn preview_refusing(
             .clone()
             .unwrap_or_else(|| format!("{:?}", entry.status));
         return Err(Refusal {
-            kind: refusal_kind(entry, source),
+            kind: refusal_kind(database, entry, source),
             reason: format!("This rename cannot be done: {reason}. Nothing was changed."),
         });
     }
@@ -2665,7 +2901,7 @@ fn preview_refusing(
         .filter(|entry| entry.status != OrganisationStatus::Suggested)
     {
         return Err(Refusal {
-            kind: refusal_kind(entry, source),
+            kind: refusal_kind(database, entry, source),
             reason: format!(
                 "{}. Nothing was changed.",
                 entry
@@ -2701,6 +2937,12 @@ fn preview_refusing(
     }
     if let Some(notice) = first_save_notice {
         notes.push(notice.into());
+    }
+    for file in files_by_name(source, save_locations) {
+        notes.push(format!(
+            "RetroArch's {} follows the new name straight after the rename, and the old one after an Undo. If it cannot, it stays as it is and EmuWiz says why.",
+            file_name_of(&file)
+        ));
     }
     for save in &saves {
         notes.push(format!(
@@ -5381,6 +5623,15 @@ pub(crate) fn find_retroarch_saves(
     locations: &RetroArchSaveLocations,
 ) -> Result<Vec<PathBuf>, String> {
     super::run_cache::with_save_index(|index| find_retroarch_saves_with(source, locations, index))
+}
+
+/// The [`FilesByName`] files of a game: its cheats and the like.
+pub(crate) fn files_by_name(source: &Path, locations: &RetroArchSaveLocations) -> Vec<PathBuf> {
+    locations
+        .by_name
+        .iter()
+        .filter_map(|place| place.of(source))
+        .collect()
 }
 
 /// [`find_retroarch_saves`] for a move (and its Undo): a refusal says

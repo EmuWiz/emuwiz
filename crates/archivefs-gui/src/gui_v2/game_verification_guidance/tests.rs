@@ -709,6 +709,7 @@ fn every_guidance_reason_maps_to_one_plain_outcome_without_inventing_verificatio
             Outcome::NeedsAttention,
         ),
         ("Verification evidence unavailable", Outcome::NeedsAttention),
+        ("Title known, not verified", Outcome::TitleKnown),
         ("a reason added later", Outcome::NeedsAttention),
     ] {
         assert_eq!(Outcome::of(reason), outcome, "{reason}");

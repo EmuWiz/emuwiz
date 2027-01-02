@@ -19,7 +19,18 @@
 //!   too long is kept as well: every list would wait as long again.
 //!
 //! What a catalogue says about it is never kept: each one judges for itself.
-//! Saving a result is no screening, so it reads the file afresh as before.
+//! Saving a result is no screening and uses none of this.
+//!
+//! **Between runs** ([`Screening::begin_keeping`]; owner, r15: "Reuse saved
+//! checksums, including archive-member checksums, rather than repeatedly
+//! reading game files"): the proof and the hashes of the files inside a ZIP
+//! or 7z archive are written to [`MEMBERS_FILE`] when every file in it was
+//! hashed, under the same conditions as the proof above. A later screening
+//! of the very same file (size, times to the nanosecond, device and inode)
+//! takes them from there and reads nothing. It is derived data: a missing,
+//! damaged or older file of it only means the archive is read again. Nothing
+//! kept here saves a result: that reads the game, or uses its own saved
+//! checksum under the conditions in [`crate::dat::saved_checksum`].
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::Metadata;
@@ -40,8 +51,212 @@ const MOST_MEMBERS: usize = 50_000;
 /// How long a file has to be unchanged before its times can vouch for it.
 const SETTLED_SECONDS: i64 = 2;
 
+/// The file beside the loose-file hashes that keeps, between runs, what
+/// unpacking found.
+pub(crate) const MEMBERS_FILE: &str = "archive-members.json";
+const KEPT_VERSION: u32 = 1;
+/// Beyond this many files inside archives nothing more is kept between runs.
+const MOST_KEPT_MEMBERS: usize = 400_000;
+
+/// What the storage said about an archive when it was read.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct KeptFile {
+    len: u64,
+    dev: u64,
+    ino: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+}
+
+impl KeptFile {
+    /// As [`crate::dat::library_verification::same_file`] compares.
+    fn of(meta: &Metadata) -> Option<Self> {
+        meta.is_file().then(|| Self {
+            len: meta.len(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            mtime: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        })
+    }
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct KeptMember {
+    /// The stored name, when it is not the bytes of `name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name_raw: Option<Vec<u8>>,
+    name: String,
+    size: u64,
+    crc32: String,
+    md5: String,
+    sha1: String,
+    sha256: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+struct KeptArchive {
+    file: KeptFile,
+    /// When the archive was read for this, as saved results are dated.
+    read_at: String,
+    proof: ObjectIdentity,
+    format: String,
+    members: Vec<KeptMember>,
+}
+
+impl KeptArchive {
+    /// Only an archive whose every file was hashed, of a format that hashes
+    /// them whatever the catalogue (RAR and LHA are checked against one).
+    fn of(
+        file: KeptFile,
+        proof: &ObjectIdentity,
+        format: &str,
+        pass: &ArchivePassOutcome,
+    ) -> Option<Self> {
+        if !matches!(format, "zip" | "7z")
+            || !pass.is_complete()
+            || pass.members.is_empty()
+            || pass.members.len() != pass.total_members
+        {
+            return None;
+        }
+        let members = pass
+            .members
+            .iter()
+            .enumerate()
+            .map(|(index, member)| {
+                let hashes = member.hashes.as_ref()?;
+                (member.status == ArchiveMemberStatus::HashComplete
+                    && !member.is_nested_archive
+                    && member.index == index)
+                    .then(|| KeptMember {
+                        name_raw: (member.member_name_raw != member.member_name_display.as_bytes())
+                            .then(|| member.member_name_raw.clone()),
+                        name: member.member_name_display.clone(),
+                        size: member.logical_size,
+                        crc32: hashes.crc32.clone(),
+                        md5: hashes.md5.clone(),
+                        sha1: hashes.sha1.clone(),
+                        sha256: hashes.sha256.clone(),
+                    })
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            file,
+            read_at: crate::database::now_utc_string(),
+            proof: proof.clone(),
+            format: format.to_string(),
+            members,
+        })
+    }
+
+    /// What unpacking found, as it was then.
+    fn pass(&self, path: &Path) -> Option<(&'static str, ArchivePassOutcome)> {
+        let format = match self.format.as_str() {
+            "zip" => "zip",
+            "7z" => "7z",
+            _ => return None,
+        };
+        let members: Vec<_> = self
+            .members
+            .iter()
+            .enumerate()
+            .map(
+                |(index, member)| crate::dat::archive::ArchiveMemberEvidence {
+                    archive_path: path.to_path_buf(),
+                    member_name_raw: member
+                        .name_raw
+                        .clone()
+                        .unwrap_or_else(|| member.name.clone().into_bytes()),
+                    member_name_display: member.name.clone(),
+                    index,
+                    logical_size: member.size,
+                    is_nested_archive: false,
+                    status: ArchiveMemberStatus::HashComplete,
+                    hashes: Some(crate::dat::archive::ArchiveMemberHashes {
+                        crc32: member.crc32.clone(),
+                        md5: member.md5.clone(),
+                        sha1: member.sha1.clone(),
+                        sha256: member.sha256.clone(),
+                    }),
+                },
+            )
+            .collect();
+        Some((
+            format,
+            ArchivePassOutcome {
+                total_members: members.len(),
+                members,
+                completion: ArchivePassCompletion::Complete,
+            },
+        ))
+    }
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct KeptDocument {
+    version: u32,
+    archives: HashMap<String, KeptArchive>,
+}
+
+/// What is kept between runs, and what this screening adds to it.
+struct Kept {
+    file: PathBuf,
+    archives: HashMap<String, KeptArchive>,
+    added: HashMap<String, KeptArchive>,
+}
+
+impl Kept {
+    fn read(file: &Path) -> HashMap<String, KeptArchive> {
+        std::fs::read(file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<KeptDocument>(&bytes).ok())
+            .filter(|document| document.version == KEPT_VERSION)
+            .map(|document| document.archives)
+            .unwrap_or_default()
+    }
+
+    /// Writes what this screening added beside what is there now (another
+    /// run may have written meanwhile). A failure loses only the saving.
+    fn save(&mut self) {
+        if self.added.is_empty() {
+            return;
+        }
+        let mut archives = Self::read(&self.file);
+        archives.extend(std::mem::take(&mut self.added));
+        let mut members = 0;
+        archives.retain(|_, archive| {
+            members += archive.members.len();
+            members <= MOST_KEPT_MEMBERS
+        });
+        let document = KeptDocument {
+            version: KEPT_VERSION,
+            archives,
+        };
+        let Ok(bytes) = serde_json::to_vec(&document) else {
+            return;
+        };
+        let new = self.file.with_extension("json.new");
+        if let Some(folder) = self.file.parent() {
+            let _ = std::fs::create_dir_all(folder);
+        }
+        if std::fs::write(&new, bytes).is_ok() {
+            let _ = std::fs::rename(&new, &self.file);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Reads {
+    /// Between runs, when the screening keeps anything there.
+    kept: Option<Kept>,
+    /// Archives taken from an earlier run in this screening, unread, with
+    /// when they were read.
+    taken: Vec<(String, String)>,
     proven: HashMap<PathBuf, (Metadata, ObjectIdentity)>,
     members: usize,
     unpacked: HashMap<PathBuf, (ObjectIdentity, &'static str, ArchivePassOutcome)>,
@@ -98,10 +313,85 @@ impl Screening {
     }
 }
 
+impl Screening {
+    /// [`Self::begin`], also using and adding to what earlier runs kept in
+    /// `folder` ([`MEMBERS_FILE`]).
+    pub(crate) fn begin_keeping(folder: &Path) -> Self {
+        let screening = Self::begin();
+        let file = folder.join(MEMBERS_FILE);
+        READS.with_borrow_mut(|reads| {
+            if let Some(reads) = reads.as_mut() {
+                reads.kept = Some(Kept {
+                    archives: Kept::read(&file),
+                    file,
+                    added: HashMap::new(),
+                });
+            }
+        });
+        screening
+    }
+}
+
 impl Drop for Screening {
     fn drop(&mut self) {
-        READS.with_borrow_mut(|reads| *reads = None);
+        READS.with_borrow_mut(|reads| {
+            if let Some(kept) = reads.as_mut().and_then(|reads| reads.kept.as_mut()) {
+                kept.save();
+            }
+            *reads = None;
+        });
     }
+}
+
+/// The archives this screening took from an earlier run instead of reading
+/// them, with when they were read. Empty outside a screening.
+pub(crate) fn taken_from_earlier_runs() -> Vec<(String, String)> {
+    READS.with_borrow(|reads| {
+        reads
+            .as_ref()
+            .map(|reads| reads.taken.clone())
+            .unwrap_or_default()
+    })
+}
+
+/// The proof of an earlier run for the very file `before` describes, with
+/// what unpacking found then: taken into this screening, nothing read.
+fn from_an_earlier_run(
+    path: &Path,
+    before: &Metadata,
+    looked: SystemTime,
+) -> Option<ObjectIdentity> {
+    let name = path.to_str()?;
+    let now = KeptFile::of(before)?;
+    let found = READS.with_borrow(|reads| {
+        let archive = reads.as_ref()?.kept.as_ref()?.archives.get(name)?;
+        (archive.file == now && archive.proof.kind == ObjectKind::RegularFile).then(|| {
+            Some((
+                archive.proof.clone(),
+                archive.pass(path)?,
+                archive.read_at.clone(),
+            ))
+        })?
+    });
+    let (proof, (format, pass), read_at) = found?;
+    if !(settled(before, looked) && storage_shows_every_change(path)) {
+        return None;
+    }
+    READS.with_borrow_mut(|reads| {
+        let reads = reads.as_mut()?;
+        if reads.members + pass.members.len() > MOST_MEMBERS {
+            return None;
+        }
+        reads.members += pass.members.len();
+        reads
+            .proven
+            .insert(path.to_path_buf(), (before.clone(), proof.clone()));
+        reads
+            .unpacked
+            .insert(path.to_path_buf(), (proof.clone(), format, pass));
+        reads.taken.push((name.to_string(), read_at));
+        Some(proof)
+    })
 }
 
 /// [`capture_identity`], without reading the file again when an earlier proof
@@ -122,6 +412,9 @@ pub(super) fn identity(path: &Path) -> Option<ObjectIdentity> {
     });
     if known.is_some() {
         return known;
+    }
+    if let Some(kept) = from_an_earlier_run(path, &before, looked) {
+        return Some(kept);
     }
     let identity = capture()?;
     if settled(&before, looked)
@@ -338,6 +631,20 @@ pub(super) fn keep(
         reads.members += pass.members.len();
         let kept = (identity.clone(), format, pass.clone());
         reads.unpacked.insert(path.to_path_buf(), kept);
+        // Between runs: only with a proof this screening may keep, so of a
+        // settled file on storage that shows every change.
+        let proven = reads
+            .proven
+            .get(path)
+            .filter(|(_, then)| identity_matches(then, identity));
+        let for_later = proven
+            .and_then(|(meta, _)| KeptFile::of(meta))
+            .and_then(|file| KeptArchive::of(file, identity, format, pass));
+        if let (Some(kept), Some(name), Some(archive)) =
+            (reads.kept.as_mut(), path.to_str(), for_later)
+        {
+            kept.added.insert(name.to_string(), archive);
+        }
     });
 }
 
@@ -451,6 +758,86 @@ mod tests {
         assert!(recall(&p.path, &two).is_none());
         drop(screening);
         assert!(recall(&p.path, &one).is_none());
+    }
+
+    /// r15 (owner: "Reuse saved checksums, including archive-member
+    /// checksums, rather than repeatedly reading game files"): a later run
+    /// takes the proof and the hashes of the files inside an unchanged
+    /// archive from what an earlier run kept, and reads nothing; a replaced
+    /// archive, even with its time restored, is read again.
+    #[test]
+    fn a_later_run_does_not_read_an_unchanged_archive_again() {
+        let p = place(b"one");
+        let kept_in = tempfile::tempdir().unwrap();
+        let_files_settle();
+        let found = {
+            let mut found = pass(&[
+                ArchiveMemberStatus::HashComplete,
+                ArchiveMemberStatus::HashComplete,
+            ]);
+            for member in &mut found.members {
+                member.archive_path = p.path.clone();
+            }
+            found
+        };
+        let one = {
+            let _first = Screening::begin_keeping(kept_in.path());
+            let one = identity(&p.path).unwrap();
+            keep(&p.path, &one, "zip", &found);
+            one
+        };
+        assert!(kept_in.path().join(MEMBERS_FILE).is_file());
+        {
+            let _second = Screening::begin_keeping(kept_in.path());
+            let before = full_reads();
+            let again = identity(&p.path).unwrap();
+            assert!(identity_matches(&one, &again));
+            assert_eq!(recall(&p.path, &again), Some(("zip", found.clone())));
+            assert_eq!(full_reads() - before, 0, "nothing was read");
+        }
+        // A run that keeps nothing between runs reads as before.
+        {
+            let _plain = Screening::begin();
+            let before = full_reads();
+            identity(&p.path).unwrap();
+            assert_eq!(full_reads() - before, 1);
+        }
+        replace_keeping_time(&p.path, b"two");
+        let_files_settle();
+        {
+            let _third = Screening::begin_keeping(kept_in.path());
+            let before = full_reads();
+            let two = identity(&p.path).unwrap();
+            assert!(!identity_matches(&one, &two));
+            assert_eq!(full_reads() - before, 1, "another file: read");
+            assert!(recall(&p.path, &two).is_none());
+        }
+        // Not every file in it was hashed, or a format checked against one
+        // catalogue: never kept between runs.
+        for (format, statuses) in [
+            (
+                "zip",
+                &[
+                    ArchiveMemberStatus::HashComplete,
+                    ArchiveMemberStatus::EmptyFile,
+                ][..],
+            ),
+            ("rar", &[ArchiveMemberStatus::HashComplete][..]),
+        ] {
+            let other = tempfile::tempdir().unwrap();
+            {
+                let _screening = Screening::begin_keeping(other.path());
+                let now = identity(&p.path).unwrap();
+                keep(&p.path, &now, format, &pass(statuses));
+            }
+            assert!(!other.path().join(MEMBERS_FILE).exists(), "{format}");
+        }
+        // A damaged file of it is an empty one.
+        std::fs::write(kept_in.path().join(MEMBERS_FILE), b"{not json").unwrap();
+        let _fourth = Screening::begin_keeping(kept_in.path());
+        let before = full_reads();
+        identity(&p.path).unwrap();
+        assert_eq!(full_reads() - before, 1);
     }
 
     #[test]

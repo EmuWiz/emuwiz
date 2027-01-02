@@ -20,7 +20,7 @@
 //! [`choice_batches`] lists them and [`undo_choice`] takes them back together,
 //! also after a restart.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::confirmed_folders::{self as folders, Reach};
@@ -59,10 +59,269 @@ pub struct UnsystemedFolder {
     /// What the disks themselves say they are for, read from their first bytes
     /// for the same folders whose reach is asked. Only a help for the choice.
     pub disks_say: Option<crate::disk_system_names::FolderSays>,
+    /// The one system most of its files are in the format of.
+    pub format_says: Option<FormatSays>,
     /// Whether the folder can be reached now. Asked only for the folders a
     /// page can show first (a network drive can be slow to answer); `None`
     /// for the rest, which the worker checks again when asked to act.
     pub reach: Option<Reach>,
+}
+
+/// A system recommended because of the files' own format. Never set by
+/// itself: the person accepts it, and it is then a confirmed folder like any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FormatSays {
+    pub system: &'static str,
+    /// The formats only that system uses (`".wbfs"`), and their files here.
+    pub formats: Vec<String>,
+    pub games: usize,
+    /// The game folders they are in: more than one when the folder asked about
+    /// holds each game in a folder of its own.
+    pub folders: usize,
+    /// Files opened whose first bytes are right for their format. 0 when the
+    /// format has no start to check, or none could be opened.
+    pub checked: usize,
+}
+
+/// The kinds of file among `games`.
+fn kinds_of(games: &[Entry]) -> Vec<Kind> {
+    let mut kinds: BTreeMap<Option<String>, Kind> = BTreeMap::new();
+    for (path, direct, ..) in games {
+        let extension = if *direct {
+            crate::platform::extension_of(path)
+        } else {
+            None
+        };
+        let kind = kinds.entry(extension.clone()).or_insert_with(|| Kind {
+            systems: match &extension {
+                Some(extension) => systems_using(extension),
+                None => crate::platform::canonical_ids(),
+            },
+            extension: extension.map(|extension| format!(".{extension}")),
+            games: 0,
+            paths: Vec::new(),
+        });
+        kind.games += 1;
+        kind.paths.push(path.clone());
+    }
+    kinds.into_values().collect()
+}
+
+/// What the library knows below a folder that could be asked about instead of
+/// the folders in it.
+#[derive(Default)]
+struct Below<'a> {
+    /// A game that is no sign of the one system, or has another system.
+    against: bool,
+    system: Option<&'a str>,
+    /// The folders directly in it with such games (`None`: its own files).
+    parts: HashSet<Option<&'a std::ffi::OsStr>>,
+}
+
+/// Asks once for a folder that holds one system's games in folders of their
+/// own (`Wii games/Some Game/game.wbfs`), instead of once for every game.
+///
+/// Only when nothing in the library speaks against it: every folder below
+/// with an open question is in the format of the same one system, and every
+/// other game below already has that system. The folder a scan starts from can
+/// hold other systems later, so it is used only when its name says the system
+/// or none of the folders in it is named for one.
+fn ask_once_for_game_folders(
+    by_folder: &mut BTreeMap<PathBuf, Vec<Entry>>,
+    games: &[FolderGame],
+    old: &HashSet<i64>,
+    rules: &[folders::Rule],
+) {
+    let says: HashMap<PathBuf, &'static str> = by_folder
+        .iter()
+        .filter_map(|(folder, games)| {
+            let now = std::time::Instant::now();
+            let says = format_says(&kinds_of(games), false, now)?;
+            Some((folder.clone(), says.system))
+        })
+        .collect();
+    if says.is_empty() {
+        return;
+    }
+    // Every folder from the one scanned down to these.
+    let roots: HashSet<&Path> = games.iter().map(|g| g.source_root.as_path()).collect();
+    let mut below: HashMap<&Path, Below> = HashMap::new();
+    for folder in says.keys() {
+        let Some(top) = folder.ancestors().filter(|f| roots.contains(f)).last() else {
+            continue;
+        };
+        for above in folder.ancestors().take_while(|f| f.starts_with(top)) {
+            below.entry(above).or_default();
+        }
+    }
+    for game in games.iter().filter(|game| !old.contains(&game.archive_id)) {
+        let Some(parent) = game.path.parent() else {
+            continue;
+        };
+        let system = match &game.current {
+            Some((system, _)) if !is_open(game) => Some(system.as_str()),
+            _ => folders::nearest(rules, &game.path)
+                .map(|rule| rule.platform.as_str())
+                .or_else(|| says.get(parent).copied()),
+        };
+        for above in parent.ancestors() {
+            let Some(known) = below.get_mut(above) else {
+                continue;
+            };
+            match (system, known.system) {
+                (Some(system), None) => known.system = Some(system),
+                (Some(system), Some(seen)) if system == seen => {}
+                _ => known.against = true,
+            }
+            let part = parent.strip_prefix(above).ok();
+            known.parts.insert(part.and_then(|part| part.iter().next()));
+        }
+    }
+    let fits = |folder: &Path| {
+        let Some(known) = below.get(folder) else {
+            return false;
+        };
+        let Some(system) = known.system.filter(|_| !known.against) else {
+            return false;
+        };
+        if rules
+            .iter()
+            .any(|rule| rule.folder.starts_with(folder) && rule.platform != system)
+        {
+            return false;
+        }
+        let named = |name: &std::ffi::OsStr| system_a_name_starts_with(&name.to_string_lossy());
+        let says_it = folder.file_name().and_then(named).as_deref() == Some(system);
+        let names_systems = || {
+            known
+                .parts
+                .iter()
+                .flatten()
+                .any(|part| named(part).is_some())
+        };
+        says_it || (known.parts.len() > 1 && !(roots.contains(folder) && names_systems()))
+    };
+    let moves: Vec<(PathBuf, PathBuf)> = says
+        .keys()
+        .filter_map(|folder| {
+            let highest = folder.ancestors().filter(|above| fits(above)).last()?;
+            (highest != folder).then(|| (folder.clone(), highest.to_path_buf()))
+        })
+        .collect();
+    for (folder, into) in moves {
+        if let Some(games) = by_folder.remove(&folder) {
+            let together = by_folder.entry(into).or_default();
+            together.extend(games);
+            together.sort();
+        }
+    }
+}
+
+/// The folders of `by_folder` whose recommended system would also cover a game
+/// it does not fit. One answer reaches every game in the folder and below it,
+/// now and later, so a game there that has another system, or an open one that
+/// is no sign of this system, leaves the choice to the person.
+fn recommended_for_too_much(
+    by_folder: &BTreeMap<PathBuf, Vec<Entry>>,
+    games: &[FolderGame],
+    old: &HashSet<i64>,
+    rules: &[folders::Rule],
+) -> HashSet<PathBuf> {
+    let now = std::time::Instant::now();
+    let recommended: HashMap<&Path, &'static str> = by_folder
+        .iter()
+        .filter_map(|(folder, games)| {
+            let says = format_says(&kinds_of(games), false, now)?;
+            Some((folder.as_path(), says.system))
+        })
+        .collect();
+    // The games a recommendation was made from, and the folder asked about.
+    let asked: HashMap<&Path, &Path> = recommended
+        .keys()
+        .flat_map(|folder| by_folder[*folder].iter().map(|g| (g.0.as_path(), *folder)))
+        .collect();
+    let mut too_much = HashSet::new();
+    if recommended.is_empty() {
+        return too_much;
+    }
+    for game in games.iter().filter(|game| !old.contains(&game.archive_id)) {
+        for folder in game.path.ancestors().skip(1) {
+            let Some(system) = recommended.get(folder) else {
+                continue;
+            };
+            let fits = match &game.current {
+                Some((current, _)) if !is_open(game) => current == system,
+                _ => {
+                    asked.get(game.path.as_path()) == Some(&folder)
+                        || folders::nearest(rules, &game.path)
+                            .is_some_and(|rule| rule.platform == *system)
+                        || (game.direct
+                            && crate::platform::extension_of(&game.path)
+                                .and_then(|e| crate::disk_system_names::only_system_of(&e))
+                                == Some(*system))
+                }
+            };
+            if !fits {
+                too_much.insert(folder.to_path_buf());
+            }
+        }
+    }
+    too_much
+}
+
+/// The system to recommend for a folder: most of its files are in a format
+/// only that system uses, and it uses every other kind of file there. Games
+/// inside archives can be anything, so a folder with any is left to the
+/// person, and one file that is not what its ending says withdraws it. Opens
+/// files only when `look`, and stops at `until`.
+fn format_says(kinds: &[Kind], look: bool, until: std::time::Instant) -> Option<FormatSays> {
+    let total: usize = kinds.iter().map(|kind| kind.games).sum();
+    let mut system = None;
+    let mut own: Vec<&Kind> = Vec::new();
+    for kind in kinds {
+        let extension = kind.extension.as_deref()?.trim_start_matches('.');
+        let Some(only) = crate::disk_system_names::only_system_of(extension) else {
+            continue;
+        };
+        if system.is_some_and(|other| other != only) {
+            return None;
+        }
+        system = Some(only);
+        own.push(kind);
+    }
+    let system = system?;
+    let games: usize = own.iter().map(|kind| kind.games).sum();
+    if games * 2 <= total || !kinds.iter().all(|kind| kind.systems.contains(&system)) {
+        return None;
+    }
+    let mut checked = 0;
+    if look {
+        for path in own
+            .iter()
+            .flat_map(|kind| &kind.paths)
+            .take(crate::disk_system_names::READ_PER_FOLDER)
+        {
+            if std::time::Instant::now() >= until {
+                break;
+            }
+            match crate::disk_system_names::starts_as_its_format(path) {
+                Some(true) => checked += 1,
+                Some(false) => return None,
+                None => {}
+            }
+        }
+    }
+    let folders: HashSet<Option<&Path>> = own
+        .iter()
+        .flat_map(|kind| kind.paths.iter().map(|path| path.parent()))
+        .collect();
+    Some(FormatSays {
+        system,
+        folders: folders.len(),
+        formats: own.iter().filter_map(|k| k.extension.clone()).collect(),
+        games,
+        checked,
+    })
 }
 
 /// No more disks are looked into once this has passed, so a slow drive never
@@ -73,6 +332,18 @@ const DISKS_TIME: std::time::Duration = std::time::Duration::from_secs(3);
 pub const REACH_ASKED: usize = 60;
 
 impl UnsystemedFolder {
+    /// Whether this is the question about the games in `folder`: that folder,
+    /// or one above it that is asked about once for all its game folders.
+    pub fn asks_about(&self, folder: &Path) -> bool {
+        self.folder == folder
+            || (folder.starts_with(&self.folder)
+                && self
+                    .kinds
+                    .iter()
+                    .flat_map(|kind| &kind.paths)
+                    .any(|path| path.parent() == Some(folder)))
+    }
+
     /// A folder that holds kinds of files no single system shares: each kind
     /// is chosen on its own.
     pub fn mixed(&self) -> bool {
@@ -162,39 +433,16 @@ pub fn unsystemed_folders(
             guess,
         ));
     }
+    ask_once_for_game_folders(&mut by_folder, &games, &old, &rules);
+    let too_much = recommended_for_too_much(&by_folder, &games, &old, &rules);
     let mut listed: Vec<(PathBuf, Vec<Entry>)> = by_folder.into_iter().collect();
     listed.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
     let mut out = Vec::new();
     let mut disks_took = std::time::Duration::ZERO;
     for (position, (folder, games)) in listed.into_iter().enumerate() {
-        let mut kinds: BTreeMap<Option<String>, Kind> = BTreeMap::new();
-        let mut guesses: Vec<String> = Vec::new();
-        let mut guessed = 0usize;
-        for (path, direct, was_guess, guess) in &games {
-            if *was_guess {
-                guessed += 1;
-            }
-            if let Some(guess) = guess {
-                guesses.push(guess.clone());
-            }
-            let extension = if *direct {
-                crate::platform::extension_of(path)
-            } else {
-                None
-            };
-            let kind = kinds.entry(extension.clone()).or_insert_with(|| Kind {
-                systems: match &extension {
-                    Some(extension) => systems_using(extension),
-                    None => crate::platform::canonical_ids(),
-                },
-                extension: extension.map(|extension| format!(".{extension}")),
-                games: 0,
-                paths: Vec::new(),
-            });
-            kind.games += 1;
-            kind.paths.push(path.clone());
-        }
-        let kinds: Vec<Kind> = kinds.into_values().collect();
+        let kinds = kinds_of(&games);
+        let guessed = games.iter().filter(|(_, _, guess, _)| *guess).count();
+        let mut guesses: Vec<String> = games.iter().filter_map(|g| g.3.clone()).collect();
         let mut together: Vec<&'static str> = kinds
             .first()
             .map(|kind| kind.systems.clone())
@@ -243,9 +491,19 @@ pub fn unsystemed_folders(
                 )
             })
             .flatten();
+        let format_says = (!too_much.contains(&folder))
+            .then(|| {
+                format_says(
+                    &kinds,
+                    reach == Some(Reach::Reachable) && disks_took < DISKS_TIME,
+                    began + DISKS_TIME.saturating_sub(disks_took),
+                )
+            })
+            .flatten();
         disks_took += began.elapsed();
         out.push(UnsystemedFolder {
             disks_say,
+            format_says,
             reach,
             folder,
             games: games.len(),

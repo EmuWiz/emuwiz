@@ -51,6 +51,7 @@ pub mod discovery;
 pub mod explicit_preview;
 pub mod gdi;
 pub mod import_batches;
+mod inside_title;
 pub mod preview;
 pub mod ps1_cue_disc;
 mod saved_archive_checks;
@@ -60,6 +61,8 @@ pub(crate) mod whdload_dat;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) mod whdload_hdf_fixture;
 
 pub(crate) use arcade::discover_extracted_sets_excluding;
 pub use arcade::{
@@ -75,3 +78,7 @@ pub use discovery::{
     discover_source_with_fingerprints, discover_source_with_whdload_dat,
     is_known_non_game_extension,
 };
+pub(crate) use inside_title::{
+    InsideRead, is_install_archive, may_hold_an_install, read_inside_title,
+};
+pub use inside_title::{InsideTitle, InsideTitleSource, inside_title_file_key};

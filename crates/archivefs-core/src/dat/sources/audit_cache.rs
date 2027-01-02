@@ -35,6 +35,16 @@ pub struct AuditCacheMetrics {
     pub invalidated_entries: usize,
     pub load_failures: usize,
     pub save_failures: usize,
+    /// Files whose saved checksum stood in for a read, with when it was
+    /// read (only a cache [`AuditCacheConfig::ForSaving`] notes them).
+    #[serde(skip)]
+    pub reused_reads: BTreeMap<String, String>,
+    /// When EmuWiz read each file whose checksum this run used or made:
+    /// the date kept with a reused checksum, now for one read in this run,
+    /// `None` where a checksum was reused that was kept without its date.
+    /// Never a date taken from anything else.
+    #[serde(skip)]
+    pub read_dates: BTreeMap<String, Option<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +86,10 @@ struct CacheEntry {
     md5: String,
     sha1: String,
     last_used_unix_seconds: i64,
+    /// When EmuWiz read the file for these hashes (as saved results are
+    /// dated). Absent on entries of unknown origin: a save never uses those.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    read_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +112,10 @@ pub enum AuditCacheConfig {
     Default,
     At(PathBuf),
     Disabled,
+    /// The cache at this path, for saving a result: an entry is used only
+    /// under [`crate::dat::saved_checksum`]'s conditions, and each use is
+    /// noted in [`AuditCacheMetrics::reused_reads`].
+    ForSaving(PathBuf),
 }
 
 impl AuditCacheConfig {
@@ -157,6 +175,7 @@ pub struct AuditHashCache {
     path: PathBuf,
     entries: BTreeMap<String, CacheEntry>,
     enabled: bool,
+    for_saving: bool,
     pub metrics: AuditCacheMetrics,
 }
 
@@ -166,6 +185,7 @@ impl AuditHashCache {
             path,
             entries: BTreeMap::new(),
             enabled: true,
+            for_saving: false,
             metrics: AuditCacheMetrics::default(),
         }
     }
@@ -175,6 +195,7 @@ impl AuditHashCache {
             path: PathBuf::new(),
             entries: BTreeMap::new(),
             enabled: false,
+            for_saving: false,
             metrics: AuditCacheMetrics::default(),
         }
     }
@@ -184,6 +205,11 @@ impl AuditHashCache {
             AuditCacheConfig::Default => Self::load_default(),
             AuditCacheConfig::At(path) => Self::load(path.clone()),
             AuditCacheConfig::Disabled => Self::disabled(),
+            AuditCacheConfig::ForSaving(path) => {
+                let mut cache = Self::load(path.clone());
+                cache.for_saving = true;
+                cache
+            }
         }
     }
 
@@ -273,7 +299,27 @@ impl AuditHashCache {
             self.metrics.cache_misses += 1;
             return None;
         }
+        if self.for_saving {
+            // A save without a read: only EmuWiz's own dated read of a file
+            // on storage where any change since would show, and whose times
+            // were already settled when it was read (a change in the same
+            // moment as the read could hide in them for good).
+            let usable = entry.read_at.clone().filter(|read_at| {
+                crate::dat::saved_checksum::storage_vouches_for(path)
+                    && entry.fingerprint.settled_when_read(read_at)
+            });
+            let Some(read_at) = usable else {
+                self.metrics.cache_misses += 1;
+                return None;
+            };
+            self.metrics
+                .reused_reads
+                .insert(path.to_string_lossy().into_owned(), read_at);
+        }
         entry.last_used_unix_seconds = now_unix_seconds();
+        self.metrics
+            .read_dates
+            .insert(path.to_string_lossy().into_owned(), entry.read_at.clone());
         self.metrics.cache_hits += 1;
         Some(CachedHashes {
             size_bytes: entry.fingerprint.size_bytes,
@@ -296,6 +342,22 @@ impl AuditHashCache {
         md5: String,
         sha1: String,
     ) {
+        let now = crate::format_unix_timestamp_utc(now_unix_seconds());
+        self.insert_read_at(path, hashed, crc32, md5, sha1, Some(now));
+    }
+
+    /// [`Self::insert`] for hashes EmuWiz read at `read_at` (a saved
+    /// result's own date); `None` when that is not known, and a save then
+    /// never uses them.
+    pub fn insert_read_at(
+        &mut self,
+        path: &Path,
+        hashed: &crate::identity_source::hashing::FileFingerprint,
+        crc32: String,
+        md5: String,
+        sha1: String,
+        read_at: Option<String>,
+    ) {
         let Some(fingerprint) = FileFingerprint::observe(path) else {
             return;
         };
@@ -303,6 +365,11 @@ impl AuditHashCache {
             self.entries.remove(&fingerprint.path);
             return;
         }
+        // Only for the file as it was read: one that changed meanwhile has
+        // no date of reading.
+        self.metrics
+            .read_dates
+            .insert(path.to_string_lossy().into_owned(), read_at.clone());
         self.entries.insert(
             fingerprint.path.clone(),
             CacheEntry {
@@ -311,6 +378,7 @@ impl AuditHashCache {
                 md5,
                 sha1,
                 last_used_unix_seconds: now_unix_seconds(),
+                read_at,
             },
         );
         self.prune_to(MAX_CACHE_ENTRIES);
@@ -530,6 +598,21 @@ fn process_is_alive(pid: u32) -> bool {
 }
 
 impl FileFingerprint {
+    /// Whether the file's times are old enough that a later change would
+    /// have to show in them.
+    /// [`Self::settled`] at the time of the read (`YYYY-MM-DDTHH:MM:SSZ`).
+    /// A date that cannot be understood vouches for nothing.
+    fn settled_when_read(&self, read_at: &str) -> bool {
+        crate::attention::receipt_utc_seconds(read_at).is_some_and(|read| self.settled(read))
+    }
+
+    fn settled(&self, now_unix_seconds: i64) -> bool {
+        let modified = self
+            .modified_unix_nanos
+            .map_or(i64::MAX, |nanos| (nanos / 1_000_000_000) as i64);
+        modified.max(self.changed_unix_seconds) < now_unix_seconds - 2
+    }
+
     #[cfg(not(unix))]
     fn observe(_path: &Path) -> Option<Self> {
         None
@@ -629,6 +712,23 @@ pub(crate) fn rewrite_in_place_keeping_mtime(path: &Path, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file changed in the same moment it was read could be changed once
+    /// more without its times moving: such a read never stands in for a
+    /// later one, however long ago it was.
+    #[test]
+    fn a_read_made_while_the_files_times_were_fresh_never_vouches_later() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("game.bin");
+        fs::write(&path, b"contents").unwrap();
+        let file = FileFingerprint::observe(&path).unwrap();
+        let changed = file.changed_unix_seconds;
+        let at = crate::format_unix_timestamp_utc;
+        assert!(!file.settled_when_read(&at(changed)));
+        assert!(!file.settled_when_read(&at(changed + 2)));
+        assert!(file.settled_when_read(&at(changed + 3)));
+        assert!(!file.settled_when_read("not a date"));
+    }
     use crate::identity_source::hashing::FileFingerprint as HashedFingerprint;
 
     fn hashed(path: &Path) -> HashedFingerprint {
@@ -667,6 +767,7 @@ mod tests {
                         md5: "0".repeat(32),
                         sha1: "0".repeat(40),
                         last_used_unix_seconds: index,
+                        read_at: None,
                     },
                 )
             })

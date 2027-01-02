@@ -160,8 +160,10 @@ pub struct Member {
     /// The file the row shows for this member now.
     pub lead: i64,
     pub title: String,
-    /// Its content was checked (catalogue or RomM hash).
+    /// Its content was checked (catalogue or RomM hash) and RomM knows it.
     pub checked: bool,
+    /// A catalogue verified it, whether or not RomM knows it.
+    pub verified: bool,
 }
 
 /// Why a group's first system is first.
@@ -326,6 +328,32 @@ pub struct Batch {
     pub included_likely: bool,
 }
 
+/// A title catalogues verified files under on two or more systems.
+///
+/// Worked out from verified catalogue names alone, so it needs no RomM. Two
+/// different games can carry one title, so this is shown for the person to
+/// look at: it is never a [`SystemsView::suggestions`] entry, never part of a
+/// batch, and only ever grouped one game at a time.
+#[derive(Debug, Clone)]
+pub struct SameTitle {
+    pub members: Vec<SameTitleMember>,
+    /// What grouping them would confirm; `None` when there is nothing left
+    /// to group (they are grouped already, or sit in several groups).
+    pub group: Option<Suggestion>,
+    /// RomM gives them different IGDB ids. IGDB often lists a game's version
+    /// for another system as a game of its own, so this does not say that
+    /// they differ; it is told, for the person to decide with.
+    pub romm_differs: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SameTitleMember {
+    pub member: Member,
+    /// The catalogue names its files were verified as, in full: region,
+    /// revision, edition, hack or translation stays readable.
+    pub names: Vec<String>,
+}
+
 /// Groups, suggestions and what was kept apart.
 #[derive(Debug, Clone, Default)]
 pub struct SystemsView {
@@ -337,6 +365,8 @@ pub struct SystemsView {
     /// What the person separated, newest first, for Undo or Suggest again.
     pub separated: Vec<Separated>,
     by_entry: HashMap<Entry, usize>,
+    same_title: Vec<SameTitle>,
+    same_title_of: HashMap<Entry, Vec<usize>>,
 }
 
 /// An Ungroup or "Not this game" as it applies now.
@@ -362,6 +392,15 @@ impl SystemsView {
 
     pub fn group_index(&self, entry: Entry) -> Option<usize> {
         self.by_entry.get(&entry).copied()
+    }
+
+    /// The same verified title on other systems, for one game.
+    pub fn same_title(&self, entry: Entry) -> impl Iterator<Item = &SameTitle> {
+        self.same_title_of
+            .get(&entry)
+            .into_iter()
+            .flatten()
+            .map(|at| &self.same_title[*at])
     }
 
     pub fn count(&self, tier: Tier) -> usize {
@@ -577,45 +616,98 @@ fn member_ref(facts: &Facts, igdb: Option<&str>, batch: Option<&str>) -> MemberR
     }
 }
 
-/// The entry a saved member names now: its One per Game game, else a file
-/// with its checked content, else the one entry on its system with its IGDB
-/// id.
-fn resolve(saved: &MemberRef, all: &BTreeMap<Entry, Facts>) -> Option<Entry> {
-    if let Some(work) = &saved.work
-        && let Some((entry, _)) = all
-            .iter()
-            .find(|(_, f)| f.work.as_ref().is_some_and(|w| w.same_work(work)))
-    {
-        return Some(*entry);
-    }
-    if let Some(first) = saved.content.first()
-        && let Some((entry, _)) = all
-            .iter()
-            .find(|(_, f)| f.platform == saved.platform && f.content.contains(first))
-    {
-        return Some(*entry);
-    }
-    let igdb = saved.igdb.as_ref()?;
-    let mut found = all
-        .iter()
-        .filter(|(_, f)| f.platform == saved.platform && f.igdbs.contains(igdb));
-    let (entry, _) = found.next()?;
-    found.next().is_none().then_some(*entry)
+/// Finds saved members among the library's entries. Made once: a large library
+/// has well over 100,000 entries and thousands of members to look for, far too
+/// many to go through the entries again for each.
+struct Finder<'a> {
+    /// By system, kind, catalogue and the catalogue's id for the game.
+    work_ids: HashMap<[&'a str; 4], Entry>,
+    /// The same, by its name there: compared where either has no id.
+    work_roots: HashMap<[&'a str; 4], Vec<(Entry, &'a WorkRef)>>,
+    /// By system and checked content.
+    content: HashMap<[&'a str; 2], Entry>,
+    /// By system and IGDB id; `None` when several entries share it.
+    igdb: HashMap<[&'a str; 2], Option<Entry>>,
 }
 
-fn rejected(
-    rejections: &[Rejection],
-    igdb: &str,
-    entry: Entry,
-    all: &BTreeMap<Entry, Facts>,
-) -> bool {
+impl<'a> Finder<'a> {
+    fn new(all: &'a BTreeMap<Entry, Facts>) -> Self {
+        let mut found = Self {
+            work_ids: HashMap::new(),
+            work_roots: HashMap::new(),
+            content: HashMap::new(),
+            igdb: HashMap::new(),
+        };
+        // In the entries' order, so the first one wins everywhere.
+        for (entry, facts) in all {
+            let platform = facts.platform.as_str();
+            if let Some(work) = &facts.work {
+                if let Some(id) = &work.root_id {
+                    found.work_ids.entry(work_key(work, id)).or_insert(*entry);
+                }
+                found
+                    .work_roots
+                    .entry(work_key(work, &work.root))
+                    .or_default()
+                    .push((*entry, work));
+            }
+            for content in &facts.content {
+                found.content.entry([platform, content]).or_insert(*entry);
+            }
+            for igdb in &facts.igdbs {
+                found
+                    .igdb
+                    .entry([platform, igdb])
+                    .and_modify(|only| *only = None)
+                    .or_insert(Some(*entry));
+            }
+        }
+        found
+    }
+
+    /// The entry a saved member names now: its One per Game game, else a file
+    /// with its checked content, else the one entry on its system with its
+    /// IGDB id.
+    fn resolve(&self, saved: &MemberRef) -> Option<Entry> {
+        if let Some(work) = &saved.work {
+            let by_id = work
+                .root_id
+                .as_ref()
+                .and_then(|id| self.work_ids.get(&work_key(work, id)).copied());
+            let by_root = self
+                .work_roots
+                .get(&work_key(work, &work.root))
+                .into_iter()
+                .flatten()
+                .find(|(_, other)| other.same_work(work))
+                .map(|(entry, _)| *entry);
+            if let Some(entry) = by_id.into_iter().chain(by_root).min() {
+                return Some(entry);
+            }
+        }
+        let platform = saved.platform.as_str();
+        if let Some(first) = saved.content.first()
+            && let Some(entry) = self.content.get(&[platform, first.as_str()])
+        {
+            return Some(*entry);
+        }
+        let igdb = saved.igdb.as_ref()?;
+        *self.igdb.get(&[platform, igdb.as_str()])?
+    }
+}
+
+fn work_key<'a>(work: &'a WorkRef, root: &'a str) -> [&'a str; 4] {
+    [&work.platform, &work.kind, &work.catalogue, root]
+}
+
+fn rejected(rejections: &[Rejection], igdb: &str, entry: Entry, finder: &Finder) -> bool {
     rejections.iter().any(|rejection| {
         rejection.names(igdb)
             && (rejection.members.is_empty()
                 || rejection
                     .members
                     .iter()
-                    .any(|saved| resolve(saved, all) == Some(entry)))
+                    .any(|saved| finder.resolve(saved) == Some(entry)))
     })
 }
 
@@ -669,6 +761,7 @@ fn member(entry: Entry, f: &Facts) -> Member {
         lead: f.lead,
         title: f.title.clone(),
         checked: f.checked,
+        verified: !f.catalogue.is_empty(),
     }
 }
 
@@ -683,6 +776,7 @@ pub fn build(
 ) -> SystemsView {
     let by_id: HashMap<i64, &SystemFile> = files.iter().map(|f| (f.id, f)).collect();
     let all = facts(index, &by_id, romm);
+    let finder = Finder::new(&all);
     let mut view = SystemsView::default();
 
     // Confirmed groups first: a member stays in the first group naming it.
@@ -691,7 +785,7 @@ pub fn build(
         let mut members = Vec::new();
         let mut absent = 0;
         for reference in &saved.members {
-            match resolve(reference, &all) {
+            match finder.resolve(reference) {
                 Some(entry) if !taken.contains_key(&entry) => {
                     members.push(member(entry, &all[&entry]))
                 }
@@ -763,10 +857,10 @@ pub fn build(
             .iter()
             .copied()
             .filter(|e| !taken.contains_key(e))
-            .filter(|e| !rejected(&decisions.rejections, igdb, *e, &all))
+            .filter(|e| !rejected(&decisions.rejections, igdb, *e, &finder))
             // Only what a saved group can find again: a member known only by
             // its IGDB id must be the one entry on its system with that id.
-            .partition(|e| resolve(&member_ref(&all[e], Some(igdb), None), &all) == Some(*e));
+            .partition(|e| finder.resolve(&member_ref(&all[e], Some(igdb), None)) == Some(*e));
         if !ambiguous.is_empty() {
             let mut platforms: Vec<String> =
                 ambiguous.iter().map(|e| all[e].platform.clone()).collect();
@@ -844,6 +938,9 @@ pub fn build(
         }
     }
 
+    let library = (&all, &finder);
+    add_same_titles(index, &by_id, library, &taken, decisions, &mut view);
+
     // Same title, different games: said once, never grouped.
     let mut titles: BTreeMap<String, (BTreeSet<&str>, BTreeSet<String>, String)> = BTreeMap::new();
     for f in all.values() {
@@ -882,7 +979,7 @@ pub fn build(
                 .map(|(entry, _)| *entry)
                 .collect()
         } else {
-            members.iter().filter_map(|m| resolve(m, &all)).collect()
+            members.iter().filter_map(|m| finder.resolve(m)).collect()
         };
         let title = rejection
             .group
@@ -913,6 +1010,124 @@ pub fn build(
     view
 }
 
+/// What a same-title group is remembered by, in place of an IGDB id.
+const TITLE_KEY: &str = "title:";
+
+/// Fills in [`SystemsView::same_title`]. Left out: BIOS files, games RomM
+/// contradicts EmuWiz about, and what the person said is not the same.
+fn add_same_titles(
+    index: &EditionIndex,
+    files: &HashMap<i64, &SystemFile>,
+    (all, finder): (&BTreeMap<Entry, Facts>, &Finder),
+    taken: &HashMap<Entry, usize>,
+    decisions: &Decisions,
+    view: &mut SystemsView,
+) {
+    let mut by_title: BTreeMap<String, BTreeMap<Entry, BTreeSet<&str>>> = BTreeMap::new();
+    for file in files.values() {
+        for name in &file.catalogue_names {
+            if name.trim_start().starts_with("[BIOS]") {
+                continue;
+            }
+            if let Some(title) = CatalogueTitle::of(name) {
+                by_title
+                    .entry(title.full.replace(' ', ""))
+                    .or_default()
+                    .entry(entry_of(index, file.id))
+                    .or_default()
+                    .insert(name);
+            }
+        }
+    }
+    let systems = |entries: &[Entry]| -> usize {
+        entries
+            .iter()
+            .map(|e| all[e].platform.as_str())
+            .collect::<BTreeSet<_>>()
+            .len()
+    };
+    for (title, names) in by_title {
+        let mut entries: Vec<Entry> = names
+            .keys()
+            .copied()
+            .filter(|e| {
+                all.get(e)
+                    .is_some_and(|f| !f.conflict && f.igdbs.len() <= 1)
+            })
+            .collect();
+        if systems(&entries) < 2 {
+            continue;
+        }
+        let ids: BTreeSet<&String> = entries.iter().flat_map(|e| &all[e].igdbs).collect();
+        let key = format!("{TITLE_KEY}{title}");
+        entries.retain(|e| {
+            let own = &all[e].igdbs;
+            !rejected(&decisions.rejections, &key, *e, finder)
+                && !ids
+                    .iter()
+                    .filter(|id| own.is_empty() || own.contains(**id))
+                    .any(|id| rejected(&decisions.rejections, id, *e, finder))
+        });
+        if systems(&entries) < 2 {
+            continue;
+        }
+        let romm_differs = entries
+            .iter()
+            .flat_map(|e| &all[e].igdbs)
+            .collect::<BTreeSet<_>>()
+            .len()
+            > 1;
+        let groups: BTreeSet<usize> = entries
+            .iter()
+            .filter_map(|e| taken.get(e).copied())
+            .collect();
+        let extends = groups.first().map(|at| &view.groups[*at]);
+        let fresh: Vec<Entry> = entries
+            .iter()
+            .copied()
+            .filter(|e| !taken.contains_key(e))
+            .filter(|e| {
+                extends
+                    .is_none_or(|group| group.members.iter().all(|m| m.platform != all[e].platform))
+            })
+            .collect();
+        let offered = match groups.len() {
+            0 => systems(&fresh) >= 2,
+            1 => !fresh.is_empty(),
+            _ => false,
+        };
+        let group = offered.then(|| {
+            let mut members: Vec<Member> = fresh.iter().map(|e| member(*e, &all[e])).collect();
+            order(&mut members, None, &decisions.preferred_systems);
+            Suggestion {
+                igdb: key,
+                title: extends.map_or_else(|| members[0].title.clone(), |g| g.title.clone()),
+                // Confirmed, it is the person's own grouping.
+                tier: Tier::Manual,
+                members,
+                extends: extends.map(|g| g.saved.id.clone()),
+            }
+        });
+        let mut members: Vec<SameTitleMember> = entries
+            .iter()
+            .map(|e| SameTitleMember {
+                member: member(*e, &all[e]),
+                names: names[e].iter().map(|name| name.to_string()).collect(),
+            })
+            .collect();
+        members.sort_by(|a, b| (&a.member.platform, &a.names).cmp(&(&b.member.platform, &b.names)));
+        let at = view.same_title.len();
+        for entry in entries {
+            view.same_title_of.entry(entry).or_default().push(at);
+        }
+        view.same_title.push(SameTitle {
+            members,
+            group,
+            romm_differs,
+        });
+    }
+}
+
 /// The saved form of a suggestion, to confirm it.
 fn saved_members(
     suggestion: &Suggestion,
@@ -923,7 +1138,14 @@ fn saved_members(
         .members
         .iter()
         .filter_map(|m| all.get(&m.entry))
-        .map(|f| member_ref(f, Some(&suggestion.igdb), batch))
+        .map(|f| {
+            // A title is not an IGDB id: only a member's own id is saved.
+            let igdb = match suggestion.igdb.starts_with(TITLE_KEY) {
+                true => f.igdbs.first().map(String::as_str),
+                false => Some(suggestion.igdb.as_str()),
+            };
+            member_ref(f, igdb, batch)
+        })
         .collect()
 }
 
@@ -961,6 +1183,30 @@ impl NewGroup {
     ) -> Self {
         let by_id: HashMap<i64, &SystemFile> = files.iter().map(|f| (f.id, f)).collect();
         Self::with_facts(suggestion, &facts(index, &by_id, romm))
+    }
+
+    /// A same-title group as it would be saved ([`SameTitle::group`]).
+    /// Refused when a member could not be found again afterwards: a saved
+    /// group must never come back naming another file.
+    pub fn from_same_title(
+        suggestion: &Suggestion,
+        index: &EditionIndex,
+        files: &[SystemFile],
+        romm: &HashMap<i64, RommFile>,
+    ) -> Result<Self, String> {
+        let by_id: HashMap<i64, &SystemFile> = files.iter().map(|f| (f.id, f)).collect();
+        let all = facts(index, &by_id, romm);
+        let finder = Finder::new(&all);
+        let new = Self::with_facts(suggestion, &all);
+        for (member, saved) in suggestion.members.iter().zip(&new.members) {
+            if finder.resolve(saved) != Some(member.entry) {
+                return Err(format!(
+                    "{} on {} cannot be told apart from another copy there.",
+                    member.title, member.platform
+                ));
+            }
+        }
+        Ok(new)
     }
 
     /// Several suggestions as they would be saved. The library's facts are
@@ -1158,7 +1404,15 @@ pub fn reject_at(path: &Path, suggestion: &NewGroup) -> Result<super::preference
         decisions.rejections.push(Rejection {
             id: format!("rejected-{generation}"),
             igdb: igdb.clone(),
-            other_igdbs: Vec::new(),
+            // A same-title decision also holds for the members' own ids.
+            other_igdbs: suggestion
+                .members
+                .iter()
+                .filter_map(|m| m.igdb.clone())
+                .filter(|other| *other != igdb)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
             members: suggestion.members.clone(),
             group: None,
             from_group: None,

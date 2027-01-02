@@ -58,6 +58,17 @@ pub(super) fn row_title_only(row: &RuleRow) -> bool {
     title_only(&row.source)
         || (row.preview.is_err()
             && archivefs_core::dat::single_archive_rename::may_ask(&row.source))
+        // An arcade set and a file holding several versions keep their file
+        // names too: the same one route changes their titles.
+        || super::arcade_set(row)
+        || super::several_entries(row)
+}
+
+/// Whether a catalogue name not proved against the file may be used as the
+/// title once the person accepts it: a game read in place from a collection
+/// archive, and an arcade set named by its set.
+fn may_suggest(row: &RuleRow) -> bool {
+    inside_collection_archive(&row.source) || super::arcade_set(row)
 }
 
 /// Whether the row is offered a new title and never a new file name: a game
@@ -127,19 +138,28 @@ pub(super) fn probe_read_only(rows: &[RuleRow]) {
     let (sender, receiver) = std::sync::mpsc::channel();
     let wanted = todo.len();
     std::thread::spawn(move || {
+        // Each folder is asked once. A batch is mostly one folder's games, and
+        // looking at every file is a seek each on a spinning disk.
+        let mut folders: HashMap<PathBuf, Writable> = HashMap::new();
         for path in todo {
-            let read_only = match path.parent() {
-                Some(parent) => {
-                    let file = writable(&path);
-                    let folder = writable(parent);
-                    // A folder is read-only when it says so; a file that
-                    // cannot be written to is only a reason when the folder
-                    // cannot take a rename either.
-                    (folder == Writable::No || (file == Writable::No && folder != Writable::Yes))
-                        .then_some(true)
+            let read_only = path.parent().and_then(|parent| {
+                let folder = match folders.get(parent) {
+                    Some(known) => *known,
+                    None => {
+                        let now = writable(parent);
+                        folders.insert(parent.to_path_buf(), now);
+                        now
+                    }
+                };
+                // A folder is read-only when it says so; a file that cannot
+                // be written to is only a reason when the folder gives no
+                // answer, so only then is the file looked at.
+                match folder {
+                    Writable::No => Some(true),
+                    Writable::Yes => None,
+                    Writable::Unknown => (writable(&path) == Writable::No).then_some(true),
                 }
-                None => None,
-            };
+            });
             if sender.send((path, read_only)).is_err() {
                 return;
             }
@@ -418,6 +438,30 @@ pub(super) fn mark_read_only_for_tests(path: &Path) {
         .insert(path.to_path_buf());
 }
 
+/// What is said once above a list in which no game gets a new file name and
+/// one reason holds for all of them. `None` when the reasons differ or have
+/// words of their own (arcade sets, files holding several versions).
+pub(super) fn all_keep_their_names(rows: &[RuleRow]) -> Option<&'static str> {
+    if rows.is_empty() {
+        return None;
+    }
+    if rows.iter().all(|row| {
+        row_title_only(row)
+            && !super::arcade_set(row)
+            && !super::several_entries(row)
+            && !only_read_only(&row.source)
+    }) {
+        return Some(
+            "These games keep their file names (games in collection archives, and 7z or RAR files that EmuWiz has not matched to one game). Change their library titles instead.",
+        );
+    }
+    rows.iter()
+        .all(|row| only_read_only(&row.source) && !super::arcade_set(row))
+        .then_some(
+            "These files are read-only here, so they keep their names. Their library titles can change.",
+        )
+}
+
 /// Title only for no other reason than read-only storage.
 fn only_read_only(path: &Path) -> bool {
     known_read_only(path)
@@ -505,7 +549,7 @@ pub(super) fn new_title(row: &RuleRow, kind: RuleKind, titles: &Titles) -> Optio
         NewTitle::Rule(candidate.stem.clone())
     } else if let Some(candidate) = verified_name(row) {
         NewTitle::Verified(candidate.clone())
-    } else if titles.accepted.contains(&row.source) && inside_collection_archive(&row.source) {
+    } else if titles.accepted.contains(&row.source) && may_suggest(row) {
         // Never a title from a guess for a 7z or RAR file: only a verified
         // name, or one the person typed or made with their own rule.
         NewTitle::Suggested(suggestion(row)?.clone())
@@ -802,7 +846,7 @@ pub(super) fn controls(ui: &mut egui::Ui, state: &mut RuleState, busy: bool) {
             .rows
             .iter()
             .filter(|row| {
-                inside_collection_archive(&row.source)
+                may_suggest(row)
                     && !state.titles.accepted.contains(&row.source)
                     && new_title(row, state.effective_kind(), &state.titles).is_none()
                     && suggestion(row).is_some()

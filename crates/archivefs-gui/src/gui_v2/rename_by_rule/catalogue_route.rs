@@ -129,6 +129,9 @@ pub(super) fn state_of(state: &RuleState, row: &RuleRow) -> Option<CheckState> {
         CatalogueSupply::InstalledUnassigned
     };
     Some(match state.check_games.outcome_of(&row.source) {
+        // The one count's answer for the whole program. A check made here
+        // since then did read the file, so its own answer goes first.
+        None if state.out_of_reach.contains(&row.source) => CheckState::StorageUnavailable,
         None if row
             .preview
             .as_ref()

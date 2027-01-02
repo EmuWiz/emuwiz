@@ -395,3 +395,184 @@ fn disks_that_name_two_systems_are_asked_about_with_both_and_nothing_is_set() {
     assert!(says.systems.iter().all(|id| folder.together.contains(id)));
     assert_eq!(folder.suggested, None, "two systems: no guess");
 }
+
+impl Lib {
+    fn file(&mut self, relative: &str, bytes: &[u8]) {
+        let path = self.root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        self.record(relative);
+    }
+}
+
+/// The owner's case: a folder of `.wbfs` files whose name says nothing.
+#[test]
+fn a_folder_of_wbfs_files_is_recommended_for_the_wii_and_nothing_is_set() {
+    let mut lib = Lib::new();
+    lib.file("New stuff/One.wbfs", b"WBFS one");
+    lib.file("New stuff/Two.wbfs", b"WBFS two");
+    lib.file("New stuff/Three.iso", b"no header");
+    let found = lib.read();
+    let folder = &found.folders[0];
+    let says = folder.format_says.as_ref().expect("the format says it");
+    assert_eq!(says.system, "Wii");
+    assert_eq!(says.formats, [".wbfs"]);
+    assert_eq!((says.games, says.checked), (2, 2));
+    assert!(folder.together.contains(&"Wii"));
+    assert_eq!(found.total_games, 3, "nothing is set by listing");
+}
+
+#[test]
+fn a_format_recommends_nothing_when_anything_speaks_against_it() {
+    type Files = &'static [(&'static str, &'static [u8])];
+    let cases: [(&str, Files); 5] = [
+        (
+            "one file is not what its ending says",
+            &[("a.wbfs", b"WBFS"), ("b.wbfs", b"RIFF")],
+        ),
+        ("a shared format", &[("a.rvz", b"RVZ\x01")]),
+        (
+            "mostly a shared format",
+            &[("a.wbfs", b"WBFS"), ("b.iso", b"x"), ("c.iso", b"x")],
+        ),
+        (
+            "formats of two systems",
+            &[("a.wbfs", b"WBFS"), ("b.nds", b"x")],
+        ),
+        (
+            "a kind the system does not use",
+            &[("a.wbfs", b"WBFS"), ("b.wbfs", b"WBFS"), ("c.d64", b"x")],
+        ),
+    ];
+    for (name, files) in cases {
+        let mut lib = Lib::new();
+        for (file, bytes) in files {
+            lib.file(&format!("New stuff/{file}"), bytes);
+        }
+        assert_eq!(lib.read().folders[0].format_says, None, "{name}");
+    }
+}
+
+/// Seen in a window: two `.wbfs` files beside a DS game were recommended for
+/// the Wii. One answer covers everything in the folder and below it.
+#[test]
+fn a_recommendation_never_covers_a_game_of_another_system() {
+    let recommended = |others: &[(&str, Option<(&str, &str)>)]| {
+        let mut lib = Lib::new();
+        lib.file("Mixed bag/a.wbfs", b"WBFS a");
+        lib.file("Mixed bag/b.wbfs", b"WBFS b");
+        for (file, system) in others {
+            lib.game(file, *system);
+        }
+        let folder = lib.root.join("Mixed bag");
+        let found = lib.read();
+        let row = found.folders.iter().find(|row| row.folder == folder);
+        let row = row.expect("still asked about");
+        assert!(row.together.contains(&"Wii"), "still a choice");
+        row.format_says.as_ref().map(|says| says.system)
+    };
+    assert_eq!(recommended(&[]), Some("Wii"));
+    let ds = Some(("Nintendo DS", "registry_detector"));
+    let wii = Some(("Wii", "header_identity"));
+    assert_eq!(recommended(&[("Mixed bag/c.nds", ds)]), None);
+    assert_eq!(recommended(&[("Mixed bag/DS/c.nds", ds)]), None);
+    assert_eq!(recommended(&[("Mixed bag/Other/c.iso", None)]), None);
+    assert_eq!(recommended(&[("Mixed bag/Other/c.iso", wii)]), Some("Wii"));
+    assert_eq!(recommended(&[("Beside/c.nds", ds)]), Some("Wii"));
+}
+
+/// One folder per game, as Wii collections are usually kept: asked once, and
+/// the one answer covers a game folder added later.
+#[test]
+fn a_folder_per_game_is_asked_about_once_for_all_of_them() {
+    let mut lib = Lib::new();
+    lib.file("New stuff/Game A/a.wbfs", b"WBFS a");
+    lib.file("New stuff/Game B/b.wbfs", b"WBFS b");
+    lib.file("New stuff/Game C/c.wbfs", b"WBFS c");
+    lib.file("New stuff/Game C/c2.wbfs", b"WBFS c2");
+    lib.file("New stuff/Game C/c.iso", b"no header");
+    // Already known to be for the Wii: not counted, and not in the way.
+    lib.game("New stuff/Game D/d.iso", Some(("Wii", "header_identity")));
+    // Another system's folder beside it stays its own matter.
+    lib.game("Snes/x.sfc", Some(("SNES", "header_identity")));
+    let found = lib.read();
+    let [row] = &found.folders[..] else {
+        panic!("one question: {:?}", found.folders);
+    };
+    assert_eq!(row.folder, lib.root.join("New stuff"));
+    assert!(row.asks_about(&lib.root.join("New stuff/Game B")));
+    assert!(!row.asks_about(&lib.root.join("New stuff/Game D")));
+    assert_eq!((row.games, found.total_games), (5, 5));
+    let says = row.format_says.as_ref().unwrap();
+    assert_eq!((says.system, says.folders, says.checked), ("Wii", 3, 4));
+    let chosen = vec![(row.folder.clone(), says.system.to_string())];
+    let effect = confirm_effect(&lib.db, &lib.store, &row.folder, "Wii").unwrap();
+    assert_eq!(effect.changed(), 5);
+    folders::confirm(&mut lib.db, &lib.store, &chosen).unwrap();
+    lib.db = Database::open_or_create(lib.store.with_file_name("lib.sqlite3")).unwrap();
+    assert!(lib.read().folders.is_empty());
+    lib.file("New stuff/Game E/e.wbfs", b"WBFS e");
+    assert!(lib.read().folders.is_empty(), "covered by the same answer");
+}
+
+#[test]
+fn game_folders_are_asked_about_apart_when_anything_below_speaks_against_it() {
+    let asked = |others: &[(&str, Option<(&str, &str)>)]| {
+        let mut lib = Lib::new();
+        lib.file("New stuff/Game A/a.wbfs", b"WBFS a");
+        lib.file("New stuff/Game B/b.wbfs", b"WBFS b");
+        for (file, system) in others {
+            lib.game(file, *system);
+        }
+        lib.read()
+            .folders
+            .iter()
+            .filter(|row| row.format_says.is_some())
+            .map(|row| {
+                let below = row.folder.strip_prefix(&lib.root).unwrap();
+                below.to_string_lossy().into_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+    let apart = ["New stuff/Game A", "New stuff/Game B"];
+    assert_eq!(asked(&[]), ["New stuff"]);
+    // A game of another system, one nothing is known about, and an archive.
+    let snes = Some(("SNES", "header_identity"));
+    assert_eq!(asked(&[("New stuff/Other/x.sfc", snes)]), apart);
+    assert_eq!(asked(&[("New stuff/Other/x.iso", None)]), apart);
+    assert_eq!(asked(&[("New stuff/Other/x.zip", None)]), apart);
+}
+
+/// The folder a scan starts from can get other systems later.
+#[test]
+fn the_scanned_folder_is_asked_about_only_when_it_holds_games_and_not_systems() {
+    let rows = |files: [&str; 2]| {
+        let mut lib = Lib::new();
+        for file in files {
+            lib.file(file, b"WBFS");
+        }
+        let root = lib.root.clone();
+        let rows = lib.read().folders;
+        (rows.len(), rows[0].folder == root)
+    };
+    assert_eq!(rows(["Game A/a.wbfs", "Game B/b.wbfs"]), (1, true));
+    assert_eq!(rows(["Wii Europe/a.wbfs", "Wii USA/b.wbfs"]), (2, false));
+}
+
+/// Accepted once, it is a confirmed folder: after a restart the folder, and
+/// a game added to it later, are not asked about again.
+#[test]
+fn an_accepted_recommendation_is_not_asked_again_after_a_restart() {
+    let mut lib = Lib::new();
+    lib.file("New stuff/One.wbfs", b"WBFS one");
+    let before = lib.read();
+    let system = before.folders[0].format_says.as_ref().unwrap().system;
+    // Not accepted yet: a restart offers the same again.
+    assert_eq!(lib.read(), before);
+    let chosen = vec![(before.folders[0].folder.clone(), system.to_string())];
+    folders::confirm(&mut lib.db, &lib.store, &chosen).unwrap();
+    lib.db = Database::open_or_create(lib.store.with_file_name("lib.sqlite3")).unwrap();
+    assert!(lib.read().folders.is_empty());
+    lib.file("New stuff/Two.wbfs", b"WBFS two");
+    assert!(lib.read().folders.is_empty(), "covered by the same answer");
+}

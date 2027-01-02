@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use archivefs_core::cheat_finder::assistant_goals::Goal;
-use archivefs_core::research_job::{JobObjective, MAX_QUESTION};
+use archivefs_core::research_job::{JobObjective, MAX_QUESTION, Standing};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -51,6 +51,8 @@ pub(super) struct Form {
     /// The model that was ticked for the person because it was the only ready one.
     pub offered_model: Option<String>,
     pub chosen_games: BTreeSet<i64>,
+    /// Title of the selected game when its system has no research tools.
+    pub not_available_for: Option<String>,
     /// What to look for: `hidden_content` (the usual search), `goal` (one of the guided cheat goals) or `question`.
     pub objective: String,
     pub goal_id: String,
@@ -61,6 +63,10 @@ pub(super) struct Form {
     pub turns: String,
     /// Plain game files the person picked by hand (for games that cannot be opened from their archive).
     pub manual: Vec<PathBuf>,
+    /// Set by "Try again" for the next start only: repeat an investigation that already ended.
+    again: bool,
+    /// The investigation started from its card (its key, and the job that was current before), so the answer is shown there.
+    started_record: Option<(String, Option<String>)>,
     /// Plain files waiting for the archived games to be prepared.
     pending_plain: Vec<String>,
     /// Archived games are being prepared on a worker thread: its answer, and the flag that cancels it.
@@ -85,6 +91,7 @@ impl Default for Form {
             chosen_profiles: BTreeSet::new(),
             offered_model: None,
             chosen_games: BTreeSet::new(),
+            not_available_for: None,
             objective: "hidden_content".into(),
             goal_id: Goal::Lives.id().into(),
             question: String::new(),
@@ -92,6 +99,8 @@ impl Default for Form {
             minutes: String::new(),
             turns: String::new(),
             manual: Vec::new(),
+            again: false,
+            started_record: None,
             pending_plain: Vec::new(),
             staging: None,
             prepared: Vec::new(),
@@ -100,7 +109,7 @@ impl Default for Form {
 }
 
 /// The systems this window knows how to pick games for: (id as the research tools know it, label, library platform name).
-const SYSTEMS: [(&str, &str, &str); 2] = [
+pub(super) const SYSTEMS: [(&str, &str, &str); 2] = [
     ("megadrive", "Mega Drive", "MegaDrive"),
     ("snes", "Super Nintendo", "SNES"),
 ];
@@ -167,7 +176,7 @@ pub(super) fn stage_archived(
     })
 }
 
-fn system_label(id: &str) -> &'static str {
+pub(super) fn system_label(id: &str) -> &'static str {
     SYSTEMS
         .iter()
         .find(|s| s.0 == id)
@@ -175,6 +184,14 @@ fn system_label(id: &str) -> &'static str {
 }
 
 impl Rosetta {
+    /// The system that research would use for this game, as a plain file or inside a ZIP or 7z, and whether it can be offered.
+    /// Before the tools have been asked nothing is known about a system they may well take, so it is not called unsupported.
+    pub(super) fn takes(&self, game: &super::library::Game) -> (Option<&'static str>, bool) {
+        let system = research_system_of(game).or_else(|| archived_research_system_of(game));
+        let supported = system.is_some_and(|s| self.systems.is_empty() || self.system_ready(s));
+        (system, supported)
+    }
+
     /// Opens the Research Centre with this game already ticked (from Game Details), on that game's system.
     pub(super) fn preselect(&mut self, game: i64, system: Option<&str>) {
         self.research.chosen_games = BTreeSet::from([game]);
@@ -194,7 +211,7 @@ impl Rosetta {
 
 /// What a person reads when the research tools are missing: what is needed
 /// and where to set it, with the folder path left to the technical details.
-fn bridge_problem_text(message: &str) -> &'static str {
+pub(super) fn bridge_problem_text(message: &str) -> &'static str {
     if message.contains("no ROSETTA research tools found") {
         "The research tools need the ROSETTA folder, and none is set up yet. Choose it under Settings, AI Providers."
     } else {
@@ -496,6 +513,34 @@ impl App {
     }
 
     fn research_games(&mut self, ui: &mut egui::Ui) {
+        // The game picked anywhere in EmuWiz is ticked here too; this page keeps no picked game of its own.
+        let mut seen = self.rosetta.seen_game;
+        let changed = self.selected_game_changed(&mut seen);
+        self.rosetta.seen_game = seen;
+        let mut unsupported = None;
+        if changed
+            && let Some(id) = self.selected_game()
+            && let Some(g) = self.library.game(id).cloned()
+        {
+            match research_system_of(&g).or_else(|| archived_research_system_of(&g)) {
+                Some(sys) => self.rosetta.preselect(id, Some(sys)),
+                None => unsupported = Some(g.title.clone()),
+            }
+        }
+        if let Some(title) = unsupported {
+            self.rosetta.research.not_available_for = Some(title);
+        } else if changed {
+            self.rosetta.research.not_available_for = None;
+        }
+        if let Some(title) = self.rosetta.research.not_available_for.clone() {
+            wrapped(
+                ui,
+                format!(
+                    "Research is not available for \"{title}\" (its system is not supported yet). Your other choices are unchanged."
+                ),
+                kit::SMALL,
+            );
+        }
         ui.add_space(kit::GAP);
         kit::section_title(ui, "3 · Which games (from your library)");
         let system = self.rosetta.research.system.clone();
@@ -587,6 +632,7 @@ impl App {
         if let Some(i) = remove {
             self.rosetta.research.manual.remove(i);
         }
+        let mut picked = None;
         for g in shown {
             let mut on = self.rosetta.research.chosen_games.contains(&g.archive.id);
             if ui
@@ -599,11 +645,20 @@ impl App {
                 .changed()
             {
                 if on {
+                    picked = Some(g.archive.id);
                     self.rosetta.research.chosen_games.insert(g.archive.id);
                 } else {
                     self.rosetta.research.chosen_games.remove(&g.archive.id);
                 }
             }
+        }
+        if let Some(id) = picked {
+            // Ticking a game makes it the game every page works on.
+            self.select_game(id);
+            let mut seen = self.rosetta.seen_game;
+            self.selected_game_changed(&mut seen);
+            self.rosetta.seen_game = seen;
+            self.rosetta.research.not_available_for = None;
         }
     }
 
@@ -787,6 +842,7 @@ impl App {
             } else {
                 objective_of(&r.research).ok().flatten()
             },
+            again: std::mem::take(&mut r.research.again),
         };
         r.start(ctx, request);
     }
@@ -835,6 +891,9 @@ impl App {
             let (text, tone) = match r.status.state.as_str() {
                 "running" => ("Running", Chip::Good),
                 "paused" => ("Paused", Chip::Attention),
+                "finished" if ended_without_work(&r.status) => {
+                    ("Ended without doing anything", Chip::Attention)
+                }
                 "finished" => ("Finished", Chip::Neutral),
                 _ => ("Not running", Chip::Neutral),
             };
@@ -907,7 +966,7 @@ impl App {
         kit::section_title(ui, "6 · Comparing models");
         wrapped(
             ui,
-            "Every finished run. A finding counts as verified here only when the emulator reproduced a change; you still look at the picture before trusting it.",
+            "Every finished run. \"Reproduced\" means the emulator showed the same screen change again; that is not verified. Look at the picture before trusting it.",
             kit::SMALL,
         );
         let mut per: std::collections::BTreeMap<String, [u64; 5]> = Default::default();
@@ -930,13 +989,13 @@ impl App {
         if per.is_empty() {
             wrapped(ui, "No runs yet.", kit::BODY);
         }
-        for (model, [runs, verified, findings, secs, tokens]) in per {
+        for (model, [runs, reproduced, findings, secs, tokens]) in per {
             kit::card_frame(ui, |ui| {
                 ui.label(egui::RichText::new(model).size(kit::H3).strong());
                 wrapped(
                     ui,
                     format!(
-                        "{runs} run(s)   {verified} reproduced   {findings} finding(s)   {} min   {tokens} tokens",
+                        "{runs} run(s)   {findings} finding(s), {reproduced} reproduced by the emulator (not verified)   {} min   {tokens} tokens",
                         secs / 60
                     ),
                     kit::BODY,
@@ -961,6 +1020,14 @@ pub(super) fn objective_of(form: &Form) -> Result<Option<JobObjective>, String> 
     }
 }
 
+/// The job is over but no game was worked on: it could not start, or it had nothing to do. Never shown as plain "Finished".
+pub(super) fn ended_without_work(status: &archivefs_core::rosetta_bridge::JobStatus) -> bool {
+    status.state == "finished"
+        && status.job_id.is_some()
+        && status.progress.is_none()
+        && status.results.is_empty()
+}
+
 /// Plain words for a job state.
 fn job_state_text(state: &str) -> &'static str {
     match state {
@@ -976,11 +1043,165 @@ fn job_state_text(state: &str) -> &'static str {
     }
 }
 
+/// The one library game a record is about: the record keeps only the file name. A game inside an archive is matched by the
+/// archive's name without its extension. `None` when there is no such game or more than one.
+fn game_of_record(library: &super::library::Library, system: &str, file: &str) -> Option<i64> {
+    let stem = Path::new(file).file_stem();
+    let mut found = library.games.iter().filter(|g| {
+        let path = g.archive.absolute_path.as_path();
+        if research_system_of(g) == Some(system) {
+            path.file_name() == Some(std::ffi::OsStr::new(file))
+        } else {
+            archived_research_system_of(g) == Some(system) && path.file_stem() == stem
+        }
+    });
+    let id = found.next()?.archive.id;
+    found.next().is_none().then_some(id)
+}
+
+/// A repeat after the time ran out gets twice the time (at most two hours); the same time again would end the same way.
+fn retry_minutes(rec: &archivefs_core::research_job::JobRecord) -> Option<u32> {
+    use archivefs_core::research_job::Outcome;
+    let used = rec.request.as_ref()?.minutes?;
+    (rec.end_state() == Some(Outcome::BudgetUsed) && used < 120).then(|| (used * 2).min(120))
+}
+
+/// The label of one finding. The three are never mixed: proven says what the emulator showed, verified needs all four criteria.
+fn standing_words(standing: Standing) -> (&'static str, Chip) {
+    match standing {
+        Standing::Experimental => ("Experimental (not verified)", Chip::Attention),
+        Standing::ProvenInEmulator => ("Proven in the emulator", Chip::Neutral),
+        Standing::Verified => ("Verified", Chip::Good),
+    }
+}
+
+/// Whether this page can start the investigation again: only the modes it offers itself. The jobs without a model need
+/// more than the page has (a script, a catalogue entry), so started from here they would end without doing anything.
+fn startable_here(rec: &archivefs_core::research_job::JobRecord) -> bool {
+    rec.request
+        .as_ref()
+        .is_some_and(|q| MODES.iter().any(|m| m.0 == q.mode))
+}
+
+/// What a verified finding needs, each met or missing, with what was done and seen.
+fn criteria_lines(
+    rec: &archivefs_core::research_job::JobRecord,
+    finding: &archivefs_core::research_job::RecordFinding,
+) -> Vec<String> {
+    const NAMES: [&str; 4] = [
+        "Tested on exactly this game file",
+        "Shows the effect you asked for",
+        "Works every time it is repeated",
+        "Nothing else causes it",
+    ];
+    NAMES
+        .iter()
+        .zip(rec.criteria(finding))
+        .map(|(name, (met, text))| {
+            let mark = if met { "Met" } else { "Missing" };
+            match text {
+                "" => format!("{mark}: {name}."),
+                text => format!("{mark}: {name}. {text}"),
+            }
+        })
+        .collect()
+}
+
+/// The chip for where a job stands, in the person's words.
+fn end_words(rec: &archivefs_core::research_job::JobRecord) -> (&'static str, Chip) {
+    use archivefs_core::research_job::Outcome;
+    match rec.end_state() {
+        Some(Outcome::PausedForGame) => ("Paused while a game is being played", Chip::Neutral),
+        Some(Outcome::BudgetUsed) => ("Budget used, nothing verified", Chip::Neutral),
+        Some(Outcome::NothingFound) if !rec.findings.is_empty() => {
+            ("Finished: nothing verified", Chip::Neutral)
+        }
+        Some(Outcome::NothingFound) => ("Finished: nothing found", Chip::Neutral),
+        Some(Outcome::Failed) => ("Did not finish: something went wrong", Chip::Attention),
+        Some(Outcome::FoundProven) => ("Found: proven in the emulator", Chip::Neutral),
+        Some(Outcome::FoundVerified) => ("Found and verified", Chip::Good),
+        None => (job_state_text(&rec.state), Chip::Neutral),
+    }
+}
+
+/// One plain sentence under the chip: what happened and what to do next. A failure names its cause; the other ends say
+/// plainly that they are not failures.
+fn end_explanation(rec: &archivefs_core::research_job::JobRecord) -> Option<String> {
+    use archivefs_core::research_job::Outcome;
+    let Some(end) = rec.end_state() else {
+        return (!rec.reason.is_empty()).then(|| rec.reason.clone());
+    };
+    Some(match end {
+        Outcome::PausedForGame => "Research stepped aside so your game runs smoothly. It carries on by itself afterwards.".into(),
+        Outcome::BudgetUsed => "It used all the time you allowed without proving anything. This is not a fault; you can try again with more time.".into(),
+        Outcome::NothingFound if !rec.findings.is_empty() => "It finished with the experimental findings below. None of them is verified.".into(),
+        Outcome::NothingFound => "It looked everywhere it planned to and found nothing for this goal. This is not a fault.".into(),
+        Outcome::Failed => {
+            let kind = match rec.failure_kind.as_deref() {
+                Some("model") => "The AI model",
+                Some("emulator") => "The emulator",
+                Some("game_file") => "The game file",
+                Some("storage") => "The storage",
+                _ => "Something",
+            };
+            let cause = if rec.reason.is_empty() { "did not work" } else { rec.reason.as_str() };
+            format!("{kind} failed: {cause}. What it had already tried is kept.")
+        }
+        Outcome::FoundProven => "The emulator proved something below, but not yet everything a verified result needs. What is still missing is kept with it.".into(),
+        Outcome::FoundVerified => "A result was found and checked in the emulator. Look at the evidence, then add it to your cheats if you want it.".into(),
+    })
+}
+
 impl App {
+    /// Fills the page in exactly as the recorded investigation was asked and starts it through the usual Start, so an
+    /// archived game is prepared the same way. An ended one is marked as a wanted repeat.
+    pub(super) fn repeat_investigation(
+        &mut self,
+        ctx: &egui::Context,
+        game: i64,
+        rec: &archivefs_core::research_job::JobRecord,
+    ) {
+        let Some(q) = rec.request.as_ref() else {
+            return;
+        };
+        self.select_game(game);
+        let mut seen = self.rosetta.seen_game;
+        self.selected_game_changed(&mut seen);
+        self.rosetta.seen_game = seen;
+        self.rosetta.preselect(game, Some(&q.system));
+        let form = &mut self.rosetta.research;
+        form.not_available_for = None;
+        form.manual.clear();
+        form.mode = q.mode.clone();
+        form.chosen_profiles = q.profiles.iter().cloned().collect();
+        let objective = q
+            .objective
+            .clone()
+            .unwrap_or_else(JobObjective::hidden_content);
+        form.objective = objective.kind.clone();
+        if let Some(goal) = objective.goal_id {
+            form.goal_id = goal;
+        }
+        if let Some(text) = objective.text {
+            form.question = text;
+        }
+        let words = |n: Option<u32>| n.map(|n| n.to_string()).unwrap_or_default();
+        form.minutes = words(retry_minutes(rec).or(q.minutes));
+        form.turns = words(q.max_turns);
+        form.again = rec.end_state().is_some();
+        form.started_record = Some((rec.job_key.clone(), self.rosetta.status.job_id.clone()));
+        self.rosetta.note("Starting this investigation…");
+        self.start_research(ctx);
+        // A start that was refused must not leave the wish behind for a later, different start.
+        if self.rosetta.research.staging.is_none() {
+            self.rosetta.research.again = false;
+        }
+    }
+
     /// "Your investigations": every recorded investigation of this system, kept permanently. One that did not finish can be
     /// continued: it keeps its findings. A finished one, or one that used its whole budget, is shown, never started again.
     fn research_investigations(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        use archivefs_core::research_job::RecordsScan;
+        use archivefs_core::research_job::{Outcome, RecordsScan};
         let system = self.rosetta.research.system.clone();
         if (!self.rosetta.jobs_loaded || self.rosetta.jobs_for != system) && self.rosetta.busy == 0
         {
@@ -997,10 +1218,10 @@ impl App {
             });
         }
         ui.add_space(kit::GAP);
-        kit::section_title(ui, "8 · Your investigations");
+        kit::section_title(ui, "7 · Your investigations");
         wrapped(
             ui,
-            "Each investigation is kept for good. One that did not finish can be continued and keeps what it found; a finished one is shown, not repeated.",
+            "Each investigation is kept for good. One that did not finish can be continued and keeps what it found; one that has ended is repeated only when you ask.",
             kit::SMALL,
         );
         let scan = if self.rosetta.jobs_for == system {
@@ -1009,7 +1230,10 @@ impl App {
             None
         };
         let running = matches!(self.rosetta.status.state.as_str(), "running" | "paused");
-        let mut go: Option<archivefs_core::rosetta_bridge::JobRequest> = None;
+        let library = self.library.clone();
+        let mut go: Option<(i64, archivefs_core::research_job::JobRecord)> = None;
+        let mut confirm: Option<(String, String, bool)> = None;
+        let mut evidence: Option<String> = None;
         match scan {
             None => wrapped(ui, "Looking at your investigations…", kit::BODY),
             Some(RecordsScan::Unavailable(why)) => {
@@ -1052,77 +1276,179 @@ impl App {
                         ui.label(egui::RichText::new(&game).size(kit::H3).strong());
                         wrapped(ui, objective.describe(), kit::BODY);
                         ui.horizontal_wrapped(|ui| {
-                            let tone = match rec.state.as_str() {
-                                "done" => Chip::Good,
-                                "failed" => Chip::Attention,
-                                _ => Chip::Neutral,
-                            };
-                            kit::status_chip(ui, job_state_text(&rec.state), tone);
-                            if !rec.reason.is_empty() {
-                                wrapped(ui, &rec.reason, kit::SMALL);
-                            }
+                            let (words, tone) = end_words(rec);
+                            kit::status_chip(ui, words, tone);
                         });
+                        if let Some(line) = end_explanation(rec) {
+                            wrapped(ui, line, kit::BODY);
+                        }
+                        if let Some(p) = rec
+                            .progress
+                            .as_ref()
+                            .filter(|_| !rec.is_finished() && rec.end_state().is_none())
+                        {
+                            if !p.step.is_empty() {
+                                wrapped(ui, &p.step, kit::BODY);
+                            }
+                            let left = p
+                                .candidates_left
+                                .map(|n| format!(", {n} left to try"))
+                                .unwrap_or_default();
+                            wrapped(
+                                ui,
+                                format!(
+                                    "{:.0} of {:.0} minutes used{left}",
+                                    p.minutes_used, p.minutes_budget
+                                ),
+                                kit::SMALL,
+                            );
+                        }
                         for f in &rec.findings {
                             ui.horizontal_wrapped(|ui| {
-                                if f.proof == "verified" {
-                                    kit::status_chip(ui, "Verified", Chip::Good);
-                                } else {
-                                    kit::status_chip(
-                                        ui,
-                                        "Experimental (not verified)",
-                                        Chip::Attention,
-                                    );
-                                }
+                                let (label, tone) = standing_words(rec.standing(f));
+                                kit::status_chip(ui, label, tone);
                                 wrapped(ui, &f.title, kit::BODY);
                             });
-                        }
-                        if rec.blocks_a_new_start() {
-                            wrapped(ui, "Already investigated; this is its result.", kit::SMALL);
-                        } else if !rec.is_finished()
-                            || rec.state == "stopped"
-                            || rec.state == "failed"
-                        {
-                            let can = !running
-                                && q.game.is_some()
-                                && (q.mode == "documented" || !q.profiles.is_empty());
-                            if ui
-                                .add_enabled(can, egui::Button::new("Continue this investigation"))
-                                .clicked()
-                            {
-                                go = Some(archivefs_core::rosetta_bridge::JobRequest {
-                                    system: q.system.clone(),
-                                    mode: q.mode.clone(),
-                                    profiles: q.profiles.clone(),
-                                    games: q.game.iter().cloned().collect(),
-                                    minutes: q.minutes,
-                                    max_turns: q.max_turns,
-                                    objective: q
-                                        .objective
-                                        .clone()
-                                        .filter(|o| o.kind != "hidden_content"),
-                                });
-                            }
-                            if running {
-                                wrapped(
+                            if let Some(date) = &f.confirmed_by_owner {
+                                kit::status_chip(
                                     ui,
-                                    "Another investigation is running; continue this one after it.",
-                                    kit::SMALL,
+                                    &format!("Confirmed by you, {date}"),
+                                    Chip::Good,
                                 );
                             }
+                            if rec.standing(f) != Standing::Experimental {
+                                if !f.verification.is_empty() {
+                                    wrapped(ui, &f.verification, kit::SMALL);
+                                }
+                                for line in criteria_lines(rec, f) {
+                                    wrapped(ui, line, kit::SMALL);
+                                }
+                                let label = if rec.standing(f) == Standing::Verified {
+                                    "How it was verified"
+                                } else {
+                                    "Open the evidence"
+                                };
+                                if kit::secondary_button(ui, label).clicked() {
+                                    evidence = Some(rec.job_key.clone());
+                                }
+                            }
+                            if let Some((_, _, text)) = self
+                                .rosetta
+                                .confirm_answer
+                                .as_ref()
+                                .filter(|(key, id, _)| *key == rec.job_key && *id == f.id)
+                            {
+                                wrapped(ui, text, kit::SMALL);
+                            }
+                            // The record is being written while research runs.
+                            if !running {
+                                let yes = f.confirmed_by_owner.is_none();
+                                let label = if yes {
+                                    "I have seen this work in my game"
+                                } else {
+                                    "Take back my confirmation"
+                                };
+                                if kit::secondary_button(ui, label).clicked() {
+                                    confirm = Some((rec.job_key.clone(), f.id.clone(), yes));
+                                }
+                            }
+                        }
+                        if let Some((_, before)) = self
+                            .rosetta
+                            .research
+                            .started_record
+                            .as_ref()
+                            .filter(|(key, _)| *key == rec.job_key)
+                        {
+                            let status = &self.rosetta.status;
+                            let text = if status.job_id == *before {
+                                // No new job yet: the page's own last answer (starting, started, or why it was refused).
+                                self.rosetta.notes.back().cloned().unwrap_or_default()
+                            } else {
+                                match status.state.as_str() {
+                                    "running" => "Started. Follow it under Live activity above.",
+                                    "paused" => "Started, and paused now.",
+                                    _ if ended_without_work(status) => {
+                                        "It ended without doing anything. The reason is under Live activity above."
+                                    }
+                                    _ => "It has ended.",
+                                }
+                                .into()
+                            };
+                            wrapped(ui, text, kit::BODY);
+                        }
+                        let label = match rec.end_state() {
+                            Some(_) if !rec.retry_offered() => {
+                                wrapped(
+                                    ui,
+                                    "Already investigated; this is its result.",
+                                    kit::SMALL,
+                                );
+                                return;
+                            }
+                            // It is waiting and carries on by itself.
+                            Some(Outcome::PausedForGame) => return,
+                            _ if !startable_here(rec) => {
+                                wrapped(
+                                    ui,
+                                    "This kind of check cannot be started from this page; what it found is kept.",
+                                    kit::SMALL,
+                                );
+                                return;
+                            }
+                            Some(_) => match retry_minutes(rec) {
+                                Some(m) => format!("Try again with {m} minutes"),
+                                None => "Try again".into(),
+                            },
+                            None => "Continue this investigation".into(),
+                        };
+                        let found = game_of_record(&library, &system, &game);
+                        if running {
+                            wrapped(
+                                ui,
+                                "An investigation is running; this one can be started after it.",
+                                kit::SMALL,
+                            );
+                        } else if found.is_none() {
+                            wrapped(
+                                ui,
+                                "This game file was not found in your library, or more than one has its name. Tick the game above to investigate it.",
+                                kit::SMALL,
+                            );
+                        } else if kit::secondary_button(ui, &label).clicked() {
+                            go = found.map(|id| (id, rec.clone()));
                         }
                     });
                     ui.add_space(6.0);
                 }
             }
         }
-        if let Some(request) = go {
-            self.rosetta.start(ctx, request);
+        if let Some((key, id, yes)) = confirm {
+            self.rosetta.confirm_finding(ctx, key, id, yes);
+        }
+        if let Some(key) = evidence
+            && let Some(root) = self
+                .rosetta
+                .bridge
+                .as_ref()
+                .ok()
+                .and_then(|b| b.collection_root())
+        {
+            // The numbers and pictures lie beside the record. A file manager is started off the window's thread.
+            std::thread::spawn(move || {
+                let _ = crate::open_folder_in_file_manager(
+                    &root.join("research").join("jobs").join(key),
+                );
+            });
+        }
+        if let Some((id, rec)) = go {
+            self.repeat_investigation(ctx, id, &rec);
         }
     }
 }
 
 /// `20261230T232710Z` as `2026-12-30 23:27 UTC`; anything else is shown as it is.
-fn when_text(raw: &str) -> String {
+pub(super) fn when_text(raw: &str) -> String {
     let b = raw.as_bytes();
     if b.len() >= 13
         && b[8] == b'T'
@@ -1149,7 +1475,9 @@ impl App {
     /// "Earlier results": what the research tools already found for this system, read from their run folders.
     /// Findings are experimental until the person confirms them; the model's own words never change that.
     fn research_earlier_results(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        use archivefs_core::research_results::{ResultsScan, Trust};
+        use archivefs_core::research_results::{
+            ResultsScan, Trust, stopped_runs_text, with_results,
+        };
         let system = self.rosetta.research.system.clone();
         if (!self.rosetta.results_loaded || self.rosetta.results_for != system)
             && self.rosetta.busy == 0
@@ -1167,7 +1495,7 @@ impl App {
             });
         }
         ui.add_space(kit::GAP);
-        kit::section_title(ui, "7 · Earlier results");
+        kit::section_title(ui, "8 · Earlier results");
         wrapped(
             ui,
             format!(
@@ -1208,7 +1536,14 @@ impl App {
                     kit::BODY,
                 );
             }
-            Some(ResultsScan::Runs(runs)) => {
+            Some(ResultsScan::Runs(all)) => {
+                let (runs, stopped) = with_results(&all);
+                if stopped > 0 {
+                    wrapped(ui, stopped_runs_text(stopped), kit::SMALL);
+                }
+                if runs.is_empty() {
+                    wrapped(ui, "No run has left a result yet.", kit::BODY);
+                }
                 if runs.len() > SHOWN_RUNS {
                     wrapped(
                         ui,
@@ -1294,6 +1629,7 @@ impl App {
                 self.museum_library(ui);
                 self.museum_investigate_link(ui);
                 self.museum_own_discoveries(ui);
+                self.museum_research_results(ui);
                 self.cheats_centre
                     .known
                     .show_in_museum(ui, Some(&mut self.artwork));
@@ -1311,8 +1647,7 @@ impl App {
         ui: &mut egui::Ui,
         game: &super::library::Game,
     ) {
-        let system = research_system_of(game);
-        let supported = system.is_some_and(|s| self.rosetta.system_ready(s));
+        let (system, supported) = self.rosetta.takes(game);
         if kit::secondary_button(ui, "Investigate with ROSETTA").clicked() {
             self.rosetta.preselect(game.archive.id, system);
             self.go(super::routes::Route::Tool(
@@ -1322,7 +1657,7 @@ impl App {
         if !supported {
             wrapped(
                 ui,
-                "ROSETTA research supports plain Mega Drive and Super Nintendo game files for now; this game is not supported yet.",
+                "ROSETTA research supports Mega Drive and Super Nintendo games for now, as plain files or inside a ZIP or 7z; this game is not supported yet.",
                 kit::SMALL,
             );
         }
@@ -1348,6 +1683,111 @@ mod bridge_text_tests {
         let q = objective_of(&form).unwrap().unwrap();
         assert_eq!(q.kind, "question");
         assert_eq!(q.text.as_deref(), Some("Is there a level select?"));
+    }
+
+    #[test]
+    fn what_to_look_for_a_finished_job_with_findings_never_says_nothing_found() {
+        let read = |findings: &str| {
+            serde_json::from_str::<archivefs_core::research_job::JobRecord>(&format!(
+                r#"{{"job_key":"k","state":"done","reason":"","findings":[{findings}]}}"#
+            ))
+            .unwrap()
+        };
+        let some = read(r#"{"id":"r1","title":"t","proof":"experimental"}"#);
+        assert_eq!(super::end_words(&some).0, "Finished: nothing verified");
+        assert!(
+            super::end_explanation(&some)
+                .unwrap()
+                .contains("experimental findings below")
+        );
+        let none = read("");
+        assert_eq!(super::end_words(&none).0, "Finished: nothing found");
+        assert!(
+            super::end_explanation(&none)
+                .unwrap()
+                .contains("found nothing")
+        );
+    }
+
+    #[test]
+    fn the_three_standings_of_a_finding_have_their_own_words() {
+        use super::{Chip, Standing, standing_words};
+        let words = |s| standing_words(s).0;
+        assert_eq!(words(Standing::Experimental), "Experimental (not verified)");
+        assert_eq!(words(Standing::ProvenInEmulator), "Proven in the emulator");
+        assert_eq!(words(Standing::Verified), "Verified");
+        assert!(matches!(
+            standing_words(Standing::ProvenInEmulator).1,
+            Chip::Neutral
+        ));
+        let rec = serde_json::from_str::<archivefs_core::research_job::JobRecord>(
+            r#"{"job_key":"k","state":"done","outcome":"found_proven","findings":[{"id":"r1","title":"t","proof":"proven_in_emulator","verification":"seen","evidence":"v.json","check_version":3}]}"#,
+        )
+        .unwrap();
+        assert_eq!(super::end_words(&rec).0, "Found: proven in the emulator");
+    }
+
+    #[test]
+    fn what_to_look_for_a_check_without_a_model_is_not_offered_a_start_that_does_nothing() {
+        let rec = |request: &str| {
+            serde_json::from_str::<archivefs_core::research_job::JobRecord>(&format!(
+                r#"{{"job_key":"k","state":"stopped"{request}}}"#
+            ))
+            .unwrap()
+        };
+        for mode in ["value_search", "switch_check"] {
+            let check = rec(&format!(
+                r#","request":{{"system":"megadrive","mode":"{mode}"}}"#
+            ));
+            assert!(check.retry_offered(), "the record alone would offer it");
+            assert!(!super::startable_here(&check), "{mode}");
+        }
+        // Without a recorded request there is nothing to start either.
+        assert!(!super::startable_here(&rec("")));
+        for (mode, ..) in super::MODES {
+            let model = rec(&format!(
+                r#","request":{{"system":"megadrive","mode":"{mode}"}}"#
+            ));
+            assert!(super::startable_here(&model), "{mode}");
+        }
+    }
+
+    #[test]
+    fn what_to_look_for_a_proven_finding_says_which_requirement_is_missing() {
+        let rec: archivefs_core::research_job::JobRecord = serde_json::from_str(
+            r#"{"job_key":"k","state":"done","game_sha1":"AA","findings":[{"id":"r1","criteria":{
+                "game_version":{"met":true,"text":"Tested on this file.","sha1":"aa"},
+                "intended_effect":{"met":false,"text":"Not seen yet."},
+                "repeatability":{"met":true,"text":""}}}]}"#,
+        )
+        .unwrap();
+        let lines = super::criteria_lines(&rec, &rec.findings[0]);
+        assert_eq!(
+            lines[0],
+            "Met: Tested on exactly this game file. Tested on this file."
+        );
+        assert_eq!(
+            lines[1],
+            "Missing: Shows the effect you asked for. Not seen yet."
+        );
+        // Without a word of what was seen, or not in the record at all, a requirement is missing.
+        assert_eq!(lines[2], "Missing: Works every time it is repeated.");
+        assert_eq!(lines[3], "Missing: Nothing else causes it.");
+        let mut other = rec.clone();
+        other.game_sha1 = Some("bb".into());
+        assert!(super::criteria_lines(&other, &rec.findings[0])[0].starts_with("Missing"));
+    }
+
+    #[test]
+    fn what_to_look_for_a_job_that_did_nothing_is_not_called_finished() {
+        let read = |t: &str| serde_json::from_str(t).unwrap();
+        assert!(super::ended_without_work(&read(
+            r#"{"job_id":"J","state":"finished","lines":["Traceback"]}"#
+        )));
+        assert!(!super::ended_without_work(&read(
+            r#"{"job_id":"J","state":"finished","progress":{"i":1},"results":[{"findings":0}]}"#
+        )));
+        assert!(!super::ended_without_work(&read(r#"{"state":"idle"}"#)));
     }
 
     #[test]

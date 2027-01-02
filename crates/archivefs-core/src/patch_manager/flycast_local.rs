@@ -1383,6 +1383,23 @@ mod tests {
             image
         );
         set_in_memory_for_test("Flycast", None);
+        // Renamed since, with a link left under the chosen name: still it.
+        let renamed = dir.join("Flycast.AppImage");
+        fs::rename(&image, &renamed).unwrap();
+        std::os::unix::fs::symlink("Flycast.AppImage", &image).unwrap();
+        set_in_memory_for_test("Flycast", Some(Choice::Path { path: image }));
+        r.explicit_executables = crate::emulator_install_choice::chosen_programs("Flycast");
+        let discovery = discover_flycast_profiles(&r);
+        set_in_memory_for_test("Flycast", None);
+        let native = (discovery.profiles.iter())
+            .find(|p| p.installation_type == FlycastInstallationType::Native)
+            .unwrap();
+        assert_eq!(
+            resolve_flycast_native_launch_binding(native)
+                .unwrap()
+                .executable,
+            fs::canonicalize(&renamed).unwrap()
+        );
     }
     /// Flycast's pages (cheats, BIOS guidance and Play all take the profile
     /// Play binds) never use the native Flycast folder for a chosen Flatpak:

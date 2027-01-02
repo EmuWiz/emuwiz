@@ -76,6 +76,11 @@ pub const SYSTEM_PREFERENCES: &[SystemPreference] = &[
     row("Neo Geo Pocket Color", &[], &["mednafen_ngp"]),
     row("Amiga", &["Amiberry", "FS-UAE"], &["puae", "puae2021"]),
     row("AmigaCD32", &["Amiberry", "FS-UAE"], &["puae", "puae2021"]),
+    // EmuWiz starts these four with their own emulator only.
+    row("Commodore CDTV", &["Amiberry"], &[]),
+    row("WiiU", &["Cemu"], &[]),
+    row("Switch", &["Ryujinx"], &[]),
+    row("PS4", &["shadPS4"], &[]),
     row("AtariST", &["Hatari"], &["hatari"]),
     row("Atari2600", &["Stella"], &["stella", "stella2014"]),
     row("Atari5200", &["Atari800"], &["a5200", "atari800"]),
@@ -95,15 +100,11 @@ pub const SYSTEM_PREFERENCES: &[SystemPreference] = &[
     row("MSX2", &["openMSX"], &["bluemsx", "fmsx"]),
     row("ZX Spectrum", &["Fuse"], &["fuse", "vaporspec"]),
     row("Apple II", &[], &["applewin"]),
-    // openMSX and blueMSX know the turbo R, but only with that computer's own
-    // system files; EmuWiz has no way to start it yet, and never offers the
-    // MSX2 one for it.
-    row("MSX turboR", &[], &[]),
-    // Their own systems, with no emulator set up yet (not the Apple II one).
-    row("Apple IIGS", &[], &[]),
-    row("VC 4000", &[], &[]),
+    // blueMSX itself, never the fMSX some packages ship under its name, and
+    // only with that computer's own system files.
+    row("MSX turboR", &[], &[crate::launch::msx_turbo_r::CORE_SHOWN]),
+    // Its games need a laserdisc emulator EmuWiz cannot start yet.
     row("Daphne", &[], &[]),
-    row("Sega Beena", &[], &[]),
     row("NEC PC-8801", &[], &["quasi88"]),
     row("Sharp X68000", &[], &["px68k"]),
     row("ScummVM", &["ScummVM"], &["scummvm"]),
@@ -113,6 +114,9 @@ pub const SYSTEM_PREFERENCES: &[SystemPreference] = &[
     row("Acorn Archimedes", &["MAME"], &[]),
     row("Acorn Electron", &["MAME"], &[]),
     row("CasioLoopy", &["MAME"], &[]),
+    row("Apple IIGS", &["MAME"], &[]),
+    row("VC 4000", &["MAME"], &[]),
+    row("Sega Beena", &["MAME"], &[]),
 ];
 
 /// How well one system is served right now.
@@ -639,14 +643,14 @@ pub fn manual_line(name: &str, games: usize) -> String {
 #[must_use]
 pub fn describe(state: &CoverageState) -> String {
     match state {
-        CoverageState::Working { via } => format!("Ready with {via}"),
+        CoverageState::Working { via } => format!("{via} is installed for it"),
         CoverageState::NeedsBios { via, file } => {
             format!(
                 "Needs BIOS: {file} ({via} is installed but cannot start this system without it)"
             )
         }
         CoverageState::Alternative { via, preferred } => {
-            format!("Plays with {via}; {preferred} would be the recommended emulator")
+            format!("{via} is installed for it; {preferred} would be the recommended emulator")
         }
         CoverageState::Available {
             emulator,
@@ -796,11 +800,11 @@ mod tests {
     #[test]
     fn a_known_system_with_no_startable_emulator_is_not_called_unknown() {
         let c = coverage(
-            &library(&[("Apple IIGS", 2), ("Totally New System", 1)]),
+            &library(&[("Daphne", 2), ("Totally New System", 1)]),
             &installed(&[], true, &[]),
         );
         let state_of = |name: &str| c.iter().find(|s| s.system == name).unwrap().state.clone();
-        assert_eq!(state_of("Apple IIGS"), CoverageState::NoLaunchSupport);
+        assert_eq!(state_of("Daphne"), CoverageState::NoLaunchSupport);
         assert_eq!(state_of("Totally New System"), CoverageState::Unsupported);
         assert_ne!(UNSUPPORTED_LINE, NO_LAUNCH_SUPPORT_LINE);
         assert!(UNSUPPORTED_LINE.contains("add it yourself"));
@@ -918,6 +922,40 @@ mod tests {
         let manual = manual_suggestions(&c, &have);
         assert!(manual.iter().any(|(e, _)| e == "Mesen"));
         assert!(!manual.iter().any(|(e, _)| e == "Stella"));
+    }
+
+    /// Systems EmuWiz has a launcher for were "no emulator known" although
+    /// their emulator was installed.
+    #[test]
+    fn systems_with_their_own_launcher_are_ready_once_that_emulator_is_there() {
+        for (system, emulator) in [
+            ("Commodore CDTV", "Amiberry"),
+            ("WiiU", "Cemu"),
+            ("Switch", "Ryujinx"),
+            ("PS4", "shadPS4"),
+        ] {
+            let lib = library(&[(system, 3)]);
+            let ready = coverage(&lib, &installed(&[emulator], false, &[]));
+            assert_eq!(
+                ready[0].state,
+                CoverageState::Working {
+                    via: emulator.into()
+                },
+                "{system}"
+            );
+            let missing = coverage(&lib, &installed(&[], true, &[]));
+            assert!(
+                matches!(&missing[0].state, CoverageState::Available { emulator: e, .. } if e == emulator),
+                "{system}"
+            );
+            assert!(
+                crate::launch::launch_compatibility_for_platform(system)
+                    .unwrap()
+                    .standalone_adapters
+                    .contains(&emulator.to_ascii_lowercase().as_str()),
+                "{system}"
+            );
+        }
     }
 
     #[test]

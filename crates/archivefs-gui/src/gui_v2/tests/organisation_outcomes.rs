@@ -1239,6 +1239,23 @@ fn history_undoes_an_organisation_itself_and_marks_its_row() {
     assert!(visible_text(&output, "Nothing changes until you confirm"));
     assert_eq!(app.router.current, Route::Section(Section::History));
     assert!(destination.exists() && !source.exists());
+    // While what followed the rename is still read, it says so and waits.
+    let waits = super::super::history_follow::READING_FOR_UNDO;
+    assert!(!visible_text(&output, waits));
+    let reader = app.history_follow.hold_for_test();
+    super::frame(&context, &mut app, size);
+    let output = super::frame(&context, &mut app, size);
+    assert!(visible_text(&output, waits));
+    // The reader stops without an answer: Undo is free, and says that what
+    // goes back with the games is not known.
+    let unknown = super::super::history_follow::NOT_KNOWN_FOR_UNDO;
+    assert!(!visible_text(&output, unknown));
+    app.history_follow.forget_for_test();
+    drop(reader);
+    super::frame(&context, &mut app, size);
+    let output = super::frame(&context, &mut app, size);
+    assert!(!visible_text(&output, waits));
+    assert!(visible_text(&output, unknown));
 
     // Confirming starts the page's own Undo job and stays on History.
     app.history_view.confirm_undo = None;

@@ -40,6 +40,7 @@ pub(super) struct State {
     query: String,
     chosen: BTreeSet<PathBuf>,
     removing: Option<Removing>,
+    pub(super) earlier: super::quarantine_earlier::State,
 }
 
 /// A deletion that was cut off (the power went, EmuWiz was ended) is brought
@@ -241,6 +242,7 @@ impl App {
         self.duplicate_repair_status(ui);
         let busy = self.undo_job.is_some() || self.repair_job.is_some() || self.load_job.is_some();
         self.confirm_removal(ui.ctx());
+        self.earlier_quarantined(ui, busy);
         if let Some(wanted) = show(ui, &mut self.duplicate_review.quarantine, &all, busy) {
             self.duplicate_review.quarantine.chosen.clear();
             self.put_back(wanted);
@@ -485,6 +487,7 @@ fn show(ui: &mut egui::Ui, state: &mut State, all: &[Aside], busy: bool) -> Opti
     egui::ScrollArea::vertical()
         .id_salt("quarantine-files")
         .max_height(520.0)
+        .min_scrolled_height(200.0)
         .auto_shrink([false, true])
         .show_rows(ui, height, shown.len(), |ui, rows| {
             for one in &shown[rows] {
