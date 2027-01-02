@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -286,6 +286,42 @@ pub(crate) fn turn_for_a_short_read(path: &Path) -> Result<Option<Turn>, NotNow>
     short_read_within(path, SHORT_READ_WAITS)
 }
 
+/// Since when each short read waits for its turn, and how often a person said
+/// not to wait any longer.
+static WAITS: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
+static NO_MORE_WAITING: AtomicU64 = AtomicU64::new(0);
+
+/// For how long a short read has been waiting for its turn, if one is.
+pub(crate) fn waiting_for() -> Option<Duration> {
+    let waits = WAITS.lock().unwrap_or_else(PoisonError::into_inner);
+    waits.iter().min().map(Instant::elapsed)
+}
+
+/// The short reads that wait now read without their turn.
+pub(crate) fn wait_no_longer() {
+    NO_MORE_WAITING.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Noted in [`WAITS`] until dropped.
+struct Waiting(Instant);
+
+impl Waiting {
+    fn since(now: Instant) -> Self {
+        let mut waits = WAITS.lock().unwrap_or_else(PoisonError::into_inner);
+        waits.push(now);
+        Self(now)
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut waits = WAITS.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = waits.iter().position(|since| *since == self.0) {
+            waits.swap_remove(at);
+        }
+    }
+}
+
 fn short_read_within(path: &Path, limit: Duration) -> Result<Option<Turn>, NotNow> {
     let Some(member) = member_at(path, None).filter(|member| member.one_at_a_time) else {
         return Ok(None);
@@ -297,6 +333,8 @@ fn short_read_within(path: &Path, limit: Duration) -> Result<Option<Turn>, NotNo
         .as_ref()
         .is_some_and(|(archive, at)| *archive == member.archive && at.elapsed() < WAITED_LASTS);
     let until = Instant::now() + if waited { Duration::ZERO } else { limit };
+    let told = NO_MORE_WAITING.load(Ordering::Relaxed);
+    let mut noted = None;
     loop {
         {
             let mut asked = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
@@ -308,12 +346,13 @@ fn short_read_within(path: &Path, limit: Duration) -> Result<Option<Turn>, NotNo
             }
             *asked = Some((member.archive.clone(), Instant::now()));
         }
-        if Instant::now() >= until {
+        if Instant::now() >= until || NO_MORE_WAITING.load(Ordering::Relaxed) != told {
             if !waited {
                 *gave_up() = Some((member.archive, Instant::now()));
             }
             return Err(NotNow);
         }
+        noted.get_or_insert_with(|| Waiting::since(Instant::now()));
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -583,6 +622,26 @@ mod tests {
         assert!(matches!(short(&zip), Ok(None)), "not in a mount");
         let held = member_at(&a, None).unwrap().wait_for_turn(None).unwrap();
         assert!(matches!(short(&a), Ok(Some(_))), "the same game");
+        // Seen while it waits, and ended by the person.
+        let mounts = PRETENDED.with_borrow(Clone::clone);
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| {
+                PRETENDED.set(mounts);
+                let asked = Instant::now();
+                let answer = short_read_within(&b, Duration::from_secs(60));
+                (answer.is_err(), asked.elapsed())
+            });
+            while waiting_for().is_none() && !waiting.is_finished() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            // Again until it ends: another test may have been the one seen.
+            while !waiting.is_finished() {
+                wait_no_longer();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let (refused, after) = waiting.join().unwrap();
+            assert!(refused && after < Duration::from_secs(40), "{after:?}");
+        });
         assert!(short(&b).is_err());
         std::fs::create_dir(&point).unwrap();
         std::fs::write(&b, b"b").unwrap();

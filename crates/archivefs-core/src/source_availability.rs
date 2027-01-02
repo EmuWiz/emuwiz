@@ -23,6 +23,17 @@ pub use watch::{Held, Permit, Refused, StorageWatch};
 #[derive(Debug)]
 pub struct ReadingTurn(#[allow(dead_code)] Option<crate::identity_source::mounted_reads::Turn>);
 
+/// For how long something has been waiting in [`turn_to_read`] or in one of the
+/// checks that take their turn themselves.
+pub fn waiting_for_a_turn() -> Option<std::time::Duration> {
+    crate::identity_source::mounted_reads::waiting_for()
+}
+
+/// What waits now reads without its turn.
+pub fn wait_no_longer() {
+    crate::identity_source::mounted_reads::wait_no_longer();
+}
+
 /// The turn to read `path` when it is shown by an archive of which one file is
 /// read at a time; nothing to wait for anywhere else. The error is for the
 /// person: what a read without the turn does not find says nothing.
