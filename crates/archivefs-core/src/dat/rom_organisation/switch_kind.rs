@@ -5,13 +5,15 @@
 //! game and `0x800` for its update; anything else is add-on content. Wii U:
 //! the first eight digits are `00050000` for a game, `0005000E` for an update
 //! and `0005000C` for DLC, and the last eight are the same for all three.
-//! Reading the ID from inside the file would need console keys, so a name
-//! without one says nothing: it is never guessed to be a base game. This is a
-//! hint from the name, not identification of the content.
+//! A Switch package (`.nsp`) can also state its ID in its own unencrypted file
+//! table ([`super::switch_contents`]); any other file would need console keys.
+//! Where neither says anything it is never guessed to be a base game, and where
+//! the name and the file disagree neither is believed. This is a hint, not
+//! identification of the content.
 
 use std::path::Path;
 
-/// What a Switch or Wii U file is, by the title ID in its name.
+/// What a Switch or Wii U file is, by its title ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwitchKind {
     Base,
@@ -29,6 +31,28 @@ impl SwitchKind {
             Self::Dlc => "DLC (from the title ID in its name)",
         }
     }
+
+    fn plain(self) -> &'static str {
+        match self {
+            Self::Base => "Base game",
+            Self::Update => "Update",
+            Self::Dlc => "DLC",
+        }
+    }
+}
+
+/// What is said about a file's title ID, by its name and by the file itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Stated {
+    Nothing,
+    /// The name says so; the file says the same or nothing.
+    ByName(u64),
+    /// Only the file's own contents say so.
+    ByContents(u64),
+    Disagree {
+        name: u64,
+        contents: u64,
+    },
 }
 
 /// Shown for a Switch file whose name carries no title ID.
@@ -54,7 +78,7 @@ const WII_U: [(u32, SwitchKind); 3] = [
 ];
 
 /// The kind a title ID states. The two systems' IDs never overlap.
-fn kind_of_id(id: u64) -> Option<SwitchKind> {
+pub(super) fn kind_of_id(id: u64) -> Option<SwitchKind> {
     if id >> 56 == 1 {
         return Some(match id & 0x1FFF {
             0 => SwitchKind::Base,
@@ -111,18 +135,36 @@ fn naming(path: &Path) -> Option<&std::ffi::OsStr> {
     }
 }
 
-/// The title ID a file's name states, for a file of the Switch or the Wii U.
-#[must_use]
-pub fn title_id_of(path: &Path, platform: Option<&str>) -> Option<u64> {
-    let platform = platform?;
+fn stated(path: &Path, platform: &str) -> Stated {
     let (switch, wii_u) = (is_switch(platform), is_wii_u(platform));
     if !switch && !wii_u {
-        return None;
+        return Stated::Nothing;
     }
-    title_id_in_name(&naming(path)?.to_string_lossy()).filter(|id| (id >> 56 == 1) == switch)
+    let name = naming(path)
+        .and_then(|name| title_id_in_name(&name.to_string_lossy()))
+        .filter(|id| (id >> 56 == 1) == switch);
+    let contents = switch
+        .then(|| super::switch_contents::id_in_contents(path))
+        .flatten();
+    match (name, contents) {
+        (None, None) => Stated::Nothing,
+        (None, Some(id)) => Stated::ByContents(id),
+        (Some(name), Some(contents)) if name != contents => Stated::Disagree { name, contents },
+        (Some(id), _) => Stated::ByName(id),
+    }
 }
 
-/// The kind a file of `platform` states in its name.
+/// The title ID of a file of the Switch or the Wii U, by its name or its own
+/// contents. `None` when neither states one, or when they disagree.
+#[must_use]
+pub fn title_id_of(path: &Path, platform: Option<&str>) -> Option<u64> {
+    match stated(path, platform?) {
+        Stated::ByName(id) | Stated::ByContents(id) => Some(id),
+        Stated::Nothing | Stated::Disagree { .. } => None,
+    }
+}
+
+/// The kind a file of `platform` states.
 #[must_use]
 pub fn kind_of(path: &Path, platform: Option<&str>) -> Option<SwitchKind> {
     title_id_of(path, platform).and_then(kind_of_id)
@@ -146,9 +188,8 @@ pub fn kind_in_name(name: &str) -> Option<SwitchKind> {
 }
 
 /// Whether a listed file counts as a game of its own. False only for a Switch
-/// or Wii U file whose name carries one clear title ID that marks an update or DLC; a
-/// file whose kind is not known counts. From the names alone: no file and no
-/// database is read.
+/// or Wii U file with one clear title ID that marks an update or DLC; a file
+/// whose kind is not known counts. No file and no database is read here.
 #[must_use]
 pub fn counts_as_a_game(path: &Path, platform: Option<&str>) -> bool {
     !matches!(
@@ -159,15 +200,30 @@ pub fn counts_as_a_game(path: &Path, platform: Option<&str>) -> bool {
 
 /// The kind words for a game's row, `None` for a game of another system.
 #[must_use]
-pub fn kind_words(path: &Path, platform: &str) -> Option<&'static str> {
-    if is_wii_u(platform) {
-        return kind_of(path, Some(platform)).map(SwitchKind::words);
+pub fn kind_words(path: &Path, platform: &str) -> Option<String> {
+    let said = |id| kind_of_id(id).map_or("Kind not known", SwitchKind::plain);
+    match stated(path, platform) {
+        Stated::ByName(id) => kind_of_id(id).map(|kind| kind.words().to_owned()),
+        Stated::ByContents(id) => Some(format!("{} (from the file's own contents)", said(id))),
+        Stated::Disagree { name, contents } => Some(format!(
+            "Its name and its contents disagree. Name: {} [{name:016X}]. \
+             The file's own contents: {} [{contents:016X}]",
+            said(name),
+            said(contents)
+        )),
+        Stated::Nothing => is_switch(platform).then(|| KIND_NOT_KNOWN.to_owned()),
     }
-    if !is_switch(platform) {
-        return None;
-    }
-    let name = path.file_name()?.to_string_lossy();
-    Some(kind_in_name(&name).map_or(KIND_NOT_KNOWN, SwitchKind::words))
+}
+
+/// [`kind_words`] when the file's own contents say something its name does not.
+#[must_use]
+pub fn words_from_contents(path: &Path, platform: &str) -> Option<String> {
+    matches!(
+        stated(path, platform),
+        Stated::ByContents(_) | Stated::Disagree { .. }
+    )
+    .then(|| kind_words(path, platform))
+    .flatten()
 }
 
 /// `new`, the name a rule makes for the file named `old`, with the title ID and
@@ -194,6 +250,7 @@ pub fn keep_kind(old: &str, new: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     const BASE: &str = "Made Up Game [0100AAAAAAAA8000][US][v0]";
     const UPDATE: &str = "Made Up Game [0100AAAAAAAA8800][US][v65536]";
@@ -224,8 +281,47 @@ mod tests {
             assert_eq!(kind_in_name(name), None, "{name}");
         }
         let path = Path::new("/games/switch/Made Up Game.nsp");
-        assert_eq!(kind_words(path, "Switch"), Some(KIND_NOT_KNOWN));
+        assert_eq!(kind_words(path, "Switch").as_deref(), Some(KIND_NOT_KNOWN));
         assert_eq!(kind_words(path, "PS4"), None);
+    }
+
+    #[test]
+    fn a_package_without_an_id_in_its_name_is_what_its_contents_say() {
+        let path = Path::new("/known-by-contents/Made Up Game v1.4.nsp");
+        assert!(counts_as_a_game(path, Some("Switch")));
+        super::super::switch_contents::know_for_test(path, 0x0100_AAAA_AAAA_8800);
+        assert_eq!(
+            title_id_of(path, Some("Switch")),
+            Some(0x0100_AAAA_AAAA_8800)
+        );
+        assert_eq!(kind_of(path, Some("Switch")), Some(SwitchKind::Update));
+        assert!(!counts_as_a_game(path, Some("Switch")));
+        let words = "Update (from the file's own contents)";
+        assert_eq!(kind_words(path, "Switch").as_deref(), Some(words));
+        assert_eq!(words_from_contents(path, "Switch").as_deref(), Some(words));
+        // Listed under another system, it says nothing.
+        assert!(counts_as_a_game(path, Some("PS4")) && kind_words(path, "PS4").is_none());
+    }
+
+    #[test]
+    fn a_name_and_contents_that_disagree_are_both_shown_and_neither_is_believed() {
+        let path = PathBuf::from(format!("/known-by-contents/{UPDATE}.nsp"));
+        super::super::switch_contents::know_for_test(&path, 0x0100_AAAA_AAAA_8800);
+        assert_eq!(kind_of(&path, Some("Switch")), Some(SwitchKind::Update));
+        assert_eq!(words_from_contents(&path, "Switch"), None, "both agree");
+
+        let path = PathBuf::from(format!("/known-by-contents/{BASE}.nsp"));
+        super::super::switch_contents::know_for_test(&path, 0x0100_AAAA_AAAA_8800);
+        assert_eq!(title_id_of(&path, Some("Switch")), None);
+        assert_eq!(kind_of(&path, Some("Switch")), None);
+        assert!(
+            counts_as_a_game(&path, Some("Switch")),
+            "nothing is decided"
+        );
+        let words = words_from_contents(&path, "Switch").unwrap();
+        for said in ["Base game [0100AAAAAAAA8000]", "Update [0100AAAAAAAA8800]"] {
+            assert!(words.contains(said), "{words}");
+        }
     }
 
     #[test]

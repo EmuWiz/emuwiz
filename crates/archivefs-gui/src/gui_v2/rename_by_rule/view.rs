@@ -2182,12 +2182,8 @@ fn more_button(ui: &mut egui::Ui, facts: &[String]) -> bool {
 /// base game, update or DLC.
 fn under_name(path: &std::path::Path, size: Option<u64>, platform: &str) -> Option<String> {
     let kind = archivefs_core::dat::rom_organisation::switch_kind::kind_words(path, platform)
-        .or_else(|| super::titles::package_kind_words(path));
-    let words: Vec<String> = size
-        .map(size_words)
-        .into_iter()
-        .chain(kind.map(str::to_owned))
-        .collect();
+        .or_else(|| super::titles::package_kind_words(path).map(str::to_owned));
+    let words: Vec<String> = size.map(size_words).into_iter().chain(kind).collect();
     (!words.is_empty()).then(|| words.join(" \u{b7} "))
 }
 

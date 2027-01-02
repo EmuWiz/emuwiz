@@ -3295,6 +3295,8 @@ pub(super) fn library_first_rows(path: &Path) -> Result<(Library, Option<Library
         archivefs_core::pending_index_only_upgrade(path).map(|from| (path.to_path_buf(), from));
     let database = Database::open_read_only(path).map_err(|error| error.to_string())?;
     parts.mark("upgrade check and open");
+    // Before any row is counted: an update is no game of its own.
+    archivefs_core::dat::rom_organisation::switch_contents::use_kept_switch_contents(path);
     // The Library asks for installed games explicitly; every file tool reads
     // through loaders that never return them.
     parts.begin("rows");
