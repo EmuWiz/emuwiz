@@ -112,7 +112,9 @@ fn record_key(store: &MetadataStore, target: &Target) -> Result<GameKey, String>
             .sha1
             .as_deref()
             .and_then(GameKey::from_sha1)
-            .unwrap_or_else(|| GameKey::from_path(&target.path)),
+            .unwrap_or_else(|| {
+                store.key_since_renames(GameKey::from_path(&target.path), &target.path)
+            }),
     })
 }
 
