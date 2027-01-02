@@ -913,8 +913,8 @@ fn a_changed_catalogue_keeps_its_verified_games_until_they_are_asked_again() {
     };
     let _ = run(true);
     assert_eq!(verified(), both, "a stopped check has no answer");
-    run(false).unwrap();
-    assert_eq!(verified(), both[1..], "the answer ends one of them");
+    let report = run(false).unwrap();
+    assert_eq!(verified(), both[1..], "the answer ends one: {report:?}");
     assert_eq!(status(2), [S::Current], "the other has its new answer");
 }
 
