@@ -230,6 +230,8 @@ impl DatSourcesPageState {
                 found => found.ok(),
             };
             self.update_all.import_use = None;
+            // The end of an import, also of one that changed nothing.
+            crate::gui_v2::free_later::hand_back_soon();
             let counted = self
                 .update_all
                 .lists_import

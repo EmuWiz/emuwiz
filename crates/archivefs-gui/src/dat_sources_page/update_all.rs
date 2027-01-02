@@ -450,6 +450,7 @@ impl DatSourcesPageState {
             Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
         };
         self.update_all.coverage_job = None;
+        crate::gui_v2::free_later::hand_back_soon();
         // A library that could not be read leaves the previous rows.
         self.update_all.coverage_unreadable = rows.is_none();
         if let Some(rows) = rows {

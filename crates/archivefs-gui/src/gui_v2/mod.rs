@@ -65,7 +65,7 @@ mod fetched_first_start;
 mod file_look;
 mod folder_check;
 mod frame_watch;
-mod free_later;
+pub(crate) mod free_later;
 pub(crate) mod game_changes;
 mod game_cheats;
 mod game_dat_check;

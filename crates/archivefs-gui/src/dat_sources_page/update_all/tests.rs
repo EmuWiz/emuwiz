@@ -414,6 +414,43 @@ fn a_changed_catalogue_list_has_the_systems_read_again() {
     assert!(!page.coverage_loading(), "read once");
 }
 
+/// Each import left hundreds of MB behind that the program no longer used.
+#[test]
+fn an_import_that_ends_asks_to_give_its_free_memory_back() {
+    let asked = || crate::gui_v2::free_later::ASKED.with(std::cell::Cell::get);
+    let temp = tempfile::tempdir().unwrap();
+    let mut page = page(temp.path());
+    let run = |page: &mut DatSourcesPageState, work: Box<dyn FnOnce() + Send>| {
+        let before = asked();
+        page.start_tosec_worker("Reading", move || {
+            work();
+            tosec_job::TosecJobResult::ListsRead {
+                path: "lists".into(),
+                read: Box::new(Err("not readable".into())),
+            }
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !page.poll_tosec_job() {
+            assert!(std::time::Instant::now() < deadline, "it never ended");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        asked() - before
+    };
+    assert_eq!(run(&mut page, Box::new(|| {})), 1, "nothing was added");
+    let stops = Box::new(|| panic!("the work stops"));
+    assert_eq!(run(&mut page, stops), 1, "stopped");
+
+    // The last step, once it is known which lists are used.
+    let before = asked();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    page.update_all.import_use = Some(receiver);
+    assert!(!page.poll_import_use());
+    assert_eq!(asked(), before, "still at work");
+    sender.send(Default::default()).unwrap();
+    assert!(page.poll_import_use());
+    assert_eq!(asked(), before + 1);
+}
+
 /// A pack ZIP of three catalogues; `mark` makes their contents differ.
 fn pack_zip(path: &std::path::Path, folder: &str, mark: &str) {
     use std::io::Write;

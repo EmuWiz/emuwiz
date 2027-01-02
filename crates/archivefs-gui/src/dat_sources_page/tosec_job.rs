@@ -854,6 +854,7 @@ impl DatSourcesPageState {
             Err(std::sync::mpsc::TryRecvError::Empty) => return false,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                 self.tosec_job = None;
+                crate::gui_v2::free_later::hand_back_soon();
                 self.update_all.importing_download = None;
                 self.no_intro_one_press = false;
                 let stopped = "The catalogue import stopped before it finished.";
@@ -864,6 +865,8 @@ impl DatSourcesPageState {
         };
         self.tosec_job = None;
         self.apply_tosec_job_result(result);
+        // Hundreds of lists were read: each import left hundreds of MB behind.
+        crate::gui_v2::free_later::hand_back_soon();
         true
     }
 

@@ -74,7 +74,7 @@ enum Work {
 }
 
 /// Asks the worker to give free memory back to the system soon.
-pub(super) fn hand_back_soon() {
+pub(crate) fn hand_back_soon() {
     #[cfg(test)]
     ASKED.with(|asked| asked.set(asked.get() + 1));
     send(Work::HandBack);
@@ -83,7 +83,7 @@ pub(super) fn hand_back_soon() {
 #[cfg(test)]
 thread_local! {
     /// How often this thread asked, for the tests of those who should.
-    pub(super) static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static ASKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Gives the memory the allocator holds unused back to the system. It locks
