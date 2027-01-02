@@ -120,6 +120,12 @@ impl DatSourcesPageState {
     }
 
     pub(super) fn add_recognised(&mut self, path: PathBuf, what: Result<Added, String>) {
+        // Nobody chose this one just now: only lists are taken in, and a drive
+        // that is away is no news.
+        let by_itself = self.update_all.taking_in.take().is_some();
+        if by_itself && !matches!(what, Ok(Added::Lists)) {
+            return;
+        }
         let action = match what {
             Err(why) => {
                 self.action_error = Some(why);

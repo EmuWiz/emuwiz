@@ -42,6 +42,9 @@ pub struct ImportReport {
     pub not_supported: Vec<(String, String)>,
     /// With what is wrong with each one.
     pub invalid: Vec<(String, String)>,
+    /// Of the imported and updated ones, those no system is known for: they
+    /// are there for checking files against, and name no game by themselves.
+    pub no_system: Vec<String>,
     /// Lists that stay as they were, with why.
     pub kept: Vec<(String, String)>,
 }
@@ -96,19 +99,23 @@ pub fn compare_revisions(one: &str, other: &str) -> Option<Ordering> {
     (one.len() == other.len() && one.len() > 1).then(|| one.cmp(&other))
 }
 
-/// Why a list with this header is of no use; `None` when it has games of a
-/// system EmuWiz knows.
+/// Why a list with this header is of no use; `None` when it lists games.
 pub fn why_not_supported(name: &str, ecosystem: Option<DatEcosystem>) -> Option<String> {
     if ecosystem == Some(DatEcosystem::FBNeo) {
         return Some("EmuWiz keeps versions of this list itself: add its file alone".into());
     }
     match recognise_catalogue(Some(name), ecosystem) {
         CatalogueRecognition::NotGames { what } => Some(format!("no list of games: {what}")),
-        CatalogueRecognition::NotRecognised { .. } | CatalogueRecognition::NoName => {
-            Some("no system known".into())
-        }
         _ => None,
     }
+}
+
+/// Whether EmuWiz knows no system for a list with this header.
+pub fn no_system_known(name: &str, ecosystem: Option<DatEcosystem>) -> bool {
+    matches!(
+        recognise_catalogue(Some(name), ecosystem),
+        CatalogueRecognition::NotRecognised { .. } | CatalogueRecognition::NoName
+    )
 }
 
 /// Whether the library has games a list could be for. As for a No-Intro pack:
@@ -319,7 +326,7 @@ pub fn read_lists(
         }
         let name = source.name.as_deref().unwrap_or_default().trim();
         if name.is_empty() {
-            let why = "no system known: it does not say what it is for".to_string();
+            let why = "it does not say what it is for".to_string();
             done.report.not_supported.push((member, why));
             return Ok(());
         }
@@ -424,6 +431,9 @@ fn enter_or_leave(
         wanted: wanted(&one.name, one.ecosystem, owned),
         replaces: replaces.clone(),
     });
+    if no_system_known(&one.name, Some(one.ecosystem)) {
+        report.no_system.push(one.name.clone());
+    }
     match replaces {
         Some(_) => report.updated.push(one.name),
         None => report.imported.push(one.name),
@@ -465,6 +475,24 @@ pub fn enter(
         }
     }
     Ok(left_off)
+}
+
+/// Switches off the entries that stand for the whole folder `source`: its
+/// lists are entries of their own now, and a folder is never used as one.
+pub fn folder_taken_in(registry: &mut DatSourceRegistry, source: &Path) -> usize {
+    let ids: Vec<String> = registry
+        .entries()
+        .iter()
+        .filter(|entry| entry.kind == DatSourceKind::Folder && entry.enabled)
+        .filter(|entry| entry.path == source)
+        .map(|entry| entry.id.clone())
+        .collect();
+    for id in &ids {
+        if let Some(entry) = registry.get_mut(id) {
+            entry.enabled = false;
+        }
+    }
+    ids.len()
 }
 
 /// Whether the person's own copy of the list at `path`, one of the mirror's,

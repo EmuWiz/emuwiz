@@ -18,6 +18,40 @@ pub(crate) struct ListsImport {
 }
 
 impl DatSourcesPageState {
+    /// A folder of lists that was added as one entry (as builds before
+    /// dev.10.8-r17 did) is of no use like that: its lists are taken in by
+    /// themselves, once. The folder's entry is switched off then, and the
+    /// files stay where they are.
+    pub(super) fn take_in_a_folder(&mut self) {
+        if self.is_busy()
+            || self.is_dirty()
+            || self.pack_detect.is_some()
+            || self.pack_reconcile.is_some()
+            || self.catalogue_check.is_some()
+            || self.no_intro_question.is_some()
+        {
+            return;
+        }
+        let looked_at = &self.update_all.folders_looked_at;
+        let Some(path) = self
+            .saved
+            .entries()
+            .iter()
+            .filter(|entry| entry.kind == DatSourceKind::Folder && entry.enabled)
+            .filter(|entry| entry.health.state() == DatHealthState::NotChecked)
+            .map(|entry| entry.path.clone())
+            .find(|path| !looked_at.contains(path))
+        else {
+            return;
+        };
+        if !self.adds_by_itself() {
+            return;
+        }
+        self.update_all.folders_looked_at.insert(path.clone());
+        self.update_all.taking_in = Some(path.clone());
+        self.add_catalogues(path);
+    }
+
     pub(super) fn import_lists(&mut self, path: PathBuf) {
         // The import saves the list, and with it what nobody has decided yet.
         if self.is_dirty() {
@@ -57,7 +91,8 @@ impl DatSourcesPageState {
             self.action_error = Some(format!("There is no catalogue in {from}."));
             return;
         }
-        if !read.lists.is_empty()
+        let whole_folder = catalogue_import::folder_taken_in(&mut self.saved.clone(), &path) > 0;
+        if (!read.lists.is_empty() || whole_folder)
             && let Err(why) = self.enter_lists(&path, &read)
         {
             self.action_error = Some(format!("Nothing was added from {from}: {why}"));
@@ -94,6 +129,7 @@ impl DatSourcesPageState {
             now.as_secs(),
             path,
         )?;
+        catalogue_import::folder_taken_in(&mut next, path);
         if !self.save_registry(next.clone(), &[]) {
             let why = match &self.save_state {
                 DatSaveState::Failed(why) => why.clone(),
@@ -141,16 +177,18 @@ impl DatSourcesPageState {
             .no_intro_installed
             .as_ref()
             .map_or(&[][..], |mine| mine.accepted.as_slice());
-        let mut left = std::mem::take(&mut import.no_intro_open);
+        let left = std::mem::take(&mut import.no_intro_open);
         // The lists of yours that are not in the pack stay, and were not in
         // what was chosen; they come last.
         for list in staged.accepted.iter().take(left) {
-            left -= 1;
             let name = list.system_name.clone();
             let same =
                 |one: &&archivefs_core::identity_source::no_intro::NoIntroPackMemberInspection| {
                     one.system_name == list.system_name && one.variant == list.variant
                 };
+            if catalogue_import::no_system_known(&name, None) {
+                report.no_system.push(name.clone());
+            }
             if let Some(why) = why_not_supported(&name, None) {
                 report.not_supported.push((name, why));
             } else if mine
@@ -188,6 +226,12 @@ pub(super) fn sentence(import: &ListsImport) -> String {
     if said.is_empty() {
         text = format!("Catalogues in {}.", import.from);
     }
+    if !report.no_system.is_empty() {
+        text.push_str(&format!(
+            " For {} of them no system is known: files can be checked against them, but they name no game by themselves.",
+            report.no_system.len()
+        ));
+    }
     if import.no_intro_open > 0 {
         text.push_str(&format!(
             " {} from No-Intro are not in use yet.",
@@ -220,6 +264,7 @@ pub(super) fn show(ui: &mut egui::Ui, import: &ListsImport) {
                         }
                     }
                     for (heading, names) in [
+                        ("No system known", &report.no_system),
                         ("Updated", &report.updated),
                         ("Imported", &report.imported),
                         ("Unchanged", &report.unchanged),

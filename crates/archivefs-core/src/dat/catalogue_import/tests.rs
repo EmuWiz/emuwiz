@@ -164,12 +164,9 @@ fn a_damaged_an_empty_and_an_unknown_list_are_named_and_the_rest_goes_in() {
     ];
     let source = bench.zip_of("mixed.zip", &files);
     let report = bench.import("1", &source).report;
-    assert_eq!(report.imported, ["Sony - PlayStation"]);
+    assert_eq!(report.imported, ["Quibblefax Z9", "Sony - PlayStation"]);
+    assert_eq!(report.no_system, ["Quibblefax Z9"]);
     assert_eq!(report.invalid.len(), 3, "{report:?}");
-    assert_eq!(
-        report.not_supported,
-        [("Quibblefax Z9".to_string(), "no system known".to_string())]
-    );
 }
 
 #[test]
@@ -293,13 +290,81 @@ fn the_mirrors_list_is_replaced_and_returns_only_when_newer() {
     assert!(!has_it_as_new(&bench.registry, &newer));
 }
 
-/// The names of all the lists Redump publishes, and the ones that are for no
-/// system EmuWiz knows: they are reported by name.
+/// The names of all the lists Redump publishes, and the ones no system is
+/// known for: they are reported by name.
 #[test]
 fn redumps_lists_are_recognised_by_their_names() {
     let unknown: Vec<_> = include_str!("redump_names.txt")
         .lines()
-        .filter_map(|name| Some((name, why_not_supported(name, Some(DatEcosystem::Redump))?)))
+        .filter(|name| !name.starts_with("Arcade - "))
+        .filter(|name| no_system_known(name, Some(DatEcosystem::Redump)))
         .collect();
-    assert_eq!(unknown, []);
+    assert_eq!(unknown, [""; 0]);
+    let of_no_use: Vec<_> = include_str!("redump_names.txt")
+        .lines()
+        .filter_map(|name| why_not_supported(name, Some(DatEcosystem::Redump)))
+        .collect();
+    assert_eq!(of_no_use, [""; 0]);
+}
+
+/// Redump's discs of arcade boards never stand beside MAME's list, which
+/// names the games of Arcade.
+#[test]
+fn mames_list_stays_the_only_one_for_arcade() {
+    use crate::dat::catalogue_selection::{
+        CatalogueInventoryInputs, resolve_catalogue_for_platform,
+    };
+    use crate::dat::managed_sources::ManagedDatSources;
+    let boards: Vec<_> = include_str!("redump_names.txt")
+        .lines()
+        .filter(|name| name.starts_with("Arcade - "))
+        .collect();
+    assert_eq!(boards.len(), 36);
+    let mut bench = Bench::new();
+    let path = bench.folder.path().join("mame.dat");
+    let mame = "<?xml version=\"1.0\"?><mame build=\"0.174\"><machine name=\"pacman\">\
+                <description>Pac-Man</description><rom name=\"a\" size=\"4\" \
+                crc=\"00000001\" sha1=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"/></machine></mame>";
+    fs::write(&path, mame).unwrap();
+    let mut entry = DatSourceEntry::new("mame".into(), "MAME".into(), path, DatSourceKind::File);
+    entry.platform = Some("Arcade".into());
+    bench.registry.add(entry).unwrap();
+    let files: Vec<_> = boards
+        .iter()
+        .map(|name| (*name, redump(name, "2026-12-01 01-02-03")))
+        .collect();
+    let files: Vec<_> = files
+        .iter()
+        .enumerate()
+        .map(|(n, (_, text))| (format!("{n}.dat"), text.clone()))
+        .collect();
+    let files: Vec<_> = files.iter().map(|(n, text)| (&**n, text.clone())).collect();
+    let source = bench.folder_of("boards", &files);
+    let read = bench.import("1", &source);
+    assert_eq!(read.report.imported.len(), 36);
+    assert_eq!(read.report.no_system.len(), 36);
+    let ids: Vec<_> = bench
+        .registry
+        .entries()
+        .iter()
+        .map(|e| e.id.clone())
+        .collect();
+    for id in ids {
+        let entry = bench.registry.get_mut(&id).unwrap();
+        let (report, _) = crate::dat::sources::validate_dat_source(entry, DatLimits::default());
+        let health = report.to_health(&entry.path, DatSourceKind::File);
+        entry.set_health(health);
+    }
+    let resolved = resolve_catalogue_for_platform(
+        "Arcade",
+        CatalogueInventoryInputs {
+            local_registry: &bench.registry,
+            managed_sources: &ManagedDatSources::default(),
+            managed_root: Path::new("/nonexistent"),
+            limits: DatLimits::default(),
+        },
+    );
+    let shown = format!("{resolved:?}");
+    assert!(resolved.is_ok(), "{shown}");
+    assert!(!shown.contains("Redump"), "{shown}");
 }

@@ -324,6 +324,13 @@ pub fn recognise_catalogue(
     {
         return CatalogueRecognition::SeveralSystems;
     }
+    // Redump's "Arcade - Sega - Naomi" and the like: the discs of one arcade
+    // board each. MAME's list is the one that names Arcade's games.
+    if name.starts_with("Arcade - ") {
+        return CatalogueRecognition::NotRecognised {
+            name: name.to_string(),
+        };
+    }
     if let Some(tosec) = recognise_tosec(name) {
         return tosec;
     }

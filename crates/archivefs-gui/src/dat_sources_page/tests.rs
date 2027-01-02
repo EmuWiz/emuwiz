@@ -12045,3 +12045,97 @@ fn a_folder_of_lists_is_added_in_one_press_and_accounted_for() {
         assert!(entry.health.current_header().is_some(), "{}", entry.id);
     }
 }
+
+/// The state an earlier build leaves: thousands of lists, and a folder of
+/// lists as one entry that was never checked. Its lists are taken in by
+/// themselves, once, and nothing that was there changes.
+#[test]
+fn a_folder_added_as_one_entry_is_taken_in_once_by_itself() {
+    let fixture = Fixture::new();
+    let folder = fixture.dir("redump");
+    let list = |name: &str, version: &str| {
+        format!(
+            "<?xml version=\"1.0\"?><datafile><header><name>{name}</name>\
+             <version>{version}</version><author>redump.info</author></header>\
+             <game name=\"One\"><rom name=\"one.bin\" size=\"4\" crc=\"0c7e7fd8\"/></game></datafile>"
+        )
+    };
+    std::fs::write(
+        folder.join("a.dat"),
+        list("Sony - PlayStation", "2026-12-01"),
+    )
+    .unwrap();
+    std::fs::write(
+        folder.join("b.dat"),
+        list("Arcade - Sega - Naomi", "2026-12-01"),
+    )
+    .unwrap();
+    let old = fixture.dir("tosec");
+    let mut registry = DatSourceRegistry::default();
+    for n in 0..3089 {
+        let name = format!("Acorn Atom - Games - Part {n}");
+        let path = old.join(format!("{n}.dat"));
+        std::fs::write(
+            &path,
+            list(&name, "2025-03-13").replace("redump.info", "TOSEC"),
+        )
+        .unwrap();
+        let mut entry = DatSourceEntry::new(
+            format!("tosec-{n}"),
+            name,
+            path.clone(),
+            DatSourceKind::File,
+        );
+        entry.ownership =
+            archivefs_core::dat::sources::DatSourceOwnership::ImportedTosecReleasePack {
+                pack_id: "pack".into(),
+                relative_path: format!("{n}.dat").into(),
+            };
+        entry.platform = (n % 5 == 0).then(|| "Acorn Atom".to_string());
+        let (report, _) =
+            archivefs_core::dat::sources::validate_dat_source(&entry, DatLimits::default());
+        entry.set_health(report.to_health(&path, DatSourceKind::File));
+        registry.add(entry).unwrap();
+    }
+    registry
+        .add(DatSourceEntry::new(
+            "redump".into(),
+            "redump".into(),
+            folder.clone(),
+            DatSourceKind::Folder,
+        ))
+        .unwrap();
+    archivefs_core::dat::sources::save_dat_sources_config_to(
+        &fixture.config_path,
+        &registry.to_config(),
+    )
+    .unwrap();
+
+    let mut page = fixture.page();
+    page.poll();
+    assert!(!page.is_busy(), "not while adding by itself is off");
+    page.adds_by_itself = true;
+    page.poll();
+    assert!(page.is_busy());
+    run_to_completion(&mut page);
+    let import = page.view().lists_import.expect("a report");
+    assert_eq!(import.report.imported.len(), 2, "{:?}", import.report);
+    assert_eq!(import.report.no_system, ["Arcade - Sega - Naomi"]);
+    assert!(!page.is_dirty(), "{:?}", page.save_state);
+    assert_eq!(page.saved.entries().len(), 3089 + 1 + 2);
+    assert!(!page.saved.get("redump").unwrap().enabled);
+    for entry in registry.entries().iter().filter(|e| e.id != "redump") {
+        let now = page.saved.get(&entry.id).unwrap();
+        assert_eq!(
+            (&now.path, &now.platform, now.enabled),
+            (&entry.path, &entry.platform, true)
+        );
+    }
+    assert!(folder.join("a.dat").is_file());
+
+    // The next start leaves it alone.
+    let mut page = fixture.page();
+    page.adds_by_itself = true;
+    page.poll();
+    assert!(!page.is_busy());
+}
