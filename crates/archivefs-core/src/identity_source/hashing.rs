@@ -727,6 +727,8 @@ pub fn hash_file_allowing(
     // A big file read to its end has nothing more to give the page cache: its
     // pages go, so reading discs does not push the window's own memory out.
     drop_cached_pages(&reader, total);
+    #[cfg(test)]
+    FILES_HASHED.with_borrow_mut(|files| files.push(path.to_path_buf()));
     // If the file changed underneath us the digests describe neither version, so
     // nothing is reported.
     let after = FileFingerprint::observe(path).ok_or(HashRefusal::ChangedWhileReading)?;
@@ -765,6 +767,13 @@ pub fn hash_file_allowing(
         }
     }
     Ok(hashes)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Every file read to its end for its checksums on this thread, in order.
+    pub(crate) static FILES_HASHED: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[cfg(test)]

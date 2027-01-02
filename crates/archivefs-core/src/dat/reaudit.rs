@@ -3220,7 +3220,18 @@ fn reuse_saved_hashes(db: &Database, rows: &BTreeMap<i64, PathBuf>, hash_cache: 
         let Ok(saved) = db.library_dat_identities_for_item(*id) else {
             continue;
         };
-        for identity in saved {
+        // A game listed in none of an earlier set of lists has no result
+        // row, only that record: its hashes are of the same file.
+        let of_the_set = db
+            .catalogue_set_no_match_for(*id)
+            .ok()
+            .flatten()
+            .map(|record| record.facts);
+        for identity in saved.into_iter().chain(of_the_set) {
+            // Dated only when a save may use it too ([`super::saved_checksum`]).
+            let read_at = super::saved_checksum::reason_to_read(path, &identity)
+                .is_none()
+                .then(|| identity.audited_at.clone());
             let hashes = identity.audited_hashes;
             let (Some(file), Some(crc32), Some(md5), Some(sha1)) =
                 (identity.audit_file, hashes.crc32, hashes.md5, hashes.sha1)
@@ -3228,7 +3239,7 @@ fn reuse_saved_hashes(db: &Database, rows: &BTreeMap<i64, PathBuf>, hash_cache: 
                 continue;
             };
             if &file.path == path && identity.disc_members.is_empty() && file.still_current() {
-                cache.insert(path, &file, crc32, md5, sha1);
+                cache.insert_read_at(path, &file, crc32, md5, sha1, read_at);
                 reused = true;
                 break;
             }
@@ -3274,7 +3285,11 @@ fn screen_pool(
         shas: Vec::new(),
     };
     // Every archive is unpacked once for all of them.
-    let _screening = super::sources::archive_reads::Screening::begin();
+    // And, between runs, not again while the file is the very same.
+    let _screening = match hash_cache.parent() {
+        Some(folder) => super::sources::archive_reads::Screening::begin_keeping(folder),
+        None => super::sources::archive_reads::Screening::begin(),
+    };
     let planned = group.pool.iter();
     let planned = planned.map(|c| (c.source_id.clone(), c.sha256.clone()));
     let _noting = note_long_reads(
@@ -3637,7 +3652,9 @@ fn run_pool_set(
                         catalogue.display_name
                     ));
                 }
-                preview.execute_expecting(
+                // Read again only where a saved checksum cannot stand in
+                // for it ([`super::saved_checksum`]).
+                preview.execute_expecting_reusing(
                     trusted,
                     cancel,
                     &|p| progress(ReauditProgress::Audit(p)),
@@ -3646,6 +3663,7 @@ fn run_pool_set(
                             .get(path)
                             .is_some_and(|screened| same_result(read, screened))
                     },
+                    hash_cache,
                 )
             });
         match saved {

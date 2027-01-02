@@ -514,6 +514,7 @@ mod candidate_name_tests {
             },
             audit_file: Some(FileFingerprint::observe(&path).expect("fingerprint")),
             raw_disks_as_dim: false,
+            saved_without_read_at: None,
             also_listed_as: Vec::new(),
             person_choice: None,
         };
