@@ -4418,7 +4418,7 @@ impl App {
                 self.picture(ui, &game, Kind::Cover, egui::vec2(128.0, 172.0));
                 ui.add_space(theme::SPACE_MD);
                 ui.vertical(|ui| {
-                    ui.heading(&game.title);
+                    ui.heading(game.title_to_read());
                     ui.horizontal(|ui| {
                         self.imagery.platform_icon(ui, &game.platform, 40.0);
                         ui.vertical(|ui| {
@@ -4922,7 +4922,7 @@ impl App {
                     ui.label("This game is no longer in the current library.");
                     return;
                 };
-                ui.heading(&game.title);
+                ui.heading(game.title_to_read());
                 ui.label(game.system_name());
                 ui.label("Artwork and documents shown here use the selected game's existing identity and association evidence.");
                 let workflows = self.native_workflows.get_or_insert_with(|| {

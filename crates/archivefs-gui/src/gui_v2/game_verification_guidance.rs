@@ -96,6 +96,8 @@ pub(super) enum Outcome {
     /// Checked, and the check settled nothing: see [`checked_already`].
     CheckedWithoutMatch,
     CheckNotFinished,
+    /// See `Game::title_without_read_note`.
+    TitleKnown,
     NeedsAttention,
     /// On storage that cannot show every change; see `Game::weak_storage`.
     VerifiedThisSession,
@@ -112,6 +114,7 @@ impl Outcome {
             "Audit not yet performed" => Self::NotCheckedYet,
             CHECKED_WITHOUT_MATCH => Self::CheckedWithoutMatch,
             CHECK_NOT_FINISHED => Self::CheckNotFinished,
+            TITLE_KNOWN => Self::TitleKnown,
             "No trusted DAT configured"
             | "Configured DAT unavailable or disabled"
             | "Catalogue does not cover this system"
@@ -133,6 +136,7 @@ impl Outcome {
             Self::NotCheckedYet => "Not checked yet",
             Self::CheckedWithoutMatch => CHECKED_NO_CERTAIN_MATCH,
             Self::CheckNotFinished => "The last check could not finish",
+            Self::TitleKnown => TITLE_KNOWN,
             Self::NeedsAttention => "Needs attention",
         }
     }
@@ -160,6 +164,9 @@ impl Outcome {
             Self::CheckNotFinished => {
                 "Nothing was found out about this file. You can check it again."
             }
+            Self::TitleKnown => {
+                "The title comes from a checksum EmuWiz saved earlier. EmuWiz reads the file once, when it gets to it, and can only then call the game verified."
+            }
             Self::NeedsAttention => {
                 "Something about this game's saved check needs a second look before it can be relied on."
             }
@@ -168,6 +175,7 @@ impl Outcome {
 }
 
 const CHECKED_WITHOUT_MATCH: &str = "Checked without a certain match";
+const TITLE_KNOWN: &str = "Title known, not verified";
 const CHECK_NOT_FINISHED: &str = "Last check did not finish";
 const NO_USABLE_RESULT: &str = "Audit has no usable exact result";
 
@@ -758,7 +766,7 @@ pub(super) fn explain(
         return guidance(game.dat_identity_summary(), note, Action::Recheck);
     }
     if let Some(note) = game.title_without_read_note() {
-        return guidance("Title known, not verified", note, Action::Recheck);
+        return guidance(TITLE_KNOWN, note, Action::Recheck);
     }
     match game.dat_state {
         Some(LibraryDatState::NoMatch) => guidance(

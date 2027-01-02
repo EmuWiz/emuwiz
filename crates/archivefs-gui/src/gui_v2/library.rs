@@ -558,12 +558,24 @@ impl Game {
     }
 
     /// The stored title, or the known one while the stored one is only the
-    /// file's name: a title somebody chose always stays.
-    fn title_to_read(&self) -> &str {
-        match &self.title_without_read {
-            Some(known) if self.dat_exact.is_none() && self.titled_by_its_file() => &known.title,
+    /// file's name: a title somebody chose always stays. For display only,
+    /// as [`Self::shown_title`].
+    pub fn title_to_read(&self) -> &str {
+        match self.counted_title() {
+            Some(known) if self.titled_by_its_file() => &known.title,
             _ => &self.title,
         }
+    }
+
+    /// The known title while nothing else is saved about the game's contents:
+    /// any real result says more, and the title is never without its label.
+    fn counted_title(&self) -> Option<&archivefs_core::dat::title_without_read::TitleWithoutRead> {
+        (self.dat_exact.is_none()
+            && self.dat_state.is_none()
+            && self.weak_storage.is_none()
+            && !self.dat_proof_invalidated)
+            .then_some(self.title_without_read.as_deref())
+            .flatten()
     }
 
     fn titled_by_its_file(&self) -> bool {
@@ -576,10 +588,8 @@ impl Game {
 
     /// What is said about the known title, while it counts.
     pub fn title_without_read_note(&self) -> Option<String> {
-        let known = self.title_without_read.as_deref()?;
-        self.dat_exact
-            .is_none()
-            .then(|| format!("{}. {}", known.title, known.words()))
+        let known = self.counted_title()?;
+        Some(format!("{}. {}", known.title, known.words()))
     }
 
     /// Takes a known title; the game is found by it too.
@@ -2621,6 +2631,12 @@ mod tests {
             ),
             "it counts as it did before"
         );
+
+        // A real result says more, and has its own label.
+        let mut bad_dump = package.clone();
+        bad_dump.dat_state = Some(archivefs_core::LibraryDatState::KnownBadDump);
+        assert_eq!(bad_dump.title_to_read(), "EP0000-NPEH00000");
+        assert_eq!(bad_dump.title_without_read_note(), None);
 
         let mut chosen = package.clone();
         chosen.title = "My own title".into();

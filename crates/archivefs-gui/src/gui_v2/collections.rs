@@ -1098,7 +1098,7 @@ impl App {
                                 for game in &rows[range] {
                                     ui.horizontal(|ui| {
                                         ui.vertical(|ui| {
-                                            ui.label(RichText::new(&game.title).strong());
+                                            ui.label(RichText::new(game.title_to_read()).strong());
                                             ui.small(format!(
                                                 "{} · {}",
                                                 game.platform, game.file_name

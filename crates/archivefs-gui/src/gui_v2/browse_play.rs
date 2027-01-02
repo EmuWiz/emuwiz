@@ -2824,7 +2824,7 @@ impl App {
             (None, None) => None,
             (copy, copies) => Some(
                 [
-                    Some(format!("{}\n{}", game.title, game.platform)),
+                    Some(format!("{}\n{}", game.title_to_read(), game.platform)),
                     copy,
                     copies,
                 ]
@@ -2861,7 +2861,7 @@ impl App {
             Self::reveal_keyboard_focus(ui, &response);
             // Name the card for assistive tech and the controller layer.
             response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, game.title.clone())
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, game.title_to_read())
             });
             if !ui.is_rect_visible(rect) {
                 return;
@@ -3004,7 +3004,7 @@ impl App {
             Self::reveal_keyboard_focus(ui, &response);
             // Name the card for assistive tech and the controller layer.
             response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, game.title.clone())
+                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, game.title_to_read())
             });
             if !ui.is_rect_visible(rect) {
                 return;
@@ -3125,7 +3125,7 @@ impl App {
                                     |ui| {
                                         super::title_fit::title_label(
                                             ui,
-                                            &game.title,
+                                            game.title_to_read(),
                                             theme::TextRole::CardTitle,
                                             2,
                                         );
@@ -3156,7 +3156,7 @@ impl App {
                                 ui.set_width(text_width);
                                 super::title_fit::title_label(
                                     ui,
-                                    &game.title,
+                                    game.title_to_read(),
                                     theme::TextRole::SectionTitle,
                                     2,
                                 );
