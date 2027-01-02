@@ -22,11 +22,14 @@ use super::{
     SourceProber,
 };
 use crate::bounded_paths::PathGate;
+use crate::identity_source::mounted_reads::{
+    Now, Turn, load_mounts, look_up, member_at, turn_for_a_short_read, turn_now,
+};
 use crate::save_library::storage::{FolderMemo, Mounts, OwnDisks, Place, Storage};
 use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -80,16 +83,22 @@ impl<T> Held<T> {
 #[derive(Debug)]
 pub struct Permit {
     counted: Option<(Slot, u64)>,
+    /// Its turn to read from an archive that is read one file at a time.
+    _turn: Option<Turn>,
 }
 
 impl Permit {
     pub(super) fn local() -> Self {
-        Self { counted: None }
+        Self {
+            counted: None,
+            _turn: None,
+        }
     }
 
     pub(super) fn counted(slot: Slot, id: u64) -> Self {
         Self {
             counted: Some((slot, id)),
+            _turn: None,
         }
     }
 }
@@ -196,6 +205,8 @@ struct State {
     probing: HashSet<PathBuf>,
     /// Files found inside a local archive collection by their last probe.
     local_archive: HashSet<PathBuf>,
+    /// Files whose archive is being looked up ([`look_up`]).
+    looking_up: HashSet<PathBuf>,
     /// When to ask again about a file whose last answer was temporary.
     backoff: HashMap<PathBuf, crate::storage_state::Backoff>,
     /// Second disks: the one thread each has, and what waits for it.
@@ -382,6 +393,8 @@ impl StorageWatch {
     /// is in: the interface asks for a repaint.
     pub fn set_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
         self.state().waker = Some(Arc::new(waker));
+        // Known before the first page asks for a permit.
+        load_mounts();
     }
 
     /// The reader this watch asks with. Its bounded reads count against
@@ -673,6 +686,31 @@ impl StorageWatch {
     /// overdue, and its mount remembered as not answering, when not done
     /// in the time `expected_bytes` allows. Never waits.
     pub fn permit(&self, path: &Path, expected_bytes: u64) -> Result<Permit, Refused> {
+        self.permit_with(path, expected_bytes, |place| self.turn(path, place))
+    }
+
+    /// [`permit`](Self::permit) for Play, on a thread that may wait: it waits
+    /// a short while for its turn in an archive of which one file is read at
+    /// a time, and then reads without it, as Play's own checks do. So another
+    /// game being read is never taken for storage that does not answer.
+    pub fn permit_to_play(&self, path: &Path, expected_bytes: u64) -> Result<Permit, Refused> {
+        self.permit_with(path, expected_bytes, |place| {
+            Ok(self.turn_to_play(path, place))
+        })
+    }
+
+    fn turn_to_play(&self, path: &Path, place: &Place) -> Option<Turn> {
+        (place.storage == Storage::Remote)
+            .then(|| turn_for_a_short_read(path).ok().flatten())
+            .flatten()
+    }
+
+    fn permit_with(
+        &self,
+        path: &Path,
+        expected_bytes: u64,
+        turn: impl FnOnce(&Place) -> Result<Option<Turn>, Refused>,
+    ) -> Result<Permit, Refused> {
         let place = self.place(path);
         self.admit(path, &place)?;
         let overdue = (self.0.job_overdue
@@ -681,10 +719,48 @@ impl StorageWatch {
         if in_place(&place) {
             return Ok(Permit::local());
         }
-        self.0
+        let turn = turn(&place)?;
+        let mut permit = self
+            .0
             .prober
             .permit_at(&place, overdue)
-            .map_err(|_| Refused::BudgetSpent)
+            .map_err(|_| Refused::BudgetSpent)?;
+        permit._turn = turn;
+        Ok(permit)
+    }
+
+    /// The turn to read `path`, in an archive of which one file is read at a
+    /// time. Busy or not looked up yet: [`Refused::Checking`], and the waker
+    /// is called when it is worth asking again.
+    fn turn(&self, path: &Path, place: &Place) -> Result<Option<Turn>, Refused> {
+        if place.storage != Storage::Remote {
+            return Ok(None);
+        }
+        match turn_now(path) {
+            Now::Yes(turn) => return Ok(turn),
+            Now::Busy => {
+                static WAITING: AtomicBool = AtomicBool::new(false);
+                if !WAITING.swap(true, Ordering::Relaxed) {
+                    let watch = self.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(500));
+                        WAITING.store(false, Ordering::Relaxed);
+                        watch.wake();
+                    });
+                }
+            }
+            Now::NotKnown => {
+                if self.state().looking_up.insert(path.to_path_buf()) {
+                    let (watch, path) = (self.clone(), path.to_path_buf());
+                    self.enqueue(Box::new(move || {
+                        look_up(&path);
+                        watch.state().looking_up.remove(&path);
+                        watch.wake();
+                    }));
+                }
+            }
+        }
+        Err(Refused::Checking)
     }
 
     /// The facts of `path` (`follow`: of what it leads to), for a caller
@@ -1204,13 +1280,31 @@ impl StorageWatch {
         also: u64,
         evidence: ChangeEvidence,
     ) -> Bounded<JobAnswer> {
+        // The child reads the file: its turn is kept here, and the child
+        // cannot give way to a page in between. Only the checksums of a whole
+        // file wait for as long as it takes (stopped while waiting, the job
+        // is told so as well); the other jobs are short reads, which Play
+        // asks for too. Read without its turn, the answer is not remembered.
+        let remote = place.storage == Storage::Remote;
+        let (_turn, in_turn) = if remote && name == "hashes" {
+            let member = member_at(path, cancel);
+            let turn = member.and_then(|member| member.wait_for_turn(cancel));
+            (turn, true)
+        } else if remote {
+            match turn_for_a_short_read(path) {
+                Ok(turn) => (turn, true),
+                Err(_) => (None, false),
+            }
+        } else {
+            (None, true)
+        };
         let answer = self
             .0
             .prober
             .job_at(name, arguments, path, place, cancel)
             .map(Arc::new);
         self.0.jobs_run.fetch_add(1, Ordering::Relaxed);
-        if let Bounded::Answered(found) = &answer {
+        if in_turn && let Bounded::Answered(found) = &answer {
             self.remember(key, also, evidence, Arc::clone(found) as Remembered);
         }
         answer
@@ -1264,13 +1358,15 @@ impl StorageWatch {
     }
 
     /// [`found_waiting`](Self::found_waiting) for a read that can fail:
-    /// only what was found is held, a failure is tried again next time.
+    /// only what was found is held, and only when `keep` says so; a failure
+    /// is tried again next time.
     pub fn found_waiting_ok<T: Send + Sync + 'static, E>(
         &self,
         kind: &'static str,
         path: &Path,
         also: u64,
         compute: impl FnOnce(&Path) -> Result<T, E>,
+        keep: impl FnOnce(&T) -> bool,
     ) -> Result<Arc<T>, Option<E>> {
         let place = self.place(path);
         let Bounded::Answered(facts) = self.stat_waiting(path, true) else {
@@ -1293,7 +1389,7 @@ impl StorageWatch {
         let found = Arc::new(compute(path).map_err(Some)?);
         self.0.jobs_run.fetch_add(1, Ordering::Relaxed);
         // Held only when the file is still what it was when it was read.
-        if self.stat_waiting(path, true) == Bounded::Answered(facts) {
+        if keep(&found) && self.stat_waiting(path, true) == Bounded::Answered(facts) {
             self.remember(key, also, evidence, Arc::clone(&found) as Remembered);
         }
         Ok(found)

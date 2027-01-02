@@ -706,8 +706,10 @@ fn read_hashes(
 
     // A game in an archive mount: what the archive itself says of it.
     let member = super::mounted_reads::member_at(path, cancel);
-    let turn = match &member {
-        Some(member) if to_play => member.turn_to_play(),
+    let mut turn = match &member {
+        Some(_) if to_play => super::mounted_reads::turn_for_a_short_read(path)
+            .ok()
+            .flatten(),
         Some(member) => Some(member.wait_for_turn(cancel).ok_or(HashRefusal::Cancelled)?),
         None => None,
     };
@@ -752,6 +754,10 @@ fn read_hashes(
     loop {
         // Checked every chunk, so cancelling a multi-gigabyte hash takes effect
         // within one chunk rather than at the end.
+        // Play keeps its turn: it waited for it, for a short while only.
+        if !to_play && let Some(turn) = &mut turn {
+            turn.let_a_page_read(cancel);
+        }
         if cancelled(cancel) {
             return Err(HashRefusal::Cancelled);
         }

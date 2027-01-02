@@ -45,6 +45,8 @@ pub const TRACK_SHA1: &str = "track-sha1";
 pub struct ChdTrackAudit {
     pub verdict: AuditVerdict,
     pub hashes: Option<AuditedFileHashes>,
+    /// Reading it failed in a way that can pass: nothing is known of it.
+    pub not_read: bool,
 }
 
 /// The check was stopped; nothing about the file is concluded.
@@ -301,16 +303,34 @@ enum Listing {
     Files,
 }
 
+/// A disc's file that calls back after every read of it.
+struct Between<'a>(std::fs::File, &'a mut dyn FnMut());
+
+impl std::io::Read for Between<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.0.read(buffer);
+        (self.1)();
+        read
+    }
+}
+
+impl std::io::Seek for Between<'_> {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.0.seek(to)
+    }
+}
+
 /// Every track of the disc in `file`, and the disc as one image. An `.rvz`
 /// holds a GameCube disc, which is one track and the whole disc at once.
 fn disc_of(
     path: &Path,
-    mut file: std::fs::File,
+    file: std::fs::File,
     cancel: &AtomicBool,
+    between: &mut dyn FnMut(),
 ) -> Result<(Vec<ObservedTrack>, Option<String>), ChdRedumpError> {
     use super::rvz_disc::{RvzRefusal, is_rvz, read_gamecube_disc};
     if is_rvz(path) {
-        return match read_gamecube_disc(&mut file, cancel) {
+        return match read_gamecube_disc(&mut Between(file, between), cancel) {
             Ok(disc) => {
                 let whole = disc.file_sha1s.first().cloned();
                 Ok((vec![disc], whole))
@@ -330,7 +350,7 @@ fn disc_of(
             }
         };
     }
-    let report = verify_open_chd_with(file, &[], cancel, &mut |_| {})?;
+    let report = verify_open_chd_with(file, &[], cancel, &mut |_| between())?;
     let tracks = report.tracks.into_iter();
     Ok((
         tracks.filter_map(|track| track.observed).collect(),
@@ -351,6 +371,15 @@ fn audit_chd(
         Ok(ChdTrackAudit {
             verdict,
             hashes: None,
+            not_read: false,
+        })
+    };
+    // Not a word about the disc: it is read again later.
+    let not_read = || {
+        Ok(ChdTrackAudit {
+            verdict: AuditVerdict::NoUsableEvidence,
+            hashes: None,
+            not_read: true,
         })
     };
     // Every read, a remembered one too, goes through this run's read policy
@@ -406,7 +435,7 @@ fn audit_chd(
             let container = match hash_file(path, trusted, Some(cancel)) {
                 Ok(hashes) => hashes,
                 Err(HashRefusal::Cancelled) => return Err(Cancelled),
-                Err(_) => return unread(AuditVerdict::NoUsableEvidence),
+                Err(_) => return not_read(),
             };
             // Decode from a handle that is the very object hashed above, so a
             // path that briefly led elsewhere cannot lend another file's
@@ -415,7 +444,19 @@ fn audit_chd(
                 return unread(AuditVerdict::NoUsableEvidence);
             };
             let advised = file.try_clone().ok();
-            let decoded = disc_of(path, file, cancel);
+            // A second read: in an archive mount it can go wrong although the
+            // first was right. The CHD's own checksum of each block shows it.
+            let member = crate::identity_source::mounted_reads::member_at(path, Some(cancel));
+            let mut turn = match &member {
+                Some(member) => Some(member.wait_for_turn(Some(cancel)).ok_or(Cancelled)?),
+                None => None,
+            };
+            let decoded = disc_of(path, file, cancel, &mut || {
+                if let Some(turn) = &mut turn {
+                    turn.let_a_page_read(Some(cancel));
+                }
+            });
+            drop(turn);
             if let Some(advised) = &advised {
                 crate::identity_source::hashing::drop_cached_pages(
                     advised,
@@ -425,6 +466,16 @@ fn audit_chd(
             let (observed, whole_disc) = match decoded {
                 Ok(disc) => disc,
                 Err(ChdRedumpError::Cancelled) => return Err(Cancelled),
+                // Its archive gave these bytes wrongly, or may have: the
+                // first read was right, so this is no word about the disc.
+                Err(ChdRedumpError::Block(_) | ChdRedumpError::Io(_)) if member.is_some() => {
+                    return not_read();
+                }
+                Err(ChdRedumpError::LogicalReader(_))
+                    if member.is_some() && super::rvz_disc::is_rvz(path) =>
+                {
+                    return not_read();
+                }
                 // The storage failed: nothing is known about the disc, and
                 // the next check reads it again.
                 Err(ChdRedumpError::Io(_)) => return unread(AuditVerdict::NoUsableEvidence),
@@ -473,7 +524,11 @@ fn audit_chd(
         Listing::Tracks => judge(&observed, games, index),
         Listing::Files => judge_files(&observed, whole_disc.as_deref(), games, index),
     };
-    Ok(ChdTrackAudit { verdict, hashes })
+    Ok(ChdTrackAudit {
+        verdict,
+        hashes,
+        not_read: false,
+    })
 }
 
 /// Whether a catalogue lists discs as the files a person holds (a `.cue`,
@@ -790,6 +845,36 @@ mod cause_tests {
             file_sha1s: Vec::new(),
             unsupported_reason: reason.map(str::to_string),
         }
+    }
+
+    /// A disc that does not decode says nothing when a mounted archive gave
+    /// its bytes: it is read again later. Beside it, outside the mount, the
+    /// same file is known as unreadable.
+    #[test]
+    fn a_mounted_rvz_that_does_not_decode_is_not_called_unreadable() {
+        use crate::dat::rvz_disc::tests as made_up;
+        use crate::identity_source::mounted_reads::{pretend, stored_zip};
+        let dir = tempfile::tempdir().unwrap();
+        let (view, zip) = (dir.path().join("view"), dir.path().join("discs.zip"));
+        std::fs::create_dir(&view).unwrap();
+        let whole = made_up::rvz(&made_up::disc(11), &Default::default());
+        let cut = &whole[..whole.len() / 2];
+        stored_zip(&zip, &[("Whole.rvz", &whole), ("Cut.rvz", cut)]);
+        pretend(&view, &zip);
+        let index = DatIndex::default();
+        let audit = |path: &Path, bytes: &[u8]| {
+            std::fs::write(path, bytes).unwrap();
+            let trusted = TrustedRoots::none();
+            audit_chd_tracks(path, &trusted, &[], &index, &AtomicBool::new(false), false)
+                .unwrap_or_else(|_| panic!("nobody stopped it"))
+        };
+        assert!(!audit(&view.join("Whole.rvz"), &whole).not_read);
+        let mounted = view.join("Cut.rvz");
+        assert!(audit(&mounted, cut).not_read);
+        assert_eq!(known_unreadable(&mounted), None);
+        let plain = dir.path().join("Cut.rvz");
+        assert!(!audit(&plain, cut).not_read);
+        assert!(known_unreadable(&plain).is_some());
     }
 
     #[test]

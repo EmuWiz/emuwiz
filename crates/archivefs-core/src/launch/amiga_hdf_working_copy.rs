@@ -503,15 +503,21 @@ fn working_copy_keeping(
     before_first_copy: &mut dyn FnMut(&FolderIdentity) -> Result<(), String>,
     kind: CopyOf,
 ) -> Result<PathBuf, String> {
-    let (mut file, size) = open_original(original)?;
-    let mut bytes = Vec::with_capacity(size as usize);
-    (&mut file)
-        .take(size + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("cannot read the game image: {e}"))?;
-    if bytes.len() as u64 != size {
-        return Err("the game image changed while it was being read".into());
-    }
+    // The copy and its saves are found again by these bytes.
+    let (bytes, size) = crate::identity_source::mounted_reads::read_as_archived(original, |crc| {
+        let (file, size) = open_original(original)?;
+        let mut bytes = Vec::with_capacity(size as usize);
+        file.take(size + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("cannot read the game image: {e}"))?;
+        if bytes.len() as u64 != size {
+            return Err("the game image changed while it was being read".into());
+        }
+        if let Some(crc) = crc {
+            crc.update(&bytes);
+        }
+        Ok((bytes, size))
+    })?;
     let digest = Sha256::digest(&bytes);
     let prefix: String = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
 

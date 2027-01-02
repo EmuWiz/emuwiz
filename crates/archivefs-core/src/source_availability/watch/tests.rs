@@ -824,3 +824,37 @@ fn many_paths_on_a_healthy_second_disk_are_never_said_to_be_silent() {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+/// Another game of the same mounted ZIP is being read: a page is told to ask
+/// again, and Play gets its permit all the same after a short wait.
+#[test]
+fn play_gets_its_permit_while_another_game_of_the_archive_is_read() {
+    use crate::identity_source::mounted_reads::{for_tests::another_game_is_read, look_up};
+    let dir = tempfile::tempdir().unwrap();
+    let point = dir.path().join("view");
+    std::fs::create_dir(&point).unwrap();
+    let game = point.join("B.bin");
+    std::fs::write(&game, b"b").unwrap();
+    let watch = StorageWatch::new(
+        SourceProber::new("/nonexistent/emuwiz-reader".into(), Vec::new()).with_own_ledger(),
+        Arc::new(|_: &Path| Place {
+            storage: Storage::Remote,
+            mount_id: None,
+            absent: false,
+            through_link: false,
+        }),
+    );
+    let _reading = another_game_is_read(
+        &point,
+        &dir.path().join("games.zip"),
+        &[("A.bin", &[7; 9000]), ("B.bin", b"b")],
+        "A.bin",
+    );
+    look_up(&game);
+    let place = watch.place(&game);
+    assert!(matches!(watch.turn(&game, &place), Err(Refused::Checking)));
+    let asked = Instant::now();
+    let turn = watch.turn_to_play(&game, &place);
+    assert!(turn.is_none(), "it reads without its turn");
+    assert!(asked.elapsed() < Duration::from_secs(20));
+}

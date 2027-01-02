@@ -640,20 +640,28 @@ fn fresh_identity_status(
             {
                 return Err(preflight_error(
                     DuckStationLaunchPreflightErrorKind::IdentityMismatch,
-                    format!(
-                        "resolved identity {}/{} does not match expected {}/{}",
-                        resolved.platform_id,
-                        resolved.game_key,
-                        request.expected_platform_id,
-                        request.expected_game_key
-                    ),
+                    if report.read_out_of_turn() {
+                        crate::identity_source::mounted_reads::NOT_NOW.into()
+                    } else {
+                        format!(
+                            "resolved identity {}/{} does not match expected {}/{}",
+                            resolved.platform_id,
+                            resolved.game_key,
+                            request.expected_platform_id,
+                            request.expected_game_key
+                        )
+                    },
                 ));
             }
         }
         CanonicalIdentityStatus::Unknown | CanonicalIdentityStatus::Conflicting => {
             return Err(preflight_error(
                 DuckStationLaunchPreflightErrorKind::IdentityUnresolved,
-                format!("fresh identity re-inspection produced {identity_status:?}"),
+                if report.read_out_of_turn() {
+                    crate::identity_source::mounted_reads::NOT_NOW.into()
+                } else {
+                    format!("fresh identity re-inspection produced {identity_status:?}")
+                },
             ));
         }
     }

@@ -9,6 +9,7 @@ pub(super) mod native_romm;
 
 mod disc_save_choice;
 mod interrupted_installs;
+
 #[cfg(test)]
 mod interrupted_installs_tests;
 mod save_choice;
@@ -289,6 +290,26 @@ enum LaunchKind {
     Pcsx2,
     Standalone,
     AmigaWhdLoad,
+}
+
+/// Play waits a moment because another game of the same mounted archive is
+/// being read: said after a second, with a way not to wait.
+fn show_wait_for_archive(context: &egui::Context) {
+    use archivefs_core::source_availability::{wait_no_longer, waiting_for_a_turn};
+    context.request_repaint_after(std::time::Duration::from_millis(250));
+    if waiting_for_a_turn().is_none_or(|waited| waited.as_secs() < 1) {
+        return;
+    }
+    egui::Window::new("Waiting for the archive")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -70.0))
+        .show(context, |ui| {
+            ui.label("Another game in the same archive is being read. EmuWiz reads them one after the other, so that each is read reliably, and waits 15 seconds at most.");
+            if ui.button("Don't wait").clicked() {
+                wait_no_longer();
+            }
+        });
 }
 
 /// The card's and Play's shared answer when the chosen RetroArch cannot run.
@@ -1109,6 +1130,9 @@ impl NativeWorkflows {
             .sync_blue(emulator_running);
 
         self.app.launch_standalone.show_disc_progress(context);
+        if self.a_game_is_starting() {
+            show_wait_for_archive(context);
+        }
         // A launch pressed on a card since the last frame is noted before its
         // answer is taken: a refusal is often there already, and one never
         // seen running would be lost, as if Play had done nothing.
@@ -2826,6 +2850,14 @@ impl NativeWorkflows {
                     entry.pending = None;
                 }
                 Some(Err(TryRecvError::Empty)) => {
+                    // Another game of the archive is being read: that wait
+                    // has its own end, and a box that says so. Only the
+                    // reading after it is counted here.
+                    if archivefs_core::source_availability::waiting_for_a_turn().is_some()
+                        && let Some((began, _)) = entry.pending.as_mut()
+                    {
+                        *began = std::time::Instant::now();
+                    }
                     if entry
                         .pending
                         .as_ref()
@@ -2868,6 +2900,21 @@ impl NativeWorkflows {
         }
     }
 
+    /// The storage does not answer, so nobody can tell: Play is told so.
+    fn cheats_not_checked(&mut self, content: &Path, writes: u64, for_play: bool) {
+        if for_play {
+            self.installed = Some(InstalledEntry {
+                content: content.to_path_buf(),
+                route: None,
+                at: std::time::Instant::now(),
+                writes,
+                state: Some(storage_did_not_answer()),
+                took: std::time::Duration::ZERO,
+                pending: None,
+            });
+        }
+    }
+
     fn spawn_installed(
         &mut self,
         context: &egui::Context,
@@ -2883,27 +2930,30 @@ impl NativeWorkflows {
         // Counted against the storage's reader budget. None is free while the
         // storage does not answer: the page asks again at a later look, and
         // Play (which waits for this) is told so.
-        let Some(permit) = crate::storage_gate::permit(content) else {
-            if input.is_none() {
-                self.installed = Some(InstalledEntry {
-                    content: content.to_path_buf(),
-                    route: None,
-                    at: std::time::Instant::now(),
-                    writes,
-                    state: Some(storage_did_not_answer()),
-                    took: std::time::Duration::ZERO,
-                    pending: None,
-                });
+        let permit = match crate::storage_gate::permit_for(content, 0) {
+            Ok(permit) => Some(permit),
+            // Play waits for the answer: the worker waits for its turn in the
+            // archive, and for storage that is only being asked.
+            Err(archivefs_core::source_availability::Refused::Checking) if input.is_none() => None,
+            Err(_) => {
+                self.cheats_not_checked(content, writes, input.is_none());
+                return;
             }
-            return;
         };
+        let watch = crate::storage_gate::watch();
         let (sender, receiver) = mpsc::channel();
         let game = content.to_path_buf();
         let repaint = context.clone();
         let route = route_of(input);
         let input = input.cloned();
         std::thread::spawn(move || {
-            let _permit = permit;
+            let Some(_permit) =
+                permit.or_else(|| crate::storage_gate::permit_to_play(watch, &game).ok())
+            else {
+                let _ = sender.send(storage_did_not_answer());
+                repaint.request_repaint();
+                return;
+            };
             if tie {
                 // The person said these cheats are for this game: tie them to
                 // the contents as they are now. A refusal shows in the state.
@@ -7073,6 +7123,19 @@ impl NativeWorkflows {
     /// The Activity job of the launch in progress, until the game ends.
     pub(super) fn launch_job(&self) -> Option<u64> {
         self.launch_job
+    }
+
+    fn a_game_is_starting(&self) -> bool {
+        use crate::launch_readiness_page::launch_choice::{ClaimedStart as _, StartPhase};
+        [
+            self.app.launch_retroarch.start_phase(),
+            self.app.launch_dolphin.start_phase(),
+            self.app.launch_pcsx2.start_phase(),
+            self.app.launch_standalone.start_phase(),
+            self.app.launch_amiga_whdload.start_phase(),
+        ]
+        .contains(&StartPhase::Starting)
+            || self.play_asked.is_some()
     }
 
     pub(super) fn launch_active(&self) -> bool {

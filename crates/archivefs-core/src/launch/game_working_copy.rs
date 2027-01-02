@@ -967,7 +967,15 @@ fn disk_list(
     Ok(path)
 }
 
+/// The game's kept folder and its saves are found again by this.
 pub(crate) fn digest_of(path: &Path) -> Result<String, String> {
+    crate::identity_source::mounted_reads::read_as_archived(path, |crc| digest_once(path, crc))
+}
+
+fn digest_once(
+    path: &Path,
+    mut crc: Option<&mut crate::identity_source::hashing::Crc32>,
+) -> Result<String, String> {
     let mut file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -978,7 +986,12 @@ pub(crate) fn digest_of(path: &Path) -> Result<String, String> {
     loop {
         match file.read(&mut buffer) {
             Ok(0) => return Ok(hex(&hash.finalize())),
-            Ok(read) => hash.update(&buffer[..read]),
+            Ok(read) => {
+                hash.update(&buffer[..read]);
+                if let Some(crc) = crc.as_deref_mut() {
+                    crc.update(&buffer[..read]);
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(e) => return Err(format!("cannot read the game: {e}")),
         }
@@ -1270,8 +1283,7 @@ fn redirect_set_as(
     let mut staged: Vec<(String, PathBuf, String, bool)> = Vec::new();
     for name in names {
         let path = folder.join(&name);
-        let bytes = std::fs::read(&path).map_err(|e| format!("cannot read {name}: {e}"))?;
-        let digest = hex(&Sha256::digest(&bytes));
+        let digest = digest_of(&path).map_err(|e| format!("{name}: {e}"))?;
         staged.push((name, path, digest, false));
     }
     if !staged_set {
@@ -2375,6 +2387,37 @@ mod tests {
                 (started, file)
             }
         }
+    }
+
+    /// A mounted disk read wrongly names no folder: its saves are not lost
+    /// from sight behind a new copy of wrong bytes.
+    #[test]
+    fn a_mounted_disk_read_wrongly_gets_no_copy() {
+        use crate::identity_source::mounted_reads::{pretend, stored_zip};
+        let dir = tempfile::tempdir().unwrap();
+        let (point, zip) = (dir.path().join("view"), dir.path().join("games.zip"));
+        fs::create_dir(&point).unwrap();
+        stored_zip(&zip, &[("Game.xdf", b"pristine")]);
+        pretend(&point, &zip);
+        let (root, game) = (dir.path().join("game-working"), point.join("Game.xdf"));
+        let play = || {
+            let mut arguments = vec![game.clone().into_os_string()];
+            redirect_set_as(&root, "Sharp X68000", &game, &mut arguments, &|_| {
+                Ok(Vec::new())
+            })
+        };
+        fs::write(&game, b"pristine").unwrap();
+        let kept = listed(&play().unwrap()).remove(0);
+        fs::write(&kept, b"progress").unwrap();
+        let folders = || fs::read_dir(&root).unwrap().count();
+        let before = folders();
+        fs::write(&game, b"wrong!!!").unwrap();
+        let refused = play().unwrap_err();
+        assert!(refused.contains("nothing was copied"), "{refused}");
+        assert_eq!(folders(), before);
+        fs::write(&game, b"pristine").unwrap();
+        assert_eq!(listed(&play().unwrap()).remove(0), kept);
+        assert_eq!(fs::read(&kept).unwrap(), b"progress");
     }
 
     #[test]

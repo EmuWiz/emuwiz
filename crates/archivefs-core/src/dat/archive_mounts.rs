@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 /// The `source` names archive-mounting programs give their FUSE mounts.
 const ARCHIVE_MOUNT_SOURCES: &[&str] = &["ratarmount", "fusemount", "archivemount", "fuse-zip"];
@@ -407,6 +407,53 @@ impl ArchiveMounts {
         found.sort();
         found.dedup();
         found
+    }
+
+    /// The mount point `path` is seen through, when it is an archive mount.
+    pub(crate) fn point_of(&self, path: &Path) -> Option<&Path> {
+        self.index_of(path)
+            .map(|index| self.mounts[index].point.as_path())
+    }
+
+    fn index_of(&self, path: &Path) -> Option<usize> {
+        self.mounts
+            .iter()
+            .enumerate()
+            .filter(|(_, mount)| path.starts_with(&mount.point))
+            .max_by_key(|(_, mount)| mount.point.as_os_str().len())
+            .map(|(index, _)| index)
+    }
+
+    /// Every program that serves `path` now: of its mount and of the mounts
+    /// that one shows. Of two for one mount point, both: which of them answers
+    /// cannot be told. `None` when one of the mounts has none that is seen.
+    pub(crate) fn servers(&self, path: &Path) -> Option<Vec<Server>> {
+        let top = self.index_of(path)?;
+        let processes = running_processes(&|_| true);
+        let mut servers = Vec::new();
+        for index in std::iter::once(&top).chain(&self.mounts[top].through) {
+            let point = self.mounts[*index].point.as_path();
+            let before = servers.len();
+            for process in processes
+                .iter()
+                .filter(|one| mounts_at(&one.command, point))
+            {
+                let start = u64::try_from(process.start?).ok()?;
+                let folder = PathBuf::from(format!("/proc/{}", process.pid));
+                servers.push(Server {
+                    pid: process.pid,
+                    command: process.command.clone(),
+                    running: is_this_users_process(&folder)
+                        .then(|| std::fs::read_link(folder.join("exe")).ok())
+                        .flatten(),
+                    since: SystemTime::UNIX_EPOCH + Duration::from_secs(start),
+                });
+            }
+            if servers.len() == before {
+                return None;
+            }
+        }
+        Some(servers)
     }
 
     /// The one archive that really holds the file seen at `path`, with its
@@ -976,6 +1023,17 @@ impl ArchiveMounts {
     }
 }
 
+/// A program that serves an archive mount, as it runs now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Server {
+    pub(crate) pid: u32,
+    pub(crate) command: Vec<String>,
+    /// The program file it runs; `None` for a process of another user or one
+    /// that sees other files (a container).
+    pub(crate) running: Option<PathBuf>,
+    pub(crate) since: SystemTime,
+}
+
 /// Whether `args` started the program that made the mount at `point`.
 fn mounts_at(args: &[String], point: &Path) -> bool {
     args.last().is_some_and(|last| Path::new(last) == point) && program_at(args).is_some()
@@ -989,14 +1047,25 @@ fn start_of(stat: &str, booted: i64, ticks: i64) -> Option<i64> {
     Some(booted + since_boot / ticks.max(1))
 }
 
+/// A process this user can read.
+struct Process {
+    pid: u32,
+    command: Vec<String>,
+    /// When it started, in Unix seconds.
+    start: Option<i64>,
+}
+
 /// Command lines of the processes this user can read, as argument lists, each
 /// with its start.
 fn running_command_lines() -> Vec<(Vec<String>, Option<i64>)> {
-    command_lines_of(&|_| true)
+    running_processes(&|_| true)
+        .into_iter()
+        .map(|process| (process.command, process.start))
+        .collect()
 }
 
-/// The same, of the processes whose folder in `/proc` passes `wanted`.
-fn command_lines_of(wanted: &dyn Fn(&Path) -> bool) -> Vec<(Vec<String>, Option<i64>)> {
+/// The processes this user can read whose folder in `/proc` passes `wanted`.
+fn running_processes(wanted: &dyn Fn(&Path) -> bool) -> Vec<Process> {
     let booted = std::fs::read_to_string("/proc/stat").ok().and_then(|text| {
         text.lines()
             .find_map(|line| line.strip_prefix("btime "))
@@ -1009,28 +1078,26 @@ fn command_lines_of(wanted: &dyn Fn(&Path) -> bool) -> Vec<(Vec<String>, Option<
     };
     entries
         .filter_map(Result::ok)
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .bytes()
-                .all(|b| b.is_ascii_digit())
-        })
-        .filter(|entry| wanted(&entry.path()))
         .filter_map(|entry| {
-            let bytes = std::fs::read(entry.path().join("cmdline")).ok()?;
-            let args: Vec<String> = bytes
+            let pid: u32 = entry.file_name().to_str()?.parse().ok()?;
+            let folder = entry.path();
+            if !wanted(&folder) {
+                return None;
+            }
+            let bytes = std::fs::read(folder.join("cmdline")).ok()?;
+            let command: Vec<String> = bytes
                 .split(|b| *b == 0)
                 .filter(|part| !part.is_empty())
                 .map(|part| String::from_utf8_lossy(part).into_owned())
                 .collect();
             let start = || {
-                let stat = std::fs::read_to_string(entry.path().join("stat")).ok()?;
+                let stat = std::fs::read_to_string(folder.join("stat")).ok()?;
                 start_of(&stat, booted?, ticks)
             };
-            (!args.is_empty()).then(|| {
-                let start = start();
-                (args, start)
+            (!command.is_empty()).then(|| Process {
+                pid,
+                command,
+                start: start(),
             })
         })
         .collect()
@@ -1130,19 +1197,24 @@ fn is_own_process(process: &Path, user: u32, mounts: &Path) -> bool {
         && std::fs::read_link(process.join("ns/mnt")).is_ok_and(|now| now == mounts)
 }
 
+/// [`is_own_process`] for the user and the files of EmuWiz itself.
+fn is_this_users_process(process: &Path) -> bool {
+    let Ok(mounts) = std::fs::read_link("/proc/self/ns/mnt") else {
+        return false;
+    };
+    // SAFETY: always succeeds and takes nothing.
+    let user = unsafe { libc::geteuid() };
+    is_own_process(process, user, &mounts)
+}
+
 /// The Ratarmount programs behind the archive mounts this user runs now. Only
 /// this user's own processes that see the same files count: such a program runs
 /// with this user's rights already, so starting it again gives nobody anything.
 /// A path named by another user or from inside a container is never started.
 pub(crate) fn running_ratarmounts() -> Vec<PathBuf> {
-    let Ok(mounts) = std::fs::read_link("/proc/self/ns/mnt") else {
-        return Vec::new();
-    };
-    // SAFETY: always succeeds and takes nothing.
-    let user = unsafe { libc::geteuid() };
-    let own: Vec<Vec<String>> = command_lines_of(&|process| is_own_process(process, user, &mounts))
+    let own: Vec<Vec<String>> = running_processes(&is_this_users_process)
         .into_iter()
-        .map(|(args, _)| args)
+        .map(|process| process.command)
         .collect();
     programs_of(&own, &|program| {
         let program = program.canonicalize().ok()?;
@@ -1289,6 +1361,48 @@ mod tests {
     const DISK: &str = "36 35 98:0 / / rw - ext4 /dev/sda1 rw\n";
     fn fuse(point: &str) -> String {
         format!("77 36 0:50 / {point} rw - fuse FuseMount rw\n")
+    }
+
+    /// The program behind a mount is found with what it runs and since when.
+    #[test]
+    fn the_program_that_serves_a_mount_is_found() {
+        use std::os::unix::process::CommandExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let point = dir.path().canonicalize().unwrap().join("view");
+        let info = format!("77 36 0:50 / {} rw - fuse FuseMount rw\n", point.display());
+        let mounts = ArchiveMounts::parse_with(&info, &[]);
+        assert_eq!(mounts.servers(&point.join("game.bin")), None, "none runs");
+        let asked = SystemTime::now();
+        let mut child = std::process::Command::new("/bin/sh")
+            .arg0("/nowhere/ratarmount")
+            .args(["-c", "read line"])
+            .arg(&point)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(20);
+        let servers = loop {
+            match mounts.servers(&point.join("game.bin")) {
+                Some(servers) => break servers,
+                None => assert!(std::time::Instant::now() < until, "not seen"),
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        drop(child.stdin.take());
+        child.wait().unwrap();
+        let [server] = servers.as_slice() else {
+            panic!("{servers:?}");
+        };
+        assert_eq!(server.pid, child.id());
+        assert_eq!(server.command[0], "/nowhere/ratarmount");
+        let shell = Path::new("/bin/sh").canonicalize().unwrap();
+        assert_eq!(server.running.as_deref(), Some(shell.as_path()));
+        let off = match server.since.duration_since(asked) {
+            Ok(later) => later,
+            Err(earlier) => earlier.duration(),
+        };
+        assert!(off < Duration::from_secs(20), "{off:?}");
+        assert_eq!(mounts.servers(dir.path()), None, "not in the mount");
     }
 
     #[test]

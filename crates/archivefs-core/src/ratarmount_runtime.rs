@@ -309,8 +309,6 @@ fn judge(program: &str) -> Option<Judged> {
 /// was started before an update still runs the old code. `Some(false)`: tried,
 /// and it reads wrong. `None`: not known. May start a program: never on the
 /// window's thread.
-// Asked by the turns of mounted games, which follow in their own change.
-#[allow(dead_code)]
 pub(crate) fn running_one_reads_right(
     command: &[String],
     running: &Path,

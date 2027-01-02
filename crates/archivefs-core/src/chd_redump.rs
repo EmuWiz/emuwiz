@@ -140,6 +140,8 @@ pub enum ChdRedumpError {
     MetadataUnavailable,
     SpecialistBackendRequired,
     LogicalReader(String),
+    /// A block could not be decoded, or is not what its own checksum says.
+    Block(String),
     Io(String),
     Cancelled,
 }
@@ -152,6 +154,7 @@ impl fmt::Display for ChdRedumpError {
             Self::SpecialistBackendRequired => {
                 f.write_str("CHD layout requires the specialist optical backend")
             }
+            Self::Block(error) => write!(f, "a CHD block could not be read: {error}"),
             Self::LogicalReader(error) => write!(f, "logical CHD reader unavailable: {error}"),
             Self::Io(error) => write!(f, "CHD verification I/O error: {error}"),
             Self::Cancelled => f.write_str("CHD verification was stopped"),
@@ -571,7 +574,7 @@ pub fn verify_open_chd_with(
                     let decoded = chd
                         .hunk(index as u32)
                         .and_then(|mut it| it.read_hunk_in(&mut compressed, &mut output))
-                        .map_err(|error| ChdRedumpError::LogicalReader(format!("{error:?}")))?;
+                        .map_err(|error| ChdRedumpError::Block(format!("{error:?}")))?;
                     if decoded != output.len() {
                         return Err(ChdRedumpError::LogicalReader(
                             "a CHD hunk decoded short".into(),

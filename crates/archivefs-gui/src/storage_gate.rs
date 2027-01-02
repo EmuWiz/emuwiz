@@ -172,6 +172,21 @@ pub(crate) fn permit_waiting(path: &Path, bytes: u64) -> Result<Permit, Refused>
     }
 }
 
+/// The same for Play, which also waits a short while for its turn in an
+/// archive of which one file is read at a time, and then reads without it.
+/// With the `watch` of the thread that asks.
+pub(crate) fn permit_to_play(watch: &StorageWatch, path: &Path) -> Result<Permit, Refused> {
+    let until = Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        match watch.permit_to_play(path, 0) {
+            Err(Refused::Checking) if Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            answer => return answer,
+        }
+    }
+}
+
 /// The same, for a read of about `bytes`, and saying why not.
 pub(crate) fn permit_for(path: &Path, bytes: u64) -> Result<Permit, Refused> {
     watch().permit(path, bytes)

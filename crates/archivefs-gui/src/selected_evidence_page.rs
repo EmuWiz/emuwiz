@@ -753,6 +753,8 @@ pub(crate) fn gather_selected_evidence_fast(
     if let Some(reason) = plain_refusal(path) {
         return Err(reason.into());
     }
+    // Without it the file is read all the same, and the report says so.
+    let _turn = archivefs_core::source_availability::turn_to_read(path);
     let cdi_before = if platform_hint.is_some_and(|value| value.eq_ignore_ascii_case("Dreamcast")) {
         cdi_snapshot_stamp(path)?
     } else {
@@ -1056,6 +1058,8 @@ pub(crate) fn gather_selected_evidence_with_platform(
     if let Some(reason) = plain_refusal(path) {
         return Err(reason.into());
     }
+    // Without it the file is read all the same, and the report says so.
+    let _turn = archivefs_core::source_availability::turn_to_read(path);
     let cdi_before = if platform_hint.is_some_and(|value| value.eq_ignore_ascii_case("Dreamcast")) {
         cdi_snapshot_stamp(path)?
     } else {
