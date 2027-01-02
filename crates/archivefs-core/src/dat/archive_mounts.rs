@@ -329,6 +329,14 @@ impl ArchiveMounts {
             })
     }
 
+    /// A mount that shows another mount is local ([`Self::kind`]) but not read
+    /// in the background: whole games would be read through two mounts. That
+    /// comes with the checksums stored in the archives themselves, which need
+    /// no such read.
+    fn read_in_background(&self, mount: &ArchiveMount) -> bool {
+        mount.local_backing && mount.through.is_empty() && self.answers_all_the_way(mount)
+    }
+
     /// Whether the mount, and every mount it reads through, answered its
     /// quick look: one that answers over one that hangs would hang a reader.
     fn answers_all_the_way(&self, mount: &ArchiveMount) -> bool {
@@ -405,7 +413,7 @@ impl ArchiveMounts {
     /// quick look. Call [`Self::probe`] first.
     pub fn readable(&self, path: &Path) -> bool {
         self.mounts.iter().any(|mount| {
-            path.starts_with(&mount.point) && mount.local_backing && self.answers_all_the_way(mount)
+            path.starts_with(&mount.point) && self.read_in_background(mount)
         })
     }
 
@@ -413,7 +421,7 @@ impl ArchiveMounts {
     pub fn readable_points(&self) -> impl Iterator<Item = &Path> {
         self.mounts
             .iter()
-            .filter(|mount| mount.local_backing && self.answers_all_the_way(mount))
+            .filter(|mount| self.read_in_background(mount))
             .map(|mount| mount.point.as_path())
     }
 
@@ -746,12 +754,19 @@ mod tests {
                     games
                 };
             }
-            (mounts.readable(seen), mounts.readable_points().count())
+            let outer = mounts.mounts.iter().find(|m| seen.starts_with(&m.point));
+            (
+                mounts.answers_all_the_way(outer.unwrap()),
+                mounts.readable(seen),
+                mounts.readable_points().count(),
+            )
         };
-        assert_eq!(answers(Some(true), Some(true)), (true, 2));
-        assert_eq!(answers(Some(false), Some(true)), (false, 0));
-        assert_eq!(answers(None, Some(true)), (false, 0));
-        assert_eq!(answers(Some(true), Some(false)), (false, 1));
+        // Local and answering all the way, yet no background work reads whole
+        // games through two mounts; the inner one is read as before.
+        assert_eq!(answers(Some(true), Some(true)), (true, false, 1));
+        assert_eq!(answers(Some(false), Some(true)), (false, false, 0));
+        assert_eq!(answers(None, Some(true)), (false, false, 0));
+        assert_eq!(answers(Some(true), Some(false)), (false, false, 1));
     }
 
     /// Archives on network or other FUSE storage are never looked at.
