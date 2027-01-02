@@ -389,8 +389,9 @@ pub fn open_bounded_read(path: &Path, trusted: &TrustedRoots) -> Result<SafeFile
 
 /// A game below a linked library folder: its own folder must be trusted, and
 /// the file is found and opened by [`crate::scan_links::game_file_target`]
-/// (refused places and unchecked remote mounts stay closed), which opens the
-/// real path by the strict rules above.
+/// (refused places stay closed), which opens the real path by the strict rules
+/// above. The mount a trusted root lies on counts as checked there, so this can
+/// wait on storage that stopped answering: worker threads only.
 fn open_below_linked_folder(
     path: &Path,
     trusted: &TrustedRoots,
