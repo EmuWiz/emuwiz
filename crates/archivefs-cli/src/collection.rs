@@ -359,8 +359,9 @@ reads no game content and changes nothing. Output: one JSON object per line.
   --rename <system>   also run the Rename page's own preview (catalogue names)
                       for every game of that system, and count what it would
                       do and why not (repeatable). Games in mounted
-                      collections are counted as read-only; games on a network
-                      or unknown storage are left out and counted.
+                      collections of archives on this computer are counted
+                      as read-only. Games on storage that is, or may be, on a
+                      network are not asked: they are counted as left out.
   --carry-over        first do what the app's start does: move saved results
                       to renamed lists of the same content (reads no game).
                       WRITES the database given: use it on a copy only.";
@@ -694,34 +695,20 @@ fn settle(args: Vec<String>) -> Outcome {
     Ok(())
 }
 
-/// Where a game's file lies when its own entry is a link. Only the links are
-/// read, never what they lead to, so a drive that does not answer holds
-/// nothing up; a linked folder above the file is not followed.
-fn where_it_lies(path: &Path) -> PathBuf {
-    let mut at = path.to_path_buf();
-    for _ in 0..8 {
-        let Ok(to) = std::fs::read_link(&at) else {
-            break;
-        };
-        at = match at.parent() {
-            Some(folder) => folder.join(to),
-            None => to,
-        };
-    }
-    at
-}
-
 /// Why a game's storage is left out of the table, or `None` when it is asked
-/// like any other. A game inside a mounted collection is asked too: it is then
-/// counted as read-only, not skipped. What is on a network or unknown storage
-/// is never read for a count.
+/// like any other. A game in a mounted collection of this computer's own
+/// archives is asked too: it is then counted as read-only, not skipped. What
+/// is, or may be, on a network is never asked for a count. Left out says
+/// nothing about whether the game is there.
 fn storage_left_out(kind: StorageKind) -> Option<&'static str> {
     match kind {
-        StorageKind::LocalDisk | StorageKind::ArchiveCollection { .. } | StorageKind::NotKnown => {
-            None
+        StorageKind::LocalDisk | StorageKind::ArchiveCollection { local: true } => None,
+        StorageKind::ArchiveCollection { local: false } => {
+            Some("a mounted collection whose archives are not known to be on this computer")
         }
         StorageKind::Network => Some("on a network"),
         StorageKind::OtherFuse => Some("storage that does not say what is behind it"),
+        StorageKind::NotKnown => Some("storage that cannot be told without opening it"),
     }
 }
 
@@ -748,7 +735,7 @@ fn rename_eligibility(
             .filter(|game| game.last_verified_missing_at.is_none())
             .filter(|game| game.platform.as_deref() == Some(system.as_str()))
             .filter(|game| {
-                let why = storage_left_out(mounts.kind(&where_it_lies(&game.absolute_path)));
+                let why = storage_left_out(mounts.kind_reached(&game.absolute_path));
                 if let Some(why) = why {
                     *left_out.entry(why).or_default() += 1;
                 }
@@ -986,30 +973,21 @@ mod storage_tests {
     use super::*;
 
     #[test]
-    fn collections_and_local_disks_are_asked_and_only_network_or_unknown_is_left_out() {
+    fn only_what_is_surely_on_this_computer_is_asked() {
         for asked in [
             StorageKind::LocalDisk,
-            StorageKind::NotKnown,
             StorageKind::ArchiveCollection { local: true },
-            StorageKind::ArchiveCollection { local: false },
         ] {
             assert_eq!(storage_left_out(asked), None, "{asked:?}");
         }
-        assert!(storage_left_out(StorageKind::Network).is_some());
-        assert!(storage_left_out(StorageKind::OtherFuse).is_some());
-    }
-
-    #[test]
-    fn a_link_is_judged_by_where_it_leads_and_a_ring_of_links_ends() {
-        let dir = tempfile::tempdir().expect("folder");
-        let link = dir.path().join("game.zip");
-        std::os::unix::fs::symlink("/not/there/game.zip", &link).expect("link");
-        assert_eq!(where_it_lies(&link), Path::new("/not/there/game.zip"));
-        let plain = dir.path().join("plain.zip");
-        assert_eq!(where_it_lies(&plain), plain);
-        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
-        std::os::unix::fs::symlink(&b, &a).expect("link");
-        std::os::unix::fs::symlink(&a, &b).expect("link");
-        where_it_lies(&a);
+        for left in [
+            StorageKind::ArchiveCollection { local: false },
+            StorageKind::Network,
+            StorageKind::OtherFuse,
+            StorageKind::NotKnown,
+        ] {
+            let why = storage_left_out(left).expect("left out");
+            assert!(!why.contains("missing"), "{why}");
+        }
     }
 }
