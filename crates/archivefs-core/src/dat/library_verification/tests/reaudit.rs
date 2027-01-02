@@ -2674,13 +2674,20 @@ mod first_matching {
                 results(&f),
                 [
                     named(1, "list-1", "Fighter, The (Europe)"),
+                    // A disc is compared with its own system's list only.
+                    (
+                        2,
+                        "list-0".to_string(),
+                        "no_match".to_string(),
+                        String::new()
+                    ),
                     // The system's own list decides where it names the game.
                     named(4, "list-0", "Own Title (Europe)"),
                 ]
             );
-            // Only a package is looked up in another system's list; what no
-            // list names is settled for the whole set and not read again.
-            assert_eq!(not_listed(&f), [(2, 2), (3, 2)]);
+            // What no list names is settled for the whole set and not read
+            // again.
+            assert_eq!(not_listed(&f), [(3, 2)]);
             let again = plan_with(&f.db, inputs_for(&lists, &f));
             assert!(again.plan.groups.is_empty(), "{:?}", again.plan.groups);
             let conn = rusqlite::Connection::open(&f.db).unwrap();
@@ -2778,7 +2785,7 @@ mod first_matching {
                     [],
                 )
                 .unwrap();
-            assert_eq!(undated, 5, "all six were listed in none");
+            assert_eq!(undated, 4, "all five packages were listed in none");
             let lists = registry(
                 &f,
                 &[
@@ -2827,6 +2834,62 @@ mod first_matching {
             )));
             assert!(known(&f, &lists).0.iter().all(|(id, ..)| *id != 1));
             FILESYSTEM_TYPE.set(None);
+        }
+
+        /// Owner: "recheck only on relevant catalogue change".
+        #[test]
+        fn a_new_package_list_has_packages_checked_again_and_no_disc() {
+            let f = Fixture::new();
+            let classic = b"a PS3 package";
+            const DISCS: &[(&str, &str, &[u8])] = &[("Other (Europe)", "iso", b"other")];
+            let of = |name, system| -> List<'_> { (name, Some(system), DISCS) };
+            // One system with a single list, others with a set.
+            let mut lists = vec![
+                of("Sony - PlayStation", "PSX"),
+                of("Sony - PlayStation 2", "PS2"),
+                of("Sony - PlayStation 2 (Second List)", "PS2"),
+                of("Sony - PlayStation Portable", "PSP"),
+                of("Sony - PlayStation Portable (Second List)", "PSP"),
+            ];
+            f.add(1, "one.iso", Some(b"disc one"), Some("PSX"));
+            f.add(2, "two.iso", Some(b"disc two"), Some("PS2"));
+            f.add(3, "three.iso", Some(b"disc three"), Some("PSP"));
+            f.add(4, "four.pkg", Some(classic), Some("PS2"));
+            f.add(5, "five.pkg", Some(classic), Some("PS3"));
+            let planned = |lists: &[List<'_>]| {
+                let plan = plan_with(&f.db, inputs_for(&registry(&f, lists), &f));
+                let items = plan.plan.groups.iter().flat_map(|group| &group.items);
+                let mut ids: Vec<i64> = items.map(|item| item.archive_id).collect();
+                ids.sort();
+                ids
+            };
+            check(&f, &registry(&f, &lists));
+            assert_eq!(not_listed(&f), [(2, 2), (3, 2), (4, 2)]);
+            assert!(planned(&lists).is_empty(), "every answer stands");
+
+            lists.push((
+                PS3_LIST,
+                Some("PS3"),
+                &[("Classic, The (Europe)", "pkg", classic)],
+            ));
+            assert_eq!(planned(&lists), [4, 5], "the packages, and no disc");
+            check(&f, &registry(&f, &lists));
+            let named: Vec<i64> = results(&f)
+                .into_iter()
+                .filter(|(.., title)| title == "Classic, The (Europe)")
+                .map(|(id, ..)| id)
+                .collect();
+            assert_eq!(named, [4, 5]);
+            assert!(planned(&lists).is_empty());
+
+            // A renewed package list: still no disc.
+            lists.pop();
+            lists.push((
+                PS3_LIST,
+                Some("PS3"),
+                &[("Classic, The (World)", "pkg", classic)],
+            ));
+            assert!(planned(&lists).iter().all(|id| *id > 3));
         }
 
         #[test]

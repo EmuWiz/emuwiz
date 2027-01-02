@@ -91,8 +91,8 @@ pub struct PoolCatalogue {
     pub rank: u8,
     /// Lower-case file extensions of the entries the list holds.
     pub kinds: BTreeSet<String>,
-    /// A list of another PlayStation's packages: only a package is compared
-    /// with it, and only when no list of the system itself names it.
+    /// A list of another PlayStation's packages, in a set for packages only.
+    /// It decides only where no list of the system itself names the game.
     pub packages_only: bool,
 }
 
@@ -108,6 +108,19 @@ pub const MAX_BYTES_PER_POOL_SET: u64 = 512 * 1024 * 1024;
 /// The key re-check notes for a system's catalogue set are kept under.
 pub fn catalogue_set_key(platform: &str) -> String {
     format!("catalogue-set:{platform}")
+}
+
+/// The same for the packages of a PlayStation: they are compared with more
+/// lists than its discs ([`with_package_lists`]), so they are a set apart.
+pub fn package_set_key(platform: &str) -> String {
+    format!("catalogue-set:{platform}:packages")
+}
+
+/// Whether a file of `platform` is compared with the package lists of every
+/// PlayStation as well as with the lists of its own system.
+pub(crate) fn asks_package_lists(platform: &str, path: &Path) -> bool {
+    super::catalogue_recognition::is_package(path)
+        && super::catalogue_recognition::is_playstation(platform)
 }
 
 /// Why a saved row cannot be checked again right now.
@@ -924,7 +937,10 @@ pub fn plan_first_matching_in(
     // Every look at a game's file is bounded: a collection mount that stops
     // answering makes its games wait, never stops planning.
     let gate = crate::bounded_paths::PathGate::new();
-    let mut choice: BTreeMap<&'static str, Result<Choice, FirstMatchWait>> = BTreeMap::new();
+    // By system, and whether for its packages: only those are compared with
+    // the package lists of the other PlayStations.
+    let mut choice: BTreeMap<(&'static str, bool), Result<Choice, FirstMatchWait>> =
+        BTreeMap::new();
     let mut groups: BTreeMap<(String, &'static str), PlannedGroup> = BTreeMap::new();
     let mut waiting: BTreeMap<(Option<String>, FirstMatchWait), usize> = BTreeMap::new();
     for archive in archives {
@@ -956,8 +972,9 @@ pub fn plan_first_matching_in(
             continue;
         };
         let at = std::time::Instant::now();
-        let fresh = !choice.contains_key(platform);
-        let catalogue = choice.entry(platform).or_insert_with(|| {
+        let package = asks_package_lists(platform, &archive.absolute_path);
+        let fresh = !choice.contains_key(&(platform, package));
+        let own = choice.entry((platform, false)).or_insert_with(|| {
             catalogues_for(
                 platform,
                 catalogues,
@@ -968,6 +985,21 @@ pub fn plan_first_matching_in(
                 scope.sources,
             )
         });
+        let catalogue = if package {
+            let own = own.clone();
+            choice.entry((platform, true)).or_insert_with(|| {
+                with_package_lists(
+                    platform,
+                    own,
+                    catalogues,
+                    resolve,
+                    scope.stop,
+                    scope.sources,
+                )
+            })
+        } else {
+            own
+        };
         if fresh {
             spent.catalogues += at.elapsed();
         }
@@ -986,12 +1018,6 @@ pub fn plan_first_matching_in(
                 continue;
             }
         };
-        if matches!(&*catalogue, Ok(choice) if choice.only_packages())
-            && !super::catalogue_recognition::is_package(&archive.absolute_path)
-        {
-            wait((Some(platform.to_string()), FirstMatchWait::NoCatalogue));
-            continue;
-        }
         // Already has a result from this very catalogue (or one of the set):
         // the re-check's job. But "not in this catalogue" from one of several
         // is no answer from the others (one may have been added since), so
@@ -1257,12 +1283,6 @@ impl Choice {
         }
         self.pool.iter().map(|one| one.source_id.as_str()).collect()
     }
-
-    /// Whether only packages can be checked: the system has no list of its
-    /// own, but there are lists of PlayStation packages.
-    fn only_packages(&self) -> bool {
-        !self.pool.is_empty() && self.pool.iter().all(|one| one.packages_only)
-    }
 }
 
 /// A catalogue a re-check can resolve again by id, with a content digest to
@@ -1281,32 +1301,22 @@ fn bindable(
         })
 }
 
-/// The catalogue(s) first-time matching uses for `platform`: the system's own
-/// ([`own_catalogues_for`]) and, for a PlayStation, the lists of packages
-/// of the others. A package is kept under the PlayStation it is played on,
-/// which is often not the one its game was made for; the list that names it
-/// gives its title and never its system.
-fn catalogues_for(
+/// The catalogue(s) the packages of `platform` are compared with: the
+/// system's own (`own`, of [`catalogues_for`]) and, for a PlayStation, the
+/// package lists of the others. A package is kept under the PlayStation it
+/// is played on, which is often not the one its game was made for; the list
+/// that names it gives its title and never its system. Its discs keep `own`
+/// alone: a package list says nothing about them, so one that is added or
+/// renewed never has them checked again.
+fn with_package_lists(
     platform: &str,
+    own: Result<Choice, FirstMatchWait>,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
-    for_platform: &dyn Fn(&str) -> Result<ResolvedCatalogue, CatalogueResolveError>,
     resolve: &dyn Fn(&str) -> Result<ResolvedCatalogue, String>,
-    not_eligible: &mut Vec<(String, String, String)>,
     stop: Option<&std::sync::atomic::AtomicBool>,
     sources: Option<&BTreeSet<String>>,
 ) -> Result<Choice, FirstMatchWait> {
-    let own = own_catalogues_for(
-        platform,
-        catalogues,
-        for_platform,
-        resolve,
-        not_eligible,
-        stop,
-        sources,
-    );
-    if !super::catalogue_recognition::is_playstation(platform)
-        || !matches!(&own, Ok(_) | Err(FirstMatchWait::NoCatalogue))
-    {
+    if !matches!(&own, Ok(_) | Err(FirstMatchWait::NoCatalogue)) {
         return own;
     }
     let used: BTreeSet<&str> = own.iter().flat_map(Choice::source_ids).collect();
@@ -1333,7 +1343,7 @@ fn catalogues_for(
     }
     packages.sort_by(|a, b| a.source_id.cmp(&b.source_id));
     Ok(Choice {
-        source_id: catalogue_set_key(platform),
+        source_id: package_set_key(platform),
         name: format!("{} catalogues for {platform}", packages.len()),
         sha256: pool_set(platform, &packages).sha256(),
         kinds: packages
@@ -1403,7 +1413,7 @@ fn package_lists(
 /// (a folder, no digest) or cannot be read now makes the whole system wait:
 /// matching against only some of a system's usable catalogues could miss
 /// the one that disagrees.
-fn own_catalogues_for(
+fn catalogues_for(
     platform: &str,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
     for_platform: &dyn Fn(&str) -> Result<ResolvedCatalogue, CatalogueResolveError>,
@@ -2783,20 +2793,29 @@ pub fn checked_without_result(
 /// What a system's checks use right now, as (the key its notes of checks
 /// without a result are kept under, the digest of that choice): the key of the
 /// catalogue set, or the one catalogue's own, as [`ReauditPlan`] chooses. `None`
-/// when no catalogue can be chosen or it cannot be told.
-pub fn current_choice(catalogues: &ReauditCatalogues, platform: &str) -> Option<(String, String)> {
+/// when no catalogue can be chosen or it cannot be told. `path` is a game's:
+/// packages have more lists than discs.
+pub fn current_choice(
+    catalogues: &ReauditCatalogues,
+    platform: &str,
+    path: &Path,
+) -> Option<(String, String)> {
     let platform = crate::canonical_platform_for_alias(platform)?;
     let configured = catalogues.configured();
-    let chosen = catalogues_for(
+    let resolve = |id: &str| catalogues.resolve_in(&configured, id);
+    let mut chosen = catalogues_for(
         platform,
         &configured,
         &|p| catalogues.for_platform(p),
-        &|id| catalogues.resolve_in(&configured, id),
+        &resolve,
         &mut Vec::new(),
         None,
         None,
-    )
-    .ok()?;
+    );
+    if asks_package_lists(platform, path) {
+        chosen = with_package_lists(platform, chosen, &configured, &resolve, None, None);
+    }
+    let chosen = chosen.ok()?;
     Some((chosen.source_id, chosen.sha256))
 }
 
@@ -3444,9 +3463,7 @@ fn screen_pool(
         crate::database::CatalogueSet::new(&group.platform, planned.collect()).sha256(),
         earlier,
     );
-    // One for the lists that are asked about every game, one for those asked
-    // about the packages only.
-    let (mut all_watch, mut package_watch) = (None, None);
+    let mut watch = None;
     for (index, catalogue) in group.pool.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(set_failure(
@@ -3458,30 +3475,6 @@ fn screen_pool(
             of: group.pool.len(),
             catalogue: catalogue.display_name.clone(),
         });
-        // Another PlayStation's list of packages answers for packages only:
-        // for any other file it is no list, so it says nothing about it.
-        let asked: BTreeMap<i64, PathBuf> = rows
-            .iter()
-            .filter(|(_, path)| {
-                !catalogue.packages_only || super::catalogue_recognition::is_package(path)
-            })
-            .map(|(id, path)| (*id, path.clone()))
-            .collect();
-        if asked.is_empty() {
-            let kept = reuse
-                .catalogue(&catalogue.source_id, resolve)
-                .map_err(|why| {
-                    PoolFailure::Group(format!(
-                        "{} cannot be used now: {why}",
-                        catalogue.display_name
-                    ))
-                })?;
-            screen.shas.push(kept.1.sha256().to_string());
-            for seen in screen.seen.values_mut() {
-                seen.push(Seen::NoEntry);
-            }
-            continue;
-        }
         let preview = reuse
             .catalogue(&catalogue.source_id, resolve)
             .and_then(|kept| {
@@ -3490,7 +3483,7 @@ fn screen_pool(
                     &kept.1,
                     database_path.to_path_buf(),
                     group.platform.clone(),
-                    asked.clone(),
+                    rows.clone(),
                     remote_rows(group),
                     &library,
                 )
@@ -3503,11 +3496,6 @@ fn screen_pool(
             })?;
         // The first catalogue's view of the files is the one every later
         // read is compared with, after the last of them.
-        let watch = if catalogue.packages_only {
-            &mut package_watch
-        } else {
-            &mut all_watch
-        };
         let watch = watch.get_or_insert_with(|| preview.input_watch());
         let screened = preview
             .screen(trusted, cancel, hash_cache)
@@ -3538,17 +3526,13 @@ fn screen_pool(
             }
         }
         for (id, seen) in &mut screen.seen {
-            if !asked.contains_key(id) {
-                seen.push(Seen::NoEntry);
-                continue;
-            }
             seen.push(
                 this.remove(id)
                     .unwrap_or_else(|| Seen::Unsettled("no result was reported".into())),
             );
         }
     }
-    for watch in [all_watch, package_watch].into_iter().flatten() {
+    if let Some(watch) = watch {
         let changed = watch.changed();
         if !changed.is_empty() {
             return Err(PoolFailure::Set {

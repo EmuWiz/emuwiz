@@ -42,8 +42,8 @@ pub struct AnsweredLookup<'a> {
     database: &'a Database,
     inputs: CatalogueInventoryInputs<'a>,
     notes: HashMap<i64, Vec<crate::database::DatRecheckAttempt>>,
-    /// `None`: no usable list of that system.
-    systems: std::cell::RefCell<HashMap<&'static str, Option<std::rc::Rc<SystemLists>>>>,
+    /// By system, and whether for its packages. `None`: no usable list.
+    systems: std::cell::RefCell<HashMap<(&'static str, bool), Option<std::rc::Rc<SystemLists>>>>,
     before_dim: std::cell::OnceCell<std::collections::HashSet<(i64, String, String)>>,
 }
 
@@ -65,12 +65,13 @@ impl<'a> AnsweredLookup<'a> {
         })
     }
 
-    fn lists_of(&self, platform: &'static str) -> Option<std::rc::Rc<SystemLists>> {
-        if let Some(known) = self.systems.borrow().get(platform) {
+    fn lists_of(&self, platform: &'static str, packages: bool) -> Option<std::rc::Rc<SystemLists>> {
+        let key = (platform, packages);
+        if let Some(known) = self.systems.borrow().get(&key) {
             return known.clone();
         }
-        let found = system_lists(self.inputs, platform).map(std::rc::Rc::new);
-        self.systems.borrow_mut().insert(platform, found.clone());
+        let found = system_lists(self.inputs, platform, packages).map(std::rc::Rc::new);
+        self.systems.borrow_mut().insert(key, found.clone());
         found
     }
 
@@ -98,7 +99,8 @@ impl<'a> AnsweredLookup<'a> {
             return Ok(None);
         }
 
-        let Some(lists) = self.lists_of(platform) else {
+        let packages = super::asks_package_lists(platform, &game.absolute_path);
+        let Some(lists) = self.lists_of(platform, packages) else {
             return Ok(None);
         };
         let SystemLists { catalogues, choice } = &*lists;
@@ -155,10 +157,7 @@ impl<'a> AnsweredLookup<'a> {
         let lists: Vec<_> = if choice.pool.is_empty() {
             one.to_vec()
         } else {
-            // Another PlayStation's list of packages is asked about a package
-            // only.
-            let package = crate::dat::catalogue_recognition::is_package(&game.absolute_path);
-            let pool = choice.pool.iter().filter(|c| package || !c.packages_only);
+            let pool = choice.pool.iter();
             pool.map(|c| (&c.source_id, &c.display_name, &c.sha256, &c.kinds))
                 .collect()
         };
@@ -200,8 +199,13 @@ impl<'a> AnsweredLookup<'a> {
     }
 }
 
-/// Reads the lists of `platform`, never all of them.
-fn system_lists(inputs: CatalogueInventoryInputs<'_>, platform: &str) -> Option<SystemLists> {
+/// Reads the lists of `platform` (or those its packages are compared with),
+/// never all of them.
+fn system_lists(
+    inputs: CatalogueInventoryInputs<'_>,
+    platform: &str,
+    packages: bool,
+) -> Option<SystemLists> {
     let here = |system: &crate::dat::catalogue_selection::EvidenceValue<String>| {
         // The rule the check itself finds a system's lists by.
         system
@@ -214,7 +218,7 @@ fn system_lists(inputs: CatalogueInventoryInputs<'_>, platform: &str) -> Option<
             row.enabled
                 && (here(&row.platform)
                     // A package may be in another PlayStation's list too.
-                    || (crate::dat::catalogue_recognition::is_playstation(platform)
+                    || (packages
                         && crate::dat::catalogue_recognition::playstation_package_list(
                             &row.display_name,
                         )
@@ -237,7 +241,7 @@ fn system_lists(inputs: CatalogueInventoryInputs<'_>, platform: &str) -> Option<
         )
     };
     let for_platform = |name: &str| resolve_catalogue_for_platform(name, inputs);
-    let choice = catalogues_for(
+    let mut choice = catalogues_for(
         platform,
         &catalogues,
         &for_platform,
@@ -245,7 +249,10 @@ fn system_lists(inputs: CatalogueInventoryInputs<'_>, platform: &str) -> Option<
         &mut Vec::new(),
         None,
         None,
-    )
-    .ok()?;
+    );
+    if packages {
+        choice = super::with_package_lists(platform, choice, &catalogues, &resolve, None, None);
+    }
+    let choice = choice.ok()?;
     Some(SystemLists { catalogues, choice })
 }
