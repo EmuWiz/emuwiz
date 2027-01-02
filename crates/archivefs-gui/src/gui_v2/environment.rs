@@ -111,6 +111,9 @@ pub(super) struct PlayState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PlayStateKind {
     Ready,
+    /// Play starts it, but its settings lack a file it usually needs. A hint:
+    /// it never outweighs a game the person saw working.
+    LacksFiles,
     ChooseOne,
     NeedsAttention,
     NotInstalled,
@@ -198,7 +201,7 @@ fn play_states() -> BTreeMap<String, PlayState> {
     put(
         "xemu",
         "xemu",
-        PlayState::from_play_copy("xemu", &pc::xemu_play_copy_now(&overrides)),
+        xemu_state(&pc::xemu_play_copy_now(&overrides)),
     );
     put(
         "duckstation",
@@ -217,6 +220,45 @@ fn play_states() -> BTreeMap<String, PlayState> {
         put("ryujinx", "Ryujinx", state);
     }
     states
+}
+
+/// xemu is configured only when its settings name the Xbox files it needs.
+fn xemu_state(
+    copy: &crate::emulator_setup::play_copy::PlayCopy<archivefs_core::patch_manager::XemuProfile>,
+) -> PlayState {
+    let missing = match copy {
+        crate::emulator_setup::play_copy::PlayCopy::Exact(profile, _) => {
+            archivefs_core::launch::xemu_system_files_missing(profile)
+        }
+        _ => Vec::new(),
+    };
+    with_files_missing(PlayState::from_play_copy("xemu", copy), &missing)
+}
+
+fn with_files_missing(mut state: PlayState, missing: &[&str]) -> PlayState {
+    if !missing.is_empty() {
+        state.kind = PlayStateKind::LacksFiles;
+        state.sentence = format!(
+            "xemu's settings name no file, or one that is not there, for: {}. If games do not start, choose your own files in xemu's settings (System).",
+            missing.join(", ")
+        );
+    }
+    state
+}
+
+#[cfg(test)]
+#[test]
+fn xemu_without_its_xbox_files_is_not_called_configured() {
+    let ready = PlayState {
+        kind: PlayStateKind::Ready,
+        sentence: String::new(),
+        starts: Some("/usr/bin/xemu".into()),
+    };
+    assert_eq!(with_files_missing(ready.clone(), &[]), ready);
+    let said = with_files_missing(ready, &["virtual hard drive"]);
+    assert_eq!(said.kind, PlayStateKind::LacksFiles);
+    assert!(said.sentence.contains("for: virtual hard drive."));
+    assert!(said.starts.is_some(), "the copy in use is still named");
 }
 
 /// Ryujinx is there and its keys file is not. Looks whether the file exists,

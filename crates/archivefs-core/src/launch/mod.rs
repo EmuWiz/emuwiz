@@ -690,7 +690,7 @@ pub use vita3k_library::{
 };
 pub use xemu_command::{
     XEMU_SUPPORTED_PLATFORM_ID, XemuCommand, XemuCommandPlan, XemuCommandSelection,
-    build_xemu_command_plan,
+    build_xemu_command_plan, xemu_system_files_missing,
 };
 pub use xemu_execution::{
     LaunchedXemuProcess, XemuChoice, XemuDecision, XemuDecisionInputs, XemuFacts, XemuInstall,
