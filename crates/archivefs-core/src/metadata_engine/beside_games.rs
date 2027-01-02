@@ -137,6 +137,14 @@ fn picture_folders(folder: &Path) -> Vec<PathBuf> {
 /// found them: the quick pass asks this instead of the drive.
 const KNOWN_FOLDERS: &str = "folders.json";
 
+fn without_archive_ending(name: &str) -> Option<&str> {
+    let (bare, ending) = name.rsplit_once('.')?;
+    ["zip", "7z", "rar"]
+        .iter()
+        .any(|known| ending.eq_ignore_ascii_case(known))
+        .then_some(bare)
+}
+
 /// Where archive collections were mounted when the last full pass ran.
 const KNOWN_MOUNTS: &str = "mounts.json";
 
@@ -578,7 +586,10 @@ impl BesideGames {
             };
             // Directly in the mount, the folder's name is the mount's own.
             let own = own.filter(|_| parent != mount);
-            let stems: Vec<&str> = std::iter::once(stem).chain(own).collect();
+            // A mount shows an archive as a folder with the archive's full
+            // name: "Game.zip" there is the game "Game".
+            let bare = own.and_then(without_archive_ending);
+            let stems: Vec<&str> = std::iter::once(stem).chain(own).chain(bare).collect();
             return self.find_in(&system, &stems);
         }
         let mut found = self.find_in(parent, &[stem]);
@@ -788,6 +799,9 @@ mod tests {
         assert_eq!(full.for_game(&deep).len(), 1);
         // The mount's own name is never taken for a game's.
         assert!(full.for_game(&mount.join("Other.gba")).is_empty());
+        // An archive shown as a folder of its own.
+        let inside = mount.join("Deep Game.zip/DATA.000");
+        assert_eq!(full.for_game(&inside).len(), 1);
         full.remember_folders();
         // The next start still knows, with the mount gone.
         let mut quick = BesideGames::with_store(Some(store)).kept_only();
