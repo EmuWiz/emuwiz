@@ -2502,7 +2502,7 @@ fn primary_label(summary: &GameReadinessSummary, primary: ReadinessAction) -> &'
 /// The held card's button to the Launch page's per-emulator choice
 /// controls (which may save the player's explicit choice).
 pub(crate) const CHOOSE_ANOTHER_EMULATOR: &str = "Choose another emulator";
-const PLAY_ONCE_HINT: &str =
+pub(super) const PLAY_ONCE_HINT: &str =
     "Starts this game once with that emulator. Your chosen emulator stays your choice.";
 
 const NOT_CHANGED: &str =

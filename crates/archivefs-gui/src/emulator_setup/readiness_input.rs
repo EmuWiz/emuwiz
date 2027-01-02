@@ -238,11 +238,11 @@ pub(crate) fn dolphin_archive_setup(
     readiness: &crate::emulator_readiness_state::EmulatorReadinessState,
     system: &str,
     game_key: Option<&str>,
-) -> Result<launch_readiness_page::disc_zip::DolphinZipSetup, String> {
+) -> Result<launch_readiness_page::disc_zip::DolphinZipSetup, NoArchiveDolphin> {
     let crate::emulator_setup::state::DolphinLocalProfilesState::Ready(ready) =
         &readiness.dolphin_local_profiles
     else {
-        return Err(NO_ONE_DOLPHIN.into());
+        return Err(NoArchiveDolphin::because(NO_ONE_DOLPHIN));
     };
     let startable: Vec<_> = ready
         .discovery
@@ -278,30 +278,52 @@ pub(crate) fn dolphin_archive_setup(
     })
 }
 
+/// Why no Dolphin is started on a disc in an archive.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NoArchiveDolphin {
+    pub(crate) why: String,
+    /// The one Dolphin that could, where something else is the saved choice:
+    /// offered as "Play once", as the option a one-time choice names.
+    pub(crate) play_once: Option<String>,
+}
+
+impl NoArchiveDolphin {
+    fn because(why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            play_once: None,
+        }
+    }
+}
+
 const NO_ONE_DOLPHIN: &str = "EmuWiz cannot tell which Dolphin to start this disc with: none is ready, or more than one could start. Choose one in Emulator Setup, then press Play again. Nothing was unpacked.";
 
 /// Which of the `startable` Dolphin profiles plays a disc in an archive.
 fn dolphin_for_archive(
     startable: &[&str],
     choice: Result<Option<&str>, String>,
-) -> Result<usize, String> {
+) -> Result<usize, NoArchiveDolphin> {
     let choice = choice.map_err(|why| {
-        format!(
+        NoArchiveDolphin::because(format!(
             "EmuWiz could not read your saved emulator choices ({why}), so it will not guess which Dolphin to start. Nothing was unpacked."
-        )
+        ))
     })?;
     match choice {
         Some(option) => startable
             .iter()
             .position(|id| option.strip_prefix("standalone/dolphin/") == Some(*id))
-            .ok_or_else(|| {
-                format!(
-                    "You chose {} for this game or its system, and it cannot start a game from an archive now. EmuWiz starts no other emulator in its place. Choose a Dolphin that is ready, or unpack the game, then press Play again. Nothing was unpacked.",
+            .ok_or_else(|| NoArchiveDolphin {
+                why: format!(
+                    "You chose {} for this game or its system, and it cannot start a game from an archive now. EmuWiz starts no other emulator in its place by itself. Nothing was unpacked, and your choice stays as it is.",
                     archivefs_core::launch::launch_choice::describe_option_id(option)
-                )
+                ),
+                play_once: match startable {
+                    [one] => Some(format!("standalone/dolphin/{one}")),
+                    _ => None,
+                },
             }),
         None if startable.len() == 1 => Ok(0),
-        None => Err(NO_ONE_DOLPHIN.into()),
+        None => Err(NoArchiveDolphin::because(NO_ONE_DOLPHIN)),
     }
 }
 
@@ -317,7 +339,7 @@ mod dolphin_archive_choice_tests {
         for none_or_two in [&TWO[..0], &TWO[..]] {
             assert_eq!(
                 dolphin_for_archive(none_or_two, Ok(None)),
-                Err(NO_ONE_DOLPHIN.to_string())
+                Err(super::NoArchiveDolphin::because(NO_ONE_DOLPHIN))
             );
         }
     }
@@ -328,10 +350,15 @@ mod dolphin_archive_choice_tests {
         assert_eq!(dolphin_for_archive(&TWO, Ok(Some(&second))), Ok(1));
         // The chosen one is not ready: the only other one is not taken.
         let refused = dolphin_for_archive(&TWO[..1], Ok(Some(&second))).unwrap_err();
-        assert!(refused.contains("/home/user/b/User"), "{refused}");
+        assert!(refused.why.contains("/home/user/b/User"), "{refused:?}");
+        let first = format!("standalone/dolphin/{}", TWO[0]);
+        assert_eq!(refused.play_once, Some(first), "offered, not taken");
         let core = "retroarch/native/user/dolphin_libretro";
         let refused = dolphin_for_archive(&TWO[..1], Ok(Some(core))).unwrap_err();
-        assert!(refused.contains("RetroArch core"), "{refused}");
+        assert!(refused.why.contains("RetroArch core"), "{refused:?}");
+        // Two could: no "Play once" that would have to guess.
+        let refused = dolphin_for_archive(&TWO, Ok(Some(core))).unwrap_err();
+        assert_eq!(refused.play_once, None);
         assert!(dolphin_for_archive(&TWO[..1], Err("damaged".into())).is_err());
     }
 }

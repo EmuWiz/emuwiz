@@ -872,6 +872,118 @@ fn a_refused_xbox_zip_start_leaves_the_one_time_choice_and_only_xemu_makes_a_cla
     );
 }
 
+/// RetroArch's core is the saved choice for GameCube, and the game is in a ZIP
+/// or a 7z: Play names the choice and starts nothing, "Play once with Dolphin"
+/// starts Dolphin (a stand-in script here), and the saved choice stays.
+#[test]
+fn a_gamecube_archive_plays_once_with_dolphin_and_keeps_the_saved_choice() {
+    use archivefs_core::launch::launch_choice::LaunchPreference;
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    // A made-up disc: the header Dolphin discs carry, then bytes that do not
+    // compress (a 7z reader refuses a suspiciously small archive).
+    let mut state = 0x9E37_79B9_u32;
+    let mut disc: Vec<u8> = (0..64 * 1024)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .collect();
+    disc[..0x440].fill(0);
+    disc[..6].copy_from_slice(b"GALE01");
+    disc[0x1c..0x20].copy_from_slice(&[0xc2, 0x33, 0x9f, 0x3d]);
+    for archive in ["Made Up.zip", "Made Up.7z"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(archive);
+        let file = std::fs::File::create(&path).unwrap();
+        if archive.ends_with(".zip") {
+            let mut writer = zip::ZipWriter::new(file);
+            writer
+                .start_file("Made Up.iso", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(&disc).unwrap();
+            writer.finish().unwrap();
+        } else {
+            let mut writer = sevenz_rust2::ArchiveWriter::new(file).unwrap();
+            let mut entry = sevenz_rust2::ArchiveEntry::new_file("Made Up.iso");
+            entry.size = disc.len() as u64;
+            writer
+                .push_archive_entry(entry, Some(std::io::Cursor::new(disc.as_slice())))
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let original = std::fs::read(&path).unwrap();
+        let user = dir.path().join("User");
+        std::fs::create_dir_all(user.join("Config")).unwrap();
+        for ini in ["Dolphin.ini", "Config/Dolphin.ini"] {
+            std::fs::write(user.join(ini), b"[Core]\n").unwrap();
+        }
+        let started = dir.path().join("started");
+        let program = dir.path().join("bin/dolphin-emu");
+        std::fs::create_dir(program.parent().unwrap()).unwrap();
+        std::fs::write(
+            &program,
+            format!("#!/bin/sh\necho \"$@\" > '{}'\n", started.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let roots = archivefs_core::patch_manager::DolphinLocalDiscoveryRoots {
+            home: dir.path().join("home"),
+            xdg_config_home: dir.path().join("config"),
+            xdg_data_home: dir.path().join("data"),
+            explicit_configuration_roots: vec![user],
+            portable_configuration_roots: Vec::new(),
+            explicit_executables: vec![program],
+            known_version_outputs: std::collections::BTreeMap::new(),
+            appimage_directory: None,
+            dolphin_emu_userpath_override: None,
+            path_override: Some(Vec::new()),
+            follow_choice: false,
+        };
+        let discovery = archivefs_core::patch_manager::discover_dolphin_local_profiles(&roots);
+
+        let mut workflows = selected(&path, Duration::from_secs(10));
+        workflows.app.catalogued_platform_hint = Some((path.clone(), "GameCube".to_string()));
+        workflows.app.emulator_readiness.dolphin_local_profiles =
+            crate::DolphinLocalProfilesState::Ready(
+                crate::emulator_setup::state::DolphinLocalProfilesReady { discovery, roots },
+            );
+        let saved = vec![LaunchPreference::system(
+            "GameCube",
+            "retroarch/native/user/dolphin_libretro",
+        )];
+        workflows.app.emulator_readiness.launch_choices.preferences = Ok(saved.clone());
+        let context = egui::Context::default();
+        let until_answered = |workflows: &mut NativeWorkflows| {
+            let until = Instant::now() + Duration::from_secs(20);
+            while workflows.play_pending() == Some(7) && Instant::now() < until {
+                workflows.continue_card_play(&context, 7);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+
+        workflows.readiness_action_route(&context, ReadinessAction::PlayFromZip, 7);
+        until_answered(&mut workflows);
+        let (_, why) = workflows.disc_play_refused.clone().expect("refused");
+        assert!(why.contains("RetroArch core dolphin_libretro"), "{why}");
+        assert!(!workflows.app.launch_standalone.is_active());
+        assert!(workflows.disc_play_once.is_some(), "{archive}");
+
+        workflows.play_archive_once(&context, 7);
+        until_answered(&mut workflows);
+        assert_eq!(workflows.disc_play_refused, None, "{archive}");
+        let until = Instant::now() + Duration::from_secs(30);
+        while !started.exists() && Instant::now() < until {
+            workflows.app.launch_standalone.poll();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started.exists(), "{archive}: Dolphin was not started");
+        let choices = &workflows.app.emulator_readiness.launch_choices;
+        assert_eq!(choices.preferences, Ok(saved), "{archive}");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+}
+
 /// Pressing Play on a PlayStation ZIP never uses up a waiting one-time choice
 /// for another emulator (here xemu): no claim, no use.
 #[test]
