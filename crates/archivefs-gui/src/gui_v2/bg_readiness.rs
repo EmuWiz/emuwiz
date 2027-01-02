@@ -426,6 +426,13 @@ pub(super) fn check(env: &EnvSnapshot, job: &Job, cancel: &AtomicBool) -> Outcom
     ) {
         summary::route_truth::apply(&mut projected, &summary::route_truth::assess(&input));
     }
+    // The file's own reason, as on the card of a selected game. Read here: this
+    // is a worker.
+    summary::note_known_unplayable(
+        &mut projected,
+        &job.archive.absolute_path,
+        job.archive.platform.as_deref(),
+    );
     if job.dat_exact {
         summary::note_catalogue_verified(&mut projected);
     }
@@ -1362,6 +1369,22 @@ mod tests {
         // finished emulator scans), proving the flag is what withholds it.
         job.multidisc = false;
         assert_ne!(check(&env(), &job, &cancel), Outcome::Skipped);
+    }
+
+    /// The gallery must not call a game Not ready before it is selected, when
+    /// its card then says it plays from its archive.
+    #[test]
+    fn a_disc_that_plays_from_its_archive_is_not_recorded_as_not_ready() {
+        use crate::gui_v2::launch_readiness_summary::known_unplayable::tests::zip64_with_one_disc;
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        for system in ["GameCube", "Wii", "PS2", "PSP"] {
+            let mut job = on_disk(&dir, "Made Up.zip", system, b"");
+            job.archive.archive_kind = "zip".into();
+            zip64_with_one_disc(&job.archive.absolute_path, 1_459_978_240);
+            let said = check(&env(), &job, &cancel);
+            assert!(!matches!(said, Outcome::Known(_)), "{system}: {said:?}");
+        }
     }
 
     #[test]
