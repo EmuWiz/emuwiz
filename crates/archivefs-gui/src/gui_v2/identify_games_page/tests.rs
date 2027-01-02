@@ -242,7 +242,7 @@ fn what_special_lists_do_not_name_is_no_result() {
         let point = points.iter().find(|point| point.listed == listed);
         point.map(|point| point.words.as_str())
     };
-    let same = "2,000 games checked, in none of your catalogues";
+    let same = "2,000 games checked, no catalogue match";
     assert_eq!(words(Listed::InNoCatalogue), Some(same));
     let same = "10 games checked, but not confirmed";
     assert_eq!(words(Listed::NotConfirmed), Some(same));
@@ -323,7 +323,7 @@ fn results_read_as_plain_sentences() {
     // A game in no catalogue is a result; no decision is asked for.
     assert_eq!(
         plain_result(&tally(50, 40, 0, 0, 10)),
-        "40 games content-verified, 10 in none of your catalogues."
+        "40 games content-verified, 10 checked, no catalogue match."
     );
     // ScummVM's own detector is said so, never called a content match.
     let scummvm = Tally {
@@ -682,4 +682,42 @@ fn a_decision_does_not_hide_the_games_that_wait_for_something_else() {
         "{}",
         settled.words
     );
+}
+
+/// The card and Mr Wizzy split the same games the same way: the parts of a
+/// card add up to its games, and his figures are the cards' figures. A file
+/// out of reach is never said to await its first check.
+#[test]
+fn the_cards_and_mr_wizzy_give_the_same_figures_in_the_same_words() {
+    let part = Buckets {
+        current_games: 21,
+        verified: 1,
+        checked_no_match: 2,
+        needs_checking_again: 3,
+        ready_to_check: 4,
+        waiting: [(WaitingFor::Catalogue, 5), (WaitingFor::FileAccess, 6)].into(),
+        ..Default::default()
+    };
+    let mut psx = card("PSX", 0);
+    psx.tally = Tally::default();
+    psx.tally.add(&part, false);
+    assert_eq!(
+        plain_result(&psx.tally),
+        "1 game content-verified, 4 awaiting first check, 3 to be checked again, 6 out of reach \
+         or on network storage, 5 without a suitable catalogue, 2 checked, no catalogue match."
+    );
+    let words = advice(&[psx], Some((0, 0, 0))).unwrap().words;
+    for same in [
+        "4 games are awaiting their first check.",
+        "Another 3 games need checking again",
+        "No suitable catalogue is available for another 5 games",
+        "6 games are out of reach or on network storage",
+    ] {
+        assert!(words.contains(same), "{same}: {words}");
+    }
+    let mut away = card("PSX", 6);
+    away.tally.out_of_reach = 6;
+    let only = advice(&[away], Some((0, 0, 0))).unwrap();
+    assert_eq!(only.opens, None);
+    assert!(!only.words.contains("first check"), "{}", only.words);
 }

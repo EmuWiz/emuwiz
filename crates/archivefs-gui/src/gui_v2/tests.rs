@@ -10652,7 +10652,7 @@ fn check_games_leads_with_what_verified_automatically_and_lists_only_the_rest() 
     app.router.current = Route::Section(Section::Check);
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
     assert!(
-        shows(&strings, "1 game content-verified, 1 not checked yet"),
+        shows(&strings, "1 game content-verified, 1 awaiting first check"),
         "{strings:?}"
     );
     assert!(
@@ -10706,7 +10706,7 @@ fn identify_games_opens_exactly_the_titles_it_counts() {
     ));
     assert!(shows(
         &strings,
-        "1 game checked, in none of your catalogues"
+        "1 game checked, no catalogue match"
     ));
     assert!(!shows(&strings, "need your decision"), "{strings:?}");
     app.identify_games.listed = Some(super::identify_games_page::Listed::Titles);
