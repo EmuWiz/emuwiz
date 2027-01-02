@@ -1117,6 +1117,7 @@ fn end_words(rec: &archivefs_core::research_job::JobRecord) -> (&'static str, Ch
             ("Finished: nothing verified", Chip::Neutral)
         }
         Some(Outcome::NothingFound) => ("Finished: nothing found", Chip::Neutral),
+        Some(Outcome::Inconclusive) => ("Finished: could not be shown either way", Chip::Neutral),
         Some(Outcome::Failed) => ("Did not finish: something went wrong", Chip::Attention),
         Some(Outcome::FoundProven) => ("Found: proven in the emulator", Chip::Neutral),
         Some(Outcome::FoundVerified) => ("Found and verified", Chip::Good),
@@ -1136,6 +1137,7 @@ fn end_explanation(rec: &archivefs_core::research_job::JobRecord) -> Option<Stri
         Outcome::BudgetUsed => "It used all the time you allowed without proving anything. This is not a fault; you can try again with more time.".into(),
         Outcome::NothingFound if !rec.findings.is_empty() => "It finished with the experimental findings below. None of them is verified.".into(),
         Outcome::NothingFound => "It looked everywhere it planned to and found nothing for this goal. This is not a fault.".into(),
+        Outcome::Inconclusive => "The check could not show whether it works. That says nothing against the code: it may need other button presses or another kind of check.".into(),
         Outcome::Failed => {
             let kind = match rec.failure_kind.as_deref() {
                 Some("model") => "The AI model",

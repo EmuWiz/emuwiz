@@ -19,7 +19,7 @@ is paused goes on where it stopped and repeats nothing that finished:
      job yet (a counter is not yet "the lives"), so its findings stay 'proven in the emulator'.
 An emulator run that fails is tried again by itself, a few times with growing pauses, inside the budget, and counted (`retries`).
 Only the emulator sandbox of the research engine is used (mdsb.sh + local_experiment.py beside this file). No model, no network."""
-import fcntl, hashlib, json, os, shutil, subprocess, sys, time
+import fcntl, hashlib, json, os, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
 import rosetta_record as JR
 import rosetta_scan as S
@@ -62,9 +62,21 @@ def plain_reason(text):
     lines = [l.strip() for l in str(text).splitlines() if l.strip()]
     return 'the emulator could not run the game' + (': ' + lines[-1][:140] if lines else '')
 
-def experiment(work, name, script, system, writes=(), once=(), point=0):
+def runner(rec, keep, system, minutes, began):
+    """run(name, script, **changes): one emulator run, tried again after a failure while the budget lasts."""
+    def run(name, script, **changes):
+        for wait in (*RETRY_WAITS, None):
+            if os.path.exists(STOP): raise Ended('stopped')
+            if os.path.exists(PAUSE): raise Ended('paused')
+            res = experiment(keep, name, script, system, **changes)
+            if 'error' not in res or wait is None or time.time() - began + wait >= minutes * 60: return res
+            rec.doc['retries'] = rec.doc.get('retries', 0) + 1
+            rec.progress(f'The emulator run failed; trying again in {wait} seconds.'); event(ev='retry', count=rec.doc['retries'], text=plain_reason(res['error'])); time.sleep(wait)
+    return run
+
+def experiment(work, name, script, system, writes=(), once=(), point=0, cheats=()):
     """One run of the engine's sandboxed experiment (untouched game and game with the writes). Returns its result or {'error': text}."""
-    spec = {'system': system, 'script': script, 'out': f'{work}/shots/{name}', 'rom_patches': [], 'cheats': [], 'read_ram': [],
+    spec = {'system': system, 'script': script, 'out': f'{work}/shots/{name}', 'rom_patches': [], 'cheats': list(cheats), 'read_ram': [],
             'ram_writes': [{'addr': a, 'value': v} for a, v in writes],
             'ram_once': [{'addr': a, 'value': v, 'after_shot': first_kept(script) + point} for a, v in once]}
     with open(spec['out'] + '.json', 'w') as f: json.dump(spec, f)
@@ -73,7 +85,18 @@ def experiment(work, name, script, system, writes=(), once=(), point=0):
     try: return json.loads(r.stdout.strip().splitlines()[-1])
     except Exception: return {'error': (r.stderr or r.stdout)[-1500:] or 'the emulator gave no result'}
 
-def main(jobfile):
+def main(jobfile): locked(jobfile, work)
+
+def whole_copy(data, path):
+    """The file holds exactly these bytes: the play copy has the checksum in the record. One cut off by a kill is replaced, never used."""
+    try:
+        with open(path, 'rb') as f:
+            if f.read() == data: return
+    except OSError: pass
+    with open(path + '.tmp', 'wb') as f: f.write(data)
+    os.replace(path + '.tmp', path)
+
+def locked(jobfile, work):
     os.makedirs(RESEARCH, exist_ok=True)
     with open(LOCK, 'a') as lock:   # one research job at a time, whichever kind
         try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -102,18 +125,9 @@ def work(jobfile):
         used = float((before.get('progress') or {}).get('minutes_used') or 0); began -= used * 60; rec.already_used(used)
     keep = rec.dir + '/work'; os.makedirs(keep + '/rom', exist_ok=True); os.makedirs(keep + '/shots', exist_ok=True)   # kept with the record: a restart reuses what finished
     rom_path = f"{keep}/rom/{prof['rom_name']}"
-    if not os.path.isfile(rom_path): shutil.copyfile(game, rom_path)
+    whole_copy(rom, rom_path)
     out_of_time = lambda: time.time() - began >= minutes * 60
-    def checkpoint():
-        if os.path.exists(STOP): raise Ended('stopped')
-        if os.path.exists(PAUSE): raise Ended('paused')
-    def run(name, **changes):
-        """One emulator run, tried again after a failure while the budget lasts."""
-        for wait in (*RETRY_WAITS, None):
-            checkpoint(); res = experiment(keep, name, job['script'], system, **changes)
-            if 'error' not in res or wait is None or time.time() - began + wait >= minutes * 60: return res
-            rec.doc['retries'] = rec.doc.get('retries', 0) + 1
-            rec.progress(f'The emulator run failed; trying again in {wait} seconds.'); event(ev='retry', count=rec.doc['retries'], text=plain_reason(res['error'])); time.sleep(wait)
+    play = runner(rec, keep, system, minutes, began); run = lambda name, **changes: play(name, job['script'], **changes)
     if before and before.get('retries'): rec.doc['retries'] = before['retries']
     try:
         if not writes_once(): rec.set('failed', 'the emulator tool in your research folder (tools/local_experiment.py) is too old for this check; nothing was tested. It needs the version that can write a value a single time', failure_kind='other'); return
