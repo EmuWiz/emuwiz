@@ -429,6 +429,7 @@ fn used(bench: &Bench) -> Use {
 /// so the import must not say that one of them is not used.
 #[test]
 fn a_list_with_the_name_of_another_is_said_to_be_used() {
+    use crate::dat::managed_sources::ManagedDatSources;
     use crate::dat::updates::{
         ManagedDatSnapshot, ManagedDatSourceDescriptor, ManagedDatState, ManagedDatUpdatePolicy,
         RedumpGameSystem, save_managed_dat_state,
