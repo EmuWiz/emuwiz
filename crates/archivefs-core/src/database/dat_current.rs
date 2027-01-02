@@ -493,21 +493,51 @@ const JUDGE_IN_PARALLEL_FROM: usize = 4096;
 /// more than this, each at low priority, and one thread while a game runs.
 const JUDGE_THREADS_AT_MOST: usize = 4;
 
+/// How many rows are decoded and judged before they are taken into the result
+/// and let go of.
+const PART: usize = 8192;
+/// Tests of small libraries cross from one part into the next as well.
+const JUDGED_AT_ONCE: usize = if cfg!(test) { 2 } else { PART };
+
+/// [`judge_rows`] of `at_once` rows at a time, in the stored order. All of
+/// `raw` was read by one query before the first part is judged: what another
+/// thread saves between two parts belongs to the next read, whole.
+fn judge_in_parts(
+    raw: Vec<RawEvidenceRow>,
+    at_once: usize,
+    threads: usize,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+    gate: &crate::bounded_paths::PathGate,
+) -> impl Iterator<Item = Result<JudgedRow>> {
+    let mut raw = raw.into_iter();
+    std::iter::from_fn(move || {
+        let part: Vec<RawEvidenceRow> = raw.by_ref().take(at_once).collect();
+        (!part.is_empty()).then(|| judge_rows(part, threads, catalogues, gate))
+    })
+    .flatten()
+}
+
+/// On how many threads a library with this many rows is judged.
+fn judge_threads(rows: usize) -> usize {
+    let threads = (std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) / 2)
+        .min(JUDGE_THREADS_AT_MOST);
+    // Never beside a game that is starting or running.
+    if cfg!(test) || rows < JUDGE_IN_PARALLEL_FROM || crate::emulator_maintenance::game_running() {
+        1
+    } else {
+        threads.max(1)
+    }
+}
+
 /// Every row judged, in the stored order: on several threads for a large
 /// library, each taking one unbroken stretch of rows.
 fn judge_rows(
     raw: Vec<RawEvidenceRow>,
+    threads: usize,
     catalogues: &HashMap<String, ConfiguredCatalogue>,
     gate: &crate::bounded_paths::PathGate,
 ) -> Vec<Result<JudgedRow>> {
-    let threads = (std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get) / 2)
-        .min(JUDGE_THREADS_AT_MOST);
-    // Never beside a game that is starting or running.
-    if cfg!(test)
-        || raw.len() < JUDGE_IN_PARALLEL_FROM
-        || threads < 2
-        || crate::emulator_maintenance::game_running()
-    {
+    if threads < 2 {
         return raw
             .into_iter()
             .map(|row| judge_row(row, catalogues, gate))
@@ -940,8 +970,10 @@ impl Database {
         // Each row is judged on its own (decoded, its file looked at once
         // through the gate), on several threads for a large library; the
         // rows are then taken in the stored order, so the result is the
-        // same either way.
-        for judged in judge_rows(raw, catalogues, gate) {
+        // same either way. Part by part: every decoded result of a large
+        // library at once was the most memory the start ever took.
+        let threads = judge_threads(raw.len());
+        for judged in judge_in_parts(raw, JUDGED_AT_ONCE, threads, catalogues, gate) {
             let JudgedRow {
                 archive_id,
                 source_id,
@@ -1293,6 +1325,17 @@ impl Database {
     /// can tell which of its games were checked since it last looked.
     pub fn dat_evidence_mark(&self, archive_id: i64) -> Result<u64> {
         evidence_mark(&mut self.evidence_mark_query()?, archive_id)
+    }
+
+    /// [`Self::dat_evidence_mark`] and [`Self::dat_name_decision`] for a run
+    /// over many games: the same answers, each read when it is asked for, with
+    /// the two queries prepared once. Preparing them took longer than running
+    /// them.
+    pub(crate) fn saved_check_queries(&self) -> Result<SavedCheckQueries<'_>> {
+        Ok(SavedCheckQueries {
+            mark: self.evidence_mark_query()?,
+            names: self.name_rows_query()?,
+        })
     }
 
     /// Every saved row about one game's checks, in a fixed order.
@@ -1824,11 +1867,7 @@ impl Database {
         archive_id: i64,
         catalogues: &HashMap<String, ConfiguredCatalogue>,
     ) -> Result<DatNameDecision> {
-        let rows = self.judged_name_rows(archive_id, catalogues)?;
-        Ok(rows.map_or_else(
-            || DatNameDecision::NotUsable(UNREADABLE_SAVED_CHECK.into()),
-            |rows| decide_dat_name(&rows),
-        ))
+        name_decision(&mut self.name_rows_query()?, archive_id, catalogues)
     }
 
     /// The item's saved rows judged now. `None`: one of them is unreadable.
@@ -1837,29 +1876,74 @@ impl Database {
         archive_id: i64,
         catalogues: &HashMap<String, ConfiguredCatalogue>,
     ) -> Result<Option<Vec<SavedDatNameRow>>> {
-        let mut statement = self.connection.prepare(
+        judged_name_rows(&mut self.name_rows_query()?, archive_id, catalogues)
+    }
+
+    fn name_rows_query(&self) -> Result<rusqlite::Statement<'_>> {
+        self.connection.prepare(
             "SELECT d.dat_source_id, d.facts_json, a.size_bytes, p.platform, a.absolute_path_cached, \
                     d.revision_marked_stale, a.last_verified_missing_at IS NOT NULL, d.verification_state \
              FROM library_dat_identities d JOIN archives a ON a.id = d.archive_id \
              LEFT JOIN platform_assignments p ON p.archive_id = a.id AND p.is_current = 1 \
              WHERE d.archive_id = ?1 ORDER BY d.dat_source_id",
-        ).map_err(|error| db_error("failed to prepare verified DAT name query", error))?;
-        let mut rows = statement
-            .query(params![archive_id])
-            .map_err(|error| db_error("failed to query verified DAT name", error))?;
-        let mut judged = Vec::new();
-        while let Some(row) = rows
-            .next()
-            .map_err(|error| db_error("failed to read verified DAT name", error))?
-        {
-            // Unreadable saved evidence is never a name; it is reported.
-            let Some((name_row, _)) = judge_name_row(row, catalogues)? else {
-                return Ok(None);
-            };
-            judged.push(name_row);
-        }
-        Ok(Some(judged))
+        ).map_err(|error| db_error("failed to prepare verified DAT name query", error))
     }
+}
+
+/// See [`Database::saved_check_queries`].
+pub(crate) struct SavedCheckQueries<'db> {
+    mark: rusqlite::Statement<'db>,
+    names: rusqlite::Statement<'db>,
+}
+
+impl SavedCheckQueries<'_> {
+    /// [`Database::dat_evidence_mark`].
+    pub(crate) fn mark(&mut self, archive_id: i64) -> Result<u64> {
+        evidence_mark(&mut self.mark, archive_id)
+    }
+
+    /// [`Database::dat_name_decision`].
+    pub(crate) fn name_decision(
+        &mut self,
+        archive_id: i64,
+        catalogues: &HashMap<String, ConfiguredCatalogue>,
+    ) -> Result<DatNameDecision> {
+        name_decision(&mut self.names, archive_id, catalogues)
+    }
+}
+
+fn name_decision(
+    query: &mut rusqlite::Statement<'_>,
+    archive_id: i64,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+) -> Result<DatNameDecision> {
+    let rows = judged_name_rows(query, archive_id, catalogues)?;
+    Ok(rows.map_or_else(
+        || DatNameDecision::NotUsable(UNREADABLE_SAVED_CHECK.into()),
+        |rows| decide_dat_name(&rows),
+    ))
+}
+
+fn judged_name_rows(
+    query: &mut rusqlite::Statement<'_>,
+    archive_id: i64,
+    catalogues: &HashMap<String, ConfiguredCatalogue>,
+) -> Result<Option<Vec<SavedDatNameRow>>> {
+    let mut rows = query
+        .query(params![archive_id])
+        .map_err(|error| db_error("failed to query verified DAT name", error))?;
+    let mut judged = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|error| db_error("failed to read verified DAT name", error))?
+    {
+        // Unreadable saved evidence is never a name; it is reported.
+        let Some((name_row, _)) = judge_name_row(row, catalogues)? else {
+            return Ok(None);
+        };
+        judged.push(name_row);
+    }
+    Ok(Some(judged))
 }
 
 fn evidence_mark(query: &mut rusqlite::Statement<'_>, archive_id: i64) -> Result<u64> {
@@ -2433,5 +2517,61 @@ impl Database {
         tx.commit()
             .map_err(|error| db_error("failed to commit catalogue-set results", error))?;
         Ok(written)
+    }
+}
+
+#[cfg(test)]
+mod part_tests {
+    use super::*;
+
+    /// No row is lost, taken twice or moved where one part ends and the next
+    /// begins, at the size the program uses, on one thread and on several.
+    #[test]
+    fn rows_judged_in_parts_are_the_rows_judged_at_once() {
+        let facts = serde_json::to_vec(&serde_json::json!({
+            "verification_state": {"state": "no_match"},
+            "source": {"source_id": "s", "source_name": "S", "ecosystem": "tosec",
+                       "variant": null, "source_revision": "1", "author": null,
+                       "catalogue_names": [], "dat_path": "/x.dat"},
+            "canonical": {"canonical_dat_name": null, "canonical_rom_name": null,
+                          "region": null, "revision": null},
+            "hash_evidence": {"matched_algorithm": null, "matched_value": null,
+                              "available_algorithms": []},
+            "ambiguous_candidates": [], "matched_entries": [],
+            "audited_hashes": {"size_bytes": 1, "crc32": "00000000", "md5": "00",
+                               "sha1": "00", "sha256": null},
+            "audited_at": "2026-12-30T10:00:00Z",
+            "completeness": "exhaustive",
+        }))
+        .unwrap();
+        let rows = |count: usize| -> Vec<RawEvidenceRow> {
+            (0..count)
+                .map(|n| {
+                    // Not in number order: the stored order is what is kept.
+                    let id = (n as i64 * 7919) % 1_000_003;
+                    let path = format!("/nowhere/{id}.bin").into_bytes();
+                    let at = "2026-12-30T10:00:00Z".to_owned();
+                    (id, "s".into(), facts.clone(), Some(1), None, None, path, at)
+                })
+                .collect()
+        };
+        let (catalogues, gate) = (HashMap::new(), Default::default());
+        let seen = |row: Result<JudgedRow>| {
+            let row = row.unwrap();
+            (row.archive_id, row.path, row.status)
+        };
+        for count in [0, 1, PART - 1, PART, PART + 1, PART * 2, PART * 2 + 1] {
+            let at_once: Vec<_> = judge_rows(rows(count), 1, &catalogues, &gate)
+                .into_iter()
+                .map(seen)
+                .collect();
+            assert_eq!(at_once.len(), count);
+            for threads in [1, 4] {
+                let parts: Vec<_> = judge_in_parts(rows(count), PART, threads, &catalogues, &gate)
+                    .map(seen)
+                    .collect();
+                assert!(parts == at_once, "{count} rows on {threads} threads");
+            }
+        }
     }
 }

@@ -166,8 +166,9 @@ fn choose_with(
     ))
 }
 
-/// Every Ratarmount in the places programs are kept: the search path and the
-/// usual `bin` folders. One kept elsewhere is chosen in Settings.
+/// Every Ratarmount in the places programs are kept, the search path and the
+/// usual `bin` folders, and those this computer's archive mounts run on. One
+/// kept elsewhere is chosen in Settings.
 fn on_this_computer() -> Vec<String> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).collect())
@@ -176,7 +177,15 @@ fn on_this_computer() -> Vec<String> {
     if let Some(home) = std::env::var_os("HOME") {
         dirs.push(Path::new(&home).join(".local/bin"));
     }
-    ratarmounts_in(&dirs)
+    let mut programs = ratarmounts_in(&dirs);
+    for program in crate::dat::archive_mounts::running_ratarmounts() {
+        if let Some(name) = program.to_str()
+            && !programs.iter().any(|known| known == name)
+        {
+            programs.push(name.to_string());
+        }
+    }
+    programs
 }
 
 fn ratarmounts_in(dirs: &[PathBuf]) -> Vec<String> {
@@ -300,6 +309,8 @@ fn judge(program: &str) -> Option<Judged> {
 /// was started before an update still runs the old code. `Some(false)`: tried,
 /// and it reads wrong. `None`: not known. May start a program: never on the
 /// window's thread.
+// Asked by the turns of mounted games, which follow in their own change.
+#[allow(dead_code)]
 pub(crate) fn running_one_reads_right(
     command: &[String],
     running: &Path,

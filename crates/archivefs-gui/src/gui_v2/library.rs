@@ -447,6 +447,8 @@ pub(super) struct VerificationCounts {
     pub verified: usize,
     pub this_session: usize,
     pub previously_matched: usize,
+    /// Not verified, but their title is known ([`Game::only_its_title_is_known`]).
+    pub title_known: usize,
     /// Catalogue results are still being read: no figure is final.
     pub pending: bool,
     /// Catalogue results could not be read: there is no figure.
@@ -498,6 +500,7 @@ impl VerificationCounts {
             }
             counts.disconnected += usize::from(game.storage_disconnected());
             counts.silent += usize::from(game.storage_silent());
+            counts.title_known += usize::from(game.only_its_title_is_known());
             match game.dat_identity_summary() {
                 "Verified" => counts.verified += 1,
                 VERIFIED_THIS_SESSION => counts.this_session += 1,
@@ -567,6 +570,13 @@ impl Game {
         }
     }
 
+    /// Its title is known, by its own file or a saved checksum, and no read
+    /// has verified it. The one rule for every count of such games: never
+    /// counted as verified, and once however many sources give a title.
+    pub fn only_its_title_is_known(&self) -> bool {
+        !self.checks_pending && self.counts_as_a_game() && self.counted_title().is_some()
+    }
+
     /// The known title while nothing else is saved about the game's contents:
     /// any real result says more, and the title is never without its label.
     fn counted_title(&self) -> Option<&archivefs_core::dat::title_without_read::TitleWithoutRead> {
@@ -581,6 +591,14 @@ impl Game {
             && self.weak_storage.is_none()
             && !self.dat_proof_invalidated)
             .then_some(known)
+    }
+
+    /// The title the game's own file gives from inside, while it counts: saved
+    /// earlier, so no file is read for it, and never of a verified game.
+    pub fn title_from_inside(&self) -> Option<&str> {
+        self.counted_title()
+            .filter(|known| known.stands_beside_no_match())
+            .map(|known| known.title.as_str())
     }
 
     fn titled_by_its_file(&self) -> bool {
@@ -1144,6 +1162,21 @@ impl Library {
     /// Everything is in: only now is a count of 0 final.
     pub fn settled(&self) -> bool {
         !self.still_loading() && !self.checks_pending()
+    }
+
+    /// The games of each system whose title is known and not verified. Their
+    /// sum is [`VerificationCounts::title_known`]. `open`: whether a count of
+    /// the collection has the game among those not verified, so that no game
+    /// is in two parts of it.
+    pub(super) fn titles_known(&self, open: impl Fn(i64) -> bool) -> BTreeMap<&str, usize> {
+        let mut systems = BTreeMap::new();
+        for game in &self.games {
+            if !game.only_its_title_is_known() || !open(game.archive.id) {
+                continue;
+            }
+            *systems.entry(game.platform.as_str()).or_default() += 1;
+        }
+        systems
     }
 
     /// What is known of the verified games: the one place that decides it,
@@ -2672,13 +2705,19 @@ mod tests {
         let counts = VerificationCounts::of(std::slice::from_ref(&package));
         let mut unknown = package.clone();
         unknown.title_without_read = None;
+        // Only its own figure differs.
+        assert_eq!((counts.title_known, counts.verified), (1, 0));
+        let counts = VerificationCounts {
+            title_known: 0,
+            ..counts
+        };
         assert_eq!(
             format!("{counts:?}"),
             format!(
                 "{:?}",
                 VerificationCounts::of(std::slice::from_ref(&unknown))
             ),
-            "it counts as it did before"
+            "everything else counts as it did before"
         );
 
         // A real result says more, and has its own label.
@@ -2718,8 +2757,19 @@ mod tests {
             ),
         );
         assert_eq!(image.title_to_read(), "Stunt Track Racer");
+        assert_eq!(image.title_from_inside(), Some("Stunt Track Racer"));
+        let mut verified = image.clone();
+        verified.mark_dat_exact(None);
+        assert_eq!(
+            verified.title_from_inside(),
+            None,
+            "its verified name counts"
+        );
         assert!(image.search.contains("stunt track racer"));
         assert_eq!(image.dat_identity_summary(), "Title known");
+        // Counted once, and never as verified.
+        let counts = VerificationCounts::of(std::slice::from_ref(&image));
+        assert_eq!((counts.title_known, counts.verified), (1, 0));
         assert!(!image.has_current_dat_verification());
         let note = image.title_without_read_note().unwrap();
         for said in [
@@ -2742,6 +2792,7 @@ mod tests {
             let mut other = image.clone();
             other.dat_state = Some(state);
             assert_eq!(other.title_without_read_note(), None, "{state:?}");
+            assert_eq!(VerificationCounts::of(&[other]).title_known, 0);
         }
         image.title = "My own title".into();
         assert_eq!(image.title_to_read(), "My own title");

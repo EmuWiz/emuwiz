@@ -259,6 +259,12 @@ fn images_beside_lha_files_are_read_too() {
 fn only_lha_installs_without_a_catalogue_match_are_read() {
     use crate::amiga_whdload_archive::tests::{provider, stored_lha};
     if provider().is_none() {
+        // GitLab's test job installs it: there, not running is a failure.
+        assert!(
+            std::env::var_os("GITLAB_CI").is_none(),
+            "no 7-Zip reads .lha here"
+        );
+        eprintln!("NOT RUN: no 7-Zip reads .lha here");
         return;
     }
     let lha = |title: &str| {
@@ -390,4 +396,71 @@ fn files_away_or_on_network_storage_are_passed_over() {
     assert!(!super::inside_titles_path(&scanned.library()).exists());
     fs::rename(&aside, &away).unwrap();
     assert_eq!(scanned.read(&|| false).titles, 2);
+}
+
+/// What a rename preview proposes is the same with a title read from inside
+/// and without one: no file name, no readiness and no candidate comes of it,
+/// and the preview reads no more of a game file than without it.
+#[test]
+fn a_title_read_from_inside_changes_nothing_a_rename_preview_proposes() {
+    use crate::dat::rom_organisation::name_sources::{NameSource, RuleGame, preview_by_rule};
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("games");
+    fs::create_dir_all(source.join("amiga")).unwrap();
+    let image = source.join("amiga/MadeUpGame_v1.0.hdf");
+    fs::write(
+        &image,
+        flat_whdload_hdf(&named_whdload_slave("Made Up Game", "1990 Nobody", "1.0")),
+    )
+    .unwrap();
+    let library = root.path().join("library.sqlite3");
+    let mut database = Database::open_or_create(&library).unwrap();
+    scan_and_persist(&mut database, &config(&source, root.path()), "test").unwrap();
+    assert_eq!(database.all_inside_titles().unwrap().len(), 1);
+    let games = [RuleGame {
+        path: image,
+        title: "MadeUpGame_v1.0".into(),
+        platform: "Amiga".into(),
+    }];
+    let rules = [
+        NameSource::Catalogue,
+        NameSource::Cleanup,
+        NameSource::Template("{title} {n}".into()),
+    ];
+    let preview = || {
+        let reads = crate::dat::rename_apply::identity::full_reads();
+        let all = rules.each_ref().map(|rule| {
+            let rows = preview_by_rule(
+                &database,
+                &games,
+                rule,
+                &Default::default(),
+                &Default::default(),
+                1,
+                &Default::default(),
+                false,
+            );
+            let row = &rows[0];
+            let to = (row.preview.as_ref())
+                .map(|preview| preview.new_file_name.clone())
+                .map_err(Clone::clone);
+            (
+                row.proposed.clone(),
+                row.agreed.clone(),
+                row.candidates.clone(),
+                to,
+            )
+        });
+        let reads = crate::dat::rename_apply::identity::full_reads() - reads;
+        (all, reads)
+    };
+    let with = preview();
+    let by_catalogue = &with.0[0];
+    assert!(
+        by_catalogue.3.is_err() && by_catalogue.1.is_none(),
+        "{by_catalogue:?}"
+    );
+    fs::remove_file(super::inside_titles_path(&library)).unwrap();
+    assert!(database.all_inside_titles().unwrap().is_empty());
+    assert_eq!(preview(), with);
 }

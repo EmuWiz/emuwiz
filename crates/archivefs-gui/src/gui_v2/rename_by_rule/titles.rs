@@ -184,34 +184,47 @@ pub(super) fn probe_read_only(rows: &[RuleRow]) {
     }
 }
 
-/// Title text each game's own file gave (a disc header). Set when a preview
-/// starts, from the library's saved identity report. Never a catalogue name.
-/// The bool is true for a raw header name (upper case, cut short): offered
-/// only where the game still has just its file name for a title.
+/// Where in the game's own file its title was read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DetectedFrom {
+    /// A disc header's title.
+    Header,
+    /// A raw header name (upper case, cut short): offered only where the game
+    /// still has just its file name for a title.
+    RawHeader,
+    /// The install inside an Amiga image or archive names its game. Offered
+    /// only where the title is still the file name, and for any such game,
+    /// also one whose file may be renamed: no catalogue lists these files, so
+    /// most never get a catalogue name.
+    Inside,
+}
+
+/// Title text each game's own file gave. Set when a preview starts, from what
+/// the library has saved. Never a catalogue name, never a file name.
 #[cfg(not(test))]
-static DETECTED: std::sync::RwLock<Option<HashMap<PathBuf, (String, bool)>>> =
+static DETECTED: std::sync::RwLock<Option<HashMap<PathBuf, (String, DetectedFrom)>>> =
     std::sync::RwLock::new(None);
 
 // Each test has its own: every preview a test starts replaces the whole map,
 // so one shared by the process let one test empty another's titles.
 #[cfg(test)]
 thread_local! {
-    static DETECTED: std::cell::RefCell<Option<HashMap<PathBuf, (String, bool)>>> =
+    static DETECTED: std::cell::RefCell<Option<HashMap<PathBuf, (String, DetectedFrom)>>> =
         const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(not(test))]
-pub(super) fn set_detected(titles: HashMap<PathBuf, (String, bool)>) {
+pub(super) fn set_detected(titles: HashMap<PathBuf, (String, DetectedFrom)>) {
     *DETECTED.write().unwrap_or_else(|e| e.into_inner()) = Some(titles);
 }
 
 #[cfg(test)]
-pub(super) fn set_detected(titles: HashMap<PathBuf, (String, bool)>) {
+pub(super) fn set_detected(titles: HashMap<PathBuf, (String, DetectedFrom)>) {
     DETECTED.with(|detected| *detected.borrow_mut() = Some(titles));
 }
 
 #[cfg(not(test))]
-fn detected_for(path: &Path) -> Option<(String, bool)> {
+fn detected_for(path: &Path) -> Option<(String, DetectedFrom)> {
     DETECTED
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -220,7 +233,7 @@ fn detected_for(path: &Path) -> Option<(String, bool)> {
 }
 
 #[cfg(test)]
-fn detected_for(path: &Path) -> Option<(String, bool)> {
+fn detected_for(path: &Path) -> Option<(String, DetectedFrom)> {
     DETECTED.with(|detected| {
         detected
             .borrow()
@@ -229,12 +242,47 @@ fn detected_for(path: &Path) -> Option<(String, bool)> {
     })
 }
 
+/// Whether this game may be given the title its file gave: one whose title is
+/// all that can change, and one named from inside that has no verified name
+/// and is not about to be renamed.
+fn may_use_detected(row: &RuleRow) -> bool {
+    if detected_for(&row.source).is_some_and(|(_, from)| from == DetectedFrom::Inside) {
+        row.preview.is_err() && verified_name(row).is_none()
+    } else {
+        row_title_only(row)
+    }
+}
+
+/// The title read from inside the file that the row offers now: nothing while
+/// another new title stands.
+pub(super) fn inside_to_offer(row: &RuleRow, kind: RuleKind, titles: &Titles) -> Option<String> {
+    let (_, from) = detected_for(&row.source)?;
+    (from == DetectedFrom::Inside
+        && may_use_detected(row)
+        && new_title(row, kind, titles).is_none())
+    .then(|| detected_title(row))?
+    .filter(|title| *title != row.title)
+}
+
+/// The line that offers it. True when the person chooses it.
+pub(super) fn offer_inside(ui: &mut egui::Ui, title: &str) -> bool {
+    ui.label(
+        egui::RichText::new(format!(
+            "Suggested title: {title} (read from the file, not verified)"
+        ))
+        .size(page_kit::SMALL),
+    );
+    ui.small_button("Use this title")
+        .on_hover_text(OWN_TITLE_HOVER)
+        .clicked()
+}
+
 /// The detected title to offer for this game: a raw header name only while
 /// the library title is still the bare file name (or empty), never against a
 /// catalogue name or a title the person typed.
 pub(super) fn detected_title(row: &RuleRow) -> Option<String> {
-    let (title, raw) = detected_for(&row.source)?;
-    if !raw {
+    let (title, from) = detected_for(&row.source)?;
+    if from == DetectedFrom::Header {
         return Some(title);
     }
     let stem = row
@@ -249,7 +297,7 @@ pub(super) fn detected_title(row: &RuleRow) -> Option<String> {
 /// The title a game's saved identity report read from the file itself.
 pub(super) fn detected_from_report(
     report: &archivefs_core::game_identity::GameIdentityReport,
-) -> Option<(String, bool)> {
+) -> Option<(String, DetectedFrom)> {
     use archivefs_core::game_identity::IdentityKind;
     report
         .evidence
@@ -262,8 +310,22 @@ pub(super) fn detected_from_report(
         })
         .find_map(|item| {
             let title = clean_new_title(item.value.as_deref()?).ok()?;
-            Some((title, item.kind == IdentityKind::N64ImageName))
+            let from = if item.kind == IdentityKind::N64ImageName {
+                DetectedFrom::RawHeader
+            } else {
+                DetectedFrom::Header
+            };
+            Some((title, from))
         })
+}
+
+/// The title a game's own file gave, from what the library has saved.
+pub(super) fn detected_of(game: &crate::gui_v2::library::Game) -> Option<(String, DetectedFrom)> {
+    let report = game.archive.identity_report.as_ref();
+    report.and_then(detected_from_report).or_else(|| {
+        let title = clean_new_title(game.title_from_inside()?).ok()?;
+        Some((title, DetectedFrom::Inside))
+    })
 }
 
 /// Which games the person chose to give their detected title. The one place
@@ -536,7 +598,11 @@ pub(super) fn new_title(row: &RuleRow, kind: RuleKind, titles: &Titles) -> Optio
         return (new.text() != row.title).then_some(new);
     }
     if !row_title_only(row) {
-        return None;
+        // Its file may get a name; its title can be the one from inside.
+        return (titles.detected.is_accepted(&row.source) && may_use_detected(row))
+            .then(|| detected_title(row))?
+            .filter(|title| *title != row.title)
+            .map(NewTitle::Detected);
     }
     // A catalogue candidate carries its audit; a rule's result does not.
     let rule = row
@@ -574,6 +640,8 @@ pub(in crate::gui_v2) struct Titles {
     /// The row whose title is being typed, and the text so far.
     pub editing: Option<(PathBuf, String)>,
     pub confirming: bool,
+    /// The preview began before the library had read all its titles.
+    pub detected_unread: bool,
     running: Option<Receiver<Outcome>>,
     /// What the page said of the last title change: with it stands the way to
     /// its Undo.
@@ -628,7 +696,7 @@ fn apply(
                 NewTitle::Verified(c) => TitleOrigin::VerifiedCatalogue(c.label),
                 NewTitle::Suggested(c) => TitleOrigin::SuggestedCatalogue(c.label),
                 NewTitle::Detected(_) => {
-                    TitleOrigin::DetectedFromFile("the file's own header".into())
+                    TitleOrigin::DetectedFromFile("the game's own file".into())
                 }
             };
             TitleRequest {
@@ -870,7 +938,7 @@ pub(super) fn controls(ui: &mut egui::Ui, state: &mut RuleState, busy: bool) {
             .rows
             .iter()
             .filter(|row| {
-                row_title_only(row)
+                may_use_detected(row)
                     && !state.excluded.contains(&row.source)
                     && !state.titles.detected.is_accepted(&row.source)
                     && new_title(row, state.effective_kind(), &state.titles).is_none()

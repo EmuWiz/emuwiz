@@ -180,7 +180,7 @@ pub(crate) struct Member {
 static READS_RIGHT: Mutex<BTreeMap<PathBuf, (Instant, bool)>> = Mutex::new(BTreeMap::new());
 /// What was found out about a running program, by its process and its start.
 /// It stays true for as long as that process runs.
-static FOUND_OUT: Mutex<BTreeMap<(u32, u64), bool>> = Mutex::new(BTreeMap::new());
+static FOUND_OUT: Mutex<BTreeMap<(u32, SystemTime), bool>> = Mutex::new(BTreeMap::new());
 
 /// Whether every program that serves `path` was tried and reads a ZIP right,
 /// so that its games need not be read one at a time. Not known counts as no.
@@ -202,7 +202,7 @@ fn reads_right(mounts: &ArchiveMounts, path: &Path) -> bool {
     let right = mounts.servers(path).is_some_and(|servers| {
         servers.iter().all(|server| {
             let found = || FOUND_OUT.lock().unwrap_or_else(PoisonError::into_inner);
-            let key = (server.pid, server.began);
+            let key = (server.pid, server.since);
             if let Some(right) = found().get(&key) {
                 return *right;
             }

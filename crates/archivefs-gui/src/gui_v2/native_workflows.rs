@@ -4622,6 +4622,7 @@ impl NativeWorkflows {
         let library = identification.library;
         if part == StatusPart::Top {
             page.note_outcome_of_suggested(identification.by_system.as_ref());
+            page.note_system_tallies(identification.tallies.as_ref());
         }
         let status = page.workflow_status(identification);
         let list = &mut self.app.sources_ui.dat_sources_ui;

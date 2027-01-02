@@ -191,6 +191,9 @@ pub(super) fn show_system(
             if let Some(needed) = &row.needed {
                 ui.label(needed_sentence(needed));
             }
+            if !row.lists.asked.is_empty() || !row.lists.left_out.is_empty() {
+                your_systems::show_lists(ui, &system, &row.lists);
+            }
         }
         None if view.coverage_loading => {
             ui.weak("Looking up what there is for this system\u{2026}");
