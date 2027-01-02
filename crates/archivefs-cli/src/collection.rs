@@ -10,6 +10,7 @@ use archivefs_core::collection_intelligence::{
     EvidenceClass, EvidenceTier, LinkGrade, Progress, ReconcileRequest, ReconciliationReport,
     RecordSet, reconcile,
 };
+use archivefs_core::dat::archive_mounts::{ArchiveMounts, StorageKind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
@@ -357,8 +358,10 @@ reads no game content and changes nothing. Output: one JSON object per line.
 
   --rename <system>   also run the Rename page's own preview (catalogue names)
                       for every game of that system, and count what it would
-                      do and why not (repeatable). Games in FUSE mounts are
-                      skipped and counted.
+                      do and why not (repeatable). Games in mounted
+                      collections of archives on this computer are counted
+                      as read-only. Games on storage that is, or may be, on a
+                      network are not asked: they are counted as left out.
   --carry-over        first do what the app's start does: move saved results
                       to renamed lists of the same content (reads no game).
                       WRITES the database given: use it on a copy only.";
@@ -692,18 +695,21 @@ fn settle(args: Vec<String>) -> Outcome {
     Ok(())
 }
 
-/// FUSE mount points, from this process's own mount table.
-fn fuse_mounts() -> Vec<PathBuf> {
-    std::fs::read_to_string("/proc/self/mounts")
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split(' ');
-            let (_, point, kind) = (fields.next()?, fields.next()?, fields.next()?);
-            kind.starts_with("fuse")
-                .then(|| PathBuf::from(point.replace("\\040", " ")))
-        })
-        .collect()
+/// Why a game's storage is left out of the table, or `None` when it is asked
+/// like any other. A game in a mounted collection of this computer's own
+/// archives is asked too: it is then counted as read-only, not skipped. What
+/// is, or may be, on a network is never asked for a count. Left out says
+/// nothing about whether the game is there.
+fn storage_left_out(kind: StorageKind) -> Option<&'static str> {
+    match kind {
+        StorageKind::LocalDisk | StorageKind::ArchiveCollection { local: true } => None,
+        StorageKind::ArchiveCollection { local: false } => {
+            Some("a mounted collection whose archives are not known to be on this computer")
+        }
+        StorageKind::Network => Some("on a network"),
+        StorageKind::OtherFuse => Some("storage that does not say what is behind it"),
+        StorageKind::NotKnown => Some("storage that cannot be told without opening it"),
+    }
 }
 
 /// The Rename page's own preview, per system: how many games it would
@@ -719,21 +725,21 @@ fn rename_eligibility(
     use archivefs_core::dat::rom_organisation::{game_rename, name_sources};
     use std::collections::BTreeMap;
     let db = archivefs_core::Database::open_read_only(database)?;
-    let fuse = fuse_mounts();
+    let mounts = ArchiveMounts::load();
     let archives = db.load_archives()?;
     let saves = game_rename::RetroArchSaveLocations::discover();
     for system in systems {
-        let mut skipped_fuse = 0usize;
+        let mut left_out: BTreeMap<&'static str, usize> = BTreeMap::new();
         let games: Vec<name_sources::RuleGame> = archives
             .iter()
             .filter(|game| game.last_verified_missing_at.is_none())
             .filter(|game| game.platform.as_deref() == Some(system.as_str()))
             .filter(|game| {
-                let inside = fuse
-                    .iter()
-                    .any(|point| game.absolute_path.starts_with(point));
-                skipped_fuse += usize::from(inside);
-                !inside
+                let why = storage_left_out(mounts.kind_reached(&game.absolute_path));
+                if let Some(why) = why {
+                    *left_out.entry(why).or_default() += 1;
+                }
+                why.is_none()
             })
             .map(|game| name_sources::RuleGame {
                 path: game.absolute_path.clone(),
@@ -742,7 +748,7 @@ fn rename_eligibility(
             })
             .collect();
         let control = name_sources::PreviewControl {
-            collection_mounts: archivefs_core::dat::archive_mounts::ArchiveMounts::load(),
+            collection_mounts: mounts.clone(),
             ..Default::default()
         };
         let mut outcome: BTreeMap<String, usize> = BTreeMap::new();
@@ -800,7 +806,7 @@ fn rename_eligibility(
                 "kind": "rename",
                 "system": system,
                 "games": games.len(),
-                "skipped_in_fuse_mounts": skipped_fuse,
+                "left_out_by_storage": left_out,
                 "seconds": started.elapsed().as_secs(),
                 "outcome": outcome,
                 "groups": groups,
@@ -960,4 +966,28 @@ fn standings(args: Vec<String>) -> Outcome {
         })
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+
+    #[test]
+    fn only_what_is_surely_on_this_computer_is_asked() {
+        for asked in [
+            StorageKind::LocalDisk,
+            StorageKind::ArchiveCollection { local: true },
+        ] {
+            assert_eq!(storage_left_out(asked), None, "{asked:?}");
+        }
+        for left in [
+            StorageKind::ArchiveCollection { local: false },
+            StorageKind::Network,
+            StorageKind::OtherFuse,
+            StorageKind::NotKnown,
+        ] {
+            let why = storage_left_out(left).expect("left out");
+            assert!(!why.contains("missing"), "{why}");
+        }
+    }
 }

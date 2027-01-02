@@ -66,6 +66,78 @@ impl Machine {
     }
 }
 
+/// The owner's machine: Ryujinx is installed as `app.ryujinx.Ryujinx`, which
+/// EmuWiz did not know, so it said Ryujinx was not installed.
+#[test]
+fn the_newer_flatpak_name_is_the_same_emulator_with_its_own_profile() {
+    let m = machine(false);
+    let deployed = m
+        .root
+        .join("home/.local/share/flatpak/app/app.ryujinx.Ryujinx/current/active");
+    fs::create_dir_all(&deployed).unwrap();
+    fs::write(deployed.join("metadata"), "[Application]\n").unwrap();
+    let program = m.root.join("bin/flatpak");
+    fs::write(&program, "#!/bin/sh\n").unwrap();
+    fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+    let found = discover(&m.roots).unwrap();
+    assert_eq!(
+        found.installation,
+        LaunchInstallation::Flatpak {
+            app_id: "app.ryujinx.Ryujinx".into()
+        }
+    );
+    assert_eq!(
+        found.profile,
+        m.root
+            .join("home/.var/app/app.ryujinx.Ryujinx/config/Ryujinx")
+    );
+    assert_eq!(
+        crate::emulator_lifecycle::flatpak_emulator_id("app.ryujinx.Ryujinx"),
+        Some("Ryujinx")
+    );
+}
+
+/// A Flatpak EmuWiz learned of later never takes the place of the Ryujinx a
+/// player already plays with: that one keeps its own folder and saves.
+#[test]
+fn the_newer_flatpak_name_never_replaces_the_ryujinx_in_use() {
+    let installs: [fn(&Machine) -> PathBuf; 2] = [
+        |m| m.root.join("home/Applications/Ryujinx.AppImage"),
+        |m| m.root.join("bin").join(NATIVE_NAMES[0]),
+    ];
+    for place in installs {
+        // `machine(true)` has the Flatpak program; its Ryujinx is renamed.
+        let m = machine(true);
+        let apps = m.root.join("home/.local/share/flatpak/app");
+        fs::rename(apps.join(FLATPAK_APP_ID), apps.join("app.ryujinx.Ryujinx")).unwrap();
+        let alone = discover(&m.roots).unwrap();
+        assert!(matches!(
+            alone.installation,
+            LaunchInstallation::Flatpak { .. }
+        ));
+        let in_use = place(&m);
+        fs::create_dir_all(in_use.parent().unwrap()).unwrap();
+        fs::write(&in_use, b"\x7fELF\x02\x01\x01\x00AI\x02 Ryujinx").unwrap();
+        fs::set_permissions(&in_use, fs::Permissions::from_mode(0o755)).unwrap();
+        let found = discover(&m.roots).unwrap();
+        assert_eq!(found.executable, in_use);
+        assert_eq!(found.profile, m.root.join("home/.config/Ryujinx"));
+        // The one EmuWiz always knew stays first, as it was.
+        fs::create_dir_all(apps.join(FLATPAK_APP_ID)).unwrap();
+        fs::rename(
+            apps.join("app.ryujinx.Ryujinx/current"),
+            apps.join(FLATPAK_APP_ID).join("current"),
+        )
+        .unwrap();
+        assert_eq!(
+            discover(&m.roots).unwrap().installation,
+            LaunchInstallation::Flatpak {
+                app_id: FLATPAK_APP_ID.into()
+            }
+        );
+    }
+}
+
 /// Name, size and modification time of everything in `folder`.
 fn listing(folder: &Path) -> Vec<(OsString, u64, std::time::SystemTime)> {
     let mut entries: Vec<_> = fs::read_dir(folder)

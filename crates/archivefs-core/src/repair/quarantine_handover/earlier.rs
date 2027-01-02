@@ -250,6 +250,9 @@ fn pass_one_on(
         earlier: Some(Vec::new()),
         ..Record::default()
     });
+    if record.copies.is_empty() {
+        record.database = library.to_path_buf();
+    }
     let chosen = record.earlier.get_or_insert_default();
     if chosen.iter().any(|(was_at, _)| *was_at == choice.was_at) {
         return Err("its favourites and history are passed on already".into());
@@ -257,16 +260,28 @@ fn pass_one_on(
     chosen.push((choice.was_at.clone(), choice.kept.clone()));
     record.settled = false;
     save(&path, &record)?;
-    if bring_in_line(journal_dir, &receipt)? > 0 {
-        return Ok(());
-    }
-    // Nothing was handed over, so the choice does not stand either.
-    if let Some(mut record) = load(&path)? {
-        if let Some(chosen) = &mut record.earlier {
-            chosen.retain(|(was_at, _)| *was_at != choice.was_at);
+    let outcome = bring_in_line(journal_dir, &receipt);
+    let Some(mut record) = load(&path)? else {
+        return Err("its record is gone".into());
+    };
+    // Of this copy: another one of the receipt may have been finished too.
+    match record.copies.iter().find(|one| one.was_at == choice.was_at) {
+        Some(copy) if copy.done => return Ok(()),
+        // Begun and not known to be complete: the next start settles it.
+        Some(_) => {
+            return Err(format!(
+                "{}. EmuWiz finishes it the next time it starts",
+                outcome.err().unwrap_or_else(|| "it was cut short".into())
+            ));
         }
-        save(&path, &record)?;
+        None => {}
     }
+    // Nothing of it was handed over, so the choice does not stand either.
+    if let Some(chosen) = &mut record.earlier {
+        chosen.retain(|(was_at, _)| *was_at != choice.was_at);
+    }
+    save(&path, &record)?;
+    outcome?;
     Err("the library has no record of one of the two copies any more".into())
 }
 

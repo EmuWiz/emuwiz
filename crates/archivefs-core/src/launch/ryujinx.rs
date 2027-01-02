@@ -38,6 +38,9 @@ use super::process_spawn::{
 pub const ADAPTER_ID: &str = "ryujinx";
 pub const PLATFORM_ID: &str = "Switch";
 pub const FLATPAK_APP_ID: &str = "io.github.ryubing.Ryujinx";
+/// Every Flatpak name Ryujinx is installed under, in the order looked for.
+/// Each keeps its own profile folder.
+pub const FLATPAK_APP_IDS: &[&str] = &[FLATPAK_APP_ID, "app.ryujinx.Ryujinx"];
 /// Inside the profile folder. Checked for existence only.
 pub const KEYS_FILE: &str = "system/prod.keys";
 /// What a person does about missing keys, in Ryujinx's own words.
@@ -48,7 +51,7 @@ const NATIVE_NAMES: [&str; 2] = ["Ryujinx", "ryujinx"];
 pub const RYUJINX: KnownEmulator = KnownEmulator {
     id: "Ryujinx",
     appimage_stems: &["ryujinx"],
-    flatpak_ids: &[FLATPAK_APP_ID],
+    flatpak_ids: FLATPAK_APP_IDS,
     portable_markers: &[],
 };
 
@@ -96,6 +99,16 @@ impl Installation {
         std::fs::metadata(self.keys_path()).is_ok_and(|keys| keys.is_file() && keys.len() > 0)
     }
 
+    /// What is missing, where it belongs and what to do.
+    #[must_use]
+    pub fn keys_missing_words(&self) -> String {
+        format!(
+            "Ryujinx is installed ({}) but has no keys yet, so it cannot start a game. {KEYS_HOW_TO} (Checked for: {})",
+            self.kind_label(),
+            self.keys_path().display()
+        )
+    }
+
     /// "Flatpak", "AppImage" or "installed program", for a status line.
     #[must_use]
     pub fn kind_label(&self) -> &'static str {
@@ -112,36 +125,56 @@ fn executable_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
-/// The Ryujinx to use: the Flatpak first (the one EmuWiz installs and
-/// updates), then an AppImage in `~/Applications`, then a program on `PATH`.
-/// `Err` is a plain reason.
+/// The Ryujinx to use: the Flatpak EmuWiz installs and updates first, then an
+/// AppImage in `~/Applications`, then a program on `PATH`. A Flatpak under
+/// another name comes last: EmuWiz learned of it later, and it must not take
+/// the place of the Ryujinx a player already uses, which has other saves and
+/// (for now) cannot be chosen back. `Err` is a plain reason.
 pub fn discover(roots: &Roots) -> Result<Installation, String> {
-    if discover_flatpaks(&RYUJINX, &roots.known)
-        .iter()
-        .any(|found| found.app_id == FLATPAK_APP_ID)
-    {
+    if let Some(found) = flatpak(roots, |app_id| app_id == FLATPAK_APP_ID) {
+        return found;
+    }
+    if let Some(found) = program(roots) {
+        return Ok(found);
+    }
+    flatpak(roots, |_| true).unwrap_or_else(|| {
+        Err("Ryujinx is not installed. Install it from Emulators, then re-check this game.".into())
+    })
+}
+
+/// The first installed Flatpak whose name is `wanted`.
+fn flatpak(roots: &Roots, wanted: impl Fn(&str) -> bool) -> Option<Result<Installation, String>> {
+    let found = discover_flatpaks(&RYUJINX, &roots.known)
+        .into_iter()
+        .find(|found| wanted(&found.app_id))?;
+    let installation = || {
         let executable = flatpak_binary(&roots.known).ok_or_else(|| {
             "Ryujinx is installed as a Flatpak, but the flatpak program itself was not found. Install Flatpak, then re-check.".to_string()
         })?;
-        return Ok(Installation {
+        Ok(Installation {
             executable,
             installation: LaunchInstallation::Flatpak {
-                app_id: FLATPAK_APP_ID.into(),
+                app_id: found.app_id.clone(),
             },
             profile: roots
                 .known
                 .home
                 .join(".var/app")
-                .join(FLATPAK_APP_ID)
+                .join(&found.app_id)
                 .join("config/Ryujinx"),
-        });
-    }
+        })
+    };
+    Some(installation())
+}
+
+/// An AppImage in `~/Applications`, then a program on `PATH`.
+fn program(roots: &Roots) -> Option<Installation> {
     let profile = roots.config_home.join("Ryujinx");
     if let Some(appimage) = discover_appimages(&RYUJINX, &roots.known)
         .into_iter()
         .next()
     {
-        return Ok(Installation {
+        return Some(Installation {
             executable: appimage.path,
             installation: LaunchInstallation::AppImage {
                 extract_and_run: false,
@@ -160,9 +193,6 @@ pub fn discover(roots: &Roots) -> Result<Installation, String> {
             executable,
             installation: LaunchInstallation::Native,
             profile,
-        })
-        .ok_or_else(|| {
-            "Ryujinx is not installed. Install it from Emulators, then re-check this game.".into()
         })
 }
 
@@ -227,11 +257,7 @@ impl Refusal {
     pub fn explanation(&self) -> String {
         match self {
             Self::NotInstalled(why) | Self::Game(why) => why.clone(),
-            Self::KeysMissing(installation) => format!(
-                "Ryujinx is installed ({}) but has no keys yet, so it cannot start a game. {KEYS_HOW_TO} (Checked for: {})",
-                installation.kind_label(),
-                installation.keys_path().display()
-            ),
+            Self::KeysMissing(installation) => installation.keys_missing_words(),
         }
     }
 }

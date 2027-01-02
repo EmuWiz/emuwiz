@@ -9,8 +9,8 @@ use archivefs_core::launch::{
     build_vice_command_plan, preflight_vice_launch, spawn_vice,
 };
 use archivefs_core::patch_manager::{
-    ViceC64ExecutableKind, ViceProfileDiscoveryRoots, discover_vice_profiles,
-    resolve_vice_native_launch_binding,
+    ViceC64ExecutableKind, ViceProfileDiscoveryRoots, discover_vice_profiles, one_vice_per_install,
+    resolve_vice_native_launch_binding, vice_start_script_target,
 };
 use sha2::Digest;
 
@@ -35,6 +35,9 @@ pub(crate) struct Request {
     roots: ViceProfileDiscoveryRoots,
     evidence: Evidence,
     executable_sha256: String,
+    /// The VICE a person's own start script runs, with its checksum: checked
+    /// again before the script is started.
+    behind_script: Option<(PathBuf, String)>,
 }
 
 fn identity(evidence: &Evidence) -> CanonicalIdentityStatus {
@@ -103,7 +106,7 @@ impl Context {
         supported_digest: &str,
     ) -> Result<Self, String> {
         let mut profiles = Vec::new();
-        for profile in discover_vice_profiles(&roots).profiles {
+        for profile in one_vice_per_install(discover_vice_profiles(&roots)).profiles {
             let Some(executable) = &profile.executable else {
                 continue;
             };
@@ -113,7 +116,18 @@ impl Context {
             let (bytes, executable_identity) =
                 read_regular(&executable.path, MAX_EXECUTABLE_BYTES)?;
             let digest = crate::gui_v2::vice_evidence::hex(&sha2::Sha256::digest(&bytes));
-            if digest != supported_digest {
+            // A start script that only names the ROMs is judged by the VICE it
+            // runs; anything else by its own bytes.
+            let behind_script = match vice_start_script_target(&executable.path) {
+                Some(program) => {
+                    let (bytes, _) = read_regular(&program, MAX_EXECUTABLE_BYTES)?;
+                    let digest = crate::gui_v2::vice_evidence::hex(&sha2::Sha256::digest(&bytes));
+                    Some((program, digest))
+                }
+                None => None,
+            };
+            let vice_digest = behind_script.as_ref().map_or(&digest, |(_, digest)| digest);
+            if vice_digest != supported_digest {
                 continue;
             }
             let CanonicalIdentityStatus::Resolved(id) = identity(&evidence) else {
@@ -132,6 +146,7 @@ impl Context {
                 roots: roots.clone(),
                 evidence: evidence.clone(),
                 executable_sha256: digest,
+                behind_script,
             };
             preflight_vice_launch(&request.launch, &roots, &identity(&evidence))
                 .map_err(|e| e.detail)?;
@@ -324,6 +339,14 @@ impl Request {
                 != self.executable_sha256
         {
             return Err("VICE was not started: executable changed; refresh readiness.".into());
+        }
+        if let Some((program, digest)) = &self.behind_script {
+            let (bytes, _) = read_regular(program, MAX_EXECUTABLE_BYTES)?;
+            if vice_start_script_target(&self.launch.expected_executable).as_ref() != Some(program)
+                || crate::gui_v2::vice_evidence::hex(&sha2::Sha256::digest(&bytes)) != *digest
+            {
+                return Err("VICE was not started: the VICE your start script runs changed; refresh readiness.".into());
+            }
         }
         let command = preflight_vice_launch(&self.launch, &self.roots, &identity(fresh))
             .map_err(|e| format!("VICE was not started: {} ({:?})", e.detail, e.kind))?;

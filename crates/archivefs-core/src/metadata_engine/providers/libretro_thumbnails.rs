@@ -139,7 +139,7 @@ impl ScrapeProvider for LibretroThumbnails {
 
     fn lookup(&self, query: &ScrapeQuery<'_>, _now_unix_seconds: u64) -> ScrapeOutcome {
         let evidence = query.evidence;
-        let Some(system) = evidence.platform.as_deref().and_then(system_folder) else {
+        let Some(system) = evidence.lookup_platform().and_then(system_folder) else {
             return ScrapeOutcome::NotApplicable {
                 detail: "libretro thumbnails has no folder for this platform".to_string(),
             };
@@ -172,7 +172,7 @@ impl ScrapeProvider for LibretroThumbnails {
             // No title of its own: the name is ours, so there is nothing to
             // compare against the catalogue.
             title: None,
-            platform: evidence.platform.clone(),
+            platform: evidence.lookup_platform().map(str::to_string),
             basis: Some(MatchBasis::VerifiedNamePlatform),
             assets,
             ..Default::default()

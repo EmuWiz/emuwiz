@@ -1972,6 +1972,31 @@ fn journal_dir_stamp(dir: &Path) -> u64 {
     hasher.finish()
 }
 
+/// When a page being built reads the rename records. There can be hundreds of
+/// megabytes of them, and a page is also built only to be asked something else.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RenameRecords {
+    Now,
+    /// The app: the first poll has them read, on a worker.
+    WithTheFirstPoll,
+}
+
+/// What the journal folder holds: the visibility index, and the transactions
+/// that can still be acted on.
+struct RecoveryRecords {
+    archive: Result<RecoveryHistoryState, String>,
+    transactions: Vec<archivefs_core::dat::rename_apply::RenameTransaction>,
+}
+
+impl RecoveryRecords {
+    fn read(dir: &Path) -> Self {
+        Self {
+            archive: load_recovery_history_state(dir),
+            transactions: DatSourcesPageState::load_reconciled_recovery_transactions(dir),
+        }
+    }
+}
+
 #[derive(Default)]
 struct RecoveryCleanupChecks {
     shared: Arc<std::sync::Mutex<RecoveryCleanupShared>>,
@@ -4045,6 +4070,8 @@ pub(crate) struct DatSourcesPageState {
     /// read, and when it was last looked at (see `refresh_recovery_if_changed`).
     recovery_stamp: Option<u64>,
     recovery_stamp_checked: Option<std::time::Instant>,
+    /// The records being read on a worker (see `read_recovery_apart`).
+    recovery_read: Option<std::sync::mpsc::Receiver<RecoveryRecords>>,
     /// The error from the last failed attempt to persist a "Leave
     /// untouched" resolution to a journal (disk I/O, an unreadable
     /// journal, …). `None` on success or before any attempt.
@@ -4118,6 +4145,7 @@ impl DatSourcesPageState {
             transaction_dir,
             managed_config_path,
             managed_root,
+            RenameRecords::WithTheFirstPoll,
         );
         state.start_no_intro_check();
         state
@@ -4166,6 +4194,7 @@ impl DatSourcesPageState {
             Ok(transaction_dir),
             managed_config_path,
             managed_root,
+            RenameRecords::Now,
         )
     }
 
@@ -4179,6 +4208,7 @@ impl DatSourcesPageState {
         transaction_dir: Result<PathBuf, String>,
         managed_config_path: PathBuf,
         managed_root: PathBuf,
+        records: RenameRecords,
     ) -> Self {
         let (transaction_dir, journal_dir_unavailable) = match transaction_dir {
             Ok(dir) => (dir, None),
@@ -4234,13 +4264,13 @@ impl DatSourcesPageState {
         // already-running page, so a transaction rediscovered after a
         // restart can never disagree with one the page had open the whole
         // time - see `load_reconciled_recovery_transactions`.
-        let mut recovery_transactions = if journal_dir_unavailable.is_some() {
+        let read_now = records == RenameRecords::Now && journal_dir_unavailable.is_none();
+        let mut recovery_transactions = if !read_now {
             Vec::new()
         } else {
             Self::load_reconciled_recovery_transactions(&transaction_dir)
         };
-        let (recovery_archive_state, recovery_archive_error) = if journal_dir_unavailable.is_some()
-        {
+        let (recovery_archive_state, recovery_archive_error) = if !read_now {
             (RecoveryHistoryState::default(), None)
         } else {
             match load_recovery_history_state(&transaction_dir) {
@@ -4390,6 +4420,7 @@ impl DatSourcesPageState {
             apply_job: None,
             recovery_transactions,
             recovery_cleanup: RecoveryCleanupChecks::default(),
+            recovery_read: None,
             recovery_stamp: None,
             recovery_stamp_checked: None,
             recovery_resolution_error: None,
@@ -4566,7 +4597,8 @@ impl DatSourcesPageState {
     pub(crate) fn look_again(&self, context: &egui::Context, changed: bool) {
         let reading = self.catalogue_check.is_some()
             || self.tosec_managed_reading.is_some()
-            || !self.marking_stale.is_empty();
+            || !self.marking_stale.is_empty()
+            || self.recovery_read.is_some();
         if self.is_busy() || reading || self.file_looks.is_looking() {
             context.request_repaint_after(std::time::Duration::from_millis(100));
         } else if changed {
@@ -4829,7 +4861,7 @@ impl DatSourcesPageState {
     /// listed as-is, eligible for rollback.
     fn refresh_recovery_if_changed(&mut self) {
         const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(1000);
-        if self.journal_dir_unavailable.is_some() {
+        if self.journal_dir_unavailable.is_some() || self.recovery_read.is_some() {
             return;
         }
         if self.recovery_stamp.is_some()
@@ -4844,7 +4876,52 @@ impl DatSourcesPageState {
             self.recovery_stamp_checked = Some(std::time::Instant::now());
             return;
         }
-        self.refresh_recovery();
+        if !(self.recovery_cleanup.background && self.read_recovery_apart(now)) {
+            self.refresh_recovery();
+        }
+    }
+
+    /// Has the records read on a worker; the list stays as it was until they
+    /// are there. `stamp` was taken before, so a change made while reading is
+    /// seen again. False when no worker could be started.
+    fn read_recovery_apart(&mut self, stamp: u64) -> bool {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let dir = self.transaction_dir.clone();
+        let started = std::thread::Builder::new()
+            .name("rename-records".into())
+            .spawn(move || {
+                let _ = sender.send(RecoveryRecords::read(&dir));
+            })
+            .is_ok();
+        if started {
+            self.recovery_stamp = Some(stamp);
+            self.recovery_stamp_checked = Some(std::time::Instant::now());
+            self.recovery_read = Some(receiver);
+        }
+        started
+    }
+
+    /// Takes up what the worker read. True when the list was replaced.
+    fn poll_recovery_read(&mut self) -> bool {
+        use std::sync::mpsc::TryRecvError;
+        let Some(receiver) = &self.recovery_read else {
+            return false;
+        };
+        match receiver.try_recv() {
+            Ok(records) => {
+                self.recovery_read = None;
+                self.take_recovery(records);
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                // Read again when the folder next changes, not every frame.
+                self.recovery_read = None;
+                self.recovery_archive_error =
+                    Some("The rename records could not be read. Nothing was changed.".into());
+                true
+            }
+        }
     }
 
     fn refresh_recovery(&mut self) {
@@ -4854,7 +4931,14 @@ impl DatSourcesPageState {
         // Taken before reading, so a change made while reading is seen again.
         self.recovery_stamp = Some(journal_dir_stamp(&self.transaction_dir));
         self.recovery_stamp_checked = Some(std::time::Instant::now());
-        match load_recovery_history_state(&self.transaction_dir) {
+        // A read still under way is older than this one.
+        self.recovery_read = None;
+        let records = RecoveryRecords::read(&self.transaction_dir);
+        self.take_recovery(records);
+    }
+
+    fn take_recovery(&mut self, records: RecoveryRecords) {
+        match records.archive {
             Ok(state) => {
                 self.recovery_archive_state = state;
                 self.recovery_archive_error = None;
@@ -4866,7 +4950,7 @@ impl DatSourcesPageState {
                 self.recovery_archive_error = Some(error);
             }
         }
-        let mut recovery = Self::load_reconciled_recovery_transactions(&self.transaction_dir);
+        let mut recovery = records.transactions;
         // The transaction applied this session is already shown by the apply
         // outcome card; do not list it a second time in the recovery list.
         if let Some(outcome) = &self.apply_outcome {
@@ -5059,6 +5143,7 @@ impl DatSourcesPageState {
         // banner appears as soon as the page is entered, and again whenever
         // the journal folder changes. Re-reading and re-parsing every journal
         // on every frame made the window thread read tens of MB per second.
+        changed |= self.poll_recovery_read();
         self.refresh_recovery_if_changed();
         let Some(job) = self.job.as_mut() else {
             return changed;

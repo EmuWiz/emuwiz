@@ -372,6 +372,62 @@ const PSN_GAME_LISTS: &[&str] = &[
     "Sony - PlayStation Vita (PSN) (Content)",
 ];
 
+/// The lists of games Sony sold as packages (`.pkg`), by the exact name of
+/// their header, and the system each game was made for.
+const PLAYSTATION_PACKAGE_LISTS: &[(&str, &str)] = &[
+    ("Sony - PlayStation 3 (PSN) (Content)", "PS3"),
+    (
+        "Sony - PlayStation Vita (PSN) (Content)",
+        "PlayStation Vita",
+    ),
+    ("Sony - PlayStation Portable (PSN) (Encrypted)", "PSP"),
+    (
+        "Sony - PlayStation Portable (PSN) (Minis) (Encrypted)",
+        "PSP",
+    ),
+    ("Sony - PlayStation (PS one Classics) (PSN)", "PSX"),
+    ("Unofficial - Sony - PlayStation 4 (PSN)", "PS4"),
+];
+
+/// The system the games of a list of PlayStation packages were made for;
+/// `None` for any other list. A package is often kept under another
+/// PlayStation than that (a Classic in a PlayStation 3 folder), so this says
+/// nothing about the system it is played on. `name` is the list's own, or the
+/// name an installed pack shows for it.
+pub fn playstation_package_list(name: &str) -> Option<&'static str> {
+    let name = name.trim();
+    let name = name.strip_prefix("No-Intro: ").unwrap_or(name);
+    PLAYSTATION_PACKAGE_LISTS
+        .iter()
+        .find(|(list, _)| *list == name)
+        .map(|(_, made_for)| *made_for)
+}
+
+/// The system a game kept under `platform` was made for, when the lists that
+/// name it are lists of packages made for one other PlayStation. `None`: made
+/// for `platform` itself, or not known.
+pub fn package_made_for<'a>(
+    platform: Option<&str>,
+    lists: impl IntoIterator<Item = &'a str>,
+) -> Option<&'static str> {
+    let platform = platform.filter(|platform| is_playstation(platform))?;
+    let made_for = lists.into_iter().find_map(playstation_package_list)?;
+    (!same_platform(made_for, platform)).then_some(made_for)
+}
+
+/// Whether a package kept under `platform` may be one of any PlayStation.
+pub fn is_playstation(platform: &str) -> bool {
+    ["PSX", "PS2", "PS3", "PS4", "PSP", "PlayStation Vita"]
+        .iter()
+        .any(|system| same_platform(system, platform))
+}
+
+/// Whether `path` is named as a PlayStation package.
+pub fn is_package(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("pkg"))
+}
+
 /// How TOSEC splits the games of one system by region.
 const TOSEC_REGIONS: &[&str] = &["US", "PAL", "JP", "EU", "NTSC"];
 

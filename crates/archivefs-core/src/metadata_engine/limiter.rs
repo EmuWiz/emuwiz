@@ -522,6 +522,8 @@ pub struct RequestLimiter {
     refused: Option<Refused>,
     /// For one run only: the person's daily limits for automatic work.
     background_limits: Arc<BTreeMap<Provider, u32>>,
+    /// For one run only: the same for all providers together.
+    background_total: Option<u32>,
 }
 
 type Refused = Arc<Mutex<BTreeSet<Provider>>>;
@@ -562,6 +564,7 @@ impl RequestLimiter {
         Self {
             refused: None,
             background_limits: Arc::default(),
+            background_total: None,
             shared: Arc::new(Shared {
                 inner: Mutex::new(Inner {
                     clock,
@@ -582,6 +585,7 @@ impl RequestLimiter {
             shared: Arc::clone(&self.shared),
             refused: Some(Refused::default()),
             background_limits: Arc::clone(&self.background_limits),
+            background_total: self.background_total,
         }
     }
 
@@ -592,12 +596,29 @@ impl RequestLimiter {
         self
     }
 
+    /// The same for all providers together: today's requests, whoever asked.
+    pub fn with_background_total(mut self, total: Option<u32>) -> Self {
+        self.background_total = total;
+        self
+    }
+
+    /// Requests sent today (UTC) to all providers together.
+    pub fn used_today_in_all(&self) -> u32 {
+        super::policy::SCRAPE_PROVIDERS
+            .iter()
+            .map(|provider| self.status(*provider).used_today)
+            .fold(0, u32::saturating_add)
+    }
+
     fn over_background_limit(&self, provider: Provider, priority: Priority) -> bool {
         priority == Priority::Background
-            && self
+            && (self
                 .background_limits
                 .get(&provider)
                 .is_some_and(|limit| self.status(provider).used_today >= *limit)
+                || self
+                    .background_total
+                    .is_some_and(|total| self.used_today_in_all() >= total))
     }
 
     /// Sets what the provider allows (from its own account answer or from
@@ -2240,6 +2261,12 @@ mod tests {
             .clone()
             .with_background_limits(BTreeMap::from([(P, 0)]));
         assert!(none.over_background_limit(P, Priority::Background));
+        // The total counts every provider's requests, and holds them all.
+        let total = limiter.clone().with_background_total(Some(1));
+        assert!(total.over_background_limit(Provider::Hasheous, Priority::Background));
+        assert!(!total.over_background_limit(Provider::Hasheous, Priority::Foreground));
+        let more = limiter.clone().with_background_total(Some(2));
+        assert!(!more.over_background_limit(Provider::Hasheous, Priority::Background));
         // Nothing is paused for anyone.
         assert!(limiter.try_acquire(P, Priority::Foreground).is_ok());
     }

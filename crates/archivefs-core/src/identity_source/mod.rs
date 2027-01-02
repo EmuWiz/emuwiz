@@ -37,6 +37,7 @@ pub mod hackhash_identity;
 pub mod hackhash_readiness;
 pub mod hasheous;
 pub mod hashing;
+pub(crate) mod mounted_reads;
 pub use freshness::{
     DatFreshnessAssessment, DatFreshnessComparisonBasis, DatFreshnessComparisonSource,
     DatFreshnessEvidence, DatFreshnessFailureReason, DatFreshnessProvider, DatFreshnessState,

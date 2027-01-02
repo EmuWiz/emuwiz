@@ -2538,6 +2538,383 @@ mod first_matching {
         assert!(g.first_plan().retry.is_empty());
     }
 
+    /// A PlayStation package is matched with the lists of packages of every
+    /// PlayStation: the list gives its title, its folder keeps the system.
+    mod playstation_packages {
+        use super::*;
+
+        const PS3_LIST: &str = "Sony - PlayStation 3 (PSN) (Content)";
+        const PSP_LIST: &str = "Sony - PlayStation Portable (PSN) (Encrypted)";
+
+        /// A registered list: its name, its system and its (title, kind of
+        /// file, content) entries.
+        type List<'a> = (&'a str, Option<&'a str>, &'a [(&'a str, &'a str, &'a [u8])]);
+
+        fn registry(f: &Fixture, lists: &[List<'_>]) -> DatSourceRegistry {
+            let mut registry = DatSourceRegistry::default();
+            for (index, (name, system, games)) in lists.iter().enumerate() {
+                let mut xml = format!(
+                    "<datafile><header><name>{name}</name><description>{name}</description><version>1</version><author>No-Intro</author><homepage>No-Intro</homepage><url>https://www.no-intro.org</url></header>"
+                );
+                for (title, kind, content) in *games {
+                    let sha1: String = Sha1::digest(content)
+                        .iter()
+                        .map(|b| format!("{b:02x}"))
+                        .collect();
+                    xml.push_str(&format!(
+                        "<game name=\"{title}\"><rom name=\"{title}.{kind}\" size=\"{}\" sha1=\"{sha1}\"/></game>",
+                        content.len()
+                    ));
+                }
+                xml.push_str("</datafile>");
+                let path = f.dir.path().join(format!("list-{index}.dat"));
+                std::fs::write(&path, xml).unwrap();
+                let mut entry = DatSourceEntry::new(
+                    format!("list-{index}"),
+                    format!("No-Intro: {name}"),
+                    path,
+                    DatSourceKind::File,
+                );
+                if let Some(system) = system {
+                    entry.set_platform_by_person(Some((*system).into()));
+                }
+                validated(&mut entry);
+                registry.add(entry).unwrap();
+            }
+            registry
+        }
+
+        fn check(f: &Fixture, registry: &DatSourceRegistry) -> FirstMatchPlan {
+            f.sized();
+            let inputs = inputs_for(registry, f);
+            let plan = plan_with(&f.db, inputs);
+            run_with(
+                &f.db,
+                inputs,
+                &plan.plan,
+                10,
+                &AtomicBool::new(false),
+                &|_| {},
+            );
+            plan
+        }
+
+        /// (game, list, state, title) of every saved result.
+        fn results(f: &Fixture) -> Vec<(i64, String, String, String)> {
+            let conn = rusqlite::Connection::open(&f.db).unwrap();
+            conn.prepare("SELECT archive_id, dat_source_id, verification_state, facts_json FROM library_dat_identities ORDER BY archive_id, dat_source_id")
+                .unwrap()
+                .query_map([], |r| {
+                    let facts: serde_json::Value =
+                        serde_json::from_slice(&r.get::<_, Vec<u8>>(3)?).unwrap();
+                    let title = &facts["canonical"]["canonical_dat_name"];
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        title.as_str().unwrap_or_default().to_string(),
+                    ))
+                })
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        }
+
+        fn not_listed(f: &Fixture) -> Vec<(i64, i64)> {
+            let conn = rusqlite::Connection::open(&f.db).unwrap();
+            conn.prepare("SELECT archive_id, catalogue_count FROM dat_catalogue_set_no_matches ORDER BY archive_id")
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        }
+
+        #[test]
+        fn a_package_takes_its_title_from_another_playstations_list_and_keeps_its_system() {
+            let f = Fixture::new();
+            let (classic, disc, own) = (b"a PSP package", b"a PSP disc", b"a PS3 package");
+            let lists = registry(
+                &f,
+                &[
+                    (
+                        PS3_LIST,
+                        Some("PS3"),
+                        &[
+                            ("Own Title (Europe)", "pkg", own),
+                            ("Some Disc (Europe)", "iso", b"never here"),
+                        ],
+                    ),
+                    (
+                        PSP_LIST,
+                        Some("PSP"),
+                        &[
+                            ("Fighter, The (Europe)", "pkg", classic),
+                            ("Other Name (Europe)", "pkg", own),
+                            ("Portable Disc (Europe)", "iso", disc),
+                        ],
+                    ),
+                ],
+            );
+            f.add(1, "EP0000-NPEH00000.pkg", Some(classic), Some("PS3"));
+            f.add(2, "Portable Disc.iso", Some(disc), Some("PS3"));
+            f.add(3, "unlisted.pkg", Some(b"in no list"), Some("PS3"));
+            f.add(4, "own.pkg", Some(own), Some("PS3"));
+            check(&f, &lists);
+
+            let named = |id, list: &str, title: &str| {
+                (
+                    id,
+                    list.to_string(),
+                    "verified_single_match".to_string(),
+                    title.to_string(),
+                )
+            };
+            assert_eq!(
+                results(&f),
+                [
+                    named(1, "list-1", "Fighter, The (Europe)"),
+                    // A disc is compared with its own system's list only.
+                    (
+                        2,
+                        "list-0".to_string(),
+                        "no_match".to_string(),
+                        String::new()
+                    ),
+                    // The system's own list decides where it names the game.
+                    named(4, "list-0", "Own Title (Europe)"),
+                ]
+            );
+            // What no list names is settled for the whole set and not read
+            // again.
+            assert_eq!(not_listed(&f), [(3, 2)]);
+            let again = plan_with(&f.db, inputs_for(&lists, &f));
+            assert!(again.plan.groups.is_empty(), "{:?}", again.plan.groups);
+            let conn = rusqlite::Connection::open(&f.db).unwrap();
+            let moved: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM platform_assignments WHERE platform <> 'PS3'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(moved, 0, "the system stays the folder's");
+            // The saved match counts as one, and says where the game is from
+            // for its pictures; it is no evidence of the package's system.
+            let evidence = Database::open_read_only(&f.db)
+                .unwrap()
+                .current_library_dat_evidence(
+                    &crate::dat::configured_catalogues::configured_catalogues(inputs_for(
+                        &lists, &f,
+                    )),
+                )
+                .unwrap();
+            assert!(evidence.exact.contains_key(&1));
+            assert_eq!(evidence.made_for.get(&1), Some(&"PSP"));
+            assert_eq!(evidence.made_for.get(&4), None);
+            assert!(!evidence.verified_systems.contains_key(&1));
+        }
+
+        /// What [`titles_without_read`] gives, as (game, title, made for),
+        /// with how many files were read for it.
+        fn known(f: &Fixture, lists: &DatSourceRegistry) -> (Vec<(i64, String, String)>, usize) {
+            use crate::dat::configured_catalogues as configured;
+            let inputs = inputs_for(lists, f);
+            let rows = configured::configured_catalogues(inputs);
+            let resolve =
+                |source: &str| configured::resolve_configured_catalogue_in(&rows, source, inputs);
+            crate::identity_source::hashing::FILES_HASHED.with_borrow_mut(Vec::clear);
+            let mut found: Vec<_> = crate::dat::title_without_read::titles_without_read(
+                &Database::open_read_only(&f.db).unwrap(),
+                &rows,
+                &resolve,
+                &Default::default(),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|(id, known)| {
+                let made_for = known.made_for.unwrap_or_default();
+                (id, known.title, made_for.to_string())
+            })
+            .collect();
+            found.sort();
+            let read = crate::identity_source::hashing::FILES_HASHED.with_borrow(Vec::len);
+            (found, read)
+        }
+
+        /// Owner: "Resolve the 53 proven package titles without rereading
+        /// their files." The title is known at once, as no more than a title,
+        /// until the one dated read.
+        #[test]
+        fn an_undated_checksum_gives_a_package_its_title_and_nothing_else() {
+            use crate::dat::sources::archive_reads::let_files_settle;
+            use crate::identity_source::hashing::FILESYSTEM_TYPE;
+            FILESYSTEM_TYPE.set(Some(0xef53));
+            let f = Fixture::new();
+            let (classic, changed, dated) = (b"a PSP package", b"a second one", b"a third one");
+            let two_names = b"two names for it";
+            f.add(1, "EP0000-NPEH00000.pkg", Some(classic), Some("PS3"));
+            f.add(2, "changed.pkg", Some(changed), Some("PS3"));
+            f.add(3, "dated.pkg", Some(dated), Some("PS3"));
+            f.add(4, "two.pkg", Some(two_names), Some("PS3"));
+            f.add(5, "no package.iso", Some(b"a disc image"), Some("PS3"));
+            f.add(6, "unlisted.pkg", Some(b"in no list"), Some("PS3"));
+            let_files_settle();
+            let own: List<'_> = (
+                PS3_LIST,
+                Some("PS3"),
+                &[
+                    ("Something Else (Europe)", "pkg", b"never here"),
+                    // Discs are only looked at when a list holds any.
+                    ("Another Disc (Europe)", "iso", b"no such disc"),
+                ],
+            );
+            // Listed in none is saved as such when several lists were asked.
+            let second: List<'_> = (
+                PSP_LIST,
+                Some("PSP"),
+                &[("One More (Europe)", "pkg", b"nor here")],
+            );
+            check(&f, &registry(&f, &[own, second]));
+            let conn = rusqlite::Connection::open(&f.db).unwrap();
+            let undated = conn
+                .execute(
+                    "UPDATE dat_catalogue_set_no_matches SET facts_json = \
+                     CAST(json_set(CAST(facts_json AS TEXT), '$.audited_at', 'preview') AS BLOB) \
+                     WHERE archive_id <> 3",
+                    [],
+                )
+                .unwrap();
+            assert_eq!(undated, 4, "all five packages were listed in none");
+            let lists = registry(
+                &f,
+                &[
+                    own,
+                    (
+                        PSP_LIST,
+                        Some("PSP"),
+                        &[
+                            ("Fighter, The (Europe)", "pkg", classic),
+                            ("Changed (Europe)", "pkg", changed),
+                            ("Dated (Europe)", "pkg", dated),
+                            ("One Game (Europe)", "pkg", two_names),
+                            ("Another Game (Europe)", "pkg", two_names),
+                            ("A Disc (Europe)", "iso", b"a disc image"),
+                        ],
+                    ),
+                ],
+            );
+            // The same size, another content.
+            std::fs::write(f.root.join("changed.pkg"), b"A SECOND ONE").unwrap();
+            let saved = results(&f);
+            let (titles, read) = known(&f, &lists);
+            assert_eq!(
+                titles,
+                [(1, "Fighter, The (Europe)".to_string(), "PSP".to_string())],
+                "not a changed file, a dated record, a doubtful name or a disc"
+            );
+            assert_eq!(read, 0, "no file is read for a title");
+            assert_eq!(results(&f), saved, "nothing is saved");
+            let evidence = Database::open_read_only(&f.db)
+                .unwrap()
+                .current_library_dat_evidence(
+                    &crate::dat::configured_catalogues::configured_catalogues(inputs_for(
+                        &lists, &f,
+                    )),
+                )
+                .unwrap();
+            assert!(!evidence.exact.contains_key(&1), "never verified by it");
+            // The normal check reads it once; then it has a result of its own.
+            check(&f, &lists);
+            assert!(results(&f).contains(&(
+                1,
+                "list-1".to_string(),
+                "verified_single_match".to_string(),
+                "Fighter, The (Europe)".to_string(),
+            )));
+            assert!(known(&f, &lists).0.iter().all(|(id, ..)| *id != 1));
+            FILESYSTEM_TYPE.set(None);
+        }
+
+        /// Owner: "recheck only on relevant catalogue change".
+        #[test]
+        fn a_new_package_list_has_packages_checked_again_and_no_disc() {
+            let f = Fixture::new();
+            let classic: &[u8] = b"a PS3 package";
+            let first = [("Classic, The (Europe)", "pkg", classic)];
+            let renewed = [("Classic, The (World)", "pkg", classic)];
+            // A package is only looked at when a list holds any.
+            const GAMES: &[(&str, &str, &[u8])] = &[
+                ("Other (Europe)", "iso", b"other"),
+                ("Package (Europe)", "pkg", b"another package"),
+            ];
+            let of = |name, system| -> List<'_> { (name, Some(system), GAMES) };
+            // One system with a single list, others with a set.
+            let mut lists = vec![
+                of("Sony - PlayStation", "PSX"),
+                of("Sony - PlayStation 2", "PS2"),
+                of("Sony - PlayStation 2 (Second List)", "PS2"),
+                of("Sony - PlayStation Portable", "PSP"),
+                of("Sony - PlayStation Portable (Second List)", "PSP"),
+            ];
+            f.add(1, "one.iso", Some(b"disc one"), Some("PSX"));
+            f.add(2, "two.iso", Some(b"disc two"), Some("PS2"));
+            f.add(3, "three.iso", Some(b"disc three"), Some("PSP"));
+            f.add(4, "four.pkg", Some(classic), Some("PS2"));
+            f.add(5, "five.pkg", Some(classic), Some("PS3"));
+            let planned = |lists: &[List<'_>]| {
+                let plan = plan_with(&f.db, inputs_for(&registry(&f, lists), &f));
+                let items = plan.plan.groups.iter().flat_map(|group| &group.items);
+                let mut ids: Vec<i64> = items.map(|item| item.archive_id).collect();
+                ids.sort();
+                ids
+            };
+            check(&f, &registry(&f, &lists));
+            assert_eq!(not_listed(&f), [(2, 2), (3, 2), (4, 2)]);
+            assert!(planned(&lists).is_empty(), "every answer stands");
+
+            lists.push((PS3_LIST, Some("PS3"), &first));
+            assert_eq!(planned(&lists), [4, 5], "the packages, and no disc");
+            check(&f, &registry(&f, &lists));
+            let named: Vec<i64> = results(&f)
+                .into_iter()
+                .filter(|(.., title)| title == "Classic, The (Europe)")
+                .map(|(id, ..)| id)
+                .collect();
+            assert_eq!(named, [4, 5]);
+            assert!(planned(&lists).is_empty());
+
+            // A renewed package list: still no disc.
+            lists.pop();
+            lists.push((PS3_LIST, Some("PS3"), &renewed));
+            assert!(planned(&lists).iter().all(|id| *id > 3));
+        }
+
+        #[test]
+        fn a_playstation_with_no_list_of_its_own_still_has_its_packages_named() {
+            let f = Fixture::new();
+            let classic = b"a PSP package";
+            let lists = registry(
+                &f,
+                &[(
+                    PSP_LIST,
+                    Some("PSP"),
+                    &[("Fighter, The (Europe)", "pkg", classic)],
+                )],
+            );
+            f.add(1, "one.pkg", Some(classic), Some("PlayStation Vita"));
+            f.add(2, "two.vpk", Some(b"no package"), Some("PlayStation Vita"));
+            f.add(3, "three.pkg", Some(classic), Some("SNES"));
+            let plan = check(&f, &lists);
+            let checked: Vec<i64> = results(&f).into_iter().map(|row| row.0).collect();
+            assert_eq!(checked, [1]);
+            let (system, why) = &plan.waiting_games[&2];
+            assert_eq!(system.as_deref(), Some("PlayStation Vita"));
+            assert_eq!(*why, FirstMatchWait::NoCatalogue);
+            assert!(plan.waiting_games.contains_key(&3), "not a PlayStation");
+        }
+    }
+
     /// Several trusted TOSEC lists for one system (synthetic Commodore 64
     /// genre lists): every game is read against all of them, and only one
     /// identity they agree on is saved.
@@ -2817,6 +3194,146 @@ mod first_matching {
                 crate::dat::reaudit::NO_LIST_NAMES_FORMAT,
                 "{notes:?}"
             );
+            // Nothing is migrated for this: the library is at the schema it
+            // had, and the table exists only because a check saved names.
+            assert_eq!(
+                crate::database::Database::open_read_only(&c.f.db)
+                    .unwrap()
+                    .schema_version()
+                    .unwrap(),
+                *crate::database::migration_versions_for_tests()
+                    .last()
+                    .unwrap()
+            );
+            // The names the lists gave game 3 are saved with their list and
+            // what was read, so a page can offer them without a read; no
+            // other game has any.
+            {
+                use crate::dat::name_preference::{NameCandidate, OwnerChoice};
+                let mut db = crate::database::Database::open_existing(&c.f.db).unwrap();
+                let all = db.all_name_candidates().unwrap();
+                assert_eq!(
+                    all.iter().map(|one| one.archive_id).collect::<Vec<_>>(),
+                    vec![3],
+                    "{all:#?}"
+                );
+                let saved = db.name_candidates(3).unwrap().expect("names saved");
+                let mut names: Vec<&str> = saved
+                    .candidates
+                    .iter()
+                    .map(|one| one.entry_name.as_str())
+                    .collect();
+                names.sort_unstable();
+                assert_eq!(names, ["Clash", "Clash (Misc name)"], "{saved:#?}");
+                assert!(
+                    saved
+                        .candidates
+                        .iter()
+                        .all(|one| !one.catalogue.is_empty() && one.size.is_some()),
+                    "{saved:#?}"
+                );
+                assert_eq!(
+                    Some(saved.file.clone()),
+                    crate::dat::name_candidates::file_key(&saved.path)
+                );
+                assert!(saved.standing_decision().is_none());
+                // The person's decision is remembered for these names...
+                assert!(db.set_name_decision(3, OwnerChoice::KeepCurrent).unwrap());
+                assert!(!db.set_name_decision(99, OwnerChoice::Deferred).unwrap());
+                let decided = db.name_candidates(3).unwrap().unwrap();
+                assert_eq!(
+                    decided.standing_decision().map(|d| &d.choice),
+                    Some(&OwnerChoice::KeepCurrent)
+                );
+                assert!(decided.chosen().is_none(), "keeping the name proposes none");
+                let first = saved.candidates[0].clone();
+                assert!(
+                    db.set_name_decision(3, OwnerChoice::Use(first.key()))
+                        .unwrap()
+                );
+                let using = db.name_candidates(3).unwrap().unwrap();
+                assert_eq!(using.chosen(), Some(&first));
+                // The rename list proposes the chosen name, as the person's
+                // word and not as a verified one; any other answer, or
+                // another file in its place, proposes none.
+                {
+                    use crate::dat::rom_organisation::name_sources as names;
+                    let proposed = |db: &Database| {
+                        crate::dat::name_candidates::LOOKED_AT.take();
+                        let game = names::RuleGame {
+                            path: saved.path.clone(),
+                            title: "Any".into(),
+                            platform: C64.to_string(),
+                        };
+                        let row = names::preview_by_rule(
+                            db,
+                            &[game],
+                            &names::NameSource::Catalogue,
+                            &Default::default(),
+                            &Default::default(),
+                            1,
+                            &Default::default(),
+                            false,
+                        )
+                        .remove(0);
+                        assert!(row.agreed.is_none(), "a choice is no proof: {row:#?}");
+                        assert!(
+                            crate::dat::name_candidates::LOOKED_AT
+                                .take()
+                                .iter()
+                                .all(|looked| *looked == saved.path),
+                            "only this game's file is looked at for its name"
+                        );
+                        row.proposed.map(|one| {
+                            assert!(one.audited.is_none());
+                            one.stem
+                        })
+                    };
+                    let wanted = saved
+                        .candidates
+                        .iter()
+                        .find(|one| {
+                            Some(one.entry_name.as_str())
+                                != saved.path.file_stem().and_then(|stem| stem.to_str())
+                        })
+                        .unwrap()
+                        .clone();
+                    db.set_name_decision(3, OwnerChoice::Use(wanted.key()))
+                        .unwrap();
+                    assert_eq!(proposed(&db), Some(wanted.entry_name.clone()));
+                    for other in [OwnerChoice::KeepCurrent, OwnerChoice::Deferred] {
+                        db.set_name_decision(3, other).unwrap();
+                        assert_eq!(proposed(&db), None);
+                    }
+                }
+                assert!(db.set_name_decision(3, OwnerChoice::KeepCurrent).unwrap());
+                // ...also when the same names are found again...
+                let again = (
+                    3,
+                    saved.path.clone(),
+                    saved.file.clone(),
+                    saved.candidates.clone(),
+                );
+                db.save_name_candidates(&[again]).unwrap();
+                assert!(
+                    db.name_candidates(3)
+                        .unwrap()
+                        .unwrap()
+                        .standing_decision()
+                        .is_some()
+                );
+                // ...and a name the person never saw asks once more.
+                let mut more = saved.candidates.clone();
+                more.push(NameCandidate {
+                    entry_name: "Clash (Another)".into(),
+                    ..more[0].clone()
+                });
+                db.save_name_candidates(&[(3, saved.path.clone(), saved.file.clone(), more)])
+                    .unwrap();
+                let reopened = db.name_candidates(3).unwrap().unwrap();
+                assert!(reopened.decision.is_some() && reopened.standing_decision().is_none());
+                assert!(db.clear_name_decision(3).unwrap());
+            }
             // Listed in none: one record, not one per catalogue.
             assert_eq!(c.not_listed_rows(), vec![(5, C64.to_string(), 4)]);
             assert_eq!(c.sets(), 1);
@@ -4418,6 +4935,15 @@ mod first_matching {
                 "Arcade",
                 ("Arcade Only", tape("Arcade Only")),
             );
+            // Changed "in the moment of the read" however slow this machine
+            // is: a record of such a read never saves a result by itself
+            // (one that may is the next test), so the save reads the file.
+            std::fs::File::options()
+                .write(true)
+                .open(c.f.root.join("unlisted.tap"))
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(3600))
+                .unwrap();
             c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
             let conn = rusqlite::Connection::open(&c.f.db).unwrap();
             let record = |conn: &rusqlite::Connection| -> Option<(String, Vec<u8>)> {

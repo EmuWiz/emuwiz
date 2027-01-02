@@ -236,12 +236,22 @@ pub fn catalogue_candidates(
     path: &Path,
     configured: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
 ) -> Vec<CandidateName> {
+    catalogue_candidates_read(database, archive_id, path, configured).unwrap_or_default()
+}
+
+/// [`catalogue_candidates`], telling a read that failed (a library another
+/// job was saving to for too long, an unreadable saved row) from a game that
+/// has no candidate: a busy library must never look like a missing name.
+pub fn catalogue_candidates_read(
+    database: &crate::Database,
+    archive_id: i64,
+    path: &Path,
+    configured: &HashMap<String, crate::dat::configured_catalogues::ConfiguredCatalogue>,
+) -> Result<Vec<CandidateName>, String> {
     use crate::dat::current_dat_identity::{CandidateNameStatus, current_dat_names_for_items};
-    let Ok(mut found) =
+    let mut found =
         current_dat_names_for_items(database, &[(archive_id, path.to_path_buf())], configured)
-    else {
-        return Vec::new();
-    };
+            .map_err(|error| error.to_string())?;
     let mut out: Vec<CandidateName> = Vec::new();
     for core in found.remove(&archive_id).unwrap_or_default() {
         if check_stem(&core.name).is_err() {
@@ -268,7 +278,7 @@ pub fn catalogue_candidates(
             out.push(candidate);
         }
     }
-    out
+    Ok(out)
 }
 
 /// The offered candidate that carries the catalogues' one name, by the same
@@ -401,6 +411,10 @@ pub struct PreviewControl {
     /// Each game's [`crate::Database::dat_evidence_mark`], read just before its
     /// row was made: a later look tells from it whether the row is out of date.
     pub marks: std::sync::Mutex<HashMap<std::path::PathBuf, u64>>,
+    /// While a preview runs: the game being looked at and since when, so the
+    /// page can say which game it is on when one takes long (the count alone
+    /// stands still then and looks like a freeze).
+    pub in_hand: std::sync::Mutex<Option<(std::path::PathBuf, std::time::Instant)>>,
 }
 
 /// Where an Apply is, for every place that shows it (the Rename page, the
@@ -423,6 +437,17 @@ pub struct RenameProgress {
 }
 
 impl PreviewControl {
+    /// The game a preview has been on for at least `long`, and for how long.
+    pub fn long_in_hand(
+        &self,
+        long: std::time::Duration,
+    ) -> Option<(std::path::PathBuf, std::time::Duration)> {
+        let in_hand = self.in_hand.lock().ok()?;
+        let (path, since) = in_hand.as_ref()?;
+        let waited = since.elapsed();
+        (waited >= long).then(|| (path.clone(), waited))
+    }
+
     /// Says which games are being renamed now; none when that part is over.
     pub fn set_at_work(&self, games: &[std::path::PathBuf]) {
         if let Ok(mut now) = self.at_work.lock() {
@@ -615,6 +640,26 @@ pub fn checked_needs_choice(date: &str) -> String {
     format!("{CHECKED_NO_ANSWER}{NEEDS_CHOICE} (checked {date}).")
 }
 
+/// The reason for a checked file that is more than one catalogue entry: an
+/// archive holding several versions of a game, or a file a list names twice.
+/// Its lists do not disagree and nothing is missing: its file name is kept
+/// (it cannot be named after one of them) and its title can change.
+pub fn checked_several_entries(date: &str) -> String {
+    format!("{CHECKED_NO_ANSWER}{SEVERAL_ENTRIES} (checked {date}).")
+}
+
+/// Follows [`CHECKED_NO_ANSWER`] in the reason of such a file.
+pub const SEVERAL_ENTRIES: &str = ": it holds more than one catalogue entry (an archive with \
+     several versions of the game, or a file the list names more than once), so the file keeps \
+     its name and only its title can change";
+
+/// Whether `reason` is that of a checked file holding several entries.
+pub fn is_checked_several_entries(reason: &str) -> bool {
+    reason
+        .strip_prefix(CHECKED_NO_ANSWER)
+        .is_some_and(|rest| rest.starts_with(SEVERAL_ENTRIES))
+}
+
 /// Follows [`CHECKED_NO_ANSWER`] in the reason of such a game.
 pub const NEEDS_CHOICE: &str = ": its lists disagree about it, so the choice is yours";
 
@@ -752,6 +797,8 @@ impl SkipKind {
             SkipKind::NoCatalogueListsIt => {
                 if is_checked_needs_choice(reason) {
                     RenameGroup::NeedsDecision
+                } else if is_checked_several_entries(reason) {
+                    RenameGroup::TitleOnly
                 } else {
                     RenameGroup::CheckedNoMatch
                 }
@@ -1012,6 +1059,7 @@ pub fn preview_by_rule_streaming(
         // A playlist-led disc set whose every disc is selected is one game,
         // named by its playlist.
         let led = super::run_cache::scoped(|| lead_disc_sets(games));
+        super::run_cache::proposing();
         preview_by_rule_streaming_inner(
             database,
             &led,
@@ -1058,6 +1106,7 @@ pub fn preview_rows_again(
 ) {
     let run = |sink: &mut dyn FnMut(Vec<RuleRow>)| {
         super::run_cache::scoped(|| {
+            super::run_cache::proposing();
             preview_by_rule_streaming_inner(
                 database,
                 games,
@@ -1228,6 +1277,30 @@ impl Drop for SavedChecksReadAhead {
     }
 }
 
+/// The name the person chose for this game, while the file is still the one
+/// they chose it for. It is used like a typed name: their word, never a
+/// verified identity, and under every check a typed name passes. Asked for
+/// one game at a time, so no other game's file is looked at. An answer that
+/// cannot be read is not used: the game is asked about as before.
+fn chosen_name(database: &crate::Database, id: i64, path: &Path) -> Option<String> {
+    // Returned only while the file there is the one the names were noted for.
+    let saved = database.name_candidates(id).ok().flatten()?;
+    if saved.path != path {
+        return None;
+    }
+    let name = saved.chosen()?.entry_name.as_str();
+    // A list that names the file itself: the rename keeps the extension.
+    let extension = path.extension().and_then(|extension| extension.to_str());
+    let stem = extension
+        .and_then(|extension| {
+            let at = name.len().checked_sub(extension.len() + 1)?;
+            let (stem, end) = (name.get(..at)?, name.get(at..)?);
+            (end.starts_with('.') && end[1..].eq_ignore_ascii_case(extension)).then_some(stem)
+        })
+        .unwrap_or(name);
+    Some(stem.to_owned())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn preview_by_rule_streaming_inner(
     database: &crate::Database,
@@ -1264,18 +1337,35 @@ fn preview_by_rule_streaming_inner(
     } else {
         crate::dat::reaudit::ReauditCatalogues::load_default().ok()
     };
-    let mut choices: HashMap<String, Option<(String, String)>> = HashMap::new();
-    let mut choice_now = |platform: &str| -> Option<(String, String)> {
+    let mut choices: HashMap<(String, bool), Option<(String, String)>> = HashMap::new();
+    let mut built = None;
+    let mut choice_now = |platform: &str, path: &std::path::Path| -> Option<(String, String)> {
         let present = present.as_ref()?;
         choices
-            .entry(platform.to_string())
-            .or_insert_with(|| crate::dat::reaudit::current_choice(present, platform))
+            .entry((
+                platform.to_string(),
+                crate::dat::reaudit::asks_package_lists(platform, path),
+            ))
+            .or_insert_with(|| {
+                // The caller's list of installed catalogues is the one this
+                // would build again (validating and digesting each): reused,
+                // or built once where the caller has none.
+                let configured: &HashMap<_, _> = if catalogues.is_empty() {
+                    built.get_or_insert_with(|| present.configured())
+                } else {
+                    catalogues
+                };
+                crate::dat::reaudit::current_choice_in(present, configured, platform, path)
+            })
             .clone()
     };
     let read_ahead = match wanted {
         None => SavedChecksReadAhead::start(database, games),
         Some(_) => None,
     };
+    let mut slowest = SlowestGames::default();
+    super::game_rename::take_preview_times();
+    super::game_rename::take_compared();
     for (index, game) in games.iter().enumerate() {
         if let Some(ahead) = &read_ahead {
             ahead.reached(index);
@@ -1289,7 +1379,11 @@ fn preview_by_rule_streaming_inner(
                 break;
             }
             control.done.store(index, Ordering::Relaxed);
+            if let Ok(mut in_hand) = control.in_hand.lock() {
+                *in_hand = Some((game.path.clone(), std::time::Instant::now()));
+            }
         }
+        let mut clock = GameClock::start();
         if wanted.is_some_and(|wanted| !wanted.contains(&game.path)) {
             continue;
         }
@@ -1306,19 +1400,29 @@ fn preview_by_rule_streaming_inner(
         {
             marks.insert(game.path.clone(), mark);
         }
-        let mut candidates = id
-            .map(|id| catalogue_candidates(database, id, &game.path, catalogues))
-            .unwrap_or_default();
+        // A read that failed is said as that, never as "no candidate".
+        let (mut candidates, unread) =
+            match id.map(|id| catalogue_candidates_read(database, id, &game.path, catalogues)) {
+                Some(Ok(candidates)) => (candidates, None),
+                Some(Err(error)) => (Vec::new(), Some(error)),
+                None => (Vec::new(), None),
+            };
+        clock.mark(Step::SavedChecks);
         // Asked without a candidate too, for the reason: only a software list
         // may have verified the game, and checking it again changes nothing.
         let asked = !candidates.is_empty() || matches!(source, NameSource::Catalogue);
         let agreed = match id.filter(|_| asked) {
+            _ if unread.is_some() => Err(format!(
+                "The saved check could not be read ({})",
+                unread.unwrap_or_default()
+            )),
             None => Err(NO_VERIFIED_NAME.to_string()),
             Some(id) => match database.dat_name_decision(id, catalogues) {
                 Ok(decision) => agreed_candidate(decision, &candidates),
                 Err(error) => Err(format!("The saved check could not be read ({error})")),
             },
         };
+        clock.mark(Step::NameDecision);
         // The preferred list's name is offered like the others.
         if let Ok(one) = &agreed
             && !candidates.iter().any(|other| other.stem == one.stem)
@@ -1332,7 +1436,9 @@ fn preview_by_rule_streaming_inner(
                 let noted = checked
                     .as_ref()
                     .and_then(|checked| {
-                        checked.get_now(id, &game.path, &game.platform, &mut choice_now)
+                        checked.get_now(id, &game.path, &game.platform, &mut |platform| {
+                            choice_now(platform, &game.path)
+                        })
                     })
                     .filter(|note| note.settled);
                 match noted {
@@ -1341,10 +1447,11 @@ fn preview_by_rule_streaming_inner(
                     Some(note) => {
                         let plain =
                             crate::dat::collection_counts::plain_unsettled_reason(&note.reason);
-                        if plain == crate::dat::collection_counts::REASON_DIFFERENT_NAMES
-                            || plain == crate::dat::collection_counts::REASON_LISTED_TWICE
-                        {
+                        if plain == crate::dat::collection_counts::REASON_DIFFERENT_NAMES {
                             Err(checked_needs_choice(&note.date))
+                        } else if plain == crate::dat::collection_counts::REASON_LISTED_TWICE {
+                            // Not a disagreement: several entries in one file.
+                            Err(checked_several_entries(&note.date))
                         } else {
                             Err(checked_no_answer(&note.date))
                         }
@@ -1359,6 +1466,7 @@ fn preview_by_rule_streaming_inner(
             }
             (agreed, _) => agreed,
         };
+        clock.mark(Step::EarlierCheckNote);
         // A name chosen for this one game (typed, or one of its candidates)
         // replaces the rule's result for it.
         let resolved;
@@ -1369,6 +1477,20 @@ fn preview_by_rule_streaming_inner(
                 Ok(one) => {
                     resolved = NameSource::Candidate(one.clone());
                     &resolved
+                }
+                // Only here: the last check still holds for this very file,
+                // and all it left open is which of the names to use.
+                Err(why) if is_checked_needs_choice(why) => {
+                    match id.and_then(|id| chosen_name(database, id, &game.path)) {
+                        Some(name) => {
+                            resolved = NameSource::Typed(name);
+                            &resolved
+                        }
+                        None => {
+                            catalogue_problem = Some(why.clone());
+                            source
+                        }
+                    }
                 }
                 Err(why) => {
                     catalogue_problem = Some(why.clone());
@@ -1399,6 +1521,12 @@ fn preview_by_rule_streaming_inner(
                 (None, Err(ARCADE_SET_NAMED_ROW.into()))
             }
             Err(reason) => (None, Err(reason)),
+            // One state for every arcade set, its list's own set name included.
+            Ok(None)
+                if crate::dat::rename_policy::system_keeps_file_names(Some(&game.platform[..])) =>
+            {
+                (None, Err(ARCADE_SET_NAMED_ROW.into()))
+            }
             Ok(None) => (None, Err(NAME_UNCHANGED.into())),
             Ok(Some(candidate))
                 if control.is_some_and(|c| c.collection_mounts.covers(&game.path)) =>
@@ -1487,6 +1615,8 @@ fn preview_by_rule_streaming_inner(
         } else {
             None
         };
+        clock.mark(Step::RenamePreview);
+        slowest.note(index, &game.path, &clock);
         let row = RuleRow {
             source: game.path.clone(),
             title: game.title.clone(),
@@ -1505,7 +1635,9 @@ fn preview_by_rule_streaming_inner(
         // Rows someone watches change are handed over as they are made.
         let waited = wanted.is_some() && given_at.elapsed() >= GIVE_EVERY;
         if rows.len() >= PREVIEW_CHUNK || waited {
+            let began = std::time::Instant::now();
             sink(std::mem::take(&mut rows));
+            slowest.handing_over += began.elapsed();
             given_at = std::time::Instant::now();
         }
     }
@@ -1514,6 +1646,161 @@ fn preview_by_rule_streaming_inner(
     }
     if !rows.is_empty() {
         sink(rows);
+    }
+    if let Some(control) = control
+        && let Ok(mut in_hand) = control.in_hand.lock()
+    {
+        *in_hand = None;
+    }
+    slowest.report(games.len());
+}
+
+/// What a preview does for one game, in the order it does it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+    /// The game's record, its saved catalogue results and its candidates.
+    SavedChecks,
+    /// Which of the saved names the lists agree on.
+    NameDecision,
+    /// The note of an earlier check without a result, and (once per system)
+    /// what that system's checks use now.
+    EarlierCheckNote,
+    /// The rename itself, looked at without changing anything: the file, the
+    /// place it would take, its saves and the library's record.
+    RenamePreview,
+}
+
+impl Step {
+    fn words(self) -> &'static str {
+        match self {
+            Step::SavedChecks => "reading its saved catalogue results",
+            Step::NameDecision => "reading which saved name applies",
+            Step::EarlierCheckNote => "reading its earlier check and the system's catalogue list",
+            Step::RenamePreview => "looking at the file, its new place, its saves and its record",
+        }
+    }
+}
+
+/// How long each step of one game took.
+struct GameClock {
+    began: std::time::Instant,
+    last: std::time::Instant,
+    steps: Vec<(Step, std::time::Duration)>,
+}
+
+impl GameClock {
+    fn start() -> Self {
+        let now = std::time::Instant::now();
+        Self {
+            began: now,
+            last: now,
+            steps: Vec::with_capacity(4),
+        }
+    }
+
+    fn mark(&mut self, step: Step) {
+        let now = std::time::Instant::now();
+        self.steps.push((step, now - self.last));
+        self.last = now;
+    }
+
+    fn total(&self) -> std::time::Duration {
+        self.last - self.began
+    }
+
+    fn longest(&self) -> Option<(Step, std::time::Duration)> {
+        self.steps.iter().copied().max_by_key(|(_, took)| *took)
+    }
+}
+
+/// A game that took this long is said at once, with the time of day the log
+/// gives it, so a stall can be set beside what else was saving then.
+const SLOW_GAME: std::time::Duration = std::time::Duration::from_millis(500);
+const SLOWEST_KEPT: usize = 10;
+
+/// The slowest games of one preview, by what they were doing: an average
+/// hides the one game a preview appears stuck on (owner 2027-01-01).
+#[derive(Default)]
+struct SlowestGames {
+    games: Vec<(
+        std::time::Duration,
+        usize,
+        std::path::PathBuf,
+        Step,
+        std::time::Duration,
+    )>,
+    all: std::time::Duration,
+    by_step: [std::time::Duration; 4],
+    /// What the page did with each batch before the next game was begun.
+    handing_over: std::time::Duration,
+}
+
+impl SlowestGames {
+    fn note(&mut self, index: usize, path: &Path, clock: &GameClock) {
+        let total = clock.total();
+        self.all += total;
+        for (step, took) in &clock.steps {
+            self.by_step[*step as usize] += *took;
+        }
+        let Some((step, took)) = clock.longest() else {
+            return;
+        };
+        if total >= SLOW_GAME {
+            log::info!(
+                "rename preview: game {} took {:.1} s, {:.1} s of it {}: {}",
+                index + 1,
+                total.as_secs_f32(),
+                took.as_secs_f32(),
+                step.words(),
+                path.display()
+            );
+        }
+        if self.games.len() < SLOWEST_KEPT || self.games.last().is_some_and(|last| total > last.0) {
+            self.games
+                .push((total, index, path.to_path_buf(), step, took));
+            self.games.sort_by_key(|game| std::cmp::Reverse(game.0));
+            self.games.truncate(SLOWEST_KEPT);
+        }
+    }
+
+    fn report(&self, games: usize) {
+        if games < 50 {
+            return;
+        }
+        log::info!(
+            "rename preview: {games} games in {:.1} s of work: saved catalogue results {:.1} s, \
+             name decision {:.1} s, earlier check and catalogue list {:.1} s, file, place, saves \
+             and record {:.1} s",
+            self.all.as_secs_f32(),
+            self.by_step[Step::SavedChecks as usize].as_secs_f32(),
+            self.by_step[Step::NameDecision as usize].as_secs_f32(),
+            self.by_step[Step::EarlierCheckNote as usize].as_secs_f32(),
+            self.by_step[Step::RenamePreview as usize].as_secs_f32(),
+        );
+        let [library, sidecars, saves, owners, plan, record, rest] =
+            super::game_rename::take_preview_times();
+        log::info!(
+            "rename preview: of the last step: library {library:.1} s, files naming it \
+             {sidecars:.1} s, saves {saves:.1} s, owners of the saves {owners:.1} s, file and \
+             new place {plan:.1} s, record {record:.1} s, up to a refusal {rest:.1} s"
+        );
+        let (pairs, bytes) = super::game_rename::take_compared();
+        log::info!(
+            "rename preview: {pairs} pairs of files read to compare them, {} MB; rows handed to \
+             the page in {:.1} s",
+            bytes / 1_000_000,
+            self.handing_over.as_secs_f32()
+        );
+        for (total, index, path, step, took) in &self.games {
+            log::info!(
+                "rename preview: slowest: game {} took {} ms, {} ms of it {}: {}",
+                index + 1,
+                total.as_millis(),
+                took.as_millis(),
+                step.words(),
+                path.display()
+            );
+        }
     }
 }
 
@@ -1790,6 +2077,15 @@ mod tests {
         let group = |reason: &str, refusal| row(reason, refusal).group();
         assert_eq!(group(NAME_UNCHANGED, None), RenameGroup::LeftAsIs);
         assert_eq!(group(ARCADE_SET_NAMED_ROW, None), RenameGroup::LeftAsIs);
+        // A file that is several catalogue entries is not a disagreement and
+        // not unmatched: its file name is kept, its title can change.
+        let several = checked_several_entries("2027-01-01");
+        assert!(is_checked_several_entries(&several) && !is_checked_needs_choice(&several));
+        assert_eq!(group(&several, None), RenameGroup::TitleOnly);
+        assert_eq!(
+            group(&checked_needs_choice("2027-01-01"), None),
+            RenameGroup::NeedsDecision
+        );
         assert_eq!(
             group("x", Some(RefusalKind::ExtraCopy)),
             RenameGroup::LeftAsIs
@@ -2668,5 +2964,33 @@ mod tests {
             files as f64 / undo
         );
         assert!(games.iter().all(|game| game.path.exists()));
+    }
+}
+
+#[cfg(test)]
+mod slowest_games_tests {
+    use super::*;
+
+    #[test]
+    fn the_slowest_games_are_kept_by_what_they_were_doing_not_as_an_average() {
+        let mut slowest = SlowestGames::default();
+        for index in 0..40_usize {
+            let began = std::time::Instant::now();
+            let long = std::time::Duration::from_millis(if index == 7 { 900 } else { 1 });
+            let clock = GameClock {
+                began,
+                last: began + long + std::time::Duration::from_millis(1),
+                steps: vec![
+                    (Step::SavedChecks, std::time::Duration::from_millis(1)),
+                    (Step::RenamePreview, long),
+                ],
+            };
+            slowest.note(index, Path::new("/g/game.a26"), &clock);
+        }
+        assert_eq!(slowest.games.len(), SLOWEST_KEPT);
+        let (total, index, _, step, took) = &slowest.games[0];
+        assert_eq!((*index, *step), (7, Step::RenamePreview));
+        assert!(*took >= std::time::Duration::from_millis(900) && total >= took);
+        assert!(slowest.by_step[Step::RenamePreview as usize] > slowest.by_step[0]);
     }
 }

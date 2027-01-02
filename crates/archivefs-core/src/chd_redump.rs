@@ -709,6 +709,8 @@ fn observed_track(
         None
     };
     let subchannel = match pregap_subtype.map(str::to_ascii_uppercase).as_deref() {
+        // The track's own subchannel data, whatever its pregap has.
+        _ if subtype.to_ascii_uppercase().contains("RW") => SubchannelState::Present,
         Some("NONE") => SubchannelState::Absent,
         Some(value) if value.contains("RW") => SubchannelState::Present,
         Some(_) => SubchannelState::Unknown,

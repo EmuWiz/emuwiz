@@ -78,6 +78,26 @@ impl Settings {
         Self::at(Path::new(&profile.config_file.path.display), home)
     }
 
+    /// The system folders the RetroArchs on this computer name, also those the
+    /// player did not choose.
+    pub(super) fn all_system_folders() -> Vec<PathBuf> {
+        let environment = DiscoveryEnvironment {
+            explicit_executables: Vec::new(),
+            ..DiscoveryEnvironment::from_process_environment()
+        };
+        let home = environment.home.as_ref().map(PathBuf::from);
+        discover_retroarch_environment(&HostReadOnlyFilesystem, &environment)
+            .map(|report| report.profiles)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|profile| {
+                Self::at(Path::new(&profile.config_file.path.display), home.clone())
+                    .ok()?
+                    .path_of("system_directory")
+            })
+            .collect()
+    }
+
     pub(super) fn at(config: &Path, home: Option<PathBuf>) -> Result<Self, String> {
         let parent = config.parent().ok_or("RetroArch settings have no folder")?;
         Ok(Self {
@@ -96,7 +116,7 @@ impl Settings {
             .map_or(default, |v| matches!(v.as_str(), "true" | "1"))
     }
 
-    fn path_of(&self, key: &str) -> Option<PathBuf> {
+    pub(super) fn path_of(&self, key: &str) -> Option<PathBuf> {
         let raw = self
             .value(key)
             .filter(|raw| !raw.is_empty() && raw != "default")?;

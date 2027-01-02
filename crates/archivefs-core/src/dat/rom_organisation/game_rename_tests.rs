@@ -9108,6 +9108,64 @@ fn add_named_game(lib: &mut Lib, file: &str) -> PathBuf {
     path
 }
 
+/// A list of proposals does not follow a link the library knows as a file (it
+/// can lead to remote storage, and one folder can hold a thousand); a link it
+/// does not know is still followed, and Apply follows every link itself.
+#[test]
+fn a_list_of_names_does_not_follow_links_to_known_games_but_apply_does() {
+    use super::name_sources::{NameSource, RuleGame, preview_by_rule};
+    let (mut lib, games, _) = three_games();
+    let away = lib.root.parent().unwrap().join("away");
+    std::fs::create_dir_all(away.join("folder")).unwrap();
+    std::fs::write(away.join("Linked.nes"), "NES\x1a linked").unwrap();
+    let link = lib.root.join("nes/Linked.nes");
+    std::os::unix::fs::symlink(away.join("Linked.nes"), &link).unwrap();
+    let archive = crate::Archive::from_path_in_root(&link, &lib.root).unwrap();
+    let folder = lib.db.list_source_folders().unwrap()[0].id;
+    lib.db.upsert_archive(folder, &lib.root, &archive).unwrap();
+    assert_eq!(
+        lib.db
+            .paths_recorded_as_files(&[link.clone(), lib.root.join("nes/unknown.nes")])
+            .unwrap(),
+        [link.clone()].into()
+    );
+    // It leads to a folder now, which only following it can show.
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(away.join("folder"), &link).unwrap();
+
+    let list = |lib: &Lib| {
+        let chosen = [RuleGame {
+            path: games[0].0.clone(),
+            title: "A".into(),
+            platform: "NES".into(),
+        }];
+        preview_by_rule(
+            &lib.db,
+            &chosen,
+            &NameSource::FindReplace {
+                find: "A".into(),
+                replace: "A new".into(),
+                case_sensitive: true,
+            },
+            &Default::default(),
+            &Default::default(),
+            1,
+            &none(),
+            false,
+        )
+    };
+    let rows = list(&lib);
+    assert!(rows[0].preview.is_ok(), "{rows:?}");
+    let done = apply_by_rule_ok(&rows, &lib, &none(), false);
+    let refused = done[0].1.as_ref().unwrap_err().to_string();
+    assert!(refused.contains("is a linked folder"), "{refused}");
+    assert!(games[0].0.exists(), "nothing was renamed");
+
+    std::os::unix::fs::symlink(away.join("folder"), lib.root.join("nes/other")).unwrap();
+    let why = list(&lib)[0].preview.as_ref().unwrap_err().clone();
+    assert!(why.contains("other is a linked folder"), "{why}");
+}
+
 /// The names answered inside a scope (read once, binary search) are exactly
 /// those the library's own query answers: a longer stem that starts with the
 /// shorter one is found, a name that only shares letters or differs in case is
@@ -9247,6 +9305,117 @@ fn an_operations_name_index_follows_each_batchs_renames() {
     super::run_cache::with_operation_names(|| {
         assert_eq!(ask(&lib, "Bros. 2"), ["Bros. 2.nes"]);
     });
+}
+
+/// A taken name is judged by what the last checks read of both files: no
+/// file is read again for it. A file changed since, or never checked, is.
+#[test]
+fn a_taken_name_is_judged_by_the_saved_checks_and_read_only_without_them() {
+    use super::game_rename::{COMPARED, RefusalKind, preview_rename_refusal};
+    use crate::dat::library_identity_summary::*;
+    use crate::identity_source::hashing::FileFingerprint;
+    let mut lib = Lib::new("Game copy.nes", Some("nes"));
+    let bytes = std::fs::read(&lib.game).unwrap();
+    let held = lib.root.join("nes").join("Game (USA).nes");
+    std::fs::write(&held, &bytes).unwrap();
+    let folder = lib.db.list_source_folders().unwrap()[0].id;
+    let archive = crate::Archive::from_path_in_root(&held, &lib.root).unwrap();
+    let held_id = lib
+        .db
+        .upsert_archive(folder, &lib.root, &archive)
+        .unwrap()
+        .archive_id;
+    lib.db.set_manual_platform(held_id, "nes").unwrap();
+    let check = |lib: &mut Lib, id: i64, path: &Path, sha1: &str| {
+        let saved = PersistedLibraryDatIdentity {
+            verification_state: DatVerificationState::VerifiedSingleMatch {
+                algorithm: "SHA-1".into(),
+            },
+            source: DatSourceProvenance {
+                source_id: "fixture".into(),
+                source_name: "Fixture".into(),
+                ecosystem: None,
+                variant: None,
+                source_revision: None,
+                catalogue_sha256: None,
+                author: None,
+                configured_platform: Some("nes".into()),
+                catalogue_names: vec!["Fixture".into()],
+                dat_path: "/dats/fixture.dat".into(),
+            },
+            canonical: DatCanonicalIdentity {
+                canonical_dat_name: Some("Game (USA)".into()),
+                canonical_rom_name: Some("Game (USA).nes".into()),
+                region: None,
+                revision: None,
+            },
+            hash_evidence: DatHashEvidenceSummary {
+                matched_algorithm: Some("SHA-1".into()),
+                matched_value: Some(sha1.into()),
+                available_algorithms: vec!["SHA-1".into()],
+            },
+            ambiguous_candidates: Vec::new(),
+            candidate_provenance: Vec::new(),
+            matched_entries: Vec::new(),
+            audited_hashes: LibraryItemHashes {
+                size_bytes: None,
+                crc32: None,
+                md5: None,
+                sha1: Some(sha1.into()),
+                sha256: None,
+            },
+            audited_at: "2027-01-01T00:00:00Z".into(),
+            completeness: DatAuditCompleteness::Exhaustive,
+            archive_member: None,
+            disc_members: Vec::new(),
+            disc_member_hashes: Vec::new(),
+            audit_file: Some(FileFingerprint::observe(path).unwrap()),
+            raw_disks_as_dim: false,
+            also_listed_as: Vec::new(),
+            person_choice: None,
+            saved_without_read_at: None,
+        };
+        lib.db.persist_library_dat_identity(id, &saved).unwrap();
+    };
+    let ask = |lib: &Lib| {
+        COMPARED.with(|compared| compared.set(0));
+        let refused = preview_rename_refusal(&lib.db, &lib.game, "Game (USA)", 1, &none(), false)
+            .expect_err("the name is taken");
+        (refused.kind, COMPARED.with(std::cell::Cell::get))
+    };
+    let conflict = Some(RefusalKind::Conflict(
+        super::model::ConflictKind::DestinationExists,
+    ));
+    // No saved checks: both files are read.
+    assert_eq!(ask(&lib), (Some(RefusalKind::ExtraCopy), 1));
+    let (one, other) = ("a".repeat(40), "b".repeat(40));
+    let (id, game) = (lib.id, lib.game.clone());
+    check(&mut lib, id, &game, &one);
+    assert_eq!(ask(&lib), (Some(RefusalKind::ExtraCopy), 1), "one check");
+    // Both checked and unchanged: their checks answer, either way.
+    check(&mut lib, held_id, &held, &one.to_uppercase());
+    assert_eq!(ask(&lib), (Some(RefusalKind::ExtraCopy), 0));
+    check(&mut lib, held_id, &held, &other);
+    assert_eq!(ask(&lib), (conflict, 0));
+    // The holder was written again, to the same size: its check says nothing
+    // about it now, so the files are read.
+    check(&mut lib, held_id, &held, &one);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let mut changed = bytes;
+    changed[5] ^= 1;
+    std::fs::write(&held, changed).unwrap();
+    assert_eq!(ask(&lib), (conflict, 1));
+    // Too large for a clean-up to compare: the same by both checks is only a
+    // candidate for Duplicates, and different by both checks is a conflict.
+    for path in [&game, &held] {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_len(256 * 1024 * 1024 + 1).unwrap();
+    }
+    check(&mut lib, id, &game, &one);
+    check(&mut lib, held_id, &held, &one);
+    assert_eq!(ask(&lib), (Some(RefusalKind::PossibleExtraCopy), 0));
+    check(&mut lib, held_id, &held, &other);
+    assert_eq!(ask(&lib), (conflict, 0));
 }
 
 #[test]

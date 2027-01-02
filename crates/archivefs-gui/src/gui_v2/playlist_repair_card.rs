@@ -20,6 +20,8 @@ enum Msg {
     Applied(Result<Applied, String>),
     Undone(Result<Undone, String>),
     History(Vec<Record>),
+    /// The work ended without an answer.
+    Interrupted,
 }
 
 #[derive(PartialEq)]
@@ -146,18 +148,91 @@ pub(super) fn record_line(record: &Record) -> String {
         .filter(done)
         .map(|list| list.entries)
         .sum();
-    format!(
-        "{} · {entries} playlist entr{} re-pointed in {written} playlist{}",
-        super::played_page::when_local(i64::try_from(record.at_unix).unwrap_or(0)),
+    let unfinished = record
+        .lists
+        .iter()
+        .filter(|list| list.state == State::Started)
+        .count();
+    let when = super::played_page::when_local(i64::try_from(record.at_unix).unwrap_or(0));
+    let stopped = format!(
+        "stopped before it was done, {unfinished} playlist{} not finished",
+        if unfinished == 1 { "" } else { "s" },
+    );
+    if written == 0 {
+        return if unfinished == 0 {
+            format!("{when} · no playlist was changed")
+        } else {
+            format!("{when} · a playlist repair {stopped}")
+        };
+    }
+    let line = format!(
+        "{when} · {entries} playlist entr{} re-pointed in {written} playlist{}",
         if entries == 1 { "y" } else { "ies" },
         if written == 1 { "" } else { "s" },
-    )
+    );
+    if unfinished == 0 {
+        line
+    } else {
+        format!("{line}; {stopped}")
+    }
 }
 
-/// Whether a repair can still be taken back (something it wrote is not yet undone).
+/// Whether a repair can still be taken back: something it wrote, or may have
+/// written before it was stopped, is not yet undone.
 pub(super) fn can_undo(record: &Record) -> bool {
     use archivefs_core::playlist_repair::apply::State;
-    record.lists.iter().any(|list| list.state == State::Written)
+    !record.logs.is_empty()
+        || record
+            .lists
+            .iter()
+            .any(|list| matches!(list.state, State::Written | State::Started))
+}
+
+/// Whether a repair that cannot be taken back (any more) once changed a list.
+fn was_taken_back(record: &Record) -> bool {
+    use archivefs_core::playlist_repair::apply::State;
+    record.lists.iter().any(|list| list.state == State::Undone)
+}
+
+/// What a repair says when it ends.
+pub(super) fn applied_words(done: &Applied) -> String {
+    let left = if done.skipped.is_empty() {
+        String::new()
+    } else {
+        format!(" {} playlists were left as they are.", done.skipped.len())
+    };
+    let did = format!(
+        "{} entries re-pointed in {} playlists; {} play-time logs followed their games.",
+        done.entries,
+        done.written.len(),
+        done.logs_moved,
+    );
+    match &done.stopped {
+        Some(why) => format!(
+            "The repair stopped before it was done: {why}. Until then: {did}{left} The repair is in the list below; Undo takes back what it changed."
+        ),
+        None => format!(
+            "Done: {did} A copy of each playlist is beside it, and the repair is in the list below with Undo.{left}"
+        ),
+    }
+}
+
+/// What an Undo says when it ends.
+pub(super) fn undone_words(done: &Undone) -> String {
+    let mut words = format!(
+        "Undone: {} playlists put back exactly as they were, {} by path (they had been written to since), {} play-time logs back under their names.",
+        done.restored.len(),
+        done.by_path.len(),
+        done.logs_back
+    );
+    for (what, why) in &done.left {
+        let name = what
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        words.push_str(&format!(" Not put back: {name}: {why}."));
+    }
+    words
 }
 
 fn start(
@@ -184,6 +259,9 @@ fn look(card: &mut Card, ctx: &egui::Context) {
     });
 }
 
+/// Said when the work ended without an answer: what it did is not known here.
+const INTERRUPTED: &str = "EmuWiz was interrupted while it worked on your playlists. If a repair had begun, it is in the list below; Undo takes back what it changed.";
+
 fn poll(card: &mut Card) {
     let Some(rx) = &card.job else {
         return;
@@ -191,7 +269,7 @@ fn poll(card: &mut Card) {
     let message = match rx.try_recv() {
         Err(TryRecvError::Empty) => return,
         Ok(message) => message,
-        Err(TryRecvError::Disconnected) => Msg::Loaded(Err("it was interrupted".into())),
+        Err(TryRecvError::Disconnected) => Msg::Interrupted,
     };
     card.job = None;
     if !matches!(message, Msg::History(_)) {
@@ -208,33 +286,24 @@ fn poll(card: &mut Card) {
             ));
         }
         Msg::Applied(Ok(done)) => {
-            card.said = Some(format!(
-                "Done: {} entries re-pointed in {} playlists; {} play-time logs followed their games. A copy of each playlist is beside it, and the repair is in the list below with Undo.{}",
-                done.entries,
-                done.written.len(),
-                done.logs_moved,
-                if done.skipped.is_empty() {
-                    String::new()
-                } else {
-                    format!(" {} playlists were left as they are.", done.skipped.len())
-                }
-            ));
+            card.said = Some(applied_words(&done));
             card.loaded = None;
             card.history = None;
         }
         Msg::Applied(Err(why)) => card.said = Some(format!("Nothing was changed: {why}")),
         Msg::Undone(Ok(done)) => {
-            card.said = Some(format!(
-                "Undone: {} playlists put back exactly as they were, {} by path (they had been written to since), {} play-time logs back under their names.",
-                done.restored.len(),
-                done.by_path.len(),
-                done.logs_back
-            ));
+            card.said = Some(undone_words(&done));
             card.loaded = None;
             card.history = None;
         }
         Msg::Undone(Err(why)) => card.said = Some(format!("Nothing was undone: {why}")),
         Msg::History(records) => card.history = Some(records),
+        Msg::Interrupted => {
+            card.said = Some(INTERRUPTED.into());
+            card.loaded = None;
+            // Read again: what was changed is in the records.
+            card.history = None;
+        }
     }
 }
 
@@ -447,7 +516,7 @@ fn repair_row(ui: &mut egui::Ui, card: &mut Card, ctx: &egui::Context, record: &
                     )
                 });
             }
-        } else {
+        } else if was_taken_back(record) {
             ui.weak("taken back");
         }
     });
@@ -569,7 +638,57 @@ mod tests {
         assert!(can_undo(&record));
         record.lists[0].state = State::Undone;
         assert!(!can_undo(&record));
+        assert!(was_taken_back(&record));
         // Taken back, its line still says what it did.
         assert!(record_line(&record).contains("4 playlist entries re-pointed in 1 playlist"));
+    }
+
+    #[test]
+    fn a_repair_stopped_in_the_middle_keeps_its_undo_and_never_says_nothing_changed() {
+        let list = |state| ListRecord {
+            playlist: "/p/a.lpl".into(),
+            before_sha256: String::new(),
+            after_sha256: String::new(),
+            backup: PathBuf::new(),
+            moves: Default::default(),
+            entries: 4,
+            state,
+        };
+        let mut record = Record {
+            version: 1,
+            operation: "pr-1".into(),
+            at_unix: 1_700_000_000,
+            lists: vec![list(State::Started)],
+            logs: Vec::new(),
+        };
+        assert!(can_undo(&record));
+        let line = record_line(&record);
+        assert!(line.contains("stopped before it was done"), "{line}");
+        assert!(!line.contains("0 playlist"), "{line}");
+        // Never reached after all: nothing was changed, nothing taken back.
+        record.lists[0].state = State::Skipped;
+        assert!(!can_undo(&record) && !was_taken_back(&record));
+        assert!(record_line(&record).contains("no playlist was changed"));
+        // A play-time log still to go back keeps the Undo.
+        record.lists[0].state = State::Undone;
+        record.logs = vec![archivefs_core::playlist_repair::logs::LogMove {
+            from: "/l/A.lrtl".into(),
+            to: "/l/B.lrtl".into(),
+            list: None,
+        }];
+        assert!(can_undo(&record));
+
+        let words = applied_words(&Applied {
+            written: vec!["/p/a.lpl".into()],
+            entries: 4,
+            stopped: Some("the record could not be written".into()),
+            ..Applied::default()
+        });
+        assert!(
+            words.contains("4 entries re-pointed in 1 playlists"),
+            "{words}"
+        );
+        assert!(words.contains("Undo"), "{words}");
+        assert!(!words.contains("Nothing was changed"), "{words}");
     }
 }

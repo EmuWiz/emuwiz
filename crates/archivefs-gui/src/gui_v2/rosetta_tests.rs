@@ -617,6 +617,29 @@ fn archived_games_are_offered_by_kind_and_platform_without_opening_anything() {
 }
 
 #[test]
+fn a_game_inside_an_archive_is_not_called_unsupported_beside_investigate() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let game = |a| super::library::Game::from_archive(a);
+    let zip = game(library_archive(1, MD, "zip", "/nowhere/a.zip"));
+    let seven = game(library_archive(2, SNES, "sevenzip", "/nowhere/a.7z"));
+    let rar = game(library_archive(3, MD, "rar", "/nowhere/a.rar"));
+    let nes = game(library_archive(4, "NES", "zip", "/nowhere/a.zip"));
+    // Not asked yet, then asked: both systems are taken, then Super Nintendo is not.
+    app.rosetta.systems = Vec::new();
+    assert_eq!(app.rosetta.takes(&zip), (Some("megadrive"), true));
+    assert_eq!(app.rosetta.takes(&seven), (Some("snes"), true));
+    app.rosetta.systems = vec![
+        ("megadrive".into(), true, String::new()),
+        ("snes".into(), false, String::new()),
+    ];
+    assert_eq!(app.rosetta.takes(&zip), (Some("megadrive"), true));
+    assert_eq!(app.rosetta.takes(&seven), (Some("snes"), false));
+    assert_eq!(app.rosetta.takes(&rar), (None, false));
+    assert_eq!(app.rosetta.takes(&nes), (None, false));
+}
+
+#[test]
 fn start_prepares_a_zipped_game_as_a_plain_file_and_sends_that_file() {
     use std::io::Write;
     let dir = tempfile::tempdir().unwrap();

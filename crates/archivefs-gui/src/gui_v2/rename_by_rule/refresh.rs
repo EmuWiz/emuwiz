@@ -33,6 +33,9 @@ pub(super) struct Refresh {
     /// Rows to make again whatever their marks say, and whether the check on
     /// this page has just said what it found for that game.
     wanted: HashMap<PathBuf, bool>,
+    /// Games the person just answered for: their rows are made again once the
+    /// library has the answer.
+    being_saved: Vec<(PathBuf, Receiver<()>)>,
     /// Some check saved something: look which games of the list it touched.
     look: bool,
     /// A catalogue changed: what was said of the games without a name may no
@@ -76,7 +79,9 @@ struct Found {
 impl Refresh {
     /// Rows are being brought up to date after something the person did.
     pub fn asked(&self) -> bool {
-        !self.wanted.is_empty() || self.running.as_ref().is_some_and(|r| !r.asked.is_empty())
+        !self.wanted.is_empty()
+            || !self.being_saved.is_empty()
+            || self.running.as_ref().is_some_and(|r| !r.asked.is_empty())
     }
 
     /// Something is under way or due, so the window must look again.
@@ -114,6 +119,12 @@ impl RuleState {
         for path in paths {
             self.refresh.wanted.entry(path).or_insert(false);
         }
+    }
+
+    /// [`Self::refresh_rows`] for one game, once `saved` has said that what
+    /// was answered for it is in the library.
+    pub(super) fn row_due_when_saved(&mut self, path: PathBuf, saved: Receiver<()>) {
+        self.refresh.being_saved.push((path, saved));
     }
 
     /// [`Self::refresh_rows`] after the check on this page: what it found for
@@ -201,6 +212,14 @@ impl RuleState {
         if self.check_games.settling() && !self.refresh.pending() {
             self.check_games.set_settling(false);
         }
+        let wanted = &mut self.refresh.wanted;
+        self.refresh.being_saved.retain(|(path, saved)| {
+            let waiting = matches!(saved.try_recv(), Err(TryRecvError::Empty));
+            if !waiting {
+                wanted.entry(path.clone()).or_insert(false);
+            }
+            waiting
+        });
         if !self.refresh.wanted.is_empty() && !self.busy_with_other_work() {
             // An open "Rename N games?" would count the old rows.
             self.confirming = false;
@@ -337,13 +356,14 @@ impl RuleState {
                     .filter(|(path, _)| !wanted.contains(path))
                     .map(|(_, place)| place)
                     .collect();
-                let catalogues = if cfg!(test) {
-                    Default::default()
-                } else {
-                    archivefs_core::dat::reaudit::ReauditCatalogues::load_default()
-                        .map(|loaded| loaded.configured())
-                        .unwrap_or_default()
-                };
+                let lists = (!cfg!(test))
+                    .then(archivefs_core::dat::reaudit::ReauditCatalogues::load_default)
+                    .and_then(Result::ok);
+                let catalogues = lists
+                    .as_ref()
+                    .map(|loaded| loaded.configured())
+                    .unwrap_or_default();
+                let systems_of = super::arcade_systems_of(&games);
                 preview_rows_again(
                     &db,
                     &games,
@@ -356,7 +376,13 @@ impl RuleState {
                     &saves,
                     with_folder,
                     &theirs,
-                    &mut |made| {
+                    &mut |mut made| {
+                        archivefs_core::dat::arcade_titles::name_rows(
+                            &mut made,
+                            |path| systems_of.get(path).map(String::as_str),
+                            lists.as_ref(),
+                            &catalogues,
+                        );
                         super::titles::read_package_kinds(&made);
                         super::titles::probe_read_only(&made);
                         let _ = rows.send(Msg::Rows(made));

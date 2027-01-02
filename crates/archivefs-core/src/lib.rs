@@ -298,6 +298,7 @@ pub use database::{
     restore_archived, verify_backup,
 };
 pub use database::{Arrived, list_arrivals_at, list_arrivals_at_start};
+pub use database::{CHOICES_DAMAGED, SavedNameCandidates};
 pub use database::{
     CollectionItemKey, CollectionReanchor, DiscoveryImportExclusion, DiscoveryImportItem,
     DiscoveryImportOperation, DiscoveryImportUndoPreview, DiscoveryImportUndoResult,
@@ -315,6 +316,7 @@ pub use database::{
     INSTALLED_GAME_ARCHIVE_KIND, INSTALLED_GAME_PLATFORM_SOURCE, INSTALLED_GAMES_SOURCE_ROLE,
     InstalledCheck, InstalledGameRow, InstalledInventory, InstalledSyncOutcome,
 };
+pub use database::{InsideTitlesRun, SavedInsideTitle, inside_titles_path, read_inside_titles};
 pub use database::{KeptElsewhere, SourceRecordsPreview, SourceRecordsRemoved};
 pub use database::{MAX_SCAN_HISTORY_RUNS, RecordedScanCounts, ScanRunCoverage, ScanRunRecord};
 pub use database::{MemberKeyEvidence, MemberKeyScope, StoredMemberKey, member_key_from_saved};
@@ -564,6 +566,7 @@ pub mod fmtowns_container_evidence;
 pub mod optical_fingerprint;
 pub mod optical_layout_inspection;
 pub mod optical_layout_integrity;
+pub mod optical_track_fingerprint;
 
 /// Shared preservation admission and output verification for CD conversion.
 pub(crate) mod optical_preservation;
