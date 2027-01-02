@@ -2557,6 +2557,21 @@ fn button_in(output: &egui::FullOutput, window: egui::Rect, label: &str) -> egui
         .center()
 }
 
+/// Whether `label` is drawn from top to bottom, not cut by the edge of the
+/// part that scrolls: only then a press on it reaches it.
+fn shown_whole(output: &egui::FullOutput, label: &str) -> bool {
+    output.shapes.iter().any(|shape| {
+        let alone = egui::FullOutput {
+            shapes: vec![shape.clone()],
+            ..Default::default()
+        };
+        text_bounds(&alone, label).iter().any(|rect| {
+            shape.clip_rect.y_range().contains(rect.min.y)
+                && shape.clip_rect.y_range().contains(rect.max.y)
+        })
+    })
+}
+
 fn wheel_down(context: &egui::Context, app: &mut App, screen: egui::Rect, at: egui::Pos2) {
     let input = egui::RawInput {
         screen_rect: Some(screen),
@@ -2599,12 +2614,7 @@ fn the_clean_up_window_fits_every_screen_and_lets_nothing_through() {
         let mut layout = frame(&context, &mut app, size);
         let window = window_rect(&context, "clean-up-library");
         for _ in 0..40 {
-            // Clear of the buttons below, which the text scrolls behind.
-            let buttons = button_in(&layout, window, "Close").y - 24.0;
-            let seen = text_bounds(&layout, title)
-                .iter()
-                .any(|rect| window.contains_rect(*rect) && rect.max.y < buttons);
-            if seen {
+            if shown_whole(&layout, title) {
                 break;
             }
             wheel_down(&context, &mut app, screen, window.center());
@@ -2613,6 +2623,10 @@ fn the_clean_up_window_fits_every_screen_and_lets_nothing_through() {
                 layout = frame(&context, &mut app, size);
             }
         }
+        assert!(
+            shown_whole(&layout, title),
+            "{size:?}: Advanced is not reached"
+        );
         let advanced = button_in(&layout, window, title);
         click_at(&context, &mut app, size, advanced);
         for _ in 0..30 {
@@ -2626,7 +2640,10 @@ fn the_clean_up_window_fits_every_screen_and_lets_nothing_through() {
         }
         // The wheel reaches the end of it.
         let (mut opened, mut end_seen) = (false, false);
-        for _ in 0..80 {
+        for _ in 0..400 {
+            if end_seen {
+                break;
+            }
             wheel_down(&context, &mut app, screen, window.center());
             let layout = frame(&context, &mut app, size);
             opened |= !text_bounds(&layout, "Folder by folder").is_empty();
