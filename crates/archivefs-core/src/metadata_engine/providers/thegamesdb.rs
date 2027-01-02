@@ -142,7 +142,7 @@ struct Envelope<D, I = serde_json::Value> {
     extra_allowance: Option<i64>,
     /// Seconds until the monthly requests are given anew.
     #[serde(default)]
-    allowance_refresh_timer: Option<i64>,
+    allowance_refresh_timer: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -263,6 +263,31 @@ impl<'a> TheGamesDb<'a> {
         self
     }
 
+    fn note_what_is_left(
+        &self,
+        left: i64,
+        refresh: Option<&serde_json::Value>,
+    ) -> std::io::Result<()> {
+        if left > KEPT_FOR_THE_PERSON {
+            // A new month.
+            if self.rest_is_for_the_person() {
+                std::fs::write(&self.used_up_path, "0")?;
+            }
+            return Ok(());
+        }
+        let refresh = refresh.and_then(|value| match value {
+            serde_json::Value::String(text) => text.trim().parse::<f64>().ok(),
+            other => other.as_f64(),
+        });
+        let wait = match refresh {
+            Some(seconds) if seconds >= 1.0 => (seconds as u64).min(MONTH_SECONDS),
+            // With none left, even one look would use a bought request.
+            _ if left <= 0 => MONTH_SECONDS,
+            _ => ALLOWANCE_PAUSE_SECONDS,
+        };
+        std::fs::write(&self.used_up_path, (now_unix() + wait).to_string())
+    }
+
     fn rest_is_for_the_person(&self) -> bool {
         std::fs::read_to_string(&self.used_up_path)
             .ok()
@@ -327,18 +352,12 @@ impl<'a> TheGamesDb<'a> {
         let bytes = reply.read_limited(MAX_JSON_BYTES).map_err(unavailable)?;
         let envelope: Envelope<D, I> = serde_json::from_slice(&bytes)
             .map_err(|_| unavailable("the answer was not in the expected form".to_string()))?;
-        if self.automatic
-            && let Some(left) = envelope.remaining_monthly_allowance
-            && left <= KEPT_FOR_THE_PERSON
-        {
-            // With none left, even one look would use a bought request.
-            let wait = match envelope.allowance_refresh_timer {
-                Some(seconds) if seconds > 0 => (seconds as u64).min(MONTH_SECONDS),
-                _ if left <= 0 => MONTH_SECONDS,
-                _ => ALLOWANCE_PAUSE_SECONDS,
-            };
-            std::fs::write(&self.used_up_path, (now_unix() + wait).to_string())
-                .map_err(|error| unavailable(format!("could not be noted: {error}")))?;
+        if let Some(left) = envelope.remaining_monthly_allowance {
+            // Also after the person's own requests: they may take the last one.
+            let noted = self.note_what_is_left(left, envelope.allowance_refresh_timer.as_ref());
+            if self.automatic {
+                noted.map_err(|error| unavailable(format!("could not be noted: {error}")))?;
+            }
         }
         Ok(envelope)
     }

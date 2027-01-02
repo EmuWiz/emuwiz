@@ -285,6 +285,41 @@ fn automatic_work_leaves_the_last_and_the_bought_requests_to_the_person() {
         .automatic(true);
     ask(&emptied, &evidence(), &nothing);
     assert!(until() > now_unix() + 30 * ALLOWANCE_PAUSE_SECONDS);
+    // The person took the last one: automatic work knows it beforehand.
+    std::fs::remove_file(root.path().join(USED_UP_FILE_NAME)).unwrap();
+    ask(&emptied.automatic(false), &evidence(), &nothing);
+    let before = asked();
+    ask(&provider(true), &evidence(), &nothing);
+    assert_eq!(asked(), before);
+}
+
+#[test]
+fn when_the_month_starts_anew_is_read_however_it_is_written() {
+    for (timer, seconds) in [("7200", 7200), ("\"7200\"", 7200), ("7200.5", 7200)] {
+        let server = TestServer::start(move |_| {
+            Response::ok(format!(
+                r#"{{"data":{{"games":[]}},"remaining_monthly_allowance":0,
+                    "allowance_refresh_timer":{timer}}}"#
+            ))
+        });
+        let root = tempfile::tempdir().unwrap();
+        let transport = UreqEngineTransport::new();
+        let provider = TheGamesDb::new(&transport, ProviderKey::parse(TEST_KEY), root.path())
+            .with_base(&server.origin);
+        let now = now_unix();
+        assert_eq!(
+            ask(&provider, &evidence(), &BTreeMap::new()),
+            ScrapeOutcome::NotFound
+        );
+        let until: u64 = std::fs::read_to_string(root.path().join(USED_UP_FILE_NAME))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            (now + seconds..now + seconds + 60).contains(&until),
+            "{timer}"
+        );
+    }
 }
 
 #[test]
