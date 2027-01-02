@@ -250,6 +250,7 @@ impl Database {
                     &archive,
                     outcome.archive_id,
                     true,
+                    true,
                 )
                 .map_err(|e| e.to_string())?;
                 let platform: Option<String> = db
