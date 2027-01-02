@@ -715,8 +715,14 @@ fn the_cards_and_mr_wizzy_give_the_same_figures_in_the_same_words() {
         verified: 1,
         checked_no_match: 2,
         needs_checking_again: 3,
-        ready_to_check: 4,
-        waiting: [(WaitingFor::Catalogue, 5), (WaitingFor::FileAccess, 6)].into(),
+        ready_to_check: 3,
+        // On network storage a game is checked when asked: a first check too.
+        waiting: [
+            (WaitingFor::Catalogue, 5),
+            (WaitingFor::FileAccess, 6),
+            (WaitingFor::NetworkStorage, 1),
+        ]
+        .into(),
         ..Default::default()
     };
     let mut psx = card("PSX", 0);
@@ -724,15 +730,15 @@ fn the_cards_and_mr_wizzy_give_the_same_figures_in_the_same_words() {
     psx.tally.add(&part, false);
     assert_eq!(
         plain_result(&psx.tally),
-        "1 game content-verified, 4 awaiting first check, 3 to be checked again, 6 out of reach \
-         or on network storage, 5 without a suitable catalogue, 2 checked, no catalogue match."
+        "1 game content-verified, 4 awaiting first check, 3 to be checked again, 6 on storage \
+         that cannot be reached, 5 without a suitable catalogue, 2 checked, no catalogue match."
     );
     let words = advice(&[psx], Some((0, 0, 0))).unwrap().words;
     for same in [
         "4 games are awaiting their first check.",
         "Another 3 games need checking again",
         "No suitable catalogue is available for another 5 games",
-        "6 games are out of reach or on network storage",
+        "6 games are on storage that cannot be reached now.",
     ] {
         assert!(words.contains(same), "{same}: {words}");
     }

@@ -71,12 +71,12 @@ fn add(into: &mut Tally, more: &Tally) {
 /// The headings of the figures, in the words of Identify Games.
 const FIGURES: [&str; 10] = [
     "Games",
-    "Verified",
+    "Content-verified",
     "Need you",
     "Awaiting first check",
     "To be checked again",
-    "Out of reach",
-    "No suitable catalogue",
+    "Cannot be reached",
+    "Without a suitable catalogue",
     "No catalogue match",
     "Not confirmed",
     "Other",
