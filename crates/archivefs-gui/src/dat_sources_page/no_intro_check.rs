@@ -234,10 +234,12 @@ mod tests {
         let (go, wait) = mpsc::channel::<()>();
         page.start_no_intro_check_with(move || {
             let _ = wait.recv();
-            found("in use")
+            Saved {
+                staged_comparison: Some(NoIntroPackComparison::SameSnapshot),
+                ..Saved::default()
+            }
         });
         page.no_intro_one_press = true;
-        page.no_intro_staged_comparison = Some(NoIntroPackComparison::SameSnapshot);
         page.no_intro_pack_read();
         page.poll();
         assert!(page.no_intro_one_press);
