@@ -168,7 +168,7 @@ pub(super) struct State {
     loading: Option<Receiver<Loaded>>,
     pub(super) loaded: Option<Loaded>,
     asked: Option<Instant>,
-    error: Option<String>,
+    pub(super) error: Option<String>,
 }
 
 impl State {

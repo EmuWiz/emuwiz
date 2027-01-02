@@ -352,6 +352,10 @@ impl App {
                 },
             );
         }
+        if !self.tools.save_continuity.is_inert() {
+            // Read on a worker: which games the person confirmed as working.
+            self.tools.save_continuity.poll(ui.ctx());
+        }
         if let Some(route) = self.emulator_coverage_section(ui) {
             go = Some(route);
         }

@@ -644,14 +644,14 @@ pub fn manual_line(name: &str, games: usize) -> String {
 #[must_use]
 pub fn describe(state: &CoverageState) -> String {
     match state {
-        CoverageState::Working { via } => format!("Ready with {via}"),
+        CoverageState::Working { via } => format!("{via} is installed for it"),
         CoverageState::NeedsBios { via, file } => {
             format!(
                 "Needs BIOS: {file} ({via} is installed but cannot start this system without it)"
             )
         }
         CoverageState::Alternative { via, preferred } => {
-            format!("Plays with {via}; {preferred} would be the recommended emulator")
+            format!("{via} is installed for it; {preferred} would be the recommended emulator")
         }
         CoverageState::Available {
             emulator,
