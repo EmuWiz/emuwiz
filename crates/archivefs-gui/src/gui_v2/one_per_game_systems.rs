@@ -17,6 +17,7 @@ use archivefs_core::editions::systems::{
 };
 use archivefs_core::identity_source::cache::{IdentityCacheLocation, load_cache};
 use archivefs_core::identity_source::model::IdentityProvider;
+use archivefs_core::platform::display_name_for as name_of;
 use eframe::egui::{self, RichText};
 
 use super::super::browse_play::thousands;
@@ -289,14 +290,21 @@ impl State {
 pub(super) const ORIGINAL_UNKNOWN: &str = "Which system had the original release is not known. \
      Choose a system for this game, or set your order of systems.";
 
-/// Said under the same verified title on other systems.
+/// Said as well when RomM gave the versions different ids.
 const ROMM_DIFFERS: &str = "RomM lists them as separate games. It often does that for \
 one game's versions on different systems, so please check.";
+/// Said under the same verified title on other systems.
 pub(super) const SAME_TITLE_ONLY: &str = "Your catalogues verified these under the same title. \
      Two different games can share a title, so nothing is grouped unless you say so.";
 
+/// Systems by the names shown everywhere else (`Sega Mega Drive`), not by id.
+fn system_names(ids: &[String]) -> String {
+    let names: Vec<&str> = ids.iter().map(|id| name_of(id)).collect();
+    names.join(", ")
+}
+
 fn release_text(member: &systems::Member) -> String {
-    let mut parts = vec![member.platform.clone()];
+    let mut parts = vec![name_of(&member.platform).to_owned()];
     if !member.checked && !member.verified {
         parts.push("matched by RomM by name or path only".into());
     }
@@ -306,7 +314,7 @@ fn release_text(member: &systems::Member) -> String {
 fn systems_list(members: &[systems::Member]) -> String {
     members
         .iter()
-        .map(|member| member.platform.as_str())
+        .map(|member| name_of(&member.platform))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -337,7 +345,7 @@ impl App {
         let hover = format!(
             "The same game on {}. Opens on {} ({}).\n{}",
             systems_list(&group.members),
-            group.members[0].platform,
+            name_of(&group.members[0].platform),
             group.preferred.label(),
             if expanded {
                 "Hide the other systems"
@@ -371,7 +379,7 @@ impl App {
                 );
                 ui.small(format!(
                     "Opens on {}: {}. {}",
-                    group.members[0].platform,
+                    name_of(&group.members[0].platform),
                     group.preferred.label(),
                     group.saved.tier.label()
                 ));
@@ -464,7 +472,7 @@ impl App {
                 ui.small(format!(
                     "You separated {} ({}). It stays apart through scans and restarts until you change it.",
                     separated.title,
-                    separated.platforms.join(", ")
+                    system_names(&separated.platforms)
                 ));
                 ui.horizontal_wrapped(|ui| {
                     if separated.can_undo
@@ -553,7 +561,7 @@ impl App {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(format!(
                                 "{} · {}",
-                                other.member.platform,
+                                name_of(&other.member.platform),
                                 names_text(&other.names)
                             ))
                             .on_hover_text(other.names.join("\n"));
@@ -748,7 +756,7 @@ impl App {
                         {
                             moved = Some((at, at + 1));
                         }
-                        ui.label(system);
+                        ui.label(name_of(system));
                     });
                 }
                 if let Some((from, to)) = moved {
@@ -771,7 +779,7 @@ impl App {
                                         ui.small(format!(
                                             "{} ({})",
                                             separated.title,
-                                            separated.platforms.join(", ")
+                                            system_names(&separated.platforms)
                                         ));
                                         if separated.can_undo
                                             && ui.add_enabled(idle, egui::Button::new("Undo").small()).clicked()
@@ -807,7 +815,7 @@ impl App {
                                     ui.small(format!(
                                         "{} ({}): {}",
                                         blocked.title,
-                                        blocked.platforms.join(", "),
+                                        system_names(&blocked.platforms),
                                         blocked.reason
                                     ));
                                 }
