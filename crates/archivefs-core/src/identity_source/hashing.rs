@@ -354,7 +354,7 @@ pub(crate) const WITHOUT_CHANGE_TIMES: [(&str, u32); 4] = [
     ("unknown", 0x1234_5678),
 ];
 
-fn filesystem_type(path: &Path) -> Option<u32> {
+pub(super) fn filesystem_type(path: &Path) -> Option<u32> {
     use std::os::unix::ffi::OsStrExt;
     #[cfg(test)]
     if let Some(pretended) = FILESYSTEM_TYPE.with(std::cell::Cell::get) {
@@ -541,6 +541,7 @@ impl LocalHashCache {
                     Err(error) => {
                         crate::storage_state::error_kind(path, &error)
                             != crate::storage_state::ErrorKind::Missing
+                            && !gone_from_an_empty_folder(&entry.fingerprint, &error)
                     }
                 },
             }
@@ -554,6 +555,20 @@ impl LocalHashCache {
         entries.sort_by(|left, right| left.fingerprint.path.cmp(&right.fingerprint.path));
         entries
     }
+}
+
+/// Whether the file of `was` is gone from a folder that is empty now but on
+/// the very drive the file was on. An empty folder alone may be the place of
+/// a drive that is not mounted; that place is on another drive.
+fn gone_from_an_empty_folder(was: &FileFingerprint, error: &std::io::Error) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    error.kind() == std::io::ErrorKind::NotFound
+        && was.object.is_some_and(|object| {
+            was.path
+                .parent()
+                .and_then(|folder| std::fs::metadata(folder).ok())
+                .is_some_and(|folder| folder.is_dir() && folder.dev() == object.device)
+        })
 }
 
 thread_local! {
@@ -647,6 +662,26 @@ pub fn hash_file_allowing(
     allowance: HashAllowance,
     on_progress: &dyn Fn(HashProgress),
 ) -> Result<LocalHashes, HashRefusal> {
+    read_hashes(path, trusted, cancel, allowance, on_progress, false)
+}
+
+/// [`hash_file`] for a game that is being started: where games of the same
+/// mounted archive are read one at a time, it waits a short while at most
+/// and then reads without its turn. What was read like that and agrees with
+/// the archive is returned, but never remembered.
+pub fn hash_file_to_play(path: &Path, trusted: &TrustedRoots) -> Result<LocalHashes, HashRefusal> {
+    let allowance = HashAllowance::automatic();
+    read_hashes(path, trusted, None, allowance, &|_| {}, true)
+}
+
+fn read_hashes(
+    path: &Path,
+    trusted: &TrustedRoots,
+    cancel: Option<&AtomicBool>,
+    allowance: HashAllowance,
+    on_progress: &dyn Fn(HashProgress),
+    to_play: bool,
+) -> Result<LocalHashes, HashRefusal> {
     note_interface_thread_read();
     use md5::Md5;
     use sha1::Sha1;
@@ -668,6 +703,14 @@ pub fn hash_file_allowing(
             hook();
         }
     });
+
+    // A game in an archive mount: what the archive itself says of it.
+    let member = super::mounted_reads::member_at(path, cancel);
+    let turn = match &member {
+        Some(member) if to_play => member.turn_to_play(),
+        Some(member) => Some(member.wait_for_turn(cancel).ok_or(HashRefusal::Cancelled)?),
+        None => None,
+    };
 
     // The shared policy decides what may be opened, including whether a symlink
     // may be followed.
@@ -743,14 +786,26 @@ pub fn hash_file_allowing(
         return Err(HashRefusal::ChangedWhileReading);
     }
 
+    let out_of_turn = member.is_some() && turn.is_none();
+    drop(turn);
+    let crc32 = crc.finish_hex();
+    if member.is_some_and(|member| !member.agrees(&crc32)) {
+        return Err(HashRefusal::ReadFailed {
+            detail: "what the mounted archive returned was not reliable (it differs from the \
+                     checksum the archive on disk keeps, or that archive was replaced while \
+                     mounted); nothing was saved, and it is read again later"
+                .to_string(),
+        });
+    }
+
     let hashes = LocalHashes {
         fingerprint: before,
-        crc32: crc.finish_hex(),
+        crc32,
         md5: hex(&md5.finalize()),
         sha1: hex(&sha1.finalize()),
         bytes_hashed: total,
     };
-    if storage_is_weak(path) {
+    if !out_of_turn && storage_is_weak(path) {
         let mount = mount.filter(|mount| mount_instance(path) == Some(*mount));
         let mut reads = SESSION_READS.lock().unwrap_or_else(|e| e.into_inner());
         match mount {

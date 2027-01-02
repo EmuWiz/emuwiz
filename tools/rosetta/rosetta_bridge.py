@@ -12,6 +12,8 @@ Secrets: an API key is only ever read from stdin (never argv, never stdout, neve
   rosetta_bridge.py job-start                       stdin: job JSON (see rosetta_job.py) -> {"job_id": ...}; starts nothing unless called
   rosetta_bridge.py job-status [JOB_ID]             -> state, progress, new log lines since "--from N"
   rosetta_bridge.py job-pause|job-resume|job-stop
+  rosetta_bridge.py finding-confirm                 stdin: {"job_key", "finding_id", "confirmed": true|false} -> {"confirmed_by_owner": date|null}; the
+                                                    person's own word, kept beside a finding; it never changes a proof
   rosetta_bridge.py compare                         -> every finished run per model (verified, seconds, tokens)
 """
 import json, os, subprocess, sys, time, fcntl
@@ -19,7 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
 import rosetta_providers as P
 import rosetta_systems as RS
 import rosetta_record as JR
-BRIDGE_VERSION = 6   # 6: a value that merely holds is never called verified (rosetta_verify.py); an older helper could say so wrongly. 5: a job holds a lease from Big Brain's resource controller while it uses Big Brain's model (rosetta_lease.py). 4: a job may carry an `objective` (rosetta_job.py adds its `instruction` to the model's first message); an older helper would silently ignore it. 3: the supported-systems list comes from rosetta_systems.py (SNES added); raise it whenever that table or a command changes. 2: `job-status --from N` no longer reads N as a job id (the live activity panel was always empty with 1)
+BRIDGE_VERSION = 7   # 7: finding-confirm; a job with mode value_search finds a value the game counts with, without a model; a finding is 'proven_in_emulator' until all four requirements for 'verified' are met (rosetta_value_job.py, rosetta_scan.py); an older helper would start a model for it. 6: a value that merely holds is never called verified (rosetta_verify.py); an older helper could say so wrongly. 5: a job holds a lease from Big Brain's resource controller while it uses Big Brain's model (rosetta_lease.py). 4: a job may carry an `objective` (rosetta_job.py adds its `instruction` to the model's first message); an older helper would silently ignore it. 3: the supported-systems list comes from rosetta_systems.py (SNES added); raise it whenever that table or a command changes. 2: `job-status --from N` no longer reads N as a job id (the live activity panel was always empty with 1)
 ROOT = os.path.dirname(HERE); DIR = ROOT + '/research'; JOBS = DIR + '/centre/jobs'
 STOP, PAUSE, LOCK = DIR + '/STOP', DIR + '/PAUSE', DIR + '/lock'
 SYSTEMS = RS.supported()   # one table (rosetta_systems.py): adding a platform is a table entry, a disassembler and an emulator wrapper
@@ -69,7 +71,8 @@ def main(a):
         jid = time.strftime('%Y%m%dT%H%M%S'); d = f'{JOBS}/{jid}'; os.makedirs(d)
         json.dump(job, open(d + '/job.json', 'w')); flag(STOP, False); flag(PAUSE, False)   # Start was an explicit user action in Blue
         log = open(d + '/log.txt', 'w')
-        pr = subprocess.Popen([sys.executable, '-u', HERE + '/rosetta_job.py', d + '/job.json'], stdout=log, stderr=subprocess.STDOUT,
+        worker = '/rosetta_value_job.py' if job.get('mode') == 'value_search' else '/rosetta_job.py'   # value_search: no model
+        pr = subprocess.Popen([sys.executable, '-u', HERE + worker, d + '/job.json'], stdout=log, stderr=subprocess.STDOUT,
                               stdin=subprocess.DEVNULL, start_new_session=True)
         open(d + '/pid', 'w').write(str(pr.pid)); open(JOBS + '/latest', 'w').write(jid)
         out({'job_id': jid, 'pid': pr.pid})
@@ -88,6 +91,14 @@ def main(a):
         out({'job_id': jid, 'state': state, 'progress': prog, 'next_line': len(lines),
              'lines': [l for l in lines[start:] if not l.startswith('EVENT ')], 'results': [e for e in events if e['ev'] == 'result'],
              'errors': [e for e in events if e['ev'] == 'error']})
+    if cmd == 'finding-confirm':
+        d = read_in(); os.makedirs(DIR, exist_ok=True)
+        with open(LOCK, 'a') as lock:   # a running job rewrites its record: the two must never write at the same time
+            try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError: fail('research is running; confirm this when it has finished')
+            try: when = JR.confirm(DIR, str(d.get('job_key')), str(d.get('finding_id')), d.get('confirmed') is True)
+            except (OSError, ValueError) as e: fail(e.strerror or 'the record cannot be read' if isinstance(e, OSError) else str(e))
+        out({'confirmed_by_owner': when})
     if cmd == 'compare':
         rows = []
         if os.path.exists(DIR + '/done.jsonl'):

@@ -27,6 +27,7 @@ use archivefs_core::metadata_engine::limiter::Priority;
 use archivefs_core::metadata_engine::policy::{
     SCRAPE_PROVIDERS, ScrapeMode, load_policy, save_policy,
 };
+use archivefs_core::metadata_engine::provider_registry::{details_not_asked, has_needed_key};
 use archivefs_core::metadata_engine::runner::{RunSettings, with_engine};
 use archivefs_core::metadata_engine::store::{
     GameRecord, MetadataStore, Reconciled, Suggestion, resolve_game, suggestions,
@@ -512,12 +513,16 @@ fn scrape_with(
     let name = |archive: &archivefs_core::PersistedArchive| {
         archive.absolute_path.to_string_lossy().into_owned()
     };
+    let mut may_ask = scraper.policy.askable_order();
+    may_ask.retain(|provider| has_needed_key(&context.root, *provider));
     // Done unless something known since, such as verification, is worth
     // another look at what was held or not found.
     let done = |archive: &archivefs_core::PersistedArchive| {
         matches!(
             store.find(None, &archive.absolute_path),
-            Ok(Some(record)) if record.has_provider_answers() && {
+            Ok(Some(record)) if record.has_provider_answers()
+                && !details_not_asked(&record, &may_ask)
+                && {
                 let mut evidence = evidence_of(&database, archive);
                 evidence.send_unverified_name = options.search_by_file_name;
                 !needs_another_look(&record, &evidence)

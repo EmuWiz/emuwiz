@@ -20,8 +20,19 @@ fn evidence(name: &str) -> MediaEvidence {
 
 /// Whether the text of a trailing group can name what one disk holds. One
 /// that says anything about the release (a region, language, revision,
-/// version or year) stays part of the name.
+/// version or year) stays part of the name. It may count its own kind of disk:
+/// `(Opening Disk 0)`.
 fn names_a_disk(label: &str) -> bool {
+    let label = label
+        .rsplit_once(' ')
+        .filter(|(kind, number)| {
+            (1..=2).contains(&number.len())
+                && number.bytes().all(|b| b.is_ascii_digit())
+                && kind.rsplit_once(' ').is_some_and(|(_, unit)| {
+                    unit.eq_ignore_ascii_case("disk") || unit.eq_ignore_ascii_case("disc")
+                })
+        })
+        .map_or(label, |(kind, _)| kind);
     let group = format!("({label})");
     !label.is_empty()
         && label.chars().all(|c| c.is_alphabetic() || c == ' ')
@@ -186,6 +197,18 @@ mod tests {
             "U V(Disk 2 of 2 Side B)(Keep).g64",
         ];
         assert_eq!(of(&labelled, labelled[0]), labelled);
+        let counted = [
+            "F (Japan)(Disk 1 of 3)(Opening Disk 0).dsk",
+            "F (Japan)(Disk 2 of 3)(Opening Disk 1).dsk",
+            "F (Japan)(Disk 3 of 3)(Game Disk 0).dsk",
+        ];
+        assert_eq!(of(&counted, counted[0]), counted);
+        assert_eq!(of(&counted[..2], counted[0]), [counted[0]]);
+        let kinds = [
+            "I (Japan)(Game Disk 1 of 2).dsk",
+            "I (Japan)(Game Disk 2 of 2).dsk",
+        ];
+        assert_eq!(of(&kinds, kinds[0]), kinds);
         // Only part of the set, or one label twice, proves less.
         assert_eq!(of(&labelled[..2], labelled[0]), [labelled[0]]);
         let same = ["G (Disk 1 of 2)(Hacked).d64", "G (Disk 2 of 2)(Hacked).d64"];
@@ -234,6 +257,8 @@ mod tests {
             ["1987", "1988"],
             ["v1.0", "v1.1"],
             ["Demo", "Budget"],
+            ["Europe Disk 1", "USA Disk 2"],
+            ["Opening 1", "Opening 2"],
         ] {
             let names = [
                 format!("G (Disk 1 of 2)({}).d64", labels[0]),

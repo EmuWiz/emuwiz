@@ -423,7 +423,7 @@ pub fn is_playstation(platform: &str) -> bool {
 }
 
 /// Whether `path` is named as a PlayStation package.
-pub(crate) fn is_package(path: &std::path::Path) -> bool {
+pub fn is_package(path: &std::path::Path) -> bool {
     path.extension()
         .is_some_and(|kind| kind.eq_ignore_ascii_case("pkg"))
 }
@@ -549,7 +549,7 @@ const TOSEC_GAME_REGIONS: &[&str] = &["JP", "PAL", "US", "NTSC"];
 const TOSEC_FILE_SPLITS: &[&str] = &["Singlepart", "Multipart"];
 
 /// The platform of a TOSEC system name such as `Sega Mark III & Master System`.
-fn tosec_system_platform(system: &str) -> Result<&'static str, CatalogueRecognition> {
+pub(super) fn tosec_system_platform(system: &str) -> Result<&'static str, CatalogueRecognition> {
     if let PlatformForTosecSystem::Platform(platform) = platform_for_tosec_system(system) {
         return Ok(platform);
     }

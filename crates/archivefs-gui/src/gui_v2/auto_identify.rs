@@ -157,6 +157,29 @@ pub(super) struct Running {
     pub at: Option<String>,
 }
 
+/// What background passes saved that the library on screen does not show yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Saved {
+    Nothing,
+    /// Results of these games only, and any titles read from inside files.
+    Games(Vec<i64>),
+    /// More than single games: the library is read as a whole.
+    Anything,
+}
+
+impl Saved {
+    fn add(&mut self, games: Option<Vec<i64>>) {
+        *self = match (std::mem::replace(self, Self::Nothing), games) {
+            (Self::Nothing, Some(new)) if !new.is_empty() => Self::Games(new),
+            (Self::Games(mut all), Some(new)) if !new.is_empty() => {
+                all.extend(new);
+                Self::Games(all)
+            }
+            _ => Self::Anything,
+        };
+    }
+}
+
 pub(super) struct State {
     /// The person's setting (saved with the Blue preferences; on by default).
     pub enabled: bool,
@@ -209,8 +232,10 @@ pub(super) struct State {
     /// passes plans once. Dropped whenever the library is read again for any
     /// other reason than this run's own results.
     plans: Arc<Mutex<KeptPlans>>,
-    /// Rows were saved: the library must be read again.
-    saved: bool,
+    /// Rows were saved: the library must show them.
+    saved: Saved,
+    /// The running pass has already named the games it saved.
+    games_named: bool,
     /// The next library load is the reload this asked for; it is not a new
     /// reason to look again.
     own_reload: bool,
@@ -236,6 +261,8 @@ pub(super) struct State {
     pub counts: Option<CollectionCounts>,
     /// Its parts by system, shared with the page that shows them.
     by_system: Option<Arc<BTreeMap<String, Buckets>>>,
+    /// Every system as Identify Games counts it, for DAT Catalogues.
+    pub(super) tallies: Option<Arc<BTreeMap<String, super::Tally>>>,
     /// Goes up with each new count, for what is worked out from one.
     pub counts_made: u64,
     /// The count already told to the pages that follow it.
@@ -269,6 +296,8 @@ pub(super) struct State {
     /// A count carried saved results to the ids of the installed lists: the
     /// pages that read results (Rename Games) read them again.
     results_moved: Arc<AtomicBool>,
+    /// Results moved to other lists since the library was last read for a check.
+    moved_unshown: bool,
     /// The start's count has reported on carrying saved results over (done or
     /// nothing to do), or ended without doing so.
     relink_reported: Arc<AtomicBool>,
@@ -282,6 +311,9 @@ pub(super) struct State {
     /// the library again.
     lists_changed: u64,
     library_loaded: u64,
+    /// How often storage that was away answered again. Nothing is written
+    /// then, so the library files alone would say that nothing changed.
+    storage_returns: u64,
     /// Both when the running count began, and when the one that is shown did.
     /// `None` before the first count of this run.
     counting_lists: (u64, u64),
@@ -333,11 +365,13 @@ impl Default for State {
             plans: Arc::default(),
             set_saved: false,
             results_moved: Arc::new(AtomicBool::new(false)),
+            moved_unshown: false,
             // A test has no start to wait for.
             relink_reported: Arc::new(AtomicBool::new(cfg!(test))),
             relink_started: false,
             born: Instant::now(),
-            saved: false,
+            saved: Saved::Nothing,
+            games_named: false,
             own_reload: false,
             was_loading: false,
             seen_first_load: false,
@@ -355,6 +389,7 @@ impl Default for State {
             gaming_look: None,
             counts: None,
             by_system: None,
+            tallies: None,
             counts_made: 0,
             counts_told: 0,
             status_counts: None,
@@ -373,6 +408,7 @@ impl Default for State {
             lists_seen: None,
             lists_changed: 0,
             library_loaded: 0,
+            storage_returns: 0,
             counting_lists: (0, 0),
             lists_counted: None,
             #[cfg(test)]
@@ -399,10 +435,36 @@ impl State {
 
     /// Whether new evidence was saved since this was last asked. The reload
     /// that follows is not a new reason to look again.
+    #[cfg(test)]
     pub(super) fn take_saved(&mut self) -> bool {
-        let saved = std::mem::take(&mut self.saved);
-        self.own_reload |= saved;
+        match self.take_what_was_saved() {
+            Saved::Nothing => false,
+            Saved::Games(_) => {
+                self.library_is_read_for_it();
+                true
+            }
+            Saved::Anything => true,
+        }
+    }
+
+    /// What was saved since this was last asked.
+    pub(super) fn take_what_was_saved(&mut self) -> Saved {
+        let mut saved = std::mem::replace(&mut self.saved, Saved::Nothing);
+        // Results moved to other lists are about games no check named.
+        self.moved_unshown |= self.results_moved.load(Ordering::Relaxed);
+        if saved != Saved::Nothing && std::mem::take(&mut self.moved_unshown) {
+            saved = Saved::Anything;
+        }
+        if saved == Saved::Anything {
+            self.library_is_read_for_it();
+        }
         saved
+    }
+
+    /// The whole library is read for what was saved here: that read is not a
+    /// new reason to look again.
+    pub(super) fn library_is_read_for_it(&mut self) {
+        self.own_reload = true;
     }
 
     /// Whether a running pass saved some games since this was last asked: a
@@ -420,7 +482,9 @@ impl State {
     }
 
     pub(super) fn take_results_moved(&mut self) -> bool {
-        self.results_moved.swap(false, Ordering::Relaxed)
+        let moved = self.results_moved.swap(false, Ordering::Relaxed);
+        self.moved_unshown |= moved;
+        moved
     }
 
     /// Whether the early step that carries saved results over should start
@@ -550,16 +614,24 @@ impl State {
     }
 
     /// The state a pass found nothing to do in, now: the library files, the
-    /// catalogue lists seen and whether network storage is included.
+    /// catalogue lists seen, storage that came back and whether network
+    /// storage is included.
     fn idle_key_now(&self) -> Option<u64> {
         let library = (self.library_state)()?;
         Some(
             library
                 .rotate_left(17)
                 .wrapping_add(self.lists_changed.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                .wrapping_add(self.storage_returns.wrapping_mul(0xC2B2_AE3D_27D4_EB4F))
                 .wrapping_add(u64::from(self.include_remote))
                 .wrapping_add(u64::from(self.include_local_archives) << 1),
         )
+    }
+
+    /// Storage that was away answers again: once the library is read again its
+    /// games are counted anew and can be checked.
+    pub(super) fn storage_came_back(&mut self) {
+        self.storage_returns += 1;
     }
 
     /// The count shown no longer holds. The place that said so is logged, so
@@ -1067,6 +1139,7 @@ impl State {
                 });
                 let own_lists_only = own_lists_only.map(|(one, part)| (one.clone(), part.clone()));
                 self.by_system = Some(Arc::new(own_lists_only.collect()));
+                self.tallies = Some(Arc::new(super::identify_games_page::every_tally(&counts)));
                 // An update of the catalogues arrived meanwhile: nobody has to ask.
                 if counts.catalogues_changed {
                     self.make_stale();
@@ -1230,6 +1303,7 @@ impl State {
                 .map(|last| last.systems_without_catalogue)
                 .unwrap_or_default(),
             by_system: self.by_system.clone(),
+            tallies: self.tallies.clone(),
             unreadable: self.counts_error.is_some(),
             library: self.library_numbers,
         }
@@ -1323,7 +1397,7 @@ impl State {
                 Some(Err(TryRecvError::Empty)) | None => return,
                 Some(Err(TryRecvError::Disconnected)) => {
                     // Finished sets are in the library whatever happened.
-                    self.saved = true;
+                    self.saved = Saved::Anything;
                     self.finish(
                         now,
                         Err("the background worker stopped unexpectedly".into()),
@@ -1361,6 +1435,10 @@ impl State {
                         running.done += verified + no_match + ambiguous + not_checked;
                     }
                 }
+                Message::Progress(AutoPassProgress::GamesSaved(games)) => {
+                    self.saved.add(games);
+                    self.games_named = true;
+                }
                 Message::Progress(_) => {}
                 Message::Done(result) => {
                     self.finish(now, *result);
@@ -1373,6 +1451,7 @@ impl State {
     fn finish(&mut self, now: Instant, result: Result<AutoPassReport, String>) {
         // Finished, stopped or failed: a pass leaves much free memory behind.
         super::free_later::hand_back_soon();
+        let named = std::mem::take(&mut self.games_named);
         self.receiver = None;
         self.cancel = None;
         self.running = None;
@@ -1384,7 +1463,11 @@ impl State {
                 if let Some(backup) = &report.backup_taken {
                     self.backup_taken = Some(backup.backup_path.clone());
                 }
-                self.saved |= report.saved() > 0;
+                if report.saved() > 0 && !named {
+                    self.saved.add(report.games_saved());
+                } else if report.titles_read > 0 && self.saved == Saved::Nothing {
+                    self.saved = Saved::Games(Vec::new());
+                }
                 if report.saved() > 0 || report.catalogues_changed {
                     self.make_stale();
                 }
@@ -2212,7 +2295,13 @@ fn production_pass(
     }
     // The titles inside Amiga images that the scan's own minute did not
     // reach. Gives way like the pass does; the next pass carries on.
-    if report.as_ref().is_ok_and(|report| report.held.is_none()) {
+    if let Ok(done) = &report
+        && done.held.is_none()
+    {
+        // That can take minutes: the games just checked are shown first.
+        if done.saved() > 0 {
+            progress(AutoPassProgress::GamesSaved(done.games_saved()));
+        }
         let run = archivefs_core::read_inside_titles(
             &database,
             cancel,
@@ -2221,6 +2310,9 @@ fn production_pass(
             &mut |_, _| {},
         );
         log::info!("titles inside Amiga images: {run:?}");
+        if let (Ok(report), Ok(run)) = (&mut report, &run) {
+            report.titles_read = run.titles;
+        }
     }
     report
 }

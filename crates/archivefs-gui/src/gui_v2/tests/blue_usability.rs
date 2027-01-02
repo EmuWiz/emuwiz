@@ -68,6 +68,52 @@ fn click(context: &egui::Context, app: &mut App, size: [f32; 2], point: egui::Po
     frame(context, app, size);
 }
 
+/// On a slow computer one picture can hold a movement and the press after it.
+/// The page must not go by that movement, but by what is dragged later.
+#[test]
+fn a_press_does_not_move_the_page_by_the_movement_before_it() {
+    let context = egui::Context::default();
+    let top = std::cell::Cell::new(0.0);
+    let draw = |events: Vec<egui::Event>| {
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 300.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let _ = context.run(raw, |context| {
+            egui::CentralPanel::default().show(context, |ui| {
+                crate::gui_v2::simple_shell::show_page_scroll(ui, Section::Setup, false, |ui| {
+                    top.set(ui.max_rect().top());
+                    ui.allocate_space(egui::vec2(300.0, 3000.0));
+                });
+            });
+        });
+        top.get()
+    };
+    let to = |y: f32| egui::Event::PointerMoved(egui::pos2(100.0, y));
+    for _ in 0..3 {
+        draw(Vec::new());
+    }
+    draw(vec![to(250.0)]);
+    let press = egui::Event::PointerButton {
+        pos: egui::pos2(100.0, 150.0),
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let at = draw(Vec::new());
+    draw(vec![to(150.0), press]);
+    assert_eq!(draw(Vec::new()), at, "only pressed, not dragged");
+    draw(vec![to(100.0)]);
+    assert!(
+        (draw(Vec::new()) - (at - 50.0)).abs() < 1.0,
+        "dragged by 50"
+    );
+}
+
 fn top_of(output: &egui::FullOutput, label: &str) -> Option<f32> {
     text_bounds(output, label).first().map(|rect| rect.min.y)
 }
@@ -402,6 +448,12 @@ fn seen(output: &egui::FullOutput, label: &str) -> Option<egui::Rect> {
 
 /// Goes down the page from its top until `label` is in view, and clicks it.
 fn press(context: &egui::Context, app: &mut App, label: &str) {
+    let bounds = bring_into_view(context, app, label);
+    click(context, app, DAT_WINDOW, bounds.center());
+}
+
+/// Goes down the page, as a person does, until `label` rests in view.
+fn bring_into_view(context: &egui::Context, app: &mut App, label: &str) -> egui::Rect {
     if seen(&frame(context, app, DAT_WINDOW), label).is_none() {
         for _ in 0..30 {
             input(context, app, DAT_WINDOW, vec![key(egui::Key::PageUp)]);
@@ -415,7 +467,7 @@ fn press(context: &egui::Context, app: &mut App, label: &str) {
             // from under the pointer.
             let next = frame(context, app, DAT_WINDOW);
             if seen(&next, label) == Some(bounds) {
-                return click(context, app, DAT_WINDOW, bounds.center());
+                return bounds;
             }
             assert!(std::time::Instant::now() < deadline, "{label} never rests");
             continue;
@@ -439,7 +491,7 @@ fn settled(context: &egui::Context, app: &mut App) -> egui::FullOutput {
 
 /// High enough for the whole page, wherever it was scrolled to: for what the
 /// page says, not for what is in view.
-const WHOLE_PAGE: [f32; 2] = [1280.0, 12000.0];
+const WHOLE_PAGE: [f32; 2] = [1280.0, 24000.0];
 
 fn whole_page(context: &egui::Context, app: &mut App) -> egui::FullOutput {
     for _ in 0..90 {
@@ -868,8 +920,19 @@ fn choose_the_system_shows_only_the_catalogues_it_speaks_of() {
         }
         press(&context, app, label);
     };
-    from_top(&mut app, "What this does, system by system");
+    let heading = "What this does, system by system";
+    from_top(&mut app, heading);
+    // Opened where it was pressed, and its lines can be reached from there.
+    let output = settled(&context, &mut app);
+    assert!(seen(&output, heading).is_some(), "{:#?}", text(&output));
+    for line in ["Sega Dreamcast: 1", "Nintendo Game Boy: 1"] {
+        bring_into_view(&context, &mut app, line);
+    }
     let texts = text(&whole_page(&context, &mut app));
+    assert!(
+        texts.iter().any(|one| one == "Your systems"),
+        "the whole page, from its top: {texts:#?}"
+    );
     for line in ["Nintendo Game Boy: 1", "Sega Dreamcast: 1"] {
         assert!(texts.iter().any(|one| one == line), "{line}: {texts:#?}");
     }

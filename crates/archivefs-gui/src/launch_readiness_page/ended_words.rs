@@ -75,6 +75,39 @@ pub(crate) fn failure_text(emulator: &str, report: &ProcessExitReport) -> Option
     of_failed_exit(emulator, report).map(|words| words.as_text())
 }
 
+/// The text for a start that ended almost at once with a SUCCESS status
+/// although it printed the one message that always ends a program: a refused
+/// request to the display. An AppImage's own start program can hand on
+/// "success" for a program inside it that crashed (PPSSPP, seen 2027-01-01).
+/// `None` for everything else, so an ordinary quick close stays quiet.
+pub(crate) fn hidden_failure_text(emulator: &str, report: &ProcessExitReport) -> Option<String> {
+    let succeeded = matches!(&report.status, Ok(status) if status.success());
+    (succeeded && display_refused(&report.stderr)).then(|| {
+        EndedWords {
+            sentence: format!(
+                "{emulator} started, then stopped with an error. {}",
+                display_words(emulator)
+            ),
+            technical: technical_of(report, &Redactor::for_current_user()),
+        }
+        .as_text()
+    })
+}
+
+/// Xlib's fixed first line of the message it prints right before it ends the
+/// program.
+fn display_refused(output: &[u8]) -> bool {
+    String::from_utf8_lossy(output)
+        .lines()
+        .any(|line| line.starts_with("X Error of failed request:"))
+}
+
+fn display_words(emulator: &str) -> String {
+    format!(
+        "The display refused something {emulator} asked for; its picture settings may need changing."
+    )
+}
+
 /// The words for one ended start. `emulator` is a display name chosen by
 /// EmuWiz, never text from the output. `None` for a normal close and for a
 /// stop the player or EmuWiz asked for.
@@ -165,6 +198,7 @@ fn known_reason(emulator: &str, output: &[u8]) -> Option<String> {
             )),
             _ => None,
         })
+        .or_else(|| display_refused(output).then(|| display_words(emulator)))
 }
 
 #[cfg(all(test, unix))]
@@ -231,6 +265,28 @@ mod tests {
             of_failed_exit_for("mGBA", &exited(0, "bye\n"), &redactor()),
             None
         );
+    }
+
+    /// PPSSPP's AppImage, 2027-01-01: the program inside was aborted after a
+    /// display error, and the AppImage's start program ended with 0. EmuWiz
+    /// said "without reporting an error".
+    #[test]
+    fn a_display_error_behind_a_success_status_is_still_an_error() {
+        let printed = "X Error of failed request:  BadValue (integer parameter out of range for operation)\n  Major opcode of failed request:  130 (MIT-SHM)\n";
+        let text = hidden_failure_text("PPSSPP", &exited(0, printed)).expect("an error");
+        assert!(
+            sentence_of(&text)
+                .starts_with("PPSSPP started, then stopped with an error. The display refused")
+        );
+        assert!(!sentence_of(&text).contains("BadValue"));
+        assert!(text.contains("BadValue"), "{text}");
+        // The same reason when the status does say it failed.
+        assert!(words(printed).sentence.contains("The display refused"));
+        // An ordinary close stays quiet, whatever else it printed.
+        for quiet in ["", "bye\n", "error: no shader cache yet\n"] {
+            assert_eq!(hidden_failure_text("PPSSPP", &exited(0, quiet)), None);
+        }
+        assert_eq!(hidden_failure_text("PPSSPP", &exited(256, printed)), None);
     }
 
     #[test]

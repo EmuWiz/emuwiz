@@ -1,12 +1,13 @@
 //! A game that has just become verified gets its held artwork and metadata matches looked at
-//! again, from the answers already stored, with no new request. The work is
+//! again, by the same rules as the search for missing covers. The work is
 //! `get_artwork::catch_up`; this is only the window's side of it: which games, on a worker, and a
 //! refresh of the artwork index when something was found.
 
-use super::get_artwork::{catch_up, held};
+use super::artwork_fill::LOOK_AGAIN;
+use super::get_artwork::catch_up;
 use super::library::Game;
 use super::{App, library::Library};
-use archivefs_core::PersistedArchive;
+use archivefs_core::metadata_engine::now_unix;
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
@@ -33,32 +34,70 @@ pub(super) fn exact_ids(library: &Library) -> HashSet<i64> {
 }
 
 impl App {
-    /// Called once a new library is in and before the artwork index of the old one is dropped (the
-    /// index is what says what is already held). Does nothing when no game became verified.
+    /// Called once a new library is in. The games are looked at when the
+    /// pictures on hand have been gone through, so that no provider is asked
+    /// for one that is here already.
     pub(super) fn catch_up_newly_verified(&mut self, was_exact: &HashSet<i64>) {
-        let due: Vec<(PersistedArchive, _)> = newly_exact(was_exact, &self.library.games)
-            .into_iter()
-            .map(|index| {
-                let game = &self.library.games[index];
-                (
-                    game.archive.clone(),
-                    held(self.artwork.index.as_deref(), game),
-                )
-            })
-            .collect();
-        if due.is_empty() {
+        let games = &self.library.games;
+        self.artwork_fill.newly_verified.extend(
+            newly_exact(was_exact, games)
+                .into_iter()
+                .map(|index| games[index].archive.id),
+        );
+    }
+
+    fn start_catch_up(&mut self) {
+        let fill = &mut self.artwork_fill;
+        if fill
+            .catching_up
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
+            && let Some(worker) = fill.catching_up.take()
+        {
+            fill.left_over.0.extend(worker.join().unwrap_or_default());
+            fill.left_over.1 = now_unix() + LOOK_AGAIN;
+        }
+        // A drive that is back, a new day, a provider that answers again.
+        if !fill.left_over.0.is_empty() && now_unix() >= fill.left_over.1 {
+            let left = std::mem::take(&mut fill.left_over.0);
+            fill.newly_verified.extend(left);
+        }
+        // Never from a test: it reads the real profile and asks providers.
+        if cfg!(test)
+            || fill.newly_verified.is_empty()
+            || !self.loaded
+            || !self.library.settled()
+            || fill.catching_up.is_some()
+        {
             return;
         }
+        let Some(index) = self
+            .artwork
+            .index
+            .clone()
+            .filter(|index| index.complete.load(Ordering::Acquire))
+        else {
+            return;
+        };
+        let due = std::mem::take(&mut fill.newly_verified);
+        let library = self.library.clone();
         let done = self.catch_up_done.clone();
         let wake = self.catch_up_context.clone();
-        std::thread::spawn(move || match catch_up(due) {
-            Ok(worked) if worked > 0 => {
-                done.store(true, Ordering::Release);
-                wake.request_repaint();
+        fill.catching_up = Some(std::thread::spawn(move || {
+            match catch_up(library, index, &due) {
+                Ok((worked, left)) => {
+                    if worked > 0 {
+                        done.store(true, Ordering::Release);
+                        wake.request_repaint();
+                    }
+                    left
+                }
+                Err(error) => {
+                    log::warn!("held artwork matches were not looked at again: {error}");
+                    due
+                }
             }
-            Ok(_) => {}
-            Err(error) => log::warn!("held artwork matches were not looked at again: {error}"),
-        });
+        }));
     }
 
     /// The worker found something: the artwork index is made again.
@@ -68,6 +107,7 @@ impl App {
         if self.loaded && self.library.settled() && super::catch_up_panel::take_resume() {
             self.catch_up_newly_verified(&HashSet::new());
         }
+        self.start_catch_up();
         if self.catch_up_done.swap(false, Ordering::AcqRel) {
             self.refresh_artwork_index();
         }

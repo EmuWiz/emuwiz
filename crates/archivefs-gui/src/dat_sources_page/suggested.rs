@@ -262,10 +262,17 @@ impl DatSourcesPageState {
         }
     }
 
+    /// Every system of the count, for the table at the top of the page.
+    pub(crate) fn note_system_tallies(
+        &mut self,
+        tallies: Option<&Arc<BTreeMap<String, crate::gui_v2::Tally>>>,
+    ) {
+        self.system_tallies = tallies.cloned();
+    }
+
     /// Says what came of the systems that have no other catalogue. For one that
     /// had some before, nobody can tell which of them a game was read with.
     pub(crate) fn note_outcome_of_suggested(&mut self, by_system: Option<&PartsBySystem>) {
-        self.system_parts = by_system.cloned();
         // Asked in every picture, and there may be thousands of lists.
         let list = self.saved.revision();
         let same_count = |of: &Option<PartsBySystem>| match (of, by_system) {

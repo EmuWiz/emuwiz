@@ -257,6 +257,10 @@ fn candidate_from_mapping(
             .iter()
             .find(|machine| machine.platform == mapping.platform_id);
         let reason = match machine {
+            Some(machine) if machine.bios_set.is_empty() => format!(
+                "MAME plays this system through its \"{}\" machine. It needs MAME installed and no system ROM.",
+                machine.machine
+            ),
             Some(machine) => format!(
                 "MAME plays this system through its \"{}\" machine. It needs MAME installed and the machine's BIOS zip, \"{}.zip\", which you supply in a MAME ROM folder; EmuWiz does not include it. Opening a game here shows whether anything is still missing.",
                 machine.machine, machine.bios_set
@@ -1416,6 +1420,8 @@ mod tests {
             ("Acorn Archimedes", "aa310"),
             ("Acorn Electron", "electron"),
             ("CasioLoopy", "casloopy"),
+            ("Apple IIGS", "apple2gs"),
+            ("Sega Beena", "beena"),
         ] {
             let candidates =
                 build_candidates(None, RetroArchSetupStatus::NotChecked, Some(platform), "");

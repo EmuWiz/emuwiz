@@ -143,6 +143,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         artwork: Artwork::with_indexer(context.clone(), None, Arc::new(|_| MediaIndex::default())),
         imagery: super::imagery::Imagery::default(),
         load_job: None,
+        games_to_renew: None,
+        renewing: None,
         frame_watch: None,
         scan_job: None,
         artwork_job: None,
@@ -150,6 +152,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         index_job: None,
         artwork_built_from: None,
         catch_up_done: Default::default(),
+        artwork_fill: Default::default(),
         catch_up_context: context.clone(),
         browse_play: Default::default(),
         library_selection: Default::default(),
@@ -225,6 +228,7 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         canonical_organisation: crate::rom_organisation_page::RomOrganisationPageState::default(),
         canonical_organisation_job: None,
         history_view: Default::default(),
+        history_follow: Default::default(),
         undo_checks: Default::default(),
         discovery_import_history: Default::default(),
         database_recovery: Default::default(),
@@ -2839,6 +2843,43 @@ fn a_finished_upgrade_reload_waits_for_a_load_already_in_flight() {
         !app.library_reload_wanted,
         "nothing is left waiting: one request, one load"
     );
+}
+
+/// The library was read while results of an updated list were still being
+/// carried over: it is read again, or the page says "0 verified" beside a
+/// count that knows better.
+#[test]
+fn the_library_is_read_again_once_results_were_carried_over() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.backend = super::backend::Backend::disconnected();
+    app.load_job = Some(99);
+    app.auto_identify
+        .results_moved_flag()
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    // As the application's loop asks, which `frame` does not run.
+    let due = |app: &mut App| {
+        let asked = app.take_results_carried_over();
+        app.library_reload_due(asked)
+    };
+    assert!(!due(&mut app), "not while a read is under way");
+    assert!(app.library_reload_wanted, "kept until the first read ends");
+    app.load_job = None;
+    assert!(due(&mut app), "read again");
+    assert!(!due(&mut app), "once");
+}
+
+/// The automatic pass checks a game and the library is read again: the box of
+/// games to check again no longer says what it said before the pass.
+#[test]
+fn the_box_of_games_to_check_again_follows_each_reading_of_the_library() {
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.backend = super::backend::Backend::disconnected();
+    app.saved_recheck = super::saved_recheck::tests::listed(4, 0, 0);
+    assert!(app.saved_recheck.has_list());
+    app.complete_library_is_in();
+    assert!(!app.saved_recheck.has_list(), "made again when next shown");
 }
 
 #[test]
@@ -10652,7 +10693,7 @@ fn check_games_leads_with_what_verified_automatically_and_lists_only_the_rest() 
     app.router.current = Route::Section(Section::Check);
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
     assert!(
-        shows(&strings, "1 game content-verified, 1 not checked yet"),
+        shows(&strings, "1 game content-verified, 1 awaiting first check"),
         "{strings:?}"
     );
     assert!(
@@ -10704,10 +10745,7 @@ fn identify_games_opens_exactly_the_titles_it_counts() {
         &strings,
         "1 game needs you to say which title is yours"
     ));
-    assert!(shows(
-        &strings,
-        "1 game checked, in none of your catalogues"
-    ));
+    assert!(shows(&strings, "1 game checked, no catalogue match"));
     assert!(!shows(&strings, "need your decision"), "{strings:?}");
     app.identify_games.listed = Some(super::identify_games_page::Listed::Titles);
     let strings = text(&frame(&context, &mut app, [1280.0, 900.0]));
@@ -11278,6 +11316,24 @@ fn problems_for_one_game_puts_the_game_first_and_does_not_show_the_library_inbox
         !shows(&strings, "PROBLEM INBOX") && !shows(&strings, "Needs attention:"),
         "{strings:?}"
     );
+}
+
+#[test]
+fn a_games_details_lead_to_the_lists_it_is_checked_against_and_back() {
+    let context = egui::Context::default();
+    let mut app = review_app(&context, vec![(1, "Game", "SNES")]);
+    app.router.current = Route::Game(1);
+    let size = [1280.0, 4000.0];
+    let strings = text(&frame(&context, &mut app, size));
+    assert!(
+        shows(&strings, super::pages::LISTS_FOR_A_GAME),
+        "{strings:?}"
+    );
+    click_label(&context, &mut app, size, super::pages::LISTS_FOR_A_GAME);
+    assert_eq!(app.router.current, Route::Section(Section::Dat));
+    assert_eq!(app.review.dat_context, Some((0, "SNES".into())));
+    click_label(&context, &mut app, size, "Back to the game");
+    assert_eq!(app.router.current, Route::Game(1));
 }
 
 #[test]

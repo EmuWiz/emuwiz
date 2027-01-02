@@ -242,7 +242,7 @@ fn what_special_lists_do_not_name_is_no_result() {
         let point = points.iter().find(|point| point.listed == listed);
         point.map(|point| point.words.as_str())
     };
-    let same = "2,000 games checked, in none of your catalogues";
+    let same = "2,000 games checked, no catalogue match";
     assert_eq!(words(Listed::InNoCatalogue), Some(same));
     let same = "10 games checked, but not confirmed";
     assert_eq!(words(Listed::NotConfirmed), Some(same));
@@ -323,7 +323,7 @@ fn results_read_as_plain_sentences() {
     // A game in no catalogue is a result; no decision is asked for.
     assert_eq!(
         plain_result(&tally(50, 40, 0, 0, 10)),
-        "40 games content-verified, 10 in none of your catalogues."
+        "40 games content-verified, 10 checked, no catalogue match."
     );
     // ScummVM's own detector is said so, never called a content match.
     let scummvm = Tally {
@@ -682,4 +682,145 @@ fn a_decision_does_not_hide_the_games_that_wait_for_something_else() {
         "{}",
         settled.words
     );
+}
+
+/// The words a check saves reach the figure through their one shared reading.
+#[test]
+fn files_of_a_kind_no_list_names_are_told_apart_in_a_system() {
+    use archivefs_core::dat::collection_counts::plain_unsettled_reason;
+    let reason =
+        plain_unsettled_reason("Format not represented by this catalogue or unsupported container");
+    let part = Buckets {
+        current_games: 3,
+        checked_unsettled: 3,
+        unsettled_reasons: [(reason, 2), ("another".to_string(), 1)].into(),
+        ..Default::default()
+    };
+    let counts = CollectionCounts {
+        by_system: [("Amiga".to_string(), part)].into(),
+        ..Default::default()
+    };
+    let tallies = tallies(&counts);
+    let tally = tallies.values().next().unwrap();
+    assert_eq!((tally.not_confirmed, tally.kind_not_listed), (3, 2));
+}
+
+/// The card and Mr Wizzy split the same games the same way: the parts of a
+/// card add up to its games, and his figures are the cards' figures. A file
+/// out of reach is never said to await its first check.
+#[test]
+fn the_cards_and_mr_wizzy_give_the_same_figures_in_the_same_words() {
+    let part = Buckets {
+        current_games: 21,
+        verified: 1,
+        checked_no_match: 2,
+        needs_checking_again: 3,
+        ready_to_check: 3,
+        // On network storage a game is checked when asked: a first check too.
+        waiting: [
+            (WaitingFor::Catalogue, 5),
+            (WaitingFor::FileAccess, 6),
+            (WaitingFor::NetworkStorage, 1),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let mut psx = card("PSX", 0);
+    psx.tally = Tally::default();
+    psx.tally.add(&part, false);
+    assert_eq!(
+        plain_result(&psx.tally),
+        "1 game content-verified, 4 awaiting first check, 3 to be checked again, 6 on storage \
+         that cannot be reached, 5 without a suitable catalogue, 2 checked, no catalogue match."
+    );
+    let words = advice(&[psx], Some((0, 0, 0))).unwrap().words;
+    for same in [
+        "4 games are awaiting their first check.",
+        "Another 3 games need checking again",
+        "No suitable catalogue is available for another 5 games",
+        "6 games are on storage that cannot be reached now.",
+    ] {
+        assert!(words.contains(same), "{same}: {words}");
+    }
+    let mut away = card("PSX", 6);
+    away.tally.out_of_reach = 6;
+    let only = advice(&[away], Some((0, 0, 0))).unwrap();
+    assert_eq!(only.opens, None);
+    assert!(!only.words.contains("first check"), "{}", only.words);
+}
+
+#[test]
+fn games_known_by_title_are_said_beside_the_result_and_never_as_verified() {
+    let mut tally = Tally {
+        games: 10,
+        identified: 4,
+        not_listed: 6,
+        counted: true,
+        ..Default::default()
+    };
+    let without = plain_result(&tally);
+    tally.title_known = 5;
+    let with = plain_result(&tally);
+    assert!(with.starts_with(&without), "{with}");
+    assert!(with.contains("4 games content-verified"), "{with}");
+    assert!(
+        with.ends_with("Of those not verified, 5 are known by title only."),
+        "{with}"
+    );
+    tally.counted = false;
+    assert!(!plain_result(&tally).contains("by title"));
+}
+
+/// A game is in one part only: what the count has as verified or as
+/// recognised by ScummVM itself (neither is in its list of open games), and a
+/// file that has gone, is not counted as known by title.
+#[test]
+fn only_a_game_still_open_in_the_count_is_known_by_title() {
+    let check = |why| GameCheck { why };
+    let counts = CollectionCounts {
+        by_game: [
+            (1, check(CheckWhy::NoMatch)),
+            (2, check(CheckWhy::Ready)),
+            (3, check(CheckWhy::FileMoved)),
+        ]
+        .into(),
+        ..Default::default()
+    };
+    let open = |id| still_open(Some(&counts), id);
+    assert!(open(1) && open(2));
+    assert!(!open(3), "gone from its place");
+    assert!(!open(4), "verified, or recognised by ScummVM itself");
+    assert!(still_open(None, 4), "before the count");
+}
+
+/// DAT Catalogues gets the very number of the card, once per library and count.
+#[test]
+fn dat_catalogues_gets_the_titles_the_cards_have() {
+    use crate::gui_v2::tests::{archive, fixture};
+    use archivefs_core::dat::title_without_read::{SAVED_CHECKSUM_UNDATED, TitleWithoutRead};
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    let game = |id: i64| archive(id, &format!("Game {id}"), Some("SNES"));
+    let mut library = super::super::library::Library::new(vec![game(1), game(2)]);
+    let platform = library.games[0].platform.clone();
+    for game in &mut library.games {
+        game.know_title_without_read(TitleWithoutRead {
+            title: "Known Title".into(),
+            list: "A list".into(),
+            made_for: None,
+            source: SAVED_CHECKSUM_UNDATED,
+        });
+    }
+    app.library = std::sync::Arc::new(library);
+    // The second one is verified or recognised: not open in the count.
+    let why = CheckWhy::NoMatch;
+    app.auto_identify.counts = Some(CollectionCounts {
+        by_game: [(1, GameCheck { why })].into(),
+        ..Default::default()
+    });
+    let tallies = BTreeMap::from([(platform.clone(), Tally::default())]);
+    app.auto_identify.tallies = Some(std::sync::Arc::new(tallies));
+    app.titles_for_dat_catalogues();
+    let shown = app.auto_identify.tallies.as_ref().unwrap();
+    assert_eq!(shown[&platform].title_known, 1);
 }

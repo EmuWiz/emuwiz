@@ -220,6 +220,12 @@ pub(super) enum Command {
         filter: Filter,
         generation: u64,
     },
+    /// The games a background check saved results for, judged again in this
+    /// library; the rest of it stays as it was read.
+    RenewGames {
+        library: SharedLibrary,
+        games: Vec<i64>,
+    },
     BuildProblemSummary {
         library: SharedLibrary,
         duplicates: Option<DuplicateReport>,
@@ -307,6 +313,13 @@ pub(super) enum Command {
     /// Deletes files in quarantine, after the person's own confirmation.
     RemoveQuarantined {
         wanted: Vec<(DuplicateRepairRecord, std::collections::BTreeSet<PathBuf>)>,
+        cancel: Arc<AtomicBool>,
+    },
+    /// What copies an older EmuWiz moved aside still have. Changes nothing.
+    EarlierQuarantined(Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>),
+    /// Passes that on to the copies that stayed, or takes it back.
+    PassOnQuarantined {
+        work: super::quarantine_earlier::Work,
         cancel: Arc<AtomicBool>,
     },
     LoadRepairHistory,
@@ -504,6 +517,7 @@ impl Command {
             Command::NativeRomm(..) => "NativeRomm",
             Command::RommOperation { .. } => "RommOperation",
             Command::Filter { .. } => "Filter",
+            Command::RenewGames { .. } => "RenewGames",
             Command::BuildProblemSummary { .. } => "BuildProblemSummary",
             Command::Detail { .. } => "Detail",
             Command::Verify { .. } => "Verify",
@@ -522,6 +536,8 @@ impl Command {
             Command::ApplyDuplicateGroups { .. } => "ApplyDuplicateGroups",
             Command::UndoDuplicateRepair { .. } => "UndoDuplicateRepair",
             Command::RemoveQuarantined { .. } => "RemoveQuarantined",
+            Command::EarlierQuarantined(_) => "EarlierQuarantined",
+            Command::PassOnQuarantined { .. } => "PassOnQuarantined",
             Command::LoadRepairHistory => "LoadRepairHistory",
             Command::LooseChecksums { .. } => "LooseChecksums",
             Command::ZipLooseScan { .. } => "ZipLooseScan",
@@ -793,6 +809,9 @@ pub(super) enum Payload {
         indices: Vec<usize>,
         generation: u64,
     },
+    /// The library with those games renewed; `None` when it has to be read
+    /// as a whole.
+    GamesRenewed(Option<SharedLibrary>),
     ProblemSummary(Arc<ProblemSummary>),
     Detail {
         detail: Detail,
@@ -807,6 +826,13 @@ pub(super) enum Payload {
     DuplicateGroupsApplied(Box<super::duplicates_bulk::Outcome>),
     DuplicateUndone(Box<super::duplicate_undo::DuplicateUndoResult>),
     QuarantinedRemoved(Box<super::quarantine_page::Removed>),
+    EarlierQuarantined(Result<Vec<archivefs_core::repair::quarantine_handover::Earlier>, String>),
+    QuarantinedPassedOn(
+        Box<(
+            super::quarantine_earlier::Work,
+            Result<archivefs_core::repair::quarantine_handover::Passed, String>,
+        )>,
+    ),
     RepairHistory {
         duplicates: Vec<DuplicateRepairRecord>,
         playing_libraries: Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
@@ -1834,6 +1860,13 @@ pub(super) fn execute(
             indices: library.filter(&filter),
             generation,
         }),
+        // Always answered: a renewal that stops has the whole library read.
+        Command::RenewGames { library, games } => contained(|| {
+            Ok(Payload::GamesRenewed(
+                super::library_renewal::renewed_now(&library, &games).map(Arc::new),
+            ))
+        })
+        .or(Ok(Payload::GamesRenewed(None))),
         Command::BuildProblemSummary {
             library,
             duplicates,
@@ -2112,10 +2145,13 @@ pub(super) fn execute(
             cancel,
             generation,
         } => {
-            use super::duplicate_undo::{keep_saved_checks, still_aside, undo_only};
+            use super::duplicate_undo::{
+                keep_saved_checks, settle_handover, still_aside, undo_only,
+            };
             let before = still_aside(&record.transaction);
             let result = undo_only(*record, only, &cancel, generation);
             keep_saved_checks(&before, &result.record.transaction, &cancel);
+            settle_handover(&result.record.journal_dir, &result.record.transaction);
             Ok(Payload::DuplicateUndone(Box::new(result)))
         }
         Command::RemoveQuarantined { wanted, cancel } => {
@@ -2125,6 +2161,16 @@ pub(super) fn execute(
             Ok(Payload::QuarantinedRemoved(Box::new(
                 super::quarantine_page::remove(id, wanted, &sources, &cancel, answers),
             )))
+        }
+        Command::EarlierQuarantined(receipts) => Ok(Payload::EarlierQuarantined(
+            super::quarantine_earlier::read(&receipts),
+        )),
+        Command::PassOnQuarantined { work, cancel } => {
+            let sources = archivefs_core::Config::load_default()
+                .map_err(|error| error.to_string())?
+                .source_folders;
+            let done = super::quarantine_earlier::run(id, &work, &sources, &cancel, answers);
+            Ok(Payload::QuarantinedPassedOn(Box::new((work, done))))
         }
         Command::LoadRepairHistory => {
             // Always answers: History must learn the read ended, also when
@@ -3018,6 +3064,7 @@ pub(super) fn move_proven_group(
         progress: super::activity::JobProgress::new("Validating the approved files", "files")
             .with_total(transaction.entries.len() as u64),
     });
+    super::duplicate_undo::note_handover(journal_dir, &transaction);
     let outcome = archivefs_core::repair::apply_quarantine_transaction(
         &mut transaction,
         retained,
@@ -3027,8 +3074,9 @@ pub(super) fn move_proven_group(
         journal_dir,
         cancel_moving,
         &mut cache,
-    )
-    .map_err(|error| NotMoved::Uncertain(error.to_string()))?;
+    );
+    super::duplicate_undo::settle_handover(journal_dir, &transaction);
+    let outcome = outcome.map_err(|error| NotMoved::Uncertain(error.to_string()))?;
     let _ = answers.send(Event::Progress {
         id,
         progress: super::activity::JobProgress::new("Writing the repair receipt", "files")
@@ -3075,6 +3123,7 @@ pub(super) fn move_proven_batch(
                 .at(done as u64),
         });
     };
+    super::duplicate_undo::note_handover(journal_dir, &transaction);
     let outcome = archivefs_core::repair::apply_quarantine_batch(
         &mut transaction,
         trusted_root,
@@ -3084,8 +3133,9 @@ pub(super) fn move_proven_batch(
         &AtomicBool::new(false),
         &mut cache,
         &mut moving,
-    )
-    .map_err(|error| NotMoved::Uncertain(error.to_string()))?;
+    );
+    super::duplicate_undo::settle_handover(journal_dir, &transaction);
+    let outcome = outcome.map_err(|error| NotMoved::Uncertain(error.to_string()))?;
     Ok(DuplicateRepairRecord {
         transaction: outcome.transaction,
         trusted_root: trusted_root.to_path_buf(),
@@ -3402,39 +3452,7 @@ pub(super) fn library_add_the_rest(
         "gui_v2 library: storage looked at after the first rows, {} ms",
         looked.elapsed().as_millis()
     );
-    // Every row the first part read (shown, older location, retired).
-    let archives: Vec<archivefs_core::PersistedArchive> = library
-        .games
-        .iter()
-        .chain(&library.historical)
-        .chain(&library.retired)
-        .map(|game| game.archive.clone())
-        .collect();
-    // Saved sets are shown only while they still count. Reading them is
-    // never a reason for the library not to load.
-    let (mut saved_media_sets, saved_disc_files) =
-        crate::multidisc_launch_view::saved_sets_and_disc_files_within(
-            &database, &archives, sources, &gate,
-        )
-        .unwrap_or_else(|error| {
-            log::debug!("gui_v2 library: saved multi-disc sets not read: {error}");
-            Default::default()
-        });
-    // The player's own confirmed orders follow; a verified set always wins.
-    let (confirmed, confirmed_orders_problem) = crate::multidisc_launch_view::player_confirmed_sets(
-        path,
-        &archives,
-        &saved_media_sets,
-        &gate,
-    );
-    drop(archives);
-    saved_media_sets.extend(confirmed);
-    library.disc_lines = std::sync::Arc::new(crate::multidisc_launch_view::disc_lines_of(
-        &saved_media_sets,
-    ));
-    library.saved_media_sets = std::sync::Arc::new(saved_media_sets);
-    library.saved_disc_files = std::sync::Arc::new(saved_disc_files);
-    library.confirmed_orders_problem = confirmed_orders_problem;
+    read_disc_sets(library, &database, path, sources, &gate);
     let dat_evidence = gate
         .asked_again(until, PathGate::new, |gate| {
             database.current_library_dat_evidence_within(sources, gate)
@@ -3450,6 +3468,153 @@ pub(super) fn library_add_the_rest(
             Vec::new()
         }
     };
+    let verified = show_dat_evidence(library, dat_evidence);
+    library.edition_sources = Some(std::sync::Arc::new(super::one_per_game::Sources {
+        database: path.to_path_buf(),
+        catalogues: sources.clone(),
+        verified,
+    }));
+    // Titles only, and the last thing added: the rest never waits for them.
+    let known = known_titles(&database, sources, &gate, None);
+    show_known_titles(library, known);
+    for enrichment in enrichments {
+        if let Some(index) = library.by_id.get(&enrichment.archive_id).copied() {
+            library.games[index].screenscraper = Some(enrichment);
+        }
+    }
+    library.checks_done();
+    library.verification = super::library::VerificationCounts::of(&library.games);
+    library.load_ms = start.elapsed().as_millis();
+    log::debug!(
+        "gui_v2 library: {} games, {} ms",
+        library.games.len(),
+        library.load_ms
+    );
+    Ok(())
+}
+
+/// The multi-disc sets the library shows, from every row it holds.
+pub(super) fn read_disc_sets(
+    library: &mut Library,
+    database: &Database,
+    path: &Path,
+    sources: &std::collections::HashMap<
+        String,
+        archivefs_core::dat::configured_catalogues::ConfiguredCatalogue,
+    >,
+    gate: &archivefs_core::bounded_paths::PathGate,
+) {
+    // Every row the first part read (shown, older location, retired).
+    let archives: Vec<archivefs_core::PersistedArchive> = library
+        .games
+        .iter()
+        .chain(&library.historical)
+        .chain(&library.retired)
+        .map(|game| game.archive.clone())
+        .collect();
+    // Saved sets are shown only while they still count. Reading them is
+    // never a reason for the library not to load.
+    let (mut saved_media_sets, saved_disc_files) =
+        crate::multidisc_launch_view::saved_sets_and_disc_files_within(
+            database, &archives, sources, gate,
+        )
+        .unwrap_or_else(|error| {
+            log::debug!("gui_v2 library: saved multi-disc sets not read: {error}");
+            Default::default()
+        });
+    // The player's own confirmed orders follow; a verified set always wins.
+    let (confirmed, confirmed_orders_problem) = crate::multidisc_launch_view::player_confirmed_sets(
+        path,
+        &archives,
+        &saved_media_sets,
+        gate,
+    );
+    drop(archives);
+    saved_media_sets.extend(confirmed);
+    library.disc_lines = std::sync::Arc::new(crate::multidisc_launch_view::disc_lines_of(
+        &saved_media_sets,
+    ));
+    library.saved_media_sets = std::sync::Arc::new(saved_media_sets);
+    library.saved_disc_files = std::sync::Arc::new(saved_disc_files);
+    library.confirmed_orders_problem = confirmed_orders_problem;
+}
+
+/// Every title known without a read, from every source there is, in the order
+/// they count: the one place a further source is added. A whole read asks for
+/// all games; a renewal names the `games` it judged again and did not find
+/// verified: a title by a saved checksum is then looked for only when one of
+/// them can have it. What files say about themselves is given for every game:
+/// it can have been read since, for games no check was about.
+pub(super) fn known_titles(
+    database: &Database,
+    sources: &std::collections::HashMap<
+        String,
+        archivefs_core::dat::configured_catalogues::ConfiguredCatalogue,
+    >,
+    gate: &archivefs_core::bounded_paths::PathGate,
+    games: Option<&[&Game]>,
+) -> std::collections::HashMap<i64, archivefs_core::dat::title_without_read::TitleWithoutRead> {
+    use archivefs_core::dat::title_without_read::{TitleWithoutRead, titles_without_read_here};
+    let mut known = std::collections::HashMap::new();
+    // By a saved checksum: PlayStation packages only, and finding them reads
+    // every "not in this list" result.
+    let packages = games.is_none_or(|games| {
+        games.iter().any(|game| {
+            archivefs_core::dat::catalogue_recognition::is_package(&game.archive.absolute_path)
+        })
+    });
+    if packages {
+        match titles_without_read_here(database, sources, gate) {
+            Ok(titles) => known = titles,
+            Err(error) => log::warn!("gui_v2 library: known titles were not read: {error}"),
+        }
+    }
+    if let Some(games) = games {
+        let asked: std::collections::HashSet<i64> =
+            games.iter().map(|game| game.archive.id).collect();
+        known.retain(|id, _| asked.contains(id));
+    }
+    // What the files say about themselves, where no list names them: saved
+    // earlier, no game file is read here.
+    match database.all_inside_titles() {
+        Ok(titles) => {
+            for saved in titles {
+                known
+                    .entry(saved.archive_id)
+                    .or_insert_with(|| TitleWithoutRead::from_inside(&saved.inside));
+            }
+        }
+        Err(error) => log::warn!("gui_v2 library: titles inside files were not read: {error}"),
+    }
+    known
+}
+
+/// The titles known without a read, onto the games no check has verified. A
+/// title a game already has by a saved checksum counts before what its file
+/// says; any other is replaced by the newer one.
+pub(super) fn show_known_titles(
+    library: &mut Library,
+    known: std::collections::HashMap<
+        i64,
+        archivefs_core::dat::title_without_read::TitleWithoutRead,
+    >,
+) {
+    for (archive_id, known) in known {
+        if let Some(index) = library.by_id.get(&archive_id).copied()
+            && library.games[index].dat_exact.is_none()
+        {
+            library.games[index].know_title_without_read(known);
+        }
+    }
+}
+
+/// What the saved catalogue results say, onto the games they are about: the
+/// whole library, or the few games a check has just saved. Gives back the
+/// entries each verified game matched.
+pub(super) fn show_dat_evidence(
+    library: &mut Library,
+    dat_evidence: archivefs_core::CurrentLibraryDatEvidence,
+) -> std::collections::HashMap<i64, Vec<archivefs_core::editions::VerifiedEntry>> {
     // Current source and content evidence is shared with Game Details.
     for (archive_id, ecosystem) in dat_evidence.exact {
         if let Some(index) = library.by_id.get(&archive_id).copied() {
@@ -3487,65 +3652,13 @@ pub(super) fn library_add_the_rest(
             library.games[index].saved_hashes = Some(hashes);
         }
     }
-    library.edition_sources = Some(std::sync::Arc::new(super::one_per_game::Sources {
-        database: path.to_path_buf(),
-        catalogues: sources.clone(),
-        verified: dat_evidence.exact_entries,
-    }));
     // Other saved DAT evidence, shown as such; never a verification.
     for (archive_id, state) in dat_evidence.states {
         if let Some(index) = library.by_id.get(&archive_id).copied() {
             library.games[index].dat_state = Some(state);
         }
     }
-    // Titles only, and the last thing added: the rest never waits for them.
-    match archivefs_core::dat::title_without_read::titles_without_read_here(
-        &database, sources, &gate,
-    ) {
-        Ok(known) => {
-            for (archive_id, known) in known {
-                if let Some(index) = library.by_id.get(&archive_id).copied()
-                    && library.games[index].dat_exact.is_none()
-                {
-                    library.games[index].know_title_without_read(known);
-                }
-            }
-        }
-        Err(error) => log::warn!("gui_v2 library: known titles were not read: {error}"),
-    }
-    // What the files say about themselves, where no list names them: saved
-    // earlier, no game file is read here.
-    match database.all_inside_titles() {
-        Ok(titles) => {
-            for saved in titles {
-                if let Some(index) = library.by_id.get(&saved.archive_id).copied()
-                    && library.games[index].dat_exact.is_none()
-                    && library.games[index].title_without_read.is_none()
-                {
-                    library.games[index].know_title_without_read(
-                        archivefs_core::dat::title_without_read::TitleWithoutRead::from_inside(
-                            &saved.inside,
-                        ),
-                    );
-                }
-            }
-        }
-        Err(error) => log::warn!("gui_v2 library: titles inside files were not read: {error}"),
-    }
-    for enrichment in enrichments {
-        if let Some(index) = library.by_id.get(&enrichment.archive_id).copied() {
-            library.games[index].screenscraper = Some(enrichment);
-        }
-    }
-    library.checks_done();
-    library.verification = super::library::VerificationCounts::of(&library.games);
-    library.load_ms = start.elapsed().as_millis();
-    log::debug!(
-        "gui_v2 library: {} games, {} ms",
-        library.games.len(),
-        library.load_ms
-    );
-    Ok(())
+    dat_evidence.exact_entries
 }
 
 /// A picture taken from a game's own file, made small. Bounded: a file that

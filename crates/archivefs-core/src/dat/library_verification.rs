@@ -624,7 +624,7 @@ thread_local! {
 
 /// The archive mounts of this system, each looked at once (a stalled one is
 /// never read). Loaded only when a preview meets a game on weak storage.
-fn local_archive_mounts() -> super::archive_mounts::ArchiveMounts {
+pub(crate) fn local_archive_mounts() -> super::archive_mounts::ArchiveMounts {
     #[cfg(test)]
     if let Some(mounts) = ARCHIVE_MOUNTS_OVERRIDE.with(|hook| hook.borrow().clone()) {
         return mounts;

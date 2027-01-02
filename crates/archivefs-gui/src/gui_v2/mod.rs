@@ -10,6 +10,7 @@ mod archive_inspector;
 mod archive_unsupported;
 mod artwork;
 mod artwork_fallback;
+mod artwork_fill;
 mod ask_wizzy;
 mod ask_wizzy_state;
 mod auto_identify;
@@ -88,6 +89,7 @@ mod hex_workshop_large;
 mod history_discovery_import;
 mod history_duckstation;
 mod history_emulator_versions;
+mod history_follow;
 mod history_link_repair;
 mod history_newest;
 mod history_removed_catalogues;
@@ -99,6 +101,8 @@ mod home_blue;
 mod homebrew_browser;
 mod host_diagnostics;
 mod identify_games_page;
+pub(crate) use identify_games_page::Tally;
+pub(crate) use library::UNKNOWN_PLATFORM;
 mod identity_review;
 mod identity_review_page;
 mod igdb_panel;
@@ -131,6 +135,7 @@ mod library_cleanup_ui;
 mod library_failure;
 mod library_folders_page;
 mod library_reconciliation;
+mod library_renewal;
 mod library_repair;
 mod library_selection;
 mod library_upgrade;
@@ -148,6 +153,7 @@ mod museum_copies;
 mod museum_explore;
 mod museum_library;
 mod museum_own;
+mod museum_research;
 mod museum_starts;
 mod page_reads;
 mod playlist_repair_card;
@@ -215,9 +221,11 @@ mod profile_settings_preview;
 mod ps1_pbp_export;
 mod psp_iso_analyser;
 mod quarantine_confirm;
+mod quarantine_earlier;
 mod quarantine_outcome;
 mod quarantine_page;
 mod r2_rename;
+mod redraw_log;
 mod rename_by_rule;
 mod rename_games;
 mod rename_scope;
@@ -410,10 +418,14 @@ fn finish_waiting_follows_when_possible() {
             std::thread::sleep(Duration::from_millis(500));
         }
         let mut starting = true;
+        let mut handed_over = false;
         loop {
             if let Ok(journal) =
                 archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
             {
+                if !handed_over {
+                    handed_over = duplicate_undo::finish_handovers(&journal);
+                }
                 // Games left trading names by a program that stopped.
                 for settled in
                     archivefs_core::dat::rom_organisation::swap_groups::settle_unfinished(&journal)
@@ -546,6 +558,16 @@ pub fn run() -> eframe::Result<()> {
             Ok(library) => {
                 let index = media_sources::MediaIndex::discover_with_stats(&library);
                 println!("{}", index.diagnostic_report(&library));
+                // The step the window does next, for games still without one.
+                let start = std::time::Instant::now();
+                let late = media_sources::late_beside_games(
+                    &index,
+                    &library,
+                    &std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                );
+                let took = start.elapsed().as_millis();
+                println!("{}", late.diagnostic_report(&index, &library, took));
+                print!("{}", index.cover_lines(&library, &late.covers));
             }
             Err(error) => eprintln!("Artwork diagnosis failed: {error}"),
         }
@@ -770,6 +792,11 @@ pub(super) struct App {
     artwork: Artwork,
     imagery: imagery::Imagery,
     load_job: Option<u64>,
+    /// Games a background check saved results for that the list does not show
+    /// yet, and the library a worker is renewing them in (see
+    /// [`library_renewal`]), with its number.
+    games_to_renew: Option<Vec<i64>>,
+    renewing: Option<(SharedLibrary, u64)>,
     frame_watch: Option<frame_watch::FrameWatch>,
     /// The `load_job` when it is a folder scan (a catalogue writer), so the
     /// native Sources page refuses its own writers meanwhile (Night Watch S06-04).
@@ -784,6 +811,7 @@ pub(super) struct App {
     artwork_built_from: Option<u64>,
     /// Set by the worker that looked at held matches again when it found something.
     catch_up_done: Arc<std::sync::atomic::AtomicBool>,
+    artwork_fill: artwork_fill::State,
     /// Wakes the window when that worker is done.
     catch_up_context: egui::Context,
     /// How many shelf cards Browse & Play draws, and the scope it was chosen for.
@@ -894,6 +922,8 @@ pub(super) struct App {
     canonical_organisation: crate::rom_organisation_page::RomOrganisationPageState,
     canonical_organisation_job: Option<CanonicalOrganisationJob>,
     history_view: history_view::HistoryViewState,
+    /// What followed each rename, read away from the window.
+    history_follow: history_follow::HistoryFollow,
     /// Background Undo checks by job, for clearing "Checking…" on failure.
     undo_checks: std::collections::BTreeMap<u64, String>,
     discovery_import_history: history_discovery_import::State,
@@ -1064,6 +1094,8 @@ impl App {
             artwork: Artwork::start(context),
             imagery: imagery::Imagery::default(),
             load_job: None,
+            games_to_renew: None,
+            renewing: None,
             frame_watch: None,
             scan_job: None,
             artwork_job: None,
@@ -1071,6 +1103,7 @@ impl App {
             index_job: None,
             artwork_built_from: None,
             catch_up_done: Default::default(),
+            artwork_fill: Default::default(),
             browse_play: Default::default(),
             library_selection: Default::default(),
             rename_games: Default::default(),
@@ -1155,6 +1188,7 @@ impl App {
                 crate::rom_organisation_page::RomOrganisationPageState::load_deferred(),
             canonical_organisation_job: None,
             history_view: Default::default(),
+            history_follow: Default::default(),
             undo_checks: Default::default(),
             discovery_import_history: Default::default(),
             database_recovery: Default::default(),
@@ -1541,6 +1575,9 @@ impl App {
         // Multi-disc sets are in now: a disc lookup is asked again.
         self.library.publish_launch_media();
         self.game_detail_facts = game_detail_facts::State::default();
+        // Also when only the games of a background check were renewed: the box
+        // of games to check again follows the numbers beside it.
+        self.saved_recheck.results_changed();
         // Same files at the same paths: a ZIP and loose-copy scan running or
         // finished meanwhile stays valid. Only the exact-duplicate report
         // (which compares saved hashes) is made again.
@@ -1563,7 +1600,7 @@ impl App {
             self.start_duplicate_scan();
         }
         // Games that have just become verified: held matches are looked at again, on a worker,
-        // using what the old index still says is held.
+        // once the pictures on hand have been gone through.
         self.catch_up_newly_verified(&was_exact);
         // An index built from other rows than these is made again when a
         // page next asks; one built from the same is kept as it is.
@@ -1607,6 +1644,10 @@ impl App {
         self.library_repair.library_loaded();
         if self.saved_recheck.waits_for_library() {
             self.saved_recheck.list();
+        } else {
+            // Whatever saved results since (the automatic pass, a check on
+            // another page), the box follows the numbers beside it.
+            self.saved_recheck.results_changed();
         }
         self.look_at_folder_names_if_due();
     }
@@ -1769,6 +1810,66 @@ impl App {
             && std::mem::take(&mut self.library_reload_wanted)
     }
 
+    /// Results were carried over to the installed lists: the library is read
+    /// again, as it may have read them before, and the list of games that need
+    /// checking again is made again. No check is offered until the rows follow.
+    fn take_results_carried_over(&mut self) -> bool {
+        let moved = self.auto_identify.take_results_moved();
+        if moved {
+            self.rename_rule.hold_checks_until_rows_follow();
+            self.saved_recheck.results_changed();
+        }
+        moved
+    }
+
+    /// Has the games a background check named judged again, off the window's
+    /// thread, once the library is complete and nothing is changing it. A
+    /// whole read that starts meanwhile shows them itself.
+    fn renew_checked_games(&mut self) {
+        if self.games_to_renew.is_none()
+            || self.renewing.is_some()
+            || self.load_job.is_some()
+            || !self.library.settled()
+            || self.catalogue_being_changed()
+        {
+            return;
+        }
+        let games = self.games_to_renew.take().unwrap_or_default();
+        self.renewing = Some((self.library.clone(), self.library_number));
+        let sent = self.send(
+            0,
+            Command::RenewGames {
+                library: self.library.clone(),
+                games,
+            },
+        );
+        if !sent {
+            self.games_renewed(None);
+        }
+    }
+
+    /// The worker's answer: taken over when the window still shows the very
+    /// library it was made from. A whole read that began since has read the
+    /// saved results itself.
+    fn games_renewed(&mut self, library: Option<SharedLibrary>) {
+        let Some((from, number)) = self.renewing.take() else {
+            return;
+        };
+        if self.load_job.is_some() || self.library_number != number {
+            return;
+        }
+        match library {
+            Some(library) if Arc::ptr_eq(&from, &self.library) => {
+                drop(from);
+                self.first_rows_completed(library);
+            }
+            _ => {
+                self.auto_identify.library_is_read_for_it();
+                self.library_reload_wanted = true;
+            }
+        }
+    }
+
     /// The start-up check gave catalogues a new verdict after the library
     /// read the list (it is never waited for long): read it again, once,
     /// when no load is running and nothing the person is looking through
@@ -1911,6 +2012,9 @@ impl App {
             // Close the one-frame window before the next per-frame sync.
             workflows.app.external_catalogue_writer_busy = true;
         }
+        // This read shows every saved result itself.
+        self.games_to_renew = None;
+        self.renewing = None;
         if !self.send(
             id,
             Command::Load {
@@ -2683,6 +2787,7 @@ impl App {
             self.parked_museum_game = None;
             // Entered from another page: the selected game's exhibits open.
             self.cheats_centre.known.in_library.entered();
+            self.rosetta.museum.entered();
         }
         // A held "Close the game window?" belongs to the page just left.
         self.finder_leave = None;
@@ -4345,6 +4450,7 @@ impl App {
                                     self.equiv.zips = zips;
                                     self.duplicate_report = Some(report);
                                 }
+                                Payload::GamesRenewed(library) => self.games_renewed(library),
                                 Payload::ProblemSummary(summary) => {
                                     // One built from results dropped since is not shown.
                                     let unused = if wanted_summary {
@@ -4371,6 +4477,15 @@ impl App {
                                 }
                                 Payload::QuarantinedRemoved(result) => {
                                     self.quarantined_removed(id, *result);
+                                    continue;
+                                }
+                                Payload::EarlierQuarantined(found) => {
+                                    self.earlier_quarantined_read(id, found);
+                                    continue;
+                                }
+                                Payload::QuarantinedPassedOn(done) => {
+                                    let (work, done) = *done;
+                                    self.quarantined_passed_on(id, &work, done, context);
                                     continue;
                                 }
                                 Payload::DuplicateUndone(result) => {
@@ -5059,6 +5174,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let _counted = redraw_log::frame(ui.ctx());
         archivefs_core::identity_source::hashing::mark_interface_thread();
         // The Emulators card asks for the installations to be read again after
         // a copy was installed beside, undone or chosen.
@@ -5171,6 +5287,7 @@ impl eframe::App for App {
             self.vmu_window.set_fallback_icon(&ctx, &key, &icon);
         }
         self.vmu_window.show(ui.ctx());
+        frame_watch::checkpoint("loop: mods, museum and VMU window");
         // Every frame, whatever page is open, so a session's end is always
         // read and its slot emptied.
         self.poll_finder_and_report();
@@ -5182,6 +5299,7 @@ impl eframe::App for App {
         self.waiting_settings.poll_start(ui.ctx());
         self.waiting_settings
             .poll(&mut self.notice, &mut self.activity);
+        frame_watch::checkpoint("loop: cheat finder, repair and settings");
         let mut reasons: Vec<&'static str> = Vec::new();
         let mut reload_artwork = false;
         if let Some(workflows) = &mut self.native_workflows {
@@ -5199,19 +5317,24 @@ impl eframe::App for App {
                 reload_artwork = workflows.take_artwork_reload();
             }
         }
+        frame_watch::checkpoint("loop: workflows");
         saves_states::poll_completed_sessions(self);
         // A finished one-game check saves new evidence even when its page is
         // no longer showing; reload so Game Details reads it.
         self.game_dat_check.poll();
         self.poll_get_catalogue(ui.ctx());
         self.poll_session_checks(ui.ctx());
+        frame_watch::checkpoint("loop: game checks");
         self.poll_rename_rule(ui.ctx());
         self.poll_rename_recheck();
         self.poll_romm_title();
         self.saved_recheck.poll();
+        frame_watch::checkpoint("loop: rename page");
         // On every page: "Resume" is pressed where no picture is shown.
         self.catch_up_refresh_if_found();
+        self.poll_artwork_fill();
         self.poll_auto_identify(ui.ctx());
+        frame_watch::checkpoint("loop: catch-up and identification");
         self.note_quiet(ui.ctx());
         self.sync_organise_lockout();
         self.folder_check.poll();
@@ -5233,12 +5356,20 @@ impl eframe::App for App {
             self.folder_check.picked_files.clear();
             self.folder_check.picked_folders.clear();
         }
+        frame_watch::checkpoint("loop: folder check and organising");
         self.hasheous_check.poll();
         if self.load_job.is_none() && self.game_dat_check.take_saved() {
             reasons.push("one-game catalogue check saved");
         }
-        if self.load_job.is_none() && self.auto_identify.take_saved() {
-            reasons.push("automatic identification saved");
+        if self.load_job.is_none() {
+            match self.auto_identify.take_what_was_saved() {
+                auto_identify::Saved::Nothing => {}
+                auto_identify::Saved::Games(games) => self
+                    .games_to_renew
+                    .get_or_insert_with(Vec::new)
+                    .extend(games),
+                auto_identify::Saved::Anything => reasons.push("automatic identification saved"),
+            }
         }
         // A catalogue an automatic update changed: identification looks again.
         if self.load_job.is_none() && self.poll_dat_auto_update(ui.ctx()) {
@@ -5253,6 +5384,10 @@ impl eframe::App for App {
             self.send(0, Command::LoadRepairHistory);
             reasons.push("an interrupted swap of names was settled");
             self.swap_reload = 1;
+        }
+        if duplicate_undo::take_handed_over() {
+            self.collections.library_changed(&self.library);
+            self.tools.save_continuity.reload(ui.ctx());
         }
         if self.load_job.is_none() && std::mem::take(&mut self.game_rename.reload_pending) {
             reasons.push("games renamed");
@@ -5286,6 +5421,7 @@ impl eframe::App for App {
         ) {
             self.quiet_reload = true;
             self.new_arrivals.folders_changed();
+            self.auto_identify.storage_came_back();
             reasons.push("storage came back");
         }
         if self.poll_new_arrivals(ui.ctx(), reviewing) {
@@ -5295,6 +5431,10 @@ impl eframe::App for App {
         if optical_patch_apply::take_reload_request(ui.ctx()) {
             reasons.push("disc patch applied");
         }
+        if self.take_results_carried_over() {
+            reasons.push("saved results carried over to updated lists");
+        }
+        frame_watch::checkpoint("loop: library changes");
         // Why the library is read again (r4 could not tell; a log line only).
         if !reasons.is_empty() {
             log::info!("gui_v2 library: reload asked by {}", reasons.join(", "));
@@ -5304,14 +5444,9 @@ impl eframe::App for App {
         if self.auto_identify.take_set_saved() || reload_library {
             self.rename_rule.saved_checks_changed();
         }
-        // Results moved to the installed lists: the rows are made again from
-        // them, and no check is offered until that has happened.
         // A preview made before the count finished judges its unnamed games again.
         if self.auto_identify.take_count_arrived() {
             self.rename_rule.count_arrived();
-        }
-        if self.auto_identify.take_results_moved() {
-            self.rename_rule.hold_checks_until_rows_follow();
         }
         // Until the start has carried the earlier checks over, a check would
         // only repeat saved work: none is offered.
@@ -5323,7 +5458,9 @@ impl eframe::App for App {
 
         if self.library_reload_due(reload_library) {
             self.load(false);
-        } else if self.library_reload_wanted {
+        } else if !self.library_reload_wanted {
+            self.renew_checked_games();
+        } else {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
         match self.swap_reload {
@@ -5339,6 +5476,7 @@ impl eframe::App for App {
         if reload_artwork {
             self.refresh_artwork_index();
         }
+        frame_watch::checkpoint("loop: library and artwork reload");
         frame_watch::timed("app poll", || self.poll(ui.ctx()));
         self.note_window_resize(ui.ctx());
         frame_watch::timed("pages and shell", || self.show_with_shortcuts(ui.ctx()));

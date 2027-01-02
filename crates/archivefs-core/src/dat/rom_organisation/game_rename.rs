@@ -389,10 +389,20 @@ fn same_size_over_limit(first: &Path, second: &Path) -> bool {
 /// How much is read of one file before the other, when two are compared.
 const PIECE: usize = 4 * 1024 * 1024;
 
-#[cfg(test)]
 thread_local! {
     /// How many pairs of files this thread read to compare them.
     pub(super) static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// And how many bytes of them, both files together.
+    static COMPARED_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// What [`same_bytes_elsewhere`] read on this thread since the last call:
+/// pairs of files and bytes. Resets both.
+pub(crate) fn take_compared() -> (usize, u64) {
+    (
+        COMPARED.with(|pairs| pairs.replace(0)),
+        COMPARED_BYTES.with(|bytes| bytes.replace(0)),
+    )
 }
 
 /// True only when both are plain files, are not the same file, and hold the
@@ -415,7 +425,6 @@ pub(crate) fn same_bytes_elsewhere(first: &Path, second: &Path) -> bool {
     let (Ok(mut x), Ok(mut y)) = (std::fs::File::open(first), std::fs::File::open(second)) else {
         return false;
     };
-    #[cfg(test)]
     COMPARED.with(|compared| compared.set(compared.get() + 1));
     // Large pieces: two files of one spinning disk are read in turn, and every
     // change from one to the other moves its head.
@@ -427,6 +436,7 @@ pub(crate) fn same_bytes_elsewhere(first: &Path, second: &Path) -> bool {
         if n == 0 {
             return y.read(&mut right).is_ok_and(|m| m == 0);
         }
+        COMPARED_BYTES.with(|bytes| bytes.set(bytes.get() + 2 * n as u64));
         if y.read_exact(&mut right[..n]).is_err() || left[..n] != right[..n] {
             return false;
         }
@@ -2636,14 +2646,23 @@ enum PreviewPart {
     SaveOwners,
     Plan,
     Catalogue,
+    /// From the last of these to the end, which is soon when nothing refused.
+    Rest,
 }
 
 thread_local! {
-    static PREVIEW_NANOS: std::cell::Cell<[u64; 6]> = const { std::cell::Cell::new([0; 6]) };
+    static PREVIEW_NANOS: std::cell::Cell<[u64; 7]> = const { std::cell::Cell::new([0; 7]) };
 }
 
-/// Times the parts of one preview, adding each to this thread's totals.
+/// Times the parts of one preview, adding each to this thread's totals. What
+/// is left when it ends is mostly what led to a refusal.
 struct PreviewLap(std::time::Instant);
+
+impl Drop for PreviewLap {
+    fn drop(&mut self) {
+        self.mark(PreviewPart::Rest);
+    }
+}
 
 impl PreviewLap {
     fn start() -> Self {
@@ -2663,11 +2682,12 @@ impl PreviewLap {
 }
 
 /// The seconds this thread's previews spent since the last call, as
-/// `(library lookups, sidecar scan, save search, save owners, plan, catalogue)`,
+/// `(library lookups, sidecar scan, save search, save owners, plan, catalogue,
+/// the rest: mostly what led to a refusal)`,
 /// and reset.
-pub(crate) fn take_preview_times() -> [f64; 6] {
+pub(crate) fn take_preview_times() -> [f64; 7] {
     PREVIEW_NANOS.with(|all| {
-        let now = all.replace([0; 6]);
+        let now = all.replace([0; 7]);
         now.map(|nanos| nanos as f64 / 1e9)
     })
 }
@@ -2772,6 +2792,9 @@ fn preview_refusing(
         ).into());
     }
     lap.mark(PreviewPart::Sidecars);
+    if let Some(folder) = source.parent() {
+        super::run_cache::note_linked_files(database, folder);
+    }
     let found = find_retroarch_saves(source, save_locations)?;
     // O8: no save yet, but RetroArch may be playing it.
     let mut first_save_notice = if found.is_empty() {
@@ -6053,6 +6076,8 @@ pub struct SaveSearchStats {
     pub entries_compared: u64,
     /// Distinct mount boundaries met (each listed at its top level only).
     pub mounts_seen: u64,
+    /// Links followed to see whether they lead to a folder.
+    pub links_followed: u64,
 }
 
 /// A folder's real sub-folders, split at mount boundaries.
@@ -6082,6 +6107,9 @@ pub struct SaveSearchIndex {
     /// Mount points from `/proc/self/mountinfo`, read once when first needed
     /// (catches bind mounts that share the parent's device number).
     mount_points: Option<Result<std::collections::HashSet<PathBuf>, String>>,
+    /// Links the library knows as files, for a run that only proposes names:
+    /// they are not followed to rule out a linked folder.
+    linked_files: std::collections::HashSet<PathBuf>,
     pub stats: SaveSearchStats,
 }
 
@@ -6094,6 +6122,25 @@ impl SaveSearchIndex {
             mount_points: Some(Ok(points.into_iter().collect())),
             ..Self::default()
         }
+    }
+
+    /// The links in `folder` not judged yet; none once its sub-folders are
+    /// known.
+    pub(crate) fn links_to_judge(&mut self, folder: &Path) -> Vec<PathBuf> {
+        if self.subfolders.contains_key(folder) {
+            return Vec::new();
+        }
+        let Ok(Some(listing)) = self.listing(folder) else {
+            return Vec::new();
+        };
+        (listing.kinds.iter())
+            .filter(|(_, kind)| kind.as_ref().is_ok_and(|kind| kind.is_symlink()))
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    pub(crate) fn take_as_files(&mut self, files: std::collections::HashSet<PathBuf>) {
+        self.linked_files.extend(files);
     }
 
     fn mount_points(&mut self) -> Result<&std::collections::HashSet<PathBuf>, String> {
@@ -6193,13 +6240,16 @@ impl SaveSearchIndex {
     }
 
     fn find_subdirectories(&mut self, folder: &Path) -> Result<Subfolders, String> {
-        let Some(listing) = self.listing(folder)? else {
+        self.listing(folder)?;
+        let Some(Ok(Some(listing))) = self.listings.get(folder) else {
             return Ok(Subfolders::default());
         };
         let mut candidates = Vec::new();
         for (path, kind) in &listing.kinds {
             let kind = kind.clone()?;
-            if kind.is_symlink() && path.is_dir() {
+            let follow = kind.is_symlink() && !self.linked_files.contains(path);
+            self.stats.links_followed += u64::from(follow);
+            if follow && path.is_dir() {
                 return Err(format!(
                     "{} is a linked folder, so saves inside it cannot be ruled out. Nothing was changed.",
                     path.display()

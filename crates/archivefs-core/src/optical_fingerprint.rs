@@ -35,6 +35,9 @@ pub enum OpticalRepresentation {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpticalTrackMode {
     Mode1_2048,
+    /// Every track as raw 2352-byte sectors, hashed track by track
+    /// ([`crate::optical_track_fingerprint`]).
+    RawTracks,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,6 +87,95 @@ impl std::fmt::Display for OpticalFingerprintError {
 }
 
 impl std::error::Error for OpticalFingerprintError {}
+
+/// Why a disc could not take part in a comparison, as an ordinary person
+/// needs it sorted: a form EmuWiz cannot compare yet is not a damaged file,
+/// and a file that is not a CHD at all is neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OpticalExclusionKind {
+    /// The file reads fine; EmuWiz cannot compare this disc form yet.
+    NotSupportedForComparison,
+    /// The file (or a file it names) could not be read, or its contents are
+    /// not what its own headers promise.
+    CouldNotBeRead,
+    /// Named `.chd`, but its first bytes are not a CHD's.
+    NotAChdFile,
+}
+
+impl OpticalFingerprintError {
+    /// Which group this refusal belongs to.
+    pub fn exclusion_kind(&self) -> OpticalExclusionKind {
+        use OpticalExclusionKind::{CouldNotBeRead, NotAChdFile, NotSupportedForComparison};
+        match self {
+            Self::UnsupportedCueLayout(_) | Self::UnsupportedChdLayout(_) => {
+                NotSupportedForComparison
+            }
+            Self::Cue(CueError::AmbiguousDataTracks | CueError::UnsupportedTrackMode(_)) => {
+                NotSupportedForComparison
+            }
+            Self::Cue(_) => CouldNotBeRead,
+            Self::Chd(detail) if detail.contains("invalid CHD magic") => NotAChdFile,
+            // An older CHD version, or one that needs its parent file: the
+            // file is what it says, EmuWiz just cannot read that form alone.
+            Self::Chd(detail)
+                if detail.contains("unsupported CHD version")
+                    || detail.contains("requires a parent") =>
+            {
+                NotSupportedForComparison
+            }
+            Self::Chd(_)
+            | Self::Io(_)
+            | Self::InvalidLogicalSize
+            | Self::MalformedChdMetadata
+            | Self::LogicalRead(_) => CouldNotBeRead,
+        }
+    }
+
+    /// The refusal in plain words, without developer terms.
+    pub fn plain_reason(&self) -> String {
+        match self {
+            Self::UnsupportedCueLayout(detail) => format!(
+                "This CUE/BIN disc has a layout EmuWiz cannot compare yet ({detail})."
+            ),
+            Self::UnsupportedChdLayout(detail) => format!(
+                "This CHD holds a disc form EmuWiz cannot compare yet ({detail})."
+            ),
+            Self::Cue(CueError::AmbiguousDataTracks) => {
+                "This CUE/BIN disc has more than one data track, which EmuWiz cannot compare yet."
+                    .into()
+            }
+            Self::Cue(CueError::UnsupportedTrackMode(mode)) => format!(
+                "This CUE/BIN disc uses a track form EmuWiz cannot compare yet ({mode})."
+            ),
+            Self::Cue(CueError::MissingDataFile(path)) => format!(
+                "The CUE sheet names a file that is not there: {}.",
+                path.display()
+            ),
+            Self::Cue(error) => format!("The CUE sheet could not be read ({error})."),
+            Self::Chd(detail) if detail.contains("invalid CHD magic") => {
+                "This file is named .chd but does not start the way a CHD does: it is another kind of file, or an unfinished download.".into()
+            }
+            Self::Chd(detail) if detail.contains("unsupported CHD version") => format!(
+                "This CHD was made in an old form EmuWiz cannot read ({detail})."
+            ),
+            Self::Chd(detail) if detail.contains("requires a parent") => format!(
+                "This CHD only holds the differences from another CHD, which EmuWiz cannot compare on its own ({detail})."
+            ),
+            Self::Chd(detail) => format!("The CHD could not be read ({detail})."),
+            Self::Io(detail) => format!("The disc image could not be read ({detail})."),
+            Self::InvalidLogicalSize => {
+                "The disc data is not a whole number of sectors, so it could not be read as a disc."
+                    .into()
+            }
+            Self::MalformedChdMetadata => {
+                "The CHD's own description of its tracks could not be read.".into()
+            }
+            Self::LogicalRead(detail) => {
+                format!("Part of the disc could not be read ({detail}).")
+            }
+        }
+    }
+}
 
 fn hex(bytes: impl AsRef<[u8]>) -> String {
     bytes
@@ -257,6 +349,11 @@ pub fn fingerprint_chd(
     {
         return Err(OpticalFingerprintError::UnsupportedChdLayout(
             "requires track 1 MODE1 or MODE1_RAW with zero pregap".into(),
+        ));
+    }
+    if track.subtype.to_ascii_uppercase().contains("RW") {
+        return Err(OpticalFingerprintError::UnsupportedChdLayout(
+            "track 1 is stored with subchannel data, which is not compared".into(),
         ));
     }
     let media = open_chd_track_logical_media_file(path)

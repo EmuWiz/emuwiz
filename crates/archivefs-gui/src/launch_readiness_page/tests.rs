@@ -1768,7 +1768,7 @@ fn unverified_firmware_candidate_gets_gamer_play_and_shows_the_warning() {
         false,
     );
     candidate.warnings[0].detail =
-        "Firmware found but not verified: kick34005.A500 is present but its contents were not checked.".into();
+        "Nothing needs doing: the system files are there. EmuWiz has not checked their contents, so if a game does not start, one of them may be the wrong version: kick34005.A500.".into();
     let plan = plan_with(vec![candidate]);
     let input = plan_input(plan);
     assert!(matches!(
@@ -1778,7 +1778,7 @@ fn unverified_firmware_candidate_gets_gamer_play_and_shows_the_warning() {
     let output = render(&input);
     assert!(rendered_text_contains(
         &output,
-        "Firmware found but not verified"
+        "Nothing needs doing: the system files are there."
     ));
     assert!(rendered_text_contains(&output, "kick34005.A500"));
 }

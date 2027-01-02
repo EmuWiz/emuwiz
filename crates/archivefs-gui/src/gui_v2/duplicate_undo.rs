@@ -2,7 +2,7 @@
 use archivefs_core::repair::quarantine_removal::removed_for_good;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use archivefs_core::dat::rename_apply::{
     RollbackOutcome, journal,
@@ -137,6 +137,79 @@ pub(super) fn keep_saved_checks(
     }
 }
 
+/// Said before copies are moved.
+pub(super) const HANDOVER_SAID: &str = "Favourites, collections, game details and play history of a moved copy are shown with the copy that stays, and go back with Undo.";
+
+/// Notes, before the first file moves, that the favourites, collections and
+/// details of these copies pass to the copies that stay.
+pub(super) fn note_handover(journal_dir: &std::path::Path, transaction: &RenameTransaction) {
+    // Tests never reach the person's own library.
+    if cfg!(test) {
+        return;
+    }
+    let noted = archivefs_core::default_database_path()
+        .map_err(|error| error.to_string())
+        .and_then(|library| {
+            archivefs_core::repair::quarantine_handover::note_before_moving(
+                &library,
+                journal_dir,
+                transaction,
+            )
+        });
+    if let Err(why) = noted {
+        log::warn!("favourites of the quarantined copies stay with them: {why}");
+    }
+}
+
+/// Library record of each copy in quarantine, to the record it is shown as.
+pub(super) fn shown_with_the_copy_that_stayed(
+    library: Option<&Path>,
+) -> std::collections::HashMap<i64, i64> {
+    use archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir;
+    match (library, default_rename_transaction_dir()) {
+        (Some(library), Ok(journals)) => {
+            archivefs_core::repair::quarantine_handover::stands_for(&journals, library)
+        }
+        _ => Default::default(),
+    }
+}
+
+/// Brings favourites, collections and details in line with a quarantine
+/// receipt, after a move or an Undo. Never fails either: what is cut short is
+/// finished at the next start.
+pub(super) fn settle_handover(journal_dir: &std::path::Path, transaction: &RenameTransaction) {
+    match archivefs_core::repair::quarantine_handover::settle(journal_dir, transaction) {
+        Ok(0) => {}
+        Ok(_) => HANDED_OVER.store(true, Ordering::Release),
+        Err(why) => {
+            log::warn!("favourites and collections are brought in line at the next start: {why}");
+        }
+    }
+}
+
+/// Favourites, collections or play history are shown with another copy than
+/// the window read: it reads them again.
+static HANDED_OVER: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn take_handed_over() -> bool {
+    HANDED_OVER.swap(false, Ordering::AcqRel)
+}
+
+/// Finishes at the start what was cut short. `false`: not now, because the
+/// person can still undo a repair of the library and nothing may be saved to
+/// it by itself until then.
+pub(super) fn finish_handovers(journal_dir: &Path) -> bool {
+    let held = archivefs_core::default_database_path()
+        .is_ok_and(|library| super::library_repair::holds_automatic_changes_to(&library));
+    if held {
+        return false;
+    }
+    if archivefs_core::repair::quarantine_handover::catch_up(journal_dir) > 0 {
+        HANDED_OVER.store(true, Ordering::Release);
+    }
+    true
+}
+
 /// Where the files of a receipt that are still in quarantine lie.
 pub(super) type TransactionSnapshot = BTreeSet<PathBuf>;
 
@@ -164,6 +237,7 @@ pub(crate) fn undo_quarantine_journal(
     let before = still_aside(transaction);
     let outcome = rollback_quarantine_entries(transaction, journal_dir, cancel, &root, None);
     keep_saved_checks(&before, transaction, cancel);
+    settle_handover(journal_dir, transaction);
     Some(outcome.map(|done| done.rollback))
 }
 

@@ -41,7 +41,7 @@ use super::amiga_hdf_working_copy::{
     ensure_private_dir, redirect_arguments, small_working_copy_as, small_working_copy_for,
 };
 use super::save_disk::{self, ADDED};
-use super::{computer_play, loose_disk_set};
+use super::{computer_play, loose_disk_set, msx_turbo_r};
 use crate::emulator_environment::retroarch::ProfileRef;
 use crate::floppy_set_stage;
 
@@ -67,7 +67,8 @@ fn loose_disk_formats(platform_id: &str) -> &'static [&'static str] {
     match platform_id {
         COMMODORE_64 => &["d64", "g64", "d71", "d81", "d81ns"],
         "Commodore 128" => &["d64", "g64", "d71", "d81"],
-        "Amstrad CPC" => &["dsk"],
+        // blueMSX writes a game's saves into its disk.
+        "Amstrad CPC" | msx_turbo_r::PLATFORM => &["dsk"],
         _ => &[],
     }
 }
@@ -135,6 +136,12 @@ pub(crate) fn redirect_for_launch(
     arguments: &mut [OsString],
 ) -> Result<(), String> {
     if !applies(platform_id, content) {
+        // Anything else would start as an MSX2.
+        if platform_id == msx_turbo_r::PLATFORM {
+            return Err(
+                "EmuWiz starts MSX turbo R games from their disk images (.dsk files) only".into(),
+            );
+        }
         return Ok(());
     }
     redirect_for_launch_at(&root()?, platform_id, content, profile, arguments)
@@ -162,6 +169,9 @@ fn redirect_for_launch_at(
             let own_saves = computer_play::saves_kept_with_copy(platform_id);
             let (started, home) =
                 redirect_loose_disks_home(&root, content, arguments, &names_in_history, own_saves)?;
+            if platform_id == msx_turbo_r::PLATFORM {
+                return msx_turbo_r::start_as_turbo_r(&started, profile, arguments);
+            }
             let store = computer_play::Store::of(&root, content, &digest_of(content)?)?;
             let play = store.play()?;
             // Nothing chosen is the controller's left stick for the joystick,

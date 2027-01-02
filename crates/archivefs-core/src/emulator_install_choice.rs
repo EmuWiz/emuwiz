@@ -126,13 +126,38 @@ static SEPARATE_UNREADABLE: std::sync::atomic::AtomicBool =
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// The number of the saved choices as they stand now; see [`GENERATION`].
+/// Read it BEFORE the choice it is to stand for: a choice saved in between is
+/// then kept under the older number, which nobody asks for again.
+#[cfg(not(any(test, feature = "test-support")))]
 #[must_use]
 pub fn generation() -> u64 {
     GENERATION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Test builds: a test's choices are its own thread's, and so is their number.
+/// A choice made by a test running beside it is no change here.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub fn generation() -> u64 {
+    TEST_GENERATION.get()
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    static TEST_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
 fn choices_changed() {
+    #[cfg(any(test, feature = "test-support"))]
+    TEST_GENERATION.set(TEST_GENERATION.get() + 1);
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Puts `layers` in place and raises `number`, in that order and under the
+/// lock `cache` is held by: whoever reads the new number finds the new choice.
+fn put_in_place(cache: &mut Option<Layers>, layers: Layers, number: &std::sync::atomic::AtomicU64) {
+    *cache = Some(layers);
+    number.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 #[must_use]
@@ -421,15 +446,54 @@ pub fn chosen_program(emulator_id: &str) -> Option<PathBuf> {
     get(emulator_id).and_then(|choice| choice.path().map(Path::to_path_buf))
 }
 
-/// The same, as the list an adapter's `explicit_executables` field takes.
+/// The same, as the list an adapter's `explicit_executables` field takes. A
+/// chosen link (an old name left beside a renamed AppImage) is the program it
+/// leads to: finders and starters take real program files only.
 #[must_use]
 pub fn chosen_programs(emulator_id: &str) -> Vec<PathBuf> {
-    chosen_program(emulator_id).into_iter().collect()
+    chosen_program(emulator_id)
+        .map(|path| link_target(&path).unwrap_or(path))
+        .into_iter()
+        .collect()
+}
+
+/// `explicit` with the chosen program, when it is a link, as the program it
+/// leads to. Looks at the disk: for the finder on its worker, never where the
+/// window only gathers what to ask.
+#[must_use]
+pub(crate) fn with_chosen_followed(emulator_id: &str, explicit: &[PathBuf]) -> Vec<PathBuf> {
+    let chosen = chosen_program(emulator_id);
+    explicit
+        .iter()
+        .map(|path| {
+            (chosen.as_ref() == Some(path))
+                .then(|| link_target(path))
+                .flatten()
+                .unwrap_or_else(|| path.clone())
+        })
+        .collect()
+}
+
+/// The program the link `path` leads to, when it is one and may be followed
+/// ([`crate::path_alias::launcher_target`]).
+fn link_target(path: &Path) -> Option<PathBuf> {
+    crate::path_alias::launcher_target(path)
+        .ok()
+        .filter(|real| real != path)
+}
+
+/// Whether starting `found` starts what the player chose: the same program
+/// ([`same_program`]), or the one the chosen link leads to now, as starting
+/// the link itself would.
+#[must_use]
+pub fn starts_chosen(chosen: &Path, found: &Path) -> bool {
+    same_program(chosen, found)
+        || link_target(chosen).is_some_and(|real| same_program(&real, found))
 }
 
 /// Whether `path` is the program the player chose for `emulator_id`.
 fn is_chosen_program(emulator_id: &str, path: &Path) -> bool {
-    chosen_program(emulator_id).is_some_and(|chosen| same_program(&chosen, path))
+    chosen_program(emulator_id).is_some_and(|chosen| starts_chosen(&chosen, path))
 }
 
 /// Whether `path`, one of an adapter's `explicit_executables`, was set by
@@ -572,7 +636,7 @@ fn flatpak_not_startable(emulator_id: &str) -> bool {
 pub fn prefer_chosen<T>(emulator_id: &str, items: Vec<T>, path_of: impl Fn(&T) -> &Path) -> Vec<T> {
     let flatpak_startable = !flatpak_not_startable(emulator_id);
     keep_chosen(emulator_id, items, |chosen, item| match chosen {
-        Choice::Path { path } => same_program(path, path_of(item)),
+        Choice::Path { path } => starts_chosen(path, path_of(item)),
         // A program that is the chosen Flatpak (its export, or a script that
         // only runs it) is that Flatpak; never for an emulator whose Flatpak
         // Play cannot start with its own settings yet.
@@ -806,7 +870,7 @@ pub enum Found<'a> {
 impl Choice {
     fn is(&self, found: Found<'_>) -> bool {
         match (self, found) {
-            (Self::Path { path }, Found::Program(program)) => same_program(path, program),
+            (Self::Path { path }, Found::Program(program)) => starts_chosen(path, program),
             (Self::Flatpak { app_id }, Found::Flatpak(found)) => app_id == found,
             _ => false,
         }
@@ -1185,8 +1249,7 @@ fn change(emulator_id: &str, edit: impl FnOnce(&mut Layers, &str)) -> bool {
             }
             _ => false,
         };
-    *cache = Some(layers);
-    choices_changed();
+    put_in_place(&mut cache, layers, &GENERATION);
     saved
 }
 
@@ -1239,8 +1302,7 @@ pub fn forget(emulator_id: &str) -> Result<(), String> {
         save_at(&separate_file, &separate)
             .map_err(|error| format!("EmuWiz could not save your choices: {error}."))?;
     }
-    *cache = Some(Layers { old, separate });
-    choices_changed();
+    put_in_place(&mut cache, Layers { old, separate }, &GENERATION);
     Ok(())
 }
 
@@ -1431,6 +1493,67 @@ pub fn set_in_memory_for_test(emulator_id: &str, choice: Option<Choice>) {
 mod adapter_tests {
     use super::*;
     use crate::patch_manager::*;
+
+    /// What the released program relies on, with the step it uses: a thread
+    /// that reads the number and then the choice never gets a choice older
+    /// than the number, however many are saved meanwhile.
+    #[test]
+    fn a_choice_is_never_older_than_the_number_read_before_it() {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let nth = |n: u64| Layers {
+            old: BTreeMap::from([(
+                "x".to_string(),
+                Choice::Path {
+                    path: n.to_string().into(),
+                },
+            )]),
+            separate: BTreeMap::new(),
+        };
+        let cache = Mutex::new(Some(nth(0)));
+        let (number, done) = (AtomicU64::new(0), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..4)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut reads = 0_u64;
+                        while !done.load(Ordering::Relaxed) || reads == 0 {
+                            let seen = number.load(Ordering::Relaxed);
+                            let layers = cache.lock().unwrap().clone().unwrap();
+                            let Some(Choice::Path { path }) = layers.old.get("x") else {
+                                panic!("the choice is gone");
+                            };
+                            let choice: u64 = path.to_str().unwrap().parse().unwrap();
+                            assert!(choice >= seen, "choice {choice} under number {seen}");
+                            reads += 1;
+                        }
+                    })
+                })
+                .collect();
+            for n in 1..=20_000 {
+                put_in_place(&mut cache.lock().unwrap(), nth(n), &number);
+            }
+            done.store(true, Ordering::Relaxed);
+            for reader in readers {
+                reader.join().unwrap();
+            }
+        });
+    }
+
+    /// Another test's choice, on its own thread, is no change for this one.
+    #[test]
+    fn a_choice_made_on_another_test_thread_is_no_change_here() {
+        let before = generation();
+        std::thread::spawn(|| {
+            let own = generation();
+            set_in_memory_for_test("Cemu", None);
+            assert!(generation() > own);
+        })
+        .join()
+        .unwrap();
+        assert_eq!(generation(), before);
+        set_in_memory_for_test("Cemu", None);
+        assert!(generation() > before);
+    }
 
     /// Every adapter below must hand the chosen program to its own discovery,
     /// so that the launch command is built for that program. The paths do not

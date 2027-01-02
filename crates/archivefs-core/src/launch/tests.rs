@@ -1665,7 +1665,14 @@ fn save_folder_warning_never_hides_a_real_blocker_or_firmware_rule() {
 
 #[test]
 fn mame_machines_systems_get_a_route_that_is_blocked_until_their_rom_zip_exists() {
-    for platform in ["Acorn Archimedes", "Acorn Electron", "CasioLoopy"] {
+    for platform in [
+        "Acorn Archimedes",
+        "Acorn Electron",
+        "CasioLoopy",
+        "VC 4000",
+        "Apple IIGS",
+        "Sega Beena",
+    ] {
         let identity = CanonicalIdentityStatus::Resolved(ResolvedIdentity {
             platform_id: platform.to_string(),
             game_key: "game".to_string(),

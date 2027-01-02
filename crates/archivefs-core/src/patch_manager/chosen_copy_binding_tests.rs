@@ -394,3 +394,30 @@ fn the_choice_never_changes_a_programs_type() {
         vec![(chosen, "explicit"), (by_hand, "explicit")]
     );
 }
+
+/// An AppImage renamed since it was chosen, with a link left under its old
+/// name: the choice still means that program, for every emulator.
+#[test]
+fn a_chosen_link_binds_the_program_it_leads_to() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = test_guard();
+    for row in ROWS {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let real = program(&root.join("somewhere/unusual").join(row.name));
+        // The chosen link's folder also keeps another program, never taken.
+        program(&root.join("bin/other-program"));
+        let link = root.join("somewhere/unusual/renamed-since");
+        std::os::unix::fs::symlink(row.name, &link).unwrap();
+        set_in_memory_for_test(row.id, Some(Choice::Path { path: link }));
+        let chosen = (row.bound)(root, chosen_programs(row.id));
+        // A program everyone may change is not followed to.
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o757)).unwrap();
+        let unsafe_target = (row.bound)(root, chosen_programs(row.id));
+        set_in_memory_for_test(row.id, None);
+        let real = fs::canonicalize(&real).unwrap();
+        assert_eq!(chosen, vec![(real, (row.settings)(root))], "{}", row.id);
+        assert!(unsafe_target.is_empty(), "{}: {unsafe_target:?}", row.id);
+    }
+}

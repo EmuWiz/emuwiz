@@ -519,6 +519,7 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
             (RowFilter::NoMatch, "No catalogue match"),
             (RowFilter::NeedsCatalogue, "No catalogue in use"),
             (RowFilter::FileChanged, "File changed"),
+            (RowFilter::OutOfReach, "Storage cannot be reached"),
             (RowFilter::ReadOnlyHere, "Read-only here"),
             (RowFilter::KeepsName, "Keeps its name"),
             (RowFilter::ArcadeSet, "File name fixed by the arcade set"),
@@ -1223,7 +1224,7 @@ fn groups_line(ui: &mut egui::Ui, state: &RuleState) {
 
 /// The groups in the order the line names them, each with what it means for
 /// the person.
-const GROUP_ORDER: [(super::NotReady, &str); 7] = [
+const GROUP_ORDER: [(super::NotReady, &str); 8] = [
     (
         super::NotReady::AwaitingFirstCheck,
         "awaiting first check (identification gets to them, nothing to do)",
@@ -1239,6 +1240,10 @@ const GROUP_ORDER: [(super::NotReady, &str); 7] = [
     (
         super::NotReady::NoSuitableCatalogue,
         "no suitable catalogue available",
+    ),
+    (
+        super::NotReady::OutOfReach,
+        "on storage that cannot be reached (connect it, then they can be checked)",
     ),
     (
         super::NotReady::CannotRenameHere,
@@ -1571,13 +1576,28 @@ fn chip_of(
 /// The one-game way to read a settled game again, in the row's details.
 const READ_AGAIN: &str = "Read this file again";
 
+/// The person answered "Keep the current name" for this game, and that answer
+/// still stands: it is counted under "Keeps its name" and nothing is open.
+pub(super) fn kept_by_choice(state: &RuleState, row: &RuleRow) -> bool {
+    row.preview.is_err()
+        && row.refusal.is_none()
+        && super::name_choice::standing(&state.saved_names, &row.source)
+            == Some(&archivefs_core::dat::name_preference::OwnerChoice::KeepCurrent)
+}
+
 /// The chip with what the shared check state says: a game that was checked
 /// and is in no list says so, and is never shown as waiting for its check.
 fn checked_chip(
     group: Option<super::NotReady>,
     chip: (&'static str, Chip),
+    kept: bool,
 ) -> (&'static str, Chip) {
     match (group, chip.0) {
+        (_, "Needs review") if kept => ("Your choice", Chip::Neutral),
+        (
+            Some(group @ super::NotReady::OutOfReach),
+            "Awaiting first check" | "Needs review" | "Needs a catalogue",
+        ) => (group.chip(), Chip::Neutral),
         (
             Some(
                 group @ (super::NotReady::AwaitingFirstCheck
@@ -1780,6 +1800,7 @@ fn row(
     // Worked out here: the row's closures borrow parts of the page state.
     let group_now = super::not_ready(state, row);
     let settled = super::settled_against_current_lists(state, row);
+    let kept = kept_by_choice(state, row);
     // What the last check found for this game, in plain words.
     let checked = state.check_games.outcome_of(&row.source).map(|outcome| {
         outcome.row_text_for((!platform.is_empty()).then(|| display_name_for(&platform)))
@@ -1811,7 +1832,14 @@ fn row(
     let collection = super::titles::row_title_only(row);
     let title = super::titles::new_title(row, state.effective_kind(), &state.titles);
     let new_name = |ui: &mut egui::Ui, asks: &mut RowAsks| {
-        if !collection {
+        if kept {
+            // Answered: nothing is open, so no reason and no warning colour.
+            ui.label(
+                egui::RichText::new("Keeps its name")
+                    .size(page_kit::BODY)
+                    .color(blue::SECONDARY_TEXT),
+            );
+        } else if !collection {
             if let Some(action) = proposed_name(ui, row, keep_title, checked) {
                 asks.reason = Some((row.source.clone(), action));
             }
@@ -1833,9 +1861,9 @@ fn row(
     });
     let mut toggle = false;
     ui.push_id(&row.source, |ui| {
-        let edge = if needs_review(row) {
+        let edge = if needs_review(row) && !kept {
             blue::WARN
-        } else if left_out || unchanged(row) || keeps_name(row) {
+        } else if kept || left_out || unchanged(row) || keeps_name(row) {
             blue::BORDER_STRONG
         } else {
             blue::VIOLET
@@ -1876,6 +1904,7 @@ fn row(
                             let (word, tone) = checked_chip(
                                 group_now,
                                 chip_of(row, left_out, no_catalogue, collection && title.is_some()),
+                                kept,
                             );
                             page_kit::status_chip(ui, word, tone);
                         });
@@ -1894,6 +1923,7 @@ fn row(
                                         no_catalogue,
                                         collection && title.is_some(),
                                     ),
+                                    kept,
                                 );
                                 page_kit::status_chip(ui, word, tone);
                                 if !platform.is_empty() {

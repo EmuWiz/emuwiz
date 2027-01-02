@@ -6683,6 +6683,7 @@ fn a_realistic_multi_section_dat_sources_render_has_no_cross_widget_id_collision
         ],
         journal_dir: "/journal".to_string(),
         recovery_resolution_error: None,
+        recovery_note: None,
         recovery_archive_error: None,
         recovery_archive_confirm: None,
         recovery_archive_outcome: None,
@@ -7213,17 +7214,9 @@ fn chd_recovery_undo_after_restart_keeps_output_and_partial_source_state() {
     );
 }
 
-/// dev.10.2 ran `classify_recovery_cleanup` - which reads and hashes every game
-/// file a journal names - inside `view()`, i.e. once per frame on the window
-/// thread. With a few hundred renamed disc images that is seconds per frame on
-/// every page. The answer is now computed once per journal load, on a worker
-/// when the app asks for that, and reused by every later frame.
-#[test]
-fn recovery_cleanup_is_checked_once_in_the_background_and_reused_by_every_frame() {
-    let (_fixture, _roms, page) = page_with_apply_plan(0);
-    let mut page = page.with_background_recovery_checks();
-    let tx = archivefs_core::dat::rename_apply::RenameTransaction {
-        transaction_id: "interrupted-cache-test".to_string(),
+fn interrupted_rename(id: &str) -> archivefs_core::dat::rename_apply::RenameTransaction {
+    archivefs_core::dat::rename_apply::RenameTransaction {
+        transaction_id: id.to_string(),
         plan_generation: 1,
         classifier_version: Some(
             archivefs_core::dat::classification::CLASSIFIER_VERSION.to_string(),
@@ -7259,7 +7252,102 @@ fn recovery_cleanup_is_checked_once_in_the_background_and_reused_by_every_frame(
         recovery_resolution: None,
         recovery_resolved_at_unix: None,
         unknown: Default::default(),
+    }
+}
+
+/// Opening History builds this page only to ask what was removed. On a real
+/// library it read all rename records on the window thread while being built and
+/// again with the first look: the window stood still for eight seconds.
+#[test]
+fn the_window_never_reads_the_rename_records_itself() {
+    use archivefs_core::dat::rename_apply::journal::take_journal_folder_reads;
+    let folder = tempfile::tempdir().unwrap();
+    let journals = folder.path().join("journals");
+    std::fs::create_dir(&journals).unwrap();
+    let write = |id: &str| {
+        archivefs_core::dat::rename_apply::write_journal(&journals, &interrupted_rename(id))
+            .unwrap()
     };
+    write("interrupted-one");
+    take_journal_folder_reads();
+    let mut page = DatSourcesPageState::load_with_journal_resolver(
+        folder.path().join("dat_sources.toml"),
+        Vec::new(),
+        TrustedRoots::none(),
+        || Ok::<_, String>(journals.clone()),
+    )
+    .with_background_recovery_checks();
+    let wait_for = |page: &mut DatSourcesPageState, rows: usize| {
+        let deadline = Instant::now() + std::time::Duration::from_secs(60);
+        while page.recovery_transactions.len() != rows || page.recovery_read.is_some() {
+            assert!(Instant::now() < deadline, "the records were never read");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            page.recovery_stamp_checked = None;
+            page.poll();
+        }
+    };
+    // Until they are read the page says so, and never that there are none.
+    let drawn = |page: &DatSourcesPageState, text: &str| {
+        let output = render_quick_rename(&page.view(), &mut DatSourcesPageUi::default());
+        rendered_text_contains(&output, text)
+    };
+    assert!(drawn(&page, "Looking for earlier renames"));
+    wait_for(&mut page, 1);
+    assert!(!drawn(&page, "Looking for earlier renames"));
+    assert!(drawn(&page, "Action needed to finish a previous change"));
+    // A rename that stops later is still shown, and read apart as well.
+    write("interrupted-two");
+    wait_for(&mut page, 2);
+    assert_eq!(take_journal_folder_reads(), 0);
+}
+
+/// A reader that stopped says so instead of leaving an empty list.
+#[test]
+fn earlier_renames_that_could_not_be_read_are_said() {
+    let (_fixture, _roms, mut page) = page_with_apply_plan(0);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    page.recovery_read = Some(receiver);
+    drop(sender);
+    assert!(page.poll_recovery_read());
+    let output = render_quick_rename(&page.view(), &mut DatSourcesPageUi::default());
+    assert!(rendered_text_contains(
+        &output,
+        "Earlier renames could not be read"
+    ));
+}
+
+/// What a worker read before a change was made here never replaces the change.
+#[test]
+fn records_read_before_an_apply_ended_do_not_replace_the_newer_list() {
+    let (_fixture, _roms, page) = page_with_apply_plan(0);
+    let mut page = page.with_background_recovery_checks();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    page.recovery_read = Some(receiver);
+    archivefs_core::dat::rename_apply::write_journal(
+        Path::new(&page.view().rename_apply.journal_dir),
+        &interrupted_rename("interrupted-newer"),
+    )
+    .unwrap();
+    page.refresh_recovery();
+    let late = sender.send(RecoveryRecords {
+        archive: Ok(RecoveryHistoryState::default()),
+        transactions: Vec::new(),
+    });
+    assert!(late.is_err(), "nobody listens to the older read any more");
+    assert!(!page.poll_recovery_read());
+    assert_eq!(page.recovery_transactions.len(), 1);
+}
+
+/// dev.10.2 ran `classify_recovery_cleanup` - which reads and hashes every game
+/// file a journal names - inside `view()`, i.e. once per frame on the window
+/// thread. With a few hundred renamed disc images that is seconds per frame on
+/// every page. The answer is now computed once per journal load, on a worker
+/// when the app asks for that, and reused by every later frame.
+#[test]
+fn recovery_cleanup_is_checked_once_in_the_background_and_reused_by_every_frame() {
+    let (_fixture, _roms, page) = page_with_apply_plan(0);
+    let mut page = page.with_background_recovery_checks();
+    let tx = interrupted_rename("interrupted-cache-test");
     archivefs_core::dat::rename_apply::write_journal(
         Path::new(&page.view().rename_apply.journal_dir),
         &tx,
@@ -7293,6 +7381,11 @@ fn recovery_cleanup_is_checked_once_in_the_background_and_reused_by_every_frame(
         page.poll(),
         "the page repaints once the worker has delivered its answer"
     );
+    while page.recovery_read.is_some() {
+        assert!(Instant::now() < deadline, "the records were never read");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        page.poll();
+    }
     // Drawing the page never reads the folder again: once the answer for the
     // list as it is now is there, nothing replaces it.
     loop {
@@ -11180,6 +11273,7 @@ fn an_unresolvable_data_folder_refuses_apply_and_undo_and_creates_no_journal() {
                 .config_path
                 .with_file_name("managed_dat_sources.toml"),
             fixture.config_path.with_file_name("managed-dats"),
+            RenameRecords::Now,
         )
     });
 }

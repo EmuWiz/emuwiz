@@ -311,7 +311,7 @@ fn is_chosen(choice: &Choice, program: &Path, launch: &LaunchInstallation) -> bo
             app_id == found
         }
         (Choice::Path { .. }, LaunchInstallation::Flatpak { .. }) => false,
-        (Choice::Path { path }, _) => emulator_install_choice::same_program(path, program),
+        (Choice::Path { path }, _) => emulator_install_choice::starts_chosen(path, program),
         _ => false,
     }
 }
@@ -803,7 +803,8 @@ pub(crate) fn xemu_play_copy(
     saved: &SavedChoice,
 ) -> PlayCopy<archivefs_core::patch_manager::XemuProfile> {
     use archivefs_core::patch_manager::{
-        XemuLaunchBlockerKind, discover_xemu_profiles, resolve_xemu_native_launch_binding,
+        XEMU_FLATPAK_APP_ID, XemuInstallationType, XemuLaunchBlockerKind, discover_xemu_profiles,
+        resolve_xemu_native_launch_binding,
     };
     let answers = discover_xemu_profiles(roots)
         .profiles
@@ -813,7 +814,15 @@ pub(crate) fn xemu_play_copy(
                 Ok(binding) => Bound::One(Candidate {
                     folder: profile.configuration_path.clone(),
                     program: binding.executable,
-                    launch: LaunchInstallation::Native,
+                    // The Flatpak is started through `flatpak run`: said so
+                    // here, or a saved Flatpak choice matches no copy.
+                    launch: if profile.installation_type == XemuInstallationType::FlatpakUser {
+                        LaunchInstallation::Flatpak {
+                            app_id: XEMU_FLATPAK_APP_ID.into(),
+                        }
+                    } else {
+                        LaunchInstallation::Native
+                    },
                     profile,
                 }),
                 Err(blocker) if blocker.kind == XemuLaunchBlockerKind::AmbiguousExecutable => {
@@ -833,9 +842,10 @@ pub(crate) fn vice_play_copy(
     saved: &SavedChoice,
 ) -> PlayCopy<archivefs_core::patch_manager::ViceProfile> {
     use archivefs_core::patch_manager::{
-        discover_vice_profiles, resolve_vice_native_launch_binding,
+        discover_vice_profiles, one_vice_per_install, other_machine_of_same_vice,
+        resolve_vice_native_launch_binding,
     };
-    let answers = discover_vice_profiles(roots)
+    let answers: Vec<Bound<_>> = one_vice_per_install(discover_vice_profiles(roots))
         .profiles
         .into_iter()
         .map(
@@ -854,7 +864,20 @@ pub(crate) fn vice_play_copy(
             },
         )
         .collect();
-    decide_bound(answers, saved)
+    // Another machine's program of this VICE is the saved choice (x128): the
+    // choice is this VICE, started with its C64 program.
+    let mut saved = saved.clone();
+    if let Some(Choice::Path { path }) = &saved.chosen
+        && let Some(program) = answers.iter().find_map(|answer| match answer {
+            Bound::One(copy) if other_machine_of_same_vice(path, &copy.program) => {
+                Some(copy.program.clone())
+            }
+            _ => None,
+        })
+    {
+        saved.chosen = Some(Choice::Path { path: program });
+    }
+    decide_bound(answers, &saved)
 }
 
 /// DuckStation, from the one resolver Play and every page share

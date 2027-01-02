@@ -14,6 +14,143 @@ use std::path::{Path, PathBuf};
 pub const VICE_MAX_EXPLICIT_EXECUTABLES: usize = 16;
 const NATIVE_EXECUTABLES: &[&str] = &["x64sc", "x64"];
 
+/// VICE's programs for other Commodore machines. They are installed together
+/// with the C64 ones; none of them plays a C64 game.
+const OTHER_MACHINES: &[&str] = &[
+    "x128", "xvic", "xpet", "xplus4", "xcbm2", "xcbm5x0", "xscpu64", "x64dtv",
+];
+
+/// The options a start script may add: where the computer's own ROMs are.
+const ROM_OPTIONS: &[&str] = &["-kernal", "-basic", "-chargen"];
+
+/// Whether the shell would run `script` as it is written: no second command,
+/// no redirection and nothing worked out, `$@` apart.
+fn is_one_plain_command(script: &str) -> bool {
+    let mut quote = None;
+    let mut between_words = true;
+    let mut chars = script.chars().peekable();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('\''), _) => {}
+            (_, '\\') => {
+                chars.next();
+            }
+            (_, '$') => {
+                if chars.next_if_eq(&'@').is_none() {
+                    return false;
+                }
+            }
+            (_, '`') | (None, ';' | '&' | '|' | '<' | '>' | '(' | ')') => return false,
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '#') if between_words => while chars.next_if(|c| *c != '\n').is_some() {},
+            _ => {}
+        }
+        between_words = quote.is_none() && c.is_whitespace();
+    }
+    quote.is_none()
+}
+
+/// The x64sc a person's own start script runs, when the script does nothing
+/// else than name the computer's ROMs: `exec /usr/bin/x64sc -kernal FILE
+/// -basic FILE -chargen FILE "$@"`. Distribution packages of VICE come without
+/// those ROMs, so such a script can be the only way this VICE starts. Any
+/// other script gives `None`. The script is read, never run.
+#[must_use]
+pub fn start_script_target(path: &Path) -> Option<PathBuf> {
+    use crate::launch::vice_drive_rom::{read_text, words};
+    let script = read_text(path, 64 * 1024)?;
+    let first = script.lines().next()?;
+    if ![
+        "#!/bin/sh",
+        "#!/bin/bash",
+        "#!/usr/bin/bash",
+        "#!/usr/bin/env bash",
+    ]
+    .contains(&first.trim_end())
+    {
+        return None;
+    }
+    if !is_one_plain_command(&script) {
+        return None;
+    }
+    let words = words(&script);
+    let [exec, program, options @ .., rest] = words.as_slice() else {
+        return None;
+    };
+    let only_roms = options.len() % 2 == 0
+        && options
+            .chunks(2)
+            .all(|pair| ROM_OPTIONS.contains(&pair[0].as_str()) && pair[1].starts_with('/'));
+    let program = PathBuf::from(program);
+    (exec == "exec"
+        && rest == "$@"
+        && only_roms
+        && program.is_absolute()
+        && program.file_name().is_some_and(|name| name == "x64sc")
+        && executable(&program))
+    .then_some(program)
+}
+
+/// The folder of the VICE `path` belongs to: a link and a start script both
+/// belong to the VICE they start.
+fn install_folder(path: &Path) -> Option<PathBuf> {
+    let real = crate::path_alias::launcher_target(path).ok()?;
+    let program = start_script_target(&real).unwrap_or(real);
+    fs::canonicalize(program)
+        .ok()?
+        .parent()
+        .map(Path::to_path_buf)
+}
+
+/// Whether `chosen` is another machine's program (such as x128) of the same
+/// VICE as `program`.
+#[must_use]
+pub fn other_machine_of_same_vice(chosen: &Path, program: &Path) -> bool {
+    chosen
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| OTHER_MACHINES.contains(&name))
+        && install_folder(chosen).is_some_and(|folder| Some(folder) == install_folder(program))
+}
+
+/// One profile per VICE: x64sc, x64 and the person's start script of one VICE
+/// are one installation, not a choice to be asked about. The start script is
+/// kept first (it supplies the ROMs), then x64sc, then x64.
+#[must_use]
+pub fn one_per_install(discovery: ViceProfileDiscovery) -> ViceProfileDiscovery {
+    let rank = |profile: &ViceProfile| {
+        profile.executable.as_ref().map_or(3, |program| {
+            if start_script_target(&program.path).is_some() {
+                0
+            } else if program.kind == ViceC64ExecutableKind::X64sc {
+                1
+            } else {
+                2
+            }
+        })
+    };
+    let mut kept: Vec<(Option<PathBuf>, ViceProfile)> = Vec::new();
+    for profile in discovery.profiles {
+        let folder = profile
+            .executable
+            .as_ref()
+            .and_then(|program| install_folder(&program.path));
+        match kept
+            .iter_mut()
+            .find(|(known, _)| folder.is_some() && *known == folder)
+        {
+            Some((_, best)) if rank(&profile) < rank(best) => *best = profile,
+            Some(_) => {}
+            None => kept.push((folder, profile)),
+        }
+    }
+    ViceProfileDiscovery {
+        profiles: kept.into_iter().map(|(_, profile)| profile).collect(),
+        complete: discovery.complete,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ViceInstallationType {
     Native,
@@ -82,7 +219,11 @@ pub struct ViceProfileDiscoveryRoots {
 impl ViceProfileDiscoveryRoots {
     pub fn from_environment() -> Self {
         Self {
-            explicit_executables: crate::emulator_install_choice::chosen_programs("VICE"),
+            // The link itself: VICE's programs are told apart by name, and its
+            // finder follows links.
+            explicit_executables: crate::emulator_install_choice::chosen_program("VICE")
+                .into_iter()
+                .collect(),
             path_env: env::var_os("PATH"),
             ..Self::default()
         }
@@ -178,16 +319,36 @@ pub fn discover_vice_profiles(roots: &ViceProfileDiscoveryRoots) -> ViceProfileD
     // keeps its Native profile (sorted first): two eligible profiles for one
     // program made Play refuse to pick one.
     paths.dedup_by(|later, kept| later.0 == kept.0);
-    let paths =
-        crate::emulator_install_choice::prefer_chosen("VICE", paths, |entry| entry.0.as_path());
-    ViceProfileDiscovery {
+    let chosen = crate::emulator_install_choice::get_in_force("VICE")
+        .and_then(|choice| choice.path().map(Path::to_path_buf));
+    let found = |paths: Vec<(PathBuf, ViceInstallationType)>| ViceProfileDiscovery {
         profiles: paths
             .into_iter()
             .filter(|(p, _)| p.exists())
             .map(|(p, kind)| profile(p, kind, &roots.known_version_outputs))
             .collect(),
         complete: true,
+    };
+    // Another machine's program of a VICE was chosen (x128): the choice is
+    // that VICE, and a C64 game is started with its own C64 program.
+    if let Some(chosen) = chosen {
+        let same: Vec<_> = paths
+            .iter()
+            .filter(|(path, _)| {
+                ViceC64ExecutableKind::from_path(path).is_some()
+                    && other_machine_of_same_vice(&chosen, path)
+            })
+            .cloned()
+            .collect();
+        if !same.is_empty() {
+            return one_per_install(found(same));
+        }
     }
+    found(crate::emulator_install_choice::prefer_chosen(
+        "VICE",
+        paths,
+        |entry| entry.0.as_path(),
+    ))
 }
 
 pub fn assess_vice_readiness(profile: &ViceProfile) -> ViceReadinessEvidence {
@@ -282,6 +443,118 @@ mod tests {
         assert_eq!(found.profiles.iter().filter(|p| p.eligible).count(), 2);
         assert_ne!(found.profiles[0].profile_id, found.profiles[1].profile_id);
     }
+    /// The owner's machine: a packaged VICE without C64 ROMs, a start script
+    /// of their own (a link) that names them, and x128 as the saved choice.
+    #[cfg(unix)]
+    #[test]
+    fn a_chosen_x128_means_that_vice_and_its_own_start_script_is_used() {
+        use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+        let _guard = test_guard();
+        let d = tempdir().unwrap();
+        let (system, own) = (d.path().join("usr-bin"), d.path().join("own-bin"));
+        fs::create_dir_all(&system).unwrap();
+        fs::create_dir_all(&own).unwrap();
+        for name in ["x64sc", "x64", "x128"] {
+            fs::write(system.join(name), b"x").unwrap();
+            mark_exec(&system.join(name));
+        }
+        let script = own.join("x64sc-own");
+        let write = |extra: &str| {
+            fs::write(
+                &script,
+                format!(
+                    "#!/usr/bin/env bash\nexec {} \\\n  -kernal '/r/[BIOS]/kernal.bin' \\\n  -basic '/r/basic.bin' \\\n  -chargen '/r/chargen.bin' \\\n  {extra}\"$@\"\n",
+                    system.join("x64sc").display()
+                ),
+            )
+            .unwrap();
+            mark_exec(&script);
+        };
+        write("");
+        std::os::unix::fs::symlink(&script, own.join("x64sc")).unwrap();
+        let roots = ViceProfileDiscoveryRoots {
+            path_env: Some(env::join_paths([&own, &system]).unwrap()),
+            ..Default::default()
+        };
+        let started = || -> Vec<PathBuf> {
+            discover_vice_profiles(&roots)
+                .profiles
+                .iter()
+                .filter_map(|p| resolve_vice_native_launch_binding(p).ok())
+                .map(|binding| binding.executable)
+                .collect()
+        };
+        let script_real = fs::canonicalize(&script).unwrap();
+        assert_eq!(
+            start_script_target(&script_real),
+            Some(system.join("x64sc"))
+        );
+
+        set_in_memory_for_test(
+            "VICE",
+            Some(Choice::Path {
+                path: system.join("x128"),
+            }),
+        );
+        assert_eq!(started(), vec![script_real.clone()]);
+        // A script that does more than name ROMs is not that VICE's own start:
+        // the VICE that was chosen starts directly.
+        write("-config /r/other ");
+        assert_eq!(start_script_target(&script_real), None);
+        assert_eq!(started(), vec![system.join("x64sc")]);
+        write("");
+        // A C64 program that was chosen is exactly what is used.
+        set_in_memory_for_test(
+            "VICE",
+            Some(Choice::Path {
+                path: system.join("x64"),
+            }),
+        );
+        assert_eq!(started(), vec![system.join("x64")]);
+        // x128 of a VICE with no C64 program here means no other VICE.
+        let lone = d.path().join("lone");
+        fs::create_dir(&lone).unwrap();
+        fs::write(lone.join("x128"), b"x").unwrap();
+        mark_exec(&lone.join("x128"));
+        set_in_memory_for_test(
+            "VICE",
+            Some(Choice::Path {
+                path: lone.join("x128"),
+            }),
+        );
+        assert!(started().is_empty());
+        // Nothing chosen: one VICE, its start script first.
+        set_in_memory_for_test("VICE", None);
+        let one = one_per_install(discover_vice_profiles(&roots)).profiles;
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].executable.as_ref().unwrap().path, script_real);
+    }
+
+    #[test]
+    fn a_start_script_that_does_anything_else_is_not_one_plain_command() {
+        for plain in [
+            "#!/bin/sh\n# the C64's ROMs; kept in /r & used here\nexec /usr/bin/x64sc \\\n  -kernal /r/k \"$@\"\n",
+            "#!/bin/sh\nexec /usr/bin/x64sc -kernal '/my roms; & (old)/k' \"$@\"\n",
+            "#!/bin/sh\nexec /usr/bin/x64sc -kernal \"/my roms & more/k\" \"$@\"\n",
+        ] {
+            assert!(is_one_plain_command(plain), "{plain}");
+        }
+        for other in [
+            "-kernal /x & other",
+            "-kernal /x; other",
+            "-kernal /x | other",
+            "-kernal /x > /y",
+            "-kernal /x < /y",
+            "-kernal /x$(other)",
+            "-kernal \"/x$(other)\"",
+            "-kernal /x`other`",
+            "-kernal /$HOME/k",
+        ] {
+            let script = format!("#!/bin/sh\nexec /usr/bin/x64sc {other} \"$@\"\n");
+            assert!(!is_one_plain_command(&script), "{script}");
+        }
+    }
+
     #[test]
     fn explicit_safe_binary_is_accepted_and_non_executable_is_refused() {
         let d = tempdir().unwrap();

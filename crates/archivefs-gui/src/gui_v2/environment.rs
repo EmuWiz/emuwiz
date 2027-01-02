@@ -210,7 +210,61 @@ fn play_states() -> BTreeMap<String, PlayState> {
         "VICE",
         PlayState::from_play_copy("VICE", &pc::vice_play_copy_now()),
     );
+    // Only what stops every game: without its keys Ryujinx starts none.
+    if let Some(state) = archivefs_core::launch::ryujinx::Roots::from_environment()
+        .and_then(|roots| ryujinx_without_keys(&roots))
+    {
+        put("ryujinx", "Ryujinx", state);
+    }
     states
+}
+
+/// Ryujinx is there and its keys file is not. Looks whether the file exists,
+/// never into it.
+fn ryujinx_without_keys(roots: &archivefs_core::launch::ryujinx::Roots) -> Option<PlayState> {
+    let found = archivefs_core::launch::ryujinx::discover(roots).ok()?;
+    (!found.keys_present()).then(|| PlayState {
+        kind: PlayStateKind::NeedsAttention,
+        sentence: found.keys_missing_words(),
+        starts: None,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn ryujinx_needs_attention_only_while_its_keys_file_is_missing() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let roots = archivefs_core::launch::ryujinx::Roots {
+        known: archivefs_core::launch::installation_known::KnownInstallRoots {
+            home: dir.path().join("home"),
+            user_data: dir.path().join("data"),
+            system_data: dir.path().join("system"),
+            path_dirs: vec![dir.path().join("bin")],
+        },
+        config_home: dir.path().join("config"),
+    };
+    assert_eq!(ryujinx_without_keys(&roots), None, "not installed");
+    let program = dir.path().join("bin/ryujinx");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    std::fs::write(&program, b"x").unwrap();
+    std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let said = ryujinx_without_keys(&roots).unwrap();
+    assert_eq!(said.kind, PlayStateKind::NeedsAttention);
+    assert!(
+        said.sentence.contains("has no keys yet"),
+        "{}",
+        said.sentence
+    );
+    assert!(
+        said.sentence.contains("system/prod.keys"),
+        "{}",
+        said.sentence
+    );
+    let keys = dir.path().join("config/Ryujinx/system/prod.keys");
+    std::fs::create_dir_all(keys.parent().unwrap()).unwrap();
+    std::fs::write(&keys, b"made-up").unwrap();
+    assert_eq!(ryujinx_without_keys(&roots), None);
 }
 
 impl EnvironmentSnapshot {
@@ -471,7 +525,8 @@ pub(super) fn gather() -> EnvironmentSnapshot {
 
 /// Core names (`puae` for `puae_libretro.so`) in the folders each RetroArch
 /// reads: the system or user RetroArch, and the Flatpak in its own sandbox.
-/// Names only; nothing is opened or run.
+/// Names only; nothing is run, and only blueMSX is opened, since some packages
+/// ship another emulator under its name.
 fn installed_retroarch_cores() -> archivefs_core::emulator_candidates::RetroArchCores {
     let mut native = vec![
         PathBuf::from("/usr/lib/x86_64-linux-gnu/libretro"),
@@ -482,10 +537,11 @@ fn installed_retroarch_cores() -> archivefs_core::emulator_candidates::RetroArch
         native.push(home.join(".config/retroarch/cores"));
         flatpak.push(home.join(".var/app/org.libretro.RetroArch/config/retroarch/cores"));
     }
-    archivefs_core::emulator_candidates::RetroArchCores {
-        native: core_names(native),
-        flatpak: core_names(flatpak),
-    }
+    let (mut native, flatpak) = (core_names(native), core_names(flatpak));
+    // The system RetroArch plays the turbo R with the Flatpak's core too.
+    let shown = archivefs_core::launch::msx_turbo_r::CORE_SHOWN;
+    native.extend(flatpak.get(shown).cloned());
+    archivefs_core::emulator_candidates::RetroArchCores { native, flatpak }
 }
 
 fn core_names(folders: Vec<PathBuf>) -> std::collections::BTreeSet<String> {
@@ -497,6 +553,10 @@ fn core_names(folders: Vec<PathBuf>) -> std::collections::BTreeSet<String> {
         for entry in entries.flatten().take(2048) {
             let name = entry.file_name().to_string_lossy().into_owned();
             if let Some(core) = name.strip_suffix("_libretro.so") {
+                use archivefs_core::launch::msx_turbo_r;
+                if core == msx_turbo_r::CORE_STEM && msx_turbo_r::core_has_turbo_r(&entry.path()) {
+                    cores.insert(msx_turbo_r::CORE_SHOWN.to_string());
+                }
                 cores.insert(core.to_string());
             }
         }

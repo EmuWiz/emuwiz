@@ -92,6 +92,13 @@ pub const LAUNCH_COMPATIBILITY: &[LaunchCompatibility] = &[
         retroarch_core_hints: &[],
         confidence: MappingConfidence::Exact,
     },
+    // Only the real blueMSX core has this computer (`launch::msx_turbo_r`).
+    LaunchCompatibility {
+        platform_id: "MSX turboR",
+        standalone_adapters: &[],
+        retroarch_core_hints: &["bluemsx", "blueMSX"],
+        confidence: MappingConfidence::Exact,
+    },
     LaunchCompatibility {
         platform_id: "Commodore 64",
         standalone_adapters: &["vice"],
@@ -433,6 +440,24 @@ pub const LAUNCH_COMPATIBILITY: &[LaunchCompatibility] = &[
         confidence: MappingConfidence::Exact,
     },
     LaunchCompatibility {
+        platform_id: "VC 4000",
+        standalone_adapters: &["mame_software"],
+        retroarch_core_hints: &[],
+        confidence: MappingConfidence::Exact,
+    },
+    LaunchCompatibility {
+        platform_id: "Apple IIGS",
+        standalone_adapters: &["mame_software"],
+        retroarch_core_hints: &[],
+        confidence: MappingConfidence::Exact,
+    },
+    LaunchCompatibility {
+        platform_id: "Sega Beena",
+        standalone_adapters: &["mame_software"],
+        retroarch_core_hints: &[],
+        confidence: MappingConfidence::Exact,
+    },
+    LaunchCompatibility {
         platform_id: "WiiU",
         standalone_adapters: &["cemu"],
         retroarch_core_hints: &[],
@@ -614,6 +639,10 @@ pub fn retroarch_platform_candidate(info: &CoreInfoFinding) -> Option<&'static s
 /// previous Sega CD-only form of this check is now just one case of the
 /// general rule.)
 pub fn retroarch_platform_matches(info: &CoreInfoFinding, platform_id: &str) -> bool {
+    // No `.info` names this computer: discovery looks into the core itself.
+    if platform_id == super::msx_turbo_r::PLATFORM {
+        return super::msx_turbo_r::listed_in(info);
+    }
     // `PC Engine` and `TurboGrafx-16` are the same hardware (registry
     // equivalence); a core's `NEC - PC Engine - TurboGrafx 16` text resolves
     // to the former. `PC Engine CD` is a distinct id and is not equivalent.

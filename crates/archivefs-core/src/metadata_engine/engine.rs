@@ -31,9 +31,13 @@ use super::evidence::{
     HELD_TITLE_ONLY, MatchBasis, MatchDecision, decide, same_title, title_key,
 };
 use super::policy::{ProviderPolicy, ScrapeMode};
-use super::provider::{ProviderCandidate, ScrapeOutcome, ScrapeProvider, ScrapeQuery};
+use super::provider::{
+    Capabilities, ProviderCandidate, ScrapeOutcome, ScrapeProvider, ScrapeQuery,
+};
 use super::providers::libretro_thumbnails::thumbnail_name;
-use super::store::{GameRecord, IDENTITY_FIELDS, MetadataStore, ProviderRecord, RecordState};
+use super::store::{
+    AskedFor, GameRecord, IDENTITY_FIELDS, MetadataStore, ProviderRecord, RecordState,
+};
 use crate::metadata_aggregation::{AssetKind, MetadataField, Provider};
 
 pub const BULK_JOB_FILE_NAME: &str = "bulk-job.json";
@@ -136,6 +140,16 @@ pub struct ScrapeReport {
     pub cancelled: bool,
 }
 
+/// What a picture waiting to be downloaded counts as.
+#[derive(Clone, Copy)]
+enum Waiting<'q> {
+    /// On its way: not missing.
+    Counts(&'q DownloadQueueState),
+    /// Missing once its time has come.
+    UntilDue(&'q DownloadQueueState, u64),
+    IsMissing,
+}
+
 pub struct Scraper<'a> {
     pub store: &'a MetadataStore,
     pub assets: &'a AssetCache,
@@ -148,6 +162,8 @@ pub struct Scraper<'a> {
     paused_until: RefCell<BTreeMap<Provider, u64>>,
     /// Where pauses are saved, so the next batch or run keeps them.
     pauses_file: Option<PathBuf>,
+    /// Nobody else is asked, whatever the policy allows.
+    only: RefCell<Option<Vec<Provider>>>,
 }
 
 impl<'a> Scraper<'a> {
@@ -166,7 +182,17 @@ impl<'a> Scraper<'a> {
             queue: None,
             paused_until: RefCell::new(BTreeMap::new()),
             pauses_file: None,
+            only: RefCell::new(None),
         }
+    }
+
+    /// Asks only these providers, of those the policy allows.
+    pub fn ask_only(&self, providers: Vec<Provider>) {
+        *self.only.borrow_mut() = Some(providers);
+    }
+
+    pub fn asks_only(&self) -> Option<Vec<Provider>> {
+        self.only.borrow().clone()
     }
 
     /// Keeps rate-limit pauses in the engine folder: pauses saved by an
@@ -235,8 +261,8 @@ impl<'a> Scraper<'a> {
         evidence: &GameEvidence,
         known: &KnownFacts,
         request: &ScrapeRequest,
-        queue_state: &DownloadQueueState,
         ask_again: bool,
+        waiting: Waiting<'_>,
     ) -> (Vec<MetadataField>, Vec<AssetKind>) {
         // A disabled provider's stored record is not shown, so what it
         // supplied still counts as missing and the next provider is asked.
@@ -288,7 +314,20 @@ impl<'a> Scraper<'a> {
                             .iter()
                             .filter(|reference| reference.kind == *kind)
                             .any(|reference| {
-                                queue_state.is_pending(&record.key, *provider, reference)
+                                (match waiting {
+                                    Waiting::Counts(queue) => queue.is_pending(
+                                        &record.key,
+                                        *provider,
+                                        reference,
+                                    ),
+                                    Waiting::UntilDue(queue, now) => queue.is_held_back(
+                                        &record.key,
+                                        *provider,
+                                        reference,
+                                        now,
+                                    ),
+                                    Waiting::IsMissing => false,
+                                })
                                     || self
                                         .assets
                                         .cached(&record.key, *provider, reference)
@@ -325,6 +364,12 @@ impl<'a> Scraper<'a> {
             None => DownloadQueueState::default(),
         };
         let queue_before = queue_state.clone();
+        // What was not there is looked for again after the same time as a
+        // "not found".
+        let long_ago = now_unix_seconds.saturating_sub(self.policy.not_found_seconds());
+        if long_ago > 0 {
+            queue_state.forget_failures_before(&evidence.key, long_ago);
+        }
         let mut report = ScrapeReport {
             key: evidence.key.clone(),
             steps: Vec::new(),
@@ -346,10 +391,21 @@ impl<'a> Scraper<'a> {
             .local_path
             .as_deref()
             .and_then(|path| crate::scan_links::online_lookup_allowed(path).err());
+        // Kinds a provider has but could not deliver just now: another
+        // provider is not asked for the same picture meanwhile.
+        let mut put_off = BTreeSet::new();
         for provider in self.policy.askable_order() {
             if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                 report.cancelled = true;
                 break;
+            }
+            if self
+                .only
+                .borrow()
+                .as_ref()
+                .is_some_and(|only| !only.contains(&provider))
+            {
+                continue;
             }
             if provider != Provider::Romm
                 && let Some(reason) = &not_online
@@ -362,8 +418,16 @@ impl<'a> Scraper<'a> {
                 ));
                 continue;
             }
-            let (missing_fields, missing_assets) =
-                self.missing(&record, evidence, known, request, &queue_state, refresh);
+            // A picture that failed before for a passing reason is tried
+            // again here; without a downloader it goes on waiting.
+            let waiting = if self.downloader.is_some() {
+                Waiting::UntilDue(&queue_state, now_unix_seconds)
+            } else {
+                Waiting::Counts(&queue_state)
+            };
+            let (missing_fields, mut missing_assets) =
+                self.missing(&record, evidence, known, request, refresh, waiting);
+            missing_assets.retain(|kind| !put_off.contains(kind));
             if missing_fields.is_empty() && missing_assets.is_empty() {
                 break;
             }
@@ -382,8 +446,29 @@ impl<'a> Scraper<'a> {
                 .get(&provider)
                 .map(|stored| stored.state.clone());
             let mut new_lookup = false;
+            // The stored answer came from a search for less than is wanted
+            // now: what it has is used, and the rest is asked for.
+            let unasked = record.was_not_asked(
+                provider,
+                missing_fields
+                    .iter()
+                    .copied()
+                    .filter(|field| capabilities.fields.contains(field)),
+                missing_assets
+                    .iter()
+                    .copied()
+                    .filter(|kind| capabilities.assets.contains(kind)),
+            );
+            // It left something out long ago, and may have it now.
+            let outdated = capabilities.offers_any(&missing_fields, &missing_assets)
+                && record.providers.get(&provider).is_some_and(|stored| {
+                    long_ago > 0 && stored.fetched_at_unix_seconds <= long_ago
+                });
+            let widens = (unasked || outdated)
+                && !refresh
+                && stored_state.as_ref().is_some_and(RecordState::is_used);
             let needs_lookup = match &stored_state {
-                Some(state) if state.is_used() => refresh,
+                Some(state) if state.is_used() => refresh || unasked || outdated,
                 Some(RecordState::Suggested { reason }) if held_is_outdated(reason, evidence) => {
                     true
                 }
@@ -398,7 +483,7 @@ impl<'a> Scraper<'a> {
                     let recently_not_found = record.not_found.get(&provider).is_some_and(|at| {
                         now_unix_seconds < at.saturating_add(self.policy.not_found_seconds())
                     });
-                    if recently_not_found && !refresh {
+                    if recently_not_found && !refresh && !unasked {
                         report
                             .steps
                             .push((provider, ProviderStep::NotFoundRecently));
@@ -407,22 +492,39 @@ impl<'a> Scraper<'a> {
                     true
                 }
             };
-            if needs_lookup {
-                if self.paused_until(provider, now_unix_seconds).is_some() {
-                    report.steps.push((provider, ProviderStep::Paused));
+            let paused = needs_lookup && self.paused_until(provider, now_unix_seconds).is_some();
+            if paused {
+                report.steps.push((provider, ProviderStep::Paused));
+                if !widens {
                     continue;
                 }
+            }
+            if needs_lookup && !paused {
+                // An answer replaces the details held from this provider, so
+                // those are asked for again along with the new ones.
+                let mut want_fields = missing_fields.clone();
+                if widens && let Some(stored) = record.providers.get(&provider) {
+                    want_fields.extend(
+                        stored
+                            .fields
+                            .keys()
+                            .filter(|field| !missing_fields.contains(field)),
+                    );
+                }
+                let before = AnsweredBefore::of(&record, provider, unasked);
+                let in_use = record.providers.get(&provider).filter(|_| widens).cloned();
                 report.lookups += 1;
                 new_lookup = true;
                 let outcome = client.lookup(
                     &ScrapeQuery {
                         evidence,
                         provider_ids: &record.provider_ids,
-                        want_fields: &missing_fields,
+                        want_fields: &want_fields,
                         want_assets: &missing_assets,
                     },
                     now_unix_seconds,
                 );
+                let answered = matches!(outcome, ScrapeOutcome::Found(_) | ScrapeOutcome::NotFound);
                 let step = match outcome {
                     ScrapeOutcome::Found(candidates) => self.keep_best(
                         &mut record,
@@ -455,13 +557,42 @@ impl<'a> Scraper<'a> {
                         Some(ProviderStep::Unavailable { detail })
                     }
                 };
+                // Asked only for more: another game's answer does not push out
+                // the one in use, nor its pictures.
+                let another = in_use.filter(|in_use| {
+                    record.providers.get(&provider).is_some_and(|now| {
+                        now.provider_game_id != in_use.provider_game_id
+                            || (now.provider_game_id.is_none() && now.title != in_use.title)
+                    })
+                });
+                if let Some(in_use) = another {
+                    record.providers.insert(provider, in_use);
+                }
+                if answered {
+                    // Also when it had nothing new: the next look is due only
+                    // after the same time again.
+                    if widens && let Some(stored) = record.providers.get_mut(&provider) {
+                        stored.fetched_at_unix_seconds = now_unix_seconds;
+                    }
+                    before.note(
+                        &mut record,
+                        provider,
+                        &capabilities,
+                        &want_fields,
+                        &missing_assets,
+                    );
+                }
                 self.store.save_merged(&mut record)?;
+                // Nothing more was found: what was held is still used.
+                let step = step.filter(|step| !(widens && *step == ProviderStep::NotFound));
                 if let Some(step) = step {
                     if matches!(step, ProviderStep::Suggested { .. }) {
                         report.suggestions += 1;
                     }
                     report.steps.push((provider, step));
-                    continue;
+                    if !widens {
+                        continue;
+                    }
                 }
             }
             // The provider's record is used: fetch the artwork still missing.
@@ -476,6 +607,18 @@ impl<'a> Scraper<'a> {
             );
             report.downloaded += downloaded;
             report.queued += queued;
+            if let Some(stored) = record.providers.get(&provider) {
+                put_off.extend(
+                    stored
+                        .assets
+                        .iter()
+                        .filter(|reference| {
+                            missing_assets.contains(&reference.kind)
+                                && queue_state.is_pending(&record.key, provider, reference)
+                        })
+                        .map(|reference| reference.kind),
+                );
+            }
             report.steps.push((
                 provider,
                 ProviderStep::Used {
@@ -502,8 +645,21 @@ impl<'a> Scraper<'a> {
         {
             self.store.link_path(path, &evidence.key)?;
         }
-        let (missing_fields, missing_assets) =
-            self.missing(&record, evidence, known, request, &queue_state, false);
+        let (missing_fields, missing_assets) = self.missing(
+            &record,
+            evidence,
+            known,
+            request,
+            false,
+            Waiting::Counts(&queue_state),
+        );
+        // A picture still waiting from an earlier run was put off as well:
+        // without this the game would count as finished.
+        if report.deferred == 0 && self.downloader.is_some() {
+            let (_, with_waiting) =
+                self.missing(&record, evidence, known, request, false, Waiting::IsMissing);
+            report.deferred = with_waiting.len() - missing_assets.len();
+        }
         // Stopped with nothing left to do is finished, not interrupted.
         if missing_fields.is_empty() && missing_assets.is_empty() {
             report.cancelled = false;
@@ -715,7 +871,12 @@ impl<'a> Scraper<'a> {
                 if queue_state.has_failed(&record.key, provider, reference) {
                     continue;
                 }
-                if queue_state.is_pending(&record.key, provider, reference) {
+                let waits = if self.downloader.is_some() {
+                    queue_state.is_held_back(&record.key, provider, reference, now_unix_seconds)
+                } else {
+                    queue_state.is_pending(&record.key, provider, reference)
+                };
+                if waits {
                     have += 1;
                     continue;
                 }
@@ -741,11 +902,13 @@ impl<'a> Scraper<'a> {
                 };
                 match downloader.download(&record.key, provider, reference, cancel) {
                     Ok(_) => {
+                        queue_state.no_longer_pending(&record.key, provider, reference);
                         downloaded += 1;
                         have += 1;
                     }
                     Err(DownloadError::Cancelled) => return (downloaded, queued, true),
                     Err(error) if error.is_permanent() => {
+                        queue_state.no_longer_pending(&record.key, provider, reference);
                         queue_state.remember_failure(
                             &record.key,
                             provider,
@@ -790,6 +953,68 @@ impl<'a> Scraper<'a> {
             }
         }
         (downloaded, queued, false)
+    }
+}
+
+/// What was known of a provider before it was asked again.
+struct AnsweredBefore {
+    answered: bool,
+    game: Option<Option<String>>,
+}
+
+impl AnsweredBefore {
+    /// An old "not found" asked again as a whole says nothing any more.
+    fn of(record: &GameRecord, provider: Provider, unasked: bool) -> Self {
+        let stored = record.providers.get(&provider);
+        Self {
+            answered: stored.is_some() || unasked,
+            game: stored.map(|stored| stored.provider_game_id.clone()),
+        }
+    }
+
+    /// Notes what the answer now held was asked for, unless that is all the
+    /// provider offers. Whatever it gave unasked counts as asked for.
+    fn note(
+        self,
+        record: &mut GameRecord,
+        provider: Provider,
+        offers: &Capabilities,
+        fields: &[MetadataField],
+        assets: &[AssetKind],
+    ) {
+        let stored = record.providers.get(&provider);
+        let same_answer = match (&self.game, stored) {
+            (Some(before), Some(now)) => *before == now.provider_game_id,
+            _ => true,
+        };
+        let mut asked = AskedFor::default();
+        if self.answered && same_answer {
+            match record.asked_for.get(&provider) {
+                Some(note) => asked = note.clone(),
+                // Asked for everything already.
+                None => return,
+            }
+        }
+        asked.fields.extend(fields);
+        asked.assets.extend(assets);
+        if let Some(stored) = stored {
+            asked.fields.extend(stored.fields.keys());
+            asked
+                .assets
+                .extend(stored.assets.iter().map(|asset| asset.kind));
+        }
+        asked.fields.retain(|field| offers.fields.contains(field));
+        asked.assets.retain(|kind| offers.assets.contains(kind));
+        let everything = offers
+            .fields
+            .iter()
+            .all(|field| asked.fields.contains(field))
+            && offers.assets.iter().all(|kind| asked.assets.contains(kind));
+        if everything {
+            record.asked_for.remove(&provider);
+        } else {
+            record.asked_for.insert(provider, asked);
+        }
     }
 }
 

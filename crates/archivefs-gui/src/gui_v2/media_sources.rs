@@ -15,7 +15,7 @@ use archivefs_core::metadata_aggregation::{
 use sparse::{base_metadata, provider_status};
 use std::{
     collections::{HashMap, HashSet},
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
     time::Instant,
 };
@@ -202,6 +202,71 @@ pub(super) struct MediaIndex {
     /// Pictures from folders beside the games that had to be listed first:
     /// filled in once, after the index is in use, for games with none.
     pub(super) late: std::sync::OnceLock<Late>,
+    /// A picture folder on a network share or the like was left out, so that
+    /// the index did not wait for it. A build that takes everything follows.
+    pub(super) left_for_later: bool,
+    /// Every picture folder, beside the games and on slow storage too, has
+    /// been looked through: a game without a cover now has none on hand.
+    pub(super) complete: AtomicBool,
+    /// A picture folder the person set up is not there now (an unplugged
+    /// drive): what is missing may be in it.
+    pub(super) folder_away: bool,
+    pub(super) romm_list: RommList,
+    /// Games whose cover was matched by a file name or a title alone.
+    pub(super) by_name: HashSet<i64>,
+    /// Covers found since, a link for each batch.
+    pub(super) found: std::sync::OnceLock<Box<FoundCovers>>,
+}
+
+/// Whether RomM's saved list on this computer could be used.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum RommList {
+    /// There is none.
+    #[default]
+    Absent,
+    Read,
+    /// There is one, and it could not be read or checked.
+    Unreadable,
+}
+
+pub(super) struct FoundCovers {
+    covers: HashMap<i64, Source>,
+    next: std::sync::OnceLock<Box<FoundCovers>>,
+}
+
+/// Whether reading `path` means waiting for something other than this
+/// computer's own disks, by the mount table alone. What cannot be told is read
+/// as it always was. A link is followed to the folder it names.
+fn waits_on(
+    mounts: &archivefs_core::dat::archive_mounts::ArchiveMounts,
+    links: &mut archivefs_core::scan_links::LinkResolver,
+    path: &Path,
+) -> bool {
+    use archivefs_core::dat::archive_mounts::StorageKind;
+    use archivefs_core::scan_links::BrokenLinkCause;
+    let far = |path: &Path| {
+        let kind = mounts.kind(path);
+        kind != StorageKind::NotKnown && !kind.is_local()
+    };
+    // Each part is judged before it is looked at, so a link that leads to
+    // storage that stopped answering is never followed into it.
+    let mut real = PathBuf::new();
+    for part in path.components() {
+        real.push(part);
+        if far(&real) {
+            return true;
+        }
+        match std::fs::symlink_metadata(&real) {
+            Ok(found) if found.file_type().is_symlink() => match links.resolve(&real) {
+                Ok(end) => real = end.target,
+                Err(BrokenLinkCause::NotChecked { mount }) => return far(&mount),
+                Err(_) => return false,
+            },
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+    }
+    far(&real)
 }
 
 /// See [`MediaIndex::late`].
@@ -209,11 +274,64 @@ pub(super) struct MediaIndex {
 pub(super) struct Late {
     pub covers: HashMap<i64, Source>,
     pub screenshots: HashMap<i64, Vec<Source>>,
+    /// Games without a cover whose own folders could not be looked into now.
+    pub not_looked: HashSet<i64>,
 }
 
 impl Late {
     pub fn is_empty(&self) -> bool {
-        self.covers.is_empty() && self.screenshots.is_empty()
+        self.covers.is_empty() && self.screenshots.is_empty() && self.not_looked.is_empty()
+    }
+
+    /// Developer report: what the folders beside the games added to `index`.
+    pub(super) fn diagnostic_report(
+        &self,
+        index: &MediaIndex,
+        library: &Library,
+        took_ms: u128,
+    ) -> String {
+        use std::collections::BTreeMap;
+        let mounts = archivefs_core::dat::archive_mounts::ArchiveMounts::load();
+        // Per platform: games, covers in the index, covers added here, and of
+        // those in a mounted archive and of verified games.
+        let mut rows: BTreeMap<&str, [usize; 5]> = BTreeMap::new();
+        let mut examples = String::new();
+        for game in &library.games {
+            let id = game.archive.id;
+            let row = rows.entry(game.platform.as_str()).or_default();
+            row[0] += 1;
+            row[1] += usize::from(index.covers.contains_key(&id));
+            let Some(cover) = self.covers.get(&id) else {
+                continue;
+            };
+            row[2] += 1;
+            let path = &game.archive.absolute_path;
+            row[3] += usize::from(matches!(
+                mounts.kind(path),
+                archivefs_core::dat::archive_mounts::StorageKind::ArchiveCollection { .. }
+            ));
+            row[4] += usize::from(game.dat_exact.is_some());
+            if row[2] <= 3
+                && let Source::Local(picture) = cover
+            {
+                examples.push_str(&format!("{}\n  {}\n", path.display(), picture.display()));
+            }
+        }
+        let mut out = format!(
+            "folders beside the games: {} covers, {} screenshots added, {} games not looked at now, {took_ms} ms\n\
+             platform | games | covers before | covers added | in a mounted archive | of verified games\n",
+            self.covers.len(),
+            self.screenshots.len(),
+            self.not_looked.len(),
+        );
+        for (platform, [games, before, added, mounted, verified]) in &rows {
+            out.push_str(&format!(
+                "{platform} | {games} | {before} | {added} | {mounted} | {verified}\n"
+            ));
+        }
+        out.push_str("examples (game, then its picture):\n");
+        out.push_str(&examples);
+        out
     }
 }
 
@@ -228,8 +346,9 @@ pub(super) fn late_beside_games(
 ) -> Late {
     use archivefs_core::metadata_aggregation::AssetKind;
     let mut late = Late::default();
-    let mut beside =
-        archivefs_core::metadata_engine::beside_games::BesideGames::open().stopped_by(stop.clone());
+    let mut beside = archivefs_core::metadata_engine::beside_games::BesideGames::open()
+        .stopped_by(stop.clone())
+        .among((library.games.iter()).map(|game| game.archive.absolute_path.as_path()));
     let mut since = Instant::now();
     for (position, game) in library.games.iter().enumerate() {
         if position % PACE_EVERY == 0 {
@@ -255,6 +374,12 @@ pub(super) fn late_beside_games(
                 _ => {}
             }
         }
+        if !cover
+            && !late.covers.contains_key(&id)
+            && !beside.looked_beside(&game.archive.absolute_path)
+        {
+            late.not_looked.insert(id);
+        }
     }
     if stop.load(std::sync::atomic::Ordering::Relaxed) {
         return Late::default();
@@ -262,6 +387,19 @@ pub(super) fn late_beside_games(
     beside.remember_folders();
     late
 }
+
+/// Where a RomM on this computer usually keeps its pictures.
+fn romm_folders(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = ["/opt", "/srv", "/mnt/user/appdata"]
+        .iter()
+        .map(|parent| Path::new(parent).join("romm/resources"))
+        .collect();
+    folders.extend(home.map(|home| home.join("romm/resources")));
+    folders
+}
+
+/// Ends the detail of a picture that only the title speaks for.
+const BY_TITLE: &str = "; matched by title";
 
 /// Games between two looks at whether a person is waiting on the window.
 const PACE_EVERY: usize = 256;
@@ -467,6 +605,75 @@ impl MediaIndex {
         report
     }
 
+    /// Developer report: one line per game with a cover, to set two versions
+    /// side by side: id, platform, verified or not, where the picture is
+    /// ("local", "romm-folder" in RomM's own folder here, "romm-kept" for a
+    /// small copy on this computer, "romm-server"), its
+    /// path or reference, and the game.
+    pub fn cover_lines(&self, library: &Library, more: &HashMap<i64, Source>) -> String {
+        use archivefs_core::identity_source::artwork::{ArtworkCache, ArtworkRequest};
+        let kept: HashSet<String> = ArtworkCache::new(&self.identity_root, IdentityProvider::Romm)
+            .keys(&self.server)
+            .into_iter()
+            .collect();
+        let folder = self
+            .settings
+            .source
+            .media_mapping
+            .as_ref()
+            .and_then(|mapping| {
+                archivefs_core::identity_source::romm::media_mapping::validate_romm_media_mapping(
+                    mapping,
+                )
+                .ok()
+            });
+        let mut out = String::new();
+        for game in &library.games {
+            let id = game.archive.id;
+            let Some(source) = self.covers.get(&id).or_else(|| more.get(&id)) else {
+                continue;
+            };
+            let (place, what) = match source {
+                Source::Local(path) => ("local", path.display().to_string()),
+                Source::Remote { record, .. } => {
+                    let request = ArtworkRequest::from_record(record);
+                    let here = [request, request.without_large()].iter().any(|request| {
+                        kept.contains(&ArtworkCache::key_for(&self.server, request))
+                    });
+                    let reference = request
+                        .large_reference
+                        .or(request.small_reference)
+                        .or(request.public_reference)
+                        .unwrap_or_default();
+                    (
+                        if folder.as_ref().is_some_and(|folder| {
+                            let file = reference.split(['?', '#']).next().unwrap_or_default();
+                            matches!(folder.resolve(file), Ok(Some(_)))
+                        }) {
+                            "romm-folder"
+                        } else if here {
+                            "romm-kept"
+                        } else {
+                            "romm-server"
+                        },
+                        reference.to_string(),
+                    )
+                }
+            };
+            out.push_str(&format!(
+                "COVER\t{id}\t{}\t{}\t{place}\t{what}\t{}\n",
+                game.platform,
+                if game.dat_exact.is_some() {
+                    "verified"
+                } else {
+                    "-"
+                },
+                game.archive.absolute_path.display()
+            ));
+        }
+        out
+    }
+
     /// RomM covers chosen for games: (already in the local artwork cache, needing
     /// a network fetch). Reads the cache index; used by the developer report only.
     fn romm_cover_cache_split(&self) -> (usize, usize) {
@@ -477,12 +684,22 @@ impl MediaIndex {
             &self.identity_root,
             IdentityProvider::Romm,
         );
+        // The list of kept pictures is read once, not for every cover.
+        let kept: HashSet<String> = cache.keys(&self.server).into_iter().collect();
         let (mut cached, mut need_network) = (0, 0);
         for source in self.covers.values() {
             if let Source::Remote { record, .. } = source {
                 let request =
                     archivefs_core::identity_source::artwork::ArtworkRequest::from_record(record);
-                if cache.lookup(&self.server, &request).is_some() {
+                let here = [request, request.without_large()].iter().any(|request| {
+                    kept.contains(
+                        &archivefs_core::identity_source::artwork::ArtworkCache::key_for(
+                            &self.server,
+                            request,
+                        ),
+                    )
+                });
+                if here {
                     cached += 1;
                 } else {
                     need_network += 1;
@@ -550,31 +767,80 @@ impl MediaIndex {
             Kind::Cover => self
                 .covers
                 .get(&game)
-                .or_else(|| self.late.get()?.covers.get(&game)),
+                .or_else(|| self.late.get()?.covers.get(&game))
+                .or_else(|| self.found_cover(game)),
             Kind::Screenshot(index) => match self.screenshots.get(&game) {
                 Some(found) => found.get(index),
                 None => self.late.get()?.screenshots.get(&game)?.get(index),
             },
         }
     }
+    /// The game's cover was matched by a file name or a title alone: likely,
+    /// but nothing about the game itself was checked.
+    pub(super) fn cover_by_name(&self, game: i64) -> bool {
+        self.by_name.contains(&game)
+            || (!self.covers.contains_key(&game)
+                && self
+                    .late
+                    .get()
+                    .is_some_and(|late| late.covers.contains_key(&game)))
+    }
+
+    /// Adds covers to an index in use, without making it again.
+    pub(super) fn add_found_covers(&self, covers: HashMap<i64, PathBuf>) {
+        let mut end = &self.found;
+        while let Some(batch) = end.get() {
+            end = &batch.next;
+        }
+        let _ = end.set(Box::new(FoundCovers {
+            covers: covers
+                .into_iter()
+                .map(|(game, path)| (game, Source::Local(path)))
+                .collect(),
+            next: std::sync::OnceLock::new(),
+        }));
+    }
+
+    fn found_cover(&self, game: i64) -> Option<&Source> {
+        let mut batch = self.found.get();
+        while let Some(found) = batch {
+            if let Some(cover) = found.covers.get(&game) {
+                return Some(cover);
+            }
+            batch = found.next.get();
+        }
+        None
+    }
+
     pub fn discover(library: &Library) -> Self {
-        Self::discover_until(library, &AtomicBool::new(false))
+        Self::discover_everything_until(library, &AtomicBool::new(false))
     }
 
     /// [`Self::discover`] that ends early, incomplete, once `stop` is set:
     /// the library was read again and this answer is no longer wanted.
     pub(super) fn discover_until(library: &Library, stop: &AtomicBool) -> Self {
-        Self::discover_impl(library, false, stop)
+        Self::discover_impl(library, false, stop, true)
+    }
+
+    /// The build that follows when [`Self::left_for_later`] is set: every
+    /// picture folder, however long its storage takes.
+    pub(super) fn discover_everything_until(library: &Library, stop: &AtomicBool) -> Self {
+        Self::discover_impl(library, false, stop, false)
     }
 
     /// Same result as [`Self::discover`], plus the provider-side near-miss
     /// statistics used by the developer report (extra work, never on the GUI's
     /// normal indexing path).
     pub fn discover_with_stats(library: &Library) -> Self {
-        Self::discover_impl(library, true, &AtomicBool::new(false))
+        Self::discover_impl(library, true, &AtomicBool::new(false), false)
     }
 
-    fn discover_impl(library: &Library, collect_stats: bool, stop: &AtomicBool) -> Self {
+    fn discover_impl(
+        library: &Library,
+        collect_stats: bool,
+        stop: &AtomicBool,
+        only_near: bool,
+    ) -> Self {
         let start = Instant::now();
         let mut index = Self::default();
         log::debug!(
@@ -592,16 +858,38 @@ impl MediaIndex {
         // EmuWiz `master_rom_root` stays as a second candidate (it is what
         // EmuWiz's own ES-DE export is relative to). A gamelist entry is only
         // ever matched by an exact platform + full-path key under one of them.
+        let mounts = archivefs_core::dat::archive_mounts::ArchiveMounts::load();
+        let links = std::cell::RefCell::new(archivefs_core::scan_links::LinkResolver::live(None));
+        let waits = |path: &Path| waits_on(&mounts, &mut links.borrow_mut(), path);
+        let left_for_later = std::cell::Cell::new(false);
+        let take = |root: &Path| {
+            let now = !(only_near
+                && (waits(root)
+                    || ["downloaded_media", "gamelists", "Images"]
+                        .iter()
+                        .any(|inside| waits(&root.join(inside)))));
+            if !now {
+                left_for_later.set(true);
+            }
+            now
+        };
         let es_de_root = home
             .as_ref()
             .map(|home| home.join("ES-DE"))
+            .filter(|root| take(root))
             .filter(|root| root.is_dir());
         let local_folders = super::local_artwork_folders::configured();
+        index.folder_away = local_folders.iter().any(|folder| {
+            folder.enabled
+                && !(only_near && waits(&folder.path))
+                && !super::local_artwork_folders::safe_existing(folder)
+        });
         let custom_esde: Vec<_> = local_folders
             .iter()
             .filter(|folder| {
                 folder.enabled
                     && folder.layout == super::local_artwork_folders::Layout::EsDe
+                    && take(&folder.path)
                     && super::local_artwork_folders::safe_existing(folder)
             })
             .map(|folder| (folder.path.clone(), folder.rom_root.clone()))
@@ -694,6 +982,7 @@ impl MediaIndex {
                 .filter(|folder| {
                     folder.enabled
                         && folder.layout == super::local_artwork_folders::Layout::LaunchBox
+                        && take(&folder.path)
                         && super::local_artwork_folders::safe_existing(folder)
                 })
                 .map(|folder| folder.path.clone()),
@@ -702,7 +991,7 @@ impl MediaIndex {
         launchbox_roots.retain(|root| seen_launchbox_roots.insert(root.clone()));
         let launchbox: Vec<_> = launchbox_roots
             .into_iter()
-            .filter(|root| root.is_dir())
+            .filter(|root| take(root) && root.is_dir())
             .filter_map(|root| {
                 match archivefs_core::identity_source::launchbox_local::discover_launchbox_local(
                     &root, 1,
@@ -717,7 +1006,11 @@ impl MediaIndex {
             .collect();
         // Thumbnails the libretro front end already keeps, used in place by
         // the verified catalogue name only.
-        let local_thumbnails = local_thumbnail_index();
+        let (local_thumbnails, thumbnails_left) =
+            archivefs_core::metadata_engine::local_thumbnails::LocalThumbnails::discover_where(
+                |root| !(only_near && waits(root)),
+            );
+        index.left_for_later = left_for_later.get() || thumbnails_left;
         if local_thumbnails.truncated {
             index.warnings.push(
                 "RetroArch's thumbnail folder holds more pictures than were read; some may not be shown."
@@ -751,6 +1044,7 @@ impl MediaIndex {
                 .unwrap_or_default();
             match IdentitySourceApi::new(&root, IdentityProvider::Romm).open_cache(None) {
                 Ok(cache) => {
+                    index.romm_list = RommList::Read;
                     index.server = cache.server_id.clone();
                     for record in cache.records {
                         if let Some(path) = record.archivefs_path.clone()
@@ -762,11 +1056,41 @@ impl MediaIndex {
                     for path in &ambiguous {
                         records.remove(path);
                     }
+                    if index.settings.source.media_mapping.is_none() {
+                        let folders: Vec<PathBuf> = romm_folders(home.as_deref())
+                            .into_iter()
+                            .filter(|folder| take(folder))
+                            .collect();
+                        let some: Vec<&ExternalIdentityRecord> =
+                            records.values().map(Arc::as_ref).collect();
+                        // For this index only; the settings file stays as it is.
+                        index.settings.source.media_mapping =
+                            archivefs_core::identity_source::artwork::ArtworkCache::new(
+                                &root,
+                                IdentityProvider::Romm,
+                            )
+                            .find_media_folder(
+                                &index.server,
+                                &some,
+                                &folders,
+                            );
+                        if let Some(found) = &index.settings.source.media_mapping {
+                            index.fallback_sources.push_str(&format!(
+                                " RomM: its pictures are read from {}.",
+                                found.local_root.display()
+                            ));
+                        }
+                    }
                 }
-                Err(error) => index.warnings.push(super::plain_words::with_technical(
-                    "RomM's saved list could not be checked, so its pictures are not used for now.",
-                    &format!("{error:?}"),
-                )),
+                Err(error) => {
+                    if error != archivefs_core::identity_source::cache::CacheRefusal::Missing {
+                        index.romm_list = RommList::Unreadable;
+                    }
+                    index.warnings.push(super::plain_words::with_technical(
+                        "RomM's saved list could not be checked, so its pictures are not used for now.",
+                        &format!("{error:?}"),
+                    ));
+                }
             }
         } else {
             index
@@ -814,7 +1138,10 @@ impl MediaIndex {
         // Only listings kept from before are used here: a folder that has to
         // be listed is left to [`late_beside_games`], after the index is shown.
         let mut beside_games =
-            archivefs_core::metadata_engine::beside_games::BesideGames::open_kept_only();
+            archivefs_core::metadata_engine::beside_games::BesideGames::open_kept_only()
+                .among((library.games.iter()).map(|game| game.archive.absolute_path.as_path()));
+        let mut beside_covers: HashMap<i64, Source> = HashMap::new();
+        let mut beside_screenshots: HashMap<i64, Vec<Source>> = HashMap::new();
         for (position, game) in library.games.iter().enumerate() {
             if position % PACE_EVERY == 0 {
                 archivefs_core::dat::auto_identify::pace_for_a_person(&mut since, stop);
@@ -986,7 +1313,7 @@ impl MediaIndex {
                             .esde_title_notes
                             .insert(id, "ES-DE: artwork matched by title on the same system");
                         for (mut candidate, source) in esde_artwork_candidates(&entry) {
-                            candidate.provenance.detail.push_str("; matched by title");
+                            candidate.provenance.detail.push_str(BY_TITLE);
                             artwork_candidates.push((candidate, source));
                         }
                     }
@@ -1061,26 +1388,10 @@ impl MediaIndex {
                 artwork_candidates.extend(local_thumbnail_candidates(thumbnails_found));
             }
             if !beside_found.is_empty() {
+                // Added after every other source, see below.
                 external_match = true;
                 sources.push_str(" A folder beside the game has pictures named after it.");
                 index.stats.beside_games += 1;
-                artwork_candidates.extend(beside_found.into_iter().map(|picture| {
-                    (
-                        ArtworkCandidate {
-                            kind: picture.kind,
-                            path: picture.path.clone(),
-                            cached: true,
-                            provenance: Provenance {
-                                provider: Provider::Local,
-                                source_class: SourceClass::LocalEvidence,
-                                retrieved_at_unix_seconds: 0,
-                                detail: picture.detail,
-                                cache_path: Some(picture.path.clone()),
-                            },
-                        },
-                        Source::Local(picture.path),
-                    )
-                }));
             }
             if let Some(record) = matched_record {
                 index.stats.romm_matched_games += 1;
@@ -1123,12 +1434,6 @@ impl MediaIndex {
                     "RomM identity cache",
                 );
             }
-            let local_count = artwork_candidates
-                .iter()
-                .filter(|(candidate, source)| {
-                    candidate.kind == AssetKind::Screenshot && matches!(source, Source::Local(_))
-                })
-                .count();
             if let Some(record) = matched_record
                 && record.artwork.is_some()
             {
@@ -1254,6 +1559,13 @@ impl MediaIndex {
                 &mut artwork_candidates,
                 &mut status,
             );
+            add_beside(beside_found, &mut artwork_candidates);
+            let local_count = artwork_candidates
+                .iter()
+                .filter(|(candidate, source)| {
+                    candidate.kind == AssetKind::Screenshot && matches!(source, Source::Local(_))
+                })
+                .count();
             let input = AggregationInput {
                 metadata,
                 artwork: artwork_candidates
@@ -1264,11 +1576,22 @@ impl MediaIndex {
             };
             let resolved = engine::resolve(input, engine_priority);
             if let Some(candidate) = resolved.artwork.get(&AssetKind::CoverFront) {
+                let detail = &candidate.provenance.detail;
+                let beside =
+                    detail.contains(archivefs_core::metadata_engine::beside_games::BY_NAME);
+                if beside || detail.ends_with(BY_TITLE) {
+                    index.by_name.insert(id);
+                }
                 if let Some((_, source)) = artwork_candidates
                     .iter()
                     .find(|(item, _)| item.kind == candidate.kind && item.path == candidate.path)
                 {
-                    index.covers.insert(id, source.clone());
+                    let covers = if beside {
+                        &mut beside_covers
+                    } else {
+                        &mut index.covers
+                    };
+                    covers.insert(id, source.clone());
                 }
             }
             // The neutral resolver chooses a representative per artwork kind.
@@ -1290,7 +1613,14 @@ impl MediaIndex {
                     .map(|(_, source)| source.clone())
                     .collect();
                 if !gallery.is_empty() {
-                    index.screenshots.insert(id, gallery);
+                    let beside = (winner.provenance.detail)
+                        .contains(archivefs_core::metadata_engine::beside_games::BY_NAME);
+                    let screenshots = if beside {
+                        &mut beside_screenshots
+                    } else {
+                        &mut index.screenshots
+                    };
+                    screenshots.insert(id, gallery);
                 }
             }
             if let Some(description) = resolved.fields.get(&MetadataField::Description) {
@@ -1329,6 +1659,18 @@ impl MediaIndex {
                 .map(|game| (game.archive.id, super::library::copy_key(game))),
             &mut index.covers,
         );
+        // A copy in quarantine may have no current match left to go by: what
+        // is known of it is shown with the copy that stayed.
+        let stands_for = super::duplicate_undo::shown_with_the_copy_that_stayed(
+            archivefs_core::default_database_path().ok().as_deref(),
+        );
+        // Pictures found by name in a folder beside the game come last, so what
+        // was shown until then stays, and is the same at every start.
+        for id in lend_then_fill(&stands_for, &mut index.covers, beside_covers) {
+            index.by_name.remove(&id);
+        }
+        lend_then_fill(&stands_for, &mut index.screenshots, beside_screenshots);
+        lend_to_the_copy_that_stayed(&stands_for, &mut index.descriptions);
         let mut counted_entries = HashSet::<String>::new();
         for provider in esde_collections.iter().filter(|_| collect_stats) {
             for provider_index in &provider.indexes {
@@ -1561,11 +1903,37 @@ pub(super) fn wrapper_record_matches(
 /// The thumbnail folders of every RetroArch installation the existing
 /// environment discovery finds, indexed by file name. Read-only; a failed
 /// discovery simply means no such pictures.
-fn local_thumbnail_index() -> archivefs_core::metadata_engine::local_thumbnails::LocalThumbnails {
-    archivefs_core::metadata_engine::local_thumbnails::LocalThumbnails::discover()
+/// Pictures from RetroArch's thumbnail folders, shown where they are.
+/// A folder beside the game only fills what nothing else has, as
+/// [`late_beside_games`] does: a picture shown so far stays, and it is the
+/// same one at every start.
+fn add_beside(
+    found: Vec<archivefs_core::metadata_engine::beside_games::BesidePicture>,
+    candidates: &mut Vec<(ArtworkCandidate, Source)>,
+) {
+    let had: Vec<_> = candidates.iter().map(|(one, _)| one.kind).collect();
+    for picture in found {
+        if had.contains(&picture.kind) {
+            continue;
+        }
+        candidates.push((
+            ArtworkCandidate {
+                kind: picture.kind,
+                path: picture.path.clone(),
+                cached: true,
+                provenance: Provenance {
+                    provider: Provider::Local,
+                    source_class: SourceClass::LocalEvidence,
+                    retrieved_at_unix_seconds: 0,
+                    detail: picture.detail,
+                    cache_path: Some(picture.path.clone()),
+                },
+            },
+            Source::Local(picture.path),
+        ));
+    }
 }
 
-/// Pictures from RetroArch's thumbnail folders, shown where they are.
 pub(super) fn local_thumbnail_candidates(
     found: Vec<archivefs_core::metadata_engine::local_thumbnails::LocalThumbnail>,
 ) -> Vec<(ArtworkCandidate, Source)> {
@@ -1697,6 +2065,48 @@ fn custom_esde_rom_roots(
         roots.push(None);
     }
     roots
+}
+
+#[cfg(test)]
+mod storage_tests {
+    use super::*;
+
+    #[test]
+    fn only_storage_that_is_not_this_computers_own_is_waited_for() {
+        let mounts = archivefs_core::dat::archive_mounts::ArchiveMounts::parse(
+            "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+             21 20 0:50 / /remote-pictures rw - nfs4 server:/pictures rw\n",
+        );
+        let links = &mut archivefs_core::scan_links::LinkResolver::live(None);
+        assert!(!waits_on(&mounts, links, Path::new("/home/user/ES-DE")));
+        assert!(waits_on(
+            &mounts,
+            links,
+            Path::new("/remote-pictures/ES-DE")
+        ));
+        // Also where a link on a local disk leads.
+        let folder = tempfile::tempdir().unwrap();
+        let pictures = folder.path().canonicalize().unwrap().join("pictures");
+        std::fs::create_dir(&pictures).unwrap();
+        let link = folder.path().join("ES-DE");
+        std::os::unix::fs::symlink(&pictures, &link).unwrap();
+        assert!(!waits_on(&mounts, links, &link));
+        let shared = archivefs_core::dat::archive_mounts::ArchiveMounts::parse(&format!(
+            "20 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
+             21 20 0:50 / {} rw - nfs4 server:/pictures rw\n",
+            pictures.display()
+        ));
+        assert!(waits_on(&shared, links, &link));
+        // A folder that is only called "remote" is an ordinary folder.
+        assert!(!waits_on(&mounts, links, Path::new("/remote/ES-DE")));
+        // An unreadable mount table changes nothing.
+        let unknown = archivefs_core::dat::archive_mounts::ArchiveMounts::parse("");
+        assert!(!waits_on(
+            &unknown,
+            links,
+            Path::new("/remote-pictures/ES-DE")
+        ));
+    }
 }
 
 #[cfg(test)]
@@ -2479,9 +2889,68 @@ pub(super) fn share_covers_between_identical_files(
     shared
 }
 
+/// Gives each copy that stayed what it lacks and its quarantined copy has.
+fn lend_to_the_copy_that_stayed<T: Clone>(
+    stands_for: &HashMap<i64, i64>,
+    known: &mut HashMap<i64, T>,
+) {
+    let mut pairs: Vec<_> = stands_for.iter().collect();
+    pairs.sort_unstable();
+    for (from, _) in pairs {
+        let to = archivefs_core::repair::quarantine_handover::shown_as(stands_for, *from);
+        if let Some(value) = known.get(from).cloned() {
+            known.entry(to).or_insert(value);
+        }
+    }
+}
+
+/// Lends as [`lend_to_the_copy_that_stayed`] does, then gives what was found
+/// beside a game to those that still have nothing. Returns the others.
+fn lend_then_fill<T: Clone>(
+    stands_for: &HashMap<i64, i64>,
+    known: &mut HashMap<i64, T>,
+    beside: HashMap<i64, T>,
+) -> Vec<i64> {
+    lend_to_the_copy_that_stayed(stands_for, known);
+    let mut not_needed = Vec::new();
+    for (id, value) in beside {
+        if let std::collections::hash_map::Entry::Vacant(slot) = known.entry(id) {
+            slot.insert(value);
+        } else {
+            not_needed.push(id);
+        }
+    }
+    not_needed
+}
+
 #[cfg(test)]
 mod same_file_cover_tests {
     use super::*;
+
+    #[test]
+    fn the_copy_that_stayed_shows_the_quarantined_copys_picture_only_without_its_own() {
+        // 2 and 3 are in quarantine for 1, and 5 for 4, which has its own.
+        let stands_for = HashMap::from([(2, 1), (3, 1), (5, 4)]);
+        let mut covers = HashMap::from([(2, "two"), (3, "three"), (4, "four"), (5, "five")]);
+        lend_to_the_copy_that_stayed(&stands_for, &mut covers);
+        assert_eq!(covers.get(&1), Some(&"two"));
+        assert_eq!(covers.get(&4), Some(&"four"));
+        // Put back: nothing is lent.
+        let mut covers = HashMap::from([(2, "two")]);
+        lend_to_the_copy_that_stayed(&HashMap::new(), &mut covers);
+        assert_eq!(covers.get(&1), None);
+    }
+
+    #[test]
+    fn a_quarantined_copys_picture_goes_before_one_beside_the_copy_that_stayed() {
+        // 2 is in quarantine for 1. Both 1 and 3 have a picture beside them.
+        let stands_for = HashMap::from([(2, 1)]);
+        let mut covers = HashMap::from([(2, "shown until now")]);
+        let beside = HashMap::from([(1, "beside one"), (3, "beside three")]);
+        assert_eq!(lend_then_fill(&stands_for, &mut covers, beside), [1]);
+        assert_eq!(covers.get(&1), Some(&"shown until now"));
+        assert_eq!(covers.get(&3), Some(&"beside three"));
+    }
 
     fn key(sha: &str, size: u64) -> Option<(String, u64)> {
         Some((sha.repeat(40)[..40].to_string(), size))
@@ -2547,5 +3016,52 @@ mod same_file_cover_tests {
         };
         assert_eq!(exact_file_key(Some(&short)), None);
         assert_eq!(exact_file_key(None), None);
+    }
+
+    #[test]
+    fn a_folder_beside_the_game_never_replaces_a_picture() {
+        use archivefs_core::metadata_aggregation::AssetKind;
+        use archivefs_core::metadata_engine::beside_games::BesidePicture;
+        let picture = |kind, path: &str| BesidePicture {
+            kind,
+            path: path.into(),
+            detail: String::new(),
+        };
+        let mut candidates = Vec::new();
+        let shown = picture(AssetKind::CoverFront, "/shown/cover.png");
+        add_beside(vec![shown], &mut candidates);
+        let found = vec![
+            picture(AssetKind::CoverFront, "/beside/cover.png"),
+            picture(AssetKind::Screenshot, "/beside/screenshot.png"),
+        ];
+        add_beside(found, &mut candidates);
+        let paths: Vec<_> = candidates.iter().map(|(one, _)| one.path.clone()).collect();
+        assert_eq!(
+            paths,
+            ["/shown/cover.png", "/beside/screenshot.png"].map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn a_cover_matched_by_name_says_so_and_others_do_not() {
+        let mut index = MediaIndex::default();
+        index
+            .covers
+            .insert(1, Source::Local("/media/one.png".into()));
+        index
+            .covers
+            .insert(2, Source::Local("/media/two.png".into()));
+        index.by_name.insert(2);
+        let mut late = Late::default();
+        for game in [1, 3] {
+            late.covers
+                .insert(game, Source::Local("/beside/picture.png".into()));
+        }
+        assert!(index.late.set(late).is_ok());
+        // 1 has its own cover, so the later one is not the one shown.
+        assert_eq!(
+            [1, 2, 3, 4].map(|game| index.cover_by_name(game)),
+            [false, true, true, false]
+        );
     }
 }

@@ -9108,6 +9108,64 @@ fn add_named_game(lib: &mut Lib, file: &str) -> PathBuf {
     path
 }
 
+/// A list of proposals does not follow a link the library knows as a file (it
+/// can lead to remote storage, and one folder can hold a thousand); a link it
+/// does not know is still followed, and Apply follows every link itself.
+#[test]
+fn a_list_of_names_does_not_follow_links_to_known_games_but_apply_does() {
+    use super::name_sources::{NameSource, RuleGame, preview_by_rule};
+    let (mut lib, games, _) = three_games();
+    let away = lib.root.parent().unwrap().join("away");
+    std::fs::create_dir_all(away.join("folder")).unwrap();
+    std::fs::write(away.join("Linked.nes"), "NES\x1a linked").unwrap();
+    let link = lib.root.join("nes/Linked.nes");
+    std::os::unix::fs::symlink(away.join("Linked.nes"), &link).unwrap();
+    let archive = crate::Archive::from_path_in_root(&link, &lib.root).unwrap();
+    let folder = lib.db.list_source_folders().unwrap()[0].id;
+    lib.db.upsert_archive(folder, &lib.root, &archive).unwrap();
+    assert_eq!(
+        lib.db
+            .paths_recorded_as_files(&[link.clone(), lib.root.join("nes/unknown.nes")])
+            .unwrap(),
+        [link.clone()].into()
+    );
+    // It leads to a folder now, which only following it can show.
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(away.join("folder"), &link).unwrap();
+
+    let list = |lib: &Lib| {
+        let chosen = [RuleGame {
+            path: games[0].0.clone(),
+            title: "A".into(),
+            platform: "NES".into(),
+        }];
+        preview_by_rule(
+            &lib.db,
+            &chosen,
+            &NameSource::FindReplace {
+                find: "A".into(),
+                replace: "A new".into(),
+                case_sensitive: true,
+            },
+            &Default::default(),
+            &Default::default(),
+            1,
+            &none(),
+            false,
+        )
+    };
+    let rows = list(&lib);
+    assert!(rows[0].preview.is_ok(), "{rows:?}");
+    let done = apply_by_rule_ok(&rows, &lib, &none(), false);
+    let refused = done[0].1.as_ref().unwrap_err().to_string();
+    assert!(refused.contains("is a linked folder"), "{refused}");
+    assert!(games[0].0.exists(), "nothing was renamed");
+
+    std::os::unix::fs::symlink(away.join("folder"), lib.root.join("nes/other")).unwrap();
+    let why = list(&lib)[0].preview.as_ref().unwrap_err().clone();
+    assert!(why.contains("other is a linked folder"), "{why}");
+}
+
 /// The names answered inside a scope (read once, binary search) are exactly
 /// those the library's own query answers: a longer stem that starts with the
 /// shorter one is found, a name that only shares letters or differs in case is

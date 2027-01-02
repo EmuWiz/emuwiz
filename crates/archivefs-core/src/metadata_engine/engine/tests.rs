@@ -6,6 +6,7 @@ use super::super::evidence::VerifiedName;
 use super::super::http::UreqEngineTransport;
 use super::super::http::test_server::{Response, TestServer};
 use super::super::provider::{AssetReference, Capabilities};
+use super::super::provider_registry::details_not_asked;
 use super::super::store::{Suggestion, resolve_game, suggestions};
 use super::*;
 use crate::metadata_aggregation::AggregationInput;
@@ -809,6 +810,305 @@ fn a_temporary_download_failure_is_queued_and_finishes_on_a_later_queue_run() {
             .provenance
             .provider,
         Provider::TheGamesDb
+    );
+}
+
+/// Answers as the real providers do: only with what was asked for.
+fn answers_what_is_wanted(query: &ScrapeQuery<'_>) -> ScrapeOutcome {
+    let mut found = candidate(MatchBasis::Hash, "Super Mario World", &[]);
+    for field in query.want_fields {
+        found.fields.insert(*field, format!("{field:?}"));
+    }
+    for kind in query.want_assets {
+        found.assets.push(AssetReference {
+            kind: *kind,
+            url: format!("https://example.invalid/{kind:?}.png"),
+            region: None,
+        });
+    }
+    ScrapeOutcome::Found(vec![found])
+}
+
+#[test]
+fn a_search_for_a_cover_alone_leaves_nothing_out_of_a_later_full_one() {
+    let fixture = Fixture::new(&["igdb"]);
+    let provider = Fake::new(
+        Provider::Igdb,
+        GENRE_DESC,
+        COVER_LOGO,
+        answers_what_is_wanted,
+    );
+    let scraper = fixture.scraper(vec![&provider]);
+    let evidence = game("/games/smw.sfc");
+    let cover = ScrapeRequest {
+        want_fields: Vec::new(),
+        want_assets: COVER.to_vec(),
+    };
+    let look = |request: &ScrapeRequest| {
+        scraper
+            .scrape_game(&evidence, &KnownFacts::default(), request, 100, None)
+            .unwrap();
+        fixture.store.load(&evidence.key).unwrap()
+    };
+    let record = look(&cover);
+    // A later run for details is not done with it, also when Libretro, which
+    // has none, answered; without a provider of details it is.
+    let may_ask = [Provider::LibretroThumbnails, Provider::Igdb];
+    assert!(details_not_asked(&record, &may_ask));
+    let mut libretro = record.clone();
+    let held = libretro.providers.remove(&Provider::Igdb).unwrap();
+    libretro.asked_for.clear();
+    libretro
+        .providers
+        .insert(Provider::LibretroThumbnails, held);
+    assert!(details_not_asked(&libretro, &may_ask));
+    assert!(!details_not_asked(&libretro, &may_ask[..1]));
+    look(&cover);
+    assert_eq!(provider.calls(), 1, "the same question is not repeated");
+    look(&fields_only(GENRE));
+    let record = look(&ScrapeRequest::default());
+    let held = &record.providers[&Provider::Igdb];
+    for field in GENRE_DESC {
+        assert!(held.fields.contains_key(field), "{field:?}");
+    }
+    for kind in COVER_LOGO {
+        assert!(held.assets.iter().any(|asset| asset.kind == *kind));
+    }
+    assert!(record.asked_for.is_empty(), "asked for all it offers");
+    assert!(!details_not_asked(&record, &may_ask));
+    let calls = provider.calls();
+    look(&ScrapeRequest::default());
+    assert_eq!(provider.calls(), calls);
+}
+
+#[test]
+fn no_cover_there_does_not_answer_for_the_logo() {
+    let fixture = Fixture::new(&["steamgriddb"]);
+    let provider = Fake::new(Provider::SteamGridDb, &[], COVER_LOGO, |query| {
+        if query.want_assets.contains(&AssetKind::Logo) {
+            answers_what_is_wanted(query)
+        } else {
+            ScrapeOutcome::NotFound
+        }
+    });
+    let scraper = fixture.scraper(vec![&provider]);
+    let evidence = game("/games/smw.sfc");
+    let look = |want: &[AssetKind]| {
+        let request = ScrapeRequest {
+            want_fields: Vec::new(),
+            want_assets: want.to_vec(),
+        };
+        scraper
+            .scrape_game(&evidence, &KnownFacts::default(), &request, 100, None)
+            .unwrap();
+        provider.calls()
+    };
+    assert_eq!(look(COVER), 1);
+    assert_eq!(look(COVER), 1, "not found is remembered");
+    assert_eq!(look(COVER_LOGO), 2);
+}
+
+#[test]
+fn what_was_not_there_is_looked_for_again_after_the_set_time_and_not_before() {
+    let fixture = Fixture::new(&["igdb", "steamgriddb"]);
+    let day = 86_400;
+    let later = fixture.policy.not_found_seconds();
+    assert_eq!(later, 30 * day);
+    // One knows the game and has no logo, the other does not know it.
+    let knows = Fake::new(Provider::Igdb, &[], COVER_LOGO, |query| {
+        let mut found = with_cover(MatchBasis::Hash, "https://example.invalid/c.png".into());
+        found
+            .assets
+            .retain(|asset| query.want_assets.contains(&asset.kind));
+        ScrapeOutcome::Found(vec![found])
+    });
+    let unknown = Fake::new(Provider::SteamGridDb, &[], COVER_LOGO, |_| {
+        ScrapeOutcome::NotFound
+    });
+    let scraper = fixture.scraper(vec![&knows, &unknown]);
+    let request = ScrapeRequest {
+        want_fields: Vec::new(),
+        want_assets: COVER_LOGO.to_vec(),
+    };
+    let look = |now| {
+        scraper
+            .scrape_game(
+                &game("/games/smw.sfc"),
+                &KnownFacts::default(),
+                &request,
+                now,
+                None,
+            )
+            .unwrap();
+        (knows.calls(), unknown.calls())
+    };
+    let start = 100 * day;
+    assert_eq!(look(start), (1, 1));
+    assert_eq!(look(start + later - 1), (1, 1));
+    assert_eq!(look(start + later), (2, 2));
+    assert_eq!(look(start + later + day), (2, 2), "then the time runs anew");
+}
+
+#[test]
+fn a_later_answer_about_another_game_does_not_push_out_the_one_in_use() {
+    let fixture = Fixture::new(&["igdb"]);
+    let mut asked = 0;
+    let provider = Fake::new(Provider::Igdb, &[], COVER_LOGO, move |_| {
+        asked += 1;
+        let mut found = with_cover(
+            MatchBasis::Hash,
+            format!("https://example.invalid/{asked}.png"),
+        );
+        found.provider_game_id = Some(asked.to_string());
+        ScrapeOutcome::Found(vec![found])
+    });
+    let scraper = fixture.scraper(vec![&provider]);
+    let evidence = game("/games/smw.sfc");
+    let request = ScrapeRequest {
+        want_fields: Vec::new(),
+        want_assets: COVER_LOGO.to_vec(),
+    };
+    let start = fixture.policy.not_found_seconds();
+    for now in [start, 2 * start, 2 * start + 1] {
+        scraper
+            .scrape_game(&evidence, &KnownFacts::default(), &request, now, None)
+            .unwrap();
+    }
+    assert_eq!(provider.calls(), 2);
+    let record = fixture.store.load(&evidence.key).unwrap();
+    let held = &record.providers[&Provider::Igdb];
+    assert_eq!(held.provider_game_id.as_deref(), Some("1"));
+    assert_eq!(held.assets[0].url, "https://example.invalid/1.png");
+}
+
+#[test]
+fn only_the_named_providers_are_asked() {
+    let fixture = Fixture::new(&["igdb", "steamgriddb"]);
+    let first = Fake::new(Provider::Igdb, &[], COVER, |_| {
+        panic!("not among those that may be asked")
+    });
+    let second = Fake::new(Provider::SteamGridDb, &[], COVER, answers_what_is_wanted);
+    let scraper = fixture.scraper(vec![&first, &second]);
+    scraper.ask_only(vec![Provider::SteamGridDb]);
+    let request = ScrapeRequest {
+        want_fields: Vec::new(),
+        want_assets: COVER.to_vec(),
+    };
+    scraper
+        .scrape_game(
+            &game("/games/smw.sfc"),
+            &KnownFacts::default(),
+            &request,
+            100,
+            None,
+        )
+        .unwrap();
+    assert_eq!(second.calls(), 1);
+}
+
+#[test]
+fn a_cover_that_could_not_be_fetched_is_fetched_at_the_next_look() {
+    let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&attempts);
+    let server = TestServer::start(move |_| {
+        if counter.fetch_add(1, Ordering::SeqCst) < 2 {
+            Response::status(503)
+        } else {
+            Response::ok(test_png(32))
+        }
+    });
+    let fixture = Fixture::new(&["thegamesdb", "steamgriddb"]);
+    let origin = server.origin.clone();
+    let provider = Fake::new(Provider::TheGamesDb, &[], COVER, move |_| {
+        ScrapeOutcome::Found(vec![with_cover(
+            MatchBasis::Hash,
+            format!("{origin}/cover.png"),
+        )])
+    });
+    let other = Fake::new(Provider::SteamGridDb, &[], COVER, |_| {
+        panic!("the cover is only late, so nobody else is asked for it")
+    });
+    let transport = UreqEngineTransport::new();
+    let downloader =
+        AssetDownloader::new(&fixture.assets, &transport).with_test_origin(&server.origin);
+    let queue = DownloadQueue::new(fixture.root.path());
+    let scraper = fixture
+        .scraper(vec![&provider, &other])
+        .with_downloads(Some(&downloader), Some(&queue));
+    let evidence = game("/games/smw.sfc");
+    let request = ScrapeRequest {
+        want_fields: Vec::new(),
+        want_assets: COVER.to_vec(),
+    };
+    let look = |now| {
+        scraper
+            .scrape_game(&evidence, &KnownFacts::default(), &request, now, None)
+            .unwrap()
+    };
+    for now in [100, 200] {
+        let report = look(now);
+        assert_eq!((report.downloaded, report.deferred), (0, 1), "not finished");
+    }
+    let report = look(300);
+    assert_eq!((report.downloaded, report.deferred), (1, 0));
+    assert!(queue.load().unwrap().pending.is_empty());
+    assert_eq!(provider.calls(), 1, "the lookup itself is not repeated");
+}
+
+#[test]
+fn a_cover_held_back_by_its_provider_does_not_count_as_finished() {
+    let server = TestServer::start(|_| {
+        let mut response = Response::status(429);
+        response
+            .headers
+            .push(("Retry-After".to_string(), "120".to_string()));
+        response
+    });
+    let fixture = Fixture::new(&["steamgriddb"]);
+    let origin = server.origin.clone();
+    let provider = Fake::new(Provider::SteamGridDb, &[], COVER, move |_| {
+        ScrapeOutcome::Found(vec![with_cover(
+            MatchBasis::Hash,
+            format!("{origin}/cover.png"),
+        )])
+    });
+    let transport = UreqEngineTransport::new();
+    let downloader =
+        AssetDownloader::new(&fixture.assets, &transport).with_test_origin(&server.origin);
+    let queue = DownloadQueue::new(fixture.root.path());
+    let scraper = fixture
+        .scraper(vec![&provider])
+        .with_downloads(Some(&downloader), Some(&queue));
+    let request = ScrapeRequest {
+        want_fields: Vec::new(),
+        want_assets: COVER.to_vec(),
+    };
+    for now in [1_000, 1_010, 1_119] {
+        let report = scraper
+            .scrape_game(
+                &game("/games/smw.sfc"),
+                &KnownFacts::default(),
+                &request,
+                now,
+                None,
+            )
+            .unwrap();
+        assert_eq!((report.downloaded, report.deferred), (0, 1), "at {now}");
+        assert_eq!(server.paths().len(), 1);
+    }
+    scraper
+        .scrape_game(
+            &game("/games/smw.sfc"),
+            &KnownFacts::default(),
+            &request,
+            1_121,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        server.paths().len(),
+        2,
+        "asked again once its time has come"
     );
 }
 
