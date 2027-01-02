@@ -1617,7 +1617,7 @@ mod tests {
     fn an_empty_list_says_why_without_blaming_the_game_when_it_cannot_be_matched() {
         assert!(empty_reason(&GameScope::NoGame).contains("kept yet"));
         assert!(
-            empty_reason(&GameScope::IdentityUnavailable).starts_with("No matching installation")
+            empty_reason(&GameScope::IdentityUnavailable).starts_with("EmuWiz cannot tell yet")
         );
         let matched = GameScope::VerifiedFile {
             sha256: "00".repeat(32),
@@ -1822,7 +1822,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("RPCS3 patches"));
-        assert!(text.contains("Choose a game before inspecting"));
+        assert!(text.contains("Choose a game to see its patches"));
         assert!(workflows.app.cheat_workflow.is_none());
         assert!(state.history_worker.is_none());
     }
