@@ -6642,10 +6642,30 @@ impl NativeWorkflows {
         ) {
             self.app.start_retroarch_profile_scan(context.clone());
         }
+        self.look_for_play_setups_again(context);
         if !running && self.selected_source_open() {
             self.reload_when_open = None;
             self.app.launch_standalone.clear_cue_review();
             self.app.start_selected_evidence_load(context.clone(), path);
+        }
+    }
+
+    /// "Check again": Dolphin's and PCSX2's own setups are looked for once
+    /// more. They were kept from the first look, so a Dolphin set up while
+    /// EmuWiz was open stayed "not ready" until the next start. A look that
+    /// is still running is left alone.
+    pub(super) fn look_for_play_setups_again(&mut self, context: &egui::Context) {
+        if !matches!(
+            self.app.emulator_readiness.dolphin_local_profiles,
+            DolphinLocalProfilesState::Scanning { .. }
+        ) {
+            self.app.start_dolphin_local_profile_scan(context.clone());
+        }
+        if !matches!(
+            self.app.emulator_readiness.pcsx2_launch_profiles,
+            Pcsx2LaunchProfilesState::Scanning { .. }
+        ) {
+            self.app.start_pcsx2_launch_profile_scan(context.clone());
         }
     }
 
@@ -7768,6 +7788,27 @@ mod tests {
             first,
             "a running check must not be duplicated"
         );
+    }
+
+    #[test]
+    fn check_again_looks_for_dolphin_and_pcsx2_once_more() {
+        let ctx = egui::Context::default();
+        let mut workflows = NativeWorkflows::new(ctx.clone());
+        workflows.select(Path::new("/synthetic/a.iso"));
+        let earlier = "the look before Dolphin was set up";
+        workflows.app.emulator_readiness.dolphin_local_profiles =
+            DolphinLocalProfilesState::Error(earlier.into());
+        workflows.app.emulator_readiness.pcsx2_launch_profiles =
+            Pcsx2LaunchProfilesState::Error(earlier.into());
+        workflows.recheck_readiness_in_place(&ctx);
+        assert!(matches!(
+            workflows.app.emulator_readiness.dolphin_local_profiles,
+            DolphinLocalProfilesState::Scanning { .. }
+        ));
+        assert!(matches!(
+            workflows.app.emulator_readiness.pcsx2_launch_profiles,
+            Pcsx2LaunchProfilesState::Scanning { .. }
+        ));
     }
 
     #[test]

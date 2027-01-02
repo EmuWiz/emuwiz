@@ -4606,7 +4606,12 @@ impl App {
                     game,
                 });
             }
-            Action::CheckAgain => self.refresh_environment(context),
+            Action::CheckAgain => {
+                self.refresh_environment(context);
+                if let Some(workflows) = self.native_workflows.as_mut() {
+                    workflows.look_for_play_setups_again(context);
+                }
+            }
             Action::Dismiss => self.clear_setup_for_game(),
             Action::OpenFirmware => self.go(Route::Section(Section::Firmware)),
             // The same start the Download emulator button below makes: the
