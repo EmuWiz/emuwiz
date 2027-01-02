@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 
 use super::copy_settings::{Settings, copy_folder, read, value};
 use super::game_working_copy::create_whole;
-use crate::emulator_environment::retroarch::ProfileRef;
+use crate::emulator_environment::retroarch::{
+    CoreInfoFinding, FLATPAK_APP_ID, ProfileKind, ProfileRef,
+};
 
 pub const PLATFORM: &str = "MSX turboR";
 /// The core's file name without `_libretro.so`.
@@ -56,6 +58,14 @@ pub(crate) fn is_bluemsx(library: &[u8]) -> bool {
         .any(|part| part == OPTION.as_bytes())
 }
 
+/// Whether discovery found the turbo R in a core (and so listed its files).
+#[must_use]
+pub fn listed_in(info: &CoreInfoFinding) -> bool {
+    matches!(info, CoreInfoFinding::Found { firmware, .. } if firmware
+        .iter()
+        .any(|entry| entry.path.as_deref().is_some_and(|path| SYSTEM_FILES.contains(&path))))
+}
+
 /// [`is_bluemsx`] for the core file `library`. Reads the file: for a worker.
 #[must_use]
 pub fn core_has_turbo_r(library: &Path) -> bool {
@@ -74,11 +84,21 @@ pub(super) fn start_as_turbo_r(
     wanted: &ProfileRef,
     arguments: &[OsString],
 ) -> Result<(), String> {
-    let (settings, elsewhere) = Settings::and_other_system_folders(wanted)?;
+    let settings = Settings::of(wanted)?;
+    let mut elsewhere = Settings::all_system_folders();
+    if wanted.profile_kind == ProfileKind::Flatpak {
+        use super::retroarch_launch_visibility::{FlatpakFilesystems, FlatpakHost};
+        // Only a folder its sandbox shows it.
+        let seen = FlatpakHost::from_env()
+            .and_then(|host| Some((FlatpakFilesystems::load(&host, FLATPAK_APP_ID)?, host)));
+        elsewhere.retain(|folder| {
+            (seen.as_ref()).is_some_and(|(shown, host)| shown.grants_read(host, folder))
+        });
+    }
     set_up(&settings, started, arguments, &elsewhere)
 }
 
-/// `elsewhere` is the system folders of the person's other RetroArchs.
+/// `elsewhere` is the system folders of every RetroArch on the computer.
 fn set_up(
     settings: &Settings,
     started: &Path,

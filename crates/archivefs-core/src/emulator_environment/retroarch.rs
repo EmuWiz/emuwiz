@@ -1104,6 +1104,10 @@ pub fn discover_retroarch_environment_with_core_directory_override(
             profile.evidence.flatpak_program = flatpak_program.clone();
         }
     }
+    share_turbo_r(
+        filesystem,
+        profiles.iter_mut().map(|(profile, _, _)| profile),
+    );
     installation_selection::apply_selection(
         filesystem,
         &mut profiles,
@@ -2105,6 +2109,92 @@ fn add_turbo_r_files(
         };
         entry.presence = probe_firmware_presence(filesystem, profile, system_dir, &entry);
         firmware.push(entry);
+    }
+}
+
+/// Lets the RetroArch a player uses play the turbo R with what another one on
+/// the computer has, where it is: a core loads from any folder, and the files
+/// are named for the one game (`launch::msx_turbo_r`). Done before the chosen
+/// RetroArch is picked out, and not for a Flatpak: its sandbox may hide them.
+fn share_turbo_r<'a>(
+    filesystem: &dyn ReadOnlyHostFilesystem,
+    profiles: impl Iterator<Item = &'a mut RetroArchProfile>,
+) {
+    let mut profiles: Vec<_> = profiles.collect();
+    let Some(real) = profiles
+        .iter()
+        .flat_map(|profile| &profile.cores)
+        .find(|core| msx_turbo_r::listed_in(&core.info))
+        .cloned()
+    else {
+        return;
+    };
+    let system_of = |profile: &RetroArchProfile| {
+        (profile.paths.iter())
+            .find(|finding| finding.purpose == PathPurpose::System)
+            .and_then(|finding| finding.resolved_path.as_ref())
+            .filter(|path| !path.lossy)
+            .map(|path| PathBuf::from(&path.display))
+    };
+    // Looked at from outside every sandbox, as the launch check does.
+    let host = ProfileRef {
+        profile_kind: ProfileKind::Native,
+        scope: ProfileScope::User,
+    };
+    let files_in = |system: Option<&PathBuf>| {
+        let mut files = Vec::new();
+        add_turbo_r_files(filesystem, host, system, &mut files);
+        files
+    };
+    let elsewhere = (profiles.iter())
+        .filter_map(|profile| system_of(profile))
+        .map(|system| files_in(Some(&system)))
+        .find(|files| {
+            files
+                .iter()
+                .all(|file| file.presence == FirmwarePresence::PresentUnverified)
+        });
+    for profile in &mut profiles {
+        if profile.profile_kind == ProfileKind::Flatpak {
+            continue;
+        }
+        let own = files_in(system_of(profile).as_ref());
+        let complete = !own
+            .iter()
+            .any(|file| file.presence == FirmwarePresence::Missing);
+        let files = match &elsewhere {
+            Some(others) if !complete => others.clone(),
+            _ => own,
+        };
+        if let Some(core) =
+            (profile.cores.iter_mut()).find(|core| msx_turbo_r::listed_in(&core.info))
+        {
+            if let CoreInfoFinding::Found { firmware, .. } = &mut core.info {
+                for entry in firmware {
+                    if let Some(file) = files.iter().find(|file| file.path == entry.path) {
+                        entry.presence = file.presence;
+                    }
+                }
+            }
+            continue;
+        }
+        profile.cores.push(CoreFinding {
+            file_name: real.file_name.clone(),
+            full_path: real.full_path.clone(),
+            core_stem: msx_turbo_r::CORE_SHOWN.to_string(),
+            // For the turbo R only: nothing here names another system.
+            info: CoreInfoFinding::Found {
+                display_name: Some("MSX turbo R (blueMSX)".to_string()),
+                display_version: None,
+                system_name: None,
+                supported_extensions: vec!["dsk".to_string()],
+                core_name: Some("blueMSX".to_string()),
+                manufacturer: None,
+                categories: None,
+                database: None,
+                firmware: files,
+            },
+        });
     }
 }
 
@@ -4873,6 +4963,74 @@ mod tests {
         assert_eq!(real.0, LaunchReadiness::ReadyWithWarnings);
         assert!(real.1.is_empty());
         assert_eq!(real.2, vec![LaunchWarningKind::FirmwarePresentUnverified]);
+    }
+
+    /// The owner-like case: the chosen system RetroArch has only fMSX under
+    /// blueMSX's name, the Flatpak has the real core without the files.
+    #[test]
+    fn the_chosen_retroarch_plays_the_turbo_r_with_the_flatpaks_core() {
+        use crate::launch::planning::retroarch_core_installed_for;
+        let fixture = Fixture::new("turbo-r-shared");
+        let settings = |root: &str| {
+            format!(
+                "libretro_directory = \"{0}/cores\"\nlibretro_info_path = \"{0}/info\"\nsystem_directory = \"{0}/system\"\n",
+                fixture.path(root).display()
+            )
+        };
+        let info = "corename = \"blueMSX\"\ndatabase = \"Microsoft - MSX2\"\n";
+        let flatpak = ".var/app/org.libretro.RetroArch/config/retroarch/retroarch.cfg";
+        fixture.write(".config/retroarch/retroarch.cfg", &settings("own"));
+        fixture.write(flatpak, &settings("other"));
+        for (root, core) in [("own", "fMSX"), ("other", "..bluemsx_msxtype..")] {
+            fixture.write(&format!("{root}/cores/bluemsx_libretro.so"), core);
+            fixture.write(&format!("{root}/info/bluemsx_libretro.info"), info);
+            fixture.mkdir(&format!("{root}/system"));
+        }
+        let native = || {
+            let report =
+                discover_retroarch_environment(&HostReadOnlyFilesystem, &fixture.env()).unwrap();
+            assert!(retroarch_core_installed_for("MSX turboR", &report));
+            (report.profiles.into_iter())
+                .find(|profile| profile.profile_kind == ProfileKind::Native)
+                .unwrap()
+        };
+        let borrowed = |profile: &RetroArchProfile| {
+            let found: Vec<_> = (profile.cores.iter())
+                .filter(|core| msx_turbo_r::listed_in(&core.info))
+                .cloned()
+                .collect();
+            let [core] = found.as_slice() else {
+                panic!("{found:?}");
+            };
+            let CoreInfoFinding::Found { firmware, .. } = core.info.clone() else {
+                unreachable!()
+            };
+            (core.clone(), firmware)
+        };
+        let all_are = |firmware: &[FirmwareRequirement], presence| {
+            firmware.iter().all(|entry| entry.presence == presence)
+        };
+        let (core, firmware) = borrowed(&native());
+        assert_eq!(
+            core.full_path.display,
+            fixture
+                .path("other/cores/bluemsx_libretro.so")
+                .display()
+                .to_string()
+        );
+        assert!(all_are(&firmware, FirmwarePresence::Missing));
+        assert!(!crate::launch::platform_map::retroarch_platform_matches(
+            &core.info, "MSX2"
+        ));
+        // Either RetroArch's system folder will do, as long as it has them all.
+        for root in ["other", "own"] {
+            for file in msx_turbo_r::SYSTEM_FILES {
+                fixture.write(&format!("{root}/system/{file}"), "stand-in");
+            }
+            let (_, firmware) = borrowed(&native());
+            assert!(all_are(&firmware, FirmwarePresence::PresentUnverified));
+            fs::remove_dir_all(fixture.path(&format!("{root}/system"))).unwrap();
+        }
     }
 
     /// blueMSX plays the turbo R with that computer's files; the fMSX some

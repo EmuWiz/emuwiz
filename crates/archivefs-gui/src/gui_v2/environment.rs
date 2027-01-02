@@ -483,10 +483,11 @@ fn installed_retroarch_cores() -> archivefs_core::emulator_candidates::RetroArch
         native.push(home.join(".config/retroarch/cores"));
         flatpak.push(home.join(".var/app/org.libretro.RetroArch/config/retroarch/cores"));
     }
-    archivefs_core::emulator_candidates::RetroArchCores {
-        native: core_names(native),
-        flatpak: core_names(flatpak),
-    }
+    let (mut native, flatpak) = (core_names(native), core_names(flatpak));
+    // The system RetroArch plays the turbo R with the Flatpak's core too.
+    let shown = archivefs_core::launch::msx_turbo_r::CORE_SHOWN;
+    native.extend(flatpak.get(shown).cloned());
+    archivefs_core::emulator_candidates::RetroArchCores { native, flatpak }
 }
 
 fn core_names(folders: Vec<PathBuf>) -> std::collections::BTreeSet<String> {
