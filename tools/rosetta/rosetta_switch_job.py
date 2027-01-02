@@ -53,6 +53,7 @@ def up_to(script, shot):
 def dots(path):
     """The dots of an engine picture (PNG, 8 bit colour, no interlace) as rows of bytes; only what the standard library offers."""
     with open(path, 'rb') as f: d = f.read()
+    if len(d) < 33: raise OSError(22, 'a picture of the emulator cannot be read')
     w, h, bits, kind, _, _, lace = struct.unpack('>IIBBBBB', d[16:29])
     if d[:8] != b'\x89PNG\r\n\x1a\n' or (bits, kind, lace) != (8, 2, 0): raise OSError(22, 'a picture of the emulator cannot be read')
     at, raw = 8, b''
@@ -60,7 +61,10 @@ def dots(path):
         n = int.from_bytes(d[at:at + 4], 'big')
         if d[at + 4:at + 8] == b'IDAT': raw += d[at + 8:at + 8 + n]
         at += n + 12
-    raw = zlib.decompress(raw); size = w * 3; before = bytearray(size); rows = []
+    try: raw = zlib.decompress(raw)
+    except zlib.error: raw = b''
+    if len(raw) != h * (w * 3 + 1): raise OSError(22, 'a picture of the emulator cannot be read')
+    size = w * 3; before = bytearray(size); rows = []
     for y in range(h):
         how, row = raw[y * (size + 1)], bytearray(raw[y * (size + 1) + 1:(y + 1) * (size + 1)])
         for x in range(size) if how else ():
@@ -168,6 +172,7 @@ def work(jobfile):
             (led if picture(at(f'wrong-{pid}-{by & 0xffff:X}'), 'test', i) == want else refused).append(other[:6])
         if led:
             return rec.set('done', f'a wrong address ({", ".join(led)}) leads to the same screen, so it does not show what this code does; nothing proven', outcome='inconclusive')
+        proven = is_menu and len(refused) >= J.CONTROLS   # the wrong addresses are part of the proof, not an extra
         kept = f"switch-{entry['id']}.json"; said = (f'With the code {d} per cent of the screen is different after the same button presses; the same picture came again from {FRESH} fresh starts, '
                                                       f'and never without the code. ' + ('It is a menu: it stands still, one place on it changes when a direction is pressed, and it is the same again after the opposite one.' if is_menu else
                                                       {True: 'The game answers the buttons there. ', False: 'The game does not answer the buttons there. ', None: ''}[answers] + NO_MENU[0].upper() + NO_MENU[1:] + '.'))
@@ -180,7 +185,7 @@ def work(jobfile):
             with open(f'{at(first)}-{side}{i}.png', 'rb') as f: J.whole_copy(f.read(), f'{rec.dir}/{shown[side]}')
         fid = f"entry#{entry['id']}"; earlier = next((f for f in rec.doc['findings'] if f['id'] == fid), {})
         finding = {**{k: earlier[k] for k in ('confirmed_by_owner',) if k in earlier}, 'id': fid, 'entry_id': entry['id'], 'title': 'With this code a menu appears' if is_menu else 'With this code another screen appears', 'looked_for': title,
-                   'proof': JR.PROVEN if is_menu else JR.EXPERIMENTAL, 'check_version': JR.CHECK_VERSION, 'kind': 'menu' if is_menu else 'place', 'activation': {'code': code, 'presses': script}, 'reproduced': True, 'code': code, 'verification': said, 'evidence': kept,
+                   'proof': JR.PROVEN if proven else JR.EXPERIMENTAL, 'check_version': JR.CHECK_VERSION, 'kind': 'menu' if is_menu else 'place', 'activation': {'code': code, 'presses': script}, 'reproduced': True, 'code': code, 'verification': said, 'evidence': kept,
                    'picture': shown['test'], 'picture_without': shown['control'],
                    'criteria': {'game_version': {'met': True, 'sha1': sha, 'text': 'The proof ran on this exact file; it is only valid for a file with this checksum.'},
                                 'intended_effect': {'met': False, 'text': UNKNOWN_SCREEN},
@@ -188,6 +193,9 @@ def work(jobfile):
                                 'negative_controls': {'met': len(refused) >= J.CONTROLS, 'addresses': refused, 'text': f'The same number at {", ".join(refused)} did not lead to this screen.' if refused else 'No wrong address was tried: the time was used up.'}}}
         rec.doc['findings'] = [f for f in rec.doc['findings'] if f['id'] != fid] + [finding]; rec.promote(finding)
         if not is_menu: return rec.set('done', NO_MENU, outcome='inconclusive')
+        if not proven:
+            if late(): return rec.set('stopped', JR.BUDGET_USED, outcome='budget_used')
+            return rec.set('done', 'inconclusive: a menu appears with the code, but fewer than two wrong addresses could be tried, so it is not proven', outcome='inconclusive')
         rec.set('done', '1 proven in the emulator: look at the two pictures', outcome='found_proven')
     except J.Ended as e: rec.set(str(e), 'paused by you' if str(e) == 'paused' else 'stopped by you')
     except RuntimeError as e: rec.set('failed', str(e), failure_kind='emulator')

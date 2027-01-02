@@ -76,6 +76,25 @@ class SwitchJobTest(unittest.TestCase):
     def test_a_menu_where_only_a_digit_changes_is_a_menu(self):
         self.menu = {'down': STILL, 'right': HULK}; d = self.start(); self.assertEqual((d['outcome'], d['findings'][0]['kind']), ('found_proven', 'menu'))
 
+    def test_a_menu_without_two_wrong_addresses_is_not_proven(self):
+        for wrong, outcome in (((), 'inconclusive'), ((0x10,), 'inconclusive')):
+            with mock.patch.object(S, 'WRONG', wrong): d = self.start(again=True)
+            f = d['findings'][0]; self.assertEqual((f['proof'], d['outcome'], f['kind'], f['criteria']['negative_controls']['met']), ('experimental', outcome, 'menu', False))
+
+    def test_a_menu_found_when_the_time_is_used_up_is_not_proven(self):
+        clock = [0.0]; real = J.experiment
+        def slow(work, name, *a, **k):
+            if name.startswith('again'): clock[0] = 9999.0   # used up after the menu was seen, before the first wrong address
+            return real(work, name, *a, **k)
+        with mock.patch.object(J, 'experiment', slow), mock.patch.object(S.time, 'time', lambda: clock[0]): d = self.start()
+        f = d['findings'][0]; self.assertEqual((f['proof'], d['state'], d['outcome']), ('experimental', 'stopped', 'budget_used')); self.assertFalse([n for n, _, _ in self.played if n.startswith('wrong')])
+
+    def test_a_damaged_picture_is_told_plainly(self):
+        whole = png(9)
+        for broken in (b'', whole[:20], whole[:60]):
+            self.menu = {'down': (broken, broken, whole, broken), 'right': STILL}; d = self.start(again=True)
+            self.assertEqual((d['state'], d['failure_kind']), ('failed', 'storage')); self.assertIn('cannot be read', d['reason'])
+
     def test_a_hidden_place_stays_experimental_and_says_whether_the_game_answers(self):
         self.menu = {'down': STILL, 'right': STILL}
         for self.answers, said in ((True, 'The game answers the buttons'), (False, 'The game does not answer')):
