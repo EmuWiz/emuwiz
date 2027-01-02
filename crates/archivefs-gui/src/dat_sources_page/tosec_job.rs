@@ -73,6 +73,8 @@ pub(super) enum TosecJobResult {
     NoIntroStaged(Box<NoIntroStagedParts>),
     /// With the systems in the library, read there: opening it can wait.
     NoIntroActivated(Box<Result<(NoIntroPackActivationReport, BTreeSet<String>), String>>),
+    /// The pack used before is in use again.
+    NoIntroRolledBack(Box<Result<NoIntroPackActivationReport, String>>),
     Staged {
         from_import: bool,
         result: Box<Staged>,
@@ -876,6 +878,7 @@ impl DatSourcesPageState {
                 self.no_intro_pack_read();
             }
             TosecJobResult::NoIntroActivated(result) => self.finish_no_intro_activation(*result),
+            TosecJobResult::NoIntroRolledBack(result) => self.finish_no_intro_rollback(*result),
             TosecJobResult::Refreshed(done) => self.finish_tosec_refresh(done),
             TosecJobResult::AlreadyHave {
                 catalogues,

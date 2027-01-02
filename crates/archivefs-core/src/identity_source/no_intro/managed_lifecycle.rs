@@ -11,8 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::import::{ImportedNoIntroSource, NoIntroVariant};
-use super::pack_import::{NoIntroPackImportError, RejectedNoIntroPackMember};
+use super::import::NoIntroVariant;
+use super::pack_import::{NoIntroPackImportError, NoIntroPackList, RejectedNoIntroPackMember};
 
 const LIFECYCLE_FILE: &str = "lifecycle.json";
 const LIFECYCLE_SCHEMA_VERSION: u32 = 1;
@@ -135,7 +135,7 @@ fn platform_for_system(system: &str) -> Option<String> {
     .map(str::to_string)
 }
 
-fn coverage_for(source: &ImportedNoIntroSource) -> NoIntroPackCoverage {
+fn coverage_for(source: &NoIntroPackList) -> NoIntroPackCoverage {
     NoIntroPackCoverage {
         canonical_platform: platform_for_system(&source.system_name),
         family: source.system_name.clone(),
@@ -175,7 +175,7 @@ pub fn register_no_intro_pack_at(
     root: &Path,
     pack_sha256: &str,
     snapshot_sha256: &str,
-    sources: &[ImportedNoIntroSource],
+    sources: &[NoIntroPackList],
     rejected: &[RejectedNoIntroPackMember],
 ) -> Result<NoIntroPackSnapshot, NoIntroPackImportError> {
     let mut store = load_store(root)?;
