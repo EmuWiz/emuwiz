@@ -403,7 +403,7 @@ const NO_PICTURES: &[(u64, &str)] = &[
 
 /// Whether the file is one of [`NO_PICTURES`]. Only a file of exactly that
 /// length is read.
-fn says_no_picture(file: &Path) -> bool {
+pub(super) fn says_no_picture(file: &Path) -> bool {
     use sha2::{Digest, Sha256};
     let Ok(length) = std::fs::symlink_metadata(file).map(|data| data.len()) else {
         return false;

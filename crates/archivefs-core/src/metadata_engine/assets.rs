@@ -467,6 +467,11 @@ impl<'a> AssetDownloader<'a> {
         drop(file);
 
         let _ = fs::remove_file(&validator_path);
+        // A picture that only says there is none is the provider's "not found".
+        if super::beside_games::says_no_picture(&part) {
+            fs::remove_file(&part).map_err(storage)?;
+            return Err(DownloadError::NotFound);
+        }
         let mut head = [0u8; 16];
         let mut read_options = fs::OpenOptions::new();
         read_options.read(true);
@@ -1161,6 +1166,8 @@ mod tests {
             "/html" => Response::ok(b"<html>not an image</html>".to_vec()),
             "/big" => Response::ok(test_png(MAX_IMAGE_BYTES as usize + 10)),
             "/moved" => Response::status(302),
+            // What the tests have as a picture that says there is none.
+            "/says-none" => Response::ok(b"none".to_vec()),
             _ => Response::status(404),
         });
         let root = tempfile::tempdir().unwrap();
@@ -1168,6 +1175,7 @@ mod tests {
         let transport = UreqEngineTransport::new();
         let downloader = AssetDownloader::new(&cache, &transport).with_test_origin(&server.origin);
         for (path, expected) in [
+            ("/says-none", DownloadError::NotFound),
             ("/html", DownloadError::WrongKind),
             ("/missing", DownloadError::NotFound),
             (
