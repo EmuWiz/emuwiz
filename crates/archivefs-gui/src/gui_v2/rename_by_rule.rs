@@ -4,6 +4,7 @@
 //! one-game rename's own preview (journal, saves, library rebinding, Undo in
 //! History), computed on a worker; nothing is read or changed on the GUI
 //! thread, and nothing changes until the person confirms.
+use archivefs_core::dat::game_check::CheckState;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use archivefs_core::dat::rom_organisation::game_rename::{DETAILS_MARK, RetroArchSaveLocations};
@@ -844,6 +845,8 @@ pub(super) enum RowFilter {
     FileChanged,
     /// Its storage cannot be reached now, by the collection's one count.
     OutOfReach,
+    /// On network storage: read only when asked, never by its turn.
+    OnNetwork,
     /// The storage is read-only here: the file cannot be renamed on disk.
     ReadOnlyHere,
     /// Not renamed for a reason of its own, said in its row.
@@ -853,7 +856,7 @@ pub(super) enum RowFilter {
 impl RowFilter {
     /// The pills that between them hold every game exactly once, in the
     /// order they are shown: their counts always add up to All.
-    pub(super) const PARTS: [RowFilter; 15] = [
+    pub(super) const PARTS: [RowFilter; 16] = [
         RowFilter::Ready,
         RowFilter::Review,
         RowFilter::LeftOut,
@@ -863,6 +866,7 @@ impl RowFilter {
         RowFilter::NeedsCatalogue,
         RowFilter::FileChanged,
         RowFilter::OutOfReach,
+        RowFilter::OnNetwork,
         RowFilter::ReadOnlyHere,
         RowFilter::KeepsName,
         RowFilter::ArcadeSet,
@@ -908,6 +912,7 @@ pub(super) fn part_of(
         Some(NotReady::NoSuitableCatalogue) => RowFilter::NeedsCatalogue,
         Some(NotReady::VerificationRequired) => RowFilter::FileChanged,
         Some(NotReady::OutOfReach) => RowFilter::OutOfReach,
+        Some(NotReady::OnNetwork) => RowFilter::OnNetwork,
         Some(NotReady::CannotRenameHere) => RowFilter::ReadOnlyHere,
         Some(NotReady::TitleOnly) => RowFilter::KeepsName,
         Some(NotReady::NeedsDecision) => RowFilter::Review,
@@ -1053,7 +1058,6 @@ fn second_copy_destination(row: &RuleRow) -> Option<(std::path::PathBuf, String)
 /// Another check would say the same; another list can change it, and the
 /// game is offered again by itself once its lists change.
 pub(super) fn settled_against_current_lists(state: &RuleState, row: &RuleRow) -> bool {
-    use archivefs_core::dat::game_check::CheckState;
     row.preview.is_err()
         && matches!(
             catalogue_route::state_of(state, row),
@@ -1097,6 +1101,7 @@ pub(super) fn check_again_paths(state: &RuleState) -> Vec<std::path::PathBuf> {
                         NotReady::AwaitingFirstCheck
                             | NotReady::CheckedBefore
                             | NotReady::OutOfReach
+                            | NotReady::OnNetwork
                     )
                 )
         })
@@ -1156,6 +1161,9 @@ pub(super) struct RuleState {
     /// and how many library games that was read from.
     out_of_reach: std::collections::HashSet<std::path::PathBuf>,
     out_of_reach_from: (u64, usize),
+    /// Games without any answer that no background check gets to, as the same
+    /// count placed them: on network storage, or of a kind no list covers.
+    left_out_by_rule: std::collections::HashMap<std::path::PathBuf, CheckState>,
     /// That count is being made again, or waits for its turn.
     counting_again: bool,
     /// The saved names and decisions for games their catalogues name
@@ -2619,8 +2627,7 @@ impl App {
     /// Hands the page the games the collection's count found out of reach:
     /// once per count or library read, and without looking at any drive.
     fn note_games_out_of_reach(&mut self) {
-        use archivefs_core::dat::collection_counts::WaitingFor;
-        use archivefs_core::dat::game_check::CheckWhy;
+        use archivefs_core::dat::game_check::{CheckWhy, GameState};
         self.rename_rule.counting_again = self.auto_identify.counting_again();
         let Some(counts) = &self.auto_identify.counts else {
             return;
@@ -2630,19 +2637,51 @@ impl App {
             return;
         }
         self.rename_rule.out_of_reach_from = from;
-        let away = self
-            .library
-            .games
-            .iter()
-            .filter(|game| {
-                counts
-                    .by_game
-                    .get(&game.archive.id)
-                    .is_some_and(|check| check.why == CheckWhy::Waiting(WaitingFor::FileAccess))
-            })
-            .map(|game| game.archive.absolute_path.clone())
-            .collect();
+        let mut away = std::collections::HashSet::new();
+        let mut left_out = std::collections::HashMap::new();
+        for game in &self.library.games {
+            // Only a game that waits: one that was read has its answer.
+            let Some(state) = counts
+                .states
+                .get(&game.archive.id)
+                .filter(|state| {
+                    state
+                        .check()
+                        .is_some_and(|check| matches!(check.why, CheckWhy::Waiting(_)))
+                })
+                .and_then(GameState::open_state)
+            else {
+                continue;
+            };
+            let path = || game.archive.absolute_path.clone();
+            match state {
+                CheckState::StorageUnavailable => {
+                    away.insert(path());
+                }
+                CheckState::ReadWhenAsked | CheckState::FormatNotSupported => {
+                    left_out.insert(path(), state);
+                }
+                _ => {}
+            }
+        }
         self.rename_rule.set_out_of_reach(away);
+        self.rename_rule.set_left_out_by_rule(left_out);
+    }
+
+    /// Gives the games of the Library where the collection's count places
+    /// them, once per count or library read. While a worker still holds the
+    /// library it waits for the next frame: the whole list is never copied.
+    pub(super) fn show_counted_states(&mut self) {
+        let made = self.auto_identify.counts_made;
+        let Some(counts) = &self.auto_identify.counts else {
+            return;
+        };
+        if self.library.counted_from == made {
+            return;
+        }
+        if let Some(library) = std::sync::Arc::get_mut(&mut self.library) {
+            library.take_counted(made, &counts.states);
+        }
     }
 
     /// An Undo that paused (library busy) and was finished from Rename Games
@@ -3132,6 +3171,8 @@ pub(super) enum NotReady {
     NoSuitableCatalogue,
     /// Its storage cannot be reached: nothing can be read until it is back.
     OutOfReach,
+    /// On network storage: read only when the person asks.
+    OnNetwork,
     CannotRenameHere,
     TitleOnly,
     /// Catalogues disagree, or the new name is taken.
@@ -3148,6 +3189,7 @@ impl NotReady {
             Self::CheckedNoMatch => "Checked: no match",
             Self::NoSuitableCatalogue => "Needs a catalogue",
             Self::OutOfReach => "Cannot be reached",
+            Self::OnNetwork => "On network storage",
             Self::CannotRenameHere => "Read-only here",
             Self::TitleOnly => "Keeps its name",
             Self::NeedsDecision => "Needs a decision",
@@ -3168,6 +3210,17 @@ pub(super) fn needs_no_catalogue_check(row: &RuleRow) -> bool {
 }
 
 impl RuleState {
+    /// The games no background check gets to; the pills follow a change.
+    pub(super) fn set_left_out_by_rule(
+        &mut self,
+        left_out: std::collections::HashMap<std::path::PathBuf, CheckState>,
+    ) {
+        if self.left_out_by_rule != left_out {
+            self.left_out_by_rule = left_out;
+            self.rows_made_again();
+        }
+    }
+
     /// The games whose storage cannot be reached; the pills follow a change.
     pub(super) fn set_out_of_reach(&mut self, away: std::collections::HashSet<std::path::PathBuf>) {
         if self.out_of_reach != away {
@@ -3301,7 +3354,6 @@ pub(super) fn arcade_sets_words(
 }
 
 pub(super) fn not_ready(state: &RuleState, row: &RuleRow) -> Option<NotReady> {
-    use archivefs_core::dat::game_check::CheckState;
     use archivefs_core::dat::rom_organisation::name_sources::RenameGroup;
     // Counted on its own line, never as "not ready".
     if row.preview.is_err() && needs_no_catalogue_check(row) {
@@ -3364,6 +3416,7 @@ pub(super) fn not_ready(state: &RuleState, row: &RuleRow) -> Option<NotReady> {
                 | CheckState::FormatNotSupported,
             ) => return Some(NotReady::NoSuitableCatalogue),
             Some(CheckState::StorageUnavailable) => return Some(NotReady::OutOfReach),
+            Some(CheckState::ReadWhenAsked) => return Some(NotReady::OnNetwork),
             _ => {}
         }
     }

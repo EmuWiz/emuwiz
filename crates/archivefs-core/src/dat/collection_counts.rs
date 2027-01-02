@@ -49,6 +49,9 @@ pub enum WaitingFor {
     /// On network storage, an archive mount that is not ready, or other
     /// storage that is read only when asked.
     NetworkStorage,
+    /// Lists are installed for its system, but none of them covers this kind
+    /// of file: checking it could not end in an answer, so it is not read.
+    KindNotListed,
 }
 
 /// Every current game in exactly one part. Used for the whole collection and
@@ -1009,8 +1012,8 @@ fn placed(facts: &Facts<'_>) -> Placed {
     } else if let Some((_, wait)) = plan.waiting_games.get(&id) {
         Placed::Waiting(match wait {
             FirstMatchWait::SystemUnknown => WaitingFor::SystemKnown,
+            FirstMatchWait::KindNotListed => WaitingFor::KindNotListed,
             FirstMatchWait::NoCatalogue
-            | FirstMatchWait::KindNotListed
             | FirstMatchWait::CatalogueUnusable(_)
             | FirstMatchWait::NeedsChoice { .. } => WaitingFor::Catalogue,
             FirstMatchWait::FileUnavailable | FirstMatchWait::StorageNotAnswering => {
@@ -1122,6 +1125,7 @@ mod placed_tests {
             Placed::Waiting(WaitingFor::Catalogue),
             Placed::Waiting(WaitingFor::FileAccess),
             Placed::Waiting(WaitingFor::NetworkStorage),
+            Placed::Waiting(WaitingFor::KindNotListed),
             Placed::UnsettledNoExactEntry,
             Placed::NoMatch,
             Placed::NeedsCheckingAgain {

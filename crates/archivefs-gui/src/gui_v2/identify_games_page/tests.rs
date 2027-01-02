@@ -716,7 +716,7 @@ fn the_cards_and_mr_wizzy_give_the_same_figures_in_the_same_words() {
         checked_no_match: 2,
         needs_checking_again: 3,
         ready_to_check: 3,
-        // On network storage a game is checked when asked: a first check too.
+        // On network storage a game waits for the person, not for its turn.
         waiting: [
             (WaitingFor::Catalogue, 5),
             (WaitingFor::FileAccess, 6),
@@ -730,12 +730,14 @@ fn the_cards_and_mr_wizzy_give_the_same_figures_in_the_same_words() {
     psx.tally.add(&part, false);
     assert_eq!(
         plain_result(&psx.tally),
-        "1 game content-verified, 4 awaiting first check, 3 checked before, to be checked again, 6 on storage \
+        "1 game content-verified, 3 awaiting first check, 3 checked before, to be checked again, \
+         1 on network storage, read when you ask, 6 on storage \
          that cannot be reached, 5 without a suitable catalogue, 2 checked, no catalogue match."
     );
     let words = advice(&[psx], Some((0, 0, 0))).unwrap().words;
     for same in [
-        "4 games are awaiting their first check.",
+        "3 games are awaiting their first check.",
+        "1 game is on network storage, which is read only when you ask.",
         "Another 3 games need checking again",
         "No suitable catalogue is available for another 5 games",
         "6 games are on storage that cannot be reached now.",

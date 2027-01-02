@@ -330,7 +330,9 @@ impl GameCounts {
             tried_again: all.tried_again_later + all.checked_again_later,
             waiting: waiting + compared,
             why_waiting: WhyWaiting {
-                no_catalogue: wait(WaitingFor::Catalogue) + compared,
+                no_catalogue: wait(WaitingFor::Catalogue)
+                    + wait(WaitingFor::KindNotListed)
+                    + compared,
                 system_unknown: wait(WaitingFor::SystemKnown),
                 file_away: wait(WaitingFor::FileAccess),
                 on_network: wait(WaitingFor::NetworkStorage),
@@ -514,7 +516,10 @@ pub fn systems_without_catalogue(counts: &CollectionCounts) -> Vec<SystemWithout
         .iter()
         .filter_map(|(system, part)| {
             let normal_list = counts.lists_for(system).map(|lists| lists.normal);
-            let mut games = part.waiting.get(&WaitingFor::Catalogue).copied();
+            let mut games = [WaitingFor::Catalogue, WaitingFor::KindNotListed]
+                .iter()
+                .filter_map(|why| part.waiting.get(why).copied())
+                .reduce(|one, other| one + other);
             if normal_list == Some(false) {
                 *games.get_or_insert(0) += part.checked_no_match + part.checked_unsettled;
             }

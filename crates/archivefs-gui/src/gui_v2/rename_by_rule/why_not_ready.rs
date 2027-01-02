@@ -24,6 +24,8 @@ use crate::ui::page_kit;
 pub(super) enum Cause {
     /// Not checked against a catalogue yet.
     NotChecked,
+    /// On network storage: read only when asked.
+    OnNetwork,
     /// Checked before; its lists changed since.
     CheckedBefore,
     /// Checked before; the file itself changed since.
@@ -74,6 +76,7 @@ pub(in crate::gui_v2) enum WhyAction {
 fn cause_of(state: CheckState) -> Option<Cause> {
     Some(match state {
         CheckState::NotCheckedYet => Cause::NotChecked,
+        CheckState::ReadWhenAsked => Cause::OnNetwork,
         CheckState::CheckedBefore => Cause::CheckedBefore,
         CheckState::CatalogueNotInstalled => Cause::NoCatalogue,
         CheckState::CatalogueInstalledButUnassigned => Cause::ListNotChosen,
@@ -144,6 +147,9 @@ pub(super) fn sentence(line: &Line) -> String {
     let n = games(line.games);
     match line.cause {
         Cause::NotChecked => format!("{system}: {n} awaiting first check."),
+        Cause::OnNetwork => {
+            format!("{system}: {n} on network storage, not checked yet: read only when you ask.")
+        }
         Cause::CheckedBefore => format!("{system}: {n} checked before, to be checked again."),
         Cause::FileChanged => {
             format!("{system}: {n} changed since the last check, to be checked again.")
@@ -238,7 +244,7 @@ fn button(ui: &mut egui::Ui, state: &RuleState, line: &Line, busy: bool) -> Opti
         format!("Check these {} games", line.games)
     };
     match line.cause {
-        Cause::NotChecked | Cause::CheckedBefore | Cause::FileChanged => ui
+        Cause::NotChecked | Cause::OnNetwork | Cause::CheckedBefore | Cause::FileChanged => ui
             .add_enabled(!busy, egui::Button::new(check_label))
             .clicked()
             .then(|| WhyAction::Check(line.paths.clone())),
@@ -618,6 +624,44 @@ mod tests {
             .set_outcome("/g/new1.chd".into(), GameOutcome::NotInCatalogue);
         assert_eq!(count(&state, RowFilter::OutOfReach), 0);
         assert_eq!(parts(&state), all);
+    }
+
+    /// Games no background check gets to are not "awaiting first check": one on
+    /// network storage has its own pill and a check to ask for, one of a kind
+    /// no list covers needs another list. An answer since then goes first.
+    #[test]
+    fn games_left_out_by_rule_never_await_their_first_check() {
+        use super::super::view::count_for_tests as count;
+        let mut state = page();
+        state.rows.retain(|row| !state.gone.contains(&row.source));
+        let (waiting, all) = (
+            count(&state, RowFilter::NotChecked),
+            count(&state, RowFilter::All),
+        );
+        let (network, kind) = (PathBuf::from("/g/new1.chd"), PathBuf::from("/g/new2.chd"));
+        state.set_left_out_by_rule(
+            [
+                (network.clone(), CheckState::ReadWhenAsked),
+                (kind.clone(), CheckState::FormatNotSupported),
+            ]
+            .into(),
+        );
+        assert_eq!(count(&state, RowFilter::NotChecked), waiting - 2);
+        assert_eq!(count(&state, RowFilter::OnNetwork), 1);
+        let parts: usize = RowFilter::PARTS
+            .iter()
+            .map(|part| count(&state, *part))
+            .sum();
+        assert_eq!(parts, all);
+        let found = lines(&state);
+        let line = |cause| found.iter().find(|line| line.cause == cause).unwrap();
+        assert_eq!(line(Cause::OnNetwork).paths, [network.clone()]);
+        assert!(sentence(line(Cause::OnNetwork)).contains("read only when you ask"));
+        assert!(line(Cause::KindNotListed).paths.contains(&kind));
+        state
+            .check_games
+            .set_outcome(network, GameOutcome::NotInCatalogue);
+        assert_eq!(count(&state, RowFilter::OnNetwork), 0);
     }
 
     /// A game read before and one never read, side by side: two groups, two

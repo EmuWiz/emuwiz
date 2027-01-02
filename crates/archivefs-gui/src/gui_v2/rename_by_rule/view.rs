@@ -528,6 +528,10 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
             (RowFilter::NeedsCatalogue, "No catalogue in use"),
             (RowFilter::FileChanged, "File changed"),
             (RowFilter::OutOfReach, "Storage cannot be reached"),
+            (
+                RowFilter::OnNetwork,
+                "On network storage, read when you ask",
+            ),
             (RowFilter::ReadOnlyHere, "Read-only here"),
             (RowFilter::KeepsName, "Keeps its name"),
             (RowFilter::ArcadeSet, "File name fixed by the arcade set"),
@@ -949,7 +953,14 @@ fn nothing_ready_words(state: &RuleState, ready: usize, busy: bool) -> Option<St
     if busy || ready > 0 {
         return rename_blocked_reason(ready, busy).map(str::to_owned);
     }
-    if count(state, RowFilter::NotChecked) + count(state, RowFilter::CheckedBefore) > 0 {
+    if [
+        RowFilter::NotChecked,
+        RowFilter::CheckedBefore,
+        RowFilter::OnNetwork,
+    ]
+    .iter()
+    .any(|part| count(state, *part) > 0)
+    {
         return rename_blocked_reason(ready, busy).map(str::to_owned);
     }
     Some(arcade_words(state).unwrap_or_else(|| {
@@ -1317,7 +1328,7 @@ fn groups_line(ui: &mut egui::Ui, state: &RuleState) {
 
 /// The groups in the order the line names them, each with what it means for
 /// the person.
-const GROUP_ORDER: [(super::NotReady, &str); 9] = [
+const GROUP_ORDER: [(super::NotReady, &str); 10] = [
     (
         super::NotReady::AwaitingFirstCheck,
         "awaiting first check (identification gets to them, nothing to do)",
@@ -1341,6 +1352,10 @@ const GROUP_ORDER: [(super::NotReady, &str); 9] = [
     (
         super::NotReady::OutOfReach,
         "on storage that cannot be reached (connect it, then they can be checked)",
+    ),
+    (
+        super::NotReady::OnNetwork,
+        "on network storage (not checked by itself; press Check)",
     ),
     (
         super::NotReady::CannotRenameHere,
@@ -1702,6 +1717,7 @@ fn checked_chip(
             Some(
                 group @ (super::NotReady::AwaitingFirstCheck
                 | super::NotReady::CheckedBefore
+                | super::NotReady::OnNetwork
                 | super::NotReady::VerificationRequired
                 | super::NotReady::CheckedNoMatch
                 | super::NotReady::NoSuitableCatalogue),
@@ -2559,7 +2575,11 @@ fn advice(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut Ca
             let line = if super::check_games::needs_a_catalogue(state) {
                 super::check_games::no_catalogue_wizzy_line(unchecked.len())
             } else {
-                super::check_games::wizzy_line(unchecked.len(), platform)
+                super::check_games::wizzy_line(
+                    unchecked.len(),
+                    platform,
+                    count(state, RowFilter::NotChecked) + count(state, RowFilter::OnNetwork) == 0,
+                )
             };
             if ready > 0 {
                 format!("I have new names for {}. {line}", games_word(ready))

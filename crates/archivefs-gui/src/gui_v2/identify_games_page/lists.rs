@@ -880,6 +880,7 @@ pub(super) fn row_label(check: &GameCheck, special_lists_only: bool) -> Option<(
             (3, archivefs_core::dat::game_check::CHECKED_BEFORE)
         }
         CheckWhy::Waiting(WaitingFor::Catalogue) => (4, "no suitable catalogue available"),
+        CheckWhy::Waiting(WaitingFor::KindNotListed) => (4, "no list covers this kind of file"),
         CheckWhy::Waiting(WaitingFor::FileAccess) => (4, "file not reachable now"),
         CheckWhy::Waiting(WaitingFor::NetworkStorage) => {
             (4, "on network storage, read when you ask")
