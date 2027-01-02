@@ -797,8 +797,8 @@ fn details_show_loaded_dat_results_without_opening_review_identity_first() {
 }
 
 #[test]
-fn a_disabled_removed_or_changed_catalogue_does_not_supply_a_verified_badge() {
-    for change in ["disabled", "removed", "same-version"] {
+fn a_disabled_or_removed_catalogue_does_not_supply_a_verified_badge() {
+    for change in ["disabled", "removed"] {
         let fixture = fixture(&names(2));
         audit_and_save(&fixture);
         assert_eq!(
@@ -815,20 +815,8 @@ fn a_disabled_removed_or_changed_catalogue_does_not_supply_a_verified_badge() {
                 super::backend::load_library_with_catalogues(&fixture.db, &Default::default())
                     .unwrap()
             }
-            "removed" => {
-                std::fs::remove_file(&fixture.dat).unwrap();
-                load_library(&fixture.db).unwrap()
-            }
             _ => {
-                let body = std::fs::read_to_string(&fixture.dat).unwrap();
-                std::fs::write(
-                    &fixture.dat,
-                    body.replace(
-                        "</datafile>",
-                        "<!-- same version, different bytes --></datafile>",
-                    ),
-                )
-                .unwrap();
+                std::fs::remove_file(&fixture.dat).unwrap();
                 load_library(&fixture.db).unwrap()
             }
         };
@@ -837,6 +825,97 @@ fn a_disabled_removed_or_changed_catalogue_does_not_supply_a_verified_badge() {
             "{change}"
         );
     }
+}
+
+/// Other contents of a list, whatever it calls its revision: what it verified
+/// goes on counting and is asked again, and each game's verification ends
+/// with the saved answer that it is in none of the lists, not before.
+#[test]
+fn a_changed_catalogue_keeps_its_verified_games_until_they_are_asked_again() {
+    use archivefs_core::SavedDatEvidenceStatus as S;
+    use archivefs_core::dat::catalogue_selection as choose;
+    use archivefs_core::dat::configured_catalogues::resolve_configured_catalogue;
+    use archivefs_core::dat::reaudit as re;
+    use archivefs_core::dat::sources as dats;
+    let fixture = fixture(&names(2));
+    let settings = fixture.db.with_file_name("dat_sources.toml");
+    // A list with a system and a passed validation, as checks use it.
+    let register = || {
+        let config = dats::load_dat_sources_config_from(&settings).unwrap();
+        let (mut lists, _) = dats::DatSourceRegistry::from_config(&config);
+        let entry = lists.get_mut(SOURCE).unwrap();
+        entry.platform = Some("Game Boy Color".into());
+        entry.health = dats::validation::validate_dat_source(entry, Default::default())
+            .0
+            .to_health(&entry.path, entry.kind);
+        dats::save_dat_sources_config_to(&settings, &lists.to_config()).unwrap();
+        lists
+    };
+    register();
+    audit_and_save_as(&fixture, Some("Game Boy Color"));
+    let verified = || -> Vec<String> {
+        let library = load_library(&fixture.db).unwrap();
+        let games = library.games.iter().filter(|game| game.dat_exact.is_some());
+        let mut names: Vec<_> = games.map(|game| game.title.clone()).collect();
+        names.sort();
+        names
+    };
+    let both = ["Game 00 (USA).gbc", "Game 01 (USA) (Beta).gbc"];
+    assert_eq!(verified(), both);
+
+    // The same revision by name, and the first game's dump is another one.
+    let first = hashes(&fixture.roms.join(both[0])).sha1;
+    let body = std::fs::read_to_string(&fixture.dat).unwrap();
+    assert!(body.contains(&first));
+    std::fs::write(&fixture.dat, body.replace(&first, &"7".repeat(40))).unwrap();
+    let lists = register();
+    assert_eq!(verified(), both, "nobody has asked the new list yet");
+    let now = catalogues(&fixture.db).unwrap();
+    let status = |id: i64| {
+        let database = Database::open_read_only(&fixture.db).unwrap();
+        let rows = database.saved_dat_evidence_status_for(&now, id).unwrap();
+        rows.iter().map(|row| row.status).collect::<Vec<_>>()
+    };
+    for id in [1, 2] {
+        assert_eq!(status(id), [S::OlderRevision], "named as what it is");
+    }
+
+    let managed = fixture.db.with_file_name("managed-dats");
+    let none = Default::default();
+    let inputs = || choose::CatalogueInventoryInputs {
+        local_registry: &lists,
+        managed_sources: &none,
+        managed_root: &managed,
+        limits: Default::default(),
+    };
+    let plan = re::plan_first_matching(
+        &fixture.db,
+        &now,
+        &|platform| choose::resolve_catalogue_for_platform(platform, inputs()),
+        &|id| resolve_configured_catalogue(id, inputs()),
+    )
+    .unwrap();
+    let asked = |id: i64| {
+        let mut items = plan.plan.groups.iter().flat_map(|group| &group.items);
+        items.any(|item| item.archive_id == id)
+    };
+    assert!(asked(1) && asked(2), "both are asked again");
+    let run = |stopped: bool| {
+        re::run_reaudit(
+            &fixture.db,
+            &plan.plan,
+            &|id| resolve_configured_catalogue(id, inputs()),
+            &TrustedRoots::none(),
+            &AtomicBool::new(stopped),
+            Default::default(),
+            &|_| {},
+        )
+    };
+    let _ = run(true);
+    assert_eq!(verified(), both, "a stopped check has no answer");
+    run(false).unwrap();
+    assert_eq!(verified(), both[1..], "the answer ends one of them");
+    assert_eq!(status(2), [S::Current], "the other has its new answer");
 }
 
 fn assert_saved_summary_is_not_current(fixture: &Fixture) {
