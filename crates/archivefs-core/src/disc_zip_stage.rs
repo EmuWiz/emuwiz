@@ -157,7 +157,10 @@ pub fn stage_disc_for_play(
         }
     }
     let mount = match mode {
-        DiscPlayMode::Automatic => !disc.needs_copy(),
+        // A Ratarmount that can read this ZIP wrongly: unpacked instead.
+        DiscPlayMode::Automatic => {
+            !disc.needs_copy() && crate::archive_mount_stage::faulty_reader(zip).is_none()
+        }
         DiscPlayMode::Mount if disc.needs_copy() => {
             return Err(format!(
                 "{} Choose Automatic or Temporary extraction for this disc.",

@@ -191,6 +191,10 @@ fn not_opened(path: &Path, system: &str, refusal: Checked<Option<MountRefusal>>)
             told.title = "Your Ratarmount can't be trusted to read this ZIP correctly";
             play_a_copy(&mut told, path, system);
             told.technical.push(format!("Ratarmount: {why}"));
+            told.why = "Your game file was found. This Ratarmount can mix up data in a ZIP like this one. Playing one game alone usually works; a corrected Ratarmount always does (see Technical details).";
+            if told.fix != Some(ReadinessAction::PrepareCopy) {
+                told.fix = Some(ReadinessAction::PlayOnceAnyway);
+            }
         }
         Checked::Known(Some(MountRefusal::NotFromZip)) => {
             told.title = "EmuWiz can't play this disc from inside a ZIP yet";

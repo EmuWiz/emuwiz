@@ -534,6 +534,18 @@ fn a_zip_the_ratarmount_in_use_can_read_wrongly_is_not_mounted() {
     let told = backend.mount_for_play(&disc, base.path()).unwrap_err();
     assert!(told.to_string().contains("3.12.3"), "{told}");
     assert!(!mounted.exists(), "never asked to mount it");
+    // Chosen for one game: then, and for that file only, it is asked.
+    assert!(!chosen_once(&disc));
+    play_once_although_faulty(&disc);
+    assert!(chosen_once(&disc));
+    assert!(!chosen_once(&base.path().join("another.zip")));
+    backend
+        .clone()
+        .although_faulty()
+        .mount_for_play(&disc, base.path())
+        .unwrap();
+    assert!(mounted.exists());
+    assert!(backend.refusal(&disc).is_some(), "nothing was remembered");
     // Every other archive goes to it as before.
     let other = base.path().join("one.zip");
     write_zip(&other, &[("a.bin", b"x")]);

@@ -6,11 +6,11 @@
 //! one of them can hand out wrong bytes for such a ZIP, a disc with several
 //! tracks for example, without any error. Every other archive is read right.
 //!
-//! So a program is judged by the Python it says it runs on, never by where it
-//! is. The person may name a corrected one in the configuration
-//! ([`SETTING`]); it is used for every archive. A ZIP that is exposed to the
-//! fault is never mounted with a program known to have it: then it is said
-//! why, and what helps.
+//! So a program is judged by what its Python does with such a ZIP, tried once
+//! in memory, or else by the version it says it runs on; never by where it
+//! is. The person may name a corrected one ([`SETTING`]); it is used for every
+//! archive. A ZIP that is exposed to the fault is not mounted without a word
+//! by a program known to have it: then it is said why, and what helps.
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -23,14 +23,42 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::dat::archive::limits::ArchiveLimits;
 use crate::dat::archive::zip_preflight::preflight_zip;
 
-/// The optional setting in `config.toml`, beside `ratarmount_bin`.
-pub const SETTING: &str = "ratarmount_corrected_bin";
+/// The optional setting: a file of one line beside `config.toml`, the path of
+/// the corrected program. Not in `config.toml`, which earlier EmuWiz versions
+/// write anew without the lines they do not know.
+pub const SETTING: &str = "ratarmount_corrected_program.txt";
 
 /// An AppImage unpacks itself on its first start.
 const ANSWER_WITHIN: Duration = Duration::from_secs(10);
 const ANSWER_LIMIT: u64 = 64 * 1024;
 
 type Python = (u32, u32, u32);
+
+/// What is known about a program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Judged {
+    faulty: bool,
+    python: Option<Python>,
+}
+
+impl Judged {
+    fn named(self) -> String {
+        self.python
+            .map_or_else(String::new, |(a, b, c)| format!(" (Python {a}.{b}.{c})"))
+    }
+}
+
+/// The fault itself, on a small ZIP in memory: an uncompressed file, another
+/// one read in between, a step forward.
+const TRIAL: &str = r#"
+import io, zipfile
+d = bytes(i % 251 for i in range(100000)); b = io.BytesIO()
+with zipfile.ZipFile(b, "w") as z:
+    z.writestr("a", d); z.writestr("b", d[::-1])
+z = zipfile.ZipFile(b); f = z.open("a"); g = z.open("b")
+f.read(10); g.read(9000); f.seek(50000)
+print("reads right" if f.read(99) == d[50000:50099] else "reads wrong")
+"#;
 
 fn has_the_fault(python: Python) -> bool {
     matches!(python, (3, 12, 0..=8) | (3, 13, 0..=1))
@@ -45,7 +73,7 @@ pub(crate) fn choose(
     own: Option<&str>,
     archive: &Path,
 ) -> Result<String, String> {
-    choose_with(configured, corrected, own, &|| exposed(archive), &python_of)
+    choose_with(configured, corrected, own, &|| exposed(archive), &judge)
 }
 
 fn choose_with(
@@ -53,16 +81,16 @@ fn choose_with(
     corrected: Option<&str>,
     own: Option<&str>,
     exposed: &dyn Fn() -> bool,
-    python_of: &dyn Fn(&str) -> Option<Python>,
+    judge: &dyn Fn(&str) -> Option<Judged>,
 ) -> Result<String, String> {
-    let right = |program: &&str| python_of(program).is_some_and(|python| !has_the_fault(python));
+    let right = |program: &&str| judge(program).is_some_and(|judged| !judged.faulty);
     if let Some(program) = corrected.filter(right) {
         return Ok(program.to_string());
     }
     if !exposed() {
         return Ok(configured.to_string());
     }
-    let Some(python) = python_of(configured).filter(|python| has_the_fault(*python)) else {
+    let Some(judged) = judge(configured).filter(|judged| judged.faulty) else {
         return Ok(configured.to_string());
     };
     if let Some(program) = own.filter(right) {
@@ -75,8 +103,8 @@ fn choose_with(
         None => String::new(),
     };
     Err(format!(
-        "this ZIP holds several files, some stored without compression, and the Ratarmount in use (Python {}.{}.{}) can give wrong data for those without saying so.{named} A Ratarmount that runs on Python 3.12.9, 3.13.2 or newer reads it correctly: update yours, or name one as {SETTING} in EmuWiz's config.toml",
-        python.0, python.1, python.2
+        "this ZIP holds several files, some stored without compression, and the Ratarmount in use{} can give wrong data for those without saying so.{named} A Ratarmount that runs on Python 3.12.9, 3.13.2 or newer reads it correctly: update yours, or put the path of one in {SETTING}, in the folder of EmuWiz's config.toml",
+        judged.named()
     ))
 }
 
@@ -123,24 +151,61 @@ fn found(program: &str) -> Option<PathBuf> {
         .find(|path| path.is_file())
 }
 
-/// The Python `program` runs on, from its own `--version`; asked once for as
-/// long as the program is the same file. `None` when it does not say.
-fn python_of(program: &str) -> Option<Python> {
+/// What `program` does; found out once for as long as it is the same file.
+/// `None` when neither its Python nor its version can be asked.
+fn judge(program: &str) -> Option<Judged> {
     type Key = (PathBuf, u64, Option<SystemTime>);
-    static KNOWN: OnceLock<Mutex<HashMap<Key, Python>>> = OnceLock::new();
+    static KNOWN: OnceLock<Mutex<HashMap<Key, Judged>>> = OnceLock::new();
     let path = found(program)?;
     let metadata = path.metadata().ok()?;
     let key = (path.clone(), metadata.len(), metadata.modified().ok());
     let known = KNOWN.get_or_init(Default::default);
-    if let Some(python) = known.lock().ok().and_then(|known| known.get(&key).copied()) {
-        return Some(python);
+    if let Some(judged) = known.lock().ok().and_then(|known| known.get(&key).copied()) {
+        return Some(judged);
     }
+    let python = answer(Command::new(&path).arg("--version"))
+        .as_deref()
+        .and_then(python_said);
+    let tried = its_python(&path)
+        .and_then(|mut python| answer(python.arg("-c").arg(TRIAL)))
+        .and_then(|said| match said.trim() {
+            "reads right" => Some(false),
+            "reads wrong" => Some(true),
+            _ => None,
+        });
     // No answer may be a slow moment: not remembered.
-    let python = python_said(&version_text(&path)?)?;
+    let judged = Judged {
+        faulty: tried.or_else(|| python.map(has_the_fault))?,
+        python,
+    };
     if let Ok(mut known) = known.lock() {
-        known.insert(key, python);
+        known.insert(key, judged);
     }
-    Some(python)
+    Some(judged)
+}
+
+/// The Python a script names in its first line. `None` for any other program
+/// (an AppImage, a wrapper).
+fn its_python(program: &Path) -> Option<Command> {
+    let mut start = [0_u8; 512];
+    let mut file = std::fs::File::open(program).ok()?;
+    let read = file.read(&mut start).ok()?;
+    let line = std::str::from_utf8(start[..read].split(|byte| *byte == b'\n').next()?).ok()?;
+    let mut words = line.strip_prefix("#!")?.split_whitespace();
+    let runs = words.next()?;
+    let rest: Vec<&str> = words.collect();
+    let python = |path: &str| {
+        path.rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .starts_with("python")
+    };
+    if !python(runs) && !(runs.ends_with("/env") && rest.first().is_some_and(|name| python(name))) {
+        return None;
+    }
+    let mut command = Command::new(runs);
+    command.args(rest);
+    Some(command)
 }
 
 /// "cpython 3.12.3" in what `--version` prints.
@@ -161,10 +226,9 @@ fn python_said(text: &str) -> Option<Python> {
     })
 }
 
-/// Started as a mount is started, so that it is the same Python.
-fn version_text(program: &Path) -> Option<String> {
-    let mut child = Command::new(program)
-        .arg("--version")
+/// What `command` prints, started as a mount is started.
+fn answer(command: &mut Command) -> Option<String> {
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -192,24 +256,24 @@ fn version_text(program: &Path) -> Option<String> {
     }
 }
 
-/// The corrected program the configuration names, if it does.
-pub(crate) fn corrected_in_config() -> Option<String> {
-    let path = crate::default_config_path().ok()?;
-    crate::corrected_ratarmount_from(&path)
+/// The corrected program the person named (see [`SETTING`]), if they did.
+pub(crate) fn corrected_named() -> Option<String> {
+    let path = crate::app_dirs::config_path(SETTING).ok()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let program = text.lines().next().unwrap_or_default().trim();
+    (!program.is_empty()).then(|| program.to_string())
 }
 
 /// One line for the setup check: what the named corrected program is.
 pub(crate) fn about_corrected(program: &str) -> Result<String, String> {
-    match python_of(program) {
-        Some(python) if has_the_fault(python) => Err(format!(
-            "{SETTING} names {program}, which runs on Python {}.{}.{} and has the same ZIP fault; it is not used",
-            python.0, python.1, python.2
+    match judge(program) {
+        Some(judged) if judged.faulty => Err(format!(
+            "{SETTING} names {program}{}, which has the same ZIP fault; it is not used",
+            judged.named()
         )),
-        Some((a, b, c)) => Ok(format!(
-            "{program} is used for archives (Python {a}.{b}.{c})"
-        )),
+        Some(judged) => Ok(format!("{program} is used for archives{}", judged.named())),
         None => Err(format!(
-            "{SETTING} names {program}, which was not found or does not say which Python it runs on; it is not used"
+            "{SETTING} names {program}, which was not found or cannot be tried; it is not used"
         )),
     }
 }
@@ -243,13 +307,19 @@ mod tests {
 
     #[test]
     fn an_exposed_zip_is_never_given_to_a_program_known_to_have_the_fault() {
-        let python = |program: &str| match program {
-            "old" | "old-too" => Some((3, 12, 3)),
-            "new" => Some((3, 14, 8)),
-            _ => None,
+        let judge = |program: &str| {
+            let (faulty, python) = match program {
+                "old" | "old-too" => (true, (3, 12, 3)),
+                "new" => (false, (3, 14, 8)),
+                _ => return None,
+            };
+            Some(Judged {
+                faulty,
+                python: Some(python),
+            })
         };
         let choose = |configured: &str, corrected: Option<&str>, own: Option<&str>, exposed| {
-            choose_with(configured, corrected, own, &|| exposed, &python)
+            choose_with(configured, corrected, own, &|| exposed, &judge)
         };
         let ok = |program: &str| Ok(program.to_string());
         // The corrected one is preferred for every archive.
@@ -320,12 +390,56 @@ mod tests {
         };
         let name = program.to_str().unwrap();
         write("3.12.3");
-        assert_eq!(python_of(name), Some((3, 12, 3)));
-        assert_eq!(python_of(name), Some((3, 12, 3)));
+        let old = Judged {
+            faulty: true,
+            python: Some((3, 12, 3)),
+        };
+        assert_eq!(judge(name), Some(old));
+        assert_eq!(judge(name), Some(old));
         assert_eq!(std::fs::read_to_string(&asked).unwrap().lines().count(), 1);
         write("3.14.10");
-        assert_eq!(python_of(name), Some((3, 14, 10)));
+        assert!(!judge(name).unwrap().faulty);
         assert!(about_corrected(name).unwrap().contains("3.14.10"));
         assert!(about_corrected("/nowhere/ratarmount").is_err());
+    }
+    /// What its Python does decides, whatever number it gives: a distribution
+    /// may have corrected an old one.
+    #[test]
+    fn what_a_program_does_counts_before_the_version_it_gives() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let python = dir.path().join("python3-made-up");
+        let program = dir.path().join("ratarmount");
+        for (does, faulty) in [("right", false), ("wrong", true)] {
+            // Given "-c" it answers the trial, else its version.
+            let text = format!(
+                "#!/bin/sh\n[ \"$1\" = -c ] && echo 'reads {does}' || echo 'cpython 3.12.3'\n"
+            );
+            std::fs::write(&python, text).unwrap();
+            std::fs::write(&program, format!("#!{}\n# {does}\n", python.display())).unwrap();
+            for file in [&python, &program] {
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let Some(mut command) = its_python(&program) else {
+                panic!("a script names its Python");
+            };
+            let said = answer(command.arg("-c").arg(TRIAL)).unwrap();
+            assert_eq!(said.trim(), format!("reads {does}"));
+            assert_eq!(said.contains("wrong"), faulty);
+        }
+        let wrapper = dir.path().join("wrapper");
+        std::fs::write(&wrapper, "#!/bin/sh\nexec true\n").unwrap();
+        assert!(its_python(&wrapper).is_none());
+        // The trial itself, where there is a Python: its number says which.
+        let Some(number) = answer(Command::new("python3").args([
+            "-c",
+            "import sys; print('cpython %d.%d.%d' % sys.version_info[:3])",
+        ])) else {
+            return;
+        };
+        let said = answer(Command::new("python3").args(["-c", TRIAL])).unwrap();
+        if !has_the_fault(python_said(&number).unwrap()) {
+            assert_eq!(said.trim(), "reads right");
+        }
     }
 }
