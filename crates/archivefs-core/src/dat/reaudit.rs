@@ -3522,7 +3522,9 @@ fn newest_revisions_first(seen: &[Seen], ranks: &[u8]) -> Option<Vec<Seen>> {
                 !newest.is_empty() && !newest.iter().any(|one| name(*one) == name(index))
             }
             _ if older(index) => !by_newest.is_empty(),
-            Seen::SomeOfIt => newest.is_empty() && !above(&by_older, index).is_empty(),
+            Seen::SomeOfIt | Seen::NotWhole => {
+                newest.is_empty() && !above(&by_older, index).is_empty()
+            }
             _ => false,
         }
     };

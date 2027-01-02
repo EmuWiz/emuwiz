@@ -146,7 +146,7 @@ mod libretro_card;
 pub(crate) mod long_list;
 mod native_verification;
 mod no_intro_check;
-mod pack_autodetect;
+pub(crate) mod pack_autodetect;
 mod pack_check;
 mod platform_corrections_panel;
 mod put_back;
@@ -4674,7 +4674,7 @@ impl DatSourcesPageState {
         }
         if let Some(job) = &self.tosec_job {
             return Some(DatBackgroundActivity {
-                title: "Preparing TOSEC catalogues",
+                title: "Preparing catalogues",
                 detail: job.detail.clone(),
                 cancel: job.cancel.clone(),
             });

@@ -38,6 +38,8 @@ pub(super) struct State {
     receiver: Option<Receiver<Outcomes>>,
     /// The background check of the registered TOSEC packs, run beside it.
     packs: Option<Receiver<PackCheck>>,
+    /// Whether the page of catalogues is needed for something it takes in.
+    take_in: Option<Receiver<bool>>,
     /// Compatible catalogues added automatically, run after the pack check.
     catalogues: Option<Receiver<CatalogueRun>>,
     /// Lists downloaded earlier that are not in the catalogue list, for a
@@ -444,6 +446,22 @@ fn production_pack_check() -> PackCheck {
     Ok(check_registered_packs(&packs, &stamps, &owned))
 }
 
+/// Whether the page of catalogues has something to take in by itself.
+fn something_to_take_in() -> bool {
+    let state = archivefs_core::dat::auto_catalogues::default_state_path();
+    let list = archivefs_core::dat::sources::default_dat_sources_config_path();
+    let downloads =
+        std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join("Downloads"));
+    let (Ok(state), Ok(list)) = (state, list) else {
+        return false;
+    };
+    crate::dat_sources_page::pack_autodetect::has_something_to_take_in(
+        &state,
+        &list,
+        downloads.as_deref(),
+    )
+}
+
 /// The one line Activity shows for a pack check that found something.
 pub(super) fn pack_check_summary(
     report: &archivefs_core::dat::tosec_release_pack::background::PackCheckReport,
@@ -712,6 +730,7 @@ impl super::App {
                 super::backend::spawn_worker(move || {
                     let _ = sender.send(production_pack_check());
                 });
+                self.look_for_lists_to_take_in(something_to_take_in, context);
                 self.start_auto_catalogues(production_auto_catalogues, context);
             }
         }
@@ -719,6 +738,7 @@ impl super::App {
             self.start_auto_catalogues_when_turned_on(production_auto_catalogues, context);
         }
         self.poll_pack_check();
+        self.poll_lists_to_take_in(context);
         self.poll_pack_notes();
         let entered = self.poll_auto_catalogues(context);
         self.show_added_lists();
@@ -825,6 +845,44 @@ impl super::App {
     /// Takes the pack check's answer: refreshed lists are adopted (into the
     /// open DAT page, or the saved file when the page is not open), offers
     /// are announced. Nothing is ticked or added, no result is touched.
+    pub(super) fn look_for_lists_to_take_in(
+        &mut self,
+        look: impl FnOnce() -> bool + Send + 'static,
+        context: &eframe::egui::Context,
+    ) {
+        let (sender, receiver) = mpsc::channel();
+        self.dat_auto_update.take_in = Some(receiver);
+        let context = context.clone();
+        super::backend::spawn_worker(move || {
+            let _ = sender.send(look());
+            context.request_repaint();
+        });
+    }
+
+    /// Registered folders and new packs are taken in by the page of
+    /// catalogues, whatever page is open: it is made here when one waits.
+    fn poll_lists_to_take_in(&mut self, context: &eframe::egui::Context) {
+        let Some(receiver) = &self.dat_auto_update.take_in else {
+            return;
+        };
+        let waits = match receiver.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            waits => waits.unwrap_or(false),
+        };
+        self.dat_auto_update.take_in = None;
+        if waits {
+            let workflows = self.native_workflows.get_or_insert_with(|| {
+                Box::new(super::native_workflows::NativeWorkflows::new(
+                    context.clone(),
+                ))
+            });
+            if let Err(error) = workflows.app.ensure_dat_sources_page_loaded() {
+                log::info!("catalogues to take in: {error}");
+            }
+            context.request_repaint();
+        }
+    }
+
     fn poll_pack_check(&mut self) {
         let Some(receiver) = &self.dat_auto_update.packs else {
             return;

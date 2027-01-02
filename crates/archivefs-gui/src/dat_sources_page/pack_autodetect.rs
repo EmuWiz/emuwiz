@@ -16,6 +16,43 @@ use archivefs_core::dat::pack_detect::{DetectedPack, DetectedPackKind, detect_pa
 use archivefs_core::dat::tosec_release_pack::attempts;
 use archivefs_core::source_availability::{Bounded, StorageWatch};
 
+/// Whether the page of catalogues has something to take in by itself: a pack
+/// in `downloads` that it did not act on yet, or a folder of lists that was
+/// registered as one entry. The page is made when it is first needed, and a
+/// person who stays on another one would wait for these for ever. Waits for
+/// the files: for a worker, not the window's thread.
+pub(crate) fn has_something_to_take_in(
+    state_path: &Path,
+    registry_path: &Path,
+    downloads: Option<&Path>,
+) -> bool {
+    let Ok(state) = AutoState::load(state_path) else {
+        return false;
+    };
+    if !state.enabled {
+        return false;
+    }
+    let folder = archivefs_core::dat::sources::load_dat_sources_config_from(registry_path)
+        .map(|config| DatSourceRegistry::from_config(&config).0)
+        .is_ok_and(|registry| {
+            registry.entries().iter().any(|entry| {
+                entry.enabled
+                    && entry.kind == DatSourceKind::Folder
+                    && entry.health.state() == DatHealthState::NotChecked
+                    && matches!(
+                        StorageWatch::shared().stat_waiting(&entry.path, true),
+                        Bounded::Answered(_)
+                    )
+            })
+        });
+    folder
+        || downloads.is_some_and(|downloads| {
+            detect_packs(downloads)
+                .iter()
+                .any(|pack| !state.packs_seen.contains(&pack.seen_key()))
+        })
+}
+
 /// What the look at a start found: an import to do again, the packs in
 /// Downloads, and what was brought up to date in the saved list.
 pub(super) type FoundAtStart = (

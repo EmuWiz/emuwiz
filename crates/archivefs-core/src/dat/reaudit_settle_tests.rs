@@ -587,6 +587,10 @@ fn an_older_revision_and_a_newer_one_never_make_each_others_discs_doubtful() {
         verified_by(&[Seen::SomeOfIt, disc()], &[newest, older]),
         [1]
     );
+    assert_eq!(
+        verified_by(&[Seen::NotWhole, disc()], &[newest, older]),
+        [1]
+    );
     assert_eq!(verified_by(&[Seen::NoEntry, disc()], &[newest, older]), [1]);
     // An unofficial list does not take the name from an official one's past.
     assert_eq!(verified_by(&[other(), disc()], &[low, older]), [1]);

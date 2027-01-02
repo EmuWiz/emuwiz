@@ -392,6 +392,11 @@ pub fn consulted_lists(inputs: CatalogueInventoryInputs<'_>) -> ConsultedLists {
                 .into_iter()
                 .partition::<Vec<_>, _>(|list| older_parts.contains(&list.name));
             lists.asked = asked;
+            for list in &mut lists.installed {
+                if older.iter().any(|one| one.name == list.name) {
+                    list.left_out.get_or_insert(LeftOut::TooMany);
+                }
+            }
             lists
                 .left_out
                 .extend(older.into_iter().map(|list| (LeftOut::TooMany, list.name)));
