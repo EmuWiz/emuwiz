@@ -185,6 +185,13 @@ fn title_carries(
         if set_by_the_person.get(&pair.twin) == Some(&twin.0) {
             continue;
         }
+        // Of several files of one game, the first title the person set.
+        if carries
+            .iter()
+            .any(|known: &TitleCarry| known.twin == pair.twin)
+        {
+            continue;
+        }
         carries.push(TitleCarry {
             old: pair.old,
             twin: pair.twin,
@@ -301,6 +308,26 @@ fn still_a_pair(
     files: &HashMap<PathBuf, RecordedFile>,
     read: &RommChecksums,
 ) -> Result<Option<&'static str>> {
+    if pair.basis == Basis::PartOfScummVmGame {
+        let inside = tx
+            .query_row(
+                "SELECT o.absolute_path_cached, g.absolute_path_cached \
+                 FROM archives o JOIN archives g ON g.source_folder_id=o.source_folder_id \
+                 JOIN source_folders s ON s.id=g.source_folder_id \
+                 WHERE o.id=?1 AND g.id=?2 AND g.archive_kind='scummvm_directory' \
+                 AND o.archive_kind NOT IN ('scummvm_directory','installed_game') \
+                 AND g.last_verified_missing_at IS NULL AND s.removed_from_config_at IS NULL",
+                [pair.old, pair.twin],
+                |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+            )
+            .optional()
+            .map_err(|e| db_error("revalidate a file of a game", e))?
+            .is_some_and(|(file, game)| {
+                file.strip_prefix(game.as_slice())
+                    .is_some_and(|rest| rest.len() > 1 && rest[0] == b'/')
+            });
+        return Ok((!inside).then_some("the game it is part of is not listed any more"));
+    }
     // A stored checksum that differs shows two different files: never combine.
     let hashes = |id: i64| -> Result<(String, String)> {
         tx.query_row(
@@ -379,6 +406,8 @@ fn still_a_pair(
                 return Ok(Some("EmuWiz's rename history no longer records that move"));
             }
         }
+        // Settled above.
+        Basis::PartOfScummVmGame => {}
         Basis::SameRecordedFile => {
             if !described()? {
                 return Ok(Some(
@@ -1134,6 +1163,33 @@ pub fn combine_runs(database: &Path) -> Vec<CombineRun> {
     runs
 }
 
+/// Files of ScummVM games that the person put back as entries of their own:
+/// they are not joined with their game again.
+pub(crate) fn parts_put_back(database: &Path) -> HashSet<i64> {
+    let (Some(folder), Some(name)) = (database.parent(), database.file_name()) else {
+        return HashSet::new();
+    };
+    let prefix = format!("{}.combine-records-", name.to_string_lossy());
+    let part = Basis::PartOfScummVmGame.label();
+    fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with(&prefix) && name.ends_with(".json")
+        })
+        .filter_map(|entry| read_receipt(&entry.path()).ok())
+        .filter(|receipt| {
+            receipt.database_path == database && receipt.state == ReceiptState::Undone
+        })
+        .flat_map(|receipt| receipt.proofs)
+        .filter(|(_, proof)| proof == part)
+        .map(|(old, _)| old)
+        .collect()
+}
+
 /// Old record to the one it was combined into, over every combine that still
 /// stands. Receipts can be large, so they are read again only when one was
 /// added or changed.
@@ -1180,7 +1236,21 @@ pub(crate) fn combined_into(database: &Path) -> Arc<HashMap<i64, i64>> {
     let pairs: Arc<HashMap<i64, i64>> = Arc::new(
         receipts
             .into_iter()
-            .flat_map(|receipt| receipt.pairs)
+            .flat_map(|receipt| {
+                // A file of a ScummVM game was never that game: what is known
+                // about playing the one says nothing about the other.
+                let part = Basis::PartOfScummVmGame.label();
+                let parts: HashSet<i64> = receipt
+                    .proofs
+                    .iter()
+                    .filter(|(_, proof)| proof == part)
+                    .map(|(old, _)| *old)
+                    .collect();
+                receipt
+                    .pairs
+                    .into_iter()
+                    .filter(move |(old, _)| !parts.contains(old))
+            })
             .collect(),
     );
     known.insert(database.to_path_buf(), (seen, pairs.clone()));

@@ -72,6 +72,10 @@ pub enum Basis {
     /// drive, size and date), and it is the twin's file now. Proof of a
     /// move, not of the content.
     SameRecordedFile,
+    /// The old record is a file inside the folder of the twin, a game ScummVM
+    /// recognised: a part of that game, not a game of its own. Not a move, and
+    /// nothing read from the file says anything about the game.
+    PartOfScummVmGame,
 }
 
 impl Basis {
@@ -102,6 +106,7 @@ impl Basis {
             Self::SameRecordedFile => {
                 "moved: the same file on the drive, by the number EmuWiz recorded when it renamed it"
             }
+            Self::PartOfScummVmGame => "a file of this ScummVM game",
         }
     }
 }

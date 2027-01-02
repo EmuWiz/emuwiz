@@ -29,6 +29,7 @@ mod recorded_files;
 pub mod relocation;
 pub(crate) mod romm_checksums;
 pub mod romm_import;
+pub mod scummvm_parts;
 
 pub(crate) use recorded_files::describes as describes_recorded_file;
 

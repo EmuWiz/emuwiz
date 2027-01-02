@@ -6,6 +6,15 @@ use std::os::unix::ffi::OsStrExt;
 
 use super::*;
 
+/// An entry of a game folder that has ScummVM games.
+pub(crate) struct EntryBesideGames {
+    pub(crate) id: i64,
+    pub(crate) source: i64,
+    pub(crate) path: PathBuf,
+    /// A folder listed as a ScummVM game, not a file.
+    pub(crate) scummvm_game: bool,
+}
+
 impl Database {
     /// Every record id in the library.
     pub(crate) fn all_record_ids(&self) -> Result<Vec<i64>> {
@@ -148,6 +157,40 @@ impl Database {
             ids.extend(found);
         }
         Ok(ids.into_iter().collect())
+    }
+
+    /// The listed ScummVM games, and every file listed in the same game folders.
+    pub(crate) fn entries_beside_scummvm_games(&self) -> Result<Vec<EntryBesideGames>> {
+        let mut statement = self
+            .connection
+            .prepare(
+                "SELECT a.id, a.source_folder_id, a.absolute_path_cached, \
+                        a.archive_kind = 'scummvm_directory' \
+                 FROM archives a JOIN source_folders s ON s.id = a.source_folder_id \
+                 WHERE s.removed_from_config_at IS NULL \
+                   AND a.archive_kind <> 'installed_game' \
+                   AND (a.archive_kind <> 'scummvm_directory' \
+                        OR a.last_verified_missing_at IS NULL) \
+                   AND a.source_folder_id IN (SELECT source_folder_id FROM archives \
+                        WHERE archive_kind = 'scummvm_directory' \
+                          AND last_verified_missing_at IS NULL)",
+            )
+            .map_err(|error| db_error("list files of ScummVM games", error))?;
+        statement
+            .query_map([], |row| {
+                Ok(EntryBesideGames {
+                    id: row.get(0)?,
+                    source: row.get(1)?,
+                    path: PathBuf::from(
+                        <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(
+                            row.get(2)?,
+                        ),
+                    ),
+                    scummvm_game: row.get(3)?,
+                })
+            })
+            .and_then(|rows| rows.collect::<rusqlite::Result<_>>())
+            .map_err(|error| db_error("list files of ScummVM games", error))
     }
 
     /// The records the scan run `scan_run_id` added.

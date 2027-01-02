@@ -990,6 +990,9 @@ struct Receipt {
     /// Clean Up Everything, not folders the person ticked.
     #[serde(default)]
     everything: bool,
+    /// Files of ScummVM games joined with their game, by EmuWiz after a scan.
+    #[serde(default)]
+    scummvm_parts: bool,
     undone: bool,
 }
 
@@ -1331,6 +1334,7 @@ fn run_parts(
         folders,
         automatic,
         everything,
+        scummvm_parts: false,
         combine: (!combine.is_empty()).then_some((PartState::Planned, None, 0)),
         retire: retire_plan
             .as_ref()
@@ -1632,7 +1636,39 @@ pub struct FolderCleanupRun {
     pub automatic: bool,
     /// Clean Up Everything, not folders the person ticked.
     pub everything: bool,
+    /// Files of ScummVM games joined with their game, not moved games.
+    pub scummvm_parts: bool,
     pub undone: bool,
+}
+
+/// Joins files listed on their own with the ScummVM game they belong to
+/// ([`super::scummvm_parts`]): one clean-up with one Undo.
+pub(super) fn join_parts(
+    db: &mut Database,
+    gate: &PathGate,
+    places: &Places,
+    folders: Vec<PathBuf>,
+    parts: Vec<Pair>,
+    cancel: &AtomicBool,
+) -> Result<FolderCleanup> {
+    let nothing = &mut |_: super::CleanupProgress| {};
+    let done = run_parts(
+        db,
+        gate,
+        places,
+        folders,
+        parts,
+        None,
+        Vec::new(),
+        true,
+        false,
+        nothing,
+        cancel,
+    )?;
+    let mut receipt = read_receipt(&done.receipt)?;
+    receipt.scummvm_parts = true;
+    write_receipt(&done.receipt, &receipt)?;
+    Ok(done)
 }
 
 /// Every folder clean-up of the library at `database`, newest first.
@@ -1690,6 +1726,7 @@ pub fn folder_cleanups(database: &Path) -> Vec<FolderCleanupRun> {
                 stopped,
                 automatic: receipt.automatic,
                 everything: receipt.everything,
+                scummvm_parts: receipt.scummvm_parts,
                 undone: receipt.undone,
                 receipt: path,
             })

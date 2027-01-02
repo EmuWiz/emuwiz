@@ -14092,6 +14092,23 @@ fn scan_and_persist_folders_transaction(
                 !left_out
             });
         }
+        // ScummVM was not there or did not finish: a folder that is listed as a
+        // game stays one game, and its files get no entries of their own.
+        if scummvm_incomplete || !scummvm_report.detector_available {
+            let games: HashSet<PathBuf> = catalogued_scummvm_game_folders(database, &folder.path)
+                .into_iter()
+                .collect();
+            if !games.is_empty() {
+                archives.retain(|archive| {
+                    archive.kind == ArchiveKind::ScummVmDirectory
+                        || !archive
+                            .path
+                            .ancestors()
+                            .skip(1)
+                            .any(|above| games.contains(above))
+                });
+            }
+        }
         let before_support_filter = archives.len();
         archives.retain(|archive| {
             let Some(kind) =
