@@ -9113,6 +9113,7 @@ fn add_named_game(lib: &mut Lib, file: &str) -> PathBuf {
 /// does not know is still followed, and Apply follows every link itself.
 #[test]
 fn a_list_of_names_does_not_follow_links_to_known_games_but_apply_does() {
+    use super::name_sources::{NameSource, RuleGame, preview_by_rule};
     let (mut lib, games, _) = three_games();
     let away = lib.root.parent().unwrap().join("away");
     std::fs::create_dir_all(away.join("folder")).unwrap();
