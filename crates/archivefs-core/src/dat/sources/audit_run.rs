@@ -936,7 +936,7 @@ pub fn run_dat_audit_with_targets(
     let catalogue_games = &prepared.games;
     let effective_packing_policy = prepared.packing_policy.clone();
     let content_selection = prepared.content_selection;
-    let catalogue_content = prepared.content.clone();
+    let catalogue_content = prepared.content;
     let catalogue_names = prepared.names.clone();
     let unreadable_catalogues = prepared.unreadable.clone();
     let catalogue_sha256 = prepared.sha256.clone();
