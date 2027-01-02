@@ -44,6 +44,8 @@ pub use freshness::{
     active_without_comparison, compare_explicit, failed_check, managed_dat_freshness,
     managed_dat_freshness_after_successful_check, never_checked, tosec_active_import_freshness,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use mounted_reads::for_tests as mounted_reads_for_tests;
 pub mod launchbox_local;
 pub mod mame_listxml;
 pub mod mame_software_list;

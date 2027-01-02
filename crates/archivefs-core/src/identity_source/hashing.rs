@@ -662,6 +662,26 @@ pub fn hash_file_allowing(
     allowance: HashAllowance,
     on_progress: &dyn Fn(HashProgress),
 ) -> Result<LocalHashes, HashRefusal> {
+    read_hashes(path, trusted, cancel, allowance, on_progress, false)
+}
+
+/// [`hash_file`] for a game that is being started: where games of the same
+/// mounted archive are read one at a time, it waits a short while at most
+/// and then reads without its turn. What was read like that and agrees with
+/// the archive is returned, but never remembered.
+pub fn hash_file_to_play(path: &Path, trusted: &TrustedRoots) -> Result<LocalHashes, HashRefusal> {
+    let allowance = HashAllowance::automatic();
+    read_hashes(path, trusted, None, allowance, &|_| {}, true)
+}
+
+fn read_hashes(
+    path: &Path,
+    trusted: &TrustedRoots,
+    cancel: Option<&AtomicBool>,
+    allowance: HashAllowance,
+    on_progress: &dyn Fn(HashProgress),
+    to_play: bool,
+) -> Result<LocalHashes, HashRefusal> {
     note_interface_thread_read();
     use md5::Md5;
     use sha1::Sha1;
@@ -687,6 +707,7 @@ pub fn hash_file_allowing(
     // A game in an archive mount: what the archive itself says of it.
     let member = super::mounted_reads::member_at(path, cancel);
     let turn = match &member {
+        Some(member) if to_play => member.turn_to_play(),
         Some(member) => Some(member.wait_for_turn(cancel).ok_or(HashRefusal::Cancelled)?),
         None => None,
     };
@@ -765,6 +786,7 @@ pub fn hash_file_allowing(
         return Err(HashRefusal::ChangedWhileReading);
     }
 
+    let out_of_turn = member.is_some() && turn.is_none();
     drop(turn);
     let crc32 = crc.finish_hex();
     if member.is_some_and(|member| !member.agrees(&crc32)) {
@@ -783,7 +805,7 @@ pub fn hash_file_allowing(
         sha1: hex(&sha1.finalize()),
         bytes_hashed: total,
     };
-    if storage_is_weak(path) {
+    if !out_of_turn && storage_is_weak(path) {
         let mount = mount.filter(|mount| mount_instance(path) == Some(*mount));
         let mut reads = SESSION_READS.lock().unwrap_or_else(|e| e.into_inner());
         match mount {
