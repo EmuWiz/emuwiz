@@ -147,6 +147,7 @@ mod museum_copies;
 mod museum_explore;
 mod museum_library;
 mod museum_own;
+mod museum_research;
 mod museum_starts;
 mod page_reads;
 mod playlist_repair_card;
@@ -2686,6 +2687,7 @@ impl App {
             self.parked_museum_game = None;
             // Entered from another page: the selected game's exhibits open.
             self.cheats_centre.known.in_library.entered();
+            self.rosetta.museum.entered();
         }
         // A held "Close the game window?" belongs to the page just left.
         self.finder_leave = None;
