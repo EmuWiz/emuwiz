@@ -113,6 +113,7 @@ mod skip_counts;
 #[path = "database/skip_counts_tests.rs"]
 mod skip_counts_tests;
 pub mod system_choices;
+pub mod unread_marks;
 pub use collections::{
     CollectionItemKey, CollectionReanchor, GameCollection, GameCollectionItem, GameCollectionKind,
     JournalledMoves, MAX_COLLECTION_NAME_CHARS, validate_collection_name,
@@ -21511,6 +21512,97 @@ echo "$out"
         rewrite_in_place(&path, &whole);
         scan_and_persist(&mut database, &config, "test").unwrap();
         assert!(usable(&saved(&database).1));
+        ARCHIVE_LIMIT.set(u64::MAX);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A mark an earlier version saved for its own size limit goes without a
+    /// scan, and nothing else of the row changes. Every other mark stays.
+    #[test]
+    fn a_marked_zip_that_reads_well_loses_its_mark_without_a_scan() {
+        use crate::archive_platform_members::ARCHIVE_LIMIT;
+        let root = temp_dir("marked-zip-reads-well");
+        let source = root.join("source");
+        fs::create_dir_all(source.join("ngc")).unwrap();
+        let names = [
+            "whole", "cut", "holed", "gone", "changed", "unproven", "late",
+        ];
+        let at = |name: &str| source.join(format!("ngc/{name}.zip"));
+        for name in names {
+            let mut zip = zip::ZipWriter::new(fs::File::create(at(name)).unwrap());
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("Made Up Game.iso", stored).unwrap();
+            std::io::Write::write_all(&mut zip, &[7; 4096]).unwrap();
+            zip.finish().unwrap();
+        }
+        let whole = fs::read(at("whole")).unwrap();
+        fs::write(at("cut"), &whole[..3000]).unwrap();
+        // A piece missing in the middle, its end still there.
+        let holed = [&whole[..1000], &whole[2500..]].concat();
+        fs::write(at("holed"), holed).unwrap();
+        ARCHIVE_LIMIT.set(1024);
+        let config = config_for(&source, &root.join("mount"));
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        let marked = |database: &Database| {
+            let retry = crate::ArchiveHealth::RetryAvailable.to_string();
+            let mut names: Vec<String> = (database.load_archives().unwrap().iter())
+                .filter(|row| row.last_known_health == retry)
+                .map(|row| {
+                    row.absolute_path
+                        .file_stem()
+                        .unwrap()
+                        .to_string_lossy()
+                        .into()
+                })
+                .collect();
+            names.sort();
+            names
+        };
+        for _ in 0..2 {
+            scan_and_persist(&mut database, &config, "test").unwrap();
+            assert_eq!(marked(&database), ["cut", "holed"]);
+        }
+        let rows = database.load_archives().unwrap();
+        for row in &rows {
+            database.set_inspection_retry_mark(row.id, true).unwrap();
+        }
+        fs::remove_file(at("gone")).unwrap();
+        rewrite_in_place(&at("changed"), &whole);
+        // A first inspection that failed saves no fingerprint.
+        let only = |database: &Database, change: &str, name: &str| {
+            let relative = format!("ngc/{name}.zip");
+            let done = database
+                .connection
+                .execute(change, [relative.as_bytes()])
+                .unwrap();
+            assert_eq!(done, 1, "{name}");
+        };
+        let forget = "DELETE FROM scan_fingerprints WHERE relative_path = ?1";
+        only(&database, forget, "unproven");
+
+        let seen: Vec<_> = (database.marked_zips().unwrap().into_iter())
+            .filter(|zip| zip.reads_well_now())
+            .collect();
+        let mut read: Vec<_> = seen.iter().map(|zip| zip.path.clone()).collect();
+        read.sort();
+        assert_eq!(read, [at("late"), at("whole")]);
+        // Something else recorded the file anew before the answer was saved.
+        let newer = "UPDATE archives SET size_bytes = size_bytes + 1 WHERE relative_path = ?1";
+        only(&database, newer, "late");
+        assert_eq!(database.clear_marks_of(&seen).unwrap(), 1);
+        assert_eq!(
+            marked(&database),
+            ["changed", "cut", "gone", "holed", "late", "unproven"]
+        );
+        let row = |rows: Vec<PersistedArchive>| {
+            (rows.into_iter())
+                .find(|row| row.absolute_path == at("whole"))
+                .unwrap()
+        };
+        let before = format!("{:?}", row(rows));
+        let after = format!("{:?}", row(database.load_archives().unwrap()));
+        assert_eq!(before, after, "a scan and this look leave the same row");
         ARCHIVE_LIMIT.set(u64::MAX);
         let _ = fs::remove_dir_all(&root);
     }

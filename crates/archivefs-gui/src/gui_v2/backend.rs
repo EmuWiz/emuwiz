@@ -1805,7 +1805,9 @@ pub(super) fn execute(
                     // for its upgrade: nothing is written to it then.
                     let named =
                         shown.upgrade.is_none() && super::folder_names_look::before_read(&path);
-                    let (shown, rest) = if installed_look() || named {
+                    let readable = shown.upgrade.is_none()
+                        && super::installed_look::clear_marks_without_a_fault(&path);
+                    let (shown, rest) = if installed_look() || named || readable {
                         // Taken before the rows are read: the library as the
                         // looks left it.
                         let stamp = Database::open_read_only(&path)

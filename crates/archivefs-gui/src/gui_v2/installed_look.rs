@@ -187,6 +187,60 @@ pub(super) fn file_xbox_360_discs(path: &Path) {
     }
 }
 
+static LOOKING_AT_MARKS: AtomicBool = AtomicBool::new(false);
+
+/// Looks again at the ZIPs marked as not read to the end, and takes the mark
+/// off those that read well, so no scan is needed for it. Within
+/// [`DISC_PATIENCE`], largest first; what did not answer in time keeps its
+/// mark until the next load. True when a mark went.
+pub(super) fn clear_marks_without_a_fault(path: &Path) -> bool {
+    if !path.exists()
+        || super::installed_retry::needs_repair(path)
+        || super::library_repair::holds_automatic_changes_to(path)
+    {
+        return false;
+    }
+    let marked = Database::open_read_only(path)
+        .and_then(|database| database.marked_zips())
+        .unwrap_or_default();
+    if marked.is_empty() {
+        return false;
+    }
+    let (sender, receiver) = mpsc::channel();
+    let started = std::time::Instant::now();
+    bounded_look(&LOOKING_AT_MARKS, DISC_PATIENCE, move || {
+        for zip in marked {
+            if started.elapsed() >= DISC_PATIENCE {
+                return;
+            }
+            if answers_and_reads_well(&zip) {
+                let _ = sender.send(zip);
+            }
+        }
+    });
+    let well: Vec<_> = receiver.try_iter().collect();
+    if well.is_empty() {
+        return false;
+    }
+    match Database::open_existing(path).and_then(|mut database| database.clear_marks_of(&well)) {
+        Ok(cleared) => {
+            log::info!(
+                "gui_v2 library: {cleared} ZIP(s) marked as not read to the end read well, {} ms",
+                started.elapsed().as_millis()
+            );
+            cleared > 0
+        }
+        Err(error) => {
+            log::warn!("gui_v2 library: ZIPs that read well not recorded: {error}");
+            false
+        }
+    }
+}
+
+fn answers_and_reads_well(zip: &archivefs_core::MarkedZip) -> bool {
+    crate::storage_gate::permit_waiting(&zip.path, 0).is_ok_and(|_permit| zip.reads_well_now())
+}
+
 /// Records what a look found. `None` (no answer in time) leaves every
 /// known entry, marked "could not be checked".
 /// True when something was written that changes what the library lists.
@@ -400,5 +454,71 @@ mod tests {
         file_xbox_360_discs(&path);
         let expected = archivefs_core::DISC_LAYOUT_PLATFORM_SOURCE;
         assert_eq!(system(), ("Xbox360".into(), expected.into()));
+    }
+
+    /// As r14 left a game in a ZIP over 1 GiB: a start takes the mark off,
+    /// with no scan. Storage that does not answer changes nothing.
+    #[test]
+    fn a_start_takes_the_mark_off_a_large_zip_that_reads_well() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let folder = root.join("games/xbox");
+        std::fs::create_dir_all(&folder).unwrap();
+        // 1.5 GiB with a hole before its directory: no disk is used for it.
+        let zip = folder.join("Made Up Game.zip");
+        let file = std::fs::File::create(&zip).unwrap();
+        let mut writer = zip::ZipWriter::new(&file);
+        let stored = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer.start_file("Made Up Game.bin", stored).unwrap();
+        std::io::Write::write_all(&mut writer, b"game").unwrap();
+        writer.finish().unwrap();
+        let bytes = std::fs::read(&zip).unwrap();
+        let end = bytes.len() - 22;
+        let from = u32::from_le_bytes(bytes[end + 16..end + 20].try_into().unwrap()) as usize;
+        let (game, directory) = bytes.split_at(from);
+        let mut directory = directory.to_vec();
+        let at = 1_610_612_736_u32;
+        directory[end - from + 16..end - from + 20].copy_from_slice(&at.to_le_bytes());
+        std::fs::write(&zip, game).unwrap();
+        let file = std::fs::File::options().write(true).open(&zip).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&file, &directory, at.into()).unwrap();
+        drop(file);
+        let path = root.join("library.sqlite3");
+        let mut database = Database::open_or_create(&path).unwrap();
+        let config = archivefs_core::Config {
+            configured_source_roots: None,
+            source_folders: vec![root.join("games")],
+            mount_root: root.join("mounts"),
+            ratarmount_bin: "ratarmount".into(),
+            master_rom_root: None,
+        };
+        archivefs_core::scan_and_persist(&mut database, &config, "test").unwrap();
+        drop(database);
+        let health = || {
+            let database = Database::open_read_only(&path).unwrap();
+            database
+                .load_archives()
+                .unwrap()
+                .remove(0)
+                .last_known_health
+        };
+        let marked = archivefs_core::ArchiveHealth::RetryAvailable.to_string();
+        assert_ne!(health(), marked, "the scan does not mark it");
+        assert!(!clear_marks_without_a_fault(&path), "nothing to do");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE archives SET last_known_health = ?1", [&marked])
+            .unwrap();
+        let waiting = Database::open_read_only(&path)
+            .unwrap()
+            .marked_zips()
+            .unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert!(!crate::storage_gate::on_unanswered_remote_storage(|| {
+            answers_and_reads_well(&waiting[0])
+        }));
+        assert!(clear_marks_without_a_fault(&path));
+        assert_ne!(health(), marked);
     }
 }
