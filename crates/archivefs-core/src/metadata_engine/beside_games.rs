@@ -55,7 +55,8 @@ struct Listing {
 
 /// The files of a media folder that have one title.
 enum TitleFile {
-    One(String),
+    /// The only one, and the year in its name.
+    One(String, Option<String>),
     /// Several editions: which, by its tags, or none when two share those.
     Several(Vec<(BTreeSet<String>, String)>),
 }
@@ -71,9 +72,11 @@ impl Listing {
         }
         let titles = self.titles.get_or_init(|| {
             let mut by: HashMap<String, Vec<(BTreeSet<String>, String)>> = HashMap::new();
+            let mut years: HashMap<String, Option<String>> = HashMap::new();
             for (stem, name) in &self.files {
                 let mut parts = title_parts(stem);
                 // Two years are two games with one name.
+                years.insert(parts.title.clone(), parts.year.clone());
                 parts.edition.extend(parts.year);
                 by.entry(parts.title)
                     .or_default()
@@ -82,7 +85,8 @@ impl Listing {
             by.into_iter()
                 .map(|(title, mut files)| {
                     let file = if files.len() == 1 {
-                        TitleFile::One(files.remove(0).1)
+                        let year = years.remove(&title).flatten();
+                        TitleFile::One(files.remove(0).1, year)
                     } else {
                         TitleFile::Several(files)
                     };
@@ -91,9 +95,12 @@ impl Listing {
                 .collect()
         });
         let mut edition = wanted.edition;
-        edition.extend(wanted.year);
+        edition.extend(wanted.year.clone());
         match titles.get(&wanted.title)? {
-            TitleFile::One(name) => Some(name),
+            TitleFile::One(_, Some(year)) if wanted.year.as_ref().is_some_and(|w| w != year) => {
+                None
+            }
+            TitleFile::One(name, _) => Some(name),
             TitleFile::Several(files) => {
                 let mut same = files.iter().filter(|(tags, _)| *tags == edition);
                 let (_, name) = same.next()?;
@@ -1054,6 +1061,13 @@ mod tests {
         assert!(beside.for_title(&game, "Twin Title (Europe)").is_empty());
         // A sequel is another game.
         assert!(beside.for_title(&game, "Twin Title 2").is_empty());
+        // So is one of another year, also when its picture is the only one.
+        touch(&system.join("covers/Lone Title (1985)(Maker).png"));
+        let mut beside = BesideGames::with_store(None);
+        let lone = |beside: &mut BesideGames, title| beside.for_title(&game, title).len();
+        assert_eq!(lone(&mut beside, "Lone Title (1993)(Maker)"), 0);
+        assert_eq!(lone(&mut beside, "Lone Title (1985)(Maker)"), 1);
+        assert_eq!(lone(&mut beside, "Lone Title"), 1);
     }
 
     #[test]

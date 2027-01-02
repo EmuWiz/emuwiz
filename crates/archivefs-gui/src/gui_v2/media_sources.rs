@@ -420,7 +420,12 @@ fn arcade_versions_now(library: &Library) -> ArcadeVersions {
     let Ok(catalogues) = ReauditCatalogues::load_default() else {
         return kept;
     };
-    let lists = arcade_titles::lists_key(&catalogues, &sources.catalogues);
+    // A system that gets its first games is asked for, though no list changed.
+    let lists = format!(
+        "{}\n{}",
+        arcade_titles::lists_key(&catalogues, &sources.catalogues),
+        systems.iter().copied().collect::<Vec<_>>().join("\n")
+    );
     if !kept.is_older_than(&lists) {
         return kept;
     }
