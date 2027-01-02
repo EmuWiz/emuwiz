@@ -2737,7 +2737,10 @@ mod first_matching {
             assert!(!plan.checked_before_catalogues_changed.contains(&5));
 
             let db = Database::open_or_create(&f.db).unwrap();
-            let rows = |configured: &HashMap<String, ConfiguredCatalogue>| {
+            let rows = |configured: &HashMap<
+                String,
+                crate::dat::configured_catalogues::ConfiguredCatalogue,
+            >| {
                 let games: Vec<names::RuleGame> = ["unlisted.pkg", "own.pkg", "never.pkg"]
                     .iter()
                     .map(|name| names::RuleGame {
