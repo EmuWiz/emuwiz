@@ -747,9 +747,10 @@ fn a_link_into_an_unchanged_archive_is_no_second_game() {
     let (mut fx, archives) = several_archives("link-into-unchanged");
     fx.scan();
     assert!(not_read_again(&fx.scan()));
+    let shown = fx.mount_point.clone();
     let link = |name: &str| {
-        let beside = fx.mount_point.parent().unwrap().join(name);
-        std::os::unix::fs::symlink(fx.mount_point.join("A.zip/Ant.gba"), beside).unwrap();
+        let beside = shown.parent().unwrap().join(name);
+        std::os::unix::fs::symlink(shown.join("A.zip/Ant.gba"), beside).unwrap();
     };
     link("Nothing entered.gba");
     fx.scan();
