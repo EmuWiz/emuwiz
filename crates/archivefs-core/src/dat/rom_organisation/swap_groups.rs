@@ -1300,42 +1300,63 @@ pub fn netted_for_display(
     let renames = |e: &crate::dat::rename_apply::model::TransactionEntry| {
         matches!(e.operation, TransactionOperation::RenameMove)
     };
-    let mut entries = transaction.entries.clone();
+    let temporary = |e: &crate::dat::rename_apply::model::TransactionEntry| {
+        e.destination_path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().contains("(swapping"))
+    };
+    if !transaction
+        .entries
+        .iter()
+        .any(|e| renames(e) && temporary(e))
+    {
+        return Cow::Borrowed(transaction);
+    }
+    // Where each name is renamed from. A merged entry keeps its own, so this
+    // stays right; looking for it among all files each time froze History for
+    // many seconds on a large rename with thousands of swapped names.
+    let mut from: std::collections::HashMap<&Path, Vec<usize>> = std::collections::HashMap::new();
+    for (at, entry) in transaction.entries.iter().enumerate() {
+        if renames(entry) {
+            from.entry(&entry.source_path).or_default().push(at);
+        }
+    }
+    let mut entries: Vec<Option<_>> = transaction.entries.iter().cloned().map(Some).collect();
     let mut changed = false;
     // A chain is x -> t then t -> y with both in this group; follow it to its end.
-    loop {
-        let found = entries.iter().enumerate().find_map(|(i, first)| {
-            let temporary = first
-                .destination_path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().contains("(swapping"));
-            if !renames(first) || !temporary {
-                return None;
+    for i in 0..entries.len() {
+        while let Some(first) = entries[i].as_ref() {
+            if !renames(first) || !temporary(first) {
+                break;
             }
-            entries
-                .iter()
-                .position(|next| {
-                    renames(next)
-                        && next.source_path == first.destination_path
-                        && next.destination_path != first.source_path
-                })
-                .map(|j| (i, j))
-        });
-        let Some((i, j)) = found else { break };
-        let next = entries[j].clone();
-        let first = &mut entries[i];
-        first.destination_path = next.destination_path;
-        first.proposed_basename = next.proposed_basename;
-        first.identity = next.identity;
-        first.state = next.state;
-        entries.remove(j);
-        changed = true;
+            let next = from
+                .get(first.destination_path.as_path())
+                .into_iter()
+                .flatten()
+                .copied()
+                .find(|j| {
+                    entries[*j]
+                        .as_ref()
+                        .is_some_and(|next| next.destination_path != first.source_path)
+                });
+            let Some(next) = next.and_then(|j| entries[j].take()) else {
+                break;
+            };
+            let Some(first) = entries[i].as_mut() else {
+                break;
+            };
+            first.destination_path = next.destination_path;
+            first.proposed_basename = next.proposed_basename;
+            first.identity = next.identity;
+            first.state = next.state;
+            changed = true;
+        }
     }
     if !changed {
         return Cow::Borrowed(transaction);
     }
     let mut netted = transaction.clone();
-    netted.entries = entries;
+    netted.entries = entries.into_iter().flatten().collect();
     Cow::Owned(netted)
 }
 

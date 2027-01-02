@@ -611,6 +611,45 @@ fn three_rings_of_three_read_as_nine_games_with_no_temporary_names() {
         12,
         "the journal itself is not changed"
     );
+    // A large bulk rename, which froze History: every game once, in the order
+    // of the journal, and in no time.
+    let pattern = merged.entries[0].clone();
+    let step = |from: String, to: String| {
+        let mut entry = pattern.clone();
+        entry.source_path = from.into();
+        entry.destination_path = to.into();
+        entry
+    };
+    let mut large = merged.clone();
+    large.entries = (0..3_500)
+        .flat_map(|n| {
+            [
+                step(format!("/g/a{n}"), format!("/g/a{n} (swapping {n})")),
+                step(format!("/g/b{n}"), format!("/g/a{n}")),
+                step(format!("/g/c{n}"), format!("/g/d{n}")),
+            ]
+        })
+        .collect();
+    large
+        .entries
+        .extend((0..3_500).map(|n| step(format!("/g/a{n} (swapping {n})"), format!("/g/b{n}"))));
+    let started = std::time::Instant::now();
+    let shown = netted_for_display(&large);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(shown.entries.len(), 10_500);
+    for (n, three) in shown.entries.chunks(3).enumerate() {
+        let is = |at: usize, from: String, to: String| {
+            three[at].source_path == Path::new(&from)
+                && three[at].destination_path == Path::new(&to)
+        };
+        assert!(is(0, format!("/g/a{n}"), format!("/g/b{n}")));
+        assert!(is(1, format!("/g/b{n}"), format!("/g/a{n}")));
+        assert!(is(2, format!("/g/c{n}"), format!("/g/d{n}")));
+    }
     // An ordinary rename (no group) is shown as it is.
     let mut plain = merged.clone();
     for e in &mut plain.entries {
