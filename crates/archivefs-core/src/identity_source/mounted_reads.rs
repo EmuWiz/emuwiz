@@ -26,10 +26,14 @@ const INDEXES_KEPT: usize = 8;
 /// An uncompressed file up to this size is returned in one piece.
 const ONE_PIECE: u64 = 4096;
 
-static MOUNTS: Mutex<Option<(Instant, Arc<ArchiveMounts>)>> = Mutex::new(None);
+type MountsLoaded = (Instant, Arc<ArchiveMounts>);
+/// An archive, what it was when it was listed, and its list.
+type Listed = (PathBuf, Stamp, Option<Arc<Index>>);
+
+static MOUNTS: Mutex<Option<MountsLoaded>> = Mutex::new(None);
 /// With `None` for an archive that could not be listed, so that it is not
 /// tried again for each of its games.
-static INDEXES: Mutex<Vec<(PathBuf, Stamp, Option<Arc<Index>>)>> = Mutex::new(Vec::new());
+static INDEXES: Mutex<Vec<Listed>> = Mutex::new(Vec::new());
 /// The archives a file is being read from now ([`Member::wait_for_turn`]).
 static READING: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
