@@ -191,9 +191,17 @@ fn a_catalogue_is_read_once_for_all_the_blocks_of_a_check() {
     assert_eq!((report.sets_saved, report.verified), (6, 6));
     assert_eq!(read.get(), 1);
     // Kept for that run only: another one reads the list as it is then.
+    // Games verified by the earlier contents are asked of all the lists of
+    // their system together.
     f.write_games_dat(6, "v2");
-    let report = f.reaudit(3);
-    assert_eq!(report.verified, 6);
+    f.sized();
+    let registry = f.registry();
+    let inputs = super::first_matching::inputs_for(&registry, &f);
+    let plan = super::first_matching::plan_with(&f.db, inputs).plan;
+    assert_eq!(plan.games(), 6);
+    let none = AtomicBool::new(false);
+    super::first_matching::run_with(&f.db, inputs, &plan, 3, &none, &|_| {});
+    assert_eq!(current(&f), 6);
 }
 
 /// Lists too large to keep are read again for each block, so the blocks must

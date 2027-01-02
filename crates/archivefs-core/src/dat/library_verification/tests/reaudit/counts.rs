@@ -682,7 +682,9 @@ fn games_of_a_changed_catalogue_stay_counted_and_are_planned() {
     super::first_matching::validated(&mut entry);
     both.add(entry).unwrap();
     // Stopped between the two lists: nobody has answered yet, also after a
-    // restart (every count here opens the library anew).
+    // restart (every count here opens the library anew). No time is left to
+    // finish the games being checked.
+    crate::dat::reaudit::FINISH_SET_FOR_TEST.set(std::time::Duration::ZERO);
     let stop = AtomicBool::new(false);
     let plan = super::first_matching::plan_with(&f.db, inputs_for(&both, &f)).plan;
     super::first_matching::run_with(&f.db, inputs_for(&both, &f), &plan, 10, &stop, &|event| {
