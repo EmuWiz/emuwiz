@@ -366,9 +366,9 @@ impl Rosetta {
                         self.compare_loaded = false;
                         self.results_loaded = false;
                         self.jobs_loaded = false;
-                        // A finished job may have taken its pictures again.
-                        self.pictures.clear();
                         if self.seen_running {
+                            // The job may have taken its pictures again.
+                            self.pictures.clear();
                             self.note("Research finished");
                         }
                     }
