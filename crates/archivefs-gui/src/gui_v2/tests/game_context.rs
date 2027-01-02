@@ -104,3 +104,41 @@ fn the_all_saves_page_offers_to_narrow_to_the_game_being_worked_on() {
     let strings = text(&frame(&context, &mut app, [1400.0, 900.0]));
     assert!(!strings.iter().any(|s| s == "Show only this game's saves"));
 }
+
+#[test]
+fn a_picked_games_page_holds_its_version_enhancements_and_cheats_together() {
+    use crate::gui_v2::routes::Section;
+    let context = egui::Context::default();
+    let mut app = app_with_games(&context);
+    app.library = Arc::new(Library::new(vec![archive(
+        7,
+        "Context Fixture (Europe) (Rev 1)",
+        Some("NES"),
+    )]));
+    // Left on another list by an earlier visit: the picked game opens on
+    // the one view all the same.
+    app.mods.open_cheats();
+    app.open_changes_for(7);
+    assert!(app.mods.on_game_view());
+    let strings = text(&frame(&context, &mut app, [1400.0, 4000.0]));
+    for wanted in [
+        "Your version of the game",
+        "Check this game now",
+        "Graphics and enhancements",
+        "EmuWiz has no widescreen or frame-rate switch for this system's emulators yet.",
+        "Cheats and trainers",
+        "Installed mods",
+        "Available for this game",
+    ] {
+        assert!(strings.iter().any(|s| s == wanted), "{wanted}: {strings:?}");
+    }
+    // The older way in, which asks again what to work on, is not needed here.
+    assert!(!strings.iter().any(|s| s == "Choose what to work on"));
+    // "Find a cheat" leads to the cheats, not back to this same view.
+    app.mods.open_cheats();
+    app.go(Route::Task {
+        section: Section::Mods,
+        game: 7,
+    });
+    assert!(!app.mods.on_game_view());
+}

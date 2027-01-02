@@ -64,6 +64,7 @@ mod fetched_first_start;
 mod folder_check;
 mod frame_watch;
 mod free_later;
+mod game_changes;
 mod game_cheats;
 mod game_dat_check;
 mod game_detail_blue;

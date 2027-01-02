@@ -146,6 +146,16 @@ impl ModsPageState {
         self.tab == Tab::Installed
     }
 
+    /// The next Mods page shows a game's one view, whatever was open before.
+    pub(super) fn open_game_view(&mut self) {
+        self.tab = Tab::Installed;
+    }
+
+    /// The next Mods page shows the cheats, with the way to find one.
+    pub(super) fn open_cheats(&mut self) {
+        self.tab = Tab::Cheats;
+    }
+
     /// Test only: puts a finder session into the slot, as G3's page will.
     #[cfg(test)]
     pub(super) fn set_finder_for_test(&mut self, finder: FinderLane) {
@@ -833,12 +843,27 @@ pub(super) fn show_mods_page(
                         ));
                     }
                 }
-                workshop_lanes(ui, &mut state.tab);
+                // A picked game's one view already holds its cheats and mods.
+                if selected_game.is_none() || state.tab != Tab::Installed {
+                    workshop_lanes(ui, &mut state.tab);
+                }
                 match state.tab {
                     // One view of the game: what is on it now, any two
                     // changes that collide, and what can be added.
                     Tab::Installed => {
                         installed(ui, state.history.as_ref(), &scope);
+                        if let Some(game) = selected_game {
+                            ui.horizontal_wrapped(|ui| {
+                                if is_ps3(game)
+                                    && ui.button("Switch RPCS3 patches on or off").clicked()
+                                {
+                                    state.tab = Tab::Activation;
+                                }
+                                if ui.button("Texture packs for this game").clicked() {
+                                    state.tab = Tab::TexturePacks;
+                                }
+                            });
+                        }
                         if has_conflicts(state.history.as_ref(), &scope) {
                             ui.add_space(theme::SPACE_SM);
                             conflicts(ui, state.history.as_ref(), &scope);
@@ -1390,7 +1415,7 @@ fn lane_card(
     }
 }
 
-fn selected_identity(game: Option<&crate::gui_v2::library::Game>) -> Option<String> {
+pub(super) fn selected_identity(game: Option<&crate::gui_v2::library::Game>) -> Option<String> {
     game.and_then(|game| {
         game.archive
             .identity_report
@@ -1534,6 +1559,11 @@ fn needs_identity_check(game: &crate::gui_v2::library::Game) -> bool {
     game.archive.identity_report.is_none() || game.dat_exact.is_none()
 }
 
+/// RPCS3's own patches are the ones that can be switched here.
+fn is_ps3(game: &crate::gui_v2::library::Game) -> bool {
+    archivefs_core::canonical_platform_for_alias(&game.platform) == Some("PS3")
+}
+
 /// Whether two recorded changes to this game write the same place.
 fn has_conflicts(history: Option<&ModHistory>, scope: &GameScope) -> bool {
     history.is_some_and(|history| {
@@ -1545,7 +1575,7 @@ fn has_conflicts(history: Option<&ModHistory>, scope: &GameScope) -> bool {
 
 fn installed(ui: &mut egui::Ui, history: Option<&ModHistory>, scope: &GameScope) {
     ui.heading("Installed mods");
-    ui.label("For supported local RPCS3 runtime patches, use Enable / disable to inspect installed definitions and preview their configuration. File-package installation records below do not establish an enabled state.");
+    ui.label("What EmuWiz installed for this game. A record here does not prove that the emulator uses it.");
     let Some(history) = history else {
         ui.label("Installed mod history is not available yet.");
         return;
@@ -1554,7 +1584,7 @@ fn installed(ui: &mut egui::Ui, history: Option<&ModHistory>, scope: &GameScope)
     if receipts.is_empty() {
         ui.label(empty_reason(scope));
         ui.label("Mods installed outside EmuWiz may not be recorded here.");
-        ui.label("Choose Available packages to inspect a local mod safely.");
+        ui.label("What you can add is listed below.");
         return;
     }
     for receipt in receipts {

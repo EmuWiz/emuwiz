@@ -168,6 +168,7 @@ impl super::App {
     /// already in memory; nothing is read from disk to draw this.
     pub(super) fn mods_patches_page(&mut self, ui: &mut egui::Ui) {
         let mut go = None;
+        let mut everything = None;
         // A game picked on another page: what was typed here is stale.
         let mut seen = self.tools.mods_patches.seen;
         if self.selected_game_changed(&mut seen) {
@@ -220,10 +221,7 @@ impl super::App {
                     .button("Everything for this game: installed, available and enhancements")
                     .clicked()
                 {
-                    go = Some(Route::Task {
-                        section: Section::Mods,
-                        game: id,
-                    });
+                    everything = Some(id);
                 }
                 // The workshop's view of the game holds the one door that
                 // applies a patch file: it inspects the file first and
@@ -235,10 +233,7 @@ impl super::App {
                     )
                     .clicked()
                 {
-                    go = Some(Route::Task {
-                        section: Section::Mods,
-                        game: id,
-                    });
+                    everything = Some(id);
                 }
             });
             ui.add_space(12.0);
@@ -247,7 +242,9 @@ impl super::App {
         if let Some(route) = show(ui, platform) {
             go = Some(route);
         }
-        if let Some(route) = go {
+        if let Some(id) = everything {
+            self.open_changes_for(id);
+        } else if let Some(route) = go {
             let route = super::tool_pages::mods_hub_route(route, self.active_game);
             self.go(route);
         }

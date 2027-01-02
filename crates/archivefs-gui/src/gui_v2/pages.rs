@@ -3733,10 +3733,13 @@ impl App {
             .as_ref()
             .and_then(|workflows| workflows.live_cheats(path));
         match self.game_cheats.show(ui, path, running) {
-            Some(super::game_cheats::CardAction::FindCheat) => self.go(Route::Task {
-                section: Section::Mods,
-                game: id,
-            }),
+            Some(super::game_cheats::CardAction::FindCheat) => {
+                self.mods.open_cheats();
+                self.go(Route::Task {
+                    section: Section::Mods,
+                    game: id,
+                });
+            }
             Some(super::game_cheats::CardAction::PlayWithoutCheats) => {
                 let route = self
                     .native_workflows
@@ -4375,20 +4378,12 @@ impl App {
             }
             ui.add_space(theme::SPACE_MD);
         }
-        // The game's enhancements belong with its patches: shown here, in
-        // place, instead of only on the game's page in Game Library.
+        // Everything that can change the game, in one place instead of only
+        // on the game's page in Game Library.
         if self.mods.on_game_view()
             && let Some(game) = game_id.and_then(|id| self.library.game(id)).cloned()
-            && super::enhancements_panel::applies_to_platform(&game.platform)
         {
-            super::enhancements_panel::show_in_place(
-                ui,
-                &mut self.enhancements,
-                game.archive.id,
-                &game.archive.absolute_path,
-                &game.title,
-            );
-            ui.add_space(theme::SPACE_MD);
+            self.everything_for_game(ui, &game);
         }
         let selected = game_id.and_then(|id| self.library.game(id));
         let workflows = self.native_workflows.get_or_insert_with(|| {
