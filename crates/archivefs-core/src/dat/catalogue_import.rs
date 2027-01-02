@@ -450,6 +450,11 @@ fn contents(path: &Path) -> Result<BTreeSet<[u8; 32]>, String> {
             digest.update(&game.name);
             all.insert(digest.finalize().into());
         }
+        for disk in &game.disks {
+            let mut digest = Sha256::new();
+            digest.update(format!("{}\n{disk:?}", game.name));
+            all.insert(digest.finalize().into());
+        }
         Ok(())
     })
     .map_err(|error| error.to_string())?;
@@ -471,7 +476,9 @@ fn enter_or_leave(
         let Ok(header) = read(&there.path) else {
             // Gone or damaged, it is of no use. A drive that is away, or a
             // file that cannot be opened just now, proves neither.
-            let of_no_use = match std::fs::File::open(&there.path) {
+            let whole = std::fs::File::open(&there.path)
+                .and_then(|mut file| std::io::copy(&mut file, &mut std::io::sink()));
+            let of_no_use = match whole {
                 Ok(_) => true,
                 Err(error) => {
                     error.kind() == std::io::ErrorKind::NotFound

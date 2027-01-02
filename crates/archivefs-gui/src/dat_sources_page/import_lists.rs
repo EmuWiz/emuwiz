@@ -34,7 +34,6 @@ impl DatSourcesPageState {
             || self.pack_detect.is_some()
             || self.pack_reconcile.is_some()
             || self.catalogue_check.is_some()
-            || self.no_intro_question.is_some()
         {
             return;
         }
@@ -66,9 +65,10 @@ impl DatSourcesPageState {
         }
         if !by_itself {
             self.update_all.lists_import.clear();
+            self.update_all.import_use = None;
+            self.no_intro_question = None;
         }
         self.update_all.pack_notice = None;
-        self.no_intro_question = None;
         let registry = self.saved.clone();
         let root = self.managed_root.join(catalogue_import::STORE_FOLDER);
         let database_path = self.database_path.clone();
@@ -95,6 +95,10 @@ impl DatSourcesPageState {
                 return;
             }
         };
+        // One question at a time: this folder is taken in at the next start.
+        if read.no_intro > 0 && self.no_intro_question.is_some() {
+            return;
+        }
         if read.report == ImportReport::default() && read.no_intro == 0 {
             self.action_error = Some(format!("There is no catalogue in {from}."));
             return;
@@ -275,6 +279,7 @@ impl DatSourcesPageState {
         let left = std::mem::take(&mut import.no_intro_open);
         import.no_intro = true;
         import.used = None;
+        self.update_all.import_use = None;
         // The lists of yours that are not in the pack stay, and were not in
         // what was chosen; they come last.
         for list in staged.accepted.iter().take(left) {

@@ -106,7 +106,9 @@ impl DatSourcesPageState {
     /// Finds out off the window's thread what was chosen; the import follows.
     pub(super) fn add_catalogues(&mut self, path: PathBuf) {
         self.action_error = None;
-        self.no_intro_question = None;
+        if self.update_all.taking_in.is_none() {
+            self.no_intro_question = None;
+        }
         if self.is_busy() {
             self.action_error =
                 Some("Wait for the running catalogue work to finish first.".to_string());

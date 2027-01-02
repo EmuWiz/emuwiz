@@ -12153,3 +12153,35 @@ fn a_folder_added_as_one_entry_is_taken_in_once_by_itself() {
     page.poll();
     assert!(!page.is_busy());
 }
+
+/// A No-Intro pack that needs an answer does not hold up the other folders.
+#[test]
+fn an_open_question_does_not_keep_a_folder_from_being_taken_in() {
+    let fixture = Fixture::new();
+    let folder = fixture.dir("redump");
+    std::fs::write(
+        folder.join("a.dat"),
+        "<?xml version=\"1.0\"?><datafile><header><name>Sony - PlayStation</name>\
+         <version>2026-12-01</version><author>redump.info</author></header><game name=\"One\">\
+         <rom name=\"one.bin\" size=\"4\" crc=\"0c7e7fd8\"/></game></datafile>",
+    )
+    .unwrap();
+    let mut page = fixture.page();
+    page.draft
+        .add(DatSourceEntry::new(
+            "redump".into(),
+            "redump".into(),
+            folder,
+            DatSourceKind::Folder,
+        ))
+        .unwrap();
+    page.apply(DatSourcesPageAction::Save);
+    page.no_intro_question = Some("It may be older.".into());
+    page.adds_by_itself = true;
+    page.poll();
+    assert!(page.is_busy());
+    run_to_completion(&mut page);
+    let import = import_with_its_use(&mut page);
+    assert_eq!(import.report.imported.len(), 1, "{:?}", import.report);
+    assert_eq!(page.no_intro_question.as_deref(), Some("It may be older."));
+}
