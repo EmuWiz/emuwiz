@@ -184,6 +184,14 @@ pub(super) fn system_label(id: &str) -> &'static str {
 }
 
 impl Rosetta {
+    /// The system that research would use for this game, as a plain file or inside a ZIP or 7z, and whether it can be offered.
+    /// Before the tools have been asked nothing is known about a system they may well take, so it is not called unsupported.
+    pub(super) fn takes(&self, game: &super::library::Game) -> (Option<&'static str>, bool) {
+        let system = research_system_of(game).or_else(|| archived_research_system_of(game));
+        let supported = system.is_some_and(|s| self.systems.is_empty() || self.system_ready(s));
+        (system, supported)
+    }
+
     /// Opens the Research Centre with this game already ticked (from Game Details), on that game's system.
     pub(super) fn preselect(&mut self, game: i64, system: Option<&str>) {
         self.research.chosen_games = BTreeSet::from([game]);
@@ -1532,11 +1540,7 @@ impl App {
         ui: &mut egui::Ui,
         game: &super::library::Game,
     ) {
-        let system = research_system_of(game);
-        // Before the tools have been asked nothing is known about a system they
-        // may well take, so it is not called unsupported.
-        let supported =
-            system.is_some_and(|s| self.rosetta.systems.is_empty() || self.rosetta.system_ready(s));
+        let (system, supported) = self.rosetta.takes(game);
         if kit::secondary_button(ui, "Investigate with ROSETTA").clicked() {
             self.rosetta.preselect(game.archive.id, system);
             self.go(super::routes::Route::Tool(
@@ -1546,7 +1550,7 @@ impl App {
         if !supported {
             wrapped(
                 ui,
-                "ROSETTA research supports plain Mega Drive and Super Nintendo game files for now; this game is not supported yet.",
+                "ROSETTA research supports Mega Drive and Super Nintendo games for now, as plain files or inside a ZIP or 7z; this game is not supported yet.",
                 kit::SMALL,
             );
         }
