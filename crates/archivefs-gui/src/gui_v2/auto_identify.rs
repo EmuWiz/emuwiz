@@ -820,7 +820,7 @@ impl State {
         });
     }
 
-    /// Stops the running pass (its current set is given up, earlier sets stay
+    /// Stops the running pass (its current set is finished and saved, earlier sets stay
     /// saved) and starts no other until EmuWiz is opened again.
     pub(super) fn stop_for_session(&mut self) {
         self.stopped_for_session = true;

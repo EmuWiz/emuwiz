@@ -1973,8 +1973,9 @@ impl ReauditCatalogues {
     }
 }
 
-/// How much one set may hold. A set is the unit of work that is lost when a
-/// run stops, and the unit that one changed file can send back for a retry.
+/// The most one set may hold. A set is saved as a whole, and is the unit one
+/// changed file can send back for a retry. Sets are usually smaller: see
+/// [`Pace`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReauditLimits {
     pub max_games_per_set: usize,
@@ -2120,6 +2121,15 @@ struct YieldState {
     foreground_waiting: usize,
 }
 static YIELD: std::sync::Mutex<Option<HashMap<PathBuf, YieldState>>> = std::sync::Mutex::new(None);
+/// The system each running check is reading now, by its run-lock path.
+static READING: std::sync::Mutex<BTreeMap<PathBuf, String>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+fn reading_now() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, String>> {
+    READING
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 /// How long a run someone asked for waits for a background run to stop.
 const FOREGROUND_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
@@ -2137,8 +2147,8 @@ fn with_yield<T>(lock_path: &Path, f: impl FnOnce(&mut YieldState) -> T) -> T {
 }
 
 /// Whether a run someone asked for is waiting for this library's background
-/// run: that run should stop at once (its current set is given up, so
-/// nothing of it is saved) and try again later.
+/// run: that run should finish the small set it is on, save it and try again
+/// later.
 pub fn background_yield_requested(database_path: &Path) -> bool {
     RunLock::lock_path(database_path)
         .is_ok_and(|path| with_yield(&path, |state| state.foreground_waiting > 0))
@@ -2146,6 +2156,7 @@ pub fn background_yield_requested(database_path: &Path) -> bool {
 
 impl Drop for RunLock {
     fn drop(&mut self) {
+        reading_now().remove(&self.path);
         if self.background {
             with_yield(&self.path, |state| state.background_holding = false);
         }
@@ -2206,9 +2217,13 @@ impl RunLock {
             .map_err(|e| format!("Could not open the re-check lock {}: {e}", path.display()))?;
         // SAFETY: `file` is an open descriptor owned by this function.
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(
-                "Another re-check of this library is already running. Nothing was checked.".into(),
-            );
+            return Err(match reading_now().get(&path) {
+                Some(system) => format!(
+                    "Not started: {} is being checked now. Press Check again when it has finished.",
+                    crate::platform::display_name_for(system)
+                ),
+                None => "Not started: another check of this library is running. Press Check again when it has finished.".into(),
+            });
         }
         if background {
             with_yield(&path, |state| state.background_holding = true);
@@ -2221,25 +2236,157 @@ impl RunLock {
     }
 }
 
-fn sets(items: &[ReauditItem], limits: ReauditLimits) -> Vec<&[ReauditItem]> {
+/// How many of `items` the next set takes: at least one, whatever its size.
+fn next_set(items: &[ReauditItem], limits: ReauditLimits) -> usize {
     let max_games = limits.max_games_per_set.max(1);
-    let mut out = Vec::new();
-    let (mut start, mut bytes) = (0usize, 0u64);
+    let mut bytes = 0u64;
     for (index, item) in items.iter().enumerate() {
         let size = item.size_bytes.unwrap_or(0);
-        if index > start
-            && (index - start >= max_games || bytes.saturating_add(size) > limits.max_bytes_per_set)
+        if index > 0
+            && (index >= max_games || bytes.saturating_add(size) > limits.max_bytes_per_set)
         {
-            out.push(&items[start..index]);
-            start = index;
-            bytes = 0;
+            return index;
         }
         bytes = bytes.saturating_add(size);
     }
-    if start < items.len() {
-        out.push(&items[start..]);
+    items.len()
+}
+
+/// How long one set should take. Its results are saved together, so this is
+/// also about the most finished work a killed EmuWiz can lose.
+const SET_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How much the next set takes: small to begin with, more while sets are
+/// quick (many small games must not pay for a save each), less when they are
+/// slow (large games, a slow drive). Never more than the run's own limits.
+struct Pace {
+    games: usize,
+    bytes: u64,
+}
+
+impl Pace {
+    fn new() -> Self {
+        Self {
+            games: 25,
+            bytes: 64 * 1024 * 1024,
+        }
     }
-    out
+
+    fn limits(&self, most: ReauditLimits) -> ReauditLimits {
+        ReauditLimits {
+            max_games_per_set: self.games.min(most.max_games_per_set),
+            max_bytes_per_set: self.bytes.min(most.max_bytes_per_set),
+        }
+    }
+
+    fn learn(&mut self, took: std::time::Duration) {
+        if took < SET_TIME / 2 {
+            self.games = (self.games * 2).min(1_000);
+            self.bytes = (self.bytes * 2).min(8 * 1024 * 1024 * 1024);
+        } else if took > SET_TIME {
+            self.games = (self.games / 2).max(1);
+            self.bytes = (self.bytes / 2).max(8 * 1024 * 1024);
+        }
+    }
+}
+
+/// How long a stopped or closing run may go on with the set it is reading, so
+/// that the games already read in it are saved and not lost. A set normally
+/// ends within [`SET_TIME`]; only a file that takes longer is given up.
+pub const FINISH_SET_WITHIN: std::time::Duration = std::time::Duration::from_secs(7);
+
+#[cfg(test)]
+thread_local! {
+    /// Tests of giving a set up half way set this to zero.
+    pub(crate) static FINISH_SET_FOR_TEST: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(FINISH_SET_WITHIN) };
+}
+
+#[cfg(test)]
+fn finish_set_within() -> std::time::Duration {
+    FINISH_SET_FOR_TEST.get()
+}
+
+#[cfg(not(test))]
+fn finish_set_within() -> std::time::Duration {
+    FINISH_SET_WITHIN
+}
+
+static CLOSING: AtomicBool = AtomicBool::new(false);
+static SETS_OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// EmuWiz is closing: every running check finishes and saves the set it is
+/// on, and starts no other. Asking is all this does (see [`set_open`]).
+pub fn finish_for_closing() {
+    CLOSING.store(true, Ordering::SeqCst);
+}
+
+/// Whether a check still has a set open whose results are not saved yet. A
+/// closing EmuWiz waits for it, for a bounded time.
+pub fn set_open() -> bool {
+    SETS_OPEN.load(Ordering::SeqCst) > 0
+}
+
+/// A set being read and saved.
+struct OpenSet;
+
+impl OpenSet {
+    fn begin() -> Self {
+        SETS_OPEN.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for OpenSet {
+    fn drop(&mut self) {
+        SETS_OPEN.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn asked_to_stop(cancel: &AtomicBool) -> bool {
+    cancel.load(Ordering::Relaxed) || CLOSING.load(Ordering::SeqCst)
+}
+
+/// Runs one set with a stop flag of its own: raised [`FINISH_SET_WITHIN`]
+/// after the run was asked to stop, unless the set has ended by then.
+fn finishing_the_set<T>(
+    cancel: &AtomicBool,
+    progress: &dyn Fn(ReauditProgress),
+    set: impl FnOnce(&AtomicBool, &dyn Fn(ReauditProgress)) -> T,
+) -> (T, bool) {
+    let give_up = AtomicBool::new(false);
+    let ended = AtomicBool::new(false);
+    let within = finish_set_within();
+    /// Ends the watcher also when the set panics.
+    struct Ended<'a>(&'a AtomicBool);
+    impl Drop for Ended<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let result = std::thread::scope(|scope| {
+        let _ended = Ended(&ended);
+        scope.spawn(|| {
+            let mut asked: Option<std::time::Instant> = None;
+            while !ended.load(Ordering::SeqCst) {
+                if asked_to_stop(cancel) {
+                    let asked = asked.get_or_insert_with(std::time::Instant::now);
+                    if asked.elapsed() >= within {
+                        give_up.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        });
+        set(&give_up, &|event| {
+            progress(event);
+            if within.is_zero() && asked_to_stop(cancel) {
+                give_up.store(true, Ordering::SeqCst);
+            }
+        })
+    });
+    (result, give_up.load(Ordering::SeqCst))
 }
 
 /// The rows on network or archive-mounted storage the plan was confirmed
@@ -2260,11 +2407,22 @@ fn remote_rows(group: &ReauditGroup) -> BTreeSet<i64> {
 /// catalogue or library that changed meanwhile is refused by the checks every
 /// set already makes (its saved rows, the catalogue's digest), and the next
 /// attempt then starts afresh.
-#[derive(Default)]
 struct RunReuse {
     library: std::cell::RefCell<Option<std::rc::Rc<Vec<crate::PersistedArchive>>>>,
     catalogues:
         std::cell::RefCell<HashMap<String, std::rc::Rc<(ResolvedCatalogue, FrozenCatalogue)>>>,
+    /// Each catalogue's index, prepared once for all sets that use it.
+    prepared: super::sources::audit_run::KeepingCatalogues,
+}
+
+impl Default for RunReuse {
+    fn default() -> Self {
+        Self {
+            library: Default::default(),
+            catalogues: Default::default(),
+            prepared: super::sources::audit_run::KeepingCatalogues::begin(),
+        }
+    }
 }
 
 impl RunReuse {
@@ -2304,6 +2462,7 @@ impl RunReuse {
     /// A failed set or a new group: nothing kept is carried over.
     fn forget_all(&self) {
         self.catalogues.borrow_mut().clear();
+        self.prepared.forget();
         *self.library.borrow_mut() = None;
     }
 
@@ -4492,7 +4651,7 @@ fn run_locked(
     cancel: &AtomicBool,
     limits: ReauditLimits,
     progress: &dyn Fn(ReauditProgress),
-    _lock: RunLock,
+    lock: RunLock,
 ) -> Result<ReauditReport, String> {
     let planned = plan.games();
     let mut report = ReauditReport {
@@ -4509,6 +4668,7 @@ fn run_locked(
     } else {
         None
     };
+    let mut pace = Pace::new();
     'groups: for group in &plan.groups {
         // The catalogues of one system are what its sets share; those of the
         // last system are not held while the next one is read.
@@ -4551,16 +4711,24 @@ fn run_locked(
                 .collect(),
             ..group.clone()
         };
-        for set in sets(&group.items, group_limits) {
-            if cancel.load(Ordering::Relaxed) {
+        let mut rest = group.items.as_slice();
+        while !rest.is_empty() {
+            // Counted as open before the last look: a closing EmuWiz either
+            // stops this set here or waits for it.
+            let _open = OpenSet::begin();
+            if asked_to_stop(cancel) {
                 report.stopped = Some(ReauditStop::Cancelled);
                 break 'groups;
             }
+            let (set, after) = rest.split_at(next_set(rest, pace.limits(group_limits)));
+            rest = after;
+            let began = std::time::Instant::now();
             crate::phase_log::mark(&format!(
                 "set before this one ({}: {} games next)",
                 group.platform,
                 set.len()
             ));
+            reading_now().insert(lock.path.clone(), group.platform.clone());
             progress(ReauditProgress::SetStarted {
                 source_id: group.source_id.clone(),
                 platform: group.platform.clone(),
@@ -4568,31 +4736,33 @@ fn run_locked(
                 done,
                 planned,
             });
-            let outcome = match &hash_cache {
-                Some(cache) if !group.pool.is_empty() => run_pool_set(
-                    database_path,
-                    group,
-                    set,
-                    resolve,
-                    trusted,
-                    cancel,
-                    progress,
-                    &cache.path().join("loose-hashes.json"),
-                    &earlier,
-                    &reuse,
-                ),
-                _ => run_set(
-                    database_path,
-                    group,
-                    set,
-                    resolve,
-                    trusted,
-                    cancel,
-                    progress,
-                    &earlier,
-                    &reuse,
-                ),
-            };
+            let (outcome, given_up) =
+                finishing_the_set(cancel, progress, |cancel, progress| match &hash_cache {
+                    Some(cache) if !group.pool.is_empty() => run_pool_set(
+                        database_path,
+                        group,
+                        set,
+                        resolve,
+                        trusted,
+                        cancel,
+                        progress,
+                        &cache.path().join("loose-hashes.json"),
+                        &earlier,
+                        &reuse,
+                    ),
+                    _ => run_set(
+                        database_path,
+                        group,
+                        set,
+                        resolve,
+                        trusted,
+                        cancel,
+                        progress,
+                        &earlier,
+                        &reuse,
+                    ),
+                });
+            pace.learn(began.elapsed());
             let by_path: HashMap<&Path, &ReauditItem> =
                 set.iter().map(|item| (item.path.as_path(), item)).collect();
             let mut notes: Vec<(i64, PathBuf, String)> = outcome.dropped;
@@ -4607,7 +4777,7 @@ fn run_locked(
                     .extend(set.iter().map(|item| item.archive_id));
                 // A set stopped during its saves is not finished: its games
                 // stay in a kept plan.
-                if !cancel.load(Ordering::Relaxed) {
+                if !given_up {
                     report.finished.extend(
                         set.iter()
                             .map(|item| (group.source_id.clone(), item.archive_id)),
@@ -4656,7 +4826,9 @@ fn run_locked(
             }
             let stop = match (&outcome.totals, outcome.failure) {
                 (Some(_), _) | (None, None) => None,
-                (None, Some(_)) if cancel.load(Ordering::Relaxed) => Some(ReauditStop::Cancelled),
+                (None, Some(_)) if given_up || asked_to_stop(cancel) => {
+                    Some(ReauditStop::Cancelled)
+                }
                 (None, Some(reason)) => Some(ReauditStop::Interrupted(reason)),
             };
             if stop.is_none() {
@@ -4741,7 +4913,7 @@ fn run_locked(
                 break 'groups;
             }
             // Stopped while this set was being saved: what it saved stays.
-            if cancel.load(Ordering::Relaxed) {
+            if asked_to_stop(cancel) {
                 report.stopped = Some(ReauditStop::Cancelled);
                 break 'groups;
             }

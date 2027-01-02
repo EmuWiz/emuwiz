@@ -45,10 +45,8 @@ pub struct AutoPassLimits {
     pub sets: ReauditLimits,
 }
 
-/// The most games one automatic set reads and saves together. A set stopped
-/// by the person's own work is given up whole, so this is the most finished
-/// reading one stop can discard (a game larger than [`BYTES_PER_SET`] is a
-/// set of its own, and is then the most it discards).
+/// The most games one automatic set reads and saves together. A stopped pass
+/// finishes and saves the set it is on ([`super::reaudit::FINISH_SET_WITHIN`]).
 pub const GAMES_PER_SET: usize = 25;
 /// The most bytes one automatic set reads: about three seconds of reading on
 /// an ordinary disk, so the work lost to a stop is seconds, not minutes.
@@ -1027,7 +1025,8 @@ fn must_stop(
 /// Runs `plan` in the background, stopping its set as soon as the caller
 /// cancels, other work begins or a check someone asked for is waiting: both
 /// at every progress step (on this thread) and from a watcher thread (for one
-/// long file). A stopped set is given up whole by the engine.
+/// long file). The engine then finishes and saves the small set it is on, or
+/// gives it up when it does not end within a few seconds.
 fn guarded(
     database_path: &Path,
     plan: &ReauditPlan,

@@ -245,6 +245,8 @@ pub(super) struct Told {
     pub sets_saved: AtomicUsize,
     /// The last game is read and saved; the run is putting discs in order.
     pub finishing: AtomicBool,
+    /// The system whose games are being read now.
+    system: std::sync::Mutex<Option<String>>,
     /// Where the running set ends, and all games of the run.
     set_end: AtomicUsize,
     planned: AtomicUsize,
@@ -258,8 +260,12 @@ impl Told {
                 games,
                 done,
                 planned,
+                platform,
                 ..
             } => {
+                if let Ok(mut system) = self.system.lock() {
+                    *system = Some(platform.clone());
+                }
                 self.set_end.store(done + games, Ordering::Relaxed);
                 self.planned.store(*planned, Ordering::Relaxed);
                 self.finishing.store(false, Ordering::Relaxed);
@@ -284,6 +290,28 @@ impl CheckGames {
         self.running
             .as_ref()
             .map(|r| (r.done.load(Ordering::Relaxed), r.total))
+    }
+
+    /// What the running check is doing, always naming the system it reads: the
+    /// page may show another one.
+    pub fn running_line(&self) -> Option<String> {
+        let running = self.running.as_ref()?;
+        let total = running.total;
+        let games = if total == 1 { "game" } else { "games" };
+        let system = running.told.system.lock().ok().and_then(|s| s.clone());
+        let system = system.map(|s| archivefs_core::platform::display_name_for(&s).to_owned());
+        let stopping = running.cancel.load(Ordering::Relaxed);
+        Some(match system {
+            Some(system) if stopping => {
+                format!("Stopping the check of {system}: saving the games already read\u{2026}")
+            }
+            None if stopping => "Stopping the check\u{2026}".to_owned(),
+            None => format!("Getting ready to check {total} {games}\u{2026}"),
+            Some(system) => {
+                let done = running.done.load(Ordering::Relaxed).max(1);
+                format!("Checking {system}: game {done} of {total}\u{2026}")
+            }
+        })
     }
 
     /// Whether the running check saved more results since this was last asked.
@@ -409,8 +437,8 @@ impl CheckGames {
     /// Starts the check for exactly `paths` on a worker, and says whether it
     /// did, so a press never ends in silence.
     pub fn start(&mut self, database: PathBuf, paths: Vec<PathBuf>, scope: ScopeKey) -> Started {
-        if self.running.is_some() {
-            return Started::AlreadyRunning;
+        if let Some(line) = self.running_line() {
+            return Started::AlreadyRunning(line);
         }
         if paths.is_empty() {
             return Started::NothingToCheck;
@@ -680,9 +708,9 @@ pub(super) fn toolbar_button(
     unchecked: usize,
     busy: bool,
 ) -> bool {
-    if let Some((done, total)) = state.check_games.progress() {
+    if let Some(line) = state.check_games.running_line() {
         ui.spinner();
-        ui.label(format!("Checking game {} of {total}...", done.max(1)));
+        ui.label(line);
         if ui.button("Stop").clicked() {
             state.check_games.cancel();
         }
@@ -707,10 +735,10 @@ pub(super) fn toolbar_button(
 /// when it was pressed.
 pub(super) fn show(ui: &mut egui::Ui, state: &RuleState, unchecked: usize, busy: bool) -> bool {
     let mut pressed = false;
-    if let Some((done, total)) = state.check_games.progress() {
+    if let Some(line) = state.check_games.running_line() {
         ui.horizontal(|ui| {
             ui.spinner();
-            ui.label(format!("Checking game {} of {total}...", (done).max(1)));
+            ui.label(line);
             if ui.button("Stop").clicked() {
                 state.check_games.cancel();
             }
@@ -1048,12 +1076,49 @@ mod tests {
         assert!(checks.running.is_none());
         let (_held, _told) = checks.start_held(vec![PathBuf::from("/g/a.dsk")], 1);
         let busy = checks.start(database, vec![PathBuf::from("/g/b.dsk")], 1);
-        assert_eq!(busy, Started::AlreadyRunning);
-        assert!(busy.message().unwrap().contains("already running"));
+        assert!(matches!(busy, Started::AlreadyRunning(_)));
+        let said = busy.message().unwrap();
+        assert!(said.starts_with("Not started"), "{said}");
         assert_eq!(
             checks.running.as_ref().unwrap().total,
             1,
             "the running check is untouched"
+        );
+    }
+
+    /// Owner, 2027-01-02: "Never silently display another system's progress as
+    /// though it belongs to the current page."
+    #[test]
+    fn the_progress_line_and_a_refused_press_name_the_system_being_checked() {
+        use archivefs_core::dat::reaudit::ReauditProgress as P;
+        let mut checks = CheckGames::default();
+        assert_eq!(checks.running_line(), None);
+        let (_held, told) = checks.start_held(vec![PathBuf::from("/g/a.gb"); 3], 1);
+        let line = checks.running_line().unwrap();
+        assert!(line.contains("Getting ready to check 3 games"), "{line}");
+        told.note(&P::SetStarted {
+            source_id: "s".into(),
+            platform: "Game Boy".into(),
+            games: 3,
+            done: 0,
+            planned: 3,
+        });
+        let line = checks.running_line().unwrap();
+        assert!(
+            line.contains("Game Boy") && line.contains("1 of 3"),
+            "{line}"
+        );
+        let refused = checks.start(PathBuf::from("/none"), vec![PathBuf::from("/g/b.pce")], 2);
+        let said = refused.message().unwrap();
+        assert!(
+            said.starts_with("Not started") && said.contains("Game Boy"),
+            "{said}"
+        );
+        checks.cancel();
+        let line = checks.running_line().unwrap();
+        assert!(
+            line.contains("saving") && line.contains("Game Boy"),
+            "{line}"
         );
     }
 
@@ -1441,12 +1506,13 @@ mod scope_tests {
 }
 
 /// What pressing a check did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum Started {
     Yes,
-    /// One check runs at a time; this press started nothing.
-    AlreadyRunning,
+    /// One check runs at a time; this press started nothing. Holds what the
+    /// running one is doing ([`CheckGames::running_line`]).
+    AlreadyRunning(String),
     /// Every game asked about already has an answer that a new check would
     /// only repeat (or none was asked about).
     NothingToCheck,
@@ -1458,9 +1524,10 @@ impl Started {
     pub fn message(self) -> Option<String> {
         match self {
             Self::Yes => None,
-            Self::AlreadyRunning => Some(
-                "A check is already running. Its results appear when it finishes; press Check again then for anything still waiting.".into(),
-            ),
+            Self::AlreadyRunning(line) => Some(format!(
+                "Not started, because a check is already running ({}). Press Check again when it has finished.",
+                line.trim_end_matches('\u{2026}')
+            )),
             Self::NothingToCheck => Some(
                 "Nothing new to check: every game on show already has its answer. A game is offered again when its catalogue changes or its drive comes back.".into(),
             ),

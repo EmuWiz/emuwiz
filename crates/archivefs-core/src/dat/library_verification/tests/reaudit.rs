@@ -15,6 +15,11 @@ fn body(n: usize) -> Vec<u8> {
     format!("synthetic tape number {n:04}").into_bytes()
 }
 
+/// For tests of a set that did not end in time after a stop.
+fn give_sets_up_at_once() {
+    crate::dat::reaudit::FINISH_SET_FOR_TEST.set(std::time::Duration::ZERO);
+}
+
 impl Fixture {
     /// A catalogue listing `games` tapes; game `n` is `body(n)`.
     fn write_games_dat(&self, games: usize, version: &str) {
@@ -200,6 +205,7 @@ fn a_stopped_run_keeps_finished_sets_and_resumes_with_the_rest() {
 
 #[test]
 fn a_stop_during_hashing_saves_nothing_from_that_set() {
+    give_sets_up_at_once();
     let f = Fixture::legacy_library(4);
     let before = f.dat_rows();
     let cancel = AtomicBool::new(false);
@@ -1522,6 +1528,7 @@ fn gate_a_whole_platform_check_marks_an_import_only_when_it_saves_a_row_for_that
 
 #[test]
 fn gate_a_recheck_stopped_while_hashing_marks_no_import_at_all() {
+    give_sets_up_at_once();
     let f = Fixture::legacy_library(3);
     f.add(
         50,
@@ -3807,6 +3814,7 @@ mod first_matching {
         /// is what stays when EmuWiz ends in the middle of it. The read itself
         /// is stopped in good order, as for a pause or a started game.
         fn stopped_in_the_middle(c: &C64Library) -> crate::database::DatRecheckAttempt {
+            give_sets_up_at_once();
             use crate::dat::archive::ArchiveMemberSourceError;
             use crate::dat::sources::archive_reads::{LONG_IN_TESTS, PRETEND};
             let before = note_of(c, 51).map(|note| note.reason);
@@ -5695,6 +5703,8 @@ mod auto_pass;
 mod bulk;
 #[path = "reaudit/counts.rs"]
 mod counts;
+#[path = "reaudit/kept.rs"]
+mod kept;
 #[path = "reaudit/remote.rs"]
 mod remote;
 

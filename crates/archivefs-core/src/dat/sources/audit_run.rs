@@ -608,22 +608,100 @@ pub fn run_dat_audit_with_cache(
     )
 }
 
-/// As [`run_dat_audit_with_cache`], but the caller chooses the candidate
-/// population: [`AuditTargets::FolderWalk`] walks the scan folder (skipping
-/// known support files), [`AuditTargets::Catalogue`] verifies exactly the
-/// supplied catalogue game units. See [`super::audit_targets`].
-pub fn run_dat_audit_with_targets(
-    request: &DatAuditRequest,
-    trusted: &TrustedRoots,
-    cancel: &AtomicBool,
-    on_progress: &dyn Fn(DatAuditProgress),
-    cache_config: AuditCacheConfig,
-    targets: &AuditTargets,
-) -> Result<DatAuditOutcome, DatAuditError> {
-    if cancelled(cancel) {
-        return Err(DatAuditError::Cancelled);
+/// A catalogue read, parsed and indexed once, ready to compare files with.
+struct PreparedCatalogue {
+    names: Vec<String>,
+    unreadable: Vec<String>,
+    sha256: Option<String>,
+    inventory: Option<crate::dat::expected_inventory::ExpectedDatInventoryProjection>,
+    packing_policy: DatPackingPolicy,
+    index: DatIndex,
+    disk_index: DatDiskIndex,
+    entries: usize,
+    roms: usize,
+    version: Option<String>,
+    author: Option<String>,
+    homepage: Option<String>,
+    ecosystem: Option<DatEcosystem>,
+    variant: Option<NoIntroVariant>,
+    content_selection: ContentSelectionPolicy,
+    content: DatContentSummary,
+    games: Vec<DatGameEntry>,
+}
+
+/// How many listed files the catalogues kept for one check may hold together.
+/// Past it a catalogue is read again for each block, as before, so that a
+/// system with very large lists does not fill the memory.
+const KEPT_CATALOGUE_ROMS: usize = 400_000;
+
+#[derive(Default)]
+struct KeptCatalogues {
+    by_path: std::collections::HashMap<PathBuf, std::rc::Rc<PreparedCatalogue>>,
+    roms: usize,
+}
+
+thread_local! {
+    static KEPT: std::cell::RefCell<Option<KeptCatalogues>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While this is alive, the audits of this thread prepare each catalogue once
+/// and use it again for the next files. Only for a run whose catalogues are
+/// its own private copies, which nothing changes under it.
+pub(crate) struct KeepingCatalogues(());
+
+impl KeepingCatalogues {
+    pub(crate) fn begin() -> Self {
+        KEPT.with_borrow_mut(|kept| *kept = Some(KeptCatalogues::default()));
+        Self(())
     }
 
+    /// Nothing prepared so far is used again.
+    pub(crate) fn forget(&self) {
+        KEPT.with_borrow_mut(|kept| *kept = Some(KeptCatalogues::default()));
+    }
+}
+
+impl Drop for KeepingCatalogues {
+    fn drop(&mut self) {
+        KEPT.with_borrow_mut(|kept| *kept = None);
+    }
+}
+
+/// [`prepare_catalogue`], or what it gave earlier in this run.
+fn prepared_catalogue(
+    request: &DatAuditRequest,
+    cancel: &AtomicBool,
+    on_progress: &dyn Fn(DatAuditProgress),
+) -> Result<std::rc::Rc<PreparedCatalogue>, DatAuditError> {
+    let may_keep = request.dat_kind == DatSourceKind::File && request.policy.is_none();
+    if may_keep
+        && let Some(kept) = KEPT.with_borrow(|kept| {
+            kept.as_ref()
+                .and_then(|kept| kept.by_path.get(&request.dat_path).cloned())
+        })
+    {
+        return Ok(kept);
+    }
+    let prepared = std::rc::Rc::new(prepare_catalogue(request, cancel, on_progress)?);
+    if may_keep {
+        KEPT.with_borrow_mut(|kept| {
+            if let Some(kept) = kept
+                && kept.roms.saturating_add(prepared.roms) <= KEPT_CATALOGUE_ROMS
+            {
+                kept.roms += prepared.roms;
+                kept.by_path
+                    .insert(request.dat_path.clone(), prepared.clone());
+            }
+        });
+    }
+    Ok(prepared)
+}
+
+fn prepare_catalogue(
+    request: &DatAuditRequest,
+    cancel: &AtomicBool,
+    on_progress: &dyn Fn(DatAuditProgress),
+) -> Result<PreparedCatalogue, DatAuditError> {
     // ---- 1. Read the catalogue ------------------------------------------
     let dat_files = match request.dat_kind {
         DatSourceKind::File => {
@@ -773,6 +851,62 @@ pub fn run_dat_audit_with_targets(
     // second copy.
     let catalogue_games = std::mem::take(&mut catalogue.games);
     drop(catalogue);
+    Ok(PreparedCatalogue {
+        names: catalogue_names,
+        unreadable: unreadable_catalogues,
+        sha256: catalogue_sha256,
+        inventory: catalogue_inventory,
+        packing_policy: effective_packing_policy,
+        index,
+        disk_index,
+        entries: catalogue_entries,
+        roms: catalogue_roms,
+        version: catalogue_version,
+        author: catalogue_author,
+        homepage: catalogue_homepage,
+        ecosystem: catalogue_ecosystem,
+        variant: catalogue_variant,
+        content_selection,
+        content: catalogue_content,
+        games: catalogue_games,
+    })
+}
+
+/// As [`run_dat_audit_with_cache`], but the caller chooses the candidate
+/// population: [`AuditTargets::FolderWalk`] walks the scan folder (skipping
+/// known support files), [`AuditTargets::Catalogue`] verifies exactly the
+/// supplied catalogue game units. See [`super::audit_targets`].
+pub fn run_dat_audit_with_targets(
+    request: &DatAuditRequest,
+    trusted: &TrustedRoots,
+    cancel: &AtomicBool,
+    on_progress: &dyn Fn(DatAuditProgress),
+    cache_config: AuditCacheConfig,
+    targets: &AuditTargets,
+) -> Result<DatAuditOutcome, DatAuditError> {
+    if cancelled(cancel) {
+        return Err(DatAuditError::Cancelled);
+    }
+
+    // ---- 1. Read the catalogue (or take the one this run prepared) -------
+    let prepared = prepared_catalogue(request, cancel, on_progress)?;
+    let index = &prepared.index;
+    let disk_index = &prepared.disk_index;
+    let catalogue_games = &prepared.games;
+    let effective_packing_policy = prepared.packing_policy.clone();
+    let content_selection = prepared.content_selection;
+    let catalogue_content = prepared.content.clone();
+    let catalogue_names = prepared.names.clone();
+    let unreadable_catalogues = prepared.unreadable.clone();
+    let catalogue_sha256 = prepared.sha256.clone();
+    let catalogue_inventory = prepared.inventory.clone();
+    let catalogue_entries = prepared.entries;
+    let catalogue_roms = prepared.roms;
+    let catalogue_version = prepared.version.clone();
+    let catalogue_author = prepared.author.clone();
+    let catalogue_homepage = prepared.homepage.clone();
+    let catalogue_ecosystem = prepared.ecosystem;
+    let catalogue_variant = prepared.variant;
 
     on_progress(DatAuditProgress::CatalogueReady {
         entries: catalogue_entries,
@@ -782,7 +916,7 @@ pub fn run_dat_audit_with_targets(
     // ---- 2-3. Walk and hash once ----------------------------------------
     let mut cache = AuditHashCache::from_config(&cache_config);
     // An `.rvz` is compared by the disc inside it (see `dat::rvz_disc`).
-    let rvz_discs = crate::dat::rvz_disc::lists_discs(&catalogue_games);
+    let rvz_discs = crate::dat::rvz_disc::lists_discs(catalogue_games);
     let hashed = collect_loose_file_evidence(
         &request.scan_root,
         targets,
@@ -815,7 +949,7 @@ pub fn run_dat_audit_with_targets(
         if cancelled(cancel) {
             return Err(DatAuditError::Cancelled);
         }
-        disk_evidence.push(audit_chd_disk(path, trusted, &disk_index));
+        disk_evidence.push(audit_chd_disk(path, trusted, disk_index));
     }
     // Mirrors `ArchivePassCompletion`: either an intentional ceiling
     // (`truncated`) or a silent traversal error (`!scan_complete` - an
@@ -848,14 +982,14 @@ pub fn run_dat_audit_with_targets(
             .cloned()
             .collect::<Vec<_>>()
     };
-    let mut report = audit_files(&report_known, &index);
+    let mut report = audit_files(&report_known, index);
     // S03-05 for the one-catalogue audit, which is what library verification
     // saves and the name review plans from. Same verified-header rules as the
     // combined audit; only a file that matched nothing is looked at again.
     let header_matches = match_one_catalogue_after_header_removal(
         &mut report.entries,
         &fingerprints,
-        &index,
+        index,
         request.platform.as_deref(),
         trusted,
         cancel,
@@ -865,7 +999,7 @@ pub fn run_dat_audit_with_targets(
         &mut report.entries,
         &known,
         &fingerprints,
-        &index,
+        index,
         request.platform.as_deref(),
         trusted,
         cancel,
@@ -882,7 +1016,7 @@ pub fn run_dat_audit_with_targets(
     // pair report entries with `known` evidence by position.
     let mut chd_entries = Vec::new();
     let redump = catalogue_ecosystem == Some(DatEcosystem::Redump);
-    if redump || rvz_discs || crate::dat::chd_track_audit::lists_disc_files(&catalogue_games) {
+    if redump || rvz_discs || crate::dat::chd_track_audit::lists_disc_files(catalogue_games) {
         let chds: Vec<&PathBuf> = scan
             .files
             .iter()
@@ -905,8 +1039,8 @@ pub fn run_dat_audit_with_targets(
             let judged = audit(
                 path,
                 trusted,
-                &catalogue_games,
-                &index,
+                catalogue_games,
+                index,
                 cancel,
                 // Screening (a run-private hash cache) may reuse a recent read
                 // of the same unchanged disc; every other run reads it afresh.
@@ -942,10 +1076,10 @@ pub fn run_dat_audit_with_targets(
                 &scan.files,
                 trusted,
                 cancel,
-                &index,
+                index,
                 &disk_evidence,
                 disk_scan_complete,
-                &catalogue_games,
+                catalogue_games,
                 &request.source_id,
             )?
         };
@@ -953,14 +1087,14 @@ pub fn run_dat_audit_with_targets(
     let mut archives = archives;
     let mut normalized = match_zip_members_after_header_removal(
         &mut archives,
-        &index,
+        index,
         request.platform.as_deref(),
         trusted,
         cancel,
     );
     normalized.extend(match_zipped_raw_disks_with_dim_images(
         &mut archives,
-        &index,
+        index,
         request.platform.as_deref(),
         trusted,
         cancel,
@@ -981,7 +1115,7 @@ pub fn run_dat_audit_with_targets(
             archive,
             &disk_evidence,
             disk_scan_complete,
-            &catalogue_games,
+            catalogue_games,
             &request.source_id,
         ));
     }
@@ -992,7 +1126,7 @@ pub fn run_dat_audit_with_targets(
     sets.extend(classify_disk_only_sets(
         &disk_evidence,
         disk_scan_complete,
-        &catalogue_games,
+        catalogue_games,
         &request.source_id,
     ));
 
@@ -1016,12 +1150,12 @@ pub fn run_dat_audit_with_targets(
     let dependency_evidence = CollectionEvidence::build(
         &archives,
         &disk_evidence,
-        &catalogue_games,
+        catalogue_games,
         collection_scan_complete,
     );
     // Downgrade-only: this can preserve or weaken a set's state, never
     // promote one. See `dat::dependency::apply_dependency_state`.
-    resolve_collection(&mut sets, &catalogue_games, &dependency_evidence);
+    resolve_collection(&mut sets, catalogue_games, &dependency_evidence);
 
     // An exact whole-file checksum on a `.lha`/`.lzh` is strong evidence of
     // which bytes the file holds, not proof that the package is safely
@@ -1055,11 +1189,11 @@ pub fn run_dat_audit_with_targets(
         &report,
         &known,
         &fingerprints,
-        &index,
-        &catalogue_games,
+        index,
+        catalogue_games,
         &request.source_id,
     );
-    let content_matches = annotate_content_matches(&report, &known, &index, content_selection);
+    let content_matches = annotate_content_matches(&report, &known, index, content_selection);
 
     // ---- 5. Annotate multi-candidate verdicts with the policy -------------
     // The policy only *ranks already valid candidates*: the audit's verdicts
@@ -1069,8 +1203,8 @@ pub fn run_dat_audit_with_targets(
         annotate_with_policy(
             &report,
             &known,
-            &index,
-            &catalogue_games,
+            index,
+            catalogue_games,
             policy,
             &request.source_id,
         )

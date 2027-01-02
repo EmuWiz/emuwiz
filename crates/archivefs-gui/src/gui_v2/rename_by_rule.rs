@@ -2241,12 +2241,16 @@ impl RuleState {
     /// Checks again exactly the games of `platform` that waited for its list.
     fn recheck_system(&mut self, platform: &str) {
         let paths = catalogue_route::waiting_for_list(self, platform);
-        self.lists_arrived.remove(platform);
-        self.check_games.forget(&paths);
         match self.locations() {
             Ok((database, _, _)) => {
                 let scope = check_games::scope_key(&self.rows);
-                if let Some(said) = self.check_games.start(database, paths, scope).message() {
+                let started = self.check_games.start(database, paths.clone(), scope);
+                // A press that started nothing keeps the offer and the answers.
+                if !matches!(started, check_games::Started::AlreadyRunning(_)) {
+                    self.lists_arrived.remove(platform);
+                    self.check_games.forget(&paths);
+                }
+                if let Some(said) = started.message() {
                     self.message = Some(said);
                 }
             }
@@ -2257,11 +2261,14 @@ impl RuleState {
     /// Checks exactly `paths` ("Why nothing is ready"), also when an earlier
     /// check of them found nothing: their earlier outcome is forgotten.
     fn check_these(&mut self, paths: Vec<std::path::PathBuf>) {
-        self.check_games.forget(&paths);
         match self.locations() {
             Ok((database, _, _)) => {
                 let scope = check_games::scope_key(&self.rows);
-                if let Some(said) = self.check_games.start(database, paths, scope).message() {
+                let started = self.check_games.start(database, paths.clone(), scope);
+                if started == check_games::Started::Yes {
+                    self.check_games.forget(&paths);
+                }
+                if let Some(said) = started.message() {
                     self.message = Some(said);
                 }
             }

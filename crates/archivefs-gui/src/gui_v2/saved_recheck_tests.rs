@@ -201,7 +201,7 @@ fn the_confirmation_states_what_is_read_what_is_saved_and_what_it_does_not_promi
         "{text}"
     );
     assert!(
-        text.contains("every finished set stays saved, the set being read is given up"),
+        text.contains("every finished set stays saved, the games being read are finished first"),
         "{text}"
     );
     assert!(

@@ -580,6 +580,7 @@ fn other_work_starting_between_the_halves_holds_first_time_matching() {
 
 #[test]
 fn a_stop_during_a_set_keeps_finished_sets_and_leaves_no_part_of_that_set() {
+    give_sets_up_at_once();
     let f = Fixture::legacy_library(6);
     let legacy: BTreeMap<i64, serde_json::Value> = (1..=6).map(|id| (id, f.facts(id))).collect();
     let cancel = AtomicBool::new(false);
@@ -882,6 +883,7 @@ fn pass_counting(
 
 #[test]
 fn a_first_pass_stopped_after_its_backup_is_not_backed_up_again_when_it_restarts() {
+    give_sets_up_at_once();
     let f = Fixture::legacy_library(6);
     let made = std::cell::Cell::new(0);
     let cancel = AtomicBool::new(false);

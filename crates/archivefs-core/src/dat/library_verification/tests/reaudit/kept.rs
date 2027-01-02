@@ -1,0 +1,152 @@
+//! Owner, 2027-01-02: "Completed results should be committed in small, safe
+//! batches throughout identification, not only when an entire system or
+//! operation finishes." What a check has read is saved when it is stopped,
+//! when EmuWiz closes, and for the most part also when it is killed.
+use super::*;
+
+const CLOSE_DIR: &str = "EMUWIZ_TEST_REAUDIT_CLOSE_DIR";
+
+fn run(
+    f: &Fixture,
+    plan: &ReauditPlan,
+    cancel: &AtomicBool,
+    progress: &dyn Fn(ReauditProgress),
+) -> ReauditReport {
+    run_reaudit(
+        &f.db,
+        plan,
+        &|_| Ok(f.resolved()),
+        &TrustedRoots::none(),
+        cancel,
+        ReauditLimits::default(),
+        progress,
+    )
+    .unwrap()
+}
+
+fn current(f: &Fixture) -> usize {
+    f.statuses()
+        .values()
+        .filter(|s| **s == Status::Current)
+        .count()
+}
+
+/// A system of fewer than 250 games was one block, saved when its last game
+/// was read: closing or killing EmuWiz before that lost every game of it.
+#[test]
+fn a_small_system_is_saved_while_it_is_checked_and_not_only_at_its_end() {
+    let f = Fixture::legacy_library(60);
+    let cancel = AtomicBool::new(false);
+    let in_library = Cell::new(None);
+    let report = run(&f, &f.plan(), &cancel, &|p| {
+        if matches!(p, ReauditProgress::SetSaved { .. }) && in_library.get().is_none() {
+            // What a kill at this moment would leave.
+            in_library.set(Some(current(&f)));
+            cancel.store(true, Ordering::Relaxed);
+        }
+    });
+    let saved = in_library.get().unwrap();
+    assert!((1..60).contains(&saved), "{saved} of 60 saved");
+    assert_eq!((report.verified, report.not_reached), (saved, 60 - saved));
+    // What is left is what a later check reads, and nothing else.
+    let rest = f.plan();
+    assert_eq!((rest.games(), rest.current), (60 - saved, saved));
+    let report = run(&f, &rest, &AtomicBool::new(false), &|_| {});
+    assert_eq!(report.verified, 60 - saved);
+    assert_eq!(current(&f), 60);
+}
+
+#[test]
+fn stop_pressed_while_games_are_read_saves_them_before_the_check_ends() {
+    let f = Fixture::legacy_library(4);
+    let cancel = AtomicBool::new(false);
+    let report = f
+        .reaudit_with(&f.plan(), 4, &cancel, &|p| {
+            if matches!(p, ReauditProgress::Audit(DatAuditProgress::Hashing { .. })) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        })
+        .unwrap();
+    assert_eq!(report.stopped, Some(ReauditStop::Cancelled));
+    assert_eq!((report.verified, report.not_reached), (4, 0));
+    assert_eq!(report.finished.len(), 4);
+    assert_eq!(current(&f), 4);
+}
+
+/// The child half: closing is for the whole process, so it has one of its own.
+#[test]
+#[ignore = "child process of the closing test; does nothing on its own"]
+fn closing_child_runs_the_recheck() {
+    let Some(dir) = std::env::var_os(CLOSE_DIR).map(PathBuf::from) else {
+        return;
+    };
+    let f = Fixture {
+        dir: tempfile::tempdir().unwrap(),
+        db: dir.join("library.sqlite3"),
+        dat: dir.join("spectrum.dat"),
+        root: dir.join("roms"),
+    };
+    let sets = Cell::new(0);
+    let report = run(&f, &f.plan(), &AtomicBool::new(false), &|p| match p {
+        ReauditProgress::SetStarted { .. } => sets.set(sets.get() + 1),
+        // The window closes while the second block is read.
+        ReauditProgress::Audit(DatAuditProgress::Hashing { .. }) if sets.get() == 2 => {
+            assert!(crate::dat::reaudit::set_open(), "the exit waits for it");
+            crate::dat::reaudit::finish_for_closing();
+        }
+        _ => {}
+    });
+    assert!(!crate::dat::reaudit::set_open());
+    assert_eq!(sets.get(), 2, "no other block is started");
+    assert_eq!(report.stopped, Some(ReauditStop::Cancelled));
+    assert!(report.not_reached > 0);
+    std::fs::write(dir.join("closed"), report.verified.to_string()).unwrap();
+}
+
+#[test]
+fn closing_while_games_are_read_saves_them_and_starts_no_others() {
+    let f = Fixture::legacy_library(120);
+    let dir = f.db.parent().unwrap();
+    let done = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "dat::library_verification::tests::reaudit::kept::closing_child_runs_the_recheck",
+            "--ignored",
+            "--test-threads=1",
+        ])
+        .env(CLOSE_DIR, dir)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(done.success());
+    let saved: usize = std::fs::read_to_string(dir.join("closed"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((2..120).contains(&saved), "{saved}");
+    assert_eq!(current(&f), saved);
+    assert_eq!(f.plan().games(), 120 - saved);
+}
+
+#[test]
+fn a_catalogue_is_read_once_for_all_the_blocks_of_a_check() {
+    let f = Fixture::legacy_library(6);
+    let read = Cell::new(0);
+    let report = f
+        .reaudit_with(&f.plan(), 1, &AtomicBool::new(false), &|p| {
+            if matches!(
+                p,
+                ReauditProgress::Audit(DatAuditProgress::ReadingCatalogue { .. })
+            ) {
+                read.set(read.get() + 1);
+            }
+        })
+        .unwrap();
+    assert_eq!((report.sets_saved, report.verified), (6, 6));
+    assert_eq!(read.get(), 1);
+    // Kept for that run only: another one reads the list as it is then.
+    f.write_games_dat(6, "v2");
+    let report = f.reaudit(3);
+    assert_eq!(report.verified, 6);
+}
