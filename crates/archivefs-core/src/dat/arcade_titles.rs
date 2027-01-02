@@ -36,6 +36,9 @@ pub struct ArcadeTitles {
     original_of: BTreeMap<String, String>,
 }
 
+/// What the best list so far says a set is a version of, and its rank.
+type Ranked<R> = (R, Option<String>);
+
 /// A list to take titles from: its rank, name and games.
 type RankedList<R> = (R, String, Vec<DatGameEntry>);
 
@@ -46,7 +49,7 @@ impl ArcadeTitles {
 
     fn from_lists<R: Ord + Copy>(lists: Vec<RankedList<R>>) -> Self {
         let mut names = Vec::new();
-        let mut versions: BTreeMap<String, (R, Option<String>)> = BTreeMap::new();
+        let mut versions: BTreeMap<String, Ranked<R>> = BTreeMap::new();
         let mut said: HashMap<String, Vec<(R, (String, usize))>> = HashMap::new();
         for (at, (rank, name, games)) in lists.into_iter().enumerate() {
             names.push(name);
