@@ -148,6 +148,62 @@ fn media_option(platform: &str, extension: &str) -> Option<&'static str> {
     }
 }
 
+/// Largest ZIP looked into here; these systems' games are far smaller.
+const MAX_ZIP_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Whether the open `file`, named `path`, is a game MAME's machine for
+/// `platform` takes: a file for one of its slots, or a ZIP holding exactly one
+/// file, for the slot a ZIP is put in (MAME opens the ZIP itself). Reads at
+/// most the ZIP's list of files.
+pub(crate) fn takes_game(file: &std::fs::File, path: &Path, platform: &str) -> bool {
+    let Some(machine) = machine_for_platform(platform) else {
+        return false;
+    };
+    let option_of = |name: &Path| {
+        media_option(
+            machine.platform,
+            name.extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_default(),
+        )
+    };
+    let Some(option) = option_of(path) else {
+        return false;
+    };
+    if !path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
+    {
+        return true;
+    }
+    if !file
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() <= MAX_ZIP_BYTES)
+    {
+        return false;
+    }
+    let Some(archive) = file
+        .try_clone()
+        .ok()
+        .and_then(|file| zip::ZipArchive::new(file).ok())
+    else {
+        return false;
+    };
+    // A name that cannot be read is a file nobody can judge.
+    let Ok(names) = archive.file_names().collect::<Result<Vec<_>, _>>() else {
+        return false;
+    };
+    let mut files = names.iter().filter(|name| !name.ends_with('/'));
+    let (Some(only), None) = (files.next(), files.next()) else {
+        return false;
+    };
+    let only = Path::new(only.as_ref());
+    !only
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
+        && option_of(only) == Some(option)
+}
+
 /// BIOS zips from `bios_set` that no folder in `rom_paths` contains.
 #[must_use]
 pub fn missing_bios(machine: &SoftwareMachine, rom_paths: &[PathBuf]) -> Option<String> {
@@ -358,6 +414,60 @@ mod tests {
         let tape =
             plan_software_launch("Acorn Electron", Path::new("/g/Elite.uef"), &paths).unwrap();
         assert_eq!(args(&tape), ["electron", "-cass", "/g/Elite.uef"]);
+    }
+
+    fn zip_of(path: &Path, names: &[&str]) {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+        for name in names {
+            zip.start_file(*name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(&[7; 2048]).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    /// Seen in the window on 2027-01-02: a zipped VC 4000 game was refused
+    /// before MAME was ever considered, because the system lists no format.
+    #[test]
+    fn a_zip_with_one_game_for_the_machine_gets_a_content_key() {
+        use crate::launch::unverified_media::platform_media_identity_fresh as key;
+        let dir = tempfile::tempdir().unwrap();
+        let zip = |name: &str, holds: &[&str]| {
+            let path = dir.path().join(name);
+            zip_of(&path, holds);
+            path
+        };
+        let game = zip("Air-Sea Battle (Europe).zip", &["airseaba.bin"]);
+        let found = key(&game, "VC 4000").unwrap();
+        assert_eq!(found.platform_id, "VC 4000");
+        assert!(crate::launch::unverified_media::is_unverified_key(
+            &found.game_key
+        ));
+        assert!(key(&game, "CasioLoopy").is_some());
+        // Not one of these machines, and no ZIP among its formats: as before.
+        assert!(key(&game, "Videopac").is_none());
+        // Two files, another kind of file, nothing, no ZIP at all, or a tape
+        // in the ZIP of a machine that puts a ZIP in its disk drive.
+        for (name, holds) in [
+            ("two.zip", &["a.bin", "b.bin"][..]),
+            ("text.zip", &["read.txt"]),
+            ("nested.zip", &["a.zip"]),
+            ("empty.zip", &[]),
+        ] {
+            assert!(key(&zip(name, holds), "VC 4000").is_none(), "{name}");
+        }
+        let broken = dir.path().join("broken.zip");
+        std::fs::write(&broken, b"not a zip").unwrap();
+        assert!(key(&broken, "VC 4000").is_none());
+        assert!(key(&zip("tape.zip", &["Elite.uef"]), "Acorn Electron").is_none());
+        assert!(key(&zip("disk.zip", &["Elite.ssd"]), "Acorn Electron").is_some());
+        // A loose cartridge, and a changed file has another key.
+        let loose = dir.path().join("a.bin");
+        std::fs::write(&loose, [1; 2048]).unwrap();
+        let first = key(&loose, "VC 4000").unwrap();
+        std::fs::write(&loose, [2; 2048]).unwrap();
+        assert_ne!(key(&loose, "VC 4000").unwrap(), first);
     }
 
     /// Started for real on 2027-01-01 (installed MAME, jailed): the VC 4000
