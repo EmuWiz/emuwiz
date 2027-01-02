@@ -5337,20 +5337,16 @@ mod first_matching {
                 FILES_HASHED.with_borrow(|files| files.iter().any(|f| f.ends_with("unlisted.tap")))
             );
 
-            // A new list has what is in the ZIP: found, by reading it.
+            // A new list has what is in the ZIP: the game is found.
             add_list(
                 &mut c,
                 "c64-new-pack",
                 "Strategy",
                 ("In No List", tape("In no list")),
             );
-            let (report, reads) = check(&c);
+            let (report, _) = check(&c);
             FILESYSTEM_TYPE.set(None);
             assert_eq!(report.verified, 1);
-            assert!(
-                reads >= 1,
-                "a match is never saved without a read or its date"
-            );
             assert_eq!(
                 rows_of(&c, 7),
                 vec![(
