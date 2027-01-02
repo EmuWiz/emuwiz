@@ -397,6 +397,15 @@ fn hash_after_prefix(
     if before.size_bytes < header_len as u64 {
         return HeaderHashOutcome::Rejected(HeaderRejection::TooShort);
     }
+    // In an archive mount this second read can go wrong although the first was
+    // right: it is compared with the archive's own checksum as well.
+    let member = crate::identity_source::mounted_reads::member_at(path, Some(cancel));
+    let turn = member
+        .as_ref()
+        .map(|member| member.wait_for_turn(Some(cancel)));
+    if matches!(turn, Some(None)) {
+        return HeaderHashOutcome::Refused;
+    }
     let Ok(file) = open_bounded_read(path, trusted) else {
         return HeaderHashOutcome::Refused;
     };
@@ -417,6 +426,8 @@ fn hash_after_prefix(
     if reader.read_exact(&mut header).is_err() {
         return HeaderHashOutcome::Refused;
     }
+    let mut whole = Crc32::new();
+    whole.update(&header);
     let after_header = before.size_bytes - header_len as u64;
     let skip = match validate(&header, after_header) {
         Ok(skip) if skip <= after_header => skip,
@@ -428,6 +439,7 @@ fn hash_after_prefix(
         if reader.read_exact(&mut skipped).is_err() {
             return HeaderHashOutcome::Refused;
         }
+        whole.update(&skipped);
     }
     let payload_len = after_header - skip;
 
@@ -450,9 +462,16 @@ fn hash_after_prefix(
         crc.update(chunk);
         md5.update(chunk);
         sha1.update(chunk);
+        if member.is_some() {
+            whole.update(chunk);
+        }
         total += read as u64;
     }
+    drop(turn);
     if total != payload_len || FileFingerprint::observe(path).as_ref() != Some(&before) {
+        return HeaderHashOutcome::Refused;
+    }
+    if member.is_some_and(|member| !member.agrees(&whole.finish_hex())) {
         return HeaderHashOutcome::Refused;
     }
     HeaderHashOutcome::Hashed(HeaderRemovalMatch {

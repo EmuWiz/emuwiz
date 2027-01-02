@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use crate::archive_member::{Format, list_members};
+use crate::archive_member::{Format, MemberListing, detect_format, list_members};
 use crate::dat::archive_mounts::ArchiveMounts;
 
 /// What `statfs` reports for every FUSE mount.
@@ -27,7 +27,9 @@ const INDEXES_KEPT: usize = 8;
 const ONE_PIECE: u64 = 4096;
 
 static MOUNTS: Mutex<Option<(Instant, Arc<ArchiveMounts>)>> = Mutex::new(None);
-static INDEXES: Mutex<Vec<(PathBuf, Stamp, Arc<Index>)>> = Mutex::new(Vec::new());
+/// With `None` for an archive that could not be listed, so that it is not
+/// tried again for each of its games.
+static INDEXES: Mutex<Vec<(PathBuf, Stamp, Option<Arc<Index>>)>> = Mutex::new(Vec::new());
 /// The archives a file is being read from now ([`Member::wait_for_turn`]).
 static READING: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
@@ -57,9 +59,30 @@ fn index_of(archive: &Path, cancel: &AtomicBool) -> Option<Arc<Index>> {
         .iter()
         .find(|(path, at, _)| path == archive && *at == stamp)
     {
-        return Some(index.clone());
+        return index.clone();
     }
-    let listing = list_members(archive, cancel).ok()?;
+    // No other format keeps a checksum per file, and the list of a TAR can
+    // only be made by going through all of it.
+    let listed = matches!(
+        detect_format(archive),
+        Ok(Format::Zip | Format::SevenZip | Format::Rar)
+    )
+    .then(|| list_members(archive, cancel).ok())
+    .flatten();
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+    let index = listed.map(|listing| Arc::new(compared_by(archive, listing)));
+    let mut all = kept();
+    all.retain(|(path, _, _)| path != archive);
+    if all.len() >= INDEXES_KEPT {
+        all.remove(0);
+    }
+    all.push((archive.to_path_buf(), stamp, index.clone()));
+    index
+}
+
+fn compared_by(archive: &Path, listing: MemberListing) -> Index {
     let mut crc32 = HashMap::new();
     for member in listing.members.into_iter().filter(|member| !member.is_dir) {
         let usable = member
@@ -70,18 +93,11 @@ fn index_of(archive: &Path, cancel: &AtomicBool) -> Option<Arc<Index>> {
             .and_modify(|twice| *twice = None)
             .or_insert(usable);
     }
-    let index = Arc::new(Index {
+    Index {
         crc32,
         uncompressed: listing.format == Format::Zip && holds_uncompressed(archive),
         truncated: listing.truncated,
-    });
-    let mut all = kept();
-    all.retain(|(path, _, _)| path != archive);
-    if all.len() >= INDEXES_KEPT {
-        all.remove(0);
     }
-    all.push((archive.to_path_buf(), stamp, index.clone()));
-    Some(index)
 }
 
 fn holds_uncompressed(archive: &Path) -> bool {
@@ -115,7 +131,7 @@ fn mounts_now() -> Arc<ArchiveMounts> {
 }
 
 /// A file seen through an archive mount, with what its archive says of it.
-pub(super) struct Member {
+pub(crate) struct Member {
     archive: PathBuf,
     crc32: Option<u32>,
     one_at_a_time: bool,
@@ -123,7 +139,7 @@ pub(super) struct Member {
 
 /// `path` as its archive knows it; `None` when it is not in an archive mount
 /// or it cannot be told which one archive it is from.
-pub(super) fn member_at(path: &Path, cancel: Option<&AtomicBool>) -> Option<Member> {
+pub(crate) fn member_at(path: &Path, cancel: Option<&AtomicBool>) -> Option<Member> {
     #[cfg(test)]
     let pretended = PRETENDED.with_borrow(Option::is_some);
     #[cfg(not(test))]
@@ -156,7 +172,7 @@ pub(super) fn member_at(path: &Path, cancel: Option<&AtomicBool>) -> Option<Memb
 }
 
 /// Held while a file of one archive is read.
-pub(super) struct Turn(Option<PathBuf>);
+pub(crate) struct Turn(Option<PathBuf>);
 
 impl Drop for Turn {
     fn drop(&mut self) {
@@ -176,7 +192,7 @@ impl Member {
     /// archive, EmuWiz reads one file at a time for a checksum. It cannot
     /// hold back other programs; [`Self::agrees`] is what protects.
     /// `None` when `cancel` was raised while waiting.
-    pub(super) fn wait_for_turn(&self, cancel: Option<&AtomicBool>) -> Option<Turn> {
+    pub(crate) fn wait_for_turn(&self, cancel: Option<&AtomicBool>) -> Option<Turn> {
         if !self.one_at_a_time {
             return Some(Turn(None));
         }
@@ -197,10 +213,42 @@ impl Member {
 
     /// Whether the CRC-32 just read (`crc32`, in hex) is the one the archive
     /// keeps. True also when it keeps none: nothing to compare with.
-    pub(super) fn agrees(&self, crc32: &str) -> bool {
+    pub(crate) fn agrees(&self, crc32: &str) -> bool {
         self.crc32
             .is_none_or(|kept| u32::from_str_radix(crc32, 16) == Ok(kept))
     }
+}
+
+/// Test-only: folder `point` stands for a mount that shows archive `zip`.
+#[cfg(test)]
+pub(crate) fn pretend(point: &Path, zip: &Path) {
+    let mounts = ArchiveMounts::parse_with(
+        &format!(
+            "36 35 98:0 / / rw - ext4 /dev/sda1 rw\n\
+             77 36 0:50 / {} rw - fuse FuseMount rw\n",
+            point.display()
+        ),
+        &[vec![
+            "/usr/bin/python3".into(),
+            "/usr/local/bin/ratarmount".into(),
+            zip.display().to_string(),
+            point.display().to_string(),
+        ]],
+    );
+    PRETENDED.set(Some(Arc::new(mounts)));
+}
+
+#[cfg(test)]
+pub(crate) fn stored_zip(path: &Path, files: &[(&str, &[u8])]) {
+    use std::io::Write as _;
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    for (name, bytes) in files {
+        zip.start_file(*name, options).unwrap();
+        zip.write_all(bytes).unwrap();
+    }
+    zip.finish().unwrap();
 }
 
 #[cfg(test)]
@@ -208,36 +256,6 @@ mod tests {
     use super::*;
     use crate::identity_source::hashing::{HashRefusal, hash_file};
     use crate::safe_read::TrustedRoots;
-    use std::io::Write as _;
-
-    /// A mount imitated by a folder: `zip` is the archive behind it.
-    fn pretend(point: &Path, zip: &Path) {
-        let mounts = ArchiveMounts::parse_with(
-            &format!(
-                "36 35 98:0 / / rw - ext4 /dev/sda1 rw\n\
-                 77 36 0:50 / {} rw - fuse FuseMount rw\n",
-                point.display()
-            ),
-            &[vec![
-                "/usr/bin/python3".into(),
-                "/usr/local/bin/ratarmount".into(),
-                zip.display().to_string(),
-                point.display().to_string(),
-            ]],
-        );
-        PRETENDED.set(Some(Arc::new(mounts)));
-    }
-
-    fn stored_zip(path: &Path, files: &[(&str, &[u8])]) {
-        let mut zip = zip::ZipWriter::new(std::fs::File::create(path).unwrap());
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Stored);
-        for (name, bytes) in files {
-            zip.start_file(*name, options).unwrap();
-            zip.write_all(bytes).unwrap();
-        }
-        zip.finish().unwrap();
-    }
 
     /// Wrong bytes of the right length from a mount give no checksum at all:
     /// nothing that could be saved or taken for "not in the catalogue".
@@ -289,5 +307,22 @@ mod tests {
         pretend(&point, &small);
         let _first = member("A.bin").wait_for_turn(None).unwrap();
         assert!(member("B.bin").wait_for_turn(None).is_some());
+    }
+
+    /// A TAR keeps no checksums, and listing it would read all of it.
+    #[test]
+    fn a_tar_is_not_gone_through_for_a_checksum_it_does_not_have() {
+        let dir = tempfile::tempdir().unwrap();
+        let (point, archive) = (dir.path().join("view"), dir.path().join("games.tar"));
+        let mut tar = tar::Builder::new(std::fs::File::create(&archive).unwrap());
+        let mut header = tar::Header::new_ustar();
+        header.set_size(1);
+        header.set_cksum();
+        tar.append_data(&mut header, "A.bin", &b"a"[..]).unwrap();
+        tar.finish().unwrap();
+        pretend(&point, &archive);
+        assert_eq!(detect_format(&archive), Ok(Format::Tar));
+        assert!(index_of(&archive, &AtomicBool::new(false)).is_none());
+        assert!(member_at(&point.join("A.bin"), None).is_none());
     }
 }

@@ -763,7 +763,8 @@ pub fn hash_file_allowing(
     if member.is_some_and(|member| !member.agrees(&crc32)) {
         return Err(HashRefusal::ReadFailed {
             detail: "what the mounted archive returned was not reliable (it differs from the \
-                     archive's own checksum); nothing was saved, and it is read again later"
+                     checksum the archive on disk keeps, or that archive was replaced while \
+                     mounted); nothing was saved, and it is read again later"
                 .to_string(),
         });
     }
