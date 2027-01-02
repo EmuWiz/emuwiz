@@ -666,7 +666,12 @@ pub fn run_background_pass_reusing(
         all.settled_before,
         all.retry_later
     );
-    let recheck = all.recheck.clone().truncated(limits.games_per_pass);
+    // The games with no answer come before saved results that have to be read
+    // again. Those keep room for half a pass, so they are never put off by all
+    // the others; what one side does not need, the other has.
+    let most = limits.games_per_pass;
+    let room = (most.saturating_sub(all.first.games_before_rechecks())).max(most / 2);
+    let recheck = all.recheck.clone().truncated(room);
     let first = all
         .first
         .clone()
@@ -694,30 +699,43 @@ pub fn run_background_pass_reusing(
                 break 'reading;
             }
         }
-        if recheck.games() > 0 {
-            progress(AutoPassProgress::Phase {
-                phase: AutoPhase::Recheck,
-                games: recheck.games(),
-            });
-            let (run, why) = guarded(database_path, &recheck, inputs, limits, cancel, progress);
-            report.recheck = Some(run?);
-            if why.is_some() {
-                report.held = why;
-                break 'reading;
+        let (before, after) = first.around_rechecks();
+        // Nothing to put in between: one run, which loads each list once.
+        let steps = if recheck.games() == 0 {
+            vec![(AutoPhase::FirstMatch, &first.plan)]
+        } else {
+            vec![
+                (AutoPhase::FirstMatch, &before),
+                (AutoPhase::Recheck, &recheck),
+                (AutoPhase::FirstMatch, &after),
+            ]
+        };
+        for (phase, plan) in steps {
+            if plan.games() == 0 {
+                continue;
             }
-        }
-        if first.plan.games() > 0 {
             if let Some(why) = held(database_path, inputs, cancel) {
                 report.held = Some(why);
                 break 'reading;
             }
             progress(AutoPassProgress::Phase {
-                phase: AutoPhase::FirstMatch,
-                games: first.plan.games(),
+                phase,
+                games: plan.games(),
             });
-            let (run, why) = guarded(database_path, &first.plan, inputs, limits, cancel, progress);
-            report.first_match = Some(run?);
-            report.held = why;
+            let (run, why) = guarded(database_path, plan, inputs, limits, cancel, progress);
+            let run = run?;
+            let done = match phase {
+                AutoPhase::Recheck => &mut report.recheck,
+                AutoPhase::FirstMatch => &mut report.first_match,
+            };
+            match done {
+                Some(done) => done.add(run),
+                None => *done = Some(run),
+            }
+            if why.is_some() {
+                report.held = why;
+                break 'reading;
+            }
         }
     }
     // What is left is kept for the next pass, held or not: a pass stopped by

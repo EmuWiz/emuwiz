@@ -786,13 +786,44 @@ impl FirstMatchPlan {
         };
         let saved = &self.checksum_saved;
         rest.last(|_, id| !saved.contains(&id));
-        rest.last(|_, id| {
-            !saved.contains(&id)
-                && (self.asked_before.contains(&id)
-                    || self.checked_before_catalogues_changed.contains(&id)
-                    || self.retry.contains(&id))
-        });
+        rest.last(|_, id| self.read_a_second_time(id));
         self.plan.groups = rest.groups;
+    }
+
+    /// Whether the planned game was checked before and has to be read again.
+    fn read_a_second_time(&self, id: i64) -> bool {
+        !self.checksum_saved.contains(&id)
+            && (self.asked_before.contains(&id)
+                || self.checked_before_catalogues_changed.contains(&id)
+                || self.retry.contains(&id))
+    }
+
+    /// The games of the plan that go before saved results to check again
+    /// (answered without a read, or never checked), and those that go after.
+    /// Both in the order they have here.
+    pub(super) fn around_rechecks(&self) -> (ReauditPlan, ReauditPlan) {
+        let (mut before, mut after) = (ReauditPlan::default(), ReauditPlan::default());
+        for group in &self.plan.groups {
+            let (late, soon): (Vec<_>, Vec<_>) = group.items.iter().cloned().partition(|item| {
+                item.status.is_some() || self.read_a_second_time(item.archive_id)
+            });
+            for (plan, items) in [(&mut before, soon), (&mut after, late)] {
+                if !items.is_empty() {
+                    plan.groups.push(ReauditGroup {
+                        items,
+                        ..group.clone()
+                    });
+                }
+            }
+        }
+        (before, after)
+    }
+
+    /// How many games go before them.
+    pub(super) fn games_before_rechecks(&self) -> usize {
+        (self.plan.groups.iter().flat_map(|group| &group.items))
+            .filter(|item| item.status.is_none() && !self.read_a_second_time(item.archive_id))
+            .count()
     }
 
     /// Puts the games that are verified by an older revision behind all others.
@@ -2543,6 +2574,24 @@ pub struct ReauditReport {
 }
 
 impl ReauditReport {
+    /// Adds what a later run of the same pass did.
+    pub(super) fn add(&mut self, later: Self) {
+        self.planned += later.planned;
+        self.verified += later.verified;
+        self.no_match += later.no_match;
+        self.ambiguous += later.ambiguous;
+        self.saved += later.saved;
+        self.sets_saved += later.sets_saved;
+        self.not_checked.extend(later.not_checked);
+        self.contradictions.extend(later.contradictions);
+        self.not_reached += later.not_reached;
+        self.finished.extend(later.finished);
+        self.saved_games.extend(later.saved_games);
+        self.stopped = later.stopped.or(self.stopped.take());
+        self.disc_order = later.disc_order.or(self.disc_order.take());
+        self.warnings.extend(later.warnings);
+    }
+
     /// The counts after this run of `plan` (the plan that was run).
     pub fn tally(&self, plan: &ReauditPlan) -> ReauditTally {
         let planned = plan.tally();

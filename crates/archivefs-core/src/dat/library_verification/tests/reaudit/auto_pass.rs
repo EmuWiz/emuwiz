@@ -142,7 +142,7 @@ fn a_pass_rechecks_legacy_rows_matches_new_games_and_promotes_nothing_uncertain(
     assert_eq!(report.held, None);
     assert_eq!(
         *phases.lock().unwrap(),
-        vec![(AutoPhase::Recheck, 3), (AutoPhase::FirstMatch, 3)]
+        vec![(AutoPhase::FirstMatch, 3), (AutoPhase::Recheck, 3)]
     );
     assert_eq!(report.recheck.as_ref().unwrap().verified, 3);
     assert_eq!(report.first_match.as_ref().unwrap().verified, 1);
@@ -553,29 +553,102 @@ fn a_closed_writer_gate_or_other_library_work_reads_and_writes_nothing() {
 }
 
 #[test]
-fn other_work_starting_between_the_halves_holds_first_time_matching() {
+fn other_work_starting_between_the_halves_holds_the_rechecks() {
+    use std::sync::atomic::AtomicUsize;
     let f = world();
-    // Other work begins once the last re-check set is saved.
+    // Other work begins once the last game without an answer has one.
     let busy = AtomicBool::new(false);
-    let saved = std::sync::atomic::AtomicUsize::new(0);
+    let (begun, sets) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let report = pass_with(
         &f,
         limits(100, 2),
         &AtomicBool::new(false),
         &|| Ok(()),
         &|| busy.load(Ordering::Relaxed),
-        &|p| {
-            if let AutoPassProgress::Run(ReauditProgress::SetSaved { verified, .. }) = p
-                && saved.fetch_add(verified, Ordering::Relaxed) + verified == 3
+        &|p| match p {
+            AutoPassProgress::Run(ReauditProgress::SetStarted { games, .. }) => {
+                begun.fetch_add(games, Ordering::Relaxed);
+                sets.fetch_add(1, Ordering::Relaxed);
+            }
+            AutoPassProgress::Run(ReauditProgress::SetSaved { .. })
+                if begun.load(Ordering::Relaxed) == 3 =>
             {
                 busy.store(true, Ordering::Relaxed);
             }
+            _ => {}
         },
     );
+    assert_eq!(sets.load(Ordering::Relaxed), 2, "no set of the re-checks");
     assert_eq!(report.held, Some(AutoPassHeld::Busy));
-    assert_eq!(report.recheck.as_ref().unwrap().verified, 3);
-    assert!(report.first_match.is_none());
-    assert!(!rows(&f).contains_key(&10));
+    assert_eq!(report.first_match.as_ref().unwrap().verified, 1);
+    assert!(report.recheck.is_none());
+    assert!(report.plan_kept, "they wait in the plan: {report:#?}");
+    assert!(f.statuses().values().any(|s| *s == Status::MissingProof));
+    assert!(rows(&f).contains_key(&10));
+    // They are done by the next pass.
+    let rest = pass(&f, limits(100, 2));
+    assert_eq!(rest.recheck.as_ref().unwrap().verified, 3);
+    assert!(f.statuses().values().all(|s| *s == Status::Current));
+}
+
+/// Owner: games never checked go above those checked before. That holds for
+/// each whole pass, saved results to check again included, which still get a
+/// share of it. What a list verified before it changed stays verified on the
+/// page all the while, however the passes are cut and planned.
+#[test]
+fn a_pass_reads_games_without_an_answer_before_results_to_check_again() {
+    use std::sync::atomic::AtomicUsize;
+    let verified = |f: &Fixture| {
+        let registry = f.registry();
+        let counts =
+            crate::dat::collection_counts::collection_counts(&f.db, inputs_for(&registry, f))
+                .unwrap();
+        assert!(counts.is_consistent(), "{counts:?}");
+        (counts.verified, counts.verified_by_older)
+    };
+    for keep_the_plan in [true, false] {
+        let f = world();
+        pass(&f, limits(100, 2));
+        assert_eq!(verified(&f), (4, 0));
+        // The only list of the system changes: game 11 was not in it, and the
+        // other four were verified by it. Game 14 was never checked.
+        f.write_games_dat(4, "v2");
+        f.add(14, "late.tap", Some(&body(3)), Some("ZX Spectrum"));
+        f.sized();
+        assert_eq!(verified(&f), (4, 4));
+        assert_eq!(f.statuses()[&11], Status::CatalogueChanged);
+
+        let lookups = AtomicUsize::new(0);
+        let mut plans = None;
+        let mut next = |limit: usize| {
+            if !keep_the_plan {
+                plans = None;
+            }
+            pass_reusing(&f, limits(limit, 1), &|| false, &mut plans, &lookups)
+        };
+        let first = next(1);
+        assert_eq!(first.first_match.as_ref().unwrap().verified, 1);
+        assert!(first.recheck.is_none(), "{first:#?}");
+        assert_eq!(first.left_for_later, 5, "game 11 and the four");
+        assert!(rows(&f).contains_key(&14));
+        assert_eq!(f.statuses()[&11], Status::CatalogueChanged);
+        assert_eq!(verified(&f), (5, 4));
+
+        // Every game has an answer now: the result to check again comes, and
+        // after it one of those the old list verified.
+        let second = next(2);
+        assert_eq!(second.recheck.as_ref().unwrap().no_match, 1);
+        assert_eq!(second.first_match.as_ref().unwrap().verified, 1);
+        assert_eq!(f.statuses()[&11], Status::Current);
+        assert_eq!(verified(&f), (5, 3));
+        let mut passes = 0;
+        while next(2).more_to_do() {
+            assert_eq!(verified(&f).0, 5);
+            passes += 1;
+            assert!(passes < 10, "the passes never finish");
+        }
+        assert_eq!(verified(&f), (5, 0));
+    }
 }
 
 #[test]
