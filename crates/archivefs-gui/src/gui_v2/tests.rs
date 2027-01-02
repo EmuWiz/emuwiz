@@ -5102,6 +5102,7 @@ fn gui_v2_accidental_exploration_never_runs_scan_or_legacy() {
     assert!(app.activity.jobs.values().all(|job| {
         job.title == "Refreshing artwork providers"
             || job.title == "Refreshing metadata and artwork"
+            || job.title == "Preparing artwork"
             || job.title == "Checking emulator readiness"
             || job.title == "Checking save locations"
             || job.title == "Checking saved problem evidence"
@@ -6415,7 +6416,7 @@ fn sources_overview_card_never_says_ready_while_the_backend_has_open_health_issu
 
     let unknown = render(Vec::new());
     assert!(
-        has_part(&unknown, "have not been scanned yet"),
+        has_part(&unknown, "has not been scanned yet"),
         "{unknown:?}"
     );
     assert!(!has_part(&unknown, "available and up to date"));
