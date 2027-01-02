@@ -554,6 +554,7 @@ pub fn run() -> eframe::Result<()> {
                 );
                 let took = start.elapsed().as_millis();
                 println!("{}", late.diagnostic_report(&index, &library, took));
+                print!("{}", index.cover_lines(&library, &late.covers));
             }
             Err(error) => eprintln!("Artwork diagnosis failed: {error}"),
         }

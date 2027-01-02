@@ -234,6 +234,40 @@ fn without_a_key_no_request_is_made() {
 }
 
 #[test]
+fn automatic_work_leaves_the_last_and_the_bought_requests_to_the_person() {
+    // Its answers say 10 requests are left this month.
+    let server = server();
+    let root = tempfile::tempdir().unwrap();
+    let transport = UreqEngineTransport::new();
+    let provider = |automatic| {
+        TheGamesDb::new(&transport, ProviderKey::parse(TEST_KEY), root.path())
+            .with_base(&server.origin)
+            .automatic(automatic)
+    };
+    let asked = || server.requests.lock().unwrap().len();
+    let nothing = BTreeMap::new();
+    ask(&provider(true), &evidence(), &nothing);
+    let first = asked();
+    assert!(first > 0);
+    // Also after a restart: a new one reads the same note.
+    assert!(matches!(
+        ask(&provider(true), &evidence(), &nothing),
+        ScrapeOutcome::Unavailable { .. }
+    ));
+    assert_eq!(asked(), first);
+    assert!(matches!(
+        ask(&provider(false), &evidence(), &nothing),
+        ScrapeOutcome::Found(_)
+    ));
+    assert!(asked() > first);
+    // A day later it looks once more whether a new month has begun.
+    std::fs::write(root.path().join(USED_UP_FILE_NAME), "1").unwrap();
+    let before = asked();
+    ask(&provider(true), &evidence(), &nothing);
+    assert!(asked() > before);
+}
+
+#[test]
 fn refusals_and_errors_never_echo_the_key_or_the_address() {
     for (status, expect_limited) in [(403, true), (429, true), (500, false), (401, false)] {
         let server = TestServer::start(move |_| Response::status(status));

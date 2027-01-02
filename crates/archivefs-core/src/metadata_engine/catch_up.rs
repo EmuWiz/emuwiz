@@ -116,17 +116,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_provider_that_may_charge_is_asked_only_after_a_yes() {
-        let mut policy = ProviderPolicy::default();
-        policy.set_consent(Provider::SteamGridDb, true);
-        let mut settings = CatchUpSettings::default();
+    fn the_providers_a_person_uses_stay_in_use_after_an_upgrade() {
+        // Saved by an earlier version, which had no other settings.
+        let policy: ProviderPolicy = serde_json::from_str(
+            r#"{"order":["hasheous","romm","libretro_thumbnails","screen_scraper",
+                "steam_grid_db","igdb","the_games_db"],
+                "consent":["hasheous","libretro_thumbnails","screen_scraper",
+                "steam_grid_db","igdb","the_games_db"]}"#,
+        )
+        .unwrap();
+        let settings = CatchUpSettings::default();
         let asked = settings.may_ask_with(&policy, &|_| true);
-        assert!(asked.contains(&Provider::LibretroThumbnails));
-        assert!(!asked.contains(&Provider::SteamGridDb));
+        for provider in [
+            Provider::Hasheous,
+            Provider::LibretroThumbnails,
+            Provider::SteamGridDb,
+            Provider::Igdb,
+            Provider::TheGamesDb,
+        ] {
+            assert!(asked.contains(&provider), "{provider:?}");
+        }
+        // One they switched off stays off.
+        let mut without = policy.clone();
+        without.set_consent(Provider::TheGamesDb, false);
+        let asked = settings.may_ask_with(&without, &|_| true);
         assert!(!asked.contains(&Provider::TheGamesDb));
-        settings.cost_agreed.insert(Provider::SteamGridDb);
-        let asked = settings.may_ask_with(&policy, &|_| true);
-        assert!(asked.contains(&Provider::SteamGridDb));
+        // One sold as a paid plan waits for a yes.
+        let mut paid = policy.clone();
+        paid.order.push(Provider::MobyGames);
+        paid.set_consent(Provider::MobyGames, true);
+        let asked = settings.may_ask_with(&paid, &|_| true);
+        assert!(!asked.contains(&Provider::MobyGames));
         // Without its key it is not among them, so saving the key is a change
         // and every game is asked about again.
         let keyless = settings.may_ask_with(&policy, &|provider| provider != Provider::SteamGridDb);

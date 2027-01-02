@@ -25,6 +25,7 @@ use super::super::assets::approved_hosts;
 use super::super::evidence::{MatchBasis, title_key};
 use super::super::http::{EngineTransport, HttpRequest, MAX_JSON_BYTES, approved_https_url};
 use super::super::keys::ProviderKey;
+use super::super::now_unix;
 use super::super::provider::{
     AssetReference, Capabilities, ProviderCandidate, ScrapeOutcome, ScrapeProvider, ScrapeQuery,
 };
@@ -35,6 +36,9 @@ pub const NAMES_FILE_NAME: &str = "thegamesdb-names.json";
 const NAMES_MAX_AGE_SECONDS: u64 = 30 * 24 * 60 * 60;
 const MAX_CANDIDATES: usize = 5;
 const ALLOWANCE_PAUSE_SECONDS: u64 = 24 * 60 * 60;
+/// Requests of each month that automatic work leaves for the person.
+const KEPT_FOR_THE_PERSON: i64 = 100;
+const USED_UP_FILE_NAME: &str = "thegamesdb-month-used-up";
 
 /// Canonical EmuWiz platform id -> TheGamesDB platform ids.
 const PLATFORMS: &[(&str, &[u32])] = &[
@@ -220,6 +224,10 @@ pub struct TheGamesDb<'a> {
     names_path: PathBuf,
     names: RefCell<Option<NameLists>>,
     base: String,
+    /// Work nobody asked for; see [`Self::automatic`].
+    automatic: bool,
+    /// Holds the time the month's requests were last seen nearly used up.
+    used_up_path: PathBuf,
 }
 
 impl<'a> TheGamesDb<'a> {
@@ -236,7 +244,25 @@ impl<'a> TheGamesDb<'a> {
             names_path: engine_root.join(NAMES_FILE_NAME),
             names: RefCell::new(None),
             base: API_BASE.to_string(),
+            automatic: false,
+            used_up_path: engine_root.join(USED_UP_FILE_NAME),
         }
+    }
+
+    /// For automatic work. The key's "extra allowance" can be bought and does
+    /// not come back, so it is left for the person, with the last of the
+    /// month's own requests: from then on nothing more is asked, but for one
+    /// look a day whether a new month has begun.
+    pub fn automatic(mut self, automatic: bool) -> Self {
+        self.automatic = automatic;
+        self
+    }
+
+    fn rest_is_for_the_person(&self) -> bool {
+        std::fs::read_to_string(&self.used_up_path)
+            .ok()
+            .and_then(|seen| seen.trim().parse::<u64>().ok())
+            .is_some_and(|seen| now_unix() < seen + ALLOWANCE_PAUSE_SECONDS)
     }
 
     /// Tests only: talk to a local test server instead of the real API.
@@ -255,6 +281,11 @@ impl<'a> TheGamesDb<'a> {
         let unavailable = |detail: String| ScrapeOutcome::Unavailable {
             detail: format!("TheGamesDB: {detail}"),
         };
+        if self.automatic && self.rest_is_for_the_person() {
+            return Err(unavailable(
+                "this month's requests are nearly used up; the rest are kept for you".to_string(),
+            ));
+        }
         let mut url = url::Url::parse(&format!("{}{path}", self.base))
             .map_err(|_| unavailable("the request could not be built".to_string()))?;
         key.with_value(|value| {
@@ -286,8 +317,17 @@ impl<'a> TheGamesDb<'a> {
             status => return Err(unavailable(format!("the provider answered HTTP {status}"))),
         }
         let bytes = reply.read_limited(MAX_JSON_BYTES).map_err(unavailable)?;
-        serde_json::from_slice(&bytes)
-            .map_err(|_| unavailable("the answer was not in the expected form".to_string()))
+        let envelope: Envelope<D, I> = serde_json::from_slice(&bytes)
+            .map_err(|_| unavailable("the answer was not in the expected form".to_string()))?;
+        if self.automatic
+            && envelope
+                .remaining_monthly_allowance
+                .is_some_and(|left| left <= KEPT_FOR_THE_PERSON)
+        {
+            std::fs::write(&self.used_up_path, now_unix().to_string())
+                .map_err(|error| unavailable(format!("could not be noted: {error}")))?;
+        }
+        Ok(envelope)
     }
 
     fn load_names(&self) {

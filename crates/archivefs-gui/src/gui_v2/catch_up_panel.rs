@@ -156,10 +156,10 @@ impl State {
                 .err();
         }
         ui.add_space(4.0);
-        ui.strong("Providers that may not be free");
         ui.label(
-            "EmuWiz could not confirm that these cost nothing, so automatic artwork \
-             asks them only when you tick them. \"Get artwork\" is not affected.",
+            "Automatic artwork asks the providers you allow. None of them can charge \
+             you through EmuWiz, and extra TheGamesDB requests you may have bought are \
+             kept for your own use.",
         );
         for (provider, name) in PROVIDERS {
             if is_free(provider) {
@@ -167,7 +167,10 @@ impl State {
             }
             let mut agreed = loaded.settings.cost_agreed.contains(&provider);
             if ui
-                .checkbox(&mut agreed, format!("Ask {name} automatically"))
+                .checkbox(
+                    &mut agreed,
+                    format!("Ask {name} automatically (it may cost money)"),
+                )
                 .changed()
             {
                 if agreed {

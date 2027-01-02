@@ -76,12 +76,16 @@ impl Sends {
 /// Whether asking can cost the person money.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Cost {
-    /// The provider's own pages say it is free for personal use (IGDB,
-    /// Hasheous), there is no account or key to charge (libretro), or it is
-    /// the person's own server (read January 2027).
+    /// A request cannot cost the person anything: the provider says it is free
+    /// for personal use (IGDB, Hasheous), there is no account to charge
+    /// (libretro), it is the person's own server, or EmuWiz holds only a key,
+    /// no means of payment, and the provider refuses requests past the key's
+    /// allowance (ScreenScraper, SteamGridDB, TheGamesDB; looked up January
+    /// 2027). Allowance somebody paid for is kept for their own requests, see
+    /// `TheGamesDb::automatic`.
     Free,
-    /// Not stated where it could be read, or known to have a price: work
-    /// nobody asked for waits for the person's yes.
+    /// Sold as a paid plan, or not known: work nobody asked for waits for the
+    /// person's yes.
     NeedsYes,
 }
 
@@ -284,7 +288,7 @@ pub const REGISTRY: &[ProviderDescriptor] = &[
         fields: &[],
         get_key_url: "https://screenscraper.fr/",
         sends: Sends::HashesAndTitles,
-        cost: Cost::NeedsYes,
+        cost: Cost::Free,
         assets: &[],
         metadata: DESCRIPTIVE,
         test_connection: None,
@@ -296,7 +300,7 @@ pub const REGISTRY: &[ProviderDescriptor] = &[
         fields: API_KEY,
         get_key_url: "https://www.steamgriddb.com/profile/preferences/api",
         sends: Sends::Titles,
-        cost: Cost::NeedsYes,
+        cost: Cost::Free,
         assets: &[
             AssetKind::CoverFront,
             AssetKind::HeroBackground,
@@ -325,7 +329,7 @@ pub const REGISTRY: &[ProviderDescriptor] = &[
         fields: API_KEY,
         get_key_url: "https://thegamesdb.net/",
         sends: Sends::Titles,
-        cost: Cost::NeedsYes,
+        cost: Cost::Free,
         assets: ALL_PICTURES,
         metadata: DESCRIPTIVE,
         test_connection: None,

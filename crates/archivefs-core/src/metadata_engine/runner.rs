@@ -170,7 +170,8 @@ fn build_and_run<R, T: EngineTransport, H: HasheousTransport>(
         &thegamesdb_transport,
         load_credential(root, Provider::TheGamesDb),
         root,
-    );
+    )
+    .automatic(settings.priority == Priority::Background);
     // IGDB is POST-only; its credentials come from the private secrets folder.
     let igdb_transport = limited(Provider::Igdb);
     let igdb = Igdb::new(&igdb_transport, load_credential(root, Provider::Igdb));

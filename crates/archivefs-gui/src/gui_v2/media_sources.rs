@@ -213,7 +213,7 @@ pub(super) struct MediaIndex {
     pub(super) folder_away: bool,
     pub(super) romm_list: RommList,
     /// Games whose cover was matched by a file name or a title alone.
-    by_name: HashSet<i64>,
+    pub(super) by_name: HashSet<i64>,
     /// Covers found since, a link for each batch.
     pub(super) found: std::sync::OnceLock<Box<FoundCovers>>,
 }
@@ -594,6 +594,54 @@ impl MediaIndex {
         report
     }
 
+    /// Developer report: one line per game with a cover, to set two versions
+    /// side by side: id, platform, verified or not, where the picture is
+    /// ("local", "romm-kept" for a copy on this computer, "romm-server"), its
+    /// path or reference, and the game.
+    pub fn cover_lines(&self, library: &Library, more: &HashMap<i64, Source>) -> String {
+        use archivefs_core::identity_source::artwork::{ArtworkCache, ArtworkRequest};
+        let kept: HashSet<String> = ArtworkCache::new(&self.identity_root, IdentityProvider::Romm)
+            .keys(&self.server)
+            .into_iter()
+            .collect();
+        let mut out = String::new();
+        for game in &library.games {
+            let id = game.archive.id;
+            let Some(source) = self.covers.get(&id).or_else(|| more.get(&id)) else {
+                continue;
+            };
+            let (place, what) = match source {
+                Source::Local(path) => ("local", path.display().to_string()),
+                Source::Remote { record, .. } => {
+                    let request = ArtworkRequest::from_record(record);
+                    let here = [request, request.without_large()].iter().any(|request| {
+                        kept.contains(&ArtworkCache::key_for(&self.server, request))
+                    });
+                    let reference = request
+                        .large_reference
+                        .or(request.small_reference)
+                        .or(request.public_reference)
+                        .unwrap_or_default();
+                    (
+                        if here { "romm-kept" } else { "romm-server" },
+                        reference.to_string(),
+                    )
+                }
+            };
+            out.push_str(&format!(
+                "COVER\t{id}\t{}\t{}\t{place}\t{what}\t{}\n",
+                game.platform,
+                if game.dat_exact.is_some() {
+                    "verified"
+                } else {
+                    "-"
+                },
+                game.archive.absolute_path.display()
+            ));
+        }
+        out
+    }
+
     /// RomM covers chosen for games: (already in the local artwork cache, needing
     /// a network fetch). Reads the cache index; used by the developer report only.
     fn romm_cover_cache_split(&self) -> (usize, usize) {
@@ -604,12 +652,22 @@ impl MediaIndex {
             &self.identity_root,
             IdentityProvider::Romm,
         );
+        // The list of kept pictures is read once, not for every cover.
+        let kept: HashSet<String> = cache.keys(&self.server).into_iter().collect();
         let (mut cached, mut need_network) = (0, 0);
         for source in self.covers.values() {
             if let Source::Remote { record, .. } = source {
                 let request =
                     archivefs_core::identity_source::artwork::ArtworkRequest::from_record(record);
-                if cache.lookup(&self.server, &request).is_some() {
+                let here = [request, request.without_large()].iter().any(|request| {
+                    kept.contains(
+                        &archivefs_core::identity_source::artwork::ArtworkCache::key_for(
+                            &self.server,
+                            request,
+                        ),
+                    )
+                });
+                if here {
                     cached += 1;
                 } else {
                     need_network += 1;
