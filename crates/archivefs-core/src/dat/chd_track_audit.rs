@@ -861,12 +861,28 @@ mod cause_tests {
         let cut = &whole[..whole.len() / 2];
         stored_zip(&zip, &[("Whole.rvz", &whole), ("Cut.rvz", cut)]);
         pretend(&view, &zip);
-        let index = DatIndex::default();
+        let dat = dir.path().join("list.dat");
+        let text = format!(
+            "<datafile><header><name>Discs</name></header><game name=\"Disc\">\
+             <rom name=\"Disc.iso\" size=\"1\" sha1=\"{}\"/></game></datafile>",
+            "ab".repeat(20)
+        );
+        std::fs::write(&dat, text).unwrap();
+        let limits = crate::dat::limits::DatLimits::default();
+        let parsed = crate::dat::parsers::parse_dat_file(&dat, limits).unwrap();
+        let index = DatIndex::build(&parsed.dat);
         let audit = |path: &Path, bytes: &[u8]| {
             std::fs::write(path, bytes).unwrap();
             let trusted = TrustedRoots::none();
-            audit_chd_tracks(path, &trusted, &[], &index, &AtomicBool::new(false), false)
-                .unwrap_or_else(|_| panic!("nobody stopped it"))
+            audit_chd_tracks(
+                path,
+                &trusted,
+                &parsed.dat.games,
+                &index,
+                &AtomicBool::new(false),
+                false,
+            )
+            .unwrap_or_else(|_| panic!("nobody stopped it"))
         };
         assert!(!audit(&view.join("Whole.rvz"), &whole).not_read);
         let mounted = view.join("Cut.rvz");
