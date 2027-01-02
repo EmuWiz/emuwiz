@@ -5602,7 +5602,7 @@ pub(crate) mod tests {
     fn compact_card_names_the_unverified_firmware_once_and_keeps_play() {
         let warning = LaunchWarning::new(
             LaunchWarningKind::FirmwarePresentUnverified,
-            "Firmware found but not verified: kick34005.A500 is present but its contents were not checked.",
+            "Nothing needs doing: the system files are there. EmuWiz has not checked their contents, so if a game does not start, one of them may be the wrong version: kick34005.A500.",
         );
         let summary = project(
             &plan(vec![candidate(
@@ -5618,12 +5618,12 @@ pub(crate) mod tests {
         let unverified = summary
             .warnings
             .iter()
-            .filter(|text| text.to_lowercase().contains("not verified"))
+            .filter(|text| text.contains("not verified") || text.contains("not checked"))
             .count();
         assert_eq!(unverified, 1, "{:?}", summary.warnings);
         let view = compact(&summary, false);
         assert!(view.reason.contains("kick34005.A500"), "{}", view.reason);
-        assert!(view.reason.contains("Firmware found but not verified"));
+        assert!(view.reason.starts_with("Nothing needs doing"));
         assert!(view.play_enabled);
     }
 

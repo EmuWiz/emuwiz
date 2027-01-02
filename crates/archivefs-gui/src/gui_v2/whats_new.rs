@@ -228,7 +228,7 @@ pub(super) fn what_to_know() -> &'static [&'static str] {
         "Cancel during Search for Games stops the reading at once, but what was already read in the folder in hand is still settled first.",
         "At the end of a search of a very large library, and after Cancel, saving can take a few minutes; the card says Saving what was found. and shows no numbers. What the search had already found is kept.",
         "A game folder that cannot be reached can be switched off with Disable on the Sources page, but it cannot be removed or pointed to its new place from the main window yet.",
-        "MSX turbo R games are recognised and checked against your lists, but EmuWiz cannot start them yet: an emulator needs that computer’s own system files, which you would have to supply.",
+        "MSX turbo R games start from disk images (.dsk) only, in RetroArch’s real blueMSX core, and need that computer’s own system files, which you would have to supply.",
         "A GX4000 cartridge in .cpr form is not recognised as a game file; raw .bin dumps in a folder named GX4000 are.",
         "A second version of an emulator is offered for PPSSPP only, with its own settings and saves; one that shares your existing settings and saves is not offered yet.",
         "If you open a second version another way, such as from your file manager or a shortcut of your own, it uses your normal settings and saves, and a newer version could change them.",

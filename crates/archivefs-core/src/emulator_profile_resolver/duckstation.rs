@@ -41,7 +41,7 @@ pub struct DuckStationAdapter {
 impl DuckStationAdapter {
     pub fn new(roots: DuckStationProfileDiscoveryRoots, desktop_directories: Vec<PathBuf>) -> Self {
         Self {
-            roots,
+            roots: roots.with_chosen_followed(),
             desktop_directories,
         }
     }

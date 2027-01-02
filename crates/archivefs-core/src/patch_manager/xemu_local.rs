@@ -25,7 +25,7 @@ use super::destination_safety::{
 
 pub const XEMU_MAX_PROFILES: usize = 16;
 pub const XEMU_MAX_CONFIG_BYTES: u64 = 256 * 1024;
-const FLATPAK_APP_ID: &str = "app.xemu.xemu";
+pub const FLATPAK_APP_ID: &str = "app.xemu.xemu";
 const MAX_UNKNOWN_SETTINGS: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -166,7 +166,11 @@ impl XemuProfileDiscoveryRoots {
             xdg_data_home,
             explicit_configuration_roots: Vec::new(),
             portable_configuration_roots: Vec::new(),
-            explicit_executables: crate::emulator_install_choice::chosen_programs("xemu"),
+            // As chosen: the window gathers these, so a link is followed by
+            // the finder only.
+            explicit_executables: crate::emulator_install_choice::chosen_program("xemu")
+                .into_iter()
+                .collect(),
             candidate_executables: Vec::new(),
             once: None,
             known_version_outputs: BTreeMap::new(),
@@ -801,7 +805,9 @@ fn discover_executables(roots: &XemuProfileDiscoveryRoots) -> Vec<XemuExecutable
         }
         None => {}
     }
-    let mut paths = roots.explicit_executables.clone();
+    let explicit =
+        crate::emulator_install_choice::with_chosen_followed("xemu", &roots.explicit_executables);
+    let mut paths = explicit.clone();
     paths.extend(roots.candidate_executables.iter().cloned());
     // A program the person chose (the saved choice or the older program
     // setting) is the only one: nothing else in the home folders or on PATH
@@ -856,7 +862,7 @@ fn discover_executables(roots: &XemuProfileDiscoveryRoots) -> Vec<XemuExecutable
             // program `Explicit`: it types every AppImage `Portable`, which
             // its ordinary (Native) profile refuses, and that profile already
             // accepts `Explicit`. A chosen xemu AppImage starts only this way.
-            installation_type: if roots.explicit_executables.contains(&path)
+            installation_type: if explicit.contains(&path)
                 || roots.candidate_executables.contains(&path)
             {
                 XemuInstallationType::Explicit
@@ -1272,6 +1278,33 @@ mod tests {
             .into_iter()
             .find(|profile| profile.eligible)
             .unwrap()
+    }
+
+    /// The window's part keeps a chosen link as it is; the finder follows it.
+    #[cfg(unix)]
+    #[test]
+    fn a_chosen_link_is_followed_by_the_finder_and_not_before() {
+        use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = test_guard();
+        let temp = TempDir::new().unwrap();
+        let real = temp.path().join("xemu.AppImage");
+        fs::write(&real, b"xemu").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = temp.path().join("xemu-0.8.AppImage");
+        std::os::unix::fs::symlink("xemu.AppImage", &link).unwrap();
+        set_in_memory_for_test("xemu", Some(Choice::Path { path: link.clone() }));
+        let gathered = XemuProfileDiscoveryRoots::from_environment()
+            .unwrap()
+            .explicit_executables;
+        let mut set = roots(&temp);
+        set.explicit_executables.clone_from(&gathered);
+        let found = discover_executables(&set);
+        set_in_memory_for_test("xemu", None);
+        assert_eq!(gathered, [link]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].path, fs::canonicalize(&real).unwrap());
+        assert_eq!(found[0].installation_type, XemuInstallationType::Explicit);
     }
 
     /// Reviewer A R3: the program the person set stands alone; a `xemu` in a
