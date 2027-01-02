@@ -1223,7 +1223,7 @@ mod tests {
         ]);
         let text = crate::launch::planning::unverified_firmware_detail(&info);
         assert!(
-            text.starts_with("Firmware found but not verified"),
+            text.starts_with("Nothing needs doing: the system files are there."),
             "{text}"
         );
         assert!(

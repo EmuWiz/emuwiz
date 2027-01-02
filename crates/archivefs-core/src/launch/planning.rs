@@ -385,9 +385,13 @@ fn firmware_condition(
     }
 }
 
-/// Visible text for a RetroArch candidate's unverified-firmware warning,
-/// naming the required files that were found but whose contents EmuWiz did
-/// not verify.
+const SYSTEM_FILES_NOT_CHECKED: &str = "Nothing needs doing: the system files are there. EmuWiz \
+    has not checked their contents, so if a game does not start, one of them may be the wrong \
+    version";
+
+/// Visible text for a RetroArch candidate's unverified-firmware warning. A
+/// small card shows its first two lines only: what it means comes first, the
+/// files that were found last.
 pub(crate) fn unverified_firmware_detail(
     info: &crate::emulator_environment::retroarch::CoreInfoFinding,
 ) -> String {
@@ -403,12 +407,9 @@ pub(crate) fn unverified_firmware_detail(
         _ => Vec::new(),
     };
     if names.is_empty() {
-        "Firmware found but not verified: required firmware is present but its contents were not checked.".into()
+        format!("{SYSTEM_FILES_NOT_CHECKED}.")
     } else {
-        format!(
-            "Firmware found but not verified: {} is present but its contents were not checked.",
-            names.join(", ")
-        )
+        format!("{SYSTEM_FILES_NOT_CHECKED}: {}.", names.join(", "))
     }
 }
 
