@@ -27,6 +27,7 @@ use sha2::{Digest, Sha256};
 
 use crate::dat::archive::ArchiveMemberSource;
 use crate::dat::archive::lha::{LhaArchiveSource, LhaError, LhaProvider};
+use crate::dat::archive::lha_header::LhaEntryKind;
 use crate::dat::archive::limits::ArchiveLimits;
 use crate::identity_source::whdload::{
     ParsedWHDLoadSlave, SlaveArtifact, SlaveHashes, parse_whdload_slave,
@@ -153,6 +154,9 @@ pub(crate) fn slave_members(
 ) -> Result<Vec<Vec<u8>>, WhdloadArchiveError> {
     let refused = |detail: String| WhdloadArchiveError::Open { detail };
     let source = opened(path)?;
+    if let Some(unproven) = unproven_slaves(&source).next() {
+        return Err(refused(format!("{unproven} could not be read safely")));
+    }
     let names: Vec<&str> = source
         .member_infos()
         .filter(|member| member.kind.is_regular() && is_slave_name(member.path))
@@ -169,6 +173,17 @@ pub(crate) fn slave_members(
                 .map_err(|error| refused(format!("{name} could not be read: {error}")))
         })
         .collect()
+}
+
+/// Members named as slaves of which it is not proven what they are: their bytes
+/// are never read, and what the others say is not all there is. A link is none
+/// of them: it leads to a member that is there by itself.
+fn unproven_slaves(source: &LhaArchiveSource) -> impl Iterator<Item = &str> {
+    source
+        .member_infos()
+        .filter(|member| matches!(member.kind, LhaEntryKind::Unknown(_)))
+        .map(|member| member.path)
+        .filter(|name| is_slave_name(name))
 }
 
 fn opened(path: &Path) -> Result<LhaArchiveSource, WhdloadArchiveError> {
@@ -204,7 +219,12 @@ fn inspect_source(
 ) -> WhdloadArchiveDiscovery {
     let total_members = source.member_count();
     let mut candidates = Vec::new();
-    let mut diagnostics = Vec::new();
+    let mut diagnostics: Vec<_> = unproven_slaves(source)
+        .map(|name| ArchiveSlaveDiagnostic {
+            member_path: name.to_string(),
+            detail: "its name or kind is not proven, so it was not read".to_string(),
+        })
+        .collect();
     let mut warnings = Vec::new();
     let mut total_bytes = 0_u64;
 

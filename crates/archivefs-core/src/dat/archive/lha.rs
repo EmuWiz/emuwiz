@@ -1020,9 +1020,22 @@ fn run_listing(
             ),
         });
     }
-    String::from_utf8(output).map_err(|_| LhaError::Listing {
-        detail: "7-Zip LHA listing is not UTF-8".to_string(),
-    })
+    Ok(listing_text(&output))
+}
+
+/// What 7-Zip listed, as text. It repeats a name as the package has it, and an
+/// Amiga wrote those in Latin-1 ("Espa\u{f1}ol"). A line that is not UTF-8 is
+/// read so, for show and to tell names apart: [`correlate`] takes no such name
+/// for proven, so that one file is never read, and the others are.
+fn listing_text(output: &[u8]) -> String {
+    let mut text = String::with_capacity(output.len());
+    for line in output.split_inclusive(|byte| *byte == b'\n') {
+        match std::str::from_utf8(line) {
+            Ok(line) => text.push_str(line),
+            Err(_) => text.extend(line.iter().copied().map(char::from)),
+        }
+    }
+    text
 }
 
 fn list_args(bare: bool, fd: RawFd) -> Vec<OsString> {
@@ -1560,6 +1573,36 @@ mod tests {
                 assert!(outcome.members[0].hashes.is_none());
             }
         }
+    }
+
+    #[test]
+    fn a_name_in_latin_1_stops_only_its_own_file() {
+        assert_eq!(
+            listing_text(b"Path = Espa\xf1ol\nPath = Gr\xc3\xb6\xc3\x9fe\n"),
+            "Path = Espa\u{f1}ol\nPath = Größe\n"
+        );
+        let Some(provider) = provider() else { return };
+        let latin = |name: &[u8]| {
+            let mut entry = Entry::amiga("x", b"text").level(1);
+            entry.name = name.to_vec();
+            entry
+        };
+        let bytes = archive(&[
+            latin(b"Game/Espa\xf1ol"),
+            latin(b"Game/Espa\xa0ol"),
+            Entry::amiga("Game/Game.Slave", ROM).level(1),
+        ]);
+        let (_dir, source) = open_bytes(&provider, &bytes);
+        let mut source = source.unwrap();
+        let cancel = AtomicBool::new(false);
+        let slave = source
+            .read_member("Game/Game.Slave", 1024, &cancel)
+            .unwrap();
+        assert_eq!(slave, ROM);
+        let outcome = verify(&mut source);
+        assert!(outcome.members[0].hashes.is_none());
+        assert!(outcome.members[1].hashes.is_none());
+        assert!(outcome.members[2].is_hash_complete());
     }
 
     #[test]

@@ -49,6 +49,7 @@ use super::audit_cache::{AuditCacheConfig, AuditCacheMetrics, AuditHashCache};
 use super::audit_targets::{AuditPopulation, AuditPopulationBasis, AuditTargets, RemoteFiles};
 use super::{DatSourceKind, validation};
 use crate::dat::archive::lha::{LhaError, LhaProvider};
+use crate::dat::archive::lha_header::LhaEntryKind;
 use crate::dat::archive::limits::{
     ArchiveLimits, MAX_ARCHIVE_RUN_LOGICAL_BYTES, MEMBER_COUNT, too_many_files,
 };
@@ -2750,6 +2751,16 @@ fn combined_archive_identity(archive: &DatArchiveAudit) -> Option<CombinedArchiv
 /// slave by convention.
 fn combined_lha_package_identity(archive: &DatArchiveAudit) -> Option<CombinedArchiveIdentity> {
     let mut identity: Option<(&str, &str, &DatArchiveMemberAudit)> = None;
+    // A slave of which it is not proven what it is was not read, and may be
+    // another game's. (A link is none: it leads to a member that is there.)
+    let unproven = LhaEntryKind::Unknown("").refusal_reason();
+    if archive.members.iter().any(|member| {
+        let name = member.evidence.member_name_display.to_ascii_lowercase();
+        (name.ends_with(".slave") || name.ends_with(".islave"))
+            && matches!(member.evidence.status, ArchiveMemberStatus::NotVerified { reason } if Some(reason) == unproven)
+    }) {
+        return None;
+    }
     for member in &archive.members {
         let Some(AuditVerdict::Exact {
             game_name,
@@ -5163,6 +5174,58 @@ game (
             outcome.report.entries[0].verdict,
             AuditVerdict::NoUsableEvidence
         ));
+    }
+
+    /// A file whose name cannot be proven is not read. The package is known by
+    /// its slave all the same, unless the unread file is a slave itself; and
+    /// its own checksum never makes a partly read package verified.
+    #[test]
+    fn an_unread_file_never_helps_a_whdload_package_to_an_identity() {
+        use crate::dat::archive::lha_header::fixtures::{Entry, archive};
+        if !lha_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let slave = b"validated WHDLoad slave fixture";
+        let slaves = dir.path().join("slaves.dat");
+        std::fs::write(
+            &slaves,
+            dat_entries(&[("Game A", "Game/Game.Slave", slave)]),
+        )
+        .unwrap();
+        let latin = |name: &[u8]| {
+            let mut entry = Entry::amiga("x", b"unread").level(1);
+            entry.name = name.to_vec();
+            entry
+        };
+        let link = Entry::amiga_link("Game/Link.Slave", 0x61, "Game.Slave").level(1);
+        for (unread, known) in [
+            (latin(b"Game/Espa\xf1ol"), true),
+            (latin(b"Game/Espa\xf1ol.Slave"), false),
+            (link, true),
+        ] {
+            let game = Entry::amiga("Game/Game.Slave", slave).level(1);
+            let bytes = archive(&[unread, game]);
+            let path = dir.path().join("package.lha");
+            std::fs::write(&path, &bytes).unwrap();
+            let outcome = run(vec![source(slaves.clone(), "slaves")], path.clone());
+            let identity = outcome.archives[0].combined_identity.as_ref();
+            assert_eq!(
+                identity.map(|i| i.game_name.as_str()),
+                known.then_some("Game A")
+            );
+            let whole = dir.path().join("whole.dat");
+            std::fs::write(
+                &whole,
+                whdload_package_dat("Package", "package.lha", &bytes),
+            )
+            .unwrap();
+            let outcome = run(vec![source(whole, "whdload-catalogue")], path);
+            assert!(matches!(
+                outcome.report.entries[0].verdict,
+                AuditVerdict::NoUsableEvidence
+            ));
+        }
     }
 
     #[test]
