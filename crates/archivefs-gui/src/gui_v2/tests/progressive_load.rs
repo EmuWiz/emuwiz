@@ -606,3 +606,43 @@ fn a_library_read_again_ends_the_artwork_entry_of_the_rows_before() {
     assert_ne!(app.index_job, Some(under_way));
     assert!(!app.activity.jobs[&under_way].active(), "it has ended");
 }
+
+#[test]
+fn renewed_games_are_taken_over_in_place_and_never_over_a_newer_library() {
+    let context = egui::Context::default();
+    let temp = dat_fixture(&names(3));
+    let before = Arc::new(crate::gui_v2::dat_exact_tests::load_library(&temp.db).unwrap());
+    audit_and_save(&temp);
+    let after = Arc::new(crate::gui_v2::dat_exact_tests::load_library(&temp.db).unwrap());
+    let mut app = fixture(&context);
+    app.load_job = None;
+    app.loaded = true;
+    app.library = before.clone();
+    let number = app.library_number;
+    let open = app.library.games[1].archive.id;
+    app.router.current = Route::Game(open);
+
+    app.renewing = Some((before.clone(), number));
+    app.games_renewed(Some(after.clone()));
+    assert!(Arc::ptr_eq(&app.library, &after));
+    assert_eq!(app.library_number, number, "the list stays in place");
+    assert_eq!(app.router.current, Route::Game(open));
+    assert!(!app.library_reload_wanted, "nothing is read again");
+
+    // A whole read replaced the library meanwhile: the older answer is dropped.
+    app.renewing = Some((after.clone(), number));
+    app.library = Arc::new((*after).clone());
+    app.library_number += 1;
+    let newer = app.library.clone();
+    app.games_renewed(Some(before.clone()));
+    assert!(Arc::ptr_eq(&app.library, &newer) && !app.library_reload_wanted);
+
+    // The library on screen was changed by something else, or the worker
+    // found that more changed: it is read as a whole.
+    for answer in [Some(before), None] {
+        app.library_reload_wanted = false;
+        app.renewing = Some((after.clone(), app.library_number));
+        app.games_renewed(answer);
+        assert!(Arc::ptr_eq(&app.library, &newer) && app.library_reload_wanted);
+    }
+}

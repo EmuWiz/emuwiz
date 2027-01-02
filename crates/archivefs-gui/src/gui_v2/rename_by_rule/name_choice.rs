@@ -330,6 +330,7 @@ mod tests {
         );
         assert_eq!(not_ready(&state, &row), Some(NotReady::TitleOnly));
         assert!(!super::super::needs_decision(&state, &row));
+        assert!(super::super::view::kept_by_choice(&state, &row));
 
         state
             .saved_names
@@ -339,6 +340,7 @@ mod tests {
             standing(&state.saved_names, &row.source),
             Some(&OwnerChoice::Deferred)
         );
+        assert!(!super::super::view::kept_by_choice(&state, &row));
 
         // A rename alone (only the entry changed) keeps the answer.
         let mut renamed = saved_game(Some(OwnerChoice::KeepCurrent));

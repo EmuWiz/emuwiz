@@ -133,6 +133,7 @@ mod library_cleanup_ui;
 mod library_failure;
 mod library_folders_page;
 mod library_reconciliation;
+mod library_renewal;
 mod library_repair;
 mod library_selection;
 mod library_upgrade;
@@ -788,6 +789,11 @@ pub(super) struct App {
     artwork: Artwork,
     imagery: imagery::Imagery,
     load_job: Option<u64>,
+    /// Games a background check saved results for that the list does not show
+    /// yet, and the library a worker is renewing them in (see
+    /// [`library_renewal`]), with its number.
+    games_to_renew: Option<Vec<i64>>,
+    renewing: Option<(SharedLibrary, u64)>,
     frame_watch: Option<frame_watch::FrameWatch>,
     /// The `load_job` when it is a folder scan (a catalogue writer), so the
     /// native Sources page refuses its own writers meanwhile (Night Watch S06-04).
@@ -1085,6 +1091,8 @@ impl App {
             artwork: Artwork::start(context),
             imagery: imagery::Imagery::default(),
             load_job: None,
+            games_to_renew: None,
+            renewing: None,
             frame_watch: None,
             scan_job: None,
             artwork_job: None,
@@ -1792,6 +1800,54 @@ impl App {
             && std::mem::take(&mut self.library_reload_wanted)
     }
 
+    /// Has the games a background check named judged again, off the window's
+    /// thread, once the library is complete and nothing is changing it. A
+    /// whole read that starts meanwhile shows them itself.
+    fn renew_checked_games(&mut self) {
+        if self.games_to_renew.is_none()
+            || self.renewing.is_some()
+            || self.load_job.is_some()
+            || !self.library.settled()
+            || self.catalogue_being_changed()
+        {
+            return;
+        }
+        let games = self.games_to_renew.take().unwrap_or_default();
+        self.renewing = Some((self.library.clone(), self.library_number));
+        let sent = self.send(
+            0,
+            Command::RenewGames {
+                library: self.library.clone(),
+                games,
+            },
+        );
+        if !sent {
+            self.games_renewed(None);
+        }
+    }
+
+    /// The worker's answer: taken over when the window still shows the very
+    /// library it was made from. A whole read that began since has read the
+    /// saved results itself.
+    fn games_renewed(&mut self, library: Option<SharedLibrary>) {
+        let Some((from, number)) = self.renewing.take() else {
+            return;
+        };
+        if self.load_job.is_some() || self.library_number != number {
+            return;
+        }
+        match library {
+            Some(library) if Arc::ptr_eq(&from, &self.library) => {
+                drop(from);
+                self.first_rows_completed(library);
+            }
+            _ => {
+                self.auto_identify.library_is_read_for_it();
+                self.library_reload_wanted = true;
+            }
+        }
+    }
+
     /// The start-up check gave catalogues a new verdict after the library
     /// read the list (it is never waited for long): read it again, once,
     /// when no load is running and nothing the person is looking through
@@ -1934,6 +1990,9 @@ impl App {
             // Close the one-frame window before the next per-frame sync.
             workflows.app.external_catalogue_writer_busy = true;
         }
+        // This read shows every saved result itself.
+        self.games_to_renew = None;
+        self.renewing = None;
         if !self.send(
             id,
             Command::Load {
@@ -4369,6 +4428,7 @@ impl App {
                                     self.equiv.zips = zips;
                                     self.duplicate_report = Some(report);
                                 }
+                                Payload::GamesRenewed(library) => self.games_renewed(library),
                                 Payload::ProblemSummary(summary) => {
                                     // One built from results dropped since is not shown.
                                     let unused = if wanted_summary {
@@ -5278,8 +5338,15 @@ impl eframe::App for App {
         if self.load_job.is_none() && self.game_dat_check.take_saved() {
             reasons.push("one-game catalogue check saved");
         }
-        if self.load_job.is_none() && self.auto_identify.take_saved() {
-            reasons.push("automatic identification saved");
+        if self.load_job.is_none() {
+            match self.auto_identify.take_what_was_saved() {
+                auto_identify::Saved::Nothing => {}
+                auto_identify::Saved::Games(games) => self
+                    .games_to_renew
+                    .get_or_insert_with(Vec::new)
+                    .extend(games),
+                auto_identify::Saved::Anything => reasons.push("automatic identification saved"),
+            }
         }
         // A catalogue an automatic update changed: identification looks again.
         if self.load_job.is_none() && self.poll_dat_auto_update(ui.ctx()) {
@@ -5370,7 +5437,9 @@ impl eframe::App for App {
 
         if self.library_reload_due(reload_library) {
             self.load(false);
-        } else if self.library_reload_wanted {
+        } else if !self.library_reload_wanted {
+            self.renew_checked_games();
+        } else {
             ui.ctx().request_repaint_after(Duration::from_millis(100));
         }
         match self.swap_reload {

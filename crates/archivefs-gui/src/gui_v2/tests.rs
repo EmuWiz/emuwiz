@@ -143,6 +143,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         artwork: Artwork::with_indexer(context.clone(), None, Arc::new(|_| MediaIndex::default())),
         imagery: super::imagery::Imagery::default(),
         load_job: None,
+        games_to_renew: None,
+        renewing: None,
         frame_watch: None,
         scan_job: None,
         artwork_job: None,

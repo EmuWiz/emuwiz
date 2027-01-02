@@ -138,19 +138,28 @@ pub(super) fn probe_read_only(rows: &[RuleRow]) {
     let (sender, receiver) = std::sync::mpsc::channel();
     let wanted = todo.len();
     std::thread::spawn(move || {
+        // Each folder is asked once. A batch is mostly one folder's games, and
+        // looking at every file is a seek each on a spinning disk.
+        let mut folders: HashMap<PathBuf, Writable> = HashMap::new();
         for path in todo {
-            let read_only = match path.parent() {
-                Some(parent) => {
-                    let file = writable(&path);
-                    let folder = writable(parent);
-                    // A folder is read-only when it says so; a file that
-                    // cannot be written to is only a reason when the folder
-                    // cannot take a rename either.
-                    (folder == Writable::No || (file == Writable::No && folder != Writable::Yes))
-                        .then_some(true)
+            let read_only = path.parent().and_then(|parent| {
+                let folder = match folders.get(parent) {
+                    Some(known) => *known,
+                    None => {
+                        let now = writable(parent);
+                        folders.insert(parent.to_path_buf(), now);
+                        now
+                    }
+                };
+                // A folder is read-only when it says so; a file that cannot
+                // be written to is only a reason when the folder gives no
+                // answer, so only then is the file looked at.
+                match folder {
+                    Writable::No => Some(true),
+                    Writable::Yes => None,
+                    Writable::Unknown => (writable(&path) == Writable::No).then_some(true),
                 }
-                None => None,
-            };
+            });
             if sender.send((path, read_only)).is_err() {
                 return;
             }
