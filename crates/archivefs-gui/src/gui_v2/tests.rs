@@ -2855,12 +2855,16 @@ fn the_library_is_read_again_once_results_were_carried_over() {
     app.auto_identify
         .results_moved_flag()
         .store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = frame(&context, &mut app, [1280.0, 900.0]);
+    // As the application's loop asks, which `frame` does not run.
+    let due = |app: &mut App| {
+        let asked = app.take_results_carried_over();
+        app.library_reload_due(asked)
+    };
+    assert!(!due(&mut app), "not while a read is under way");
     assert!(app.library_reload_wanted, "kept until the first read ends");
     app.load_job = None;
-    let _ = frame(&context, &mut app, [1280.0, 900.0]);
-    assert!(app.load_job.is_some(), "read again");
-    assert!(!app.library_reload_wanted, "once");
+    assert!(due(&mut app), "read again");
+    assert!(!due(&mut app), "once");
 }
 
 #[test]
