@@ -388,6 +388,29 @@ pub(super) fn late_beside_games(
     late
 }
 
+/// The system that the folders `path` is in are named for.
+fn folder_system(path: &Path) -> Option<&'static str> {
+    let folders: Vec<String> = (path.ancestors().skip(1))
+        .filter_map(|folder| Some(folder.file_name()?.to_string_lossy().into_owned()))
+        .collect();
+    archivefs_core::platform::detect::nearest_platform_folder(&folders)
+        .map(|(platform, _)| platform.id)
+}
+
+/// Asks under the game's own system, and when that has nothing under the one
+/// its folder is named for. Other programs list a file under its folder's
+/// system, also where EmuWiz read another one from the file itself. Only for
+/// questions about the exact path: that is this very file, whatever it is.
+fn asked_by_path<'a, T>(
+    own: &'a str,
+    folder: Option<&'a str>,
+    find: impl Fn(&str) -> Option<T>,
+) -> Option<(&'a str, T)> {
+    std::iter::once(own)
+        .chain(folder.filter(|folder| *folder != own))
+        .find_map(|system| Some((system, find(system)?)))
+}
+
 /// Where a RomM on this computer usually keeps its pictures.
 fn romm_folders(home: Option<&Path>) -> Vec<PathBuf> {
     let mut folders: Vec<PathBuf> = ["/opt", "/srv", "/mnt/user/appdata"]
@@ -486,10 +509,11 @@ impl MediaIndex {
         let mut notes: Vec<String> = Vec::new();
         if data.esde_collections.is_empty() {
             notes.push("ES-DE: not available at the default location".into());
-        } else if let Some(entry) = data
-            .esde_collections
-            .iter()
-            .find_map(|provider| provider.lookup_path(&game.platform, path))
+        } else if let Some((_, entry)) =
+            asked_by_path(&game.platform, folder_system(path), |system| {
+                (data.esde_collections.iter())
+                    .find_map(|provider| provider.lookup_path(system, path))
+            })
         {
             let usable = entry
                 .media
@@ -592,10 +616,11 @@ impl MediaIndex {
                     .is_some_and(|key| data.records.contains_key(key))
             {
                 report.romm_lists_without_picture += 1;
-            } else if data
-                .esde_collections
-                .iter()
-                .any(|provider| provider.lookup_path(&game.platform, path).is_some())
+            } else if asked_by_path(&game.platform, folder_system(path), |system| {
+                (data.esde_collections.iter())
+                    .find_map(|provider| provider.lookup_path(system, path))
+            })
+            .is_some()
             {
                 report.esde_lists_without_picture += 1;
             } else {
@@ -1141,6 +1166,7 @@ impl MediaIndex {
             archivefs_core::metadata_engine::beside_games::BesideGames::open_kept_only()
                 .among((library.games.iter()).map(|game| game.archive.absolute_path.as_path()));
         let mut beside_covers: HashMap<i64, Source> = HashMap::new();
+        let mut folder_systems: HashMap<&Path, Option<&'static str>> = HashMap::new();
         let mut beside_screenshots: HashMap<i64, Vec<Source>> = HashMap::new();
         for (position, game) in library.games.iter().enumerate() {
             if position % PACE_EVERY == 0 {
@@ -1175,12 +1201,19 @@ impl MediaIndex {
                 _ => Vec::new(),
             };
             let beside_found = beside_games.for_game(path);
+            // Looked up once for each folder, and only for those who ask.
+            let folder = (!esde_by_platform.is_empty() || !launchbox.is_empty())
+                .then(|| {
+                    *(folder_systems.entry(path.parent()?)).or_insert_with(|| folder_system(path))
+                })
+                .flatten();
             // No provider can contribute to this row. Its neutral local-only
             // projection and generic diagnostic are generated for selection,
             // rather than retaining identical scaffolding for every game.
             if matched_record.is_none()
                 && !ambiguous.contains(path)
                 && !esde_by_platform.contains_key(game.platform.as_str())
+                && !folder.is_some_and(|folder| esde_by_platform.contains_key(folder))
                 && launchbox.is_empty()
                 && thumbnails_found.is_empty()
                 && beside_found.is_empty()
@@ -1216,22 +1249,17 @@ impl MediaIndex {
             };
             let mut sources = index.fallback_sources.clone();
             // Prefer already-local pictures; a remote server must never hold them up.
-            if let Some(entry) = esde_by_platform
-                .get(game.platform.as_str())
-                .and_then(|indexes| {
-                    indexes
-                        .iter()
-                        .find_map(|provider| provider.lookup_path(&game.platform, path))
-                })
-            {
+            if let Some((system, entry)) = asked_by_path(&game.platform, folder, |system| {
+                (esde_by_platform.get(system)?.iter())
+                    .find_map(|provider| provider.lookup_path(system, path))
+            }) {
                 external_match = true;
                 sources.push_str(" ES-DE matched this game.");
                 index.stats.esde_matched_games += 1;
                 esde_matched_entries.insert(entry.entry.provenance.clone());
                 esde_matched_keys.insert(
                     archivefs_core::emulator_environment::es_de_metadata::provider_path_key(
-                        &game.platform,
-                        path,
+                        system, path,
                     ),
                 );
                 if entry.entry.media.cover.is_some()
@@ -1326,10 +1354,11 @@ impl MediaIndex {
                     TitleMatch::None => {}
                 }
             }
-            if let Some((provider, found)) = launchbox.iter().find_map(|provider| {
-                provider
-                    .lookup(None, Some(path), Some(&game.platform), None)
-                    .map(|found| (provider, found))
+            if let Some((_, (provider, found))) = asked_by_path(&game.platform, folder, |system| {
+                launchbox.iter().find_map(|provider| {
+                    let found = provider.lookup(None, Some(path), Some(system), None)?;
+                    Some((provider, found))
+                })
             }) {
                 external_match = true;
                 sources.push_str(" LaunchBox matched this game.");

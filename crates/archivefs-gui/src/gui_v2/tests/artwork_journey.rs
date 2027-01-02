@@ -122,6 +122,69 @@ fn job36_all_screenshots_from_selected_local_source_are_scheduled() {
 }
 
 #[test]
+fn a_game_read_as_another_system_keeps_the_picture_its_folder_was_listed_with() {
+    // A process of its own, as above: a full index build reads the profile.
+    const CHILD: &str = "EMUWIZ_FOLDER_SYSTEM_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "gui_v2::tests::artwork_journey::a_game_read_as_another_system_keeps_the_picture_its_folder_was_listed_with", "--nocapture"])
+            .env(CHILD, "1").output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let home = archivefs_core::test_environment::private_home_for_fixtures();
+    let (esde, roms) = (home.join("ES-DE"), home.join("roms"));
+    for folder in ["settings", "gamelists/gb", "downloaded_media/gb/covers"] {
+        fs::create_dir_all(esde.join(folder)).unwrap();
+    }
+    fs::write(
+        esde.join("settings/es_settings.xml"),
+        format!(
+            "<string name=\"ROMDirectory\" value=\"{}\" />",
+            roms.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        esde.join("gamelists/gb/gamelist.xml"),
+        "<gameList><game><path>./Packed.cia</path><name>Packed</name>\
+         <desc>As listed</desc></game></gameList>",
+    )
+    .unwrap();
+    let cover = esde.join("downloaded_media/gb/covers/Packed.png");
+    image::RgbaImage::from_pixel(16, 12, image::Rgba([50, 20, 30, 255]))
+        .save(&cover)
+        .unwrap();
+    let game = |id, folder: &str, system| {
+        let mut row = archive(id, "Packed", Some(system));
+        row.absolute_path = roms.join(folder).join("Packed.cia");
+        fs::create_dir_all(row.absolute_path.parent().unwrap()).unwrap();
+        fs::write(&row.absolute_path, b"synthetic").unwrap();
+        row
+    };
+    let shown = |rows| {
+        let index = MediaIndex::discover(&Library::new(rows));
+        let of = |id| match index.source(id, Kind::Cover) {
+            Some(Source::Local(path)) => Some(path.clone()),
+            _ => None,
+        };
+        (of(1), of(2), index.descriptions.get(&1).cloned())
+    };
+    let listed = (Some(cover), None, Some("As listed".to_string()));
+    // Filed by its folder, and then by what the file says it is. The same
+    // name in another folder is another file and gets nothing.
+    for system in ["Game Boy", "Nintendo 3DS"] {
+        let rows = vec![game(1, "gb", system), game(2, "n3ds", "Nintendo 3DS")];
+        assert_eq!(shown(rows), listed, "{system}");
+    }
+}
+
+#[test]
 fn job36_thumbnail_survives_process_restart_and_source_replacement() {
     const ROOT: &str = "EMUWIZ_JOB36_CACHE_FIXTURE";
     if let Some(root) = std::env::var_os(ROOT) {
