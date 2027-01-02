@@ -23,10 +23,13 @@ use super::RuleRow;
 /// The saved names and decisions, by the game's path.
 pub(super) type Saved = std::collections::HashMap<PathBuf, SavedNameCandidates>;
 
-/// Reads them all in one query. A library that cannot answer has none: the
-/// page keeps its plain text.
-pub(super) fn read(db: &archivefs_core::Database) -> Saved {
-    db.all_name_candidates()
+/// Reads those of the listed games in one query. A library that cannot answer
+/// has none: the page keeps its plain text.
+pub(super) fn read(
+    db: &archivefs_core::Database,
+    games: &[archivefs_core::dat::rom_organisation::name_sources::RuleGame],
+) -> Saved {
+    db.name_candidates_at(&games.iter().map(|game| game.path.clone()).collect())
         .unwrap_or_default()
         .into_iter()
         .map(|saved| (saved.path.clone(), saved))

@@ -274,9 +274,13 @@ impl Database {
     /// at the old path, or a library restored from a backup never shows a
     /// decision made for something else. While the file cannot be looked at
     /// (its drive is away) the row stands only at the unchanged path.
+    ///
+    /// With `only`, a game whose path now is not among them is left out
+    /// before its file is looked at.
     fn about_the_game_now(
         &self,
         mut saved: SavedNameCandidates,
+        only: Option<&std::collections::HashSet<PathBuf>>,
     ) -> rusqlite::Result<Option<SavedNameCandidates>> {
         let now: Option<Vec<u8>> = self
             .connection
@@ -289,6 +293,9 @@ impl Database {
         let Some(now) = now.map(|bytes| PathBuf::from(OsString::from_vec(bytes))) else {
             return Ok(None);
         };
+        if only.is_some_and(|only| !only.contains(&now)) {
+            return Ok(None);
+        }
         let same = match crate::dat::name_candidates::file_key(&now) {
             Some(key) => same_file(&key, &saved.file),
             None => now == saved.path,
@@ -374,13 +381,29 @@ impl Database {
             .map(Option::flatten)
             .map_err(failed)?;
         match saved {
-            Some(saved) => self.about_the_game_now(saved).map_err(failed),
+            Some(saved) => self.about_the_game_now(saved, None).map_err(failed),
             None => Ok(None),
         }
     }
 
     /// The names saved for every game of the library.
     pub fn all_name_candidates(&self) -> Result<Vec<SavedNameCandidates>> {
+        self.saved_name_candidates(None)
+    }
+
+    /// The names saved for the games at these paths. No other game's file is
+    /// looked at: a drive that does not answer holds up only its own games.
+    pub fn name_candidates_at(
+        &self,
+        paths: &std::collections::HashSet<PathBuf>,
+    ) -> Result<Vec<SavedNameCandidates>> {
+        self.saved_name_candidates(Some(paths))
+    }
+
+    fn saved_name_candidates(
+        &self,
+        only: Option<&std::collections::HashSet<PathBuf>>,
+    ) -> Result<Vec<SavedNameCandidates>> {
         let failed = |error| db_error("failed to read the names the catalogues give", error);
         let Some(names) = for_reading(&self.path).map_err(failed)? else {
             return Ok(Vec::new());
@@ -392,7 +415,7 @@ impl Database {
         let mut all = Vec::new();
         for row in rows {
             if let Some(saved) = row.map_err(failed)? {
-                all.extend(self.about_the_game_now(saved).map_err(failed)?);
+                all.extend(self.about_the_game_now(saved, only).map_err(failed)?);
             }
         }
         Ok(all)
@@ -641,6 +664,15 @@ mod tests {
             vec![1],
             "only the renamed game: nothing of the removed ones shows for another game"
         );
+        // Asked for some games, no other game's file is looked at: one may
+        // be on a drive that does not answer.
+        let looked = || crate::dat::name_candidates::LOOKED_AT.take();
+        let at = |name: &str| std::collections::HashSet::from([root.join(name)]);
+        looked();
+        assert_eq!(db.name_candidates_at(&at("One (Europe).zip")).unwrap(), all);
+        assert_eq!(looked(), [root.join("One (Europe).zip")]);
+        assert_eq!(db.name_candidates_at(&at("four.zip")).unwrap(), []);
+        assert!(looked().is_empty());
         let one = &all[0];
         assert_eq!(
             one.path,

@@ -11,11 +11,20 @@ use std::path::Path;
 use super::library_identity_summary::PersistedLibraryDatIdentity;
 use super::name_preference::NameCandidate;
 
+#[cfg(test)]
+thread_local! {
+    /// Every path [`file_key`] looked at on this thread.
+    pub(crate) static LOOKED_AT: std::cell::RefCell<Vec<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Which file a set of names, and a decision on them, is about: its size,
 /// both times, device and inode. Metadata only; the file is not read. `None`
 /// for a file that cannot be looked at.
 pub fn file_key(path: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
+    #[cfg(test)]
+    LOOKED_AT.with_borrow_mut(|looked| looked.push(path.to_path_buf()));
     let meta = std::fs::metadata(path).ok()?;
     Some(format!(
         "{}:{}.{:09}:{}.{:09}:{}:{}",

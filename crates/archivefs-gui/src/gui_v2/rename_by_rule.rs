@@ -1468,7 +1468,7 @@ impl RuleState {
             }
             match archivefs_core::Database::open_read_only(&database) {
                 Ok(db) => {
-                    let _ = sender.send(PreviewMsg::Names(name_choice::read(&db)));
+                    let _ = sender.send(PreviewMsg::Names(name_choice::read(&db, &games)));
                     // Read from the person's settings, on the worker.
                     let lists = (!cfg!(test))
                         .then(archivefs_core::dat::reaudit::ReauditCatalogues::load_default)
@@ -4875,6 +4875,50 @@ mod tests {
             said(std::slice::from_ref(&inside)).is_some_and(|w| w.contains("collection archives"))
         );
         assert_eq!(said(&[inside, arcade]), None);
+    }
+
+    /// Many suggested titles and many accepted ones: both title buttons and
+    /// the Rename button are on the page, and none lies on another.
+    #[test]
+    fn the_title_buttons_never_run_under_the_rename_button() {
+        use archivefs_core::dat::rom_organisation::name_sources as names;
+        let mut rows = Vec::new();
+        for n in 0..12 {
+            let mut row = synthetic_row(n, Vec::new());
+            row.source = format!("/library/arcade/set{n}.zip").into();
+            row.preview = Err(names::ARCADE_SET_NAMED_ROW.into());
+            row.agreed = Some(names::CandidateName {
+                stem: format!("Made Up Machine {n}"),
+                label: "catalogue Test".into(),
+                status: names::CandidateStatus::SuggestionOnly,
+                audited: None,
+                disc_tracks: Vec::new(),
+            });
+            rows.push(row);
+        }
+        let mut state = RuleState {
+            kind: RuleKind::Catalogue,
+            rows,
+            ..Default::default()
+        };
+        for n in 0..5 {
+            let path = state.rows[n].source.clone();
+            state.titles.accepted.insert(path);
+        }
+        let ctx = egui::Context::default();
+        card_frame(&ctx, &mut state, Vec::new());
+        let (output, _) = card_frame(&ctx, &mut state, Vec::new());
+        let at = |words: &str| text_rect(&output, words).unwrap_or_else(|| panic!("{words}"));
+        let buttons = [
+            at("Use 7 suggested titles"),
+            at("Change 5 library titles"),
+            at("Rename 0 games"),
+        ];
+        for (n, one) in buttons.iter().enumerate() {
+            for other in &buttons[n + 1..] {
+                assert!(!one.expand(6.0).intersects(*other), "{one:?} {other:?}");
+            }
+        }
     }
 
     /// A 7z or RAR that may not be renamed is no fault of the file either.

@@ -1055,11 +1055,15 @@ fn bulk_names(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mu
     }
 }
 
+/// Room for "Rename 999999 games" beside the other buttons.
+const RENAME_BUTTON_ROOM: f32 = 260.0;
+
 /// How many are ready, bulk selection, and the one Rename button.
 fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut CardActions) {
     let ready = state.ready_count();
     // Two rename buttons need a line of their own.
     let wide = ui.available_width() >= ONE_LINE_FROM && state.system_apart().is_none();
+    let mut drawn = false;
     ui.horizontal_wrapped(|ui| {
         page_kit::status_chip(ui, &format!("Ready to rename: {ready}"), Chip::Good);
         ui.menu_button("Bulk actions", |ui| {
@@ -1104,13 +1108,15 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
         crate::gui_v2::frame_watch::timed("header: title controls", || {
             super::titles::controls(ui, state, busy)
         });
-        if wide {
+        // The title buttons come and go: what they leave of the line decides.
+        if wide && ui.available_size_before_wrap().x >= RENAME_BUTTON_ROOM {
+            drawn = true;
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 rename_button(ui, state, busy, actions);
             });
         }
     });
-    if !wide {
+    if !drawn {
         ui.horizontal_wrapped(|ui| rename_button(ui, state, busy, actions));
     }
     if state.ready_count() == 0

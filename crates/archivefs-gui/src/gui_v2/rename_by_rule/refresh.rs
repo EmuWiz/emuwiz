@@ -79,16 +79,14 @@ struct Found {
 impl Refresh {
     /// Rows are being brought up to date after something the person did.
     pub fn asked(&self) -> bool {
-        !self.wanted.is_empty() || self.running.as_ref().is_some_and(|r| !r.asked.is_empty())
+        !self.wanted.is_empty()
+            || !self.being_saved.is_empty()
+            || self.running.as_ref().is_some_and(|r| !r.asked.is_empty())
     }
 
     /// Something is under way or due, so the window must look again.
     pub fn pending(&self) -> bool {
-        self.asked()
-            || !self.being_saved.is_empty()
-            || self.look
-            || self.running.is_some()
-            || self.answers.is_some()
+        self.asked() || self.look || self.running.is_some() || self.answers.is_some()
     }
 
     pub(super) fn hold(&self, hold: bool) {

@@ -2877,6 +2877,7 @@ mod first_matching {
                 {
                     use crate::dat::rom_organisation::name_sources as names;
                     let proposed = |db: &Database| {
+                        crate::dat::name_candidates::LOOKED_AT.take();
                         let game = names::RuleGame {
                             path: saved.path.clone(),
                             title: "Any".into(),
@@ -2894,6 +2895,13 @@ mod first_matching {
                         )
                         .remove(0);
                         assert!(row.agreed.is_none(), "a choice is no proof: {row:#?}");
+                        assert!(
+                            crate::dat::name_candidates::LOOKED_AT
+                                .take()
+                                .iter()
+                                .all(|looked| *looked == saved.path),
+                            "only this game's file is looked at for its name"
+                        );
                         row.proposed.map(|one| {
                             assert!(one.audited.is_none());
                             one.stem
