@@ -56,7 +56,14 @@ impl Researched {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Look {
     games: Vec<Researched>,
+    /// Runs that stopped before writing a report: never "nothing found".
+    unfinished: usize,
     unavailable: Vec<(String, String)>,
+}
+
+/// A run that left neither a report nor a finding says nothing about its game.
+fn finished(run: &RunSummary) -> bool {
+    run.has_report || !run.findings.is_empty()
 }
 
 /// One row per game. Runs come newest first, so the first one names the game.
@@ -103,7 +110,8 @@ fn sha1s(game: &Game) -> impl Iterator<Item = String> + '_ {
 }
 
 /// Finds each researched game in the library by checksum, and puts the games
-/// with something the person confirmed first, then the newest.
+/// with something the person confirmed first, then those with any finding,
+/// the newest first in each.
 fn join(mut games: Vec<Researched>, library: &Library) -> Vec<Researched> {
     if !games.is_empty() {
         let mut wanted: HashMap<String, Option<i64>> =
@@ -122,6 +130,7 @@ fn join(mut games: Vec<Researched>, library: &Library) -> Vec<Researched> {
     games.sort_by(|a, b| {
         (b.confirmed() > 0)
             .cmp(&(a.confirmed() > 0))
+            .then_with(|| a.findings.is_empty().cmp(&b.findings.is_empty()))
             .then_with(|| b.when.cmp(&a.when))
     });
     games
@@ -137,7 +146,10 @@ fn look(collection: &std::path::Path, library: &Library) -> Look {
             ResultsScan::Unavailable(why) => unavailable.push((label.to_owned(), why)),
         }
     }
+    let all = runs.len();
+    runs.retain(finished);
     Look {
+        unfinished: all - runs.len(),
         games: join(per_game(runs), library),
         unavailable,
     }
@@ -160,6 +172,19 @@ fn row_words(game: &Researched) -> String {
         (n, c) => format!("{n} findings: {c} confirmed by you, {} experimental", n - c),
     };
     format!("{runs}, last {}: {found}", when_text(&game.when))
+}
+
+fn unfinished_words(runs: usize) -> String {
+    if runs == 1 {
+        "1 research run stopped before it wrote a report, so it says nothing about its game. It \
+         is not listed here."
+            .into()
+    } else {
+        format!(
+            "{runs} research runs stopped before they wrote a report, so they say nothing about \
+             their games. They are not listed here."
+        )
+    }
 }
 
 /// The Museum's memory of the last look.
@@ -283,7 +308,17 @@ impl App {
                     }
                 });
         } else if games.is_empty() {
-            small(ui, "No game has been researched yet.");
+            small(
+                ui,
+                if look.unfinished > 0 {
+                    "No research run has finished with a report yet."
+                } else {
+                    "No game has been researched yet."
+                },
+            );
+        }
+        if look.unfinished > 0 && open_game.is_none() {
+            small(ui, unfinished_words(look.unfinished));
         }
         let mut open = None;
         for game in games.iter().take(MAX_ROWS) {

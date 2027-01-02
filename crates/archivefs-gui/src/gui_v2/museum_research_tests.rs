@@ -109,3 +109,30 @@ fn a_missing_research_folder_is_unavailable_and_an_empty_one_has_no_games() {
     assert_eq!(missing.unavailable.len(), SYSTEMS.len());
     assert_eq!(look(folder.path(), &library), Look::default());
 }
+
+/// A run that stopped early is counted apart: it never makes a row that says
+/// nothing was found. A finished run without findings does.
+#[test]
+fn a_run_that_stopped_early_is_not_called_nothing_found() {
+    let folder = tempfile::tempdir().unwrap();
+    let write = |game: &str, sha1: &str, report: bool| {
+        let run = folder
+            .path()
+            .join("systems/snes")
+            .join(game)
+            .join(&sha1[..8])
+            .join("local-20261230T100000Z");
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("SHA1"), sha1).unwrap();
+        if report {
+            std::fs::write(run.join("REPORT.md"), "# Moss Kingdom\n").unwrap();
+            std::fs::write(run.join("recipes.json"), "[]").unwrap();
+        }
+    };
+    write("moss-kingdom", SHA, true);
+    write("paper-boat", &"f".repeat(40), false);
+    let look = look(folder.path(), &Library::default());
+    assert_eq!((look.games.len(), look.unfinished), (1, 1));
+    assert!(row_words(&look.games[0]).ends_with("nothing found"));
+    assert!(unfinished_words(look.unfinished).starts_with("1 research run stopped"));
+}
