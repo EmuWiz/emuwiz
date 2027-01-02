@@ -13466,11 +13466,11 @@ fn managed_source_key(source_id: &ManagedDatSourceId) -> String {
     format!("{:?}:{}", source_id.provider, source_id.source_key)
 }
 
-/// The ordinary name of the system a MAME list is for; MAME's own short name
-/// only where EmuWiz does not know the system.
+/// The ordinary name of the system a MAME list is for. Where EmuWiz does not
+/// know the system it says so, with MAME's own short name.
 fn mame_list_system_name(list: &str) -> String {
     archivefs_core::dat::managed_sources::mame_list_shown_system(list).map_or_else(
-        || list.to_owned(),
+        || format!("System not known to EmuWiz (\u{201c}{list}\u{201d})"),
         |system| archivefs_core::platform::display_name_for(system).to_owned(),
     )
 }

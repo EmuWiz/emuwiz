@@ -8152,7 +8152,7 @@ fn managed_sources_render_in_a_separate_section_from_local_sources() {
     assert!(rendered_text_contains(&output, "Managed DAT Sources"));
     assert!(rendered_text_contains(
         &output,
-        "gamecom · MAME software list"
+        "Tiger Game.com · MAME software list"
     ));
 }
 
@@ -8187,6 +8187,26 @@ fn a_mame_list_is_headed_by_its_system_and_names_mame_beneath() {
         &output,
         "MAME software list (MAME calls it gbcolor)"
     ));
+}
+
+/// A list of a system EmuWiz does not know is not headed by a bare short name.
+#[test]
+fn a_mame_list_of_an_unknown_system_says_so_in_its_heading() {
+    let fixture = Fixture::new();
+    let mut page = fixture.page();
+    page.apply(DatSourcesPageAction::AddManagedMameSoftwareList {
+        authoritative_name: "madeupsystem".to_string(),
+    });
+    let titles: Vec<String> = page
+        .view()
+        .managed_rows
+        .iter()
+        .map(managed_row_title)
+        .collect();
+    assert_eq!(
+        titles,
+        ["System not known to EmuWiz (\u{201c}madeupsystem\u{201d}) · MAME software list"]
+    );
 }
 
 #[test]
