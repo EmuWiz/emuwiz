@@ -168,7 +168,13 @@ impl TitleIndex {
         let Some(stem) = source.file_stem().and_then(|stem| stem.to_str()) else {
             return TitleMatch::None;
         };
-        let wanted = title_parts(stem);
+        self.lookup_title(stem)
+    }
+
+    /// The entry whose picture fits `title`, a game's known title rather than
+    /// its file's name, by the same rules.
+    pub fn lookup_title(&self, title: &str) -> TitleMatch {
+        let wanted = title_parts(title);
         if wanted.title.chars().count() < MIN_TITLE {
             return TitleMatch::None;
         }
