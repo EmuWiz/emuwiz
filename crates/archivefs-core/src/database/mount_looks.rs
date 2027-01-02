@@ -150,8 +150,9 @@ pub(super) fn rows(database: &Database, source: i64, area: &Path) -> Result<Vec<
     .map_err(|e| db_error("decode games inside a mount", e))
 }
 
-/// The saved scan details beneath `area` (its full path), of `run` or else of
-/// the latest scan before `this_run` that has any.
+/// The saved scan details of `area` (its full path) and beneath it, of `run` or
+/// else of the latest scan before `this_run` that has any. A folder that holds
+/// game files is one detail of its own, and the mount may be such a folder.
 pub(super) fn details(
     database: &Database,
     area: &Path,
@@ -159,14 +160,16 @@ pub(super) fn details(
     this_run: i64,
 ) -> Result<Vec<Detail>> {
     let above = beneath(area);
+    let itself = area.as_os_str().as_bytes();
     let run = match run {
         Some(run) => Some(run),
         None => database
             .connection
             .query_row(
                 "SELECT max(scan_run_id) FROM discovery_details \
-                 WHERE scan_run_id <> ?1 AND substr(path, 1, length(?2)) = ?2",
-                params![this_run, above],
+                 WHERE scan_run_id <> ?1 \
+                 AND (path = ?3 OR substr(path, 1, length(?2)) = ?2)",
+                params![this_run, above, itself],
                 |row| row.get(0),
             )
             .map_err(|e| db_error("find scan details inside a mount", e))?,
@@ -176,16 +179,19 @@ pub(super) fn details(
         .prepare(
             "SELECT id, path, container, content, platform_hint, validation_state, \
              skip_reason, skip_reason_detail FROM discovery_details \
-             WHERE scan_run_id = ?1 AND substr(path, 1, length(?2)) = ?2 ORDER BY id",
+             WHERE scan_run_id = ?1 \
+             AND (path = ?3 OR substr(path, 1, length(?2)) = ?2) ORDER BY id",
         )
         .map_err(|e| db_error("prepare scan details inside a mount", e))?;
-    stmt.query_map(params![run, above], |row| {
+    stmt.query_map(params![run, above, itself], |row| {
         let path: Vec<u8> = row.get(1)?;
         let (content, state): (Option<String>, String) = (row.get(3)?, row.get(5)?);
         let (reason, detail): (Option<String>, Option<String>) = (row.get(6)?, row.get(7)?);
         Ok(Detail {
             id: row.get(0)?,
-            at: PathBuf::from(OsString::from_vec(path[above.len()..].to_vec())),
+            at: PathBuf::from(OsString::from_vec(
+                path.get(above.len()..).unwrap_or_default().to_vec(),
+            )),
             archive: row.get::<_, String>(2)? == "archive",
             content: content.as_deref().and_then(content_from_db_str),
             platform: row.get(4)?,

@@ -614,22 +614,21 @@ fn an_unchanged_mounted_collection_is_not_walked_again_and_keeps_its_games() {
         // The figures and the saved details of the scan stay whole.
         assert_eq!(kept.counts.archives_seen, 3, "{pass}");
         assert_eq!(
-            kept.ingestion_stats.loose_roms, walked.ingestion_stats.loose_roms,
+            kept.ingestion_stats.game_folders, walked.ingestion_stats.game_folders,
             "{pass}"
         );
         let details = fx
             .database
             .query_discovery_details(kept.scan_run_id, 0, 100, DiscoveryDetailFilter::All)
             .unwrap();
-        assert_eq!(
-            details
-                .rows
-                .iter()
-                .filter(|row| row.path.starts_with(&fx.mount_point))
-                .count(),
-            2,
-            "{pass}"
-        );
+        // The mount is a folder of game files: one detail, by its own path.
+        let of_the_mount: Vec<_> = details
+            .rows
+            .iter()
+            .filter(|row| row.path.starts_with(&fx.mount_point))
+            .map(|row| row.path.clone())
+            .collect();
+        assert_eq!(of_the_mount, [fx.mount_point.clone()], "{pass}");
     }
     // The archive changed: read again, and reconciled from the scan after.
     write(&archive, b"another archive");
@@ -718,7 +717,7 @@ fn only_the_archive_that_changed_is_looked_at_again() {
     }
     // A, B and D in the mount, and the two files outside it.
     assert_eq!(changed.counts.archives_seen, 5);
-    assert_eq!(changed.ingestion_stats.loose_roms, 3);
+    assert_eq!(changed.ingestion_stats.game_folders, 3);
     let details = fx
         .database
         .query_discovery_details(changed.scan_run_id, 0, 100, DiscoveryDetailFilter::All)

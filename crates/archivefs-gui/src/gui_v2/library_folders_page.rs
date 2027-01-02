@@ -1017,6 +1017,9 @@ mod tests {
         let context = egui::Context::default();
         let mut app = crate::gui_v2::tests::fixture(&context);
         app.load_job = None;
+        app.library = std::sync::Arc::new(crate::gui_v2::library::Library::new(vec![
+            crate::gui_v2::tests::archive(1, "Mario", Some("SNES")),
+        ]));
         let game = app.library.games[0].archive.id;
         app.load_job = Some(1);
         app.force_rescan_game(game);
