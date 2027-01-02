@@ -5650,7 +5650,7 @@ mod tests {
                 .configure_for_test(f.root.join("nes"), journal.clone());
             match super::super::backend::load_repair_history(&journal, &[]) {
                 super::super::backend::Payload::RepairHistory { organisations, .. } => {
-                    app.canonical_organisation_history = organisations;
+                    app.canonical_organisation_history = organisations.into();
                 }
                 _ => unreachable!("load_repair_history returns the history payload"),
             }
@@ -5770,7 +5770,7 @@ mod tests {
                 .configure_for_test(nes.clone(), journal.clone());
             match super::super::backend::load_repair_history(&journal, &[]) {
                 super::super::backend::Payload::RepairHistory { organisations, .. } => {
-                    app.canonical_organisation_history = organisations;
+                    app.canonical_organisation_history = organisations.into();
                 }
                 _ => unreachable!("load_repair_history returns the history payload"),
             }
@@ -5901,7 +5901,7 @@ mod tests {
                 .configure_for_test(f.root.join("nes"), journal.clone());
             match super::super::backend::load_repair_history(&journal, &[]) {
                 super::super::backend::Payload::RepairHistory { organisations, .. } => {
-                    app.canonical_organisation_history = organisations;
+                    app.canonical_organisation_history = organisations.into();
                 }
                 _ => unreachable!("load_repair_history returns the history payload"),
             }
@@ -6003,7 +6003,7 @@ mod tests {
         for files in [2, 1] {
             match super::super::backend::load_repair_history(&journal, &[]) {
                 super::super::backend::Payload::RepairHistory { organisations, .. } => {
-                    app.canonical_organisation_history = organisations;
+                    app.canonical_organisation_history = organisations.into();
                 }
                 _ => unreachable!("load_repair_history returns the history payload"),
             }
@@ -6076,7 +6076,7 @@ mod tests {
         let undo = |app: &mut App, id: &str| {
             match super::super::backend::load_repair_history(&journal, &[]) {
                 super::super::backend::Payload::RepairHistory { organisations, .. } => {
-                    app.canonical_organisation_history = organisations;
+                    app.canonical_organisation_history = organisations.into();
                 }
                 _ => unreachable!("load_repair_history returns the history payload"),
             }
@@ -6133,7 +6133,7 @@ mod tests {
         let undo = |app: &mut App, id: &str| {
             match super::super::backend::load_repair_history(&journal, &[]) {
                 super::super::backend::Payload::RepairHistory { organisations, .. } => {
-                    app.canonical_organisation_history = organisations;
+                    app.canonical_organisation_history = organisations.into();
                 }
                 _ => unreachable!("load_repair_history returns the history payload"),
             }
@@ -6430,7 +6430,7 @@ mod tests {
             .configure_for_test(f.root.join("nes"), journal.clone());
         match super::super::backend::load_repair_history(&journal, &[]) {
             super::super::backend::Payload::RepairHistory { organisations, .. } => {
-                app.canonical_organisation_history = organisations;
+                app.canonical_organisation_history = organisations.into();
             }
             _ => unreachable!("load_repair_history returns the history payload"),
         }

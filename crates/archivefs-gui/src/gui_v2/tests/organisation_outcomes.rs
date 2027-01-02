@@ -1091,7 +1091,7 @@ fn restarted_app(fixture: &Fixture) -> App {
     app.canonical_organisation = reviewed_page(fixture);
     match super::super::backend::load_repair_history(&fixture.journal, &[]) {
         super::super::backend::Payload::RepairHistory { organisations, .. } => {
-            app.canonical_organisation_history = organisations
+            app.canonical_organisation_history = organisations.into();
         }
         _ => unreachable!("load_repair_history returns the history payload"),
     }

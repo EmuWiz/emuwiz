@@ -97,7 +97,7 @@ impl super::App {
         // Only once all of it is read: a list that fills up in parts puts one
         // change, with its Undo, where another was a moment ago.
         if !self.title_history.known()
-            || !(self.repair_history_read || self.repair_history_failed.is_some())
+            || (self.history_not_there_yet() && self.repair_history_failed.is_none())
         {
             ui.weak("Looking for the newest changes\u{2026}");
             return;

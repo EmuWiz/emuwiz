@@ -88,6 +88,7 @@ pub(crate) mod hero_panel;
 mod hex_view;
 mod hex_workshop;
 mod hex_workshop_large;
+mod history_build;
 mod history_changes;
 mod history_discovery_import;
 mod history_duckstation;
@@ -956,7 +957,9 @@ pub(super) struct App {
     disc_play: disc_play_settings::State,
     canonical_organisation_generation: u64,
     canonical_organisation_history:
-        Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
+        history_build::Shared<archivefs_core::dat::rename_apply::model::RenameTransaction>,
+    /// The list of History being made again on a worker.
+    history_building: Option<history_build::Building>,
     /// Settled-journal counts (any folder, this folder) History was read after (see
     /// [`archivefs_core::dat::rename_apply::settled_generation`]).
     history_settled_seen: (u64, u64),
@@ -1213,7 +1216,8 @@ impl App {
             naming: Default::default(),
             disc_play: Default::default(),
             canonical_organisation_generation: 0,
-            canonical_organisation_history: Vec::new(),
+            canonical_organisation_history: Default::default(),
+            history_building: None,
             history_settled_seen: (0, 0),
             interrupted_renames: Vec::new(),
             interrupted_rename_told: false,
@@ -4543,7 +4547,7 @@ impl App {
                                     self.journal_evidence = evidence;
                                     self.repair_history = duplicates;
                                     self.playing_library_history = playing_libraries;
-                                    self.canonical_organisation_history = organisations;
+                                    self.canonical_organisation_history = organisations.into();
                                     self.organisation.mame_reconstruction.history =
                                         mame_reconstructions;
                                 }

@@ -1901,3 +1901,68 @@ fn history_is_narrowed_by_name_system_and_date() {
         Some((3, 3))
     );
 }
+
+/// A large history is made into entries on a worker. The list shown before
+/// stays meanwhile, and an Undo about to be confirmed survives only when its
+/// entry is still the same.
+#[test]
+fn the_list_is_made_on_a_worker_and_the_old_one_stays_until_then() {
+    let mut app = crate::gui_v2::tests::fixture(&egui::Context::default());
+    let one = tx(
+        "one",
+        TransactionState::Applied,
+        renames(3, EntryState::Applied),
+    );
+    let two = tx(
+        "two",
+        TransactionState::Applied,
+        renames(2, EntryState::Applied),
+    );
+    app.canonical_organisation_history = vec![one.clone(), two.clone()].into();
+    app.start_history_build(1);
+    assert!(
+        app.history_not_there_yet(),
+        "nothing to show is no answer yet"
+    );
+    app.wait_history_build();
+    app.refresh_history_model();
+    assert!(app.history_building.is_none());
+    assert_eq!(app.history_view.entries.len(), 2);
+
+    app.history_view.confirm_undo = Some("one".into());
+    let mut undone = two.clone();
+    undone.state = TransactionState::RolledBack;
+    for entry in &mut undone.entries {
+        entry.state = EntryState::RolledBack;
+    }
+    app.canonical_organisation_history = vec![one.clone(), undone].into();
+    app.start_history_build(2);
+    let outcome = |app: &crate::gui_v2::App, id: &str| {
+        let entry = app
+            .history_view
+            .entries
+            .iter()
+            .find(|e| e.transaction_id == id);
+        entry.map(|entry| entry.outcome.clone())
+    };
+    assert_eq!(
+        outcome(&app, "two"),
+        Some(Outcome::Completed),
+        "the old list"
+    );
+    app.wait_history_build();
+    app.refresh_history_model();
+    assert_eq!(outcome(&app, "two"), Some(Outcome::Undone));
+    assert_eq!(app.history_view.confirm_undo.as_deref(), Some("one"));
+
+    let mut undone = one;
+    undone.state = TransactionState::RolledBack;
+    for entry in &mut undone.entries {
+        entry.state = EntryState::RolledBack;
+    }
+    app.canonical_organisation_history = vec![undone].into();
+    app.start_history_build(3);
+    app.wait_history_build();
+    app.refresh_history_model();
+    assert_eq!(app.history_view.confirm_undo, None, "it changed");
+}

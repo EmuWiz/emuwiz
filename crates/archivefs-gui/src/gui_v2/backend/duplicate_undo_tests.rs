@@ -1130,7 +1130,8 @@ fn history_shows_one_kind_when_it_is_chosen() {
         "one",
         archivefs_core::dat::rename_apply::model::TransactionState::Applied,
         vec![],
-    )];
+    )]
+    .into();
     let everything = history_page_text(&mut app);
     assert!(everything.contains("It is history, not the current state"));
     for (kind, has_list) in [

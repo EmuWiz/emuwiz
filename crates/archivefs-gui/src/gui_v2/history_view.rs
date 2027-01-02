@@ -1627,6 +1627,49 @@ impl HistoryViewState {
         self.search.clear();
     }
 
+    pub(super) fn is_built_for(&self, key: u64, library: &std::sync::Arc<Library>) -> bool {
+        self.built_for == Some(key)
+            && (self.built_library.as_ref())
+                .is_some_and(|snapshot| std::sync::Arc::ptr_eq(&snapshot.0, library))
+    }
+
+    pub(super) fn mark_built(&mut self, key: u64, library: std::sync::Arc<Library>) {
+        self.built_library = Some(LibrarySnapshot(library));
+        self.built_for = Some(key);
+    }
+
+    /// Takes a list made again. A preview, or an Undo about to be confirmed,
+    /// stays only when its entry is still exactly the same. Returns the list
+    /// shown before.
+    pub(super) fn take_up(&mut self, entries: Vec<HistoryEntry>) -> Vec<HistoryEntry> {
+        let previous = std::mem::replace(&mut self.entries, entries);
+        let same = |id: &String| {
+            (self.entries.iter())
+                .filter(|new| new.transaction_id == *id && new.undo == UndoStatus::Available)
+                .any(|new| {
+                    previous.iter().any(|old| {
+                        old.source == new.source
+                            && old.transaction_id == *id
+                            && old.transaction == new.transaction
+                    })
+                })
+        };
+        let gone: Vec<String> = (self.previews.keys())
+            .chain(&self.confirm_undo)
+            .filter(|id| !same(id))
+            .cloned()
+            .collect();
+        self.previews.retain(|id, _| !gone.contains(id));
+        if self
+            .confirm_undo
+            .as_ref()
+            .is_some_and(|id| gone.contains(id))
+        {
+            self.confirm_undo = None;
+        }
+        previous
+    }
+
     /// Makes sure the list shows this entry: no filter hides it and enough
     /// rows are drawn.
     fn bring_in(&mut self, id: &str) {
@@ -2224,6 +2267,10 @@ impl super::App {
     pub(super) fn history(&mut self, ui: &mut egui::Ui) {
         let whole_page = self.router.current.game().is_none();
         super::frame_watch::timed("history: list", || self.refresh_history_model());
+        if self.history_building.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
         self.history_follow
             .poll(ui.ctx(), &mut self.history_view.entries);
         use super::history_still::mark;
@@ -2368,7 +2415,7 @@ impl super::App {
                     }
                 }
             });
-        } else if !self.repair_history_read {
+        } else if self.history_not_there_yet() {
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.weak(CHECKING_RENAME_HISTORY);
@@ -2379,6 +2426,7 @@ impl super::App {
         let mut go: Option<Route> = None;
         let mut select_organisation: Option<String> = None;
         self.history_follow.show(ui);
+        let not_there_yet = self.history_not_there_yet();
         let mut view = std::mem::take(&mut self.history_view);
 
         if let Some(game_id) = scoped_game {
@@ -2432,8 +2480,8 @@ impl super::App {
                     || self.organisation.r2.has_state()
                     || has_conversion_records => {}
             // Not "no history" before the rename history has answered.
-            Err(EmptyCause::NoHistory)
-                if !self.repair_history_read || self.repair_history_failed.is_some() => {}
+            Err(EmptyCause::NoHistory) if not_there_yet || self.repair_history_failed.is_some() => {
+            }
             // The card only when no section has anything: another section's
             // entries (installed versions, title changes) are listed below.
             Err(EmptyCause::NoHistory) if other_sections_say == OtherSections::NotKnownYet => {}
@@ -3094,81 +3142,6 @@ impl super::App {
         }
         self.history_looked_again = Some(std::time::Instant::now());
         self.history_asked_again = self.send(0, super::Command::LoadRepairHistory);
-    }
-
-    /// Rebuilds the cached model only when the receipts or library changed.
-    /// No filesystem access: what followed each rename is read by
-    /// [`super::history_follow`], away from the window.
-    pub(super) fn refresh_history_model(&mut self) {
-        let sources = HistorySources {
-            quarantine: &self.repair_history,
-            playing_library: &self.playing_library_history,
-            organisation: &self.canonical_organisation_history,
-            mame: &self.organisation.mame_reconstruction.history,
-            evidence: &self.journal_evidence,
-        };
-        let key = fingerprint(&sources, self.library.games.len())
-            .wrapping_add(archivefs_core::dat::rom_organisation::by_name_follow::changes());
-        if self.history_view.built_for == Some(key)
-            && self
-                .history_view
-                .built_library
-                .as_ref()
-                .is_some_and(|snapshot| std::sync::Arc::ptr_eq(&snapshot.0, &self.library))
-        {
-            return;
-        }
-        let mut entries = build_entries(&sources, Some(&self.library));
-        let journals = self.canonical_organisation.journal_dir();
-        let journals = if journals.as_os_str().is_empty() && !cfg!(test) {
-            archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir().ok()
-        } else {
-            (!journals.as_os_str().is_empty()).then(|| journals.to_path_buf())
-        };
-        if let Some(journals) = journals {
-            self.history_follow.list_changed(
-                &mut entries,
-                &self.canonical_organisation_history,
-                &journals,
-            );
-            #[cfg(test)]
-            self.history_follow.finish(&mut entries);
-        }
-        let previous = std::mem::replace(&mut self.history_view.entries, entries);
-        self.history_view.built_library = Some(LibrarySnapshot(self.library.clone()));
-        self.history_view.built_for = Some(key);
-        let previous: HashMap<_, _> = previous
-            .iter()
-            .map(|entry| {
-                (
-                    (entry.source, entry.transaction_id.as_str()),
-                    &entry.transaction,
-                )
-            })
-            .collect();
-        let valid: HashSet<&str> = self
-            .history_view
-            .entries
-            .iter()
-            .filter(|entry| matches!(entry.undo, UndoStatus::Available))
-            .filter(|entry| {
-                previous
-                    .get(&(entry.source, entry.transaction_id.as_str()))
-                    .is_some_and(|old| *old == &entry.transaction)
-            })
-            .map(|entry| entry.transaction_id.as_str())
-            .collect();
-        self.history_view
-            .previews
-            .retain(|id, _| valid.contains(id.as_str()));
-        if self
-            .history_view
-            .confirm_undo
-            .as_ref()
-            .is_some_and(|id| !valid.contains(id.as_str()))
-        {
-            self.history_view.confirm_undo = None;
-        }
     }
 }
 

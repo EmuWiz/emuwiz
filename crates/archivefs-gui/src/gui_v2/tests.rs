@@ -244,7 +244,8 @@ pub(super) fn fixture(context: &egui::Context) -> App {
         recently_played: Default::default(),
         play_history: Default::default(),
         canonical_organisation_generation: 0,
-        canonical_organisation_history: Vec::new(),
+        canonical_organisation_history: Default::default(),
+        history_building: None,
         history_settled_seen: (0, 0),
         interrupted_renames: Vec::new(),
         interrupted_rename_told: false,
@@ -12922,7 +12923,7 @@ mod history_page {
     fn app_with(org: Vec<RenameTransaction>) -> App {
         let context = egui::Context::default();
         let mut app = fixture(&context);
-        app.canonical_organisation_history = org;
+        app.canonical_organisation_history = org.into();
         app
     }
 
@@ -13341,7 +13342,7 @@ mod history_page {
             "no journal was written"
         );
         assert_eq!(
-            app.canonical_organisation_history,
+            *app.canonical_organisation_history,
             vec![before],
             "history is untouched"
         );
@@ -14346,7 +14347,7 @@ fn gui_v2_history_undoes_an_rvz_conversion_after_a_restart() {
     // A new session: nothing in memory but what was read from disk.
     let context = egui::Context::default();
     let mut app = fixture(&context);
-    app.canonical_organisation_history = journals;
+    app.canonical_organisation_history = journals.into();
     app.storage.recompress.locations = Some(fx.locations());
     app.go(Route::Section(Section::History));
     let has = |strings: &[String], needle: &str| strings.iter().any(|s| s.contains(needle));
