@@ -1952,6 +1952,14 @@ fn row(
         .flatten()
         .map(|offer| super::titles::why_it_waits(row, offer))
         .filter(|why| !why.is_empty());
+    // A title, its button or a reason goes under the name: beside it, they
+    // push the "\u{2026}" menu out of the window.
+    let only_a_name = kept
+        || (!collection
+            && title.is_none()
+            && !not_in_any_list
+            && inside.is_none()
+            && waits.is_none());
     let new_name = |ui: &mut egui::Ui, asks: &mut RowAsks| {
         if kept {
             // Answered: nothing is open, so no reason and no warning colour.
@@ -2023,7 +2031,7 @@ fn row(
                     if let Some(c) = &layout {
                         cell(ui, c.current, |ui| current_name(ui, row, size, &platform));
                         middle(ui, 28.0, neon::arrow);
-                        if !collection && inside.is_none() && one_line(row, keep_title) {
+                        if only_a_name && one_line(row, keep_title) {
                             middle(ui, c.new, |ui| new_name(ui, asks));
                         } else {
                             cell(ui, c.new, |ui| new_name(ui, asks));
