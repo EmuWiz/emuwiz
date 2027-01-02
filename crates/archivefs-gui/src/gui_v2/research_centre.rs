@@ -1064,8 +1064,8 @@ impl App {
                         });
                         for f in &rec.findings {
                             ui.horizontal_wrapped(|ui| {
-                                if f.proof == "verified" {
-                                    kit::status_chip(ui, "Verified", Chip::Good);
+                                if f.is_proven_in_emulator() {
+                                    kit::status_chip(ui, PROVEN_LABEL, Chip::Neutral);
                                 } else {
                                     kit::status_chip(
                                         ui,
@@ -1075,6 +1075,9 @@ impl App {
                                 }
                                 wrapped(ui, &f.title, kit::BODY);
                             });
+                            if f.is_proven_in_emulator() && !f.verification.is_empty() {
+                                wrapped(ui, &f.verification, kit::SMALL);
+                            }
                         }
                         if rec.blocks_a_new_start() {
                             wrapped(ui, "Already investigated; this is its result.", kit::SMALL);
@@ -1144,6 +1147,8 @@ fn when_text(raw: &str) -> String {
 
 /// How many earlier runs are drawn at once.
 const SHOWN_RUNS: usize = 20;
+/// A job's own emulator check proved it. Deliberately not called verified: that is for the cheat lists and the person.
+const PROVEN_LABEL: &str = "Proven in the emulator";
 
 impl App {
     /// "Earlier results": what the research tools already found for this system, read from their run folders.

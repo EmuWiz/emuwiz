@@ -60,6 +60,24 @@ class CountsTest(unittest.TestCase):
         bad([good[0], good[0]], (5, 5)); bad(good[:1], (5,)); bad(good, (5, 6), [True, False]); bad(good, (5, 6), None, [False, True])
         bad([run([3, 3], [3, 5]), run([3, 3], [3, 6])])             # without a change it never fell
 
+# What a real game (Sonic, 14 addresses that fell like the lives) showed: address, the game's own numbers, and the numbers after
+# another one was written there once (two sessions). The ten marked * had passed the older held-value check, and wrongly.
+REAL = [('FFC90B*', [50, 29, 0, 0], 52, [50, 29, 0, 0], 53, [50, 29, 0, 0]), ('FFC90F*', [34, 29, 0, 0], 36, [34, 29, 0, 0], 37, [34, 29, 0, 0]),
+        ('FFC936*', [204, 187, 0, 0], 206, [204, 187, 0, 0], 207, [204, 187, 0, 0]), ('FFC937*', [198, 153, 0, 0], 200, [198, 153, 0, 0], 201, [198, 153, 0, 0]),
+        ('FFC93D*', [25, 18, 0, 0], 27, [25, 18, 0, 0], 28, [25, 18, 0, 0]), ('FFC93E*', [119, 90, 0, 0], 121, [119, 90, 0, 0], 122, [119, 90, 0, 0]),
+        ('FFC974*', [34, 17, 0, 0], 36, [34, 17, 0, 0], 37, [34, 17, 0, 0]), ('FFC979*', [59, 17, 0, 0], 61, [59, 17, 0, 0], 62, [59, 17, 0, 0]),
+        ('FFC97A*', [171, 17, 0, 0], 173, [171, 17, 0, 0], 174, [171, 17, 0, 0]), ('FFD011', [103, 71, 0, 0], 105, [103, 71, 0, 0], 106, [103, 71, 0, 0]),
+        ('FFD015', [110, 71, 0, 0], 112, [110, 83, 0, 0], 113, [110, 83, 0, 0]), ('FFF86D', [182, 176, 144, 144], 184, [182, 176, 144, 144], 185, [182, 176, 144, 144]),
+        ('FFFD85*', [255, 126, 0, 0], 253, [255, 126, 0, 0], 252, [255, 126, 0, 0]), ('FFFE12', [3, 2, 1, 1], 5, [3, 4, 3, 3], 6, [3, 5, 4, 4])]
+
+class RealGameTest(unittest.TestCase):
+    def test_the_ten_bytes_that_fooled_the_held_value_check_are_refused_and_only_the_real_counter_passes(self):
+        self.assertEqual(sum(a.endswith('*') for a, *_ in REAL), 10)
+        passed = [a for a, c, n1, t1, n2, t2 in REAL if V.judge_counts([run(c, t1), run(c, t2)], [n1, n2])['passed']]
+        self.assertEqual(passed, ['FFFE12'])
+        for a, c, *_ in REAL:   # the older check alone accepts every one of the ten: each really fell, and holds when it is held
+            if a.endswith('*'): self.assertTrue(V.judge([run(c, [c[0]] * 4)] * 2)['passed'], a)
+
 class FilesTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.dir = self.tmp.name

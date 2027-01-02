@@ -5,7 +5,7 @@ One record per exact game and objective. The key is the same formula as core `re
 sha256("<full game sha1, lower case>|<objective canonical>|<engine version>"), lower-case hex. The Research Centre page looks a
 record up by that key; this runner is the only writer. A record is never removed here: only the person removes one.
 
-A finding in a record is 'experimental' unless a targeted verification passed. Nothing in this file can make one 'verified':
+A finding in a record is 'experimental', or 'proven_in_emulator' when a targeted check passed. No job ever writes 'verified':
 that word is set only by verify(), and verify() accepts only an explicit pass from the emulator check it is given."""
 import datetime, hashlib, ipaddress, json, os
 from urllib.parse import urlsplit
@@ -14,11 +14,12 @@ ENGINE_VERSION = '2'   # 2: values are searched by comparing memory, without a m
 STATES = ('queued', 'waiting_for_resources', 'running', 'verifying', 'paused', 'done', 'stopped', 'failed')
 BUDGET_USED = 'stopped: budget used, nothing verified'
 # How a job ended, for the page, in five plain cases (and None while it runs or when the person stopped it):
-OUTCOMES = ('paused_for_game', 'budget_used', 'nothing_found', 'failed', 'found_verified')
+OUTCOMES = ('paused_for_game', 'budget_used', 'nothing_found', 'failed', 'found_proven')
 FAILURES = ('model', 'emulator', 'game_file', 'storage', 'other')
-CHECK_VERSION = 2   # written beside every 'verified'. A lower or missing number is never believed (core research_job::TRUSTED_CHECK_VERSION):
-                    # version 1 only saw that a value the code itself writes stays as written, also where the game does not use it
-OLD_CHECK = 'checked with an older test that could be wrong: nothing here counts as verified'
+# The two things a finding can be. A job never calls anything verified: that word belongs to the cheat lists and to a person.
+EXPERIMENTAL, PROVEN = 'experimental', 'proven_in_emulator'   # proven: the game itself goes on counting from a number written there once, and the value stays when held
+CHECK_VERSION = 3   # written beside every PROVEN; a lower or missing number is not believed (core research_job::TRUSTED_CHECK_VERSION)
+OLD_CHECK = 'checked with an older test that could be wrong: these results count as experimental'
 
 def canonical(objective):
     o = objective or {}
@@ -59,8 +60,9 @@ class Record:
             if os.path.islink(s.path) or os.path.getsize(s.path) > 1 << 20: raise ValueError
             doc = json.load(open(s.path))
             if doc.get('job_key') != s.key: raise ValueError
-            old = [f for f in doc.get('findings') or [] if f.get('proof') == 'verified' and int(f.get('check_version') or 0) < CHECK_VERSION]
-            for f in old: f['proof'] = 'experimental'
+            sure = lambda f: f.get('proof') == PROVEN and int(f.get('check_version') or 0) >= CHECK_VERSION
+            old = [f for f in doc.get('findings') or [] if f.get('proof') != EXPERIMENTAL and not sure(f)]   # every stored 'verified', whatever its number
+            for f in old: f['proof'] = EXPERIMENTAL; f.pop('check_version', None)
             if old:   # may be looked at again, and what that check passed is tested again
                 doc.update(state='stopped', reason=OLD_CHECK, outcome=None, can_retry=True)
                 for c in doc.get('candidates') or []:
@@ -91,7 +93,7 @@ class Record:
         if lease is not None: s.doc['lease'] = lease
         ended = state in ('done', 'stopped', 'failed', 'paused')
         if ended: s.doc['ended_at'] = _now()
-        s.doc['can_retry'] = ended and outcome not in ('budget_used', 'nothing_found', 'found_verified')
+        s.doc['can_retry'] = ended and outcome not in ('budget_used', 'nothing_found', 'found_proven')
         s._write()
 
     def already_used(s, minutes):
@@ -127,20 +129,20 @@ class Record:
                 s.doc['findings'].append({'id': fid, 'title': str(f.get('title') or '')[:120], 'proof': 'experimental',
                                           'reproduced': str(f.get('status') or '').startswith('screen')})
 
-    def verify(s, check):
-        """Targeted verification: `check(finding)` runs the emulator test for one finding and returns True only when it passed.
-        Anything else (False, None, an error) leaves the finding experimental. Returns how many passed."""
+    def prove(s, check):
+        """`check(finding)` looks at the emulator's evidence for one finding and returns True only when it is proven there. Anything
+        else (False, None, an error) leaves the finding experimental. Returns how many are proven."""
         passed = 0
         for f in s.doc['findings']:
-            if f['proof'] == 'verified': passed += 1; continue
+            if f['proof'] == PROVEN: passed += 1; continue
             try: ok = check(f) is True
             except Exception: ok = False
-            if ok: f['proof'] = 'verified'; f['check_version'] = CHECK_VERSION; passed += 1
+            if ok: f['proof'] = PROVEN; f['check_version'] = CHECK_VERSION; passed += 1
         return passed
 
-    def finish(s, seconds, minutes, verified):
-        """The final state of an investigation that ran to its end. Nothing verified within the budget = stopped, and not tried again."""
+    def finish(s, seconds, minutes, proven):
+        """The final state of an investigation that ran to its end. Nothing proven within the budget = stopped, and not tried again."""
         n = len(s.doc['findings'])
-        if verified: return s.set('done', f'{verified} verified, {n - verified} experimental', outcome='found_verified')
+        if proven: return s.set('done', f'{proven} proven in the emulator, {n - proven} experimental', outcome='found_proven')
         if seconds >= minutes * 60 - 30: return s.set('stopped', BUDGET_USED, outcome='budget_used')
-        s.set('done', f'finished within the budget: {n} experimental finding(s), nothing verified' if n else 'finished within the budget: nothing found', outcome='nothing_found')
+        s.set('done', f'finished within the budget: {n} experimental finding(s), nothing proven' if n else 'finished within the budget: nothing found', outcome='nothing_found')

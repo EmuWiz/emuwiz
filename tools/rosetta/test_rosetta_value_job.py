@@ -50,11 +50,11 @@ class ValueJobTest(unittest.TestCase):
         with open(f'{d}/{os.listdir(d)[0]}/job.json') as f: return json.load(f)
     def states(self): return {c['address']: c['state'] for c in self.record()['candidates']}
 
-    def test_only_memory_the_game_counts_with_is_verified(self):
+    def test_only_memory_the_game_counts_with_is_proven(self):
         self.start(); d = self.record()
         self.assertEqual(self.states(), {'FFC90B': 'tested_no', 'FFFE12': 'tested_yes'})
-        self.assertEqual([(f['code'], f['proof'], f['check_version']) for f in d['findings']], [('FFFE12:03', 'verified', JR.CHECK_VERSION)])
-        self.assertEqual((d['state'], d['outcome']), ('done', 'found_verified'))
+        self.assertEqual([(f['code'], f['proof'], f['check_version']) for f in d['findings']], [('FFFE12:03', 'proven_in_emulator', JR.CHECK_VERSION)])
+        self.assertEqual((d['state'], d['outcome']), ('done', 'found_proven'))
         self.assertIn('changed once to 5 it went on with 4, 3', d['findings'][0]['verification'])
         self.assertFalse([n for n in self.game.runs if n.startswith('hold-FFC90B')])   # refused before the held test, which it would pass
         n = len(self.game.runs); self.start(); self.assertEqual(len(self.game.runs), n)   # not looked for a second time
@@ -69,16 +69,17 @@ class ValueJobTest(unittest.TestCase):
         self.assertEqual(self.states(), {'FFC90B': 'tested_no', 'FFFE12': 'untested'})
         self.start()
         self.assertEqual(self.states(), {'FFC90B': 'tested_no', 'FFFE12': 'tested_yes'})
-        self.assertFalse([n for n in self.game.runs if n == 'plain' or 'FFC90B' in n])
+        self.assertFalse([n for n in self.game.runs if n.startswith('plain') or 'FFC90B' in n])
 
     def test_a_failed_emulator_run_is_tried_again_and_counted(self):
         self.game.fail = 2; self.start(); d = self.record()
-        self.assertEqual((d['retries'], d['outcome']), (2, 'found_verified'))
+        self.assertEqual((d['retries'], d['outcome']), (2, 'found_proven'))
 
     def test_an_emulator_that_keeps_failing_ends_as_failed_and_may_be_tried_again(self):
+        self.assertEqual(J.plain_reason('Traceback\n  File x\n    ^^^\nOSError: no core\n'), 'the emulator could not run the game: OSError: no core')
         self.game.fail = 99; self.start(); d = self.record()
         self.assertEqual((d['state'], d['outcome'], d['failure_kind'], d['can_retry'], len(self.game.runs)), ('failed', 'failed', 'emulator', True, 3))
-        self.game.fail = 0; self.start(); self.assertEqual(self.record()['outcome'], 'found_verified')
+        self.game.fail = 0; self.start(); self.assertEqual(self.record()['outcome'], 'found_proven')
 
     def test_pause_keeps_the_work_and_a_new_start_goes_on(self):
         def pause(name):
@@ -87,7 +88,7 @@ class ValueJobTest(unittest.TestCase):
         self.assertEqual((d['state'], d['reason'], d['can_retry']), ('paused', 'paused by you', True))
         self.assertEqual(self.states(), {'FFC90B': 'tested_no', 'FFFE12': 'untested'})
         self.game.hook = None; os.remove(J.PAUSE); self.start()
-        self.assertEqual(self.record()['outcome'], 'found_verified')
+        self.assertEqual(self.record()['outcome'], 'found_proven')
 
     def test_an_engine_that_cannot_write_once_is_a_failure_and_not_nothing_found(self):
         with mock.patch.object(J, 'writes_once', lambda: False): self.start()
@@ -95,16 +96,29 @@ class ValueJobTest(unittest.TestCase):
 
     def test_what_an_older_check_passed_is_tested_again(self):
         self.start(); d = self.record(); path = f"{self.root}/research/jobs/{d['job_key']}/job.json"
-        del d['findings'][0]['check_version']; d['findings'].append({'id': 'value#FFC90B', 'proof': 'verified', 'code': 'FFC90B:03'})
+        d['findings'][0].update(proof='verified', check_version=2); d['findings'].append({'id': 'value#FFC90B', 'proof': 'verified', 'code': 'FFC90B:03'})
         for c in d['candidates']: c['state'] = 'tested_yes'
         with open(path, 'w') as f: json.dump(d, f)
         self.start()
         self.assertEqual(self.states(), {'FFC90B': 'tested_no', 'FFFE12': 'tested_yes'})
-        self.assertEqual({f['id']: f['proof'] for f in self.record()['findings']}, {'value#FFFE12': 'verified'})
+        self.assertEqual({f['id']: f['proof'] for f in self.record()['findings']}, {'value#FFFE12': 'proven_in_emulator'})
 
     def test_a_different_picture_at_the_start_is_refused_even_when_the_engine_rounds_it_to_zero(self):
         self.game.other_start = True; self.start()
         self.assertEqual(set(self.states().values()), {'tested_no'}); self.assertEqual(self.record()['outcome'], 'nothing_found')
+
+    def test_nothing_this_job_writes_calls_a_finding_verified_or_names_the_goal_as_proven(self):
+        self.start(); d = self.record(); f = d['findings'][0]
+        self.assertNotIn('"verified"', json.dumps(d)); self.assertNotIn('lives', f['title']); self.assertEqual(f['looked_for'], 'lives')
+
+    def test_asked_for_again_everything_is_tested_again(self):
+        self.start(); n = len(self.game.runs); self.start(again=True)
+        self.assertEqual(len(self.game.runs), 2 * n); self.assertEqual(len(self.record()['findings']), 1)
+
+    def test_other_button_presses_are_a_new_look_after_nothing_was_found(self):
+        self.start(compare=[['increased'], ['increased']]); self.assertEqual(self.record()['outcome'], 'nothing_found')
+        n = len(self.game.runs); self.start(compare=[['increased'], ['increased']]); self.assertEqual(len(self.game.runs), n)
+        self.start(); self.assertEqual(self.record()['outcome'], 'found_proven')
 
     def test_the_first_kept_checkpoint_of_a_long_script(self):
         self.assertEqual([J.first_kept('shot ' * n) for n in (1, 3, 4, 6)], [0, 0, 1, 3])

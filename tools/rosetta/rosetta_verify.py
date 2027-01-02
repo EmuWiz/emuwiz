@@ -10,8 +10,9 @@ import json, os
 
 # A value that holds is evidence, never proof. Seen with a real game (Sonic, 14 candidate addresses): a code that writes the byte every
 # frame makes it hold whether or not the game uses it, so 10 of 11 passes were not the lives at all (sprite data, unused bytes).
-# So a passed check() alone leaves the finding experimental. Verified needs check_counts() as well: the game itself goes on from a number
-# written a single time (rosetta_value_job.py does both).
+# So a passed check() alone leaves the finding experimental. 'Proven in the emulator' needs check_counts() as well: the game itself goes on
+# from a number written a single time (rosetta_value_job.py does both). Even that does not say WHAT the game counts there: a timer or another
+# counter that falls at the same moment passes too, so no title may name lives, health or money as proven.
 HOLDING_PROVES = False
 ONLY_HELD = 'the value holds with the code on, but that does not show that the game uses this value; it stays experimental until a person confirms it'
 

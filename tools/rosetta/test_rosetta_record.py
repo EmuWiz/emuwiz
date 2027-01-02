@@ -39,16 +39,16 @@ class RecordTest(unittest.TestCase):
         r.add_findings('research/run-1', [{'title': 'Level select again', 'status': 'x'}])   # the same run again adds nothing twice
         self.assertEqual([(f['id'], f['proof'], f['reproduced']) for f in r.doc['findings']],
                          [('research/run-1#1', 'experimental', True), ('research/run-1#2', 'experimental', False)])
-        self.assertEqual(r.verify(lambda f: None), 0)
-        self.assertEqual(r.verify(lambda f: 'yes'), 0)
-        self.assertEqual(r.verify(lambda f: 1 / 0), 0)
+        self.assertEqual(r.prove(lambda f: None), 0)
+        self.assertEqual(r.prove(lambda f: 'yes'), 0)
+        self.assertEqual(r.prove(lambda f: 1 / 0), 0)
         self.assertTrue(all(f['proof'] == 'experimental' for f in r.doc['findings']))
-        self.assertEqual(r.verify(lambda f: f['id'].endswith('#1')), 1)
-        self.assertEqual([f['proof'] for f in r.doc['findings']], ['verified', 'experimental'])
+        self.assertEqual(r.prove(lambda f: f['id'].endswith('#1')), 1)
+        self.assertEqual([f['proof'] for f in r.doc['findings']], ['proven_in_emulator', 'experimental'])
 
     def test_a_used_up_budget_with_nothing_verified_stops_and_is_not_tried_again(self):
         r = self.rec(); r.begin(); r.add_findings('run', [{'title': 'A lead', 'status': 'unverified lead'}])
-        r.finish(seconds=12 * 60, minutes=12, verified=0)
+        r.finish(seconds=12 * 60, minutes=12, proven=0)
         d = self.on_disk(r)
         self.assertEqual((d['state'], d['reason']), ('stopped', 'stopped: budget used, nothing verified'))
         self.assertTrue(d['ended_at'])
@@ -56,7 +56,7 @@ class RecordTest(unittest.TestCase):
         self.assertIn('already investigated', again.blocked_by(again.earlier()))
 
     def test_a_finished_look_is_kept_and_not_repeated_but_another_objective_is_a_new_job(self):
-        r = self.rec(); r.begin(); r.finish(seconds=100, minutes=12, verified=0)
+        r = self.rec(); r.begin(); r.finish(seconds=100, minutes=12, proven=0)
         self.assertEqual(self.on_disk(r)['state'], 'done')
         self.assertIn('nothing found', self.rec().blocked_by(self.rec().earlier()))
         other = self.rec({'kind': 'goal', 'goal_id': 'lives'})
@@ -84,11 +84,11 @@ class RecordTest(unittest.TestCase):
             r = self.rec({'kind': 'goal', 'goal_id': how}); r.begin(); how_it_ends[how](r); d = self.on_disk(r)
             return d['outcome'], d['failure_kind'], d['can_retry']
         how_it_ends = {'budget': lambda r: r.finish(12 * 60, 12, 0), 'nothing': lambda r: r.finish(60, 12, 0),
-                       'found': lambda r: (r.add_findings('run', [{'title': 'a'}]), r.finish(60, 12, r.verify(lambda f: True))),
+                       'found': lambda r: (r.add_findings('run', [{'title': 'a'}]), r.finish(60, 12, r.prove(lambda f: True))),
                        'model': lambda r: r.set('failed', 'the model did not answer', failure_kind='model'), 'odd': lambda r: r.set('failed', 'x', failure_kind='weather'),
                        'game': lambda r: r.set('paused', 'A game is running.', outcome='paused_for_game'), 'person': lambda r: r.set('stopped', 'stopped by you')}
         self.assertEqual(end('budget'), ('budget_used', None, False)); self.assertEqual(end('nothing'), ('nothing_found', None, False))
-        self.assertEqual(end('found'), ('found_verified', None, False)); self.assertEqual(end('model'), ('failed', 'model', True))
+        self.assertEqual(end('found'), ('found_proven', None, False)); self.assertEqual(end('model'), ('failed', 'model', True))
         self.assertEqual(end('odd'), ('failed', 'other', True)); self.assertEqual(end('game'), ('paused_for_game', None, True))
         self.assertEqual(end('person'), (None, None, True))
         r = self.rec(); r.begin()
@@ -109,8 +109,8 @@ class RecordTest(unittest.TestCase):
 
     def test_verified_results_end_as_done_with_their_count(self):
         r = self.rec(); r.begin(); r.add_findings('run', [{'title': 'a'}, {'title': 'b'}])
-        r.finish(seconds=12 * 60, minutes=12, verified=r.verify(lambda f: f['id'] == 'run#2'))
-        self.assertEqual((r.doc['state'], r.doc['reason']), ('done', '1 verified, 1 experimental'))
+        r.finish(seconds=12 * 60, minutes=12, proven=r.prove(lambda f: f['id'] == 'run#2'))
+        self.assertEqual((r.doc['state'], r.doc['reason']), ('done', '1 proven in the emulator, 1 experimental'))
 
     def test_only_this_computer_and_the_private_network_count_as_local(self):
         for url in ('http://127.0.0.1:8080/v1', 'http://172.19.0.1:18140/v1', 'http://192.168.1.51:1234', 'http://localhost:11434/v1', 'http://nobara:8080', 'http://box.local/v1'):
@@ -172,7 +172,7 @@ class RunnerTest(unittest.TestCase):
         events = self.run_job()
         d = self.record()
         self.assertEqual((d['state'], d['findings'][0]['id'], d['findings'][0]['proof']), ('done', 'research/run-1#1', 'experimental'))
-        self.assertIn('nothing verified', d['reason'])
+        self.assertIn('nothing proven', d['reason'])
         self.assertEqual([e['state'] for e in events if e['ev'] == 'record'], ['done'])
         events = self.run_job()
         self.assertEqual(self.ran, 1)
@@ -198,7 +198,7 @@ class RunnerTest(unittest.TestCase):
         self.run_job(objective={'kind': 'goal', 'goal_id': 'lives'})
         d = self.record({'kind': 'goal', 'goal_id': 'lives'})
         self.assertEqual([f['proof'] for f in d['findings']], ['experimental'] * 7)
-        self.assertEqual((d['state'], d['reason']), ('done', 'finished within the budget: 7 experimental finding(s), nothing verified'))
+        self.assertEqual((d['state'], d['reason']), ('done', 'finished within the budget: 7 experimental finding(s), nothing proven'))
         self.assertIn('does not show that the game uses this value', d['findings'][0]['verification'])
         kept = json.load(open(f"{self.root}/research/jobs/{d['job_key']}/{d['findings'][0]['evidence']}"))
         self.assertEqual((kept['passed'], kept['runs'][0]), (True, {'control': [3, 2], 'test': [3, 3]}))
@@ -210,7 +210,7 @@ class RunnerTest(unittest.TestCase):
     def test_a_verified_from_the_older_check_is_read_as_experimental_and_looked_at_again(self):
         self.run_job()
         path = f"{self.root}/research/jobs/{JR.job_key(self.sha, None)}/job.json"
-        d = self.record(); d.update(state='done', reason='1 verified, 0 experimental', findings=[{'id': 'old#1', 'title': 'Old', 'proof': 'verified'}])
+        d = self.record(); d.update(state='done', reason='1 verified, 0 experimental', findings=[{'id': 'old#1', 'title': 'Old', 'proof': 'verified', 'check_version': 9}])
         with open(path, 'w') as f: json.dump(d, f)
         self.run_job()
         self.assertEqual(self.ran, 2)

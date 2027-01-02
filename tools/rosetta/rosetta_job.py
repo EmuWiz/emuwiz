@@ -112,7 +112,7 @@ def investigate(rec, lease, fname, minutes, **how):
 
 def close_record(rec, r, minutes):
     """After a run: its findings go into the record as experimental, then the targeted check, then the final state. A screen that
-    merely changed stays experimental, and so does a value that merely holds (rosetta_verify.HOLDING_PROVES); nothing else is marked verified."""
+    merely changed stays experimental, and so does a value that merely holds (rosetta_verify.HOLDING_PROVES); this route proves nothing by itself."""
     try: found = json.load(open(os.path.join(R.ROOT, r['out'], 'recipes.json')))
     except Exception: found = []
     run = r.get('out') or ''
@@ -139,7 +139,7 @@ def close_record(rec, r, minutes):
         f['evidence'] = kept; f['verification'] = v['why']
         if v['passed'] is True and not V.HOLDING_PROVES: f['verification'] += '. But ' + V.ONLY_HELD; return None
         return v['passed'] is True
-    rec.finish(r.get('seconds') or 0, minutes, rec.verify(check))
+    rec.finish(r.get('seconds') or 0, minutes, rec.prove(check))
     event(ev='record', game=os.path.basename(r.get('file') or ''), job_key=rec.key, state=rec.doc['state'], text=rec.doc['reason'])
 
 def main(jobfile):

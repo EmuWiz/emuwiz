@@ -150,21 +150,34 @@ pub struct RecordFinding {
     pub id: String,
     #[serde(default)]
     pub title: String,
-    /// `experimental` or `verified`; anything else reads as experimental.
+    /// `experimental` or [`PROVEN_IN_EMULATOR`]; anything else, also a stored `verified`, is read as experimental.
     #[serde(default)]
     pub proof: String,
-    /// The version of the check that said `verified`; 0 when the record does not say.
+    /// The version of the check that proved it; 0 when the record does not say.
     #[serde(default)]
     pub check_version: u32,
+    /// What was seen in the emulator, in one or two plain sentences.
+    #[serde(default)]
+    pub verification: String,
 }
 
-/// The oldest check whose `verified` is believed. Version 1 (no number in the record) only saw that a value written by the code
-/// itself stayed as written, which is also true for memory the game does not use.
-pub const TRUSTED_CHECK_VERSION: u32 = 2;
+impl RecordFinding {
+    /// The game itself went on counting from a number written there once. Not the same as a verified cheat.
+    pub fn is_proven_in_emulator(&self) -> bool {
+        self.proof == PROVEN_IN_EMULATOR
+    }
+}
+
+/// The word a job writes for a finding its emulator check proved. A job never calls a finding verified.
+pub const PROVEN_IN_EMULATOR: &str = "proven_in_emulator";
+
+/// The oldest check whose proof is believed. Earlier ones only saw that a value written by the code itself stayed as written, which is
+/// also true for memory the game does not use.
+pub const TRUSTED_CHECK_VERSION: u32 = 3;
 
 /// What a job says whose results came from a check that is no longer believed.
 pub const OLD_CHECK_REASON: &str =
-    "checked with an older test that could be wrong: nothing here counts as verified";
+    "checked with an older test that could be wrong: these results count as experimental";
 
 /// What the runner wrote about one job.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -210,11 +223,14 @@ pub struct RecordRequest {
 }
 
 impl JobRecord {
-    /// A `verified` from an older check reads as experimental, and that job may be started again. The file is not changed.
+    /// Every stored `verified`, and a proof from an older check, reads as experimental, and that job may be started again. The file
+    /// is not changed.
     fn distrust_old_checks(&mut self) {
         let mut found = false;
         for finding in &mut self.findings {
-            if finding.proof == "verified" && finding.check_version < TRUSTED_CHECK_VERSION {
+            let proven =
+                finding.is_proven_in_emulator() && finding.check_version >= TRUSTED_CHECK_VERSION;
+            if !proven && finding.proof != "experimental" {
                 finding.proof = "experimental".into();
                 found = true;
             }
@@ -450,14 +466,14 @@ mod tests {
     }
 
     #[test]
-    fn a_verified_from_the_older_check_is_shown_as_experimental_and_may_be_tried_again() {
+    fn a_stored_verified_is_never_believed_and_a_proof_only_from_the_current_check() {
         let dir = tempfile::tempdir().unwrap();
         let key = job_key(SHA, &JobObjective::hidden_content(), "3");
         let folder = dir.path().join("research/jobs").join(&key);
         fs::create_dir_all(&folder).unwrap();
-        let read = |version: &str| {
+        let read = |proof: &str, version: &str| {
             let text = format!(
-                r#"{{"job_key":"{key}","state":"done","reason":"1 verified, 0 experimental","findings":[{{"id":"run#1","title":"t","proof":"verified"{version}}}]}}"#
+                r#"{{"job_key":"{key}","state":"done","reason":"1 found","findings":[{{"id":"run#1","title":"t","verification":"set to 5 once","proof":"{proof}"{version}}}]}}"#
             );
             fs::write(folder.join("job.json"), text).unwrap();
             let RecordLookup::Found(r) = find_record(dir.path(), &key) else {
@@ -465,15 +481,23 @@ mod tests {
             };
             r
         };
-        for old in ["", r#","check_version":1"#] {
-            let r = read(old);
-            assert_eq!(r.findings[0].proof, "experimental");
+        for (proof, version) in [
+            ("verified", ""),
+            ("verified", r#","check_version":2"#),
+            ("verified", r#","check_version":99"#),
+            ("something_new", r#","check_version":99"#),
+            (PROVEN_IN_EMULATOR, ""),
+            (PROVEN_IN_EMULATOR, r#","check_version":2"#),
+        ] {
+            let r = read(proof, version);
+            assert_eq!(r.findings[0].proof, "experimental", "{proof}{version}");
             assert_eq!(r.reason, OLD_CHECK_REASON);
             assert!(!r.blocks_a_new_start());
         }
-        let r = read(r#","check_version":2"#);
-        assert_eq!(r.findings[0].proof, "verified");
-        assert!(r.blocks_a_new_start());
+        let r = read(PROVEN_IN_EMULATOR, r#","check_version":3"#);
+        assert!(r.findings[0].is_proven_in_emulator() && r.blocks_a_new_start());
+        assert_eq!(r.findings[0].verification, "set to 5 once");
+        assert!(read("experimental", "").blocks_a_new_start());
     }
 
     #[test]

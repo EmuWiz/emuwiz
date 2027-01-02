@@ -1043,6 +1043,43 @@ mod tests {
         }
     }
 
+    /// The helper's own tests, among them the ten addresses of a real game that an older check called verified wrongly.
+    #[test]
+    fn the_research_helpers_own_tests_pass_with_python() {
+        let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/rosetta");
+        for (name, needs) in [
+            (
+                "test_rosetta_verify.py",
+                "test_the_ten_bytes_that_fooled_the_held_value_check",
+            ),
+            (
+                "test_rosetta_value_job.py",
+                "test_nothing_this_job_writes_calls_a_finding_verified",
+            ),
+            (
+                "test_rosetta_record.py",
+                "test_a_verified_from_the_older_check",
+            ),
+            ("test_rosetta_context.py", "test_a_model_that_comes_back"),
+        ] {
+            let out = match std::process::Command::new("python3")
+                .args(["-I", "-B", "-W", "ignore", name, "-v"])
+                .current_dir(&tools)
+                .output()
+            {
+                Ok(out) => out,
+                Err(e) if std::env::var_os("CI").is_none() => {
+                    eprintln!("NOT RUN, no Python here: {e}");
+                    return;
+                }
+                Err(e) => panic!("the helper's tests must run in CI: {e}"),
+            };
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{name}: {said}");
+            assert!(said.contains(needs), "{name} did not run {needs}: {said}");
+        }
+    }
+
     #[test]
     fn the_shipped_helper_passes_its_own_self_test() {
         // The self-test is the regression guard for `job-status --from N` and the systems table (it fails on the old helper).
