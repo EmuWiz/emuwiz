@@ -916,13 +916,15 @@ pub fn check_candidates(
     progress: &mut dyn FnMut(usize),
 ) -> RunOutput {
     check_candidates_with(
-        candidates, start, cap, catalogues, trusted, cancel, false, progress,
+        candidates, start, cap, catalogues, trusted, cancel, false, false, progress,
     )
 }
 
 /// [`check_candidates`], reading games on network and archive-mounted
 /// storage too with `read_remote`: one game the person chose, or games they
-/// confirmed by number and size.
+/// confirmed by number and size. With `read_local_archives` (the person's
+/// standing setting) a game in an archive collection whose archives are on a
+/// disk of this computer is read like any other game on that disk.
 #[allow(clippy::too_many_arguments)]
 pub fn check_candidates_with(
     candidates: &[Candidate],
@@ -932,9 +934,18 @@ pub fn check_candidates_with(
     trusted: &TrustedRoots,
     cancel: &AtomicBool,
     read_remote: bool,
+    read_local_archives: bool,
     progress: &mut dyn FnMut(usize),
 ) -> RunOutput {
     let mut out = RunOutput::default();
+    // Looked at once, and only when a game on such storage is met.
+    let mut archive_mounts = None;
+    let mut in_local_archive = |path: &Path| {
+        read_local_archives
+            && archive_mounts
+                .get_or_insert_with(crate::dat::library_verification::local_archive_mounts)
+                .readable(path)
+    };
     for candidate in candidates.iter().skip(start).take(cap) {
         if cancel.load(Ordering::Relaxed) {
             out.cancelled = true;
@@ -944,6 +955,7 @@ pub fn check_candidates_with(
         progress(out.checked);
         if let Ok(metadata) = std::fs::metadata(&candidate.path)
             && crate::identity_source::hashing::is_remote(&candidate.path)
+            && !in_local_archive(&candidate.path)
         {
             if !read_remote {
                 out.remote.push(RemoteCandidate {
