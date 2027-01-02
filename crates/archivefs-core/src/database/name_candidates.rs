@@ -733,6 +733,7 @@ mod tests {
                 sha1: Some(sha1.into()),
                 md5: None,
                 crc: None,
+                member: None,
             })
             .collect()
     }

@@ -41,6 +41,12 @@ pub fn candidate_of(identity: &PersistedLibraryDatIdentity) -> Option<NameCandid
         sha1: hashes.sha1.clone(),
         md5: hashes.md5.clone(),
         crc: hashes.crc32.clone(),
+        // For an archive the checksums above are the archive's own, so which
+        // file in it was matched is what tells two names apart.
+        member: identity
+            .archive_member
+            .as_ref()
+            .map(|member| member.member_name.clone()),
     })
 }
 
@@ -55,5 +61,53 @@ pub fn probable_candidate(source_id: &str, catalogue: &str, entry_name: &str) ->
         sha1: None,
         md5: None,
         crc: None,
+        member: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The checksums saved for a game in an archive are the archive's own,
+    /// the same whichever file in it was matched: the file itself is noted.
+    #[test]
+    fn the_file_in_the_archive_a_catalogue_matched_is_noted() {
+        let matched = |member: Option<&str>| -> Option<String> {
+            let member = member.map_or(serde_json::Value::Null, |name| {
+                serde_json::json!({
+                    "member_name": name, "member_index": 0,
+                    "archive_format": "zip", "algorithm": "SHA-1"
+                })
+            });
+            let saved = serde_json::json!({
+                "verification_state": {"state": "verified_single_match", "algorithm": "SHA-1"},
+                "source": {
+                    "source_id": "list", "source_name": "List", "ecosystem": "tosec",
+                    "variant": null, "source_revision": null, "author": null,
+                    "catalogue_names": [], "dat_path": "/dats/list.dat"
+                },
+                "canonical": {
+                    "canonical_dat_name": "Made Up Game", "canonical_rom_name": null,
+                    "region": null, "revision": null
+                },
+                "hash_evidence": {
+                    "matched_algorithm": "SHA-1", "matched_value": "aa",
+                    "available_algorithms": ["SHA-1"]
+                },
+                "ambiguous_candidates": [],
+                "matched_entries": [],
+                "audited_hashes": {
+                    "size_bytes": 9, "crc32": null, "md5": null, "sha1": "ff", "sha256": null
+                },
+                "audited_at": "2027-01-01T00:00:00Z",
+                "completeness": "exhaustive",
+                "archive_member": member
+            });
+            let identity: PersistedLibraryDatIdentity = serde_json::from_value(saved).unwrap();
+            candidate_of(&identity).unwrap().member
+        };
+        assert_eq!(matched(Some("a/game.a78")).as_deref(), Some("a/game.a78"));
+        assert_eq!(matched(None), None, "a loose file");
     }
 }
