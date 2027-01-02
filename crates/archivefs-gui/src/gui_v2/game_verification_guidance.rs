@@ -911,10 +911,13 @@ impl super::App {
         // The card already says what the last check found. A count that still
         // says "not checked" is older than an answer that holds.
         let said = guidance.checked.is_some() && !dat_verified_now(game, Some(&guidance));
-        let answered_since = guidance.action == Action::AddCatalogue
+        let answered_since = (guidance.action == Action::AddCatalogue
             && check
                 .as_ref()
-                .is_some_and(|check| check.fix() == Some(CheckFix::CheckNow));
+                .is_some_and(|check| check.fix() == Some(CheckFix::CheckNow)))
+            || check
+                .as_ref()
+                .is_some_and(|check| verified_since_the_count(&guidance, &check.why));
         let mut route = None;
         let mut more = false;
         match check.filter(|check| check.fix().is_some() && !answered_since) {
@@ -1063,9 +1066,21 @@ pub(super) fn opens_catalogues_for(route: &super::routes::Route, game: &Game) ->
         && archivefs_core::canonical_platform_for_alias(&game.platform).is_some()
 }
 
+/// A count that calls a game not checked is older than its verification.
+fn verified_since_the_count(
+    guidance: &Guidance,
+    why: &archivefs_core::dat::game_check::CheckWhy,
+) -> bool {
+    guidance.reason == "Verified" && *why == archivefs_core::dat::game_check::CheckWhy::Ready
+}
+
 /// The heading and sentence for a game that a count calls not checked, though
-/// it was, without a result.
+/// it was, without a result. For a verified game `checked` says when its file
+/// was read: that check did settle it.
 fn worth_another_check(guidance: &Guidance) -> Option<(&'static str, String)> {
+    if guidance.reason == "Verified" {
+        return None;
+    }
     let checked = guidance.checked.as_ref()?;
     let outcome = Outcome::of(guidance.reason);
     Some(match outcome {

@@ -680,6 +680,30 @@ fn a_verified_game_says_when_its_file_was_read_and_when_it_was_not_read_again() 
     );
 }
 
+/// The counts can be older than the page: of a verified game the card says
+/// neither "That check settled nothing" nor "Not checked yet".
+#[test]
+fn an_older_count_never_calls_a_verified_game_unsettled() {
+    use archivefs_core::dat::game_check::CheckWhy;
+    let read = Some("EmuWiz read this file on 2026-12-22.".to_string());
+    let verified = Guidance {
+        checked: read.clone(),
+        ..guidance("Verified", "", Action::Review)
+    };
+    assert_eq!(worth_another_check(&verified), None);
+    assert!(verified_since_the_count(&verified, &CheckWhy::Ready));
+    assert!(!verified_since_the_count(
+        &verified,
+        &CheckWhy::NeedsCheckingAgain
+    ));
+    let unsettled = Guidance {
+        checked: read,
+        ..guidance(NO_USABLE_RESULT, "", Action::Recheck)
+    };
+    assert!(worth_another_check(&unsettled).is_some());
+    assert!(!verified_since_the_count(&unsettled, &CheckWhy::Ready));
+}
+
 #[test]
 fn configuration_coverage_and_unattempted_check_are_distinct_without_changing_identity() {
     let mut f = fixture("BBC Micro", "ssd");
