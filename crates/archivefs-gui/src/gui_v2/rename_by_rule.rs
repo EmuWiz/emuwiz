@@ -1468,13 +1468,14 @@ impl RuleState {
                 Ok(db) => {
                     let _ = sender.send(PreviewMsg::Names(name_choice::read(&db)));
                     // Read from the person's settings, on the worker.
-                    let catalogues = if cfg!(test) {
-                        Default::default()
-                    } else {
-                        archivefs_core::dat::reaudit::ReauditCatalogues::load_default()
-                            .map(|loaded| loaded.configured())
-                            .unwrap_or_default()
-                    };
+                    let lists = (!cfg!(test))
+                        .then(archivefs_core::dat::reaudit::ReauditCatalogues::load_default)
+                        .and_then(Result::ok);
+                    let catalogues = lists
+                        .as_ref()
+                        .map(|loaded| loaded.configured())
+                        .unwrap_or_default();
+                    let systems_of = arcade_systems_of(&games);
                     archivefs_core::dat::rom_organisation::name_sources::preview_by_rule_streaming(
                         &db,
                         &games,
@@ -1485,7 +1486,15 @@ impl RuleState {
                         &saves,
                         with_folder,
                         Some(&control),
-                        &mut |chunk| {
+                        &mut |mut chunk| {
+                            if let Some(lists) = &lists {
+                                archivefs_core::dat::arcade_titles::name_rows(
+                                    &mut chunk,
+                                    |path| systems_of.get(path).map(String::as_str),
+                                    lists,
+                                    &catalogues,
+                                );
+                            }
                             titles::read_package_kinds(&chunk);
                             titles::probe_read_only(&chunk);
                             let _ = sender.send(PreviewMsg::Rows(chunk));
@@ -2959,6 +2968,19 @@ fn slow_game_words(path: &std::path::Path, waited: std::time::Duration) -> Strin
     )
 }
 
+/// The arcade games of a list, each with its system.
+fn arcade_systems_of(
+    games: &[archivefs_core::dat::rom_organisation::name_sources::RuleGame],
+) -> std::collections::HashMap<std::path::PathBuf, String> {
+    games
+        .iter()
+        .filter(|game| {
+            archivefs_core::dat::rename_policy::system_keeps_file_names(Some(&game.platform))
+        })
+        .map(|game| (game.path.clone(), game.platform.clone()))
+        .collect()
+}
+
 /// An arcade set whose file name is fixed by the set (owner 2027-01-01: such
 /// games are accounted for under one name, never as unchecked or a fault).
 pub(super) fn arcade_set(row: &RuleRow) -> bool {
@@ -2967,6 +2989,14 @@ pub(super) fn arcade_set(row: &RuleRow) -> bool {
     };
     row.preview.as_ref().err().is_some_and(|why| {
         why == ARCADE_SET_NAMED_ROW || why.starts_with(ARCADE_KEEPS_ITS_NAME_ROW)
+    })
+}
+
+/// A file that is several catalogue entries (an archive holding several
+/// versions of a game): its file name is kept, its title can change.
+pub(super) fn several_entries(row: &RuleRow) -> bool {
+    row.preview.as_ref().err().is_some_and(|why| {
+        archivefs_core::dat::rom_organisation::name_sources::is_checked_several_entries(why)
     })
 }
 
@@ -3160,6 +3190,7 @@ fn keeps_name(row: &RuleRow) -> bool {
     }
     row.preview.as_ref().err().is_some_and(|why| {
         archivefs_core::dat::rom_organisation::name_sources::keeps_its_file_name(why)
+            || archivefs_core::dat::rom_organisation::name_sources::is_checked_several_entries(why)
     })
 }
 

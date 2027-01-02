@@ -337,13 +337,14 @@ impl RuleState {
                     .filter(|(path, _)| !wanted.contains(path))
                     .map(|(_, place)| place)
                     .collect();
-                let catalogues = if cfg!(test) {
-                    Default::default()
-                } else {
-                    archivefs_core::dat::reaudit::ReauditCatalogues::load_default()
-                        .map(|loaded| loaded.configured())
-                        .unwrap_or_default()
-                };
+                let lists = (!cfg!(test))
+                    .then(archivefs_core::dat::reaudit::ReauditCatalogues::load_default)
+                    .and_then(Result::ok);
+                let catalogues = lists
+                    .as_ref()
+                    .map(|loaded| loaded.configured())
+                    .unwrap_or_default();
+                let systems_of = super::arcade_systems_of(&games);
                 preview_rows_again(
                     &db,
                     &games,
@@ -356,7 +357,15 @@ impl RuleState {
                     &saves,
                     with_folder,
                     &theirs,
-                    &mut |made| {
+                    &mut |mut made| {
+                        if let Some(lists) = &lists {
+                            archivefs_core::dat::arcade_titles::name_rows(
+                                &mut made,
+                                |path| systems_of.get(path).map(String::as_str),
+                                lists,
+                                &catalogues,
+                            );
+                        }
                         super::titles::read_package_kinds(&made);
                         super::titles::probe_read_only(&made);
                         let _ = rows.send(Msg::Rows(made));

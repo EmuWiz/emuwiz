@@ -824,6 +824,9 @@ fn kept_names(state: &RuleState) -> Option<[String; 2]> {
         names::SPLIT_PACKAGE_ROW => {
             "A package that comes in several files is only found by the names of its parts, so none is renamed; the title EmuWiz shows can change."
         }
+        why if names::is_checked_several_entries(why) => {
+            "Some files hold more than one version of a game, so none can be named after one of them; the title EmuWiz shows can change."
+        }
         names::ARCADE_KEEPS_ITS_NAME_ROW => {
             "Arcade machine games are found by their file names, so only the title EmuWiz shows can change."
         }
@@ -842,7 +845,10 @@ fn arcade_words(state: &RuleState) -> Option<String> {
         let titles = state
             .rows
             .iter()
-            .filter(|row| super::arcade_set(row) && state.title_ready(row))
+            .filter(|row| {
+                super::arcade_set(row)
+                    && (state.title_ready(row) || super::titles::suggestion(row).is_some())
+            })
             .count();
         super::arcade_sets_words(sets, titles)
     })

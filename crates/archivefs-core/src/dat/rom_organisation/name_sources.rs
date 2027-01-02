@@ -1471,6 +1471,12 @@ fn preview_by_rule_streaming_inner(
                 (None, Err(ARCADE_SET_NAMED_ROW.into()))
             }
             Err(reason) => (None, Err(reason)),
+            // One state for every arcade set, its list's own set name included.
+            Ok(None)
+                if crate::dat::rename_policy::system_keeps_file_names(Some(&game.platform[..])) =>
+            {
+                (None, Err(ARCADE_SET_NAMED_ROW.into()))
+            }
             Ok(None) => (None, Err(NAME_UNCHANGED.into())),
             Ok(Some(candidate))
                 if control.is_some_and(|c| c.collection_mounts.covers(&game.path)) =>
