@@ -253,6 +253,41 @@ fn images_beside_lha_files_are_read_too() {
     assert_eq!(scanned.titles(), ["First", "Second"]);
 }
 
+/// An `.lha` install no catalogue names gives its title; one that a catalogue
+/// has verified is not opened for it.
+#[test]
+fn only_lha_installs_without_a_catalogue_match_are_read() {
+    use crate::amiga_whdload_archive::tests::{provider, stored_lha};
+    if provider().is_none() {
+        return;
+    }
+    let lha = |title: &str| {
+        stored_lha(&[(
+            "Game/Game.Slave",
+            &named_whdload_slave(title, "1990 Nobody", "Version 1.0"),
+        )])
+    };
+    let scanned = Scanned::with(&[
+        ("Listed_v1.0.lha", lha("Listed")),
+        ("Unlisted_v1.0.lha", lha("Unlisted")),
+    ]);
+    assert_eq!(scanned.titles(), ["Listed", "Unlisted"]);
+    let (id, _, _) = id_of(&scanned.database, &scanned.image("Listed_v1.0.lha"));
+    scanned
+        .database
+        .connection
+        .execute(
+            "INSERT INTO library_dat_identities (archive_id, dat_source_id, verification_state, \
+             completeness, audited_at, facts_json, created_at, updated_at) \
+             VALUES (?1, 'x', 'verified_single_match', 'complete', 't', x'7b7d', 't', 't')",
+            [id],
+        )
+        .unwrap();
+    scanned.forget();
+    assert_eq!(scanned.read(&|| false).titles, 1);
+    assert_eq!(scanned.titles(), ["Unlisted"]);
+}
+
 /// A saved title answers while the file is unchanged: the image is not opened
 /// again. Changed since, it is read again and never keeps the old title.
 #[test]

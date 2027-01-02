@@ -1,5 +1,5 @@
 //! Titles read from inside a game's own file (a WHDLoad install in an Amiga
-//! hard-disk image names its game, publisher and install version).
+//! hard-disk image or `.lha` archive names its game, publisher and install version).
 //!
 //! Owner, 2027-01-01: "distinguish internally identified game titles from
 //! exact catalogue-verified releases"; "Do not require whole-image DAT
@@ -56,7 +56,7 @@ impl SavedInsideTitle {
 
 /// Raised when the reader learns to take more files, so that files it found
 /// no title in are looked at once more. Saved titles are kept.
-const READER: i64 = 1;
+const READER: i64 = 2;
 
 /// A file's size and modification time as the library holds them.
 type SizeAndTime = (Option<i64>, Option<i64>);
@@ -177,7 +177,8 @@ pub struct InsideTitlesRun {
     pub left: u64,
 }
 
-/// The `.hdf` files of the library whose inside is not known yet: the ones
+/// The Amiga hard-disk images of the library, and its `.lha` archives no
+/// catalogue names, whose inside is not known yet: the ones
 /// never looked at first, then the ones an earlier run could not read, the
 /// longest ago first. A saved answer is used while the file has the size and
 /// time it was read at, a title for good and "no title" until a newer
@@ -218,6 +219,14 @@ fn files_to_look_inside(library: &Path) -> rusqlite::Result<Vec<ToLookInside>> {
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     connection.busy_timeout(Duration::from_secs(5))?;
+    // A catalogue names these already: nothing is read for them.
+    let verified: HashSet<i64> = connection
+        .prepare(
+            "SELECT DISTINCT archive_id FROM library_dat_identities \
+             WHERE verification_state = 'verified_single_match' AND revision_marked_stale = 0",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
     let mut statement = connection.prepare(
         "SELECT id, absolute_path_cached, size_bytes, modified_time_unix_seconds FROM archives \
          WHERE last_verified_missing_at IS NULL AND size_bytes IS NOT NULL \
@@ -236,11 +245,11 @@ fn files_to_look_inside(library: &Path) -> rusqlite::Result<Vec<ToLookInside>> {
     for row in rows {
         let (archive_id, path, size, modified) = row?;
         let path = PathBuf::from(OsString::from_vec(path));
-        let image = path
-            .extension()
-            .is_some_and(|is| is.eq_ignore_ascii_case("hdf") || is.eq_ignore_ascii_case("hdfx"));
         let file_key = format!("{size}:{modified}");
-        if !image || answered.get(&archive_id) == Some(&file_key) {
+        if !crate::ingestion::may_hold_an_install(&path)
+            || (crate::ingestion::is_install_archive(&path) && verified.contains(&archive_id))
+            || answered.get(&archive_id) == Some(&file_key)
+        {
             continue;
         }
         let tried = failed

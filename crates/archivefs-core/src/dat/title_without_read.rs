@@ -28,7 +28,7 @@ use crate::database::Database;
 pub const SAVED_CHECKSUM_UNDATED: &str = "saved-checksum-undated";
 
 /// The file itself says it: the WHDLoad install inside an Amiga hard-disk
-/// image (see [`crate::database::SavedInsideTitle`]).
+/// image or `.lha` archive (see [`crate::database::SavedInsideTitle`]).
 pub const INSIDE_THE_IMAGE: &str = "inside-the-image";
 
 /// A title known for a game that is not verified.
@@ -81,7 +81,7 @@ impl TitleWithoutRead {
                 format!(" ({})", self.list)
             };
             return format!(
-                "Title read from inside the disk image{said}. Not verified: no catalogue lists Amiga hard-disk images."
+                "Title read from inside the game's own file{said}. Not verified by a catalogue."
             );
         }
         format!(

@@ -2682,7 +2682,7 @@ mod tests {
         assert!(!image.has_current_dat_verification());
         let note = image.title_without_read_note().unwrap();
         for said in [
-            "inside the disk image",
+            "inside the game's own file",
             "1989 Somebody",
             "Version 1.0",
             "Not verified",
