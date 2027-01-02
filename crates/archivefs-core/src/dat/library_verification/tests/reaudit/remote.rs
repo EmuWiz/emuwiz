@@ -912,6 +912,19 @@ fn a_link_into_remote_storage_is_read_only_when_asked_for() {
     assert!(asked.eligible_paths().any(|p| p == link));
     assert_eq!(asked.remote_included.games, 3);
 
+    // A game below a linked folder that leads there is treated the same.
+    std::os::unix::fs::symlink("remote", w.f.root.join("linked")).unwrap();
+    std::fs::copy(&target, w.remote.join("below.tap")).unwrap();
+    w.f.add(5, "linked/below.tap", None, Some("ZX Spectrum"));
+    let below = w.f.root.join("linked/below.tap");
+    let by_itself = w.preview_scoped(false, true);
+    let excluded = by_itself.exclusions.iter().find(|e| e.path == below);
+    assert_eq!(excluded.expect("it is listed").reason, REMOTE_NOT_READ);
+    assert_eq!(by_itself.remote_skipped.games, 4);
+    let asked = w.preview_scoped(true, true);
+    assert!(asked.eligible_paths().any(|p| p == below));
+    assert_eq!(asked.remote_included.games, 4);
+
     // A link to nothing stays unread, with its reason.
     std::fs::remove_file(w.remote.join("other.tap")).unwrap();
     let gone = w.preview_scoped(true, true);

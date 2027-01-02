@@ -226,8 +226,8 @@ pub struct VerificationPreview {
     /// The disks of a TOSEC list EmuWiz downloaded itself.
     downloaded_disks: Option<super::dim_contents::DownloadedDisks>,
     fingerprints: BTreeMap<PathBuf, std::fs::Metadata>,
-    /// Library rows that are links read through to a game file on this
-    /// computer (results are saved under the link).
+    /// Library rows that are links read through to a game file, or lie below a
+    /// linked folder (results are saved under the library's own path).
     links_followed: BTreeSet<PathBuf>,
     /// The network mounts those links may lead into: only where the person
     /// asked for the game, and the mount answered.
@@ -1060,14 +1060,21 @@ fn preview_verification(
             });
             continue;
         }
-        let mut metadata = std::fs::symlink_metadata(&path);
-        // A link to a game file on this computer is read through it; the
-        // library row (the link) stays what results are saved under.
+        // A link to a game file on this computer is read through it, and so is
+        // a game below a linked folder (a whole system kept on another drive);
+        // the library row stays what results are saved under. Where such a
+        // folder leads is settled before anything behind it is looked at.
+        let linked_folder = crate::scan_links::linked_folder_above(&path);
+        let mut metadata = match &linked_folder {
+            Some(_) => Err(std::io::ErrorKind::NotFound.into()),
+            None => std::fs::symlink_metadata(&path),
+        };
         let mut link_into_archive = false;
         let mut link_into_remote = false;
-        if metadata
-            .as_ref()
-            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        if linked_folder.is_some()
+            || metadata
+                .as_ref()
+                .is_ok_and(|metadata| metadata.file_type().is_symlink())
         {
             use crate::storage_class::{Links, Resolved, StorageClass};
             let mounts = link_mounts.get_or_insert_with(local_archive_mounts);
@@ -1113,7 +1120,9 @@ fn preview_verification(
                         });
                         continue;
                     }
-                    if let Err(why) = preview.allow_remote_link(&path) {
+                    if let Err(why) =
+                        preview.allow_remote_link(linked_folder.as_ref().unwrap_or(&path))
+                    {
                         preview.exclusions.push(VerificationExclusion {
                             path,
                             reason: format!(
@@ -1132,7 +1141,7 @@ fn preview_verification(
                         .push(VerificationExclusion { path, reason: why });
                     continue;
                 }
-                Resolved::Itself => {}
+                Resolved::Itself => metadata = std::fs::symlink_metadata(&path),
             }
             if metadata.as_ref().is_ok_and(|metadata| metadata.is_file()) {
                 preview.links_followed.insert(path.clone());

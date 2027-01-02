@@ -708,6 +708,15 @@ pub fn runs_through_link(path: &Path) -> bool {
         .any(is_link)
 }
 
+/// The first linked folder above `path`, from the top down: nothing behind it
+/// is looked at, so storage it leads to is not touched.
+pub(crate) fn linked_folder_above(path: &Path) -> Option<PathBuf> {
+    let mut folders: Vec<&Path> = path.ancestors().skip(1).collect();
+    folders.pop();
+    let first = folders.into_iter().rev().find(|folder| is_link(folder));
+    first.map(Path::to_path_buf)
+}
+
 pub(crate) fn parent_runs_through_link(path: &Path) -> bool {
     path.parent().is_some_and(runs_through_link)
 }

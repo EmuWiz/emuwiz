@@ -6381,6 +6381,8 @@ mod bulk;
 mod counts;
 #[path = "reaudit/kept.rs"]
 mod kept;
+#[path = "reaudit/linked_folders.rs"]
+mod linked_folders;
 #[path = "reaudit/remote.rs"]
 mod remote;
 
