@@ -101,7 +101,12 @@ fn observe_zip_platform_in_temp_dir(path: &Path, temp_dir: &Path) -> MemberPlatf
             ));
         }
     };
-    let mut archive = match crate::zip_open::open_zip(file) {
+    let opened_zip = if over_limit {
+        crate::zip_open::open_zip_by_its_end(file)
+    } else {
+        crate::zip_open::open_zip(file)
+    };
+    let mut archive = match opened_zip {
         Ok(archive) => archive,
         Err(error) => {
             return MemberPlatformObservation::Incomplete(format!(

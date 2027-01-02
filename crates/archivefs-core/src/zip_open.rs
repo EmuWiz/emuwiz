@@ -39,6 +39,12 @@ pub(crate) fn open_zip_within(file: File, budget: u64) -> ZipResult<ZipArchive<F
     open(file, search, budget.max(CHECK_BUDGET))
 }
 
+/// [`open_zip`] for a file too large to be searched from its start at every
+/// scan: its directory is only looked for where the end of the file leads.
+pub(crate) fn open_zip_by_its_end(file: File) -> ZipResult<ZipArchive<File>> {
+    open(file, false, CHECK_BUDGET)
+}
+
 /// Opens a ZIP the person asked to use (a launch, an extraction): always with
 /// the library's own search to fall back on.
 pub fn open_zip_for_use(file: File) -> ZipResult<ZipArchive<File>> {
