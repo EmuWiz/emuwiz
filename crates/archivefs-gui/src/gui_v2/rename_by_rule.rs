@@ -851,14 +851,16 @@ pub(super) fn part_of(
             RowFilter::Ready
         };
     }
+    // Before the question for a decision: a second copy of a game leaves
+    // nothing to decide, though its rename is refused like a real conflict.
+    if is_extra_copy(row) || second_copy_in(unchanged_rows, row) {
+        return RowFilter::SecondCopy;
+    }
     if needs_decision(state, row) {
         return RowFilter::Review;
     }
     if arcade_set(row) {
         return RowFilter::ArcadeSet;
-    }
-    if is_extra_copy(row) || second_copy_in(unchanged_rows, row) {
-        return RowFilter::SecondCopy;
     }
     if unchanged(row) {
         return RowFilter::Unchanged;
@@ -4939,7 +4941,7 @@ mod tests {
             // (a verified read-only game is ready for a title change), and the
             // games with a title ready have a list of their own.
             assert_eq!(all_text_rects(&output, "Keeps its name").len(), 1);
-            assert!(shown("Title changes (1)"), "{chosen}");
+            assert!(shown("Also: title changes (1)"), "{chosen}");
             assert_eq!(all_text_rects(&output, "Title ready").len(), 1);
             // The filter and the suggestions beside the list, and no chip.
             assert_eq!(all_text_rects(&output, "Needs review").len(), 2);

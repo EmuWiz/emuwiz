@@ -220,6 +220,9 @@ pub(super) fn show(ui: &mut egui::Ui, names: &[Shown]) -> Option<Answer> {
 mod tests {
     use super::*;
 
+    /// Size, last writing, last change of the entry, device and inode.
+    const FILE_A: &str = "10:1:2:3:4";
+
     fn named(stem: &str) -> CandidateName {
         CandidateName {
             stem: stem.into(),
@@ -271,8 +274,8 @@ mod tests {
         SavedNameCandidates {
             archive_id: 1,
             path: "/library/game 1.nes".into(),
-            file: "file-a".into(),
-            decision: decision.map(|choice| OwnerDecision::new(choice, "file-a", &candidates)),
+            file: FILE_A.into(),
+            decision: decision.map(|choice| OwnerDecision::new(choice, FILE_A, &candidates)),
             candidates,
             noted_at: "2027-01-01".into(),
             decided_at: None,
@@ -315,9 +318,15 @@ mod tests {
             Some(&OwnerChoice::Deferred)
         );
 
+        // A rename alone (only the entry changed) keeps the answer.
+        let mut renamed = saved_game(Some(OwnerChoice::KeepCurrent));
+        renamed.file = "10:1:9:3:4".into();
+        state.saved_names.insert(row.source.clone(), renamed);
+        assert_eq!(not_ready(&state, &row), Some(NotReady::TitleOnly));
+
         // The file changed since: the answer no longer stands.
         let mut changed = saved_game(Some(OwnerChoice::KeepCurrent));
-        changed.file = "file-b".into();
+        changed.file = "11:1:2:3:4".into();
         state.saved_names.insert(row.source.clone(), changed);
         assert_eq!(standing(&state.saved_names, &row.source), None);
         assert_eq!(not_ready(&state, &row), Some(NotReady::NeedsDecision));
