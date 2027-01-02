@@ -237,7 +237,7 @@ pub(super) struct HistoryEntry {
     /// The systems of its games, by the library's names for them.
     pub systems: Vec<String>,
     /// Each renamed or moved file by its old and new name.
-    pub changes: Vec<super::history_changes::Change>,
+    pub names: super::history_changes::Names,
     /// For a rename: how many games it was for, and how each ended.
     pub done: Option<archivefs_core::dat::rom_organisation::game_rename::GamesDone>,
     /// Neutral target context (file/set/folder), never a guessed game.
@@ -1085,11 +1085,7 @@ impl HistoryEntry {
             systems: Vec::new(),
             done: (family == Family::VerificationRename)
                 .then(|| archivefs_core::dat::rom_organisation::game_rename::games_done(&netted)),
-            changes: if family == Family::VerificationRename {
-                super::history_changes::of(&netted)
-            } else {
-                Vec::new()
-            },
+            names: Default::default(),
             target: target_of(&netted, source),
             games: Vec::new(),
             undo,
@@ -1800,7 +1796,8 @@ pub(super) fn filter_entries<'a>(
                     .iter()
                     .any(|g| g.title.to_lowercase().contains(&needle))
                 || entry.family.label().to_lowercase().contains(&needle)
-                || entry.changes.iter().any(|change| change.names(&needle))
+                || (entry.family == Family::VerificationRename
+                    && entry.names.hold(&entry.transaction, &needle))
         })
         .collect();
     if narrowed.is_empty() {
@@ -3477,7 +3474,9 @@ fn show_row(
                 });
             }
 
-            super::history_changes::show(ui, &entry.changes);
+            if entry.family == Family::VerificationRename {
+                super::history_changes::show(ui, &entry.names, &entry.transaction);
+            }
 
             ui.collapsing("Advanced details", |ui| {
                 egui::Grid::new(("history-advanced", &entry.transaction_id))

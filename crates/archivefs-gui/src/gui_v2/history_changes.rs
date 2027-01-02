@@ -3,8 +3,11 @@
 //! All of it is read from the entry's own record; what that does not say is
 //! not said here either.
 
+use std::cell::{OnceCell, RefCell};
+
 use archivefs_core::dat::rename_apply::model::{EntryState, RenameTransaction};
 use archivefs_core::dat::rom_organisation::game_rename::{GamesDone, was_moved};
+use archivefs_core::dat::rom_organisation::swap_groups;
 use eframe::egui;
 
 /// The names shown at once; the list scrolls within this height.
@@ -25,9 +28,61 @@ impl Change {
     }
 }
 
+/// The old and new names of one entry. A rename of very many games has very
+/// many: they are made when the entry is opened or searched, and what a search
+/// found is kept until other words are sought.
+#[derive(Default)]
+pub(super) struct Names {
+    made: OnceCell<Vec<Change>>,
+    found: RefCell<Option<(String, bool)>>,
+}
+
+impl Names {
+    pub(super) fn all(&self, transaction: &RenameTransaction) -> &[Change] {
+        self.made
+            .get_or_init(|| of(&swap_groups::netted_for_display(transaction)))
+    }
+
+    /// Whether one of them holds `needle`, given in lower case.
+    pub(super) fn hold(&self, transaction: &RenameTransaction, needle: &str) -> bool {
+        let mut found = self.found.borrow_mut();
+        if let Some((sought, held)) = found.as_ref()
+            && sought == needle
+        {
+            return *held;
+        }
+        let held = self
+            .all(transaction)
+            .iter()
+            .any(|change| change.names(needle));
+        *found = Some((needle.to_string(), held));
+        held
+    }
+}
+
+// All of it comes from the entry's record: two entries differ by that, and a
+// copy makes its own again.
+impl Clone for Names {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for Names {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for Names {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Names")
+    }
+}
+
 /// Every file of a rename, as the whole rename changed it (a temporary name
 /// on the way is left out by the caller).
-pub(super) fn of(transaction: &RenameTransaction) -> Vec<Change> {
+fn of(transaction: &RenameTransaction) -> Vec<Change> {
     transaction
         .entries
         .iter()
@@ -81,14 +136,16 @@ pub(super) fn done_line(done: Option<GamesDone>) -> Option<String> {
     ))
 }
 
-/// The old and new names, folded away until they are asked for.
-pub(super) fn show(ui: &mut egui::Ui, changes: &[Change]) {
-    if changes.is_empty() {
-        return;
-    }
-    egui::CollapsingHeader::new(format!("Old and new names ({})", changes.len()))
+/// The old and new names, folded away, and not made, until they are asked for.
+pub(super) fn show(ui: &mut egui::Ui, names: &Names, transaction: &RenameTransaction) {
+    egui::CollapsingHeader::new("Old and new names")
         .id_salt("old and new names")
         .show(ui, |ui| {
+            let changes = names.all(transaction);
+            ui.weak(match changes.len() {
+                1 => "1 file".to_string(),
+                files => format!("{files} files"),
+            });
             let id = ui.id().with("sought");
             let mut sought = ui.data_mut(|data| data.get_temp::<String>(id).unwrap_or_default());
             if changes.len() > 10 {
@@ -133,6 +190,29 @@ mod tests {
         assert!(line.ends_with("took 2m 14s"), "{line}");
         let line = ran_line(Some((1_800_000_000, 1_800_000_000))).unwrap();
         assert!(line.ends_with("took under 1s"), "{line}");
+    }
+
+    /// The names of a large rename are not made for a closed entry, and a
+    /// search that was answered is not done again.
+    #[test]
+    fn names_are_made_when_asked_for_and_a_search_is_kept() {
+        let transaction: RenameTransaction = serde_json::from_value(serde_json::json!({
+            "transaction_id": "t", "plan_generation": 1, "created_at_unix": 1,
+            "source_scan_root": "/library", "entries": []
+        }))
+        .unwrap_or_else(|error| panic!("{error}"));
+        let names = Names::default();
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            show(ui, &names, &transaction)
+        });
+        assert!(names.made.get().is_none(), "closed");
+        assert!(!names.hold(&transaction, "mario"));
+        assert_eq!(*names.found.borrow(), Some(("mario".to_string(), false)));
+        // Kept: the same words are not sought again.
+        *names.found.borrow_mut() = Some(("mario".to_string(), true));
+        assert!(names.hold(&transaction, "mario"));
+        assert!(!names.hold(&transaction, "zelda"));
     }
 
     #[test]
