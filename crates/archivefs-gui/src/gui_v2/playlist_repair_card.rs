@@ -36,6 +36,8 @@ struct Card {
     job: Option<Receiver<Msg>>,
     said: Option<String>,
     history: Option<Vec<Record>>,
+    /// The repair whose Undo was pressed last: what it said stands with it.
+    taken_back: Option<String>,
 }
 
 thread_local! {
@@ -52,6 +54,7 @@ fn with_card<T>(work: impl FnOnce(&mut Card) -> T) -> T {
             job: None,
             said: None,
             history: None,
+            taken_back: None,
         }))
     })
 }
@@ -175,6 +178,7 @@ fn start(
 
 fn look(card: &mut Card, ctx: &egui::Context) {
     card.said = None;
+    card.taken_back = None;
     start(card, ctx, "Looking at your playlists…", || {
         Msg::Loaded(sources().and_then(|sources| session::load(&sources)))
     });
@@ -381,6 +385,7 @@ fn ready(ui: &mut egui::Ui, card: &mut Card, ctx: &egui::Context) {
         }
         if button.clicked() {
             let (loaded, unticked) = (card.loaded.clone(), card.unticked.clone());
+            card.taken_back = None;
             start(card, ctx, "Repairing…", move || {
                 let done = loaded
                     .ok_or_else(|| "the preview is gone".to_string())
@@ -416,27 +421,72 @@ fn history(ui: &mut egui::Ui, card: &mut Card, ctx: &egui::Context) {
     ui.separator();
     ui.strong("Playlist repairs done");
     for record in records {
-        ui.horizontal(|ui| {
-            ui.label(record_line(&record));
-            if can_undo(&record) {
-                let running = archivefs_core::retroarch_playlist_relink::retroarch_is_running();
-                let mut undo = ui.add_enabled(!running && card.job.is_none(), egui::Button::new("Undo"));
-                if running {
-                    undo = undo.on_disabled_hover_text(
-                        "RetroArch is open. It rewrites its playlists when it closes, so close it first.",
-                    );
-                }
-                if undo.clicked() {
-                    let operation = record.operation.clone();
-                    start(card, ctx, "Taking it back…", move || {
-                        Msg::Undone(sources().and_then(|sources| session::undo(&sources, &operation, now())))
-                    });
-                }
-            } else {
-                ui.weak("taken back");
-            }
-        });
+        repair_row(ui, card, ctx, &record);
     }
+}
+
+/// One repair with its Undo.
+fn repair_row(ui: &mut egui::Ui, card: &mut Card, ctx: &egui::Context, record: &Record) {
+    ui.horizontal(|ui| {
+        ui.label(record_line(record));
+        if can_undo(record) {
+            let running = archivefs_core::retroarch_playlist_relink::retroarch_is_running();
+            let mut undo = ui.add_enabled(!running && card.job.is_none(), egui::Button::new("Undo"));
+            if running {
+                undo = undo.on_disabled_hover_text(
+                    "RetroArch is open. It rewrites its playlists when it closes, so close it first.",
+                );
+            }
+            if undo.clicked() {
+                let operation = record.operation.clone();
+                card.taken_back = Some(operation.clone());
+                card.said = None;
+                start(card, ctx, "Taking it back…", move || {
+                    Msg::Undone(
+                        sources().and_then(|sources| session::undo(&sources, &operation, now())),
+                    )
+                });
+            }
+        } else {
+            ui.weak("taken back");
+        }
+    });
+}
+
+/// When each repair was made, for the newest changes at the top of History.
+pub(super) fn repair_times(ctx: &egui::Context) -> Vec<(u64, String)> {
+    with_card(|card| {
+        poll(card);
+        load_history(card, ctx);
+        card.history
+            .iter()
+            .flatten()
+            .map(|record| (record.at_unix, record.operation.clone()))
+            .collect()
+    })
+}
+
+/// One repair among the newest changes: its own line and Undo, and what its
+/// Undo said.
+pub(super) fn show_one(ui: &mut egui::Ui, operation: &str) {
+    let ctx = ui.ctx().clone();
+    with_card(|card| {
+        let Some(record) = card
+            .history
+            .iter()
+            .flatten()
+            .find(|record| record.operation == operation)
+            .cloned()
+        else {
+            return;
+        };
+        repair_row(ui, card, &ctx, &record);
+        if card.taken_back.as_deref() == Some(operation)
+            && let Some(said) = &card.said
+        {
+            ui.label(said);
+        }
+    });
 }
 
 #[cfg(test)]
