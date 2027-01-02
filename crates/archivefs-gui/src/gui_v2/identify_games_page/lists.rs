@@ -46,7 +46,7 @@ impl Listed {
             Self::Titles => "Which title is yours?",
             Self::Folders => "Folders without a system",
             Self::NotConfirmed => "Not confirmed",
-            Self::InNoCatalogue => "In no catalogue",
+            Self::InNoCatalogue => "No catalogue match",
             Self::SpecialListsOnly => "Special lists only",
         }
     }
@@ -138,7 +138,7 @@ pub(super) fn what_is_left(counts: &CollectionCounts, titles: usize) -> Vec<Poin
             listed: Listed::InNoCatalogue,
             decision: false,
             words: format!(
-                "{} checked, in none of your catalogues",
+                "{} checked, no catalogue match",
                 games(unlisted)
             ),
             detail: "Nothing to decide, and you can still play them. See which catalogue could list more of them.",
@@ -705,7 +705,7 @@ impl App {
     fn not_listed_list(&mut self, ui: &mut egui::Ui) -> Option<Pressed> {
         let counts = self.auto_identify.counts.as_ref()?;
         let mut pressed = None;
-        ui.label(theme::card_title("Checked, in none of your catalogues"));
+        ui.label(theme::card_title("Checked, no catalogue match"));
         ui.label("EmuWiz read these files and no installed catalogue lists them. You can still play them. Nothing here waits for you.");
         ui.add_space(6.0);
         let mut systems: Vec<(&String, usize)> = counts
@@ -874,15 +874,15 @@ pub(super) fn row_label(check: &GameCheck, special_lists_only: bool) -> Option<(
         CheckWhy::NeedsChoice => (0, "needs you: which title is yours?"),
         CheckWhy::Waiting(WaitingFor::SystemKnown) => (1, "has no system yet"),
         CheckWhy::Unsettled(_) => (2, "checked, not confirmed"),
-        CheckWhy::Ready => (3, "not checked yet"),
-        CheckWhy::TriedAgainLater => (3, "not checked yet; tried again by itself"),
+        CheckWhy::Ready => (3, "awaiting first check"),
+        CheckWhy::TriedAgainLater => (3, "awaiting first check; tried again by itself"),
         CheckWhy::NeedsCheckingAgain | CheckWhy::CheckedAgainLater => (3, "to be checked again"),
-        CheckWhy::Waiting(WaitingFor::Catalogue) => (4, "waits for a catalogue"),
+        CheckWhy::Waiting(WaitingFor::Catalogue) => (4, "no suitable catalogue available"),
         CheckWhy::Waiting(WaitingFor::FileAccess) => (4, "file not reachable now"),
         CheckWhy::Waiting(WaitingFor::NetworkStorage) => {
             (4, "on network storage, read when you ask")
         }
-        CheckWhy::NoMatch => (5, "checked, in no catalogue"),
+        CheckWhy::NoMatch => (5, "checked, no catalogue match"),
     })
 }
 

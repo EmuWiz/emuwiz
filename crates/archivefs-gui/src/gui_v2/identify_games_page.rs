@@ -83,6 +83,9 @@ pub(crate) struct Tally {
     /// since. Only these are ever told to be checked "again"; the rest of
     /// `not_checked` wait for their first check.
     pub check_again: usize,
+    /// Of `not_checked`: the file cannot be read now, or is on network
+    /// storage that is read only when asked. Not a game awaiting its turn.
+    pub out_of_reach: usize,
     /// No catalogue that could check them is installed.
     pub no_catalogue: usize,
     pub no_system: usize,
@@ -122,9 +125,16 @@ impl Tally {
             .get(REASON_FORMAT_NOT_COVERED)
             .copied()
             .unwrap_or_default();
+        self.out_of_reach += waiting(WaitingFor::FileAccess) + waiting(WaitingFor::NetworkStorage);
         self.no_catalogue += waiting(WaitingFor::Catalogue);
         self.no_system += waiting(WaitingFor::SystemKnown);
         self.counted = true;
+    }
+
+    /// The games awaiting their first check: what is left of `not_checked`.
+    pub(crate) fn first_check(&self) -> usize {
+        self.not_checked
+            .saturating_sub(self.check_again + self.out_of_reach)
     }
 
     fn before_the_count(games: usize, summary: &CheckSummary) -> Self {
@@ -205,9 +215,9 @@ pub(super) fn plain_result(tally: &Tally) -> String {
             tally.by_scummvm
         );
     }
-    if tally.not_checked == tally.games {
+    if tally.first_check() == tally.games {
         return format!(
-            "Not identified yet: {} waiting. Press Identify these games.",
+            "{} awaiting first check. Press Identify these games.",
             games(tally.games)
         );
     }
@@ -220,9 +230,11 @@ pub(super) fn plain_result(tally: &Tally) -> String {
     }
     for (n, words) in [
         (tally.choose, "need you to say which title is yours"),
-        (tally.not_checked, "not checked yet"),
-        (tally.no_catalogue, "waiting for a catalogue"),
-        (tally.not_listed, "in none of your catalogues"),
+        (tally.first_check(), "awaiting first check"),
+        (tally.check_again, "to be checked again"),
+        (tally.out_of_reach, "out of reach or on network storage"),
+        (tally.no_catalogue, "without a suitable catalogue"),
+        (tally.not_listed, "checked, no catalogue match"),
         (tally.not_confirmed, "checked but not confirmed"),
     ] {
         if n > 0 {
@@ -501,8 +513,15 @@ impl App {
                     (tally.identified, "content-verified", Chip::Good),
                     (tally.by_scummvm, "identified by ScummVM", Chip::Good),
                     (tally.choose, "need you", Chip::Attention),
-                    (tally.not_checked, "not checked", Chip::Neutral),
-                    (tally.not_listed, "in no catalogue", Chip::Neutral),
+                    (tally.first_check(), "awaiting first check", Chip::Neutral),
+                    (tally.check_again, "to be checked again", Chip::Neutral),
+                    (tally.out_of_reach, "out of reach", Chip::Neutral),
+                    (
+                        tally.no_catalogue,
+                        "without a suitable catalogue",
+                        Chip::Neutral,
+                    ),
+                    (tally.not_listed, "no catalogue match", Chip::Neutral),
                     (tally.not_confirmed, "not confirmed", Chip::Neutral),
                 ] {
                     if n > 0 {
@@ -523,8 +542,6 @@ impl App {
                     {
                         pressed = Some(Pressed::SetUpArcade(card.platform.clone()));
                     }
-                } else if card.tally.no_catalogue > 0 {
-                    page_kit::status_chip(ui, "Needs catalogue data", Chip::Neutral);
                 }
             });
             ui.add_space(6.0);
@@ -645,15 +662,13 @@ struct Advice {
 /// What else waits while a decision is asked for, as figures only: the button
 /// stays the decision's. Arcade sets are left out, as in [`advice`].
 fn also_waiting(cards: &[Card]) -> String {
-    let (mut first, mut again, mut no_list) = (0, 0, 0);
+    let (mut first, mut again, mut no_list, mut away) = (0, 0, 0, 0);
     for card in cards {
         if !card.platform.eq_ignore_ascii_case("Arcade") {
-            first += card
-                .tally
-                .not_checked
-                .saturating_sub(card.tally.check_again);
+            first += card.tally.first_check();
             again += card.tally.check_again;
             no_list += card.tally.no_catalogue;
+            away += card.tally.out_of_reach;
         }
     }
     let mut words = String::new();
@@ -678,7 +693,20 @@ fn also_waiting(cards: &[Card]) -> String {
             lists::games(no_list)
         ));
     }
+    words.push_str(&out_of_reach_words(away));
     words
+}
+
+/// Games no check can get to now. Empty when there are none.
+fn out_of_reach_words(games: usize) -> String {
+    if games == 0 {
+        return String::new();
+    }
+    format!(
+        " {} {} out of reach or on network storage, which I read only when you ask.",
+        lists::games(games),
+        if games == 1 { "is" } else { "are" },
+    )
 }
 
 /// One next step: what only the person can decide, then unchecked games.
@@ -733,15 +761,12 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
             );
         }
     };
-    let first_check = |card: &Card| {
-        card.tally
-            .not_checked
-            .saturating_sub(card.tally.check_again)
-    };
+    let first_check = |card: &Card| card.tally.first_check();
     let first: usize = cards.iter().map(first_check).sum();
     let again: usize = cards.iter().map(|card| card.tally.check_again).sum();
     let no_list: usize = cards.iter().map(|card| card.tally.no_catalogue).sum();
     let not_listed: usize = cards.iter().map(|card| card.tally.not_listed).sum();
+    let away: usize = cards.iter().map(|card| card.tally.out_of_reach).sum();
     let no_list_too = |words: &mut String| {
         if no_list > 0 {
             words.push_str(&format!(
@@ -768,6 +793,7 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
             ));
         }
         no_list_too(&mut words);
+        words.push_str(&out_of_reach_words(away));
         arcade_too(&mut words);
         return Some(Advice {
             words,
@@ -786,6 +812,7 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
             if again == 1 { "needs" } else { "need" },
         );
         no_list_too(&mut words);
+        words.push_str(&out_of_reach_words(away));
         arcade_too(&mut words);
         return Some(Advice {
             words,
@@ -803,6 +830,7 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
              their first check.",
             lists::games(no_list),
         );
+        words.push_str(&out_of_reach_words(away));
         arcade_too(&mut words);
         return Some(Advice {
             words,
@@ -810,11 +838,12 @@ fn advice(cards: &[Card], decisions: Option<(usize, usize, usize)>) -> Option<Ad
             opens: Some(Opens::Catalogues),
         });
     }
-    let mut words = if arcade_waits {
-        "Everything I check here is checked.".to_owned()
+    let mut words = if arcade_waits || away > 0 {
+        "Everything I can check here now is checked.".to_owned()
     } else {
         "Everything I can check is checked. Nothing needs you here.".to_owned()
     };
+    words.push_str(&out_of_reach_words(away));
     arcade_too(&mut words);
     if not_listed > 0 {
         words.push_str(&format!(

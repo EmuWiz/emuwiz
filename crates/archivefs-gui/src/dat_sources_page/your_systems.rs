@@ -6,6 +6,7 @@
 //! the catalogue state from the coverage the page already reads on a worker.
 use super::*;
 use crate::gui_v2::{Tally, UNKNOWN_PLATFORM};
+use crate::ui::layout::NestedScroll;
 use archivefs_core::dat::catalogue_recognition::same_platform;
 use archivefs_core::dat::catalogue_support::{CatalogueSupport, arcade_machine};
 use archivefs_core::dat::consulted_lists::{LeftOut, SystemLists};
@@ -38,10 +39,9 @@ fn state_words(state: CatalogueSupport) -> &'static str {
     }
 }
 
-/// What "Not checked" and "Other" are made of.
+/// What "Not confirmed" and "Other" are made of.
 fn detail(tally: &Tally) -> String {
     [
-        ("Checked before, to be checked again", tally.check_again),
         ("Of a kind none of its lists covers", tally.kind_not_listed),
         ("Identified by ScummVM itself", tally.by_scummvm),
         ("System not known yet", tally.no_system),
@@ -62,24 +62,53 @@ fn add(into: &mut Tally, more: &Tally) {
     into.not_listed += more.not_listed;
     into.not_checked += more.not_checked;
     into.check_again += more.check_again;
+    into.out_of_reach += more.out_of_reach;
     into.no_catalogue += more.no_catalogue;
     into.no_system += more.no_system;
     into.kind_not_listed += more.kind_not_listed;
 }
 
-/// The figures of a row, in the order of its headings. All but the first add
-/// up to the first.
-fn figures(tally: &Tally) -> [usize; 8] {
+/// The headings of the figures, in the words of Identify Games.
+const FIGURES: [&str; 10] = [
+    "Games",
+    "Verified",
+    "Need you",
+    "Awaiting first check",
+    "To be checked again",
+    "Out of reach",
+    "No suitable catalogue",
+    "No catalogue match",
+    "Not confirmed",
+    "Other",
+];
+
+/// The figures of a row, as [`FIGURES`] names them. All but the first add up
+/// to the first.
+fn figures(tally: &Tally) -> [usize; 10] {
     [
         tally.games,
         tally.identified,
         tally.choose,
-        tally.not_checked,
+        tally.first_check(),
+        tally.check_again,
+        tally.out_of_reach,
+        tally.no_catalogue,
         tally.not_listed,
         tally.not_confirmed,
-        tally.no_catalogue,
         tally.by_scummvm + tally.no_system,
     ]
+}
+
+/// The figures worth a column: games, verified, and what any system has.
+fn columns(rows: &[&SystemRow]) -> Vec<usize> {
+    let any = |column: usize| {
+        rows.iter()
+            .filter_map(|row| row.tally.as_ref())
+            .any(|tally| figures(tally)[column] > 0)
+    };
+    (0..FIGURES.len())
+        .filter(|column| *column < 2 || any(*column))
+        .collect()
 }
 
 /// The next step for files no installed list can name.
@@ -259,31 +288,22 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut 
         if shown.is_empty() {
             ui.weak("No system matches.");
         }
+        let columns = columns(&shown);
         egui::ScrollArea::both()
             .id_salt("your-systems")
-            .max_height(320.0)
-            // Low on the page no height is left over, and the rows would be
-            // cut off below the headings.
-            .min_scrolled_height(320.0)
+            // Its own height, not what the window has left: that changes while
+            // the page is scrolled, and everything below would jump.
+            .boxed(320.0)
             .show(ui, |ui| {
                 egui::Grid::new("your-systems-grid")
                     .striped(true)
-                    .num_columns(11)
+                    .num_columns(3 + columns.len())
                     .show(ui, |ui| {
-                        for heading in [
-                            "System",
-                            "Catalogue",
-                            "Lists used",
-                            "Games",
-                            "Verified",
-                            "Need you",
-                            "Not checked",
-                            "In no catalogue",
-                            "Not confirmed",
-                            "No catalogue yet",
-                            "Other",
-                        ] {
+                        for heading in ["System", "Catalogue", "Lists used"] {
                             ui.strong(heading);
+                        }
+                        for column in &columns {
+                            ui.strong(FIGURES[*column]);
                         }
                         ui.end_row();
                         for row in &shown {
@@ -315,15 +335,16 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut 
                             }
                             match row.tally {
                                 Some(tally) => {
-                                    for count in figures(&tally) {
-                                        let cell = ui.label(count.to_string());
+                                    let figures = figures(&tally);
+                                    for column in &columns {
+                                        let cell = ui.label(figures[*column].to_string());
                                         if !row.detail.is_empty() {
                                             cell.on_hover_text(&row.detail);
                                         }
                                     }
                                 }
                                 None => {
-                                    for _ in 0..8 {
+                                    for _ in &columns {
                                         ui.weak("…");
                                     }
                                 }
@@ -359,10 +380,7 @@ pub(super) fn show(ui: &mut egui::Ui, view: &DatSourcesPageView, ui_state: &mut 
 pub(super) fn show_lists(ui: &mut egui::Ui, system: &str, lists: &SystemLists) {
     egui::ScrollArea::vertical()
         .id_salt("your-systems-lists")
-        .max_height(260.0)
-        // Below the window's edge nothing is left over: without this the page
-        // gives the lists the height of one line.
-        .min_scrolled_height(260.0)
+        .boxed(260.0)
         .show(ui, |ui| {
             let names = |ui: &mut egui::Ui, heading: String, names: Vec<String>| {
                 egui::CollapsingHeader::new(heading)
@@ -438,7 +456,8 @@ mod tests {
             not_confirmed: 4,
             not_listed: 5,
             not_checked: 6,
-            check_again: 6,
+            check_again: 3,
+            out_of_reach: 2,
             no_catalogue: 7,
             no_system: 8,
             ..Default::default()
@@ -456,8 +475,12 @@ mod tests {
         );
         let nes = rows.iter().find(|r| r.name == "NES").unwrap();
         let [games, parts @ ..] = figures(&nes.tally.unwrap());
-        assert_eq!(parts, [1, 3, 6, 5, 4, 7, 10]);
+        assert_eq!(parts, [1, 3, 1, 3, 2, 7, 5, 4, 10]);
         assert_eq!(parts.iter().sum::<usize>(), games);
+        // Nothing stands in a column that is all zeros.
+        assert_eq!(columns(&[nes]).len(), FIGURES.len());
+        let psx = rows.iter().find(|r| r.name == "PlayStation").unwrap();
+        assert_eq!(columns(&[psx]), [0, 1]);
         assert!(rows.iter().any(|r| r.name == "System not known yet"));
         assert!(rows.iter().any(|r| r.name == "PlayStation"));
     }

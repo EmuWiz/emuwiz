@@ -1064,6 +1064,9 @@ fn end_words(rec: &archivefs_core::research_job::JobRecord) -> (&'static str, Ch
     match rec.end_state() {
         Some(Outcome::PausedForGame) => ("Paused while a game is being played", Chip::Neutral),
         Some(Outcome::BudgetUsed) => ("Budget used, nothing verified", Chip::Neutral),
+        Some(Outcome::NothingFound) if !rec.findings.is_empty() => {
+            ("Finished: nothing verified", Chip::Neutral)
+        }
         Some(Outcome::NothingFound) => ("Finished: nothing found", Chip::Neutral),
         Some(Outcome::Failed) => ("Did not finish: something went wrong", Chip::Attention),
         Some(Outcome::FoundVerified) => ("Found and verified", Chip::Good),
@@ -1081,6 +1084,7 @@ fn end_explanation(rec: &archivefs_core::research_job::JobRecord) -> Option<Stri
     Some(match end {
         Outcome::PausedForGame => "Research stepped aside so your game runs smoothly. It carries on by itself afterwards.".into(),
         Outcome::BudgetUsed => "It used all the time you allowed without proving anything. This is not a fault; you can try again with more time.".into(),
+        Outcome::NothingFound if !rec.findings.is_empty() => "It finished with the experimental findings below. None of them is verified.".into(),
         Outcome::NothingFound => "It looked everywhere it planned to and found nothing for this goal. This is not a fault.".into(),
         Outcome::Failed => {
             let kind = match rec.failure_kind.as_deref() {
@@ -1166,7 +1170,7 @@ impl App {
         kit::section_title(ui, "7 · Your investigations");
         wrapped(
             ui,
-            "Each investigation is kept for good. One that did not finish can be continued and keeps what it found; a finished one is shown, not repeated.",
+            "Each investigation is kept for good. One that did not finish can be continued and keeps what it found; one that has ended is repeated only when you ask.",
             kit::SMALL,
         );
         let scan = if self.rosetta.jobs_for == system {
@@ -1356,7 +1360,9 @@ impl App {
     /// "Earlier results": what the research tools already found for this system, read from their run folders.
     /// Findings are experimental until the person confirms them; the model's own words never change that.
     fn research_earlier_results(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        use archivefs_core::research_results::{ResultsScan, Trust};
+        use archivefs_core::research_results::{
+            ResultsScan, Trust, stopped_runs_text, with_results,
+        };
         let system = self.rosetta.research.system.clone();
         if (!self.rosetta.results_loaded || self.rosetta.results_for != system)
             && self.rosetta.busy == 0
@@ -1415,7 +1421,14 @@ impl App {
                     kit::BODY,
                 );
             }
-            Some(ResultsScan::Runs(runs)) => {
+            Some(ResultsScan::Runs(all)) => {
+                let (runs, stopped) = with_results(&all);
+                if stopped > 0 {
+                    wrapped(ui, stopped_runs_text(stopped), kit::SMALL);
+                }
+                if runs.is_empty() {
+                    wrapped(ui, "No run has left a result yet.", kit::BODY);
+                }
                 if runs.len() > SHOWN_RUNS {
                     wrapped(
                         ui,
@@ -1555,6 +1568,30 @@ mod bridge_text_tests {
         let q = objective_of(&form).unwrap().unwrap();
         assert_eq!(q.kind, "question");
         assert_eq!(q.text.as_deref(), Some("Is there a level select?"));
+    }
+
+    #[test]
+    fn what_to_look_for_a_finished_job_with_findings_never_says_nothing_found() {
+        let read = |findings: &str| {
+            serde_json::from_str::<archivefs_core::research_job::JobRecord>(&format!(
+                r#"{{"job_key":"k","state":"done","reason":"","findings":[{findings}]}}"#
+            ))
+            .unwrap()
+        };
+        let some = read(r#"{"id":"r1","title":"t","proof":"experimental"}"#);
+        assert_eq!(super::end_words(&some).0, "Finished: nothing verified");
+        assert!(
+            super::end_explanation(&some)
+                .unwrap()
+                .contains("experimental findings below")
+        );
+        let none = read("");
+        assert_eq!(super::end_words(&none).0, "Finished: nothing found");
+        assert!(
+            super::end_explanation(&none)
+                .unwrap()
+                .contains("found nothing")
+        );
     }
 
     #[test]
