@@ -4711,6 +4711,19 @@ impl DatSourcesPageState {
             || !self.marking_stale.is_empty()
     }
 
+    /// An import, its Undo or the saving of their results is under way.
+    fn lists_are_changing(&self) -> bool {
+        self.is_busy() || self.results_are_moving()
+    }
+
+    /// Results move until the sender answers.
+    #[cfg(test)]
+    fn results_move_for_test(&mut self) -> std::sync::mpsc::Sender<Result<(), String>> {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.marking_stale.push((Vec::new(), receiver));
+        sender
+    }
+
     pub(crate) fn is_busy(&self) -> bool {
         self.job.is_some()
             || self.native_verification_busy
@@ -7630,6 +7643,7 @@ impl DatSourcesPageState {
             Ok((config, revision)) => {
                 let (registry, problems) = DatSourceRegistry::from_config(&config);
                 self.saved = registry.clone();
+                self.update_all.coverage_outdated = true;
                 self.saved_revision = Some(revision);
                 self.draft = registry;
                 self.load_problems = problems;

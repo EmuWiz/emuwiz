@@ -44,6 +44,9 @@ pub(crate) struct CoverageRow {
     pub(crate) unmatched: BTreeMap<ListProvider, BTreeMap<SetLacks, usize>>,
 }
 
+/// A library that could not be read is read again after this.
+pub(super) const COVERAGE_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
+
 #[derive(Default)]
 pub(super) struct Coordinator {
     /// What the last one-step pack import did, in plain English.
@@ -85,6 +88,8 @@ pub(super) struct Coordinator {
     pub(super) coverage_outdated: bool,
     /// The last count could not read the library.
     pub(super) coverage_unreadable: bool,
+    /// When to read it again after that.
+    pub(super) coverage_retry: Option<std::time::Instant>,
     /// `None` inside: the library could not be read.
     pub(super) coverage_job: Option<Receiver<Option<Vec<CoverageRow>>>>,
     pub(super) job: Option<Receiver<RunResult>>,
@@ -404,6 +409,7 @@ impl DatSourcesPageState {
     pub(super) fn refresh_catalogue_coverage(&mut self) {
         self.update_all.coverage_loaded = true;
         self.update_all.coverage_outdated = false;
+        self.update_all.coverage_retry = None;
         self.update_all.coverage_job = None;
         let Some(path) = self.database_path.clone() else {
             return;
@@ -453,6 +459,9 @@ impl DatSourcesPageState {
         crate::gui_v2::free_later::hand_back_soon();
         // A library that could not be read leaves the previous rows.
         self.update_all.coverage_unreadable = rows.is_none();
+        self.update_all.coverage_retry = rows
+            .is_none()
+            .then(|| std::time::Instant::now() + COVERAGE_RETRY);
         if let Some(rows) = rows {
             self.update_all.coverage = rows;
         }
@@ -463,8 +472,14 @@ impl DatSourcesPageState {
             self.refresh_catalogue_coverage();
         }
         // After an import, its Undo or any other change of the list. One
-        // import saves several times: read once, when it is through.
-        if self.update_all.coverage_outdated && !self.coverage_loading() && !self.is_busy() {
+        // import saves several times: read once, when it is through. A library
+        // that was being saved to is read again by itself.
+        let again = self.update_all.coverage_retry;
+        let due = again.is_some_and(|at| std::time::Instant::now() >= at);
+        if (self.update_all.coverage_outdated || due)
+            && !self.coverage_loading()
+            && !self.lists_are_changing()
+        {
             self.refresh_catalogue_coverage();
         }
         self.poll_coverage();

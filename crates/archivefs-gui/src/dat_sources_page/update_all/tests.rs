@@ -414,6 +414,35 @@ fn a_changed_catalogue_list_has_the_systems_read_again() {
     assert!(!page.coverage_loading(), "read once");
 }
 
+/// "Your library could not be read just now" stood until the next start when
+/// the results of an import were being saved at that moment.
+#[test]
+fn a_library_that_was_busy_is_read_again_by_itself() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut page = page(temp.path());
+    page.database_path = Some(temp.path().join("missing.sqlite3"));
+    page.poll_update_all();
+    wait_for_coverage(&mut page);
+    page.poll_update_all();
+    assert!(!page.coverage_loading(), "not at once");
+    let now = std::time::Instant::now();
+    assert!(page.update_all.coverage_retry.is_some_and(|at| at > now));
+
+    page.update_all.coverage_retry = Some(now);
+    let moved = page.results_move_for_test();
+    page.poll_update_all();
+    assert!(!page.coverage_loading(), "results are still being saved");
+    moved.send(Ok(())).unwrap();
+    page.poll_marking_stale();
+    page.poll_update_all();
+    assert!(page.coverage_loading());
+
+    page.read_coverage_with(|| Some(Vec::new()));
+    wait_for_coverage(&mut page);
+    assert!(!page.update_all.coverage_unreadable);
+    assert!(page.update_all.coverage_retry.is_none());
+}
+
 /// Each import left hundreds of MB behind that the program no longer used.
 #[test]
 fn an_import_that_ends_asks_to_give_its_free_memory_back() {
