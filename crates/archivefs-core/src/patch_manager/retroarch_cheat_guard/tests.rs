@@ -251,6 +251,53 @@ fn only_a_cheat_file_tied_to_this_games_contents_and_left_unchanged_is_offered()
 }
 
 #[test]
+fn a_renamed_game_keeps_its_cheats_and_a_rename_undone_has_them_too() {
+    let bench = bench(None);
+    let (old, new) = (bench.root.join("Game.zip"), bench.root.join("New Name.zip"));
+    fs::write(&old, b"game one").unwrap();
+    let data = data(&bench);
+    bench.apply("first", &closed).unwrap();
+    assert!(matches!(
+        written_cht_for_game(&old, &data),
+        WrittenCht::Ours(_)
+    ));
+    let moved = bench.file.with_file_name("New Name.cht");
+
+    // What a rename does: the game and its cheat file, nothing else.
+    fs::rename(&old, &new).unwrap();
+    fs::rename(&bench.file, &moved).unwrap();
+    assert_eq!(
+        written_cht_for_game(&new, &data),
+        WrittenCht::Ours(moved.clone())
+    );
+    // Another game under that name is never given these cheats.
+    fs::write(&new, b"game two").unwrap();
+    assert_eq!(written_cht_for_game(&new, &data), WrittenCht::None);
+    fs::write(&new, b"game one").unwrap();
+
+    // A change made under the new name, recorded as every write is.
+    let changed = fs::read_to_string(&moved).unwrap() + "\n";
+    fs::write(&moved, changed).unwrap();
+    assert!(matches!(
+        written_cht_for_game(&new, &data),
+        WrittenCht::Ask(_)
+    ));
+    tie_to_current_contents(&new, &data).unwrap();
+    assert!(matches!(
+        written_cht_for_game(&new, &data),
+        WrittenCht::Ours(_)
+    ));
+
+    // Undo of the rename.
+    fs::rename(&new, &old).unwrap();
+    fs::rename(&moved, &bench.file).unwrap();
+    assert_eq!(
+        written_cht_for_game(&old, &data),
+        WrittenCht::Ours(bench.file.clone())
+    );
+}
+
+#[test]
 fn every_emuwiz_write_records_the_new_state_and_the_file_with_the_players_own_cheats_is_judged_as_left()
  {
     // The Cheats & Mods button writes through cht_add, not the shared engine:

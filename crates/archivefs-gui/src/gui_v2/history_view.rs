@@ -244,6 +244,9 @@ pub(super) struct HistoryEntry {
     /// RetroArch playlist changes made for this entry (read-only), from the
     /// record kept beside the journals. `Err` when that record is unreadable.
     pub playlists: Option<Result<PlaylistRecord, String>>,
+    /// What became of RetroArch's cheat files and play-time logs of these
+    /// games, in words (`None`: there were none).
+    pub by_name: Option<String>,
     /// For a RetroDECK export: its combined operation's phase, read from its
     /// own receipt (`None` when that receipt is missing or unreadable).
     pub retrodeck_phase: Option<archivefs_core::launch::es_de_publish::operation::Phase>,
@@ -1072,6 +1075,12 @@ impl HistoryEntry {
                     &transaction.transaction_id,
                 )
                 .transpose()
+            }),
+            by_name: journal_dir.and_then(|dir| {
+                archivefs_core::dat::rom_organisation::by_name_follow::account(
+                    dir,
+                    &[transaction.transaction_id.as_str()],
+                )
             }),
             retrodeck_phase: combined_phase,
         }
@@ -3341,6 +3350,9 @@ fn show_row(
                 );
             }
 
+            if let Some(line) = &entry.by_name {
+                ui.label(line);
+            }
             if let Some(record) = &entry.playlists {
                 ui.collapsing("Artwork, game lists, playlists and RomM", |ui| {
                     let lines = playlist_lines(record);

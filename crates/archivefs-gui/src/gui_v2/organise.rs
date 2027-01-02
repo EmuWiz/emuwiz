@@ -1688,12 +1688,17 @@ fn run_undo(
         let before = transaction.clone();
         let mut keep = false;
         use archivefs_core::dat::rename_apply::RollbackResult;
-        match archivefs_core::dat::rom_organisation::rollback_organisation_transaction(
+        let noted = follow::NotedBefore::note(journal, &transaction.transaction_id);
+        let undone = archivefs_core::dat::rom_organisation::rollback_organisation_transaction(
             &mut transaction,
             journal,
             &progress.cancel,
             &root,
-        ) {
+        );
+        if follow::undone_moves(&before, &transaction).is_empty() {
+            noted.nothing_moved();
+        }
+        match undone {
             Ok(outcome) => match outcome.rollback.result {
                 RollbackResult::FullyRolledBack => {
                     rolled_any = true;
