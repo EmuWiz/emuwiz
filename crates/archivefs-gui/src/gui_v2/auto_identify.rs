@@ -282,6 +282,9 @@ pub(super) struct State {
     /// the library again.
     lists_changed: u64,
     library_loaded: u64,
+    /// How often storage that was away answered again. Nothing is written
+    /// then, so the library files alone would say that nothing changed.
+    storage_returns: u64,
     /// Both when the running count began, and when the one that is shown did.
     /// `None` before the first count of this run.
     counting_lists: (u64, u64),
@@ -373,6 +376,7 @@ impl Default for State {
             lists_seen: None,
             lists_changed: 0,
             library_loaded: 0,
+            storage_returns: 0,
             counting_lists: (0, 0),
             lists_counted: None,
             #[cfg(test)]
@@ -550,16 +554,24 @@ impl State {
     }
 
     /// The state a pass found nothing to do in, now: the library files, the
-    /// catalogue lists seen and whether network storage is included.
+    /// catalogue lists seen, storage that came back and whether network
+    /// storage is included.
     fn idle_key_now(&self) -> Option<u64> {
         let library = (self.library_state)()?;
         Some(
             library
                 .rotate_left(17)
                 .wrapping_add(self.lists_changed.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                .wrapping_add(self.storage_returns.wrapping_mul(0xC2B2_AE3D_27D4_EB4F))
                 .wrapping_add(u64::from(self.include_remote))
                 .wrapping_add(u64::from(self.include_local_archives) << 1),
         )
+    }
+
+    /// Storage that was away answers again: once the library is read again its
+    /// games are counted anew and can be checked.
+    pub(super) fn storage_came_back(&mut self) {
+        self.storage_returns += 1;
     }
 
     /// The count shown no longer holds. The place that said so is logged, so

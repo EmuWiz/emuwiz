@@ -1356,6 +1356,8 @@ fn preview_by_rule_streaming_inner(
         Some(_) => None,
     };
     let mut slowest = SlowestGames::default();
+    super::game_rename::take_preview_times();
+    super::game_rename::take_compared();
     for (index, game) in games.iter().enumerate() {
         if let Some(ahead) = &read_ahead {
             ahead.reached(index);
@@ -1623,7 +1625,9 @@ fn preview_by_rule_streaming_inner(
         // Rows someone watches change are handed over as they are made.
         let waited = wanted.is_some() && given_at.elapsed() >= GIVE_EVERY;
         if rows.len() >= PREVIEW_CHUNK || waited {
+            let began = std::time::Instant::now();
             sink(std::mem::take(&mut rows));
+            slowest.handing_over += began.elapsed();
             given_at = std::time::Instant::now();
         }
     }
@@ -1717,6 +1721,8 @@ struct SlowestGames {
     )>,
     all: std::time::Duration,
     by_step: [std::time::Duration; 4],
+    /// What the page did with each batch before the next game was begun.
+    handing_over: std::time::Duration,
 }
 
 impl SlowestGames {
@@ -1760,6 +1766,20 @@ impl SlowestGames {
             self.by_step[Step::NameDecision as usize].as_secs_f32(),
             self.by_step[Step::EarlierCheckNote as usize].as_secs_f32(),
             self.by_step[Step::RenamePreview as usize].as_secs_f32(),
+        );
+        let [library, sidecars, saves, owners, plan, record] =
+            super::game_rename::take_preview_times();
+        log::info!(
+            "rename preview: of the last step: library {library:.1} s, files naming it \
+             {sidecars:.1} s, saves {saves:.1} s, owners of the saves {owners:.1} s, file and \
+             new place {plan:.1} s, record {record:.1} s (games that are refused stop earlier)"
+        );
+        let (pairs, bytes) = super::game_rename::take_compared();
+        log::info!(
+            "rename preview: {pairs} pairs of files read to compare them, {} MB; rows handed to \
+             the page in {:.1} s",
+            bytes / 1_000_000,
+            self.handing_over.as_secs_f32()
         );
         for (total, index, path, step, took) in &self.games {
             log::info!(

@@ -389,10 +389,20 @@ fn same_size_over_limit(first: &Path, second: &Path) -> bool {
 /// How much is read of one file before the other, when two are compared.
 const PIECE: usize = 4 * 1024 * 1024;
 
-#[cfg(test)]
 thread_local! {
     /// How many pairs of files this thread read to compare them.
     pub(super) static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// And how many bytes of them, both files together.
+    static COMPARED_BYTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// What [`same_bytes_elsewhere`] read on this thread since the last call:
+/// pairs of files and bytes. Resets both.
+pub(crate) fn take_compared() -> (usize, u64) {
+    (
+        COMPARED.with(|pairs| pairs.replace(0)),
+        COMPARED_BYTES.with(|bytes| bytes.replace(0)),
+    )
 }
 
 /// True only when both are plain files, are not the same file, and hold the
@@ -415,7 +425,6 @@ pub(crate) fn same_bytes_elsewhere(first: &Path, second: &Path) -> bool {
     let (Ok(mut x), Ok(mut y)) = (std::fs::File::open(first), std::fs::File::open(second)) else {
         return false;
     };
-    #[cfg(test)]
     COMPARED.with(|compared| compared.set(compared.get() + 1));
     // Large pieces: two files of one spinning disk are read in turn, and every
     // change from one to the other moves its head.
@@ -427,6 +436,7 @@ pub(crate) fn same_bytes_elsewhere(first: &Path, second: &Path) -> bool {
         if n == 0 {
             return y.read(&mut right).is_ok_and(|m| m == 0);
         }
+        COMPARED_BYTES.with(|bytes| bytes.set(bytes.get() + 2 * n as u64));
         if y.read_exact(&mut right[..n]).is_err() || left[..n] != right[..n] {
             return false;
         }

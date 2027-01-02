@@ -5306,6 +5306,7 @@ impl eframe::App for App {
         ) {
             self.quiet_reload = true;
             self.new_arrivals.folders_changed();
+            self.auto_identify.storage_came_back();
             reasons.push("storage came back");
         }
         if self.poll_new_arrivals(ui.ctx(), reviewing) {

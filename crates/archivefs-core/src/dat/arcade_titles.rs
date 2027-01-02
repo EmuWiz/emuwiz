@@ -157,12 +157,17 @@ pub fn name_rows<'a>(
     catalogues: Option<&ReauditCatalogues>,
     configured: &HashMap<String, ConfiguredCatalogue>,
 ) {
+    // Asked once per system: what the lists in use are is worked out from all
+    // of them, far too much to do again for every game.
+    let mut titles: HashMap<&str, Arc<ArcadeTitles>> = HashMap::new();
     for row in rows.iter_mut().filter(|row| is_arcade_row(row)) {
-        platform_of(&row.source)
-            .zip(catalogues)
-            .map(|(platform, lists)| titles_for(platform, lists, configured))
-            .unwrap_or_default()
-            .name_row(row);
+        match platform_of(&row.source).zip(catalogues) {
+            Some((platform, lists)) => titles
+                .entry(platform)
+                .or_insert_with(|| titles_for(platform, lists, configured))
+                .name_row(row),
+            None => ArcadeTitles::default().name_row(row),
+        }
     }
 }
 

@@ -1828,13 +1828,29 @@ fn a_reload_that_finds_what_the_last_count_read_does_not_count_again() {
         assert!(!state.counts_stale, "reload {step} found the same files");
         assert_eq!(state.library_loaded, loaded, "reload {step}");
     }
+    // Storage that was away answers again. Nothing was written, but its games
+    // were counted as out of reach: they are counted anew.
+    state.storage_came_back();
+    let t = t0 + FIRST_DELAY * 150;
+    state.tick(t, loading);
+    state.tick(t, ready());
+    assert!(state.counts_stale);
+    assert_eq!(state.library_loaded, loaded + 1);
+    state.start_counts(|_| Ok(CollectionCounts::default()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.counts_receiver.is_some() {
+        assert!(Instant::now() < deadline, "the count never ended");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll_counts();
+    }
+    assert!(!state.counts_stale, "counted once for it");
     // Something wrote to the library: now it is counted again.
     COUNTED_FILES.store(6, Ordering::SeqCst);
     let t = t0 + FIRST_DELAY * 200;
     state.tick(t, loading);
     state.tick(t, ready());
     assert!(state.counts_stale);
-    assert_eq!(state.library_loaded, loaded + 1);
+    assert_eq!(state.library_loaded, loaded + 2);
 }
 
 /// Pages that follow the count (Rename Games' unnamed rows) are told once per

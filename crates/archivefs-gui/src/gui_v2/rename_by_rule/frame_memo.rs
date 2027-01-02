@@ -27,6 +27,10 @@ pub(super) const COUNTS_CURRENT: &str = "These numbers are up to date.";
 pub(super) const COUNTS_SO_FAR: &str =
     "These numbers cover only the games listed so far. They grow until the preview is finished.";
 
+/// Games are shown as out of reach from a count that is being renewed.
+pub(super) const REACH_BEHIND: &str = "Your games are being counted again. Until that is done, some \
+     under \u{201c}Storage cannot be reached\u{201d} may already be back.";
+
 /// Lists shorter than this are answered fresh every frame.
 pub(super) const LONG_LIST: usize = 5_000;
 /// How long an answer is kept when nothing in [`Key`] changed: a backstop for
@@ -222,6 +226,9 @@ impl RuleState {
     pub(super) fn counts_line(&self) -> Option<&'static str> {
         if self.progress().is_some() {
             return Some(COUNTS_SO_FAR);
+        }
+        if self.counting_again && !self.out_of_reach.is_empty() {
+            return Some(REACH_BEHIND);
         }
         (self.rows.len() >= LONG_LIST).then(|| {
             if self.behind_said.get() {
