@@ -4479,6 +4479,10 @@ pub struct ScanControl<'a> {
     /// The broken links met in each source scanned completely, for
     /// [`repair::link_check`] once the scan is saved.
     pub(crate) broken_links: Vec<(PathBuf, Vec<scan_links::LinkDiagnostic>)>,
+    /// Games, folders or archives to read again although nothing about them
+    /// changed (see [`read_again_controlled`]). Everything else is scanned as
+    /// always.
+    pub(crate) read_again: Vec<PathBuf>,
 }
 
 /// Where a stopped scan can carry on from.
@@ -4527,6 +4531,7 @@ impl<'a> ScanControl<'a> {
             progress,
             stopped_at: None,
             broken_links: Vec::new(),
+            read_again: Vec::new(),
         }
     }
 
@@ -4557,6 +4562,63 @@ pub fn scan_all_enabled_sources_controlled(
         None,
         control,
     )
+}
+
+/// Reads `paths` again (single games, folders, or whole game folders), even
+/// where nothing about them changed since the last scan: for a game that is
+/// listed wrongly. Only the enabled game folders that hold them are scanned,
+/// and in those everything else is looked at as in any scan. No checksum is
+/// made for it, no game file is written, and what cannot be read keeps its
+/// entry. A path outside every enabled game folder is refused.
+pub fn read_again_controlled(
+    paths: &[PathBuf],
+    control: &mut ScanControl<'_>,
+) -> Result<ScanPersistSummary> {
+    read_again_at_controlled(
+        &default_config_path()?,
+        &default_database_path()?,
+        paths,
+        control,
+    )
+}
+
+pub fn read_again_at_controlled(
+    config_path: &Path,
+    database_path: &Path,
+    paths: &[PathBuf],
+    control: &mut ScanControl<'_>,
+) -> Result<ScanPersistSummary> {
+    let enabled: Vec<PathBuf> = load_source_folder_configs_from(config_path)?
+        .into_iter()
+        .filter(|source| source.enabled)
+        .map(|source| source.path)
+        .collect();
+    let mut holding = Vec::new();
+    for path in paths {
+        let source = enabled
+            .iter()
+            .filter(|source| path.starts_with(source))
+            .max_by_key(|source| source.components().count())
+            .ok_or_else(|| {
+                ArchiveFsError::Config(format!(
+                    "{} is not in a game folder that is switched on",
+                    path.display()
+                ))
+            })?;
+        if !holding.contains(source) {
+            holding.push(source.clone());
+        }
+    }
+    control.read_again = paths.to_vec();
+    let summary = scan_all_enabled_sources_at_controlled(
+        config_path,
+        database_path,
+        "read-again",
+        Some(&holding),
+        control,
+    );
+    control.read_again.clear();
+    summary
 }
 
 /// Carries on a scan that stopped at `from`: scans only the sources it had
@@ -7205,6 +7267,8 @@ pub struct ArchiveScanner<'a> {
     /// Nested mounts that are not walked at all (see
     /// [`ArchiveScanner::with_unchanged_areas`]).
     unchanged_areas: Vec<PathBuf>,
+    /// Archives in other nested mounts that are not entered (see the same).
+    unchanged_parts: HashSet<PathBuf>,
     /// The disc sheets and ISOs already in the library, and whether each is
     /// present (see
     /// [`ArchiveScanner::with_listed_discs`]).
@@ -7652,6 +7716,7 @@ impl<'a> ArchiveScanner<'a> {
             config,
             trusted_nested_areas: Vec::new(),
             unchanged_areas: Vec::new(),
+            unchanged_parts: HashSet::new(),
             listed_discs: HashMap::new(),
             links: std::sync::Mutex::new(scan_links::LinkResolver::live(None)),
             follow_folder_links: scan_links::ScanLinkSettings::load().follow_folder_links,
@@ -7706,9 +7771,15 @@ impl<'a> ArchiveScanner<'a> {
     }
 
     /// Nested mounts that show exactly what they showed at the last complete
-    /// look, by the archives behind them: met, reported, and not entered.
-    pub(crate) fn with_unchanged_areas(mut self, areas: Vec<PathBuf>) -> Self {
+    /// look, by the archives behind them: met, reported, and not entered; and
+    /// single archives (`parts`) like that in the other mounts.
+    pub(crate) fn with_unchanged_areas(
+        mut self,
+        areas: Vec<PathBuf>,
+        parts: HashSet<PathBuf>,
+    ) -> Self {
         self.unchanged_areas = areas;
+        self.unchanged_parts = parts;
         self
     }
 
@@ -8187,6 +8258,10 @@ impl<'a> ArchiveScanner<'a> {
                 // Inside a followed folder link, the real entry is read and
                 // the game is listed under the link.
                 let real_path = entry.path();
+                // Kept as it is: neither looked at nor asked for.
+                if area.is_some() && self.unchanged_parts.contains(&real_path) {
+                    continue;
+                }
                 let path = walk
                     .as_ref()
                     .map_or_else(|| real_path.clone(), |walk| walk.alias(&real_path));

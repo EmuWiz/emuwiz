@@ -120,6 +120,7 @@ mod checks_follow_drive;
 #[cfg(test)]
 #[path = "database/checks_follow_drive_tests.rs"]
 mod checks_follow_drive_tests;
+mod mount_looks;
 mod nested_scan;
 pub use arrivals::{Arrived, list_arrivals_at, list_arrivals_at_start};
 pub use installed_games::{
@@ -9475,6 +9476,7 @@ impl Database {
         scan_run_id: i64,
         folder: &RegisteredSourceFolder,
         archives: &[Archive],
+        kept_rows: &[i64],
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<Option<ScanRunCounts>> {
         let source_folder_id = folder.id;
@@ -9581,10 +9583,14 @@ impl Database {
         // walk. Preserve the existing missing-file semantics, including the
         // missing observation, while leaving the common zero-missing path
         // entirely write-free.
+        seen_ids.extend_from_slice(kept_rows);
+        let kept_rows: HashSet<i64> = kept_rows.iter().copied().collect();
         let missing = catalogue
             .iter()
-            .filter(|(path, (_, _, _, already_missing))| {
-                !seen_paths.contains((*path).as_slice()) && !*already_missing
+            .filter(|(path, (id, _, _, already_missing))| {
+                !seen_paths.contains((*path).as_slice())
+                    && !*already_missing
+                    && !kept_rows.contains(id)
             })
             .count();
         if missing > 0 {
@@ -12694,27 +12700,27 @@ impl Database {
         Ok(())
     }
 
-    /// The details of everything beneath `area`, a mount this scan does not
-    /// walk, taken over from the latest scan that has them.
-    fn keep_discovery_details_beneath(&mut self, scan_run_id: i64, area: &Path) -> Result<usize> {
-        let mut beneath = area.as_os_str().as_bytes().to_vec();
-        beneath.push(b'/');
-        self.connection
-            .execute(
+    /// Takes over single saved details into this scan: of what it did not look
+    /// at because nothing there changed.
+    fn keep_discovery_details(&mut self, scan_run_id: i64, ids: &[i64]) -> Result<()> {
+        let mut keep = self
+            .connection
+            .prepare(
                 "INSERT INTO discovery_details \
                  (scan_run_id, path, container, content, platform_hint, validation_state, \
                   skip_reason, skip_reason_detail, explanation, identity_display_name, \
                   identity_platform) \
                  SELECT ?1, path, container, content, platform_hint, validation_state, \
                   skip_reason, skip_reason_detail, explanation, identity_display_name, \
-                  identity_platform FROM discovery_details \
-                 WHERE substr(path, 1, length(?2)) = ?2 AND scan_run_id = \
-                  (SELECT max(scan_run_id) FROM discovery_details \
-                   WHERE substr(path, 1, length(?2)) = ?2 AND scan_run_id <> ?1) \
-                 ORDER BY id",
-                params![scan_run_id, beneath],
+                  identity_platform FROM discovery_details WHERE id = ?2",
             )
-            .map_err(|error| db_error("failed to keep discovery details", error))
+            .map_err(|error| db_error("failed to prepare kept discovery details", error))?;
+        for id in ids {
+            crate::exit_hold::progress();
+            keep.execute(params![scan_run_id, id])
+                .map_err(|error| db_error("failed to keep discovery details", error))?;
+        }
+        Ok(())
     }
 
     /// Reuse the most recent completed detail projection when semantic
@@ -13072,6 +13078,11 @@ fn scan_and_persist_folders_transaction(
     let mut stopped = false;
     // Which archives are behind each mount, and whether it answers.
     let archive_mounts = crate::dat::archive_mounts::ArchiveMounts::for_scan();
+    let looks_store = mount_looks::store_path(database.path());
+    let mut mount_looks = mount_looks::load(&looks_store);
+    let read_again = control.read_again.clone();
+    let asked_again =
+        |path: &Path| -> bool { read_again.iter().any(|asked| path.starts_with(asked)) };
     for (index, folder) in folders.iter().enumerate() {
         if control.stopped() {
             // Between sources only: what is finished is kept.
@@ -13153,7 +13164,7 @@ fn scan_and_persist_folders_transaction(
         let db_read_started = std::time::Instant::now();
         let fingerprints = database.load_scan_fingerprints(folder.id)?;
         let db_read_ms = db_read_started.elapsed().as_millis();
-        let fingerprint_refs: Vec<_> = fingerprints
+        let mut fingerprint_refs: Vec<_> = fingerprints
             .into_iter()
             .map(|fingerprint| (folder.id, fingerprint))
             .collect();
@@ -13209,7 +13220,8 @@ fn scan_and_persist_folders_transaction(
             .map(|alias| (alias.normalized_alias, alias.platform))
             .collect();
         let how = format!(
-            "{own_names:?}|{SCANNER_VERSION}|{ARCHIVE_PARSER_VERSION}|{SCAN_CACHE_VERSION}|{}|{:?}|{:?}|{links_followed}|{arcade_specialist}|{source_exclusions:?}",
+            "{}|{own_names:?}|{SCANNER_VERSION}|{ARCHIVE_PARSER_VERSION}|{SCAN_CACHE_VERSION}|{}|{:?}|{:?}|{links_followed}|{arcade_specialist}|{source_exclusions:?}",
+            mount_looks::LISTING_RULES,
             crate::ingestion::INGESTION_PARSER_VERSION,
             folder.assigned_platform,
             folder.role,
@@ -13223,15 +13235,33 @@ fn scan_and_persist_folders_transaction(
                 &root,
                 &nested_scan::Now {
                     mounts: &archive_mounts,
+                    looks: &mount_looks,
                     how: &how,
+                    read_again: &read_again,
+                    scan_run_id,
                 },
             )?,
             None => Vec::new(),
         };
+        // What is saved about a file does not count where its archive changed or
+        // a person asked to have it read again. The row itself stays known.
+        for (_, fingerprint) in &mut fingerprint_refs {
+            let path = folder.path.join(&fingerprint.relative_path);
+            if asked_again(&path) || nested_scan::is_fresh(&area_plans, &path) {
+                fingerprint.cache_version = 0;
+            }
+        }
+        let not_walked: HashSet<PathBuf> = nested_scan::unchanged_paths(&area_plans)
+            .into_iter()
+            .chain(nested_scan::unchanged_parts(&area_plans))
+            .collect();
         let discovery_started = std::time::Instant::now();
         let discovery = match ArchiveScanner::new(&folder_config)
             .with_trusted_nested_areas(nested_scan::trusted_paths(&area_plans))
-            .with_unchanged_areas(nested_scan::unchanged_paths(&area_plans))
+            .with_unchanged_areas(
+                nested_scan::unchanged_paths(&area_plans),
+                nested_scan::unchanged_parts(&area_plans),
+            )
             .with_listed_discs(database.listed_disc_paths(folder)?)
             .with_stop(control.cancel)
             .scan_archives_watched(
@@ -13297,6 +13327,7 @@ fn scan_and_persist_folders_transaction(
                 &root,
                 &area_plans,
                 &discovery.nested_areas,
+                &discovery.archives,
             )?;
         } else {
             for area in &discovery.nested_areas {
@@ -13428,22 +13459,9 @@ fn scan_and_persist_folders_transaction(
         // the ingestion integration) alongside the archive scanner above,
         // never in place of it - see `ScanPersistSummary::ingestion_stats`.
         let mut ingestion_evidence = Vec::new();
-        let not_walked: Vec<PathBuf> = settled_areas
-            .unchanged
-            .iter()
-            .map(|(area, _)| area.clone())
-            .collect();
-        // What the collection view counts in each mount, for the scans that
-        // need not walk it again.
-        let mut area_views: Vec<(PathBuf, crate::ingestion::AreaView)> = Vec::new();
-        if arcade_specialist {
-            area_views.extend(
-                settled_areas
-                    .outcomes
-                    .iter()
-                    .map(|outcome| (outcome.path.clone(), Default::default())),
-            );
-        }
+        // Which scan has the details that are valid now: `None` when this one
+        // could not take its view of the folder.
+        let mut details_run = arcade_specialist.then_some(Some(scan_run_id));
         let ingestion_started = std::time::Instant::now();
         if !arcade_specialist
             && !paused_here
@@ -13475,41 +13493,29 @@ fn scan_and_persist_folders_transaction(
             ingestion_evidence = report.archive_evidence.clone();
             ingestion_stats.merge(&report.stats);
             ingestion_skip_reasons.merge(&report.skip_reasons);
-            area_views.extend(settled_areas.outcomes.iter().map(|outcome| {
-                (
-                    outcome.path.clone(),
-                    crate::ingestion::AreaView::of(&report.items, &outcome.path),
-                )
-            }));
             let mut detail_fingerprint = report.detail_fingerprint.clone();
-            for (area, looked) in &settled_areas.unchanged {
-                ingestion_stats.merge(&looked.view.stats);
-                ingestion_skip_reasons.merge(&looked.view.skip_reasons);
-                for (platform, games) in &looked.view.platforms {
+            for kept in &settled_areas.kept {
+                ingestion_stats.merge(&kept.view.stats);
+                ingestion_skip_reasons.merge(&kept.view.skip_reasons);
+                for (platform, games) in &kept.view.platforms {
                     *ingestion_platform_counts
                         .entry(platform.clone())
                         .or_insert(0) += games;
                 }
-                detail_fingerprint += &format!("|{}={}", area.display(), looked.sign);
+                detail_fingerprint += &kept.sign;
             }
             let detail_write_started = std::time::Instant::now();
             let details_reused =
                 database.reuse_discovery_details(scan_run_id, folder.id, &detail_fingerprint)?;
+            details_run = Some((!details_reused).then_some(scan_run_id));
             if !details_reused {
                 database.set_discovery_details_fingerprint(
                     scan_run_id,
                     folder.id,
                     &detail_fingerprint,
                 )?;
-                for (area, looked) in &settled_areas.unchanged {
-                    let kept = database.keep_discovery_details_beneath(scan_run_id, area)?;
-                    if kept != looked.view.items {
-                        log::warn!(
-                            "{}: {kept} of {} saved scan details were kept",
-                            area.display(),
-                            looked.view.items
-                        );
-                    }
+                for kept in &settled_areas.kept {
+                    database.keep_discovery_details(scan_run_id, &kept.details)?;
                 }
             }
             for item in &report.items {
@@ -13610,6 +13616,11 @@ fn scan_and_persist_folders_transaction(
             scummvm_report.detector_available = true;
             let cache_path = scummvm_discovery_cache_path(database.path());
             let mut cache = load_scummvm_discovery_cache(&cache_path);
+            cache.retain(|searched, _| {
+                let searched = Path::new(searched);
+                !asked_again(searched)
+                    && !read_again.iter().any(|asked| asked.starts_with(searched))
+            });
             let catalogued_games = catalogued_scummvm_game_folders(database, &folder.path);
             // A pack that is not connected (its mount is gone) leaves its
             // games unavailable: never called missing, never searched for.
@@ -14098,7 +14109,13 @@ fn scan_and_persist_folders_transaction(
         let persisted = match identities_recorded {
             Err(error) => Err(error),
             Ok(()) if fully_reused => database
-                .reconcile_fully_reused_source(scan_run_id, folder, &archives, control.cancel)?
+                .reconcile_fully_reused_source(
+                    scan_run_id,
+                    folder,
+                    &archives,
+                    &settled_areas.kept_rows,
+                    control.cancel,
+                )?
                 .map(Ok)
                 .unwrap_or_else(|| {
                     persist_one_folder(
@@ -14131,33 +14148,40 @@ fn scan_and_persist_folders_transaction(
                 ),
             ),
         };
-        // Once the games are saved: what each wholly walked mount looked like,
-        // so that the next scan leaves it alone while nothing changed.
+        // Once the games are saved: what each mount looks like now, so that the
+        // next scan enters only what changes from here on. Kept once the folder
+        // is committed.
+        let mut looks_now = mount_looks::Looks::new();
+        let kept_games: i64 = settled_areas.kept.iter().map(|kept| kept.games).sum();
         let persisted = persisted.and_then(|mut result| {
-            for (_, looked) in &settled_areas.unchanged {
-                result.archives_seen += looked.games as i64;
-                result.archives_unchanged += looked.games as i64;
-            }
-            if discovery_complete
+            result.archives_seen += kept_games;
+            result.archives_unchanged += kept_games;
+            if let Some(details_run) = details_run
                 && !paused_here
                 && let Some(root) = crate::catalogue_health::BoundRoot::open(&folder.path)
             {
-                nested_scan::record_full_looks(
+                let unsettled: Vec<PathBuf> = folder_changed
+                    .iter()
+                    .cloned()
+                    .chain(
+                        archives
+                            .iter()
+                            .filter(|archive| !archive.identity.inspection_problems.is_empty())
+                            .map(|archive| archive.path.clone()),
+                    )
+                    .collect();
+                looks_now = nested_scan::looks_after(
                     database,
                     folder.id,
                     &root,
                     (&area_plans, &settled_areas),
-                    &how,
-                    &|area| {
-                        folder_changed
-                            .iter()
-                            .any(|path: &PathBuf| path.starts_with(area))
-                            || archives.iter().any(|archive| {
-                                archive.path.starts_with(area)
-                                    && !archive.identity.inspection_problems.is_empty()
-                            })
+                    &nested_scan::Saved {
+                        how: &how,
+                        found: &archives,
+                        unsettled: &unsettled,
+                        details_run,
+                        scan_run_id,
                     },
-                    &area_views,
                 )?;
             }
             Ok(result)
@@ -14215,14 +14239,7 @@ fn scan_and_persist_folders_transaction(
                         folder.id,
                         SourceScanStatus::Success,
                         None,
-                        Some(
-                            archives.len().saturating_sub(set_aside) as i64
-                                + settled_areas
-                                    .unchanged
-                                    .iter()
-                                    .map(|(_, looked)| looked.games as i64)
-                                    .sum::<i64>(),
-                        ),
+                        Some(archives.len().saturating_sub(set_aside) as i64 + kept_games),
                     )?;
                 } else {
                     let message = folder_errors
@@ -14239,6 +14256,10 @@ fn scan_and_persist_folders_transaction(
                     )?;
                 }
                 database.commit_folder_refresh()?;
+                if !looks_now.is_empty() {
+                    mount_looks.append(&mut looks_now);
+                    mount_looks::save(&looks_store, &mount_looks);
+                }
                 database.remember_linked_storage(
                     &folder.path,
                     archives.iter().map(|archive| archive.path.as_path()),
@@ -14742,6 +14763,7 @@ fn persist_one_folder(
     // list: nothing is marked missing from this partial view.
     let complete = complete && changed_during_scan.is_empty();
     if complete {
+        seen_archive_ids.extend_from_slice(&areas.kept_rows);
         counts.archives_missing = database.mark_unseen_archives_missing(
             scan_run_id,
             folder.id,

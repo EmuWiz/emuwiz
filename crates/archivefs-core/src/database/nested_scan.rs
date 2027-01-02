@@ -11,18 +11,19 @@
 //! - A new, changed or unidentifiable mount is still read: its games are
 //!   indexed (fresh inspection, no cached observations), its new identity is
 //!   recorded, and nothing beneath it is reconciled as missing this run.
-//! - A trusted mount is not walked again while the archive files behind it,
-//!   the mount instance, the scanner, this source's settings and the library's
-//!   rows in it are all as at its last complete look. Its rows stay as they
-//!   are. Where any of that cannot be told, it is walked.
+//! - An archive behind a trusted mount is not entered again while it, the
+//!   scanner, this source's settings and the library's rows from it are all as
+//!   at the last complete look (see [`mount_looks`]). Its rows stay as they
+//!   are. Where any of that cannot be told, it is entered. Rows from an archive
+//!   that changed or is gone are reconciled from the next scan.
 //! - A mount that is gone, unsupported, incomplete, or replaced while the
 //!   scan runs is excluded: its rows are left exactly as they were.
 use super::*;
 use crate::catalogue_health::{
-    BoundRoot, FullLook, LiveArea, NestedBoundaryRecord, StableAreaIdentity, open_area,
-    stable_identity,
+    BoundRoot, LiveArea, NestedBoundaryRecord, StableAreaIdentity, open_area, stable_identity,
 };
 use crate::dat::archive_mounts::{ArchiveMounts, Behind};
+use mount_looks::{Detail, Look, Looks, Plan, Row};
 use serde::Serialize;
 
 /// What one scan established about one nested mount.
@@ -89,67 +90,37 @@ pub(super) struct AreaPlan {
     trust: Trust,
     /// What is behind the mount, as it was before this scan.
     behind: Option<Behind>,
-    /// Trusted, and everything the last complete look rested on is as it was:
-    /// not walked again.
-    unchanged: bool,
+    /// What need not be looked at again; `None` when nothing is known yet.
+    look: Option<Plan>,
+    /// The library's rows in it, and the saved scan details, before this scan.
+    rows: Vec<Row>,
+    details: Vec<Detail>,
 }
 
 /// What the plan compares a mount with.
 pub(super) struct Now<'a> {
     pub(super) mounts: &'a ArchiveMounts,
-    /// See [`FullLook::how`].
+    pub(super) looks: &'a Looks,
+    /// See [`Look::how`].
     pub(super) how: &'a str,
+    /// What a person asked to have read again, unchanged or not.
+    pub(super) read_again: &'a [PathBuf],
+    pub(super) scan_run_id: i64,
 }
 
-/// The present library rows beneath `area` that a walk of it accounts for
-/// (ScummVM's own are settled apart): how many, and what they say.
-fn rows_beneath(
-    database: &Database,
-    source: i64,
-    root: &BoundRoot,
-    area: &Path,
-) -> Result<(u64, String)> {
-    use sha2::{Digest, Sha256};
-    let relative = area
-        .strip_prefix(root.root_path())
-        .map_err(|_| ArchiveFsError::Database("nested mount outside its source".into()))?;
-    let mut beneath = relative.as_os_str().as_bytes().to_vec();
-    beneath.push(b'/');
-    let mut stmt = database
-        .connection
-        .prepare(
-            "SELECT a.relative_path, a.size_bytes, a.modified_time_unix_seconds, p.platform \
-             FROM archives a LEFT JOIN platform_assignments p \
-             ON p.archive_id = a.id AND p.is_current = 1 \
-             WHERE a.source_folder_id = ?1 AND a.last_verified_missing_at IS NULL \
-             AND a.archive_kind <> 'scummvm_directory' \
-             AND substr(a.relative_path, 1, length(?2)) = ?2 ORDER BY a.relative_path",
-        )
-        .map_err(|e| db_error("prepare games inside a mount", e))?;
-    let mut rows = stmt
-        .query(params![source, beneath])
-        .map_err(|e| db_error("read games inside a mount", e))?;
-    let (mut games, mut hasher) = (0, Sha256::new());
-    while let Some(row) = rows
-        .next()
-        .map_err(|e| db_error("read games inside a mount", e))?
-    {
-        let read = || -> rusqlite::Result<(Vec<u8>, Option<i64>, Option<i64>, Option<String>)> {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        };
-        let (path, size, modified, platform) =
-            read().map_err(|e| db_error("decode games inside a mount", e))?;
-        games += 1;
-        hasher.update((path.len() as u64).to_le_bytes());
-        hasher.update(&path);
-        hasher.update(format!("{size:?}|{modified:?}|{platform:?}\n"));
-    }
-    let rows = hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
-    Ok((games, rows))
+/// What of a mount this scan did not enter.
+pub(super) struct Kept {
+    pub(super) games: i64,
+    pub(super) view: crate::ingestion::AreaView,
+    /// Ids of the saved scan details that stay true.
+    pub(super) details: Vec<i64>,
+    /// Names what was kept, for the fingerprint of the scan's details.
+    pub(super) sign: String,
+}
+
+fn inside<'a>(root: &BoundRoot, area: &'a Path) -> Result<&'a Path> {
+    area.strip_prefix(root.root_path())
+        .map_err(|_| ArchiveFsError::Database("nested mount outside its source".into()))
 }
 
 /// Everything persistence and reconciliation need from this module.
@@ -163,8 +134,9 @@ pub(super) struct SettledAreas {
     /// Pinned roots every saved game beneath an area must be resolved from.
     pub(super) owners: Vec<AreaOwner>,
     records: Vec<(PathBuf, NestedBoundaryRecord)>,
-    /// The mounts not walked because nothing behind them changed.
-    pub(super) unchanged: Vec<(PathBuf, FullLook)>,
+    pub(super) kept: Vec<Kept>,
+    /// Rows this scan did not look for, or may not call missing yet.
+    pub(super) kept_rows: Vec<i64>,
 }
 
 impl SettledAreas {
@@ -246,35 +218,35 @@ pub(super) fn plan_areas(
     for (path, json) in remembered(database, source, root)? {
         let record = json.as_deref().and_then(NestedBoundaryRecord::decode);
         let behind = now.mounts.behind(&path);
-        // Everything the last complete look rested on is as it was. A restart
-        // alone is settled below by listing the mount once.
-        let as_looked = match (&behind, record.as_ref().and_then(|r| r.looked.as_ref())) {
-            (Some(behind), Some(looked)) if behind.sign == looked.sign && looked.how == now.how => {
-                let (games, rows) = rows_beneath(database, source, root, &path)?;
-                games == looked.games && rows == looked.rows
-            }
-            _ => false,
-        };
-        let same_instance = as_looked
-            && record
+        let live = open_area(root, &path);
+        let (mut look, mut rows, mut details) = (None, Vec::new(), Vec::new());
+        if let (Some(behind), Some(before), Ok(_), true) = (
+            &behind,
+            path.to_str().and_then(|key| now.looks.get(key)),
+            &live,
+            record
                 .as_ref()
-                .and_then(|record| record.looked.as_ref())
-                .zip(behind.as_ref())
-                .is_some_and(|(looked, behind)| looked.instance == behind.instance);
+                .is_some_and(|record| record.stable.is_some()),
+        ) {
+            rows = mount_looks::rows(database, source, inside(root, &path)?)?;
+            details = mount_looks::details(database, &path, None, now.scan_run_id)?;
+            let library = mount_looks::tally(&rows, &details, &behind.parts);
+            look = Plan::new(before, behind, now.how, &library, &|key| {
+                let part = path.join(key);
+                now.read_again
+                    .iter()
+                    .any(|asked| part.starts_with(asked) || asked.starts_with(&part))
+            });
+        }
         let trust = match record.as_ref().and_then(|record| record.stable.as_ref()) {
             None => Trust::Untrusted("no identity recorded yet"),
-            Some(expected) => match open_area(root, &path) {
+            Some(expected) => match live {
                 Err(reason) => Trust::Untrusted(reason),
-                Ok(live)
-                    if same_instance
-                        && record.as_ref().and_then(|record| record.mount_id)
-                            == Some(live.mount_id) =>
-                {
-                    Trust::Trusted {
-                        identity: expected.clone(),
-                        mount_id: live.mount_id,
-                    }
-                }
+                // Settled archive by archive: nothing in it is listed for it.
+                Ok(live) if look.is_some() => Trust::Trusted {
+                    identity: expected.clone(),
+                    mount_id: live.mount_id,
+                },
                 Ok(live) => match stable_identity(root, &live) {
                     Ok(identity) if &identity == expected => Trust::Trusted {
                         identity,
@@ -286,22 +258,100 @@ pub(super) fn plan_areas(
             },
         };
         plans.push(AreaPlan {
-            unchanged: as_looked && matches!(trust, Trust::Trusted { .. }),
             path,
             record,
             trust,
             behind,
+            look,
+            rows,
+            details,
         });
+    }
+    // A mount met for the first time: what is behind it is noted before it is
+    // read, so that the next scan can already tell.
+    for path in now.mounts.points_beneath(root.root_path()) {
+        if !plans.iter().any(|plan| plan.path == path) {
+            plans.push(AreaPlan {
+                path: path.to_path_buf(),
+                record: None,
+                trust: Trust::Untrusted("no identity recorded yet"),
+                behind: now.mounts.behind(path),
+                look: None,
+                rows: Vec::new(),
+                details: Vec::new(),
+            });
+        }
     }
     Ok(plans)
 }
 
+impl AreaPlan {
+    /// The plan and what it speaks of, when the mount's archives are known.
+    fn known(&self) -> Option<(&Plan, &Behind)> {
+        self.look.as_ref().zip(self.behind.as_ref())
+    }
+
+    fn kept(&self) -> Option<Kept> {
+        let (plan, behind) = self.known()?;
+        if !plan.all_kept && plan.kept.is_empty() {
+            return None;
+        }
+        let details = || {
+            self.details
+                .iter()
+                .filter(|detail| plan.is_kept(&detail.at, &behind.parts))
+        };
+        Some(Kept {
+            games: self
+                .rows
+                .iter()
+                .filter(|row| !row.scummvm && plan.is_kept(&row.at, &behind.parts))
+                .count() as i64,
+            view: mount_looks::view(details()),
+            details: details().map(|detail| detail.id).collect(),
+            sign: if plan.all_kept {
+                format!("|{}={}", self.path.display(), behind.sign)
+            } else {
+                plan.kept
+                    .iter()
+                    .map(|key| {
+                        let sign = &behind.parts[key].sign;
+                        format!("|{}/{key}={sign}", self.path.display())
+                    })
+                    .collect()
+            },
+        })
+    }
+}
+
+/// The mounts that are not entered at all.
 pub(super) fn unchanged_paths(plans: &[AreaPlan]) -> Vec<PathBuf> {
     plans
         .iter()
-        .filter(|plan| plan.unchanged)
+        .filter(|plan| plan.look.as_ref().is_some_and(|look| look.all_kept))
         .map(|plan| plan.path.clone())
         .collect()
+}
+
+/// The archives that are not entered in the mounts that are.
+pub(super) fn unchanged_parts(plans: &[AreaPlan]) -> HashSet<PathBuf> {
+    plans
+        .iter()
+        .filter_map(|plan| Some((plan, plan.look.as_ref()?)))
+        .filter(|(_, look)| !look.all_kept)
+        .flat_map(|(plan, look)| look.kept.iter().map(|key| plan.path.join(key)))
+        .collect()
+}
+
+/// Whether nothing saved about the file at `path` counts any more: its archive
+/// changed.
+pub(super) fn is_fresh(plans: &[AreaPlan], path: &Path) -> bool {
+    plans.iter().any(|plan| {
+        path.strip_prefix(&plan.path).is_ok_and(|at| {
+            plan.known()
+                .is_some_and(|(look, behind)| look.is_fresh(at, &behind.parts))
+        })
+    })
 }
 
 pub(super) fn trusted_paths(plans: &[AreaPlan]) -> Vec<PathBuf> {
@@ -320,6 +370,7 @@ pub(super) fn settle_areas(
     root: &BoundRoot,
     plans: &[AreaPlan],
     discovered: &[crate::DiscoveredNestedArea],
+    found: &[Archive],
 ) -> Result<SettledAreas> {
     let mut settled = SettledAreas::default();
     let mut outcome_of = vec![None::<NestedMountState>; discovered.len()];
@@ -389,30 +440,54 @@ pub(super) fn settle_areas(
         if !state.indexed() {
             settled.dropped.push(area.path.clone());
         }
-        let kept = plan
-            .filter(|_| area.unchanged && state.reconciled())
-            .and_then(|plan| plan.record.as_ref()?.looked.clone());
-        // Not walked is not missing: its games stay as they are.
+        // Not entered is not missing: its games stay as they are.
         if !state.reconciled() || area.unchanged {
             settled.excluded.push(area.path.clone());
         }
+        let kept = plan.filter(|_| state.indexed()).and_then(AreaPlan::kept);
+        if let Some(plan) = plan
+            && let Some((look, behind)) = plan.known()
+            && state.reconciled()
+        {
+            let found: HashSet<&Path> = found
+                .iter()
+                .filter_map(|archive| archive.path.strip_prefix(&plan.path).ok())
+                .collect();
+            settled.kept_rows.extend(
+                plan.rows
+                    .iter()
+                    .filter(|row| {
+                        !found.contains(row.at.as_path())
+                            && look.keeps_unfound(&row.at, &behind.parts)
+                    })
+                    .map(|row| row.id),
+            );
+        }
+        let games = kept.as_ref().map_or(0, |kept| kept.games);
         settled.outcomes.push(NestedMountOutcome {
             source: root.root_path().to_path_buf(),
             path: area.path.clone(),
             state,
-            archives: match &kept {
-                Some(looked) => looked.games as usize,
-                None if state.indexed() => area.archives,
-                None => 0,
+            archives: if state.indexed() {
+                area.archives + games as usize
+            } else {
+                0
             },
             detail: detail.or_else(|| {
-                kept.as_ref()
-                    .map(|_| "nothing in its archives changed; not read again".into())
+                let (look, behind) = plan?.known()?;
+                kept.as_ref()?;
+                Some(if area.unchanged {
+                    "nothing in its archives changed; not read again".into()
+                } else {
+                    format!(
+                        "{} of its {} archives were looked at; the others did not change",
+                        behind.parts.len() - look.kept.len(),
+                        behind.parts.len()
+                    )
+                })
             }),
         });
-        settled
-            .unchanged
-            .extend(kept.map(|looked| (area.path.clone(), looked)));
+        settled.kept.extend(kept);
     }
     // Remembered mounts this walk never met (unmounted, so the walk saw an
     // ordinary folder or nothing there) and quarantined records.
@@ -478,15 +553,6 @@ fn live_outcome(
                 binding: live.binding().clone(),
                 stable: Some(identity.clone()),
                 mount_id: Some(live.mount_id),
-                looked: record
-                    .as_ref()
-                    .and_then(|record| record.looked.clone())
-                    .zip(plan.and_then(|plan| plan.behind.as_ref()))
-                    .filter(|_| area.unchanged)
-                    .map(|(looked, behind)| FullLook {
-                        instance: behind.instance.clone(),
-                        ..looked
-                    }),
             },
         ));
         return (
@@ -514,7 +580,6 @@ fn live_outcome(
                     binding: live.binding().clone(),
                     stable: Some(identity),
                     mount_id: Some(live.mount_id),
-                    looked: None,
                 },
             ));
             if had_identity {
@@ -588,52 +653,79 @@ fn save_record(
     Ok(())
 }
 
-/// After the games are saved: what each mount that was wholly walked and
-/// reconciled looked like, so that the next scan need not walk it again.
-/// `unsettled` are games the next scan must look at again in any case;
-/// `views` what the collection view counted in each mount, where it was made.
-pub(super) fn record_full_looks(
+/// What a scan saved, for [`looks_after`].
+pub(super) struct Saved<'a> {
+    pub(super) how: &'a str,
+    /// Every game this scan found.
+    pub(super) found: &'a [Archive],
+    /// Games the next scan must look at again in any case.
+    pub(super) unsettled: &'a [PathBuf],
+    /// The scan whose details are valid now.
+    pub(super) details_run: Option<i64>,
+    pub(super) scan_run_id: i64,
+}
+
+/// After the games are saved: what each mount that was looked at without a
+/// fault is now, so that the next scan enters only what changed since.
+pub(super) fn looks_after(
     database: &Database,
     source: i64,
     root: &BoundRoot,
     (plans, settled): (&[AreaPlan], &SettledAreas),
-    how: &str,
-    unsettled: &dyn Fn(&Path) -> bool,
-    views: &[(PathBuf, crate::ingestion::AreaView)],
-) -> Result<()> {
-    for (path, record) in &settled.records {
-        let reconciled = settled
-            .outcomes
+    saved: &Saved<'_>,
+) -> Result<Looks> {
+    let mut looks = Looks::new();
+    for (path, _) in &settled.records {
+        let Some((plan, behind, key)) = plans
             .iter()
-            .any(|outcome| outcome.path == *path && outcome.state.reconciled());
-        let Some(behind) = plans
-            .iter()
-            .find(|plan| plan.path == *path && !plan.unchanged)
-            .and_then(|plan| plan.behind.as_ref())
+            .find(|plan| plan.path == *path)
+            .and_then(|plan| Some((plan, plan.behind.as_ref()?, path.to_str()?)))
         else {
             continue;
         };
-        let Some((_, view)) = views.iter().find(|(area, _)| area == path) else {
-            continue;
+        let rows = mount_looks::rows(database, source, inside(root, path)?)?;
+        let details = mount_looks::details(database, path, saved.details_run, saved.scan_run_id)?;
+        let mut now = mount_looks::tally(&rows, &details, &behind.parts);
+        let beneath = |path: &'_ Path| -> Option<PathBuf> {
+            path.strip_prefix(&plan.path).ok().map(Path::to_path_buf)
         };
-        if !reconciled || unsettled(path) {
-            continue;
+        let found: HashSet<PathBuf> = saved
+            .found
+            .iter()
+            .filter_map(|archive| beneath(&archive.path))
+            .collect();
+        // A row that was not found is settled by the next scan, and so is a
+        // game that changed or could not be wholly read.
+        let open: HashSet<&str> = rows
+            .iter()
+            .map(|row| row.at.clone())
+            .filter(|at| !found.contains(at))
+            .chain(saved.unsettled.iter().filter_map(|path| beneath(path)))
+            .map(|at| mount_looks::part_of(&at, &behind.parts))
+            .collect();
+        for (key, seen) in &mut now {
+            let part = behind.parts.get(key).unwrap_or(&behind.rest);
+            seen.sign.clone_from(&part.sign);
+            seen.settled = !open.contains(key.as_str())
+                || plan
+                    .look
+                    .as_ref()
+                    .is_some_and(|look| look.all_kept || look.kept.contains(key));
         }
-        let (games, rows) = rows_beneath(database, source, root, path)?;
-        let record = NestedBoundaryRecord {
-            looked: Some(FullLook {
+        looks.insert(
+            key.to_string(),
+            Look {
                 sign: behind.sign.clone(),
+                options: behind.options.clone(),
                 instance: behind.instance.clone(),
-                how: how.to_string(),
-                games,
-                rows,
-                view: view.clone(),
-            }),
-            ..record.clone()
-        };
-        save_record(database, source, root, path, &record)?;
+                started: behind.started,
+                how: saved.how.to_string(),
+                rest: now.remove("").unwrap_or_default(),
+                parts: now,
+            },
+        );
     }
-    Ok(())
+    Ok(looks)
 }
 
 /// Lets a test act on the filesystem between discovery and settlement, the

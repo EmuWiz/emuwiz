@@ -1421,11 +1421,35 @@ pub struct DiscoveryCacheEntry {
     /// the detector confirmed is ever stored; absent in older sidecars.
     #[serde(default)]
     pub confirmed: Vec<(PathBuf, ScummVmDetectedGame)>,
-    /// For a folder inside an archive mount: the archives behind it, the mount
-    /// instance and this ScummVM. While that is the same, `key` holds and the
-    /// mounted folder is not listed for it. Absent in older sidecars.
+    /// For a folder inside an archive mount, or with archive mounts in it: the
+    /// archives behind it and this ScummVM. While that is the same, `key`
+    /// holds and the mounted folder is not listed for it. Absent in older
+    /// sidecars.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub behind: Option<String>,
+    pub behind: Option<BehindKey>,
+}
+
+/// See [`DiscoveryCacheEntry::behind`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BehindKey {
+    key: String,
+    instance: String,
+    started: Option<i64>,
+    changed: i64,
+}
+
+impl BehindKey {
+    /// Whether the folder shows now what it showed at `before`: the same
+    /// archives, and after a restart none that was replaced while the earlier
+    /// mount ran.
+    fn shows_what_it_did(&self, before: &Self) -> bool {
+        self.key == before.key
+            && (self.instance == before.instance
+                || !crate::dat::archive_mounts::may_show_more_after_restart(
+                    before.changed,
+                    before.started,
+                ))
+    }
 }
 
 impl DiscoveryCacheEntry {
@@ -1580,13 +1604,14 @@ fn behind_key(
     root: &Path,
     executable: &Path,
     mounts: &crate::dat::archive_mounts::ArchiveMounts,
-) -> Option<String> {
+) -> Option<BehindKey> {
     let behind = mounts.behind_folder(root)?;
-    cache_key(
-        root,
-        executable,
-        &format!("behind {} {}", behind.sign, behind.instance),
-    )
+    Some(BehindKey {
+        key: cache_key(root, executable, &format!("behind {}", behind.sign))?,
+        instance: behind.instance,
+        started: behind.started,
+        changed: behind.changed,
+    })
 }
 
 fn cache_key(root: &Path, executable: &Path, signature: &str) -> Option<String> {
@@ -1908,7 +1933,14 @@ pub(crate) fn discover_scummvm_game_directories_kept(
         .map_err(|error| ScummVmDetectionError::InvalidRoot(error.to_string()))?;
     let behind = behind_key(&root, executable, mounts);
     let key = match cached {
-        Some(entry) if behind.is_some() && entry.behind == behind => Some(entry.key.clone()),
+        Some(entry)
+            if behind
+                .as_ref()
+                .zip(entry.behind.as_ref())
+                .is_some_and(|(now, before)| now.shows_what_it_did(before)) =>
+        {
+            Some(entry.key.clone())
+        }
         _ => discovery_cache_key(&root, executable),
     };
     // A cached run is reused only while all of this holds: the key (tree
@@ -2657,7 +2689,7 @@ queen:queen                    Flight of the Amazon Queen (CD/DOS/English)      
     #[cfg(unix)]
     #[test]
     fn a_mounted_game_is_looked_at_again_only_when_its_archive_or_mount_changed() {
-        use crate::catalogue_health::test_mounts::simulate_archive;
+        use crate::catalogue_health::test_mounts::{simulate_archive, simulate_archive_since};
         use crate::dat::archive_mounts::ArchiveMounts;
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
@@ -2716,15 +2748,20 @@ queen:queen                    Flight of the Amazon Queen (CD/DOS/English)      
         fs::write(archives.join("Other.zip"), b"another archive").unwrap();
         assert_eq!(look(Some(&first)), first);
         assert_eq!(count(), 1, "not searched again");
-        // A restart: the folder is listed, and here it has changed.
-        simulate_archive(&view, &archives, 2);
-        let restarted = look(Some(&first));
+        // A restart alone changes nothing: not listed either.
+        simulate_archive_since(&view, &archives, 2, 1);
+        let again = look(Some(&first));
+        assert_eq!(count(), 1);
+        assert_ne!(again.behind, first.behind);
+        // That mount was older than its archive: one replaced under it shows
+        // its new contents after the next restart. Listed, and it has changed.
+        simulate_archive_since(&view, &archives, 3, 1);
+        let again = look(Some(&again));
         assert_eq!(count(), 2);
-        // Restarted with the same contents: listed, not searched.
-        simulate_archive(&view, &archives, 3);
-        let again = look(Some(&restarted));
+        // The same again with the same contents: listed, not searched.
+        simulate_archive(&view, &archives, 4);
+        look(Some(&again));
         assert_eq!(count(), 2);
-        assert_ne!(again.behind, restarted.behind);
         // Its own archive changed, and so did what it shows.
         fs::write(archives.join("Queen.zip"), b"a newer archive").unwrap();
         fs::write(game.join("newer file"), b"x").unwrap();

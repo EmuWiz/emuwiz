@@ -110,7 +110,7 @@ pub(crate) fn discover(
     root: &Path,
     fingerprints: &[(i64, crate::ScanFingerprint)],
     catalogues: &mut ScanCatalogues,
-    not_walked: &[std::path::PathBuf],
+    not_walked: &std::collections::HashSet<std::path::PathBuf>,
 ) -> Result<super::SourceDiscoveryReport, super::DiscoveryError> {
     super::discovery::discover_with_annotations(
         root,

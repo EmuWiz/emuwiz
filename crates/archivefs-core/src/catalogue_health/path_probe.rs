@@ -304,12 +304,17 @@ pub(crate) mod test_mounts {
         point: PathBuf,
         source: PathBuf,
         instance: u64,
+        started: i64,
     }
     thread_local!(static ARCHIVES: RefCell<Vec<Archive>> = const { RefCell::new(Vec::new()) });
 
     /// From here on `point` is an archive mount of `source` on this thread;
     /// again with another `instance` is a restart of it.
+    /// It started long after every file here was made.
     pub(crate) fn simulate_archive(point: &Path, source: &Path, instance: u64) {
+        simulate_archive_since(point, source, instance, i64::MAX / 2);
+    }
+    pub(crate) fn simulate_archive_since(point: &Path, source: &Path, instance: u64, started: i64) {
         ARCHIVES.with(|all| {
             let mut all = all.borrow_mut();
             all.retain(|one| one.point != point);
@@ -317,8 +322,20 @@ pub(crate) mod test_mounts {
                 point: point.to_path_buf(),
                 source: source.to_path_buf(),
                 instance,
+                started,
             });
         });
+    }
+    /// No archive mount is running any more.
+    pub(crate) fn forget_archives() {
+        ARCHIVES.with(|all| all.borrow_mut().clear());
+    }
+    pub(crate) fn started(point: &Path) -> Option<i64> {
+        ARCHIVES.with(|all| {
+            let all = all.borrow();
+            let one = all.iter().find(|one| one.point == point)?;
+            Some(one.started)
+        })
     }
     pub(super) fn archive_instance(path: &Path) -> Option<u64> {
         ARCHIVES.with(|all| {
