@@ -767,7 +767,7 @@ impl MediaIndex {
             // file name is never looked up in the thumbnail folders.
             let thumbnails_found = match game.verified_content.as_deref() {
                 Some(content) if game.dat_exact.is_some() && !content.names.is_empty() => {
-                    local_thumbnails.find(&game.platform, &content.names)
+                    local_thumbnails.find(game.made_for.unwrap_or(&game.platform), &content.names)
                 }
                 _ => Vec::new(),
             };

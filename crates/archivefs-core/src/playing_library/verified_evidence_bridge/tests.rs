@@ -116,6 +116,7 @@ impl Fixture {
             disc_member_hashes: Vec::new(),
             audit_file: None,
             raw_disks_as_dim: false,
+            saved_without_read_at: None,
             also_listed_as: Vec::new(),
             person_choice: None,
         };
@@ -359,6 +360,7 @@ fn ambiguous_persisted_evidence_is_never_silently_resolved() {
         disc_member_hashes: Vec::new(),
         audit_file: None,
         raw_disks_as_dim: false,
+        saved_without_read_at: None,
         also_listed_as: Vec::new(),
         person_choice: None,
     };
@@ -430,6 +432,7 @@ fn a_probable_only_verdict_is_not_strong_enough_to_bridge() {
         disc_member_hashes: Vec::new(),
         audit_file: None,
         raw_disks_as_dim: false,
+        saved_without_read_at: None,
         also_listed_as: Vec::new(),
         person_choice: None,
     };

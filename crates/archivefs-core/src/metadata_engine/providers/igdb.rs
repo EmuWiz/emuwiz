@@ -498,7 +498,7 @@ impl<'a> Igdb<'a> {
         ProviderCandidate {
             provider_game_id: Some(game.id.to_string()),
             title: game.name,
-            platform: canonical_platform(&game.platforms, query.evidence.platform.as_deref())
+            platform: canonical_platform(&game.platforms, query.evidence.lookup_platform())
                 .map(str::to_string),
             basis: Some(basis),
             fields,
@@ -545,7 +545,7 @@ impl ScrapeProvider for Igdb<'_> {
                 MatchBasis::ProviderIdFromHash,
             )
         } else {
-            let Some(platforms) = query.evidence.platform.as_deref().and_then(platform_ids) else {
+            let Some(platforms) = query.evidence.lookup_platform().and_then(platform_ids) else {
                 return ScrapeOutcome::NotApplicable {
                     detail: "IGDB has no platform EmuWiz can match this one to".to_string(),
                 };

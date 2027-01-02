@@ -28,6 +28,7 @@ fn report(verified: usize, saved: usize, left: usize) -> AutoPassReport {
         plan_kept: false,
         catalogues_changed: false,
         end_line: String::new(),
+        measured: None,
     }
 }
 

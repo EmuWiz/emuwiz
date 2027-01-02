@@ -1266,7 +1266,7 @@ fn selected_game_strip(ui: &mut egui::Ui, game: Option<&crate::gui_v2::library::
             ui.vertical(|ui| match game {
                 Some(game) => {
                     ui.label(
-                        egui::RichText::new(&game.title)
+                        egui::RichText::new(game.title_to_read())
                             .size(theme::SECTION_TITLE_SIZE)
                             .strong(),
                     );

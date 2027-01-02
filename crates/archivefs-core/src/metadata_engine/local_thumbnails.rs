@@ -102,7 +102,7 @@ impl LocalThumbnails {
     /// already on this computer. Only a verified catalogue name counts.
     pub fn known_for(&self, evidence: &GameEvidence) -> KnownFacts {
         let (Some(platform), Some(verified)) =
-            (evidence.platform.as_deref(), evidence.verified.as_ref())
+            (evidence.lookup_platform(), evidence.verified.as_ref())
         else {
             return KnownFacts::default();
         };

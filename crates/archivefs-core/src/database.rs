@@ -10682,6 +10682,12 @@ impl Database {
                 _ => continue,
             };
             if let Some((_, current, source)) = &before {
+                if crate::dat::identity::names_package_of_another_playstation(
+                    &item.identity,
+                    Some(current),
+                ) {
+                    continue;
+                }
                 let current_id = crate::canonical_platform_for_alias(current);
                 if current_id.is_some_and(|current| {
                     current == platform
@@ -10863,7 +10869,7 @@ impl Database {
                 .map_err(ArchiveFsError::Database)?;
         }
         let now = now_utc_string();
-        let projection =
+        let mut projection =
             match crate::dat::library_identity_projection::project_dat_audit_for_library_identity(
                 outcome, &now,
             ) {
@@ -10875,6 +10881,15 @@ impl Database {
                     });
                 }
             };
+        // A game whose saved checksum stood in for the read keeps the date
+        // of that read, and says it was saved without one
+        // ([`crate::dat::saved_checksum`]).
+        for item in &mut projection.items {
+            if let Some(read_at) = outcome.cache.reused_reads.get(&item.local_path) {
+                item.identity.audited_at = read_at.clone();
+                item.identity.saved_without_read_at = Some(now.clone());
+            }
+        }
 
         // Resolve archive ids against the transaction's library snapshot.
         let mut resolved = Vec::with_capacity(projection.items.len());
@@ -27607,6 +27622,7 @@ echo "$out"
                 disc_member_hashes: Vec::new(),
                 audit_file: None,
                 raw_disks_as_dim: false,
+                saved_without_read_at: None,
                 also_listed_as: Vec::new(),
                 person_choice: None,
             }
@@ -27636,6 +27652,7 @@ echo "$out"
                 disc_member_hashes: Vec::new(),
                 audit_file: None,
                 raw_disks_as_dim: false,
+                saved_without_read_at: None,
                 also_listed_as: Vec::new(),
                 person_choice: None,
             }

@@ -458,6 +458,38 @@ pub(crate) fn is_extras_list(parsed: &ParsedDat, assigned: Option<&str>) -> bool
     matches!(recognition, CatalogueRecognition::Extras { .. })
 }
 
+/// Whether the catalogue counts for `platform` only as a list of PlayStation
+/// packages: it is no list of that system, but a package kept there may be in
+/// it. Its match names the package; the system stays the one it is kept under.
+pub(crate) fn is_for_packages_only(
+    parsed: &ParsedDat,
+    assigned: Option<&str>,
+    chosen: Option<&str>,
+    platform: &str,
+) -> bool {
+    use super::catalogue_recognition::{is_playstation, playstation_package_list};
+    is_playstation(platform)
+        && parsed
+            .source
+            .name
+            .as_deref()
+            .is_some_and(|name| playstation_package_list(name).is_some())
+        && (!catalogue_is_for(parsed, platform, chosen) || assigned_elsewhere(assigned, platform))
+}
+
+/// Whether the catalogue is set to another system than `platform`.
+fn assigned_elsewhere(assigned: Option<&str>, platform: &str) -> bool {
+    assigned
+        .and_then(crate::canonical_platform_for_alias)
+        // The same rule as recognition: equivalent ids (PC Engine and
+        // TurboGrafx-16) name one system.
+        .is_some_and(|p| !super::catalogue_recognition::same_platform(p, platform))
+}
+
+/// Why a file that is no package is not compared with a list that counts for
+/// its system only as a list of packages.
+pub(crate) const ONLY_FOR_PACKAGES: &str = "This list holds PlayStation packages of another system";
+
 /// Whether a verification of `platform` against this catalogue would be
 /// refused before any game is looked at, by the rules the preview applies
 /// to the frozen bytes (`parsed`). Reads nothing.
@@ -469,7 +501,13 @@ fn catalogue_fits(
     if resolved.kind != DatSourceKind::File {
         return Err("Choose one installed DAT file, not an aggregate folder.".into());
     }
-    if !catalogue_is_for(parsed, platform, resolved.chosen_platform()) {
+    let packages_only = is_for_packages_only(
+        parsed,
+        resolved.assigned_platform.as_deref(),
+        resolved.chosen_platform(),
+        platform,
+    );
+    if !packages_only && !catalogue_is_for(parsed, platform, resolved.chosen_platform()) {
         // Says where it is fixed too: the preview has no control for it
         // (#753 acceptance, Amiberry B1).
         return Err(
@@ -477,13 +515,8 @@ fn catalogue_fits(
                 .into(),
         );
     }
-    if resolved
-        .assigned_platform
-        .as_deref()
-        .and_then(crate::canonical_platform_for_alias)
-        // The same rule as recognition: equivalent ids (PC Engine and
-        // TurboGrafx-16) name one system.
-        .is_some_and(|p| !super::catalogue_recognition::same_platform(p, platform))
+    if !packages_only
+        && assigned_elsewhere(resolved.assigned_platform.as_deref(), platform)
         // A MAME arcade list assigned to one arcade-machine system serves
         // every arcade-machine system.
         && !(parsed.source.ecosystem == DatEcosystem::MAMEArcade
@@ -695,6 +728,10 @@ pub struct FrozenCatalogue {
 }
 
 impl FrozenCatalogue {
+    pub(crate) fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
     /// Reads `resolved`'s file once, refusing one that changed meanwhile.
     pub fn freeze(resolved: &ResolvedCatalogue) -> Result<Self, String> {
         let limits = DatLimits::default();
@@ -809,6 +846,12 @@ fn preview_verification(
     let frozen = cat.frozen.clone();
     let snapshot = cat.snapshot.clone();
     catalogue_fits(resolved, parsed, &platform)?;
+    let packages_only = is_for_packages_only(
+        parsed,
+        resolved.assigned_platform.as_deref(),
+        resolved.chosen_platform(),
+        &platform,
+    );
     let formats: BTreeSet<_> = parsed
         .games
         .iter()
@@ -999,6 +1042,13 @@ fn preview_verification(
         }
         preview.selected_games += 1;
         let path = row.absolute_path.clone();
+        if packages_only && !super::catalogue_recognition::is_package(&path) {
+            preview.exclusions.push(VerificationExclusion {
+                path,
+                reason: ONLY_FOR_PACKAGES.into(),
+            });
+            continue;
+        }
         let mut metadata = std::fs::symlink_metadata(&path);
         // A link to a game file on this computer is read through it; the
         // library row (the link) stays what results are saved under.
@@ -1480,6 +1530,54 @@ impl VerificationPreview {
             &super::library_identity_summary::PersistedLibraryDatIdentity,
         ) -> bool,
     ) -> Result<VerificationTotals, String> {
+        self.execute_expecting_with(
+            trusted,
+            cancel,
+            progress,
+            expected,
+            AuditCacheConfig::Disabled,
+        )
+    }
+
+    /// [`Self::execute_expecting`] that does not read a game whose saved
+    /// checksum stands in for the read ([`super::saved_checksum`]): loose
+    /// files from `hash_cache`, files inside archives from what is kept
+    /// beside it. Such a result keeps the date of the read and is marked as
+    /// saved without one. Every other game is read as before.
+    pub fn execute_expecting_reusing(
+        self,
+        trusted: &TrustedRoots,
+        cancel: &AtomicBool,
+        progress: &dyn Fn(DatAuditProgress),
+        expected: &dyn Fn(
+            &Path,
+            &super::library_identity_summary::PersistedLibraryDatIdentity,
+        ) -> bool,
+        hash_cache: &Path,
+    ) -> Result<VerificationTotals, String> {
+        let _kept = hash_cache
+            .parent()
+            .map(super::sources::archive_reads::Screening::begin_keeping);
+        self.execute_expecting_with(
+            trusted,
+            cancel,
+            progress,
+            expected,
+            AuditCacheConfig::ForSaving(hash_cache.to_path_buf()),
+        )
+    }
+
+    fn execute_expecting_with(
+        self,
+        trusted: &TrustedRoots,
+        cancel: &AtomicBool,
+        progress: &dyn Fn(DatAuditProgress),
+        expected: &dyn Fn(
+            &Path,
+            &super::library_identity_summary::PersistedLibraryDatIdentity,
+        ) -> bool,
+        cache: AuditCacheConfig,
+    ) -> Result<VerificationTotals, String> {
         if self.reads_nothing() {
             return self.nothing_to_read(cancel);
         }
@@ -1488,8 +1586,7 @@ impl VerificationPreview {
         // transaction ([`VerificationScope::validate`]), which is the check
         // that counts. Reading the whole library again first only failed
         // earlier, and cost a read of it for every catalogue saved.
-        let evaluated =
-            self.evaluate(trusted, cancel, progress, AuditCacheConfig::Disabled, false)?;
+        let evaluated = self.evaluate(trusted, cancel, progress, cache, false)?;
         for path in self.scope.eligible.keys() {
             let read = evaluated
                 .projection
@@ -1693,6 +1790,11 @@ impl VerificationPreview {
                 .map_err(|e| e.to_string())?;
         // (The audit itself saw only the frozen copy.)
         outcome.downloaded_disks = self.downloaded_disks.clone();
+        // Archives whose proof and contents an earlier run kept: unread now.
+        outcome
+            .cache
+            .reused_reads
+            .extend(super::sources::archive_reads::taken_from_earlier_runs());
         // A same-system catalogue may cover only TAP, for example. Decoded ZIP
         // members in other representations cannot authorize a negative identity.
         let incomplete_coverage: BTreeSet<_> = outcome
@@ -1776,8 +1878,33 @@ impl VerificationPreview {
         });
         outcome.dat_path = self.catalogue_path.to_string_lossy().into_owned();
         self.validate_inputs(cancel)?;
-        let projection = project_dat_audit_for_library_identity(&outcome, "preview")
-            .map_err(|e| e.to_string())?;
+        let mut projection = project_dat_audit_for_library_identity(
+            &outcome,
+            crate::dat::saved_checksum::NO_READ_DATE,
+        )
+        .map_err(|e| e.to_string())?;
+        // What a screen keeps about a game (a "listed in none" record) says
+        // when EmuWiz read the file, so that its checksum can stand in for a
+        // read later ([`crate::dat::saved_checksum`]). Only a date this run
+        // or an earlier read recorded; where there is none it stays undated.
+        for item in &mut projection.items {
+            let read = outcome
+                .cache
+                .reused_reads
+                .get(&item.local_path)
+                .cloned()
+                .or_else(|| {
+                    outcome
+                        .cache
+                        .read_dates
+                        .get(&item.local_path)
+                        .cloned()
+                        .flatten()
+                });
+            if let Some(read) = read {
+                item.identity.audited_at = read;
+            }
+        }
         let mut totals = VerificationTotals {
             catalogue: format!(
                 "{} · version {}",

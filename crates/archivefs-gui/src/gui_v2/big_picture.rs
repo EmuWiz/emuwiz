@@ -1462,7 +1462,7 @@ impl App {
             ui.vertical(|ui| {
                 ui.add(
                     egui::Label::new(
-                        RichText::new(&game.title)
+                        RichText::new(game.title_to_read())
                             .size(38.0)
                             .strong()
                             .color(blue::PRIMARY_TEXT),
