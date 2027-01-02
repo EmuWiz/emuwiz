@@ -569,6 +569,53 @@ fn a_start_finishes_carrying_results_over_to_lists_saved_before() {
     );
 }
 
+/// The same list got a new place and another system in one save: its content is
+/// the same, but what was found for the former system is checked again. The
+/// mark is made after the carry-over, which would take it off.
+#[test]
+fn a_list_for_another_system_now_is_marked_although_its_content_is_the_same() {
+    use crate::dat_sources_page::{DatSourcesPageAction, DatSourcesPageState};
+    let fixture = fixture(&names(3));
+    audit_and_save(&fixture);
+    let waits = || -> (i64, i64) {
+        rusqlite::Connection::open(&fixture.db)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(revision_marked_stale), 0)
+                 FROM library_dat_identities WHERE dat_source_id = ?1",
+                [SOURCE],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    };
+    let (all, marked) = waits();
+    assert!(all > 0);
+    assert_eq!(marked, 0);
+    let moved = fixture.dat.with_file_name("moved.dat");
+    std::fs::copy(&fixture.dat, &moved).unwrap();
+    let config = fixture.db.with_file_name("dat_sources.toml");
+    std::fs::write(
+        &config,
+        format!(
+            "[[sources]]\nid = \"{SOURCE}\"\ndisplay_name = \"{SOURCE}\"\npath = \"{}\"\n\
+             kind = \"file\"\nenabled = true\npriority = 100\nplatform = \"Game Boy\"\n\n",
+            fixture.dat.display()
+        ),
+    )
+    .unwrap();
+    let mut page = DatSourcesPageState::load(config, Vec::new(), TrustedRoots::none())
+        .with_database_path(Some(fixture.db.clone()));
+    page.draft_for_tests(SOURCE, &moved, "Game Boy Color");
+    page.apply(DatSourcesPageAction::Save);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while page.results_are_moving() {
+        assert!(std::time::Instant::now() < deadline, "never finished");
+        page.poll();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(waits(), (all, all));
+}
+
 #[test]
 fn a_stale_exact_row_does_not_verify_a_game() {
     let fixture = fixture(&names(3));

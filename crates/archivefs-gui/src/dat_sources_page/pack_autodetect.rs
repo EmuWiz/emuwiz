@@ -26,6 +26,14 @@ pub(crate) fn has_something_to_take_in(
     registry_path: &Path,
     downloads: Option<&Path>,
 ) -> bool {
+    // EmuWiz was closed over it the last time, or could not do it: finished
+    // at every start, also where nothing is added automatically.
+    if !suggested::Suggested::load(registry_path)
+        .still_to_carry()
+        .is_empty()
+    {
+        return true;
+    }
     let Ok(state) = AutoState::load(state_path) else {
         return false;
     };
@@ -46,10 +54,6 @@ pub(crate) fn has_something_to_take_in(
             })
         });
     folder
-        // EmuWiz was closed over it the last time.
-        || !suggested::Suggested::load(registry_path)
-            .still_to_carry()
-            .is_empty()
         || downloads.is_some_and(|downloads| {
             detect_packs(downloads)
                 .iter()

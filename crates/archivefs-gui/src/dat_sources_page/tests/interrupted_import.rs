@@ -573,6 +573,11 @@ fn what_waits_to_be_taken_in_is_known_without_the_page() {
     assert!(waits(), "a folder registered as one entry");
     switch(false);
     assert!(!waits(), "nothing starts by itself when that is off");
+    // Except what was begun: results still on their way to saved lists.
+    let note = list.with_file_name("suggested_systems.json");
+    std::fs::write(&note, r#"{"still_to_carry":["lists"]}"#).unwrap();
+    assert!(waits());
+    std::fs::remove_file(&note).unwrap();
     switch(true);
     // Taken in, its entry is off.
     register(false);

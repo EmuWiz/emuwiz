@@ -1733,7 +1733,10 @@ pub fn relink_saved_results(
         .collect();
     match database.clear_marks_of_moved_lists(&with_system, systems) {
         Ok(cleared) => report.relinked += cleared,
-        Err(error) => log::warn!("results of moved lists were not kept: {error}"),
+        Err(error) => {
+            report.incomplete = true;
+            log::warn!("results of moved lists were not kept: {error}");
+        }
     }
     // A list with new content (a newer release of the same list): a
     // verified result is kept when the entry it matched is in the new list
@@ -1750,7 +1753,8 @@ pub fn relink_saved_results(
             left = others;
         }
         Err(error) => {
-            log::warn!("results of updated lists were not kept by their entries: {error}")
+            report.incomplete = true;
+            log::warn!("results of updated lists were not kept by their entries: {error}");
         }
     }
     match relink_by_matched_entry(&mut database, configured, &installed, left) {
@@ -1760,7 +1764,10 @@ pub fn relink_saved_results(
             report.already_there += by_entry.already_there;
             report.no_equal_list = report.no_equal_list.saturating_sub(by_entry.relinked);
         }
-        Err(error) => log::warn!("results were not carried over by their entries: {error}"),
+        Err(error) => {
+            report.incomplete = true;
+            log::warn!("results were not carried over by their entries: {error}");
+        }
     }
     Ok(report)
 }
@@ -1776,16 +1783,35 @@ pub fn carry_over_then_mark(
     systems: &HashMap<String, String>,
     changed: &[String],
 ) -> Result<crate::database::RelinkReport, String> {
+    use crate::database::InstalledList;
     let report = relink_saved_results(database_path, configured, systems)?;
-    let lists: Vec<(String, Option<String>)> = changed
+    if report.incomplete {
+        // Marking now would mark what only waits to be carried over.
+        return Err("some saved results could not be carried over yet".into());
+    }
+    let content = |id: &String| {
+        let list = configured.get(id)?;
+        Some((list, list.sha256.clone()?))
+    };
+    let places: Vec<InstalledList> = changed
         .iter()
-        .map(|id| {
-            let content = configured.get(id).and_then(|list| list.sha256.clone());
-            (id.clone(), content)
+        .filter_map(|id| {
+            let (list, sha256) = content(id)?;
+            Some(InstalledList {
+                source_id: id.clone(),
+                sha256,
+                path: list.path.clone(),
+            })
         })
         .collect();
-    Database::open_or_create(database_path)
-        .and_then(|mut database| database.mark_results_of_other_content(&lists))
+    let lists: Vec<(String, Option<String>)> = changed
+        .iter()
+        .map(|id| (id.clone(), content(id).map(|(_, sha256)| sha256)))
+        .collect();
+    let mut database = Database::open_or_create(database_path).map_err(|e| e.to_string())?;
+    database
+        .name_the_place_of_moved_lists(&places)
+        .and_then(|_| database.mark_results_of_other_content(&lists))
         .map_err(|e| e.to_string())?;
     Ok(report)
 }

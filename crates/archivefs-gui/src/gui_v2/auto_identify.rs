@@ -2147,7 +2147,7 @@ fn carry_results_over(
     // move (results EmuWiz saves are always under an installed list's id).
     // A list installed, removed or replaced while EmuWiz runs changes the
     // key, so its results are still carried over at the next count.
-    let key = lists_key(database, &configured);
+    let key = lists_key(database, &configured, &systems);
     if CARRIED_FOR.lock().is_ok_and(|done| *done == Some(key)) {
         log::info!("saved results: already carried over for these lists in this session");
         reported.store(true, Ordering::Relaxed);
@@ -2204,6 +2204,7 @@ fn lists_key(
         String,
         archivefs_core::dat::configured_catalogues::ConfiguredCatalogue,
     >,
+    systems: &std::collections::HashMap<String, String>,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut lists: Vec<_> = configured
@@ -2221,6 +2222,10 @@ fn lists_key(
         })
         .hash(&mut hasher);
     lists.hash(&mut hasher);
+    // What a list without a system kept marked can be settled once it has one.
+    let mut systems: Vec<_> = systems.iter().collect();
+    systems.sort();
+    systems.hash(&mut hasher);
     hasher.finish()
 }
 
@@ -2828,6 +2833,7 @@ mod carry_over_once_tests {
     #[test]
     fn the_key_changes_only_when_the_installed_lists_do() {
         let db = std::path::Path::new("/nonexistent/library.sqlite3");
+        let none = std::collections::HashMap::new();
         let one: std::collections::HashMap<_, _> = [list("gb", "aa"), list("gba", "bb")].into();
         let same: std::collections::HashMap<_, _> = [list("gba", "bb"), list("gb", "aa")].into();
         let replaced: std::collections::HashMap<_, _> =
@@ -2835,13 +2841,19 @@ mod carry_over_once_tests {
         let added: std::collections::HashMap<_, _> =
             [list("gb", "aa"), list("gba", "bb"), list("snes", "dd")].into();
         let removed: std::collections::HashMap<_, _> = [list("gb", "aa")].into();
-        assert_eq!(lists_key(db, &one), lists_key(db, &same));
+        assert_eq!(lists_key(db, &one, &none), lists_key(db, &same, &none));
         for other in [&replaced, &added, &removed] {
-            assert_ne!(lists_key(db, &one), lists_key(db, other));
+            assert_ne!(lists_key(db, &one, &none), lists_key(db, other, &none));
         }
+        let chosen = [("gb".to_string(), "Game Boy".to_string())].into();
+        assert_ne!(lists_key(db, &one, &none), lists_key(db, &one, &chosen));
         assert_ne!(
-            lists_key(db, &one),
-            lists_key(std::path::Path::new("/elsewhere/library.sqlite3"), &one)
+            lists_key(db, &one, &none),
+            lists_key(
+                std::path::Path::new("/elsewhere/library.sqlite3"),
+                &one,
+                &none
+            )
         );
     }
 }

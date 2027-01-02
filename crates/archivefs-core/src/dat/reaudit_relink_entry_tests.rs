@@ -475,3 +475,87 @@ fn only_what_cannot_be_carried_over_is_marked_and_nothing_is_moved_twice() {
         assert_eq!(*kept.get_or_insert_with(history), history());
     }
 }
+
+/// The same list at a new place, and nothing marked before: its results stay
+/// as good as they were and name the new place, and a second time nothing is
+/// left to do. So it is with a list that is not for a system yet.
+#[test]
+fn a_moved_list_keeps_its_results_and_they_name_the_new_place() {
+    let run = run(dat(BETA_NOW));
+    let text = dat(BETA_NOW);
+    let path = run._root.path().join("moved.dat");
+    fs::write(&path, &text).unwrap();
+    let list = ConfiguredCatalogue {
+        reference: CatalogueRef::local("tosec-pack-new"),
+        source_id: "tosec-pack-new".into(),
+        display_name: NAME.into(),
+        path: path.clone(),
+        kind: DatSourceKind::File,
+        sha256: Some(crate::save_continuity::sha256_hex(text.as_bytes())),
+        revision: None,
+        needs_system: true,
+        older_part: false,
+        naming: Default::default(),
+    };
+    let lists: HashMap<_, _> = [("tosec-pack-new".to_string(), list)].into();
+    let row = || -> (String, bool, String) {
+        rusqlite::Connection::open(&run.db)
+            .unwrap()
+            .query_row(
+                "SELECT json_extract(CAST(facts_json AS TEXT), '$.source.dat_path'), \
+                        revision_marked_stale, CAST(facts_json AS TEXT) \
+                 FROM library_dat_identities WHERE archive_id = ?1",
+                [run.ids[0]],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+    };
+    assert_ne!(row().0, path.to_string_lossy());
+    let changed = ["tosec-pack-new".to_string()];
+    carry_over_then_mark(&run.db, &lists, &HashMap::new(), &changed).unwrap();
+    let once = row();
+    assert_eq!((once.0.as_str(), once.1), (&*path.to_string_lossy(), false));
+    carry_over_then_mark(&run.db, &lists, &HashMap::new(), &changed).unwrap();
+    assert_eq!(row(), once);
+}
+
+/// More results than one portion holds: all are moved.
+#[test]
+fn results_are_moved_in_portions_and_none_is_left() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("library.sqlite3");
+    let db = Database::open_or_create(&path).unwrap();
+    let many = 2_050;
+    let mut connection = rusqlite::Connection::open(&path).unwrap();
+    connection
+        .pragma_update(None, "foreign_keys", false)
+        .unwrap();
+    drop(db);
+    let transaction = connection.transaction().unwrap();
+    for archive in 1..=many {
+        transaction
+            .execute(
+                "INSERT INTO library_dat_identities \
+                 (archive_id, dat_source_id, verification_state, completeness, audited_at, \
+                  facts_json, created_at, updated_at) \
+                 VALUES (?1, 'old', 'verified_single_match', 'exhaustive', 'then', \
+                         CAST('{\"source\":{\"catalogue_sha256\":\"same\"}}' AS BLOB), 'then', 'then')",
+                [archive],
+            )
+            .unwrap();
+    }
+    transaction.commit().unwrap();
+    drop(connection);
+    let mut db = Database::open_or_create(&path).unwrap();
+    db.connection_for_tests()
+        .pragma_update(None, "foreign_keys", false)
+        .unwrap();
+    let report = db
+        .relink_results_to_unchanged_lists(&[crate::database::InstalledList {
+            source_id: "new".into(),
+            sha256: "same".into(),
+            path: "/new/list.dat".into(),
+        }])
+        .unwrap();
+    assert_eq!(report.relinked, many as usize);
+}

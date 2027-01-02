@@ -4010,6 +4010,8 @@ pub(crate) struct DatSourcesPageState {
     /// `carry_next` were saved meanwhile.
     carrying: Option<MarkingStale>,
     carry_next: std::collections::BTreeSet<String>,
+    /// To be marked when that is done: carrying over takes marks off.
+    mark_next: std::collections::BTreeSet<String>,
     /// Whether EmuWiz was told not to set a system by itself, for each
     /// catalogue the person chose one for. Undo puts it back.
     declined_before_choice: BTreeMap<String, bool>,
@@ -4421,6 +4423,7 @@ impl DatSourcesPageState {
             marking_stale: Vec::new(),
             carrying: None,
             carry_next: Default::default(),
+            mark_next: Default::default(),
             save_results: BTreeMap::new(),
             validated_awaiting_audit: Default::default(),
             action_error: None,
@@ -4511,13 +4514,13 @@ impl DatSourcesPageState {
     pub(crate) fn with_database_path(mut self, database_path: Option<PathBuf>) -> Self {
         self.database_path = database_path.filter(|path| path.is_file());
         // What EmuWiz was closed over the last time.
-        let left = self.suggested.still_to_mark();
-        if !left.is_empty() {
-            self.mark_results_stale_in_background(left);
-        }
+        let to_mark = self.suggested.still_to_mark();
         let left = self.suggested.still_to_carry();
         if !left.is_empty() {
             self.carry_results_over_in_background(left);
+        }
+        if !to_mark.is_empty() {
+            self.mark_results_stale_in_background(to_mark);
         }
         self
     }
@@ -4686,7 +4689,10 @@ impl DatSourcesPageState {
     /// Results are being carried over to lists just saved, or marked: until
     /// then a check would read games again whose results still hold.
     pub(crate) fn results_are_moving(&self) -> bool {
-        self.carrying.is_some() || !self.carry_next.is_empty() || !self.marking_stale.is_empty()
+        self.carrying.is_some()
+            || !self.carry_next.is_empty()
+            || !self.mark_next.is_empty()
+            || !self.marking_stale.is_empty()
     }
 
     pub(crate) fn is_busy(&self) -> bool {
@@ -8162,6 +8168,21 @@ impl DatSourcesPageState {
                 should_stale.then_some(after.id.clone())
             })
             .collect::<Vec<_>>();
+        // The same list for another system: what was found with it for the
+        // former one does not count, although its content is the same.
+        let other_system: Vec<String> = stale_sources
+            .iter()
+            .filter(|id| {
+                let (before, after) = (self.saved.get(id), next.get(id));
+                before.zip(after).is_some_and(|(before, after)| {
+                    before.display_name == after.display_name
+                        && before.platform.is_some()
+                        && after.platform.is_some()
+                        && before.platform != after.platform
+                })
+            })
+            .cloned()
+            .collect();
         let signalled = self.identity_enrichment_generation;
         match self.save_checked(&next) {
             Ok(()) => {
@@ -8174,6 +8195,9 @@ impl DatSourcesPageState {
                     self.signal_identification_since(signalled);
                 }
                 self.mark_results_stale(&stale_sources);
+                if !other_system.is_empty() {
+                    self.mark_results_stale_in_background(other_system);
+                }
                 true
             }
             Err(error) => {
@@ -8181,6 +8205,13 @@ impl DatSourcesPageState {
                 false
             }
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn draft_for_tests(&mut self, id: &str, path: &Path, platform: &str) {
+        let entry = self.draft.get_mut(id).unwrap();
+        entry.path = path.to_path_buf();
+        entry.set_platform_by_person(Some(platform.to_string()));
     }
 
     /// Lets every game whose saved result came from one of these catalogues be
@@ -8256,6 +8287,10 @@ impl DatSourcesPageState {
         };
         // If EmuWiz is closed meanwhile, the next start finishes it.
         self.suggested.marking(&self.config_path, &source_ids);
+        if self.carrying.is_some() {
+            self.mark_next.extend(source_ids);
+            return;
+        }
         let ids = source_ids.clone();
         let work =
             self.work_on_results(source_ids, move || results_stale_for(&database_path, &ids));
@@ -8282,10 +8317,13 @@ impl DatSourcesPageState {
         for (ids, answer) in answers {
             if answer.is_ok() {
                 let running = &self.marking_stale;
-                let next = &self.carry_next;
+                let (carrying, next) = (&self.carrying, &self.carry_next);
+                let mark_next = &self.mark_next;
                 let done = |id: &String| {
                     ids.contains(id)
                         && !next.contains(id)
+                        && !mark_next.contains(id)
+                        && !carrying.iter().any(|(more, _)| more.contains(id))
                         && !running.iter().any(|(more, _)| more.contains(id))
                 };
                 self.suggested.marked(&self.config_path, done);
@@ -8296,6 +8334,10 @@ impl DatSourcesPageState {
         if self.carrying.is_none() && !self.carry_next.is_empty() {
             let next = std::mem::take(&mut self.carry_next);
             self.carry_results_over_in_background(next.into_iter().collect());
+        }
+        if self.carrying.is_none() && !self.mark_next.is_empty() {
+            let next = std::mem::take(&mut self.mark_next);
+            self.mark_results_stale_in_background(next.into_iter().collect());
         }
         changed
     }
