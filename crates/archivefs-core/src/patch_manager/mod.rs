@@ -1206,7 +1206,9 @@ pub use vice_local::{
     VICE_MAX_EXPLICIT_EXECUTABLES, ViceC64ExecutableKind, ViceExecutable, ViceInstallationType,
     ViceLaunchBlocker, ViceLaunchBlockerKind, ViceNativeLaunchBinding, ViceProfile,
     ViceProfileDiscovery, ViceProfileDiscoveryRoots, ViceReadinessEvidence, assess_vice_readiness,
-    discover_vice_profiles, parse_vice_version, resolve_vice_native_launch_binding,
+    discover_vice_profiles, one_per_install as one_vice_per_install, other_machine_of_same_vice,
+    parse_vice_version, resolve_vice_native_launch_binding,
+    start_script_target as vice_start_script_target,
 };
 pub use vita3k_local::{
     VITA3K_MAX_CONFIG_BYTES, VITA3K_MAX_PROFILES, VITA3K_MAX_SFO_BYTES, Vita3kConfigInspection,
