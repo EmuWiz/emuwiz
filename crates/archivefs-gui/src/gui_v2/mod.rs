@@ -5469,7 +5469,10 @@ impl eframe::App for App {
             ui.ctx().request_repaint();
         }
 
-        if self.library_reload_due(reload_library) {
+        if self.start_waiting_search() {
+            // Kept: the search may be stopped before it reads the library.
+            self.library_reload_wanted |= reload_library;
+        } else if self.library_reload_due(reload_library) {
             self.load(false);
         } else if !self.library_reload_wanted {
             self.renew_checked_games();
