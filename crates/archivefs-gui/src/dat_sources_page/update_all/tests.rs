@@ -294,7 +294,9 @@ fn only_catalogues_that_cannot_be_used_are_listed_with_their_reason() {
 fn coverage_text(page: &DatSourcesPageState) -> String {
     let view = page.view();
     let output = egui::Context::default().run(egui::RawInput::default(), |context| {
-        egui::CentralPanel::default().show(context, |ui| show_coverage(ui, &view));
+        egui::CentralPanel::default().show(context, |ui| {
+            crate::dat_sources_page::your_systems::show(ui, &view, &mut Default::default())
+        });
     });
     let mut text = String::new();
     for shape in &output.shapes {
@@ -324,7 +326,9 @@ fn counting_the_library_runs_on_a_worker_and_the_page_says_so() {
     let temp = tempfile::tempdir().unwrap();
     let mut page = page(temp.path());
     page.update_all.coverage_loaded = true;
-    assert_eq!(coverage_text(&page), "");
+    let before = coverage_text(&page);
+    assert!(before.contains("No systems yet"), "{before}");
+    assert!(!before.contains("Counting"), "{before}");
 
     let (thread, counted_on) = std::sync::mpsc::channel();
     let (answer, wait) = std::sync::mpsc::channel::<()>();

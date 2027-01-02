@@ -79,6 +79,17 @@ impl BiosProjectionPageState {
         self.show_body(ui);
     }
 
+    /// The BIOS part of one emulator's own page. The remembered folder is read
+    /// off the window's thread, as on the BIOS page itself.
+    pub(crate) fn show_for_emulator(&mut self, ui: &mut egui::Ui) -> bool {
+        self.poll(ui.ctx());
+        self.information.show_for_emulator(
+            ui,
+            self.result.as_ref().map(|result| &result.inventory),
+            self.inventory_generation,
+        )
+    }
+
     /// Everything below the header. GUI v2 already shows the page title and
     /// description in its own page header, so it calls this directly.
     pub(crate) fn show_body(&mut self, ui: &mut egui::Ui) {

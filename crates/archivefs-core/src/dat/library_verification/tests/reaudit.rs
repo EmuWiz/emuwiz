@@ -2840,7 +2840,9 @@ mod first_matching {
         #[test]
         fn a_new_package_list_has_packages_checked_again_and_no_disc() {
             let f = Fixture::new();
-            let classic = b"a PS3 package";
+            let classic: &[u8] = b"a PS3 package";
+            let first = [("Classic, The (Europe)", "pkg", classic)];
+            let renewed = [("Classic, The (World)", "pkg", classic)];
             const DISCS: &[(&str, &str, &[u8])] = &[("Other (Europe)", "iso", b"other")];
             let of = |name, system| -> List<'_> { (name, Some(system), DISCS) };
             // One system with a single list, others with a set.
@@ -2867,11 +2869,7 @@ mod first_matching {
             assert_eq!(not_listed(&f), [(2, 2), (3, 2), (4, 2)]);
             assert!(planned(&lists).is_empty(), "every answer stands");
 
-            lists.push((
-                PS3_LIST,
-                Some("PS3"),
-                &[("Classic, The (Europe)", "pkg", classic)],
-            ));
+            lists.push((PS3_LIST, Some("PS3"), &first));
             assert_eq!(planned(&lists), [4, 5], "the packages, and no disc");
             check(&f, &registry(&f, &lists));
             let named: Vec<i64> = results(&f)
@@ -2884,11 +2882,7 @@ mod first_matching {
 
             // A renewed package list: still no disc.
             lists.pop();
-            lists.push((
-                PS3_LIST,
-                Some("PS3"),
-                &[("Classic, The (World)", "pkg", classic)],
-            ));
+            lists.push((PS3_LIST, Some("PS3"), &renewed));
             assert!(planned(&lists).iter().all(|id| *id > 3));
         }
 
@@ -3190,7 +3184,152 @@ mod first_matching {
                 "{notes:?}"
             );
             assert!(notes[&4].contains("more than once"), "{notes:?}");
-            assert!(notes[&6].contains("definitive"), "{notes:?}");
+            // A disk image where every list names tapes only: said to be that.
+            assert_eq!(
+                notes[&6],
+                crate::dat::reaudit::NO_LIST_NAMES_FORMAT,
+                "{notes:?}"
+            );
+            // Nothing is migrated for this: the library is at the schema it
+            // had, and the table exists only because a check saved names.
+            assert_eq!(
+                crate::database::Database::open_read_only(&c.f.db)
+                    .unwrap()
+                    .schema_version()
+                    .unwrap(),
+                *crate::database::migration_versions_for_tests()
+                    .last()
+                    .unwrap()
+            );
+            // The names the lists gave game 3 are saved with their list and
+            // what was read, so a page can offer them without a read; no
+            // other game has any.
+            {
+                use crate::dat::name_preference::{NameCandidate, OwnerChoice};
+                let mut db = crate::database::Database::open_existing(&c.f.db).unwrap();
+                let all = db.all_name_candidates().unwrap();
+                assert_eq!(
+                    all.iter().map(|one| one.archive_id).collect::<Vec<_>>(),
+                    vec![3],
+                    "{all:#?}"
+                );
+                let saved = db.name_candidates(3).unwrap().expect("names saved");
+                let mut names: Vec<&str> = saved
+                    .candidates
+                    .iter()
+                    .map(|one| one.entry_name.as_str())
+                    .collect();
+                names.sort_unstable();
+                assert_eq!(names, ["Clash", "Clash (Misc name)"], "{saved:#?}");
+                assert!(
+                    saved
+                        .candidates
+                        .iter()
+                        .all(|one| !one.catalogue.is_empty() && one.size.is_some()),
+                    "{saved:#?}"
+                );
+                assert_eq!(
+                    Some(saved.file.clone()),
+                    crate::dat::name_candidates::file_key(&saved.path)
+                );
+                assert!(saved.standing_decision().is_none());
+                // The person's decision is remembered for these names...
+                assert!(db.set_name_decision(3, OwnerChoice::KeepCurrent).unwrap());
+                assert!(!db.set_name_decision(99, OwnerChoice::Deferred).unwrap());
+                let decided = db.name_candidates(3).unwrap().unwrap();
+                assert_eq!(
+                    decided.standing_decision().map(|d| &d.choice),
+                    Some(&OwnerChoice::KeepCurrent)
+                );
+                assert!(decided.chosen().is_none(), "keeping the name proposes none");
+                let first = saved.candidates[0].clone();
+                assert!(
+                    db.set_name_decision(3, OwnerChoice::Use(first.key()))
+                        .unwrap()
+                );
+                let using = db.name_candidates(3).unwrap().unwrap();
+                assert_eq!(using.chosen(), Some(&first));
+                // The rename list proposes the chosen name, as the person's
+                // word and not as a verified one; any other answer, or
+                // another file in its place, proposes none.
+                {
+                    use crate::dat::rom_organisation::name_sources as names;
+                    let proposed = |db: &Database| {
+                        crate::dat::name_candidates::LOOKED_AT.take();
+                        let game = names::RuleGame {
+                            path: saved.path.clone(),
+                            title: "Any".into(),
+                            platform: C64.to_string(),
+                        };
+                        let row = names::preview_by_rule(
+                            db,
+                            &[game],
+                            &names::NameSource::Catalogue,
+                            &Default::default(),
+                            &Default::default(),
+                            1,
+                            &Default::default(),
+                            false,
+                        )
+                        .remove(0);
+                        assert!(row.agreed.is_none(), "a choice is no proof: {row:#?}");
+                        assert!(
+                            crate::dat::name_candidates::LOOKED_AT
+                                .take()
+                                .iter()
+                                .all(|looked| *looked == saved.path),
+                            "only this game's file is looked at for its name"
+                        );
+                        row.proposed.map(|one| {
+                            assert!(one.audited.is_none());
+                            one.stem
+                        })
+                    };
+                    let wanted = saved
+                        .candidates
+                        .iter()
+                        .find(|one| {
+                            Some(one.entry_name.as_str())
+                                != saved.path.file_stem().and_then(|stem| stem.to_str())
+                        })
+                        .unwrap()
+                        .clone();
+                    db.set_name_decision(3, OwnerChoice::Use(wanted.key()))
+                        .unwrap();
+                    assert_eq!(proposed(&db), Some(wanted.entry_name.clone()));
+                    for other in [OwnerChoice::KeepCurrent, OwnerChoice::Deferred] {
+                        db.set_name_decision(3, other).unwrap();
+                        assert_eq!(proposed(&db), None);
+                    }
+                }
+                assert!(db.set_name_decision(3, OwnerChoice::KeepCurrent).unwrap());
+                // ...also when the same names are found again...
+                let again = (
+                    3,
+                    saved.path.clone(),
+                    saved.file.clone(),
+                    saved.candidates.clone(),
+                );
+                db.save_name_candidates(&[again]).unwrap();
+                assert!(
+                    db.name_candidates(3)
+                        .unwrap()
+                        .unwrap()
+                        .standing_decision()
+                        .is_some()
+                );
+                // ...and a name the person never saw asks once more.
+                let mut more = saved.candidates.clone();
+                more.push(NameCandidate {
+                    entry_name: "Clash (Another)".into(),
+                    ..more[0].clone()
+                });
+                db.save_name_candidates(&[(3, saved.path.clone(), saved.file.clone(), more)])
+                    .unwrap();
+                let reopened = db.name_candidates(3).unwrap().unwrap();
+                assert!(reopened.decision.is_some() && reopened.standing_decision().is_none());
+                assert!(db.clear_name_decision(3).unwrap());
+            }
             // Listed in none: one record, not one per catalogue.
             assert_eq!(c.not_listed_rows(), vec![(5, C64.to_string(), 4)]);
             assert_eq!(c.sets(), 1);

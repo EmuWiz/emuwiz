@@ -18,6 +18,13 @@ pub(super) struct RepairNotes {
     undoing: Option<Receiver<Result<String, String>>>,
     /// What the last Undo did.
     said: Option<String>,
+    /// Notices put away in this session, with how many repairs each covered:
+    /// a read of the records that began before is never the last word.
+    put_away: std::collections::BTreeMap<String, usize>,
+    /// Those written down for the next start.
+    written: std::collections::BTreeSet<(String, usize)>,
+    /// Why one could not be written down yet; tried again with every read.
+    unsaved: Option<String>,
 }
 
 fn name(one: &RepairSummary) -> &str {
@@ -63,7 +70,7 @@ impl RepairNotes {
         if let Some(receiver) = &self.reading {
             match receiver.try_recv() {
                 Ok(repairs) => {
-                    self.repairs = repairs;
+                    self.take(repairs);
                     self.reading = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => return,
@@ -81,11 +88,42 @@ impl RepairNotes {
             return;
         };
         self.read_at = Some(Instant::now());
+        self.write_down(&journal);
         let (sender, receiver) = channel();
         std::thread::spawn(move || {
             let _ = sender.send(picture_repair::summaries(&journal));
         });
         self.reading = Some(receiver);
+    }
+
+    /// What was read, with every notice put away here still put away. A
+    /// further repair of the same rename has a notice of its own.
+    fn take(&mut self, repairs: Vec<RepairSummary>) {
+        self.repairs = repairs;
+        for one in &mut self.repairs {
+            one.seen |= self.put_away.get(&one.operation) == Some(&one.rounds);
+        }
+    }
+
+    /// Writes down which notices were put away, for the next start. What
+    /// cannot be written stays put away now and is tried again.
+    fn write_down(&mut self, journal: &std::path::Path) {
+        let failed = self
+            .repairs
+            .iter()
+            .filter(|one| self.put_away.get(&one.operation) == Some(&one.rounds))
+            .filter(|one| !self.written.contains(&(one.operation.clone(), one.rounds)))
+            .map(|one| (one, picture_repair::mark_seen(journal, one)))
+            .collect::<Vec<_>>();
+        self.unsaved = None;
+        for (one, result) in failed {
+            match result {
+                Ok(()) => {
+                    self.written.insert((one.operation.clone(), one.rounds));
+                }
+                Err(why) => self.unsaved = Some(why),
+            }
+        }
     }
 
     pub(super) fn has_entries(&self) -> bool {
@@ -111,6 +149,9 @@ impl RepairNotes {
         ui.heading("Picture repairs");
         if let Some(said) = &self.said {
             ui.label(said);
+        }
+        if let Some(why) = &self.unsaved {
+            ui.label(format!("{why}. It may be shown again at the next start."));
         }
         let mut undo = None;
         for one in &self.repairs {
@@ -160,6 +201,14 @@ impl RepairNotes {
         }
     }
 
+    /// Puts the notice away on every page at once; its History entry and its
+    /// Undo stay.
+    fn put_away(&mut self, at: usize) {
+        let one = &mut self.repairs[at];
+        one.seen = true;
+        self.put_away.insert(one.operation.clone(), one.rounds);
+    }
+
     /// The one notice of a finished repair, until it is put away. True when
     /// History was asked for.
     pub(super) fn show_notice(&mut self, ui: &mut egui::Ui) -> bool {
@@ -184,12 +233,11 @@ impl RepairNotes {
             ));
         });
         if open || dismiss {
-            self.repairs[at].seen = true;
-            if let Ok(journal) = default_rename_transaction_dir()
-                && !cfg!(test)
-                && let Err(why) = picture_repair::mark_seen(&journal, &self.repairs[at])
+            self.put_away(at);
+            if !cfg!(test)
+                && let Ok(journal) = default_rename_transaction_dir()
             {
-                self.said = Some(why);
+                self.write_down(&journal);
             }
         }
         open
@@ -199,6 +247,41 @@ impl RepairNotes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_notice_put_away_stays_away_through_a_late_read_and_a_restart() {
+        let folder = tempfile::tempdir().unwrap();
+        let journal = folder.path().join("rename-transactions");
+        let record = |rounds: usize| RepairSummary {
+            operation: "swap-1".into(),
+            finished: true,
+            rounds,
+            ..RepairSummary::default()
+        };
+        let mut notes = RepairNotes::default();
+        notes.take(vec![record(1)]);
+        notes.put_away(0);
+        // A read that began before the press says it was not seen.
+        notes.take(vec![record(1)]);
+        assert!(notes.repairs[0].seen);
+        assert!(notes.has_entries(), "History keeps the entry");
+
+        // The folder is not there: still put away, said, and tried again.
+        notes.write_down(&journal);
+        assert!(notes.unsaved.is_some() && notes.written.is_empty());
+        let mut at = journal.clone().into_os_string();
+        at.push("-retroarch-playlists");
+        std::fs::create_dir(&at).unwrap();
+        notes.write_down(&journal);
+        assert!(notes.unsaved.is_none(), "{:?}", notes.unsaved);
+        // What the next start reads.
+        let seen = std::path::Path::new(&at).join("swap-1.picture-repair-seen");
+        assert_eq!(std::fs::read_to_string(seen).unwrap(), "1");
+
+        // Another repair of the same rename is told once, too.
+        notes.take(vec![record(2)]);
+        assert!(!notes.repairs[0].seen);
+    }
 
     #[test]
     fn a_history_entry_holds_the_whole_summary() {

@@ -40,6 +40,12 @@ struct RowAsks {
     system: Option<super::other_system::SystemAsk>,
     /// A button under the reason a game was not renamed.
     reason: Option<(std::path::PathBuf, ReasonAction)>,
+    /// The person's answer for a game its catalogues name differently, or
+    /// `None` to be asked again.
+    name_decision: Option<(
+        std::path::PathBuf,
+        Option<archivefs_core::dat::name_preference::OwnerChoice>,
+    )>,
 }
 
 fn setup_id() -> egui::Id {
@@ -369,8 +375,16 @@ fn progress_and_result(
     }
     if let Some((done, total)) = state.progress() {
         ui.label(
-            egui::RichText::new(format!("Checked {done} of {total} games")).size(page_kit::BODY),
+            egui::RichText::new(super::progress_words(done, total, state.rows.len()))
+                .size(page_kit::BODY),
         );
+        if let Some(words) = state.slow_game_words() {
+            ui.label(
+                egui::RichText::new(words)
+                    .size(page_kit::SMALL)
+                    .color(blue::SECONDARY_TEXT),
+            );
+        }
         if page_kit::secondary_button(ui, "Cancel the preview").clicked() {
             state.cancel_preview();
         }
@@ -402,30 +416,22 @@ fn count(state: &RuleState, filter: RowFilter) -> usize {
 }
 
 fn count_now(state: &RuleState, filter: RowFilter) -> usize {
-    let unchanged_rows =
-        (filter == RowFilter::SecondCopy).then(|| super::unchanged_by_place(&state.rows));
+    let unchanged_rows = RowFilter::PARTS
+        .contains(&filter)
+        .then(|| super::unchanged_by_place(&state.rows));
     state
         .rows
         .iter()
-        .filter(|row| {
-            let kept = !state.excluded.contains(&row.source);
-            match filter {
-                RowFilter::All => true,
-                RowFilter::Ready => row.preview.is_ok() && kept,
-                RowFilter::Review => super::needs_decision(state, row),
-                RowFilter::LeftOut => row.preview.is_ok() && !kept,
-                RowFilter::Catalogue => row.preview.is_ok() && from_catalogue(row),
-                RowFilter::Yours => row.preview.is_ok() && !from_catalogue(row),
-                RowFilter::Suggested => !row.candidates.is_empty(),
-                RowFilter::Guessed => state.suggestions.any(&row.source),
-                RowFilter::Titles => state.title_ready(row),
-                RowFilter::Unchanged => unchanged(row),
-                RowFilter::KeepsName => keeps_name(row),
-                RowFilter::NoMatch | RowFilter::NotChecked => super::check_pill(state, row, filter),
-                RowFilter::SecondCopy => unchanged_rows
-                    .as_ref()
-                    .is_some_and(|index| super::second_copy_in(index, row)),
-            }
+        .filter(|row| match filter {
+            RowFilter::All => true,
+            RowFilter::Catalogue => row.preview.is_ok() && from_catalogue(row),
+            RowFilter::Yours => row.preview.is_ok() && !from_catalogue(row),
+            RowFilter::Suggested => !row.candidates.is_empty(),
+            RowFilter::Guessed => state.suggestions.any(&row.source),
+            RowFilter::Titles => state.title_ready(row),
+            part => unchanged_rows
+                .as_ref()
+                .is_some_and(|index| super::part_of(state, row, index) == part),
         })
         .count()
 }
@@ -505,43 +511,29 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
                 set_filter(state, filter);
             }
         }
+        // With the three above, these hold every game exactly once: the
+        // counts add up to All. "Title changes" is not one of them: it marks
+        // games of any of these that also have a better title ready.
         for (filter, word) in [
-            (RowFilter::Titles, "Title changes"),
-            (RowFilter::KeepsName, "Keeps its name"),
+            (RowFilter::NotChecked, "Awaiting first check"),
             (RowFilter::NoMatch, "No catalogue match"),
-            (RowFilter::NotChecked, "Not checked yet"),
+            (RowFilter::NeedsCatalogue, "No catalogue in use"),
+            (RowFilter::FileChanged, "File changed"),
+            (RowFilter::ReadOnlyHere, "Read-only here"),
+            (RowFilter::KeepsName, "Keeps its name"),
+            (RowFilter::ArcadeSet, "File name fixed by the arcade set"),
             (
                 RowFilter::SecondCopy,
                 "Second copy of a game already named so",
             ),
             (RowFilter::Unchanged, "No change needed"),
+            (RowFilter::Other, "Not renamed: see the row"),
+            (RowFilter::Titles, "Also: title changes"),
         ] {
             let some = count(state, filter);
             if some > 0 && pill(ui, format!("{word} ({some})"), state.filter == filter) {
                 set_filter(state, filter);
             }
-        }
-        // Check Again for what is shown that a check can still help; games
-        // settled against the current lists are not offered (owner 2027-01-01).
-        let name = format!(
-            "check-again:{:?}:{}:{}",
-            state.filter,
-            state.system,
-            state.no_catalogue_for.len()
-        );
-        let again = state.memoised(name, || super::check_again_paths(state).len());
-        if again > 0
-            && page_kit::secondary_button(ui, &format!("Check again ({again})"))
-                .on_hover_text(
-                    "Checks the games shown here that still wait for a check. Games already \
-                     checked against the current lists are left out: add or update a list to \
-                     try those again. Nothing is renamed.",
-                )
-                .clicked()
-        {
-            state.why_asked = Some(super::why_not_ready::WhyAction::Check(
-                super::check_again_paths(state),
-            ));
         }
         let systems = systems(state);
         if !wide && systems.len() > 1 {
@@ -568,6 +560,29 @@ fn filter_tabs(ui: &mut egui::Ui, state: &mut RuleState, wide: bool, change: boo
             }
         }
     });
+    // An action, not a category: it stands apart from the pills. It takes what
+    // is shown that a check can still help; games settled against the current
+    // lists are not offered (owner 2027-01-01 and 2027-01-02).
+    let name = format!(
+        "check-again:{:?}:{}:{}",
+        state.filter,
+        state.system,
+        state.no_catalogue_for.len()
+    );
+    let again = state.memoised(name, || super::check_again_paths(state).len());
+    if again > 0
+        && page_kit::secondary_button(ui, &format!("Check again ({again})"))
+            .on_hover_text(
+                "Checks the games shown here that still wait for a check. Games already \
+                 checked against the current lists are left out: add or update a list to \
+                 try those again. Nothing is renamed.",
+            )
+            .clicked()
+    {
+        state.why_asked = Some(super::why_not_ready::WhyAction::Check(
+            super::check_again_paths(state),
+        ));
+    }
     if let Some(line) = state.counts_line() {
         ui.label(
             egui::RichText::new(line)
@@ -736,8 +751,8 @@ fn rename_button(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: 
 
 /// Why Rename cannot be pressed, on its own line so it never overlaps the
 /// buttons beside it.
-fn rename_reason(ui: &mut egui::Ui, ready: usize, busy: bool) {
-    if let Some(why) = rename_blocked_reason(ready, busy) {
+fn rename_reason(ui: &mut egui::Ui, state: &RuleState, ready: usize, busy: bool) {
+    if let Some(why) = nothing_ready_words(state, ready, busy) {
         ui.label(
             egui::RichText::new(why)
                 .size(page_kit::SMALL)
@@ -763,7 +778,12 @@ fn kept_names(state: &RuleState) -> Option<[String; 2]> {
     use archivefs_core::dat::rom_organisation::{game_rename::RefusalKind, name_sources as names};
     let mut why = std::collections::BTreeMap::new();
     let mut archives = std::collections::BTreeSet::new();
-    for row in state.rows.iter().filter(|row| keeps_name(row)) {
+    // Arcade sets have their own sentence (`arcade_words`), said once.
+    for row in state
+        .rows
+        .iter()
+        .filter(|row| keeps_name(row) && !super::arcade_set(row))
+    {
         let reason = row.preview.as_ref().err().map_or("", String::as_str);
         if matches!(row.refusal, Some(RefusalKind::TitleOnly(_))) {
             archives.insert(reason);
@@ -806,6 +826,9 @@ fn kept_names(state: &RuleState) -> Option<[String; 2]> {
         names::SPLIT_PACKAGE_ROW => {
             "A package that comes in several files is only found by the names of its parts, so none is renamed; the title EmuWiz shows can change."
         }
+        why if names::is_checked_several_entries(why) => {
+            "Some files hold more than one version of a game, so none can be named after one of them; the title EmuWiz shows can change."
+        }
         names::ARCADE_KEEPS_ITS_NAME_ROW => {
             "Arcade machine games are found by their file names, so only the title EmuWiz shows can change."
         }
@@ -814,6 +837,39 @@ fn kept_names(state: &RuleState) -> Option<[String; 2]> {
         }
     });
     Some([line, reasons.collect::<Vec<_>>().join(" ")])
+}
+
+/// The arcade sets of the page, and how many of them have a better title
+/// ready: the words for them, said the same by the page and by Mr Wizzy.
+fn arcade_words(state: &RuleState) -> Option<String> {
+    state.memoised("arcade sets words".to_owned(), || {
+        let sets = count_now(state, RowFilter::ArcadeSet);
+        let titles = state
+            .rows
+            .iter()
+            .filter(|row| {
+                super::arcade_set(row)
+                    && (state.title_ready(row) || super::titles::suggestion(row).is_some())
+            })
+            .count();
+        super::arcade_sets_words(sets, titles)
+    })
+}
+
+/// What stands under a Rename button that cannot be pressed. "Check the
+/// games first" is said only while a game still awaits its first check: with
+/// every game accounted for, the line says so (owner 2027-01-01).
+fn nothing_ready_words(state: &RuleState, ready: usize, busy: bool) -> Option<String> {
+    if busy || ready > 0 {
+        return rename_blocked_reason(ready, busy).map(str::to_owned);
+    }
+    if count(state, RowFilter::NotChecked) > 0 {
+        return rename_blocked_reason(ready, busy).map(str::to_owned);
+    }
+    Some(arcade_words(state).unwrap_or_else(|| {
+        "Nothing needs renaming on disk: every game here is accounted for, and each row says why."
+            .to_owned()
+    }))
 }
 
 /// Why the Rename button cannot be pressed, and what to do, or `None`.
@@ -999,11 +1055,15 @@ fn bulk_names(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mu
     }
 }
 
+/// Room for "Rename 999999 games" beside the other buttons.
+const RENAME_BUTTON_ROOM: f32 = 260.0;
+
 /// How many are ready, bulk selection, and the one Rename button.
 fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut CardActions) {
     let ready = state.ready_count();
     // Two rename buttons need a line of their own.
     let wide = ui.available_width() >= ONE_LINE_FROM && state.system_apart().is_none();
+    let mut drawn = false;
     ui.horizontal_wrapped(|ui| {
         page_kit::status_chip(ui, &format!("Ready to rename: {ready}"), Chip::Good);
         ui.menu_button("Bulk actions", |ui| {
@@ -1036,7 +1096,10 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
             let unchecked = unchecked(state);
             // Not offered once it cannot help: no installed catalogue covers
             // these games' system, and a check would only say so.
-            if !super::check_games::needs_a_catalogue(state)
+            // With nothing ready, "Why nothing is ready" below carries this
+            // button per system: never the same button twice.
+            if state.ready_count() > 0
+                && !super::check_games::needs_a_catalogue(state)
                 && super::check_games::toolbar_button(ui, state, unchecked.len(), busy)
             {
                 actions.check_games = true;
@@ -1045,27 +1108,26 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
         crate::gui_v2::frame_watch::timed("header: title controls", || {
             super::titles::controls(ui, state, busy)
         });
-        if wide {
+        // The title buttons come and go: what they leave of the line decides.
+        if wide && ui.available_size_before_wrap().x >= RENAME_BUTTON_ROOM {
+            drawn = true;
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 rename_button(ui, state, busy, actions);
             });
         }
     });
-    if !wide {
+    if !drawn {
         ui.horizontal_wrapped(|ui| rename_button(ui, state, busy, actions));
     }
     if state.ready_count() == 0
-        && !state.rows.is_empty()
-        && state.memoised("all title only".to_owned(), || {
-            state.rows.iter().all(super::titles::row_title_only)
+        && let Some(words) = state.memoised("all title only".to_owned(), || {
+            super::titles::all_keep_their_names(&state.rows)
         })
     {
         ui.label(
-            egui::RichText::new(
-                "These games keep their file names (games in collection archives, and 7z or RAR files that EmuWiz has not matched to one game). Change their library titles instead.",
-            )
-            .size(page_kit::SMALL)
-            .color(blue::SECONDARY_TEXT),
+            egui::RichText::new(words)
+                .size(page_kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
         );
     } else {
         let kept = crate::gui_v2::frame_watch::timed("header: kept names", || {
@@ -1077,7 +1139,7 @@ fn header_line(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &m
             // "check the games first" would be an instruction nobody can follow:
             // the catalogue sentence below is the only one shown.
             if busy || !super::check_games::needs_a_catalogue(state) {
-                rename_reason(ui, state.ready_count(), busy);
+                rename_reason(ui, state, state.ready_count(), busy);
             }
         }
         for line in kept.into_iter().flatten() {
@@ -1201,6 +1263,36 @@ fn groups_text(counts: &[usize; GROUP_ORDER.len()]) -> Option<String> {
     (!parts.is_empty()).then(|| format!("Not ready: {}.", parts.join(" \u{b7} ")))
 }
 
+/// Games of systems that need no catalogue check, counted apart from those
+/// not checked yet and those checked without a match (owner 2027-01-01).
+fn no_check_needed_line(ui: &mut egui::Ui, state: &RuleState) {
+    let games = state.memoised("no check needed".to_owned(), || {
+        state
+            .rows
+            .iter()
+            .filter(|row| super::needs_no_catalogue_check(row) && !super::arcade_set(row))
+            .count()
+    });
+    if let Some(text) = no_check_needed_text(games) {
+        ui.label(
+            egui::RichText::new(text)
+                .size(page_kit::SMALL)
+                .color(blue::SECONDARY_TEXT),
+        );
+    }
+}
+
+fn no_check_needed_text(games: usize) -> Option<String> {
+    let (count, need) = match games {
+        0 => return None,
+        1 => ("1 game".to_owned(), "needs"),
+        many => (format!("{many} games"), "need"),
+    };
+    Some(format!(
+        "{count} {need} no catalogue check: ScummVM recognises its own games."
+    ))
+}
+
 fn extra_copies_line(ui: &mut egui::Ui, state: &RuleState, actions: &mut CardActions) {
     let extra = state.memoised("extra copies".to_owned(), || {
         state
@@ -1244,6 +1336,7 @@ fn table(
 ) {
     crate::gui_v2::frame_watch::timed("rename header", || header_line(ui, state, busy, actions));
     groups_line(ui, state);
+    no_check_needed_line(ui, state);
     extra_copies_line(ui, state, actions);
     if std::mem::take(&mut actions.confirm) {
         state.confirming = true;
@@ -1383,6 +1476,18 @@ fn table(
         state.overrides.insert(path, source);
         actions.rechoose = true;
     }
+    if let Some((path, choice)) = asks.name_decision {
+        // Nothing is saved where the library cannot be found; the page
+        // then asks again next time, which is the safe side.
+        if let Ok((database, _, _)) = state.locations() {
+            if let Some(saved) =
+                super::name_choice::decide(&mut state.saved_names, database, &path, choice)
+            {
+                state.row_due_when_saved(path, saved);
+            }
+            state.rows_made_again();
+        }
+    }
 }
 
 const PAGE_SIZES: [usize; 3] = [50, 100, 250];
@@ -1480,8 +1585,8 @@ fn checked_chip(
                 | super::NotReady::CheckedNoMatch
                 | super::NotReady::NoSuitableCatalogue),
             ),
-            "Not checked yet" | "Needs review",
-        ) => (group.label(), Chip::Neutral),
+            "Awaiting first check" | "Needs review",
+        ) => (group.chip(), Chip::Neutral),
         _ => chip,
     }
 }
@@ -1504,7 +1609,7 @@ fn row_chip(row: &RuleRow, left_out: bool) -> (&'static str, Chip) {
     } else if row.preview.is_err() && super::row_group(row) == G::LeftAsIs {
         ("Left as it is", Chip::Neutral)
     } else if row.preview.is_err() && super::row_group(row) == G::NotCheckedYet {
-        ("Not checked yet", Chip::Neutral)
+        ("Awaiting first check", Chip::Neutral)
     } else if row.preview.is_err() && super::row_group(row) == G::CannotRenameHere {
         ("Cannot be renamed here", Chip::Neutral)
     } else if keeps_name(row) {
@@ -1803,15 +1908,79 @@ fn row(
                 // so does one whose title alone can change; the typed name and
                 // the full facts open with the row's button.
                 let titled = collection && keeps_name(row);
-                if !row.candidates.is_empty() && (open || needs_review(row) || titled) {
+                // Names saved by the check count too: the preview of a game
+                // its lists disagree about offers none itself.
+                let as_chosen = super::name_choice::ready_as_chosen(&state.saved_names, row);
+                let saved_names =
+                    as_chosen || (needs_review(row) && state.saved_names.contains_key(&row.source));
+                if saved_names
+                    || (!row.candidates.is_empty() && (open || needs_review(row) || titled))
+                {
                     // One offer per line: a long catalogue name wraps inside its
                     // button instead of widening the page past the window (the
                     // Rename button and the status column were cut off).
-                    ui.vertical(|ui| {
-                        for candidate in &row.candidates {
-                            offer(ui, row, candidate, asks);
+                    let saved = state.saved_names.get(&row.source);
+                    let standing = super::name_choice::standing(&state.saved_names, &row.source);
+                    let choosing = as_chosen
+                        || (needs_review(row)
+                            && (saved.is_some() || super::name_choice::applies(row)));
+                    if let (true, Some(choice)) = (choosing, standing) {
+                        // Answered before and nothing changed since: said in
+                        // one line, and not asked again (owner 2027-01-01).
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(
+                                egui::RichText::new(super::name_choice::answered_words(choice))
+                                    .size(page_kit::SMALL)
+                                    .color(blue::SECONDARY_TEXT),
+                            );
+                            if ui.small_button(super::name_choice::ASK_AGAIN).clicked() {
+                                asks.name_decision = Some((row.source.clone(), None));
+                            }
+                        });
+                    } else if choosing {
+                        // Names its catalogues disagree about: side by side,
+                        // with the three answers.
+                        let names = match saved {
+                            Some(game) => super::name_choice::shown_saved(game),
+                            None => super::name_choice::shown_row(row),
+                        };
+                        use archivefs_core::dat::name_preference::OwnerChoice;
+                        let answer = super::name_choice::show(ui, &names);
+                        let choice = match answer {
+                            Some(super::name_choice::Answer::Use(at)) => {
+                                // The preview's own name of the same words is
+                                // the one the rename can apply.
+                                if let Some(candidate) =
+                                    row.candidates.iter().find(|c| c.stem == names[at].name)
+                                {
+                                    asks.chosen = Some((
+                                        row.source.clone(),
+                                        NameSource::Candidate(candidate.clone()),
+                                    ));
+                                }
+                                saved
+                                    .and_then(|game| game.candidates.get(at))
+                                    .map(|candidate| OwnerChoice::Use(candidate.key()))
+                            }
+                            Some(super::name_choice::Answer::KeepCurrent) => {
+                                if saved.is_none() {
+                                    asks.include = Some((row.source.clone(), false));
+                                }
+                                Some(OwnerChoice::KeepCurrent)
+                            }
+                            Some(super::name_choice::Answer::Later) => Some(OwnerChoice::Deferred),
+                            None => None,
+                        };
+                        if let (Some(choice), true) = (choice, saved.is_some()) {
+                            asks.name_decision = Some((row.source.clone(), Some(choice)));
                         }
-                    });
+                    } else {
+                        ui.vertical(|ui| {
+                            for candidate in &row.candidates {
+                                offer(ui, row, candidate, asks);
+                            }
+                        });
+                    }
                 }
                 if needs_review(row)
                     && let Some(ask) =
@@ -2064,7 +2233,7 @@ fn proposed_name(
                 )
             } else if why.starts_with(NOT_CHECKED) {
                 (
-                    "Not renamed: not checked against a catalogue yet".to_string(),
+                    "Not renamed: awaiting first check".to_string(),
                     Some(why.to_string()),
                 )
             } else {
@@ -2188,6 +2357,7 @@ fn advice(ui: &mut egui::Ui, state: &mut RuleState, busy: bool, actions: &mut Ca
             "No rule is entered yet, so there are no new names. Type it above, or use the catalogue names."
                 .to_owned()
         }
+        (0, 0) if arcade_words(state).is_some() => arcade_words(state).unwrap_or_default(),
         (0, 0) => state.memoised("kept".to_owned(), || kept_names(state)).map_or_else(
             || "Nothing is waiting to be renamed.".to_owned(),
             |[line, _]| line,

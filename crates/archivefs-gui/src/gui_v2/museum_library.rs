@@ -197,12 +197,43 @@ pub(super) struct InLibrary {
     running: Option<Receiver<Answer>>,
     answer: Option<Answer>,
     words: String,
+    /// The Museum was just entered: open it on the selected game, once the
+    /// look is done, when it has something for that game.
+    open_selected: bool,
+    /// The selected game the Museum has nothing for, to say so.
+    nothing_for: Option<i64>,
+}
+
+/// Whether one of the rows is this game: the row itself, or another copy of
+/// the same game that was folded into it.
+fn has_row(games: &[Found], id: i64, platform: &str, title: &str) -> bool {
+    let same = same_game_title(title);
+    games.iter().any(|found| {
+        found.id == id || (found.platform == platform && same_game_title(&found.title) == same)
+    })
 }
 
 impl InLibrary {
     /// Each exhibit's copies; `None` until the first look is done.
     pub(super) fn copies(&self) -> Option<Arc<Copies>> {
         self.answer.as_ref().map(|answer| answer.copies.clone())
+    }
+
+    /// The Museum was entered from another page.
+    pub(super) fn entered(&mut self) {
+        self.open_selected = true;
+        self.nothing_for = None;
+    }
+
+    /// Whether the Museum has an entry for this game; `None` while looking.
+    fn has(&self, game: &Game) -> Option<bool> {
+        let answer = self.answer.as_ref()?;
+        Some(has_row(
+            &answer.games,
+            game.archive.id,
+            &game.platform,
+            &game.title,
+        ))
     }
 
     /// Starts a look when the library or the list is another one than last
@@ -448,12 +479,59 @@ impl App {
         if !self.follow_discoveries(ui.ctx()) {
             return;
         }
+        self.museum_open_selected();
+        let library = self.library.clone();
         let known = &mut self.cheats_centre.known;
         // One game's exhibits are open: they come first on the page.
         if known.museum_game().is_some() {
-            known.update_museum_game(&self.library);
-        } else if let Some(game) = known.in_library.show(ui) {
-            known.set_museum_game(self.library.game(game));
+            known.update_museum_game(&library);
+            return;
+        }
+        if let Some(game) = (known.in_library.nothing_for).and_then(|id| library.game(id)) {
+            wrapped_text(
+                ui,
+                &format!(
+                    "Not available for this game: the Museum has nothing for {} yet. The whole \
+                     Museum is shown; {} stays your selected game.",
+                    game.shown_title(),
+                    game.shown_title()
+                ),
+                kit::SMALL,
+                false,
+            );
+        }
+        if let Some(game) = known.in_library.show(ui) {
+            known.set_museum_game(library.game(game));
+            known.in_library.nothing_for = None;
+            // The game opened here is the selected game on every page.
+            self.select_game(game);
+        }
+    }
+
+    /// On entering the Museum: the selected game's exhibits open by
+    /// themselves, so the game is not picked again. A game the Museum has
+    /// nothing for is said so, and stays selected.
+    fn museum_open_selected(&mut self) {
+        if !self.cheats_centre.known.in_library.open_selected {
+            return;
+        }
+        let selected = self.selected_game();
+        let library = self.library.clone();
+        let known = &mut self.cheats_centre.known;
+        let game = selected.and_then(|id| library.game(id));
+        let (Some(game), None) = (game, known.museum_game()) else {
+            // No selected game, or a page opened the Museum on a game itself.
+            known.in_library.open_selected = false;
+            return;
+        };
+        let Some(has) = known.in_library.has(game) else {
+            return;
+        };
+        known.in_library.open_selected = false;
+        if has {
+            known.set_museum_game(Some(game));
+        } else {
+            known.in_library.nothing_for = selected;
         }
     }
 }

@@ -118,6 +118,9 @@ fn show_copies(
     let mut pressed = None;
     for copy in copies {
         let name = &copy.emulator;
+        if super::setup_target::hides(ui.ctx(), name) {
+            continue;
+        }
         let id = name.to_ascii_lowercase();
         let state = opened.get(&id);
         let running = matches!(state, Some(Opened::Opening | Opened::Open(_)));

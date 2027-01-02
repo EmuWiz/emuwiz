@@ -7,7 +7,7 @@ class Bridge(unittest.TestCase):
     def setUp(self):
         self.root = tempfile.mkdtemp(prefix='rosetta-bridge-test-')
         os.makedirs(self.root + '/tools')   # only the shippable bundle: the bridge must not need the private research engine
-        for name in ('rosetta_bridge.py', 'rosetta_providers.py', 'rosetta_systems.py'): shutil.copy(os.path.join(HERE, name), self.root + '/tools/' + name)
+        for name in ('rosetta_bridge.py', 'rosetta_providers.py', 'rosetta_systems.py', 'rosetta_record.py'): shutil.copy(os.path.join(HERE, name), self.root + '/tools/' + name)
         self.jobs = self.root + '/research/centre/jobs'
         os.makedirs(self.jobs + '/J1')
         with open(self.jobs + '/J1/log.txt', 'w') as f:

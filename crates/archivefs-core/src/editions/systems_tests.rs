@@ -1006,3 +1006,30 @@ fn sequels_and_subtitle_only_matches_are_checked_one_game_at_a_time() {
     assert_eq!(batch(false), ["6"], "only the same title");
     assert_eq!(batch(true), ["6"], "not even with likely ones included");
 }
+
+/// Each saved member is looked up, not searched for: with thousands of
+/// suggestions in a large library a search for each took over a minute.
+#[test]
+fn a_large_library_with_many_suggestions_is_grouped_quickly() {
+    let titles: Vec<String> = (0..20_000).map(|n| format!("Game {n}")).collect();
+    let games: Vec<(i64, &str, &str, bool)> = titles
+        .iter()
+        .enumerate()
+        .flat_map(|(n, title)| {
+            let id = n as i64 * 2;
+            [
+                (id, "NES", title.as_str(), true),
+                (id + 1, "SNES", title.as_str(), true),
+            ]
+        })
+        .collect();
+    let mut lib = Library::new(&games);
+    for (id, ..) in &games {
+        lib = lib.romm(*id, &(id / 2).to_string(), HASH);
+    }
+    let started = std::time::Instant::now();
+    let view = lib.view(&Decisions::default());
+    assert_eq!(view.suggestions.len(), titles.len());
+    // Searching needed 40,000 times 40,000 comparisons, minutes in a test build.
+    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+}

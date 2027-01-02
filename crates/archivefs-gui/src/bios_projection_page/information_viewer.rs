@@ -59,6 +59,8 @@ pub(crate) struct FirmwareInformationViewer {
     installed: Option<EmulatorInventory>,
     installed_generation: u64,
     cache: Option<(ViewKey, PlatformFirmwareView)>,
+    /// The same answer for one emulator's own page.
+    emulator_cache: Option<(ViewKey, Vec<FirmwareRow>)>,
     navigation: Option<FirmwareNavigation>,
     /// The game this page was last opened for from its "Check BIOS /
     /// Firmware", so the platform is chosen once and the player can switch.
@@ -75,6 +77,7 @@ impl Default for FirmwareInformationViewer {
             installed: None,
             installed_generation: 0,
             cache: None,
+            emulator_cache: None,
             navigation: None,
             opened_for: None,
         }
@@ -219,6 +222,72 @@ impl FirmwareInformationViewer {
         .default_open(true)
         .show(ui, |ui| self.show_body(ui, inventory, inventory_generation));
         ui.separator();
+    }
+
+    /// The BIOS files one emulator uses, on its own page: what the last look
+    /// at the BIOS folder found, never a new look. Draws nothing for an
+    /// emulator EmuWiz's table doesn't list. Returns whether BIOS Setup was
+    /// asked for; it then opens at this emulator's system.
+    pub(crate) fn show_for_emulator(
+        &mut self,
+        ui: &mut egui::Ui,
+        inventory: Option<&BiosMasterInventory>,
+        inventory_generation: u64,
+    ) -> bool {
+        use crate::gui_v2::setup_target::hides;
+        let Some(platform) = FIRMWARE_PLATFORMS
+            .iter()
+            .find(|platform| platform.adapters.iter().any(|id| !hides(ui.ctx(), id)))
+        else {
+            return false;
+        };
+        let key = ViewKey {
+            platform: platform.key,
+            inventory: inventory_generation,
+            catalogue: self.catalogue_generation,
+            installed: self.installed_generation,
+        };
+        if self.emulator_cache.as_ref().map(|(cached, _)| *cached) != Some(key) {
+            let rows = platform_firmware_view(
+                platform,
+                inventory,
+                self.catalogue.as_ref().map(|catalogue| &catalogue.snapshot),
+                self.installed.as_ref(),
+            )
+            .rows;
+            self.emulator_cache = Some((key, rows));
+        }
+        let (_, rows) = self.emulator_cache.as_ref().expect("filled above");
+        let own: Vec<&FirmwareRow> = rows
+            .iter()
+            .filter(|row| row.mapped_emulator.is_some_and(|id| !hides(ui.ctx(), id)))
+            .collect();
+        if own.is_empty() {
+            return false;
+        }
+        ui.separator();
+        ui.heading("BIOS and system files");
+        for row in &own {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(&row.name);
+                ui.colored_label(state_colour(row.state), plain_state(row.state));
+            });
+        }
+        if own
+            .iter()
+            .all(|row| row.state == FirmwareRowState::NotRequired)
+        {
+            return false;
+        }
+        ui.small("This is about your BIOS folder. The top of this page says whether the emulator can play now.");
+        let open = ui
+            .button("Open BIOS Setup")
+            .on_hover_text("Choose your BIOS folder and see what each file is for.")
+            .clicked();
+        if open {
+            self.select_platform(platform.key);
+        }
+        open
     }
 
     fn show_body(
@@ -390,6 +459,26 @@ pub(crate) fn state_label(state: FirmwareRowState) -> &'static str {
         FirmwareRowState::ExternalInstall => "Installed through the emulator",
         FirmwareRowState::NotInspected => "Not inspected",
         FirmwareRowState::Unknown => "Unknown",
+    }
+}
+
+/// [`state_label`] for one emulator's page, where "Missing" alone would read as
+/// missing from the emulator: only the BIOS folder was looked at.
+fn plain_state(state: FirmwareRowState) -> &'static str {
+    match state {
+        FirmwareRowState::Verified => "In your BIOS folder, and it is the right file",
+        FirmwareRowState::FilenameOnly => {
+            "In your BIOS folder by name; its content was not checked"
+        }
+        FirmwareRowState::Incompatible => "In your BIOS folder, but it is not the right file",
+        FirmwareRowState::MultipleCandidates => {
+            "Several files in your BIOS folder could be this one"
+        }
+        FirmwareRowState::Missing => "Not in your BIOS folder",
+        FirmwareRowState::NotRequired => "Not needed",
+        FirmwareRowState::ExternalInstall => "Installed through the emulator itself",
+        FirmwareRowState::NotInspected => "No BIOS folder looked at yet",
+        FirmwareRowState::Unknown => "Not known",
     }
 }
 

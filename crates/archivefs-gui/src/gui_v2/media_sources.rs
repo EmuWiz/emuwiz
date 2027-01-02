@@ -89,6 +89,8 @@ pub(super) struct ProviderStats {
     pub launchbox_matched_games: usize,
     /// Games given pictures from RetroArch's own thumbnail folders.
     pub retroarch_thumbnail_games: usize,
+    /// Games with a picture in a folder beside them, found by file name.
+    pub beside_games: usize,
     /// Catalogue rows associated with a RomM record only through the
     /// game-folder wrapper rule (no exact path record).
     pub romm_wrapper_matches: usize,
@@ -197,6 +199,68 @@ pub(super) struct MediaIndex {
     /// picture was used, or why none was.
     pub esde_title_notes: HashMap<i64, &'static str>,
     pub(super) fallback_sources: String,
+    /// Pictures from folders beside the games that had to be listed first:
+    /// filled in once, after the index is in use, for games with none.
+    pub(super) late: std::sync::OnceLock<Late>,
+}
+
+/// See [`MediaIndex::late`].
+#[derive(Default)]
+pub(super) struct Late {
+    pub covers: HashMap<i64, Source>,
+    pub screenshots: HashMap<i64, Vec<Source>>,
+}
+
+impl Late {
+    pub fn is_empty(&self) -> bool {
+        self.covers.is_empty() && self.screenshots.is_empty()
+    }
+}
+
+/// The second pass: folders beside the games are listed (or their kept
+/// listing reused) and games the index has no cover or screenshot for get the
+/// picture named after them. Slow drives are waited for here, never by the
+/// index itself; a person at the window comes first.
+pub(super) fn late_beside_games(
+    index: &MediaIndex,
+    library: &Library,
+    stop: &Arc<AtomicBool>,
+) -> Late {
+    use archivefs_core::metadata_aggregation::AssetKind;
+    let mut late = Late::default();
+    let mut beside =
+        archivefs_core::metadata_engine::beside_games::BesideGames::open().stopped_by(stop.clone());
+    let mut since = Instant::now();
+    for (position, game) in library.games.iter().enumerate() {
+        if position % PACE_EVERY == 0 {
+            archivefs_core::dat::auto_identify::pace_for_a_person(&mut since, stop);
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return Late::default();
+            }
+        }
+        let id = game.archive.id;
+        let (cover, screenshot) = (
+            index.covers.contains_key(&id),
+            index.screenshots.contains_key(&id),
+        );
+        for picture in beside.for_game(&game.archive.absolute_path) {
+            match picture.kind {
+                AssetKind::CoverFront if !cover => {
+                    late.covers.insert(id, Source::Local(picture.path));
+                }
+                AssetKind::Screenshot if !screenshot => {
+                    late.screenshots
+                        .insert(id, vec![Source::Local(picture.path)]);
+                }
+                _ => {}
+            }
+        }
+    }
+    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+        return Late::default();
+    }
+    beside.remember_folders();
+    late
 }
 
 /// Games between two looks at whether a person is waiting on the window.
@@ -483,8 +547,14 @@ impl MediaIndex {
 
     pub fn source(&self, game: i64, kind: Kind) -> Option<&Source> {
         match kind {
-            Kind::Cover => self.covers.get(&game),
-            Kind::Screenshot(index) => self.screenshots.get(&game)?.get(index),
+            Kind::Cover => self
+                .covers
+                .get(&game)
+                .or_else(|| self.late.get()?.covers.get(&game)),
+            Kind::Screenshot(index) => match self.screenshots.get(&game) {
+                Some(found) => found.get(index),
+                None => self.late.get()?.screenshots.get(&game)?.get(index),
+            },
         }
     }
     pub fn discover(library: &Library) -> Self {
@@ -739,6 +809,12 @@ impl MediaIndex {
         // person is at the window it works at a quarter of its pace, in the
         // gaps between small steps, and at full pace by itself otherwise.
         let mut since = Instant::now();
+        // Pictures the collection keeps in folders beside its games, used
+        // where they are and found by the game's file name.
+        // Only listings kept from before are used here: a folder that has to
+        // be listed is left to [`late_beside_games`], after the index is shown.
+        let mut beside_games =
+            archivefs_core::metadata_engine::beside_games::BesideGames::open_kept_only();
         for (position, game) in library.games.iter().enumerate() {
             if position % PACE_EVERY == 0 {
                 archivefs_core::dat::auto_identify::pace_for_a_person(&mut since, stop);
@@ -771,6 +847,7 @@ impl MediaIndex {
                 }
                 _ => Vec::new(),
             };
+            let beside_found = beside_games.for_game(path);
             // No provider can contribute to this row. Its neutral local-only
             // projection and generic diagnostic are generated for selection,
             // rather than retaining identical scaffolding for every game.
@@ -779,6 +856,7 @@ impl MediaIndex {
                 && !esde_by_platform.contains_key(game.platform.as_str())
                 && launchbox.is_empty()
                 && thumbnails_found.is_empty()
+                && beside_found.is_empty()
                 && game.screenscraper.is_none()
                 && engine_input.is_none()
             {
@@ -981,6 +1059,28 @@ impl MediaIndex {
                 sources.push_str(" RetroArch's thumbnail folder has pictures for this game.");
                 index.stats.retroarch_thumbnail_games += 1;
                 artwork_candidates.extend(local_thumbnail_candidates(thumbnails_found));
+            }
+            if !beside_found.is_empty() {
+                external_match = true;
+                sources.push_str(" A folder beside the game has pictures named after it.");
+                index.stats.beside_games += 1;
+                artwork_candidates.extend(beside_found.into_iter().map(|picture| {
+                    (
+                        ArtworkCandidate {
+                            kind: picture.kind,
+                            path: picture.path.clone(),
+                            cached: true,
+                            provenance: Provenance {
+                                provider: Provider::Local,
+                                source_class: SourceClass::LocalEvidence,
+                                retrieved_at_unix_seconds: 0,
+                                detail: picture.detail,
+                                cache_path: Some(picture.path.clone()),
+                            },
+                        },
+                        Source::Local(picture.path),
+                    )
+                }));
             }
             if let Some(record) = matched_record {
                 index.stats.romm_matched_games += 1;
@@ -1369,6 +1469,35 @@ impl MediaIndex {
 /// It is refused whenever the association is not one-to-one: a record with
 /// several possible wrapper folders, or a wrapper row that several records
 /// (or a record that several rows) could claim.
+/// Everything the index reads from the library's own rows, as one number.
+/// Two libraries with the same number give the same index, as far as the
+/// library goes; what the providers hold is not part of it.
+pub(super) fn inputs_of(library: &Library) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    library.games.len().hash(&mut hasher);
+    for game in &library.games {
+        game.archive.id.hash(&mut hasher);
+        game.archive.absolute_path.hash(&mut hasher);
+        game.archive.size_bytes.hash(&mut hasher);
+        game.title.hash(&mut hasher);
+        game.platform.hash(&mut hasher);
+        game.dat_exact.is_some().hash(&mut hasher);
+        if let Some(hashes) = &game.dat_exact_hashes {
+            hashes.sha1.hash(&mut hasher);
+        }
+        if let Some(content) = game.verified_content.as_deref() {
+            content.names.hash(&mut hasher);
+            content.sha1.hash(&mut hasher);
+            content.sha256.hash(&mut hasher);
+        }
+        if let Some(found) = &game.screenscraper {
+            format!("{found:?}").hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
 pub(super) fn wrapper_record_matches(
     library: &Library,
     records: &HashMap<PathBuf, Arc<ExternalIdentityRecord>>,

@@ -441,6 +441,9 @@ pub struct RepairReport {
     pub already: usize,
     /// Steps that could not be made, with why. Nothing was overwritten.
     pub failed: Vec<(PathBuf, String)>,
+    /// Steps not made because a file is not what the preview took it for;
+    /// each stays exactly as it is and is no part of this repair or its Undo.
+    pub left: Vec<(PathBuf, String)>,
     pub conflicts: Vec<(PathBuf, PathBuf)>,
     /// Files the preview took as the same by their size that are not; both
     /// were kept.
@@ -452,28 +455,73 @@ pub struct RepairReport {
     pub needed_nothing: usize,
 }
 
-/// `record` is the file that says which steps this repair itself started and
-/// finished: a picture that merely looks like a step's result proves nothing.
-fn carry_out(plan: &RepairPlan, record: &Path) -> RepairReport {
-    let mut report = RepairReport {
-        conflicts: plan.conflicts.clone(),
-        ..RepairReport::default()
-    };
+const NOT_AS_SHOWN: &str = "it is not the file the preview showed; left as it is";
+const NO_COPY: &str = "its copy is not in place; it stays";
+const IN_THE_WAY: &str = "a different file is in its place; both are kept";
+
+/// Whether `path` is known not to be the planned file: it can be read and is
+/// another, or its folder can be read and it is not there. A file or folder
+/// that cannot be read (a drive that went away) is not known to differ.
+fn differs_for_good(path: &Path, sha256: &str) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => checksum(path).is_some_and(|sum| sum != sha256),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => path
+            .parent()
+            .is_some_and(|folder| std::fs::read_dir(folder).is_ok()),
+        Err(_) => false,
+    }
+}
+
+/// Whether the files show step `number` of `plan` as made.
+fn shows(plan: &RepairPlan, number: usize) -> bool {
+    let step = &plan.steps[number];
+    let has = |path: &Path| checksum(path).as_deref() == Some(step.sha256.as_str());
+    match step.kind {
+        StepKind::GiveWay => step.quarantine.as_deref().is_some_and(has),
+        _ => has(&step.to),
+    }
+}
+
+/// The steps of a recorded `plan` that its record shows this repair made: one
+/// it finished, or one it began whose result is there.
+fn made_by_record(plan: &RepairPlan, record: &Path) -> BTreeSet<usize> {
     let text = std::fs::read_to_string(record).unwrap_or_default();
     let numbers = |mark: char| -> BTreeSet<usize> {
         text.lines()
             .filter_map(|line| line.strip_prefix(mark)?.parse().ok())
+            .filter(|number| *number < plan.steps.len())
             .collect()
     };
-    let (began, ended) = (numbers('b'), numbers('d'));
-    let shows = |number: usize| {
+    let (began, mut made) = (numbers('b'), numbers('d'));
+    for number in began {
         let step = &plan.steps[number];
-        let has = |path: &Path| checksum(path).as_deref() == Some(step.sha256.as_str());
-        match step.kind {
-            StepKind::GiveWay => step.quarantine.as_deref().is_some_and(has),
-            _ => has(&step.to),
+        if shows(plan, number) && (step.kind == StepKind::Copy || !there(&step.from)) {
+            made.insert(number);
         }
+    }
+    made
+}
+
+/// What a run of a plan came to.
+struct Run {
+    report: RepairReport,
+    /// The steps that are made now, by this run or before it.
+    made: BTreeSet<usize>,
+    /// Every step not made is one no later run of this plan can make.
+    settled: bool,
+}
+
+/// `record` is the file that says which steps this repair itself started and
+/// finished: a picture that merely looks like a step's result proves nothing.
+fn carry_out(plan: &RepairPlan, record: &Path) -> Run {
+    let mut report = RepairReport {
+        conflicts: plan.conflicts.clone(),
+        ..RepairReport::default()
     };
+    let mut made = BTreeSet::new();
+    let mut settled = true;
+    let by_record = plan.recorded.then(|| made_by_record(plan, record));
+    let shows = |number: usize| shows(plan, number);
     // A plan saved before there was a record is still read by what is there.
     let moved_on = |number: usize, path: &Path| {
         plan.steps[number + 1..]
@@ -488,35 +536,38 @@ fn carry_out(plan: &RepairPlan, record: &Path) -> RepairReport {
         })
         .flatten();
     for (number, step) in plan.steps.iter().enumerate() {
-        let done = if plan.recorded {
-            ended.contains(&number)
-                || (began.contains(&number)
-                    && shows(number)
-                    && (step.kind == StepKind::Copy || !there(&step.from)))
-        } else {
-            shows(number) || reached.is_some_and(|last| number < last && moved_on(number, &step.to))
+        let done = match &by_record {
+            Some(made) => made.contains(&number),
+            None => {
+                shows(number)
+                    || reached.is_some_and(|last| number < last && moved_on(number, &step.to))
+            }
         };
         if done {
             report.already += 1;
+            made.insert(number);
             continue;
         }
         if checksum(&step.from).as_deref() != Some(step.sha256.as_str()) {
-            let why = "it is not the file the preview showed; left as it is";
-            report.failed.push((step.from.clone(), why.to_string()));
+            settled &= differs_for_good(&step.from, &step.sha256);
+            report
+                .failed
+                .push((step.from.clone(), NOT_AS_SHOWN.to_string()));
             continue;
         }
         let ready = match step.kind {
             StepKind::GiveWay if checksum(&step.to).as_deref() != Some(step.sha256.as_str()) => {
-                Err("its copy is not in place; it stays")
+                settled &= differs_for_good(&step.to, &step.sha256);
+                Err(NO_COPY)
             }
-            StepKind::Copy | StepKind::Move if there(&step.to) => {
-                Err("a different file is in its place; both are kept")
-            }
+            StepKind::Copy | StepKind::Move if there(&step.to) => Err(IN_THE_WAY),
             _ => Ok(()),
         };
-        let result = ready
-            .map_err(str::to_string)
-            .and_then(|()| note(record, 'b', number))
+        if let Err(why) = ready {
+            report.failed.push((step.from.clone(), why.to_string()));
+            continue;
+        }
+        let result = note(record, 'b', number)
             .and_then(|()| match step.kind {
                 StepKind::GiveWay => quarantine(step),
                 StepKind::Copy => copy_new(&step.from, &step.to).map_err(|error| error.to_string()),
@@ -526,11 +577,31 @@ fn carry_out(plan: &RepairPlan, record: &Path) -> RepairReport {
             })
             .and_then(|()| note(record, 'd', number));
         match result {
-            Ok(()) => report.made += 1,
-            Err(why) => report.failed.push((step.from.clone(), why)),
+            Ok(()) => {
+                report.made += 1;
+                made.insert(number);
+            }
+            Err(why) => {
+                // The drive or the record may be back later: run it again.
+                settled = false;
+                report.failed.push((step.from.clone(), why));
+            }
         }
     }
-    report
+    Run {
+        report,
+        made,
+        settled,
+    }
+}
+
+/// Takes out of `plan` every step that is not in `made`.
+fn keep_made(plan: &mut RepairPlan, made: &BTreeSet<usize>) {
+    let mut number = 0;
+    plan.steps.retain(|_| {
+        number += 1;
+        made.contains(&(number - 1))
+    });
 }
 
 /// Adds one line to the record, on disk before anything else happens.
@@ -685,17 +756,35 @@ pub fn repair(
         });
     }
     save(journal_dir, &plan)?;
-    let mut report = carry_out(&plan, &record_of(journal_dir, operation)?);
-    if report.failed.is_empty() {
-        // Settled first: cut short here, the next run resumes this repair and
-        // settles again.
-        let dropped = settle::settle(journal_dir, &plan)?;
-        let there: BTreeSet<&PathBuf> = plan.same_size_there.iter().collect();
-        report.same_size_there = dropped.iter().filter(|file| there.contains(file)).count();
-        report.needed_nothing = dropped.len() - report.same_size_there;
-        plan.finished = true;
+    let run = carry_out(&plan, &record_of(journal_dir, operation)?);
+    let mut report = run.report;
+    if !report.failed.is_empty() && !run.settled {
+        // Something may work on another run: the repair stays unfinished.
+        return Ok(report);
+    }
+    // A step whose files are not what the preview took them for can never be
+    // made as planned. It is left as it is, with why, and is no step of this
+    // repair: the repair ends, its Undo takes back exactly what it made, and
+    // a later preview plans afresh for what is still outstanding.
+    report.left = std::mem::take(&mut report.failed);
+    if !report.left.is_empty() {
+        keep_made(&mut plan, &run.made);
+        for (file, why) in &report.left {
+            if !plan.left.iter().any(|(left, _)| left == file) {
+                plan.left.push((file.clone(), why.clone()));
+            }
+        }
+        plan.left.sort();
         save(journal_dir, &plan)?;
     }
+    // Settled first: cut short here, the next run resumes this repair and
+    // settles again.
+    let dropped = settle::settle(journal_dir, &plan)?;
+    let there: BTreeSet<&PathBuf> = plan.same_size_there.iter().collect();
+    report.same_size_there = dropped.iter().filter(|file| there.contains(file)).count();
+    report.needed_nothing = dropped.len() - report.same_size_there;
+    plan.finished = true;
+    save(journal_dir, &plan)?;
     Ok(report)
 }
 
@@ -853,13 +942,19 @@ pub fn take_back(journal_dir: &Path, operation: &str) -> Result<RepairReport, St
 /// their names, and a copy it made is removed only while it is still that copy.
 pub fn undo(journal_dir: &Path, operation: &str) -> Result<RepairReport, String> {
     let mut all = rounds(journal_dir, operation)?;
-    let Some(plan) = all.pop() else {
+    let Some(mut plan) = all.pop() else {
         return Ok(RepairReport::default());
     };
-    // A repair cut short is finished first: which of its steps ran cannot be
-    // told from the files once two of them hold the same bytes.
-    if !plan.finished
+    if !plan.finished && plan.recorded {
+        // A repair cut short: only what its record shows it made is put back.
+        let made = made_by_record(&plan, &record_of(journal_dir, operation)?);
+        keep_made(&mut plan, &made);
+    } else if !plan.finished
+        // One saved before there was a record is finished first: which of
+        // its steps ran cannot be told from the files once two of them hold
+        // the same bytes.
         && let Some((file, why)) = carry_out(&plan, &record_of(journal_dir, operation)?)
+            .report
             .failed
             .first()
     {

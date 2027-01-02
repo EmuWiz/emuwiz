@@ -407,3 +407,32 @@ fn a_system_read_from_the_file_is_not_said_to_come_from_its_location() {
         assert_eq!(system.note.as_deref(), Some(said));
     }
 }
+
+#[test]
+fn a_disk_for_two_computers_names_the_other_and_keeps_its_system() {
+    use crate::gui_v2::game_detail_facts::{Sources, facts};
+    use archivefs_core::ipf_info::OtherSystems;
+    let game = Game::from_archive(archive(7, "Fixture", Some("Amiga")));
+    for (this_too, said) in [
+        (true, "The disk is also for Atari ST."),
+        (false, "The disk itself says it is for Atari ST."),
+    ] {
+        let detail = Detail {
+            other_systems: Some(OtherSystems {
+                named: vec!["AtariST"],
+                this_too,
+            }),
+            ..checked(7, true)
+        };
+        let sources = Sources {
+            detail: Some(&detail),
+            ..Sources::default()
+        };
+        let system = facts(&game, sources).remove(0);
+        assert_eq!(system.value, "Amiga");
+        assert!(
+            system.note.as_deref().unwrap().ends_with(said),
+            "{system:?}"
+        );
+    }
+}

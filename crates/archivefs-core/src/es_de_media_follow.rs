@@ -393,6 +393,7 @@ pub fn apply(plan: &MediaPlan) -> RelinkReport {
         skipped: plan.refused.clone(),
         ..RelinkReport::default()
     };
+    let listings = crate::metadata_engine::beside_games::BeforeRenames::note(&plan.renames);
     for (at, (from, to)) in plan.renames.iter().enumerate() {
         if let Some(parent) = to.parent()
             && let Err(error) = std::fs::create_dir_all(parent)
@@ -421,6 +422,9 @@ pub fn apply(plan: &MediaPlan) -> RelinkReport {
                 .skipped
                 .push((from.clone(), format!("not renamed: {error}"))),
         }
+    }
+    if let Some(listings) = listings {
+        listings.made(&report.rewritten);
     }
     report
 }

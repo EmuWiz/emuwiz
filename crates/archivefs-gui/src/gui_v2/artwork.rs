@@ -272,6 +272,8 @@ pub(super) struct Artwork {
     pub failures: u64,
     pub cancelled: u64,
     pub index_loading: bool,
+    /// The pictures found after the index was shown have been taken up.
+    late_taken: bool,
     /// The index was built read-only; the thumbnail-cache eviction is owed.
     trim_pending: bool,
     pub paused: bool,
@@ -356,10 +358,11 @@ impl Artwork {
                         // Tidying the cache never costs the index just built.
                         let _ = std::panic::catch_unwind(|| thumbnail::trim_cache(&root));
                     }
+                    let index = Arc::new(index);
                     if index_answers
                         .send(Reply::Index {
                             generation: request.generation,
-                            index: Arc::new(index),
+                            index: index.clone(),
                         })
                         .is_err()
                     {
@@ -370,6 +373,23 @@ impl Artwork {
                         request.generation
                     );
                     context.request_repaint();
+                    // The index is in use now. Folders beside the games that
+                    // still have to be listed are read after it, so a slow
+                    // drive never holds the index back.
+                    let late = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        crate::gui_v2::media_sources::late_beside_games(
+                            &index,
+                            &request.library,
+                            &request.stop,
+                        )
+                    }))
+                    .unwrap_or_default();
+                    if !request.stop.load(Ordering::Relaxed)
+                        && !late.is_empty()
+                        && index.late.set(late).is_ok()
+                    {
+                        context.request_repaint();
+                    }
                 }
             });
         }
@@ -448,6 +468,7 @@ impl Artwork {
             generation: 0,
             cache,
             pictures: HashMap::new(),
+            late_taken: false,
             failed_at: HashMap::new(),
             failure_retry: FAILURE_RETRY,
             pending: HashMap::new(),
@@ -486,6 +507,7 @@ impl Artwork {
         self.index_stop = Arc::default();
         self.pending.clear();
         self.index = None;
+        self.late_taken = false;
         self.index_loading = true;
         self.pictures.clear();
         self.last_seen.clear();
@@ -537,6 +559,19 @@ impl Artwork {
                 context.request_repaint();
             }
             _ => {}
+        }
+        // Pictures found beside the games after the index was shown: a game
+        // answered "no picture" before is asked again, once.
+        if !self.late_taken
+            && self
+                .index
+                .as_ref()
+                .is_some_and(|index| index.late.get().is_some())
+        {
+            self.late_taken = true;
+            self.pictures
+                .retain(|_, picture| !matches!(picture, Picture::Missing));
+            context.request_repaint();
         }
         // Bound uploads per frame; the bounded reply channel supplies backpressure.
         for _ in 0..4 {
@@ -778,6 +813,33 @@ fn resolve(
     )
 }
 
+/// A RomM picture read from the media folder the person mapped, before RomM's
+/// address, token or reachability matter: what is on this computer is shown
+/// while RomM is off or down. Nothing in that folder is changed.
+fn from_mapped_folder(
+    request: &Request,
+    cache: &archivefs_core::identity_source::artwork::ArtworkCache,
+    picture: &archivefs_core::identity_source::artwork::ArtworkRequest<'_>,
+) -> Option<archivefs_core::identity_source::artwork::CachedThumbnail> {
+    use archivefs_core::identity_source::romm::media_mapping::validate_romm_media_mapping;
+    let mapping = request.index.settings.source.media_mapping.as_ref()?;
+    let mapping = validate_romm_media_mapping(mapping).ok()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    cache
+        .fetch_mapped(
+            &mapping,
+            &request.index.server,
+            picture,
+            now,
+            Some(&request.cancel),
+        )
+        .ok()
+        .flatten()
+}
+
 /// The resolver with its network seams injected: name resolution and the HTTP
 /// transport. Production passes the system resolver and `ureq`; tests pass
 /// fakes, so no test depends on a developer's DNS or on a real RomM.
@@ -845,10 +907,11 @@ where
             timings.cache_hit = cached.is_some();
             let thumbnail = if let Some(cached) = cached {
                 cached
+            } else if !request.remote {
+                return Ok(None);
+            } else if let Some(mapped) = from_mapped_folder(request, &cache, &request_art) {
+                mapped
             } else {
-                if !request.remote {
-                    return Ok(None);
-                }
                 let settings = &request.index.settings.source;
                 if !settings.enabled {
                     return Err(ResolveFailure {
@@ -1915,6 +1978,60 @@ mod tests {
             other => panic!("cached cover must still show: {:?}", state_of(&other)),
         }
         assert_eq!((resolver.calls(), offline.inner.calls()), (0, 0));
+    }
+
+    /// A cover in the mapped RomM folder is on this computer: it is shown with
+    /// RomM switched off, its token gone or the server down, without a request
+    /// and without touching the folder.
+    #[test]
+    fn a_cover_in_the_mapped_romm_folder_is_shown_while_romm_is_off_or_down() {
+        use archivefs_core::identity_source::romm::media_mapping::RommMediaMapping;
+        for (enabled, token_kept, down) in [
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let media = directory.path().join("media");
+            std::fs::create_dir(&media).unwrap();
+            let cover = media.join("cover.png");
+            image::RgbaImage::from_pixel(8, 8, image::Rgba([10, 200, 30, 255]))
+                .save(&cover)
+                .unwrap();
+            let before = std::fs::read(&cover).unwrap();
+            let mut request = remote_request(directory.path(), "http://192.168.1.50:8080", enabled);
+            Arc::get_mut(&mut request.index)
+                .unwrap()
+                .settings
+                .source
+                .media_mapping = Some(RommMediaMapping {
+                provider_prefix: "/".into(),
+                local_root: media.clone(),
+            });
+            if !token_kept {
+                std::fs::remove_file(directory.path().join("token")).unwrap();
+            }
+            let health = health();
+            if down {
+                health.record(RommConnectivity::DnsFailure);
+            }
+            let transport = TimedTransport::new(FakeServer::failing(RommRequestError::Timeout));
+            let resolver = FakeResolver::failing();
+            let shown = resolve_with(&request, &transport, &resolver, &health);
+            assert!(
+                matches!(shown, Ok(Some(_))),
+                "{enabled} {token_kept} {down}: {:?}",
+                state_of(&shown)
+            );
+            assert_eq!((resolver.calls(), transport.inner.calls()), (0, 0));
+            assert_eq!(std::fs::read(&cover).unwrap(), before);
+            assert_eq!(std::fs::read_dir(&media).unwrap().count(), 1);
+            // Not in the folder and never fetched: still the honest failure.
+            std::fs::remove_file(&cover).unwrap();
+            std::fs::remove_dir_all(directory.path().join("identity")).unwrap();
+            let gone = resolve_with(&request, &transport, &resolver, &health);
+            assert!(gone.is_err(), "{enabled} {token_kept} {down}");
+        }
     }
 
     #[test]

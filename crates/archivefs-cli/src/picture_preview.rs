@@ -263,6 +263,16 @@ pub fn repair(args: Vec<String>) -> Result<String, Box<dyn std::error::Error>> {
             report.same_size_there, report.needed_nothing
         );
     }
+    if !report.left.is_empty() {
+        let _ = writeln!(
+            out,
+            "{} more could not be made because a file was not what the preview took it for. Each was left exactly as it is and is no part of this repair or its Undo; preview again to see what can still be done.",
+            report.left.len()
+        );
+    }
+    for (file, why) in &report.left {
+        let _ = writeln!(out, "LEFT\t{}\t{why}", file.display());
+    }
     for (file, why) in &report.failed {
         let _ = writeln!(out, "FAILED\t{}\t{why}", file.display());
     }

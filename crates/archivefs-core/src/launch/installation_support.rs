@@ -172,9 +172,7 @@ impl LaunchAssessment {
             .iter()
             .find(|(id, _)| id.eq_ignore_ascii_case(emulator_id))
             .map(|(_, detail)| detail.as_str())
-            .unwrap_or(
-                "no usable settings folder was found for it yet; start the emulator once so it creates one",
-            );
+            .unwrap_or(NEEDS_FIRST_START);
         LaunchSupport::NotLaunchableYet {
             reason: first.to_string(),
         }
@@ -199,6 +197,11 @@ impl LaunchAssessment {
         }
     }
 }
+
+/// Why a copy that was never opened cannot start games yet. A page that shows
+/// this reason can offer to open the copy.
+pub const NEEDS_FIRST_START: &str =
+    "no usable settings folder was found for it yet; start the emulator once so it creates one";
 
 /// Every root the assessment needs. Built from the environment in
 /// production and from a temp directory in tests.
@@ -420,14 +423,52 @@ pub fn assess(roots: &AssessmentRoots) -> LaunchAssessment {
     crate::emulator_install_choice::without_choice(|| assess_every_copy(roots))
 }
 
+/// The copies that can start `profile`. Two copies for one settings folder are
+/// a question for Play, never a reason for Emulator Setup to offer neither:
+/// each is then judged by itself, through the whole binding. The error is the
+/// one for the profile as a whole.
+fn each_copy<P: Clone, C: Clone, B, E>(
+    profile: &P,
+    copies: &[C],
+    only: impl Fn(&mut P, C),
+    resolve: impl Fn(&P) -> Result<B, E>,
+) -> Result<Vec<B>, E> {
+    let error = match resolve(profile) {
+        Ok(binding) => return Ok(vec![binding]),
+        Err(error) => error,
+    };
+    let found: Vec<B> = copies
+        .iter()
+        .filter_map(|copy| {
+            let mut one = profile.clone();
+            only(&mut one, copy.clone());
+            resolve(&one).ok()
+        })
+        .collect();
+    if found.is_empty() {
+        Err(error)
+    } else {
+        Ok(found)
+    }
+}
+
 fn assess_ppsspp(out: &mut LaunchAssessment, roots: &PpssppProfileDiscoveryRoots) {
     for profile in discover_ppsspp_profiles(roots)
         .profiles
         .iter()
         .filter(|p| p.eligible)
     {
-        match resolve_ppsspp_native_launch_binding(profile) {
-            Ok(binding) => out.add_resolved(PPSSPP.id, binding.executable, binding.installation),
+        match each_copy(
+            profile,
+            &profile.executable_candidates,
+            |one, copy| one.executable_candidates = vec![copy],
+            resolve_ppsspp_native_launch_binding,
+        ) {
+            Ok(copies) => {
+                for binding in copies {
+                    out.add_resolved(PPSSPP.id, binding.executable, binding.installation);
+                }
+            }
             Err(e) => out.add_blocker(PPSSPP.id, format!("{}: {}", e.detail, profile.provenance)),
         }
     }
@@ -441,8 +482,17 @@ fn assess_every_copy(roots: &AssessmentRoots) -> LaunchAssessment {
     if let Ok(discovery) = discover_pcsx2_profiles(&roots.pcsx2) {
         out.assessed.push(PCSX2.id);
         for profile in discovery.profiles.iter().filter(|p| p.eligible) {
-            match resolve_pcsx2_native_launch_binding(profile, &roots.pcsx2) {
-                Ok(binding) => out.add_resolved(PCSX2.id, binding.executable, binding.installation),
+            match each_copy(
+                profile,
+                &profile.executable_candidates,
+                |one, copy| one.executable_candidates = vec![copy],
+                |one| resolve_pcsx2_native_launch_binding(one, &roots.pcsx2),
+            ) {
+                Ok(copies) => {
+                    for binding in copies {
+                        out.add_resolved(PCSX2.id, binding.executable, binding.installation);
+                    }
+                }
                 Err(e) => {
                     out.add_blocker(PCSX2.id, format!("{}: {}", e.detail, profile.provenance))
                 }
@@ -455,9 +505,16 @@ fn assess_every_copy(roots: &AssessmentRoots) -> LaunchAssessment {
         .iter()
         .filter(|p| p.eligible)
     {
-        match resolve_duckstation_native_launch_binding(profile, &roots.duckstation) {
-            Ok(binding) => {
-                out.add_resolved(DUCKSTATION.id, binding.executable, binding.installation)
+        match each_copy(
+            profile,
+            &profile.executable_candidates,
+            |one, copy| one.executable_candidates = vec![copy],
+            |one| resolve_duckstation_native_launch_binding(one, &roots.duckstation),
+        ) {
+            Ok(copies) => {
+                for binding in copies {
+                    out.add_resolved(DUCKSTATION.id, binding.executable, binding.installation);
+                }
             }
             Err(e) => out.add_blocker(
                 DUCKSTATION.id,
@@ -473,8 +530,17 @@ fn assess_every_copy(roots: &AssessmentRoots) -> LaunchAssessment {
         .iter()
         .filter(|p| p.eligible)
     {
-        match resolve_melonds_native_launch_binding(profile) {
-            Ok(binding) => out.add_resolved(MELONDS.id, binding.executable, binding.installation),
+        match each_copy(
+            profile,
+            &profile.executable_candidates,
+            |one, copy| one.executable_candidates = vec![copy],
+            resolve_melonds_native_launch_binding,
+        ) {
+            Ok(copies) => {
+                for binding in copies {
+                    out.add_resolved(MELONDS.id, binding.executable, binding.installation);
+                }
+            }
             Err(e) => out.add_blocker(MELONDS.id, e.detail),
         }
     }
@@ -627,6 +693,59 @@ mod tests {
                 "{choice:?}: {flatpak_ok} {program_ok}"
             );
         }
+    }
+
+    /// Two copies of PCSX2 beside one settings folder: Play asks which one,
+    /// so Emulator Setup offers both; a program that is no longer runnable
+    /// is not offered.
+    #[cfg(unix)]
+    #[test]
+    fn two_copies_for_one_settings_folder_can_both_be_chosen() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _guard = crate::emulator_install_choice::test_guard();
+        let Some(mut roots) = AssessmentRoots::from_environment() else {
+            return;
+        };
+        let folder = tempfile::TempDir::new().unwrap();
+        let root = folder.path();
+        std::fs::create_dir_all(root.join("config/PCSX2/inis")).unwrap();
+        std::fs::create_dir_all(root.join("apps")).unwrap();
+        let copies: Vec<PathBuf> = ["v2.2.0", "v2.4.0", "v2.6.0"]
+            .iter()
+            .map(|version| root.join(format!("apps/pcsx2-{version}.AppImage")))
+            .collect();
+        for (program, mode) in copies.iter().zip([0o755, 0o755, 0o644]) {
+            std::fs::write(program, b"not executed").unwrap();
+            std::fs::set_permissions(program, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        roots.pcsx2 = Pcsx2ProfileDiscoveryRoots {
+            home: root.join("home"),
+            xdg_config_home: root.join("config"),
+            xdg_data_home: root.join("data"),
+            documents_home: root.join("home/Documents"),
+            flatpak_system_root: root.join("system-flatpak"),
+            appimage_directory: None,
+            portable_configuration_roots: Vec::new(),
+            explicit_executables: copies.clone(),
+            path_override: Some(Vec::new()),
+        };
+        roots.known = KnownInstallRoots {
+            home: root.join("home"),
+            user_data: root.join("data"),
+            system_data: root.join("system-flatpak"),
+            path_dirs: Vec::new(),
+        };
+        let assessment = assess(&roots);
+        let offered: Vec<bool> = copies
+            .iter()
+            .map(|path| {
+                let binding = ExactBinding::NativeExecutable { path: path.clone() };
+                let support = assessment.support_for_chosen("PCSX2", &binding, None);
+                matches!(support, LaunchSupport::Launchable { .. })
+            })
+            .collect();
+        assert_eq!(offered, [true, true, false], "{assessment:?}");
     }
 
     /// While a second PPSSPP with its own settings is chosen, the Flatpak one

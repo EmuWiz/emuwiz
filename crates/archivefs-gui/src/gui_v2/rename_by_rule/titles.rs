@@ -58,6 +58,17 @@ pub(super) fn row_title_only(row: &RuleRow) -> bool {
     title_only(&row.source)
         || (row.preview.is_err()
             && archivefs_core::dat::single_archive_rename::may_ask(&row.source))
+        // An arcade set and a file holding several versions keep their file
+        // names too: the same one route changes their titles.
+        || super::arcade_set(row)
+        || super::several_entries(row)
+}
+
+/// Whether a catalogue name not proved against the file may be used as the
+/// title once the person accepts it: a game read in place from a collection
+/// archive, and an arcade set named by its set.
+fn may_suggest(row: &RuleRow) -> bool {
+    inside_collection_archive(&row.source) || super::arcade_set(row)
 }
 
 /// Whether the row is offered a new title and never a new file name: a game
@@ -168,22 +179,52 @@ pub(super) fn probe_read_only(rows: &[RuleRow]) {
 /// starts, from the library's saved identity report. Never a catalogue name.
 /// The bool is true for a raw header name (upper case, cut short): offered
 /// only where the game still has just its file name for a title.
+#[cfg(not(test))]
 static DETECTED: std::sync::RwLock<Option<HashMap<PathBuf, (String, bool)>>> =
     std::sync::RwLock::new(None);
 
+// Each test has its own: every preview a test starts replaces the whole map,
+// so one shared by the process let one test empty another's titles.
+#[cfg(test)]
+thread_local! {
+    static DETECTED: std::cell::RefCell<Option<HashMap<PathBuf, (String, bool)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(not(test))]
 pub(super) fn set_detected(titles: HashMap<PathBuf, (String, bool)>) {
     *DETECTED.write().unwrap_or_else(|e| e.into_inner()) = Some(titles);
+}
+
+#[cfg(test)]
+pub(super) fn set_detected(titles: HashMap<PathBuf, (String, bool)>) {
+    DETECTED.with(|detected| *detected.borrow_mut() = Some(titles));
+}
+
+#[cfg(not(test))]
+fn detected_for(path: &Path) -> Option<(String, bool)> {
+    DETECTED
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|titles| titles.get(path).cloned())
+}
+
+#[cfg(test)]
+fn detected_for(path: &Path) -> Option<(String, bool)> {
+    DETECTED.with(|detected| {
+        detected
+            .borrow()
+            .as_ref()
+            .and_then(|titles| titles.get(path).cloned())
+    })
 }
 
 /// The detected title to offer for this game: a raw header name only while
 /// the library title is still the bare file name (or empty), never against a
 /// catalogue name or a title the person typed.
 pub(super) fn detected_title(row: &RuleRow) -> Option<String> {
-    let (title, raw) = DETECTED
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .and_then(|titles| titles.get(&row.source).cloned())?;
+    let (title, raw) = detected_for(&row.source)?;
     if !raw {
         return Some(title);
     }
@@ -332,6 +373,8 @@ pub(super) fn row_title_only_reason(row: &RuleRow) -> &str {
     match &row.preview {
         Err(why) if !title_only(&row.source) && why == NO_VERIFIED_NAME => CHECK_IT_FIRST,
         Err(why) if !title_only(&row.source) => why,
+        // Read-only storage is the reason only for a game it holds back.
+        Err(why) if only_read_only(&row.source) => why,
         _ => title_only_reason(&row.source),
     }
 }
@@ -364,9 +407,58 @@ pub(super) fn hold_back_file_rename(row: &mut RuleRow) {
         return;
     }
     let asks = |why: &String| why == NO_VERIFIED_NAME || why.starts_with(NAME_OPEN);
+    // Read-only storage holds back only a game that WOULD be renamed. One
+    // with nothing to rename (already named correctly, an extra copy,
+    // checked without a match, a conflict) keeps its own reason, whatever
+    // the storage (owner 2027-01-01).
+    if row.preview.is_err() && only_read_only(&row.source) {
+        return;
+    }
     if title_only(&row.source) && !row.preview.as_ref().err().is_some_and(asks) {
         row.preview = Err(title_only_reason(&row.source).into());
     }
+}
+
+/// Marks a path as found read-only, as the preview worker's probe does.
+#[cfg(test)]
+pub(super) fn mark_read_only_for_tests(path: &Path) {
+    READ_ONLY
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(Default::default)
+        .insert(path.to_path_buf());
+}
+
+/// What is said once above a list in which no game gets a new file name and
+/// one reason holds for all of them. `None` when the reasons differ or have
+/// words of their own (arcade sets, files holding several versions).
+pub(super) fn all_keep_their_names(rows: &[RuleRow]) -> Option<&'static str> {
+    if rows.is_empty() {
+        return None;
+    }
+    if rows.iter().all(|row| {
+        row_title_only(row)
+            && !super::arcade_set(row)
+            && !super::several_entries(row)
+            && !only_read_only(&row.source)
+    }) {
+        return Some(
+            "These games keep their file names (games in collection archives, and 7z or RAR files that EmuWiz has not matched to one game). Change their library titles instead.",
+        );
+    }
+    rows.iter()
+        .all(|row| only_read_only(&row.source) && !super::arcade_set(row))
+        .then_some(
+            "These files are read-only here, so they keep their names. Their library titles can change.",
+        )
+}
+
+/// Title only for no other reason than read-only storage.
+fn only_read_only(path: &Path) -> bool {
+    known_read_only(path)
+        && scummvm_reason(path).is_none()
+        && !inside_collection_archive(path)
+        && !keeps_its_file_name(path)
 }
 
 /// The one catalogue name proved against the game's own file, if exactly one.
@@ -448,7 +540,7 @@ pub(super) fn new_title(row: &RuleRow, kind: RuleKind, titles: &Titles) -> Optio
         NewTitle::Rule(candidate.stem.clone())
     } else if let Some(candidate) = verified_name(row) {
         NewTitle::Verified(candidate.clone())
-    } else if titles.accepted.contains(&row.source) && inside_collection_archive(&row.source) {
+    } else if titles.accepted.contains(&row.source) && may_suggest(row) {
         // Never a title from a guess for a 7z or RAR file: only a verified
         // name, or one the person typed or made with their own rule.
         NewTitle::Suggested(suggestion(row)?.clone())
@@ -745,7 +837,7 @@ pub(super) fn controls(ui: &mut egui::Ui, state: &mut RuleState, busy: bool) {
             .rows
             .iter()
             .filter(|row| {
-                inside_collection_archive(&row.source)
+                may_suggest(row)
                     && !state.titles.accepted.contains(&row.source)
                     && new_title(row, state.effective_kind(), &state.titles).is_none()
                     && suggestion(row).is_some()

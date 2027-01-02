@@ -202,6 +202,50 @@ pub(super) fn show(
         });
 }
 
+/// The same enhancements, open and in place on the game's Mods page. Here
+/// the person asked for them, so looking, finding none and failing are each
+/// said instead of drawing nothing.
+pub(super) fn show_in_place(
+    ui: &mut egui::Ui,
+    state: &mut EnhancementsState,
+    game_id: i64,
+    path: &Path,
+    title: &str,
+) {
+    if state.game != Some(game_id) {
+        *state = EnhancementsState {
+            game: Some(game_id),
+            ..EnhancementsState::default()
+        };
+    }
+    poll(state);
+    if state.view.is_none() && !state.loading && state.rx.is_none() {
+        state.loading = true;
+        let (path, title) = (path.to_path_buf(), title.to_string());
+        spawn(state, ui.ctx(), move || {
+            Message::Loaded(load(&path, &title))
+        });
+    }
+    ui.strong("Widescreen, frame rate and other enhancements");
+    match state.view.clone() {
+        None => {
+            ui.label("Looking for the patches PCSX2 has for this exact version of the game…");
+        }
+        Some(Err(why)) => {
+            ui.label(NOT_READ);
+            ui.label(egui::RichText::new(why).weak());
+        }
+        Some(Ok(view)) if view.list.items.is_empty() => {
+            ui.label(NONE_FOUND);
+        }
+        Some(Ok(view)) => body(ui, state, &view, game_id),
+    }
+}
+
+const NONE_FOUND: &str = "PCSX2 has no widescreen or frame-rate patch for this exact version of the game on your computer.";
+const NOT_READ: &str =
+    "EmuWiz could not work out which PCSX2 patches fit this game's file, so none is offered here.";
+
 fn body(ui: &mut egui::Ui, state: &mut EnhancementsState, view: &View, game_id: i64) {
     let list = &view.list;
     ui.label(egui::RichText::new(
