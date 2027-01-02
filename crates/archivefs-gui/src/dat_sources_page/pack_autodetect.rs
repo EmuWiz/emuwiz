@@ -315,7 +315,6 @@ impl DatSourcesPageState {
         else {
             return false;
         };
-        let mut seen_now = Vec::new();
         let mut acted = false;
         let (mut did_tosec, mut did_no_intro) = (false, false);
         for pack in found {
@@ -344,24 +343,20 @@ impl DatSourcesPageState {
                     if self.tosec_job.is_some() {
                         self.update_all.importing_download = Some(key);
                     }
-                    continue;
                 }
                 DetectedPackKind::NoIntro if !did_no_intro => {
                     did_no_intro = true;
-                    if self.no_intro_selected_pack.is_none() {
-                        self.no_intro_selected_pack = Some(pack.path.clone());
-                    }
                     self.update_all.pack_notice = Some(format!(
-                        "Found a No-Intro catalogue pack in Downloads ({} catalogues). Press Add it, and it is used when it is newer than yours.",
+                        "Found a No-Intro catalogue pack in Downloads ({} catalogues). Adding it now. Lists of yours that are newer stay.",
                         pack.dat_count
                     ));
+                    // Noted as seen once its lists are in use or declined.
+                    self.update_all.found_pack = Some((pack.path.clone(), key));
+                    acted = true;
                 }
-                _ => continue,
+                _ => {}
             }
-            seen_now.push(key);
-            acted = true;
         }
-        self.remember_downloads(seen_now);
         acted
     }
 

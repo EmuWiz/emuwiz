@@ -12200,6 +12200,7 @@ fn an_open_question_does_not_keep_a_folder_from_being_taken_in() {
                 member: "broken.dat".into(),
                 reason: "cut off".into(),
                 damaged: true,
+                yours_stays: false,
             },
         ],
         classification:

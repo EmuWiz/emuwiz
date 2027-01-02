@@ -439,7 +439,7 @@ fn newer(one: &Found, than: Option<&str>) -> Option<Ordering> {
 }
 
 /// What a list names: every file by its strongest checksum and size.
-fn contents(path: &Path) -> Result<BTreeSet<[u8; 32]>, String> {
+pub(crate) fn contents(path: &Path) -> Result<BTreeSet<[u8; 32]>, String> {
     let mut all = BTreeSet::new();
     super::parsers::visit_dat_file_raw(path, DatLimits::default(), &mut |game| {
         for rom in &game.roms {

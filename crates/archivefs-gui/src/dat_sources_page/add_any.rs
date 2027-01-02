@@ -184,6 +184,7 @@ impl DatSourcesPageState {
             return;
         }
         if self.no_intro_action_error.is_some() {
+            self.remember_found_pack();
             self.check_imported_lists();
             return;
         }
@@ -195,7 +196,7 @@ impl DatSourcesPageState {
         );
         if matches!(verdict, PackVerdict::Leave(_)) {
             self.report_no_intro_lists(&verdict);
-            self.settle_pack_folder();
+            self.settle_pack_folder(true);
         }
         match verdict {
             PackVerdict::Use => {
@@ -216,9 +217,10 @@ pub(super) enum PackVerdict {
     Ask(String),
 }
 
-/// A No-Intro pack is used without asking when every list it shares with the
-/// one in use is as new or newer by the date inside it, at least one is newer,
-/// and no list of the one in use is missing from it.
+/// A pack that was read holds each list in its newest state, and the ones in
+/// use that it lacks (see `stage_no_intro_pack_at`): it is used without asking.
+/// Only when it is not known what is in use now, or something of it would be
+/// missing after all, the person decides.
 fn judge_no_intro(
     comparison: Option<NoIntroPackComparison>,
     mine: Option<&NoIntroPackInspection>,
@@ -232,51 +234,36 @@ fn judge_no_intro(
                 "This No-Intro pack is older than the one you use. Nothing was changed.",
             );
         }
+        Some(Is::SameSnapshot) => {
+            return PackVerdict::Leave(
+                "This No-Intro pack has nothing newer than what you use. Nothing was changed.",
+            );
+        }
         _ => {}
     }
-    const SAME: PackVerdict =
-        PackVerdict::Leave("You already have this No-Intro pack. Nothing was changed.");
-    if comparison == Some(Is::SameSnapshot) {
-        return SAME;
-    }
-    let (Some(mine), Some(new)) = (mine, new) else {
+    let (Some(_), Some(mine), Some(new)) = (comparison, mine, new) else {
         return PackVerdict::Ask(
             "EmuWiz cannot tell what the No-Intro pack you use now holds.".to_string(),
         );
     };
-    let missing_from = |these: &NoIntroPackInspection, those: &NoIntroPackInspection| {
-        let missing: Vec<&str> = these
-            .accepted
-            .iter()
-            .filter(|one| {
-                !those.accepted.iter().any(|other| {
-                    other.system_name == one.system_name && other.variant == one.variant
-                })
-            })
-            .map(|one| one.system_name.as_str())
-            .collect();
-        match missing[..] {
-            [] => None,
-            [one] => Some(format!("one list ({one})")),
-            [first, ..] => Some(format!("{} lists, such as {first}", missing.len())),
-        }
+    let missing: Vec<&str> = mine
+        .accepted
+        .iter()
+        .filter(|one| {
+            !new.accepted
+                .iter()
+                .any(|other| other.system_name == one.system_name && other.variant == one.variant)
+        })
+        .map(|one| one.system_name.as_str())
+        .collect();
+    let lost = match missing[..] {
+        [] => return PackVerdict::Use,
+        [one] => format!("one list ({one})"),
+        [first, ..] => format!("{} lists, such as {first}", missing.len()),
     };
-    if let Some(lost) = missing_from(mine, new) {
-        return PackVerdict::Ask(format!(
-            "This No-Intro pack does not hold everything you use now: {lost} would no longer be used."
-        ));
-    }
-    match (comparison, missing_from(new, mine)) {
-        (Some(Is::NewerRevision), _) => PackVerdict::Use,
-        (Some(Is::SameRevision), None) => SAME,
-        (Some(Is::SameRevision), Some(more)) => PackVerdict::Ask(format!(
-            "This No-Intro pack is as old as yours, but also holds {more}."
-        )),
-        _ => PackVerdict::Ask(
-            "EmuWiz cannot tell whether this No-Intro pack is newer than the one you use."
-                .to_string(),
-        ),
-    }
+    PackVerdict::Ask(format!(
+        "This No-Intro pack does not hold everything you use now: {lost} would no longer be used."
+    ))
 }
 
 #[cfg(test)]
@@ -305,7 +292,7 @@ mod tests {
     }
 
     #[test]
-    fn a_no_intro_pack_replaces_yours_unasked_only_when_newer_and_complete() {
+    fn a_no_intro_pack_is_used_unasked_unless_something_could_be_lost() {
         use NoIntroPackComparison as Is;
         let (one, two) = (pack(&["SNES"]), pack(&["SNES", "GB"]));
         let judge = |is, mine, new| judge_no_intro(Some(is), Some(mine), Some(new));
@@ -313,29 +300,24 @@ mod tests {
             judge_no_intro(Some(Is::NoActiveSnapshot), None, Some(&one)),
             PackVerdict::Use
         );
-        assert_eq!(judge(Is::NewerRevision, &one, &one), PackVerdict::Use);
-        assert_eq!(judge(Is::NewerRevision, &one, &two), PackVerdict::Use);
         for is in [Is::NewerRevision, Is::SameRevision, Is::RevisionUnknown] {
+            assert_eq!(judge(is, &one, &one), PackVerdict::Use);
+            assert_eq!(judge(is, &one, &two), PackVerdict::Use);
             let PackVerdict::Ask(question) = judge(is, &two, &one) else {
                 panic!("{is:?}: a list would be lost without a word");
             };
             assert!(question.contains("one list (GB)"), "{question}");
         }
-        for is in [Is::RevisionUnknown, Is::DifferentSnapshot] {
-            assert!(matches!(judge(is, &one, &one), PackVerdict::Ask(_)));
-        }
-        assert!(matches!(
-            judge(Is::SameRevision, &one, &two),
-            PackVerdict::Ask(_)
-        ));
-        for is in [Is::SameSnapshot, Is::SameRevision, Is::OlderRevision] {
+        for is in [Is::SameSnapshot, Is::OlderRevision] {
             assert!(matches!(judge(is, &one, &one), PackVerdict::Leave(_)));
         }
         // What is in use now is not known: never replaced unasked.
-        assert!(matches!(
-            judge_no_intro(Some(Is::NewerRevision), None, Some(&one)),
-            PackVerdict::Ask(_)
-        ));
+        for is in [Some(Is::NewerRevision), None] {
+            assert!(matches!(
+                judge_no_intro(is, None, Some(&one)),
+                PackVerdict::Ask(_)
+            ));
+        }
     }
 
     #[test]

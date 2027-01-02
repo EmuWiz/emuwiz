@@ -102,6 +102,9 @@ pub struct RejectedNoIntroPackMember {
     /// It could not be read, and is not merely another provider's.
     #[serde(default)]
     pub damaged: bool,
+    /// It is a good list, but the one in use stays.
+    #[serde(default)]
+    pub yours_stays: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -420,7 +423,7 @@ fn publish_no_intro_pack_at(
 
     let staging = storage_root.join(format!(".staging-{}-{}", std::process::id(), unique_id()));
     let result = build_staged_snapshot(path, &staging);
-    let (new_members, rejected) = match result {
+    let (new_members, mut rejected) = match result {
         Ok(result) => result,
         Err(error) => {
             let _ = fs::remove_dir_all(&staging);
@@ -441,6 +444,17 @@ fn publish_no_intro_pack_at(
         );
         if snapshot_is_complete(&previous_snapshot, &previous.accepted_members) {
             let old_members = &previous.accepted_members;
+            let settled = settle_list_by_list(
+                &mut accepted_members,
+                &mut rejected,
+                &staging,
+                old_members,
+                &previous_snapshot,
+            );
+            if let Err(error) = settled {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(error);
+            }
             for (index, member) in old_members.iter().enumerate() {
                 if accepted_members.iter().any(|candidate| {
                     candidate.system_name == member.system_name
@@ -468,6 +482,7 @@ fn publish_no_intro_pack_at(
     fs::create_dir_all(snapshot_path.parent().unwrap())
         .map_err(|error| io_error(&snapshot_path, error))?;
     if snapshot_path.exists() {
+        in_the_order_of(&snapshot_path, &mut accepted_members);
         if !snapshot_matches_members(&snapshot_path, &accepted_members) {
             let _ = fs::remove_dir_all(&staging);
             return Err(NoIntroPackImportError::State(
@@ -515,6 +530,101 @@ fn publish_no_intro_pack_at(
         write_staged_state(storage_root, &report)?;
     }
     Ok(report)
+}
+
+/// Takes out of a new pack the lists that are not newer than the ones in use,
+/// so that using the pack never replaces a list by an older one. Those in use
+/// are added again with the ones the pack does not have.
+fn settle_list_by_list(
+    members: &mut Vec<NoIntroPackStateMember>,
+    rejected: &mut Vec<RejectedNoIntroPackMember>,
+    staging: &Path,
+    mine: &[NoIntroPackStateMember],
+    my_snapshot: &Path,
+) -> Result<(), NoIntroPackImportError> {
+    let file = |snapshot: &Path, index: usize| snapshot.join("dats").join(format!("{index}.dat"));
+    // Some packs hold a list twice, by its date and by its release numbers
+    // ("#408"): the date decides.
+    let best = |all: &[NoIntroPackStateMember], name: &str, variant| {
+        all.iter()
+            .enumerate()
+            .filter(|(_, one)| one.system_name == name && one.variant == variant)
+            .min_by_key(|(_, one)| {
+                let version = one.upstream_version.as_deref();
+                version.is_none_or(|version| version.starts_with('#'))
+            })
+            .map(|(index, _)| index)
+    };
+    let mut stays: BTreeMap<(String, String), &str> = BTreeMap::new();
+    for (index, new) in members.iter().enumerate() {
+        if best(members, &new.system_name, new.variant) != Some(index) {
+            continue;
+        }
+        let Some(at) = best(mine, &new.system_name, new.variant) else {
+            continue;
+        };
+        if mine[at].artifact_sha256 == new.artifact_sha256 {
+            continue;
+        }
+        let newer = new
+            .upstream_version
+            .as_deref()
+            .zip(mine[at].upstream_version.as_deref())
+            .and_then(|(new, mine)| crate::dat::catalogue_import::compare_revisions(new, mine));
+        let why = match newer {
+            Some(std::cmp::Ordering::Greater) => continue,
+            Some(std::cmp::Ordering::Less) => "yours is newer",
+            // What they list decides, when the new one has all of yours.
+            _ => {
+                let new = crate::dat::catalogue_import::contents(&file(staging, index));
+                let mine = crate::dat::catalogue_import::contents(&file(my_snapshot, at));
+                match (new, mine) {
+                    (Ok(new), Ok(mine)) if new.is_superset(&mine) => continue,
+                    _ => "it cannot be said which one is newer, so yours stays",
+                }
+            }
+        };
+        let key = (new.system_name.clone(), format!("{:?}", new.variant));
+        stays.insert(key, why);
+    }
+    if stays.is_empty() {
+        return Ok(());
+    }
+    let mut kept = Vec::new();
+    for (index, member) in std::mem::take(members).into_iter().enumerate() {
+        let path = file(staging, index);
+        let key = (member.system_name.clone(), format!("{:?}", member.variant));
+        if let Some(why) = stays.get(&key) {
+            fs::remove_file(&path).map_err(|error| io_error(&path, error))?;
+            rejected.push(RejectedNoIntroPackMember {
+                member: member.system_name,
+                reason: why.to_string(),
+                damaged: false,
+                yours_stays: true,
+            });
+            continue;
+        }
+        if kept.len() != index {
+            fs::rename(&path, file(staging, kept.len())).map_err(|error| io_error(&path, error))?;
+        }
+        kept.push(member);
+    }
+    *members = kept;
+    Ok(())
+}
+
+/// The same lists may have been stored before in another order.
+fn in_the_order_of(snapshot: &Path, members: &mut [NoIntroPackStateMember]) {
+    for index in 0..members.len() {
+        let path = snapshot.join("dats").join(format!("{index}.dat"));
+        let Ok(sha) = sha256_file(&path) else {
+            return;
+        };
+        let found = (index..members.len()).find(|at| members[*at].artifact_sha256 == sha);
+        if let Some(found) = found {
+            members.swap(index, found);
+        }
+    }
 }
 
 fn write_active_state(
@@ -1143,6 +1253,7 @@ fn build_staged_snapshot(
             member: member.to_string(),
             reason,
             damaged: true,
+            yours_stays: false,
         };
         let bytes = match bytes {
             Ok(bytes) => bytes,
@@ -1201,6 +1312,7 @@ fn build_staged_snapshot(
                         detected_ecosystem.label()
                     ),
                     damaged: false,
+                    yours_stays: false,
                 });
                 return Ok(());
             }

@@ -43,14 +43,17 @@ impl DatSourcesPageState {
             }
         }
         let looked_at = &self.update_all.folders_looked_at;
+        let found = self.update_all.found_pack.as_ref().map(|(path, _)| path);
         let Some(path) = self
             .saved
             .entries()
             .iter()
             .filter(|entry| entry.kind == DatSourceKind::Folder && entry.enabled)
             .filter(|entry| entry.health.state() == DatHealthState::NotChecked)
-            .map(|entry| entry.path.clone())
-            .find(|path| !looked_at.contains(path))
+            .map(|entry| &entry.path)
+            .chain(found)
+            .find(|path| !looked_at.contains(*path))
+            .cloned()
         else {
             return;
         };
@@ -273,15 +276,28 @@ impl DatSourcesPageState {
         }
     }
 
-    /// The No-Intro lists of a folder are settled without being used: it is not
-    /// taken in again at the next start.
-    pub(super) fn settle_pack_folder(&mut self) {
+    /// The No-Intro lists of a folder or ZIP are in use, or the person said no:
+    /// it is not taken in again at the next start. Without `save` the caller
+    /// saves the list.
+    pub(super) fn settle_pack_folder(&mut self, save: bool) {
+        self.remember_found_pack();
         let Some(path) = self.update_all.pack_folder.take() else {
             return;
         };
         let clean = !self.is_dirty();
-        if catalogue_import::folder_taken_in(&mut self.draft, &path) > 0 && clean {
+        if catalogue_import::folder_taken_in(&mut self.draft, &path) > 0 && clean && save {
             self.save_registry(self.draft.clone(), &[]);
+        }
+    }
+
+    /// Notes a pack found in Downloads as dealt with, when it was this one.
+    pub(super) fn remember_found_pack(&mut self) {
+        let found = self.update_all.found_pack.clone();
+        if let Some((path, key)) = found
+            && self.update_all.pack_folder.as_ref() == Some(&path)
+        {
+            self.update_all.found_pack = None;
+            self.remember_downloads(vec![key]);
         }
     }
 
@@ -302,12 +318,16 @@ impl DatSourcesPageState {
             return;
         };
         let report = &mut import.report;
-        let damaged = staged.rejected.iter().filter(|one| one.damaged);
-        for one in damaged {
+        for one in &staged.rejected {
+            let list = (one.member.clone(), one.reason.clone());
+            if one.damaged {
+                report.invalid.push(list);
+            } else if one.yours_stays {
+                report.kept.push(list);
+            } else {
+                continue;
+            }
             import.no_intro_open = import.no_intro_open.saturating_sub(1);
-            report
-                .invalid
-                .push((one.member.clone(), one.reason.clone()));
         }
         let mine = self
             .no_intro_installed

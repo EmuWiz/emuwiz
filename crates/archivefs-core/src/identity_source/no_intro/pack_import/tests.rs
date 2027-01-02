@@ -192,7 +192,8 @@ fn staged_revision_comparison_distinguishes_newer_same_and_older_packs() {
     stage_no_intro_pack_at(&same_revision_pack, &storage).unwrap();
     assert_eq!(
         compare_staged_no_intro_pack_at(&storage).unwrap(),
-        Some(NoIntroPackComparison::SameRevision)
+        // Neither is newer and each has what the other lacks: yours stays.
+        Some(NoIntroPackComparison::SameSnapshot)
     );
 
     let older_pack = write_zip(
@@ -202,7 +203,7 @@ fn staged_revision_comparison_distinguishes_newer_same_and_older_packs() {
     stage_no_intro_pack_at(&older_pack, &storage).unwrap();
     assert_eq!(
         compare_staged_no_intro_pack_at(&storage).unwrap(),
-        Some(NoIntroPackComparison::OlderRevision)
+        Some(NoIntroPackComparison::SameSnapshot)
     );
 }
 
@@ -707,5 +708,74 @@ fn a_list_given_twice_is_compared_by_its_date() {
     assert_eq!(
         compare_staged_no_intro_pack_at(&storage).unwrap(),
         Some(NoIntroPackComparison::NewerRevision)
+    );
+}
+
+/// A pack that is newer but for some lists: each list is settled by itself,
+/// nothing in use is lost, and nobody has to be asked.
+#[test]
+fn a_mixed_pack_brings_what_is_newer_and_loses_nothing() {
+    let dir = tempdir().unwrap();
+    let storage = dir.path().join("store");
+    let in_use = write_zip(
+        &dir.path().join("in-use.zip"),
+        &[
+            ("gb.dat", GB_DAT.as_bytes()),
+            ("gba.dat", GBA_DAT.as_bytes()),
+            ("love.dat", AFTERMARKET_DAT.as_bytes()),
+        ],
+    );
+    import_no_intro_pack_at(&in_use, &storage).unwrap();
+    let older_gba = GBA_DAT.replace("20250102", "20240102");
+    let another = GB_DAT.replace("Game Boy", "Virtual Boy");
+    let mixed = write_zip(
+        &dir.path().join("mixed.zip"),
+        &[
+            ("gba.dat", older_gba.as_bytes()),
+            ("gb.dat", GB_DAT_NEWER.as_bytes()),
+            ("vb.dat", another.as_bytes()),
+        ],
+    );
+    let report = stage_no_intro_pack_at(&mixed, &storage).unwrap();
+    let lists: Vec<_> = report
+        .accepted
+        .iter()
+        .map(|list| {
+            (
+                &*list.system_name,
+                list.upstream_version.as_deref().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        lists,
+        [
+            ("Nintendo - Game Boy", "20260101"),
+            ("Nintendo - Virtual Boy", "20250101"),
+            ("Nintendo - Game Boy Advance", "20250102"),
+            ("Nintendo - Love Pack (Aftermarket)", "20260827"),
+        ]
+    );
+    assert_eq!(report.rejected.len(), 1);
+    assert!(report.rejected[0].yours_stays);
+    assert_eq!(report.rejected[0].reason, "yours is newer");
+    assert_eq!(
+        compare_staged_no_intro_pack_at(&storage).unwrap(),
+        Some(NoIntroPackComparison::NewerRevision)
+    );
+    activate_staged_no_intro_pack_at(&storage).unwrap();
+
+    // Another file with the same lists, in another order, changes nothing.
+    let again = write_zip(
+        &dir.path().join("again.zip"),
+        &[
+            ("vb.dat", another.as_bytes()),
+            ("gb.dat", GB_DAT_NEWER.as_bytes()),
+        ],
+    );
+    stage_no_intro_pack_at(&again, &storage).unwrap();
+    assert_eq!(
+        compare_staged_no_intro_pack_at(&storage).unwrap(),
+        Some(NoIntroPackComparison::SameSnapshot)
     );
 }

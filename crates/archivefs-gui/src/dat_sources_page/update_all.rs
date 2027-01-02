@@ -53,6 +53,8 @@ pub(super) struct Coordinator {
     /// The folder whose No-Intro lists are not settled yet. It stays on until
     /// they are, so that closing the program does not lose the question.
     pub(super) pack_folder: Option<PathBuf>,
+    /// A No-Intro pack found in Downloads, and the key it is noted by.
+    pub(super) found_pack: Option<(PathBuf, String)>,
     /// Registered folders that wait until the No-Intro question is answered.
     pub(super) folders_waiting: Vec<PathBuf>,
     /// Registered folders whose lists were asked for since the start.
