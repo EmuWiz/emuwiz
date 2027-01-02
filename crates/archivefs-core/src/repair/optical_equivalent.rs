@@ -143,6 +143,36 @@ fn safe_physical_file(
     })
 }
 
+/// A subchannel file (`.sbi`, `.sub`) kept beside a disc's files under the
+/// same name. It is part of that copy, is not compared, and would be left
+/// behind when the copy is set aside, so such a copy takes no part.
+fn refuse_subchannel_file_beside(files: &[OpticalEquivalentFile]) -> Result<(), Refusal> {
+    for file in files {
+        let (Some(folder), Some(stem)) = (file.path.parent(), file.path.file_stem()) else {
+            continue;
+        };
+        let entries = fs::read_dir(folder).map_err(|error| unreadable(error.to_string()))?;
+        for entry in entries {
+            let beside = entry.map_err(|error| unreadable(error.to_string()))?.path();
+            if matches!(extension(&beside).as_deref(), Some("sbi" | "sub"))
+                && beside
+                    .file_stem()
+                    .is_some_and(|other| other.eq_ignore_ascii_case(stem))
+            {
+                let name = beside.file_name().unwrap_or_default().to_string_lossy();
+                return Err(Refusal {
+                    reason: format!("the subchannel file {name} belongs to this copy"),
+                    kind: OpticalExclusionKind::NotSupportedForComparison,
+                    plain_reason: format!(
+                        "This copy has a separate subchannel file ({name}), which EmuWiz does not compare yet."
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A refusal that only says "not this narrow form": the disc may still be
 /// compared track by track.
 fn other_form(error: &OpticalFingerprintError) -> bool {
@@ -174,6 +204,7 @@ fn inspect_cue(
             files.push(safe_physical_file(&track.path, trusted).map_err(unreadable)?);
         }
     }
+    refuse_subchannel_file_beside(&files)?;
     Ok(OpticalEquivalentRepresentation {
         kind: OpticalRepresentation::CueBin,
         files,
@@ -192,9 +223,11 @@ fn inspect_chd(
         Err(error) if other_form(&error) => fingerprint_chd_tracks(path, cancel)?,
         other => other?,
     };
+    let files = vec![safe_physical_file(path, trusted).map_err(unreadable)?];
+    refuse_subchannel_file_beside(&files)?;
     Ok(OpticalEquivalentRepresentation {
         kind: OpticalRepresentation::Chd,
-        files: vec![safe_physical_file(path, trusted).map_err(unreadable)?],
+        files,
         fingerprint,
     })
 }

@@ -351,6 +351,11 @@ pub fn fingerprint_chd(
             "requires track 1 MODE1 or MODE1_RAW with zero pregap".into(),
         ));
     }
+    if track.subtype.to_ascii_uppercase().contains("RW") {
+        return Err(OpticalFingerprintError::UnsupportedChdLayout(
+            "track 1 is stored with subchannel data, which is not compared".into(),
+        ));
+    }
     let media = open_chd_track_logical_media_file(path)
         .map_err(|error| OpticalFingerprintError::Chd(error.to_string()))?;
     let (canonical_sha256, sectors) = hash_logical_media(&media)?;

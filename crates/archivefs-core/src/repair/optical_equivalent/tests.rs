@@ -649,3 +649,61 @@ fn a_chd_with_subchannel_data_is_refused() {
         report.excluded[0].reason
     );
 }
+
+/// Nor is it the same disc as a CHD of the same sectors without that data.
+#[test]
+fn two_chds_that_differ_only_in_subchannel_data_are_not_grouped() {
+    let dir = tempdir().unwrap();
+    let plain_folder = dir.path().join("plain");
+    std::fs::create_dir(&plain_folder).unwrap();
+    for name in ["redump-two-track.chd", "cdzs.chd"] {
+        let with = chdman_fixture(name, dir.path());
+        let without = chdman_fixture(name, &plain_folder);
+        let trusted = TrustedRoots::from_paths([dir.path()]);
+        let candidates = [with.clone(), without];
+        let same = scan_optical_equivalent_duplicates(&candidates, &trusted, None);
+        assert_eq!(same.groups.len(), 1, "{name}: {:?}", same.excluded);
+        let mut bytes = std::fs::read(&with).unwrap();
+        let none = b"SUBTYPE:NONE";
+        let at = bytes
+            .windows(none.len())
+            .position(|window| window == none)
+            .expect("the track list is stored as text");
+        bytes[at..at + none.len()].copy_from_slice(b"SUBTYPE:RW_R");
+        std::fs::write(&with, bytes).unwrap();
+        let report = scan_optical_equivalent_duplicates(&candidates, &trusted, None);
+        assert!(report.groups.is_empty(), "{name}: {:?}", report.groups);
+        assert_eq!(report.excluded.len(), 1, "{name}: {:?}", report.excluded);
+        assert_eq!(report.excluded[0].path, with);
+    }
+}
+
+/// A `.sbi` or `.sub` beside either copy belongs to it and would be parted
+/// from it; another disc's file changes nothing.
+#[test]
+fn a_subchannel_file_beside_either_copy_is_refused() {
+    for (name, offered) in [
+        ("Other game.sbi", true),
+        ("Orbit.sbi", false),
+        ("orbit (track 1).SUB", false),
+        ("redump-two-track.sbi", false),
+    ] {
+        let dir = tempdir().unwrap();
+        let chd = chdman_fixture("redump-two-track.chd", dir.path());
+        std::fs::write(dir.path().join(name), b"SBI\0").unwrap();
+        let report = two_track_scan(dir.path(), &chd, TWO_TRACK_SHEET_PER_FILE);
+        assert_eq!(report.groups.len(), usize::from(offered), "{name}");
+        assert_eq!(report.excluded.len(), usize::from(!offered), "{name}");
+        if let Some(refused) = report.excluded.first() {
+            assert_eq!(
+                refused.kind,
+                OpticalExclusionKind::NotSupportedForComparison
+            );
+            assert!(
+                refused.plain_reason.contains(name),
+                "{}",
+                refused.plain_reason
+            );
+        }
+    }
+}
