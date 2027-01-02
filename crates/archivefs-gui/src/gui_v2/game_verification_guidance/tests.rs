@@ -680,6 +680,30 @@ fn a_verified_game_says_when_its_file_was_read_and_when_it_was_not_read_again() 
     );
 }
 
+/// The counts can be older than the page: of a verified game the card says
+/// neither "That check settled nothing" nor "Not checked yet".
+#[test]
+fn an_older_count_never_calls_a_verified_game_unsettled() {
+    use archivefs_core::dat::game_check::CheckWhy;
+    let read = Some("EmuWiz read this file on 2026-12-22.".to_string());
+    let verified = Guidance {
+        checked: read.clone(),
+        ..guidance("Verified", "", Action::Review)
+    };
+    assert_eq!(worth_another_check(&verified), None);
+    assert!(verified_since_the_count(&verified, &CheckWhy::Ready));
+    assert!(!verified_since_the_count(
+        &verified,
+        &CheckWhy::NeedsCheckingAgain
+    ));
+    let unsettled = Guidance {
+        checked: read,
+        ..guidance(NO_USABLE_RESULT, "", Action::Recheck)
+    };
+    assert!(worth_another_check(&unsettled).is_some());
+    assert!(!verified_since_the_count(&unsettled, &CheckWhy::Ready));
+}
+
 #[test]
 fn configuration_coverage_and_unattempted_check_are_distinct_without_changing_identity() {
     let mut f = fixture("BBC Micro", "ssd");
@@ -1403,6 +1427,50 @@ fn an_older_count_never_hides_what_the_last_check_said() {
             .filter(|label| texts.iter().any(|text| text == label))
             .collect();
         assert_eq!(buttons, [button], "{texts:#?}");
+    }
+}
+
+/// What the page draws for a verified game while the counts are from before
+/// its check: when the file was read, and nothing of a check still to come.
+#[test]
+fn a_verified_games_card_shows_nothing_of_an_older_count() {
+    use archivefs_core::dat::game_check::{CheckWhy, GameCheck};
+    let game = fixture("Amiga", "lha").game;
+    let context = egui::Context::default();
+    let mut app = super::super::tests::fixture(&context);
+    app.review.verification_guidance = State {
+        game: Some(game.archive.id),
+        result: Some(Guidance {
+            checked: Some("EmuWiz read this file on 2026-12-22.".into()),
+            ..guidance("Verified", "the saved words", Action::Review)
+        }),
+        ..State::default()
+    };
+    let mut counts = archivefs_core::dat::collection_counts::CollectionCounts::default();
+    let why = CheckWhy::Ready;
+    counts.by_game.insert(game.archive.id, GameCheck { why });
+    app.auto_identify.counts = Some(counts);
+    let output = context.run(egui::RawInput::default(), |context| {
+        egui::CentralPanel::default().show(context, |ui| {
+            app.detail_verification_guidance(ui, &game);
+        });
+    });
+    let mut texts = Vec::new();
+    for clipped in &output.shapes {
+        collect_text(&clipped.shape, &mut texts);
+    }
+    let all = texts.join(" ");
+    assert!(
+        all.contains("EmuWiz read this file on 2026-12-22."),
+        "{all}"
+    );
+    for untrue in [
+        "settled nothing",
+        "Not checked yet",
+        "can be checked now",
+        "Check now",
+    ] {
+        assert!(!all.contains(untrue), "{untrue}: {all}");
     }
 }
 
