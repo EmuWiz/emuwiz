@@ -11,6 +11,11 @@
 //! what the record and the receipt say. Play history itself is never
 //! rewritten: [`stands_for`] says which record a quarantined one is shown as.
 //!
+//! A receipt of an older EmuWiz has no such record. [`earlier`] lists its
+//! copies, and [`pass_on`] hands over those a person chooses, each to a copy
+//! proven identical at that moment; [`take_back`] undoes it while the file
+//! stays in quarantine.
+//!
 //! Only the library is changed here, never a game file, save or cheat. The
 //! two files hold the same bytes, proven just before the move.
 
@@ -22,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use super::quarantine::kept_copy_of;
 use crate::Database;
-use crate::dat::rename_apply::model::{EntryState, RenameTransaction};
+use crate::dat::rename_apply::model::{EntryState, RenameTransaction, TransactionEntry};
 use crate::database::collections::{
     HandedMembership, hand_over_memberships, return_memberships, still_with_the_old_record,
 };
@@ -36,6 +41,23 @@ struct Record {
     settled: bool,
     database: PathBuf,
     copies: Vec<Copy>,
+    /// For a receipt of an older EmuWiz: the copies a person chose to hand
+    /// over (where each was, and the copy it goes to). Only these then are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    earlier: Option<Vec<(PathBuf, PathBuf)>>,
+}
+
+impl Record {
+    /// The copy the belongings of this entry go to.
+    fn heir_of(&self, entry: &TransactionEntry) -> Option<PathBuf> {
+        match &self.earlier {
+            None => kept_copy_of(entry),
+            Some(chosen) => chosen
+                .iter()
+                .find(|(was_at, _)| *was_at == entry.source_path)
+                .map(|(_, kept)| kept.clone()),
+        }
+    }
 }
 
 /// One copy in quarantine whose belongings are with the copy that stays.
@@ -113,20 +135,30 @@ pub fn note_before_moving(
             settled: false,
             database: database.to_path_buf(),
             copies: Vec::new(),
+            earlier: None,
         },
     )
+}
+
+/// One at a time: the catch-up at start runs beside a move or an Undo, and
+/// the later of two would find the rows gone and write that down.
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static SETTLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    SETTLING
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Brings the library in line with the receipt as it is now: copies in
 /// quarantine have handed theirs over, copies put back have them again.
 /// Returns how many copies changed hands.
 pub fn settle(journal_dir: &Path, transaction: &RenameTransaction) -> Result<usize, String> {
-    // One at a time: the catch-up at start runs beside a move or an Undo, and
-    // the later of two would find the rows gone and write that down.
-    static SETTLING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = SETTLING
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _one = one_at_a_time();
+    bring_in_line(journal_dir, transaction)
+}
+
+/// [`settle`], for a caller that holds [`one_at_a_time`].
+fn bring_in_line(journal_dir: &Path, transaction: &RenameTransaction) -> Result<usize, String> {
     let Some(path) = record_path(journal_dir, &transaction.transaction_id) else {
         return Ok(0);
     };
@@ -176,9 +208,12 @@ pub fn settle(journal_dir: &Path, transaction: &RenameTransaction) -> Result<usi
             .copies
             .iter()
             .position(|copy| copy.was_at == entry.source_path);
+        let heir = record.heir_of(entry);
+        // A person took back what they had chosen to hand over.
+        let taken_back = record.earlier.is_some() && heir.is_none();
         match (entry.state, known) {
             (EntryState::Applied | EntryState::RollbackFailed, None) => {
-                let Some(kept) = kept_copy_of(entry) else {
+                let Some(kept) = heir else {
                     continue;
                 };
                 let find = |path: &Path| database.find_archive_id_by_absolute_path(path);
@@ -218,7 +253,7 @@ pub fn settle(journal_dir: &Path, transaction: &RenameTransaction) -> Result<usi
                 save(&path, &record)?;
                 changed += 1;
             }
-            (EntryState::RolledBack, Some(at)) => {
+            (state, Some(at)) if state == EntryState::RolledBack || taken_back => {
                 let copy = record.copies[at].clone();
                 // Another copy still in quarantine that had the same
                 // membership keeps the staying copy in that collection.
@@ -370,6 +405,9 @@ pub fn shown_as(map: &HashMap<i64, i64>, mut id: i64) -> i64 {
     }
     id
 }
+
+mod earlier;
+pub use earlier::{Choice, Earlier, Passed, earlier, pass_on, take_back};
 
 #[cfg(test)]
 #[path = "quarantine_handover_tests.rs"]

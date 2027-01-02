@@ -213,6 +213,7 @@ mod profile_settings_preview;
 mod ps1_pbp_export;
 mod psp_iso_analyser;
 mod quarantine_confirm;
+mod quarantine_earlier;
 mod quarantine_outcome;
 mod quarantine_page;
 mod r2_rename;
@@ -4349,6 +4350,15 @@ impl App {
                                 }
                                 Payload::QuarantinedRemoved(result) => {
                                     self.quarantined_removed(id, *result);
+                                    continue;
+                                }
+                                Payload::EarlierQuarantined(found) => {
+                                    self.earlier_quarantined_read(id, found);
+                                    continue;
+                                }
+                                Payload::QuarantinedPassedOn(done) => {
+                                    let (work, done) = *done;
+                                    self.quarantined_passed_on(id, &work, done, context);
                                     continue;
                                 }
                                 Payload::DuplicateUndone(result) => {

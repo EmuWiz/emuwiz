@@ -299,3 +299,175 @@ fn a_hand_back_cut_short_is_finished_at_the_next_start() {
     assert!(stands_for(&bench.journals(), &bench.library()).is_empty());
     assert!(unsettled(&bench.journals()).is_empty());
 }
+
+/// A receipt as an older EmuWiz left it: no handover, no word of the kept copy.
+fn of_an_older_emuwiz(bench: &Bench, receipt: &RenameTransaction) -> RenameTransaction {
+    std::fs::remove_file(record_path(&bench.journals(), &receipt.transaction_id).unwrap()).unwrap();
+    let mut old = receipt.clone();
+    for entry in &mut old.entries {
+        entry
+            .unknown
+            .remove(crate::repair::quarantine::KEPT_COPY_KEY);
+    }
+    old
+}
+
+fn choose(bench: &Bench, receipt: &RenameTransaction, copies: &[&Path]) -> Passed {
+    let choices: Vec<Choice> = copies
+        .iter()
+        .map(|was_at| Choice {
+            receipt: receipt.transaction_id.clone(),
+            was_at: was_at.to_path_buf(),
+            kept: bench.a.0.clone(),
+        })
+        .collect();
+    pass_on(
+        &bench.journals(),
+        &bench.library(),
+        &choices,
+        &TrustedRoots::from_paths([bench.root().as_path()]),
+        &AtomicBool::new(false),
+        &mut |_| {},
+    )
+}
+
+/// Owner, 2027-01-02: "Extend the existing quarantine association fix to
+/// support previously quarantined games … Support Undo."
+#[test]
+fn a_copy_quarantined_by_an_older_emuwiz_passes_its_favourite_on_when_asked_and_back() {
+    let mut bench = Bench::new();
+    let favourites = bench.db.favourites_collection_id().unwrap();
+    let played = bench.db.create_game_collection("Finished").unwrap();
+    let (a, b) = (bench.a.1, bench.b.1);
+    bench.db.add_game_to_collection(favourites, b).unwrap();
+    bench.db.add_game_to_collection(played, a).unwrap();
+    bench.db.add_game_to_collection(played, b).unwrap();
+    let before = bench.saved();
+    let path = bench.b.0.clone();
+    let mut receipt = bench.quarantine(&[&path], false);
+    let old = of_an_older_emuwiz(&bench, &receipt);
+    let list = || {
+        earlier(
+            &bench.journals(),
+            &bench.library(),
+            std::slice::from_ref(&old),
+        )
+        .unwrap()
+    };
+
+    // Without a saved checksum nothing says which copy is the same.
+    assert_eq!(list()[0].kept, Vec::<PathBuf>::new());
+    bench
+        .db
+        .connection_for_tests()
+        .execute(
+            "UPDATE archives SET content_hash = ?1 WHERE id = ?2",
+            rusqlite::params![
+                crate::repair::hash_full_file_sha256(
+                    &bench.a.0,
+                    &TrustedRoots::from_paths([bench.root().as_path()]),
+                    None
+                )
+                .unwrap()
+                .sha256,
+                a
+            ],
+        )
+        .unwrap();
+    let found = list();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].kept, std::slice::from_ref(&bench.a.0));
+    assert_eq!(found[0].record, Some(b));
+    assert_eq!(found[0].collections, ["Favourites", "Finished"]);
+    assert_eq!(found[0].passed_to, None);
+    // Only looked at.
+    catch_up(&bench.journals());
+    assert_eq!(bench.saved(), before);
+
+    let aside = receipt.entries[0].destination_path.clone();
+    assert_eq!(choose(&bench, &receipt, &[&path]).done, 1);
+    assert_eq!(bench.games_in("Favourites"), [a]);
+    assert_eq!(bench.games_in("Finished"), [a]);
+    assert_eq!(stands_for(&bench.journals(), &bench.library())[&b], a);
+    assert_eq!(list()[0].passed_to.as_ref(), Some(&bench.a.0));
+    assert!(aside.is_file() && !path.exists());
+    // A second time changes nothing.
+    let again = choose(&bench, &receipt, &[&path]);
+    assert_eq!((again.done, again.refused.len()), (0, 1));
+
+    // Taken back: all with the copy again, which stays in quarantine.
+    let named = [(receipt.transaction_id.clone(), path.clone())];
+    assert_eq!(take_back(&bench.journals(), &named).done, 1);
+    assert_eq!(bench.saved(), before);
+    assert!(stands_for(&bench.journals(), &bench.library()).is_empty());
+    assert!(aside.is_file());
+    assert_eq!(list()[0].passed_to, None);
+
+    // Passed on once more, putting the file back returns all of it too.
+    assert_eq!(choose(&bench, &receipt, &[&path]).done, 1);
+    bench.put_back(&mut receipt, None);
+    assert_eq!(bench.saved(), before);
+    assert!(path.is_file());
+}
+
+/// Only what was chosen is passed on, and only to a copy that is the same
+/// file now, whatever was saved about it.
+#[test]
+fn only_the_chosen_copy_passes_on_and_never_to_a_copy_that_changed() {
+    let mut bench = Bench::new();
+    let favourites = bench.db.favourites_collection_id().unwrap();
+    let (a, b, c) = (bench.a.1, bench.b.1, bench.c.1);
+    for id in [b, c] {
+        bench.db.add_game_to_collection(favourites, id).unwrap();
+    }
+    let before = bench.saved();
+    let (at_b, at_c) = (bench.b.0.clone(), bench.c.0.clone());
+    let receipt = bench.quarantine(&[&at_b, &at_c], false);
+    of_an_older_emuwiz(&bench, &receipt);
+
+    let whole = std::fs::read(&bench.a.0).unwrap();
+    std::fs::write(&bench.a.0, b"the same bytez").unwrap();
+    let refused = choose(&bench, &receipt, &[&at_b]);
+    assert_eq!((refused.done, refused.refused.len()), (0, 1));
+    assert_eq!(bench.saved(), before);
+    std::fs::write(&bench.a.0, whole).unwrap();
+
+    assert_eq!(choose(&bench, &receipt, &[&at_b]).done, 1);
+    let mut left = [a, c];
+    left.sort_unstable();
+    assert_eq!(bench.games_in("Favourites"), left);
+    // A start later does not pass on the other one by itself.
+    catch_up(&bench.journals());
+    assert_eq!(bench.games_in("Favourites"), left);
+}
+
+/// EmuWiz stops after the choice was written down: the next start finishes it.
+/// The same for an Undo.
+#[test]
+fn a_choice_cut_short_is_finished_at_the_next_start() {
+    let mut bench = Bench::new();
+    let favourites = bench.db.favourites_collection_id().unwrap();
+    let (a, b) = (bench.a.1, bench.b.1);
+    bench.db.add_game_to_collection(favourites, b).unwrap();
+    let before = bench.saved();
+    let path = bench.b.0.clone();
+    let receipt = bench.quarantine(&[&path], false);
+    of_an_older_emuwiz(&bench, &receipt);
+    let note = record_path(&bench.journals(), &receipt.transaction_id).unwrap();
+    let chosen = Record {
+        database: bench.library(),
+        earlier: Some(vec![(path.clone(), bench.a.0.clone())]),
+        ..Record::default()
+    };
+    save(&note, &chosen).unwrap();
+    catch_up(&bench.journals());
+    assert_eq!(bench.games_in("Favourites"), [a]);
+
+    let mut undone = load(&note).unwrap().unwrap();
+    undone.earlier = Some(Vec::new());
+    undone.settled = false;
+    save(&note, &undone).unwrap();
+    catch_up(&bench.journals());
+    assert_eq!(bench.saved(), before);
+    assert!(unsettled(&bench.journals()).is_empty());
+}

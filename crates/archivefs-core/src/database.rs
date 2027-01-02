@@ -130,6 +130,7 @@ pub use nested_scan::{NestedMountOutcome, NestedMountState};
 pub use new_folder::{list_new_folder_at, unlist_removed_folder_at};
 mod cue_revalidation;
 pub(crate) mod organisation_paths;
+pub(crate) mod quarantined_copies;
 pub use cue_revalidation::{CueDiscCatalogue, CueDiscRevalidation};
 mod amiga_adf_identity;
 #[cfg(test)]

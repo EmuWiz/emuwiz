@@ -309,6 +309,13 @@ pub(super) enum Command {
         wanted: Vec<(DuplicateRepairRecord, std::collections::BTreeSet<PathBuf>)>,
         cancel: Arc<AtomicBool>,
     },
+    /// What copies an older EmuWiz moved aside still have. Changes nothing.
+    EarlierQuarantined(Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>),
+    /// Passes that on to the copies that stayed, or takes it back.
+    PassOnQuarantined {
+        work: super::quarantine_earlier::Work,
+        cancel: Arc<AtomicBool>,
+    },
     LoadRepairHistory,
     LooseChecksums {
         files: Vec<PathBuf>,
@@ -522,6 +529,8 @@ impl Command {
             Command::ApplyDuplicateGroups { .. } => "ApplyDuplicateGroups",
             Command::UndoDuplicateRepair { .. } => "UndoDuplicateRepair",
             Command::RemoveQuarantined { .. } => "RemoveQuarantined",
+            Command::EarlierQuarantined(_) => "EarlierQuarantined",
+            Command::PassOnQuarantined { .. } => "PassOnQuarantined",
             Command::LoadRepairHistory => "LoadRepairHistory",
             Command::LooseChecksums { .. } => "LooseChecksums",
             Command::ZipLooseScan { .. } => "ZipLooseScan",
@@ -805,6 +814,13 @@ pub(super) enum Payload {
     DuplicateGroupsApplied(Box<super::duplicates_bulk::Outcome>),
     DuplicateUndone(Box<super::duplicate_undo::DuplicateUndoResult>),
     QuarantinedRemoved(Box<super::quarantine_page::Removed>),
+    EarlierQuarantined(Result<Vec<archivefs_core::repair::quarantine_handover::Earlier>, String>),
+    QuarantinedPassedOn(
+        Box<(
+            super::quarantine_earlier::Work,
+            Result<archivefs_core::repair::quarantine_handover::Passed, String>,
+        )>,
+    ),
     RepairHistory {
         duplicates: Vec<DuplicateRepairRecord>,
         playing_libraries: Vec<archivefs_core::dat::rename_apply::model::RenameTransaction>,
@@ -2111,6 +2127,16 @@ pub(super) fn execute(
             Ok(Payload::QuarantinedRemoved(Box::new(
                 super::quarantine_page::remove(id, wanted, &sources, &cancel, answers),
             )))
+        }
+        Command::EarlierQuarantined(receipts) => Ok(Payload::EarlierQuarantined(
+            super::quarantine_earlier::read(&receipts),
+        )),
+        Command::PassOnQuarantined { work, cancel } => {
+            let sources = archivefs_core::Config::load_default()
+                .map_err(|error| error.to_string())?
+                .source_folders;
+            let done = super::quarantine_earlier::run(id, &work, &sources, &cancel, answers);
+            Ok(Payload::QuarantinedPassedOn(Box::new((work, done))))
         }
         Command::LoadRepairHistory => {
             // Always answers: History must learn the read ended, also when
