@@ -281,13 +281,37 @@ fn a_block_of_games_without_a_file_does_not_end_the_run() {
     assert_eq!((report.verified, report.not_checked.len()), (40, 20));
 
     // The folder itself is gone, as with a drive that was disconnected: that
-    // says nothing about the games, and no note is written for them.
+    // says nothing about the games. No note keeps them waiting, and games on
+    // other drives get their turn.
     let f = Fixture::legacy_library(20);
     let plan = f.plan();
     std::fs::rename(&f.root, f.dir.path().join("away")).unwrap();
     let report = f
         .reaudit_with(&plan, 10, &AtomicBool::new(false), &|_| {})
         .unwrap();
-    assert!(report.stopped.is_some());
-    assert!(report.not_checked.is_empty());
+    assert!(report.stopped.is_none(), "{:?}", report.stopped);
+    assert_eq!((report.verified, report.not_checked.len()), (0, 20));
+    let notes: i64 = rusqlite::Connection::open(&f.db)
+        .unwrap()
+        .query_row("SELECT COUNT(*) FROM dat_recheck_attempts", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(notes, 0);
+}
+
+/// One game the audit cannot get through does not take its block with it.
+#[test]
+fn a_game_that_makes_the_audit_fail_is_noted_and_the_others_are_checked() {
+    let f = Fixture::legacy_library(60);
+    FAILS.lock().unwrap().push(f.root.join("g0007.tap"));
+    let report = run(&f, &f.plan(), &AtomicBool::new(false), &|_| {});
+    assert!(report.stopped.is_none(), "{:?}", report.stopped);
+    assert_eq!(report.verified, 59);
+    let noted: Vec<(i64, &str)> = report
+        .not_checked
+        .iter()
+        .map(|note| (note.archive_id, note.reason.as_str()))
+        .collect();
+    assert_eq!(noted, vec![(8, "the audit failed")]);
 }

@@ -1756,3 +1756,35 @@ fn a_kept_plan_made_with_other_catalogues_is_planned_again() {
         "planned again: {stale:#?}"
     );
 }
+
+/// The run comes back to what fails last, not first: the systems behind it
+/// are reached, in this run and after every restart.
+#[test]
+fn a_system_that_fails_completely_does_not_keep_the_others_from_their_turn() {
+    use std::os::unix::ffi::OsStringExt;
+    let f = world();
+    {
+        let conn = rusqlite::Connection::open(&f.db).unwrap();
+        for id in 1..=3 {
+            let path: Vec<u8> = conn
+                .query_row(
+                    "SELECT absolute_path_cached FROM archives WHERE id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let path = PathBuf::from(std::ffi::OsString::from_vec(path));
+            FAILS.lock().unwrap().push(path);
+        }
+    }
+    let first = pass(&f, limits(100, 2));
+    assert_eq!(first.held, None, "{first:#?}");
+    assert_eq!(first.recheck.as_ref().unwrap().not_checked.len(), 3);
+    assert!(rows(&f).contains_key(&10), "a game behind them");
+    for _ in 0..2 {
+        let next = pass(&f, limits(100, 2));
+        assert_eq!(next.held, None);
+        assert!(next.recheck.is_none_or(|r| r.not_checked.is_empty()));
+        assert_eq!(next.retry_later, 3);
+    }
+}

@@ -133,6 +133,9 @@ pub enum AutoPassHeld {
     /// The one verified library backup needed before the first pass could
     /// not be made (why). Nothing was read or saved; the pass waits.
     Backup(String),
+    /// The pass itself could not go on (why): the library cannot be written,
+    /// say. Results saved before that are kept.
+    Failed(String),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -260,7 +263,7 @@ fn used_in(io: &str, stat: &str, ticks: u64) -> Option<(u64, std::time::Duration
 }
 
 impl AutoPassReport {
-    fn reports(&self) -> impl Iterator<Item = &ReauditReport> {
+    pub fn reports(&self) -> impl Iterator<Item = &ReauditReport> {
         self.recheck.iter().chain(self.first_match.iter())
     }
     pub fn read(&self) -> usize {
@@ -848,6 +851,7 @@ fn log_end(report: &mut AutoPassReport, when: &str, began: &PassStart) {
         Some(AutoPassHeld::Busy) => "held: other library work".to_string(),
         Some(AutoPassHeld::Cancelled) => "stopped".to_string(),
         Some(AutoPassHeld::Backup(why)) => format!("held: library backup ({why})"),
+        Some(AutoPassHeld::Failed(why)) => format!("could not go on: {why}"),
     };
     report.end_line = format!(
         "pass: ended {when}: {ended}; read {}, verified {}, settled before {}, plan kept {}; {}",
@@ -1077,15 +1081,13 @@ fn guarded(
     });
     let why = why.into_inner().ok().flatten();
     // A run that finished before the stop was seen keeps everything it saved
-    // and is not held. One the engine itself stopped because the library kept
-    // changing waits like one held by other work.
-    if let (None, Ok(Some(super::reaudit::ReauditStop::Interrupted(reason)))) =
-        (&why, run.as_ref().map(|r| r.stopped.as_ref()))
-    {
-        crate::phase_log::mark(&format!("pass: the engine ended it: {reason}"));
-    }
-    let held = match run.as_ref().map(|r| r.stopped.is_some()) {
-        Ok(true) => Some(why.unwrap_or(AutoPassHeld::Busy)),
+    // and is not held. One the engine itself ended says why: nothing else
+    // was running.
+    let held = match run.as_ref().map(|r| r.stopped.as_ref()) {
+        Ok(Some(super::reaudit::ReauditStop::Interrupted(reason))) => {
+            Some(why.unwrap_or_else(|| AutoPassHeld::Failed(reason.clone())))
+        }
+        Ok(Some(_)) => Some(why.unwrap_or(AutoPassHeld::Busy)),
         _ => None,
     };
     (run, held)

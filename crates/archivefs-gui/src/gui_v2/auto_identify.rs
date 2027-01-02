@@ -145,6 +145,8 @@ pub(super) struct Totals {
     pub verified: usize,
     pub no_match: usize,
     pub need_choice: usize,
+    /// Tried, and without an answer: each has its reason in its own list.
+    pub no_answer: usize,
 }
 
 #[path = "auto_identify_one_system.rs"]
@@ -208,6 +210,8 @@ pub(super) struct State {
     pub due: Option<Instant>,
     pub running: Option<Running>,
     pub totals: Totals,
+    /// Why the latest games had no answer, for most of them.
+    no_answer_why: Option<String>,
     /// Why the last pass could not run (shown until the next one does).
     pub problem: Option<String>,
     /// The profile has no library yet (never scanned): not a problem.
@@ -378,6 +382,7 @@ impl Default for State {
             due: None,
             running: None,
             totals: Totals::default(),
+            no_answer_why: None,
             problem: None,
             nothing_scanned: false,
             problem_details: None,
@@ -850,6 +855,18 @@ impl State {
     pub(super) fn count_gives_way(&mut self, person_is_saving: bool) {
         if person_is_saving || self.person_checks_a_system() {
             self.give_up_the_count_for_a_check();
+        }
+    }
+
+    /// How many games this pass could not compare, and why most of them.
+    fn note_games_without_an_answer(&mut self, report: &AutoPassReport) {
+        let mut reasons = std::collections::BTreeMap::<&str, usize>::new();
+        for note in report.reports().flat_map(|run| &run.not_checked) {
+            *reasons.entry(note.reason.as_str()).or_default() += 1;
+        }
+        self.totals.no_answer += reasons.values().sum::<usize>();
+        if let Some((why, _)) = reasons.iter().max_by_key(|(_, games)| **games) {
+            self.no_answer_why = Some(why.trim_end_matches('.').to_string());
         }
     }
 
@@ -1570,6 +1587,7 @@ impl State {
                 self.totals.verified += report.verified();
                 self.totals.no_match += report.no_match();
                 self.totals.need_choice += report.need_choice();
+                self.note_games_without_an_answer(&report);
                 self.up_to_date = false;
                 let slow = report.storage_slow();
                 self.slow_storage = (slow > 0).then_some(slow);
@@ -1599,6 +1617,13 @@ impl State {
                         self.problem = Some(format!(
                             "a library backup is needed before results are saved and it could not be made ({why}). Nothing was read or saved"
                         ));
+                        self.ask(now + AFTER_REFUSAL);
+                    }
+                    Some(AutoPassHeld::Failed(why)) => {
+                        self.problem = Some(format!(
+                            "the last run could not go on because {why}. Results saved before that are kept"
+                        ));
+                        self.problem_details = None;
                         self.ask(now + AFTER_REFUSAL);
                     }
                     Some(AutoPassHeld::Gate(why)) => {
@@ -1637,12 +1662,19 @@ impl State {
 
     pub(super) fn status_line(&self) -> String {
         let totals = |t: &Totals| {
-            format!(
+            let mut said = format!(
                 "{} verified, {} in no installed catalogue, {} need a choice",
                 count(t.verified),
                 count(t.no_match),
                 count(t.need_choice)
-            )
+            );
+            if t.no_answer > 0 {
+                said += &format!(", {} could not be compared", count(t.no_answer));
+                if let Some(why) = &self.no_answer_why {
+                    said += &format!(" ({why})");
+                }
+            }
+            said
         };
         if let (Some(system), Some(running)) = (&self.system_now, &self.running) {
             if self.going_on {

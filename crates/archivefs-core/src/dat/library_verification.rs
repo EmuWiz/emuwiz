@@ -54,6 +54,10 @@ pub const LOCAL_ARCHIVE_NOT_READ: &str = "In a local archive collection: skipped
 /// EmuWiz may not read the file. It waits until that is allowed.
 const NOT_READABLE: &str = "Unreadable file permissions";
 const UNAVAILABLE: &str = "Unavailable file";
+/// An installed game or a dump kept as a folder. Final while neither the
+/// folder nor the catalogues change.
+pub const GAME_IS_A_FOLDER: &str =
+    "This game is a folder. Catalogues list single files, so there is nothing to compare it with";
 pub const NO_DEFINITIVE_RESULT: &str =
     "No definitive content identity; catalogue hash coverage or available evidence is insufficient";
 
@@ -1119,6 +1123,8 @@ fn preview_verification(
             Some("Ambiguous library path shared by multiple rows")
         } else if metadata.as_ref().is_err() {
             Some(UNAVAILABLE)
+        } else if metadata.as_ref().unwrap().is_dir() {
+            Some(GAME_IS_A_FOLDER)
         } else if !metadata.as_ref().unwrap().is_file() {
             Some("Unsupported directory, symlink or special file")
         } else if path.to_str().is_none() {
@@ -1450,7 +1456,7 @@ impl VerificationPreview {
                 && !self.exclusions.is_empty()
                 && self.exclusions.iter().all(|exclusion| {
                     exclusion.reason != UNAVAILABLE
-                        || exclusion.path.parent().is_some_and(Path::is_dir)
+                        || super::reaudit::its_folder_is_there(&exclusion.path)
                 }))
             || (self.scope.eligible.is_empty()
                 && self.remote_skipped.games > 0
@@ -1764,6 +1770,10 @@ impl VerificationPreview {
         check_membership: bool,
     ) -> Result<Evaluated, String> {
         self.validate_inputs(cancel)?;
+        #[cfg(test)]
+        if self.scope.eligible.keys().any(|path| tests::fails(path)) {
+            return Err("the audit failed".into());
+        }
         // A check of chosen games compares only the games it saves, inside the
         // save's own transaction: no read of the whole library first.
         if check_membership && self.scope.saved.is_none() {

@@ -798,19 +798,12 @@ pub(super) fn read_again_button(ui: &mut egui::Ui, games: usize, busy: bool) -> 
         .clicked()
 }
 
-/// The Check button and progress, drawn under Mr Wizzy's line. Returns true
-/// when it was pressed.
+/// The Check button, drawn under Mr Wizzy's line. Returns true when it was
+/// pressed. A running check has its progress and Stop above the list
+/// ([`toolbar_button`]), once.
 pub(super) fn show(ui: &mut egui::Ui, state: &RuleState, unchecked: usize, busy: bool) -> bool {
     let mut pressed = false;
-    if let Some(line) = state.check_games.running_line() {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(line);
-            if ui.button("Stop").clicked() {
-                state.check_games.cancel();
-            }
-        });
-    } else if unchecked > 0 {
+    if state.check_games.running_line().is_none() && unchecked > 0 {
         let label = if unchecked == 1 {
             "Check this game".to_owned()
         } else {

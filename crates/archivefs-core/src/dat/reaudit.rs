@@ -2900,10 +2900,12 @@ pub enum PriorAttempt {
 /// reason is retried (at most daily), never given up on.
 pub(super) fn reason_is_definitive(reason: &str) -> bool {
     use super::library_verification::{
-        EXACT_NOT_WHOLE, MEMBERS_WITHOUT_RESULT, NO_DEFINITIVE_RESULT, NOT_IN_CATALOGUE_FORMATS,
+        EXACT_NOT_WHOLE, GAME_IS_A_FOLDER, MEMBERS_WITHOUT_RESULT, NO_DEFINITIVE_RESULT,
+        NOT_IN_CATALOGUE_FORMATS,
     };
     [
         EXACT_NOT_WHOLE,
+        GAME_IS_A_FOLDER,
         NOT_IN_CATALOGUE_FORMATS,
         MEMBERS_WITHOUT_RESULT,
         NO_DEFINITIVE_RESULT,
@@ -2920,6 +2922,48 @@ pub(super) fn reason_is_definitive(reason: &str) -> bool {
         || (reason.starts_with("Not settled by ")
             && reason.ends_with(&format!(": {NO_USABLE_EVIDENCE}")))
 }
+
+/// Whether the folder of `path` is there with something in it. Not so when its
+/// drive was disconnected, also where the empty mount folder stays behind.
+pub(super) fn its_folder_is_there(path: &Path) -> bool {
+    path.parent()
+        .and_then(|folder| std::fs::read_dir(folder).ok())
+        .is_some_and(|mut entries| entries.next().is_some())
+}
+
+/// Why nothing at all can be saved now, if so: the library cannot be written,
+/// or its drive is full. This is what ends a run; whatever concerns only the
+/// games of one block does not.
+fn library_takes_nothing(database_path: &Path) -> Option<String> {
+    const ROOM: u64 = 32 * 1024 * 1024;
+    if crate::conversion_queue::available_space(database_path).is_some_and(|free| free < ROOM) {
+        return Some("the drive your library is on is full".into());
+    }
+    let written = rusqlite::Connection::open_with_flags(
+        database_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .and_then(|db| {
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.execute_batch("BEGIN IMMEDIATE; ROLLBACK")
+    });
+    written
+        .err()
+        .map(|why| format!("your library cannot be written now ({why})"))
+}
+
+/// Whether a block failed for something that has passed by the next try (the
+/// library or the lists were being changed): its games stay planned, and no
+/// note keeps them waiting.
+fn passes_by_itself(reason: &str) -> bool {
+    ["database is locked", "changed", "Preview again"]
+        .iter()
+        .any(|sign| reason.contains(sign))
+}
+
+/// This many games failing one after another are not about the games. The run
+/// ends and says why; the next one begins with the games after them.
+const FAILED_IN_A_ROW: usize = 200;
 
 /// Whether the file at `path` changed (written, replaced, moved in) after
 /// `attempted_at` (`YYYY-MM-DDTHH:MM:SSZ`, which sorts as time). Metadata
@@ -3675,7 +3719,10 @@ fn settle_among(seen: &[Seen], names: &[String], ranks: &[u8]) -> Settled {
         .enumerate()
         .find(|(_, s)| matches!(s, Seen::Unsettled(_)))
     {
-        if why == super::library_verification::REMOTE_NOT_READ {
+        // What no list has a part in is said without naming one.
+        if why == super::library_verification::REMOTE_NOT_READ
+            || why == super::library_verification::GAME_IS_A_FOLDER
+        {
             return Settled::Unsettled(why.clone());
         }
         return Settled::Unsettled(format!("Not settled by {}: {why}", names[index]));
@@ -4276,6 +4323,17 @@ fn run_pool_set(
             outcome.failure = Some("Cancelled. No verification results saved.".into());
             return outcome;
         }
+        // What a note about a block that fails is valid for.
+        let planned = group.pool.iter();
+        outcome.catalogue_sha256 = Some(
+            crate::database::CatalogueSet::new(
+                &group.platform,
+                planned
+                    .map(|c| (c.source_id.clone(), c.sha256.clone()))
+                    .collect(),
+            )
+            .sha256(),
+        );
         match screen_pool(
             database_path,
             group,
@@ -4724,6 +4782,7 @@ fn run_locked(
         None
     };
     let mut pace = Pace::new();
+    let mut failed_in_a_row = 0;
     'groups: for group in &plan.groups {
         // The catalogues of one system are what its sets share; those of the
         // last system are not held while the next one is read.
@@ -4768,6 +4827,9 @@ fn run_locked(
         };
         let mut rest = group.items.as_slice();
         let mut underway = super::unfinished_check::Underway::new(database_path, &group.platform);
+        // Games at the front of `rest` that are checked singly, because
+        // together they failed.
+        let mut one_by_one = 0;
         while !rest.is_empty() {
             // Counted as open before the last look: a closing EmuWiz either
             // stops this set here or waits for it.
@@ -4776,7 +4838,14 @@ fn run_locked(
                 report.stopped = Some(ReauditStop::Cancelled);
                 break 'groups;
             }
-            let (set, after) = rest.split_at(next_set(rest, pace.limits(group_limits)));
+            let from_here = rest;
+            let size = if one_by_one > 0 {
+                one_by_one -= 1;
+                1
+            } else {
+                next_set(rest, pace.limits(group_limits))
+            };
+            let (set, after) = rest.split_at(size);
             rest = after;
             let began = std::time::Instant::now();
             crate::phase_log::mark(&format!(
@@ -4885,15 +4954,85 @@ fn run_locked(
                     not_checked: notes.len(),
                 });
             }
+            // Results were reached but none was kept, for no game: is it the
+            // library?
+            let unsaved = outcome
+                .totals
+                .as_ref()
+                .is_some_and(|t| t.saved == 0 && !notes.is_empty())
+                .then(|| library_takes_nothing(database_path))
+                .flatten();
+            let mut block_failure = None;
             let stop = match (&outcome.totals, outcome.failure) {
+                _ if unsaved.is_some() => unsaved.map(ReauditStop::Interrupted),
                 (Some(_), _) | (None, None) => None,
                 (None, Some(_)) if given_up || asked_to_stop(cancel) => {
                     Some(ReauditStop::Cancelled)
                 }
-                (None, Some(reason)) => Some(ReauditStop::Interrupted(reason)),
+                (None, Some(reason)) if outcome.group_only => {
+                    Some(ReauditStop::Interrupted(reason))
+                }
+                (None, Some(reason)) => match library_takes_nothing(database_path) {
+                    Some(why) => Some(ReauditStop::Interrupted(why)),
+                    None => {
+                        block_failure = Some(reason);
+                        None
+                    }
+                },
             };
+            // Together they failed, and no file was changed: one of them may be
+            // the cause, so each is checked for itself.
+            if let Some(reason) = &block_failure
+                && set.len() > 1
+                && !passes_by_itself(reason)
+                && set.iter().all(|item| its_folder_is_there(&item.path))
+            {
+                crate::phase_log::mark(&format!(
+                    "{} {} games one by one now: {reason}",
+                    set.len(),
+                    group.platform
+                ));
+                rest = from_here;
+                one_by_one = set.len();
+                continue;
+            }
             if stop.is_none() {
                 done += set.len();
+            }
+            // A game that gives no result is noted and the run goes on behind
+            // it. It used to end here, and every later run began with the
+            // same games again.
+            if let Some(reason) = &block_failure {
+                crate::phase_log::mark(&format!(
+                    "{} {} games without a result: {reason}",
+                    set.len(),
+                    group.platform
+                ));
+                let dropped: HashSet<i64> = notes.iter().map(|(id, _, _)| *id).collect();
+                for item in set.iter().filter(|i| !dropped.contains(&i.archive_id)) {
+                    let gone = !its_folder_is_there(&item.path);
+                    if gone || passes_by_itself(reason) {
+                        // No answer about the game: it stays planned.
+                        report.not_checked.push(ReauditNote {
+                            archive_id: item.archive_id,
+                            source_id: group.source_id.clone(),
+                            path: item.path.clone(),
+                            reason: if gone {
+                                "Its folder cannot be reached now".into()
+                            } else {
+                                reason.clone()
+                            },
+                        });
+                    } else {
+                        failed_in_a_row += 1;
+                        report
+                            .finished
+                            .push((group.source_id.clone(), item.archive_id));
+                        notes.push((item.archive_id, item.path.clone(), reason.clone()));
+                    }
+                }
+            } else if outcome.totals.is_some() {
+                failed_in_a_row = 0;
             }
             let group_failure = match (&stop, outcome.group_only) {
                 (Some(ReauditStop::Interrupted(reason)), true) => Some(reason.clone()),
@@ -4971,6 +5110,14 @@ fn run_locked(
             }
             if let Some(stop) = stop {
                 report.stopped = Some(stop);
+                break 'groups;
+            }
+            if let Some(reason) = block_failure
+                && failed_in_a_row >= FAILED_IN_A_ROW
+            {
+                report.stopped = Some(ReauditStop::Interrupted(format!(
+                    "{failed_in_a_row} games one after another could not be checked ({reason})"
+                )));
                 break 'groups;
             }
             // Stopped while this set was being saved: what it saved stays.

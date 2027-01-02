@@ -236,6 +236,9 @@ impl State {
                         "Nothing was checked",
                         &format!("a library backup is needed before results are saved, and it could not be made ({why})"),
                     ),
+                    Some(AutoPassHeld::Failed(why)) => {
+                        self.cut_short_words(some_saved, "The check could not go on", &why)
+                    }
                     Some(AutoPassHeld::Gate(why)) => self.cut_short_words(
                         some_saved,
                         "Nothing was checked",

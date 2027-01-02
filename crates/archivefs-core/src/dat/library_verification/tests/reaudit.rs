@@ -669,11 +669,11 @@ fn a_run_only_touches_rows_in_its_plan() {
 }
 
 #[test]
-fn a_library_that_keeps_changing_stops_the_run_without_saving_that_set() {
+fn a_library_that_changes_under_a_set_saves_nothing_of_it_and_leaves_it_planned() {
     // A game the set would save leaves the library under the run. Which step
     // notices first (the catalogue check or the save guard) does not matter:
-    // the run stops and nothing is saved. (Games added elsewhere in the
-    // library do not stop it: see the next test.)
+    // nothing of the set is saved, no note keeps its games waiting, and the
+    // run goes on with the next set.
     let f = Fixture::legacy_library(2);
     let report = f
         .reaudit_with(&f.plan(), 10, &AtomicBool::new(false), &|p| {
@@ -692,10 +692,8 @@ fn a_library_that_keeps_changing_stops_the_run_without_saving_that_set() {
             }
         })
         .unwrap();
-    assert!(
-        matches!(&report.stopped, Some(ReauditStop::Interrupted(_))),
-        "{report:?}"
-    );
+    assert!(report.stopped.is_none(), "{report:?}");
+    assert!(report.finished.is_empty(), "{report:?}");
     assert_eq!(report.saved, 0, "{report:?}");
     assert!(f.statuses().values().all(|s| *s == Status::MissingProof));
 }

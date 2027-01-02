@@ -11,6 +11,13 @@ thread_local! {
     pub(super) static STORAGE_AWAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Games whose audit fails as a whole, whatever else is in it.
+pub(super) static FAILS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+pub(super) fn fails(path: &Path) -> bool {
+    FAILS.lock().unwrap().iter().any(|one| one == path)
+}
+
 struct Fixture {
     dir: tempfile::TempDir,
     db: PathBuf,
