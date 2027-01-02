@@ -496,7 +496,9 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // 45th to 47th: read only, for one run of renames: the names of the present files once, and a
     // name or path read back by id. They answer the question reviewed above (which present files
     // have the same name, so that a rename never shares a save); none plans a change.
-    ("database.rs", 47),
+    // 48th: one package's own path, by its id, read only. 49th: whether given paths are recorded
+    // as files, read only, for the rename preview; it returns paths and plans no change.
+    ("database.rs", 49),
     ("database/amiga_adf_identity.rs", 1),
     // The missing files of one scanned source folder, read only; no installed game is in one.
     ("database/arrivals.rs", 1),
@@ -523,6 +525,10 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     ("database/dat_current.rs", 8),
     // Read-only, by archive id: the saved archive-member identity.
     ("database/member_key.rs", 1),
+    // Read only: the games listed beneath one mounted archive of one scanned source folder.
+    ("database/mount_looks.rs", 1),
+    // Read only, by id: the path a number belongs to now (3); the other two are test code.
+    ("database/name_candidates.rs", 5),
     ("database/discovery_import.rs", 4),
     // Two more, by archive id only: the re-check at apply of a file listed twice inside a game
     // folder, reading that row and its folder's row again before anything is taken off.
@@ -533,7 +539,12 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // decides what an installed game may be), records by id, and the records a scan added and
     // those sharing their file name or at an old place (they feed the relocation rows, where
     // an installed game is never on either side of a pair). None plans a change itself.
-    ("database/folder_cleanup_reads.rs", 5),
+    // 6th to 8th, read only: the files listed in ScummVM games' folders (two in one statement) and
+    // those that are games of their own; installed games excluded in both.
+    ("database/folder_cleanup_reads.rs", 8),
+    // Read only: size and date of the listed files, to see whether a title read from inside a
+    // file still belongs to it. Only the title store outside the Library is written.
+    ("database/inside_titles.rs", 2),
     // Clean Up Library's duplicate files, read only: the present files of the game folders in
     // the settings (installed games left out by kind), never planning a change.
     // 2nd: test code only, the made-up folder a test takes out of the settings.
@@ -548,8 +559,16 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     ("database/new_folder.rs", 1),
     ("database/organisation_leftover.rs", 5),
     ("database/organisation_paths.rs", 10),
+    // Read only: the saved checks of one path a rename is put back from.
+    ("database/organisation_paths_reattest.rs", 1),
+    // Packages whose system EmuWiz itself filed, chosen by that assignment's own source, and
+    // the one whose filed system is put back, by its id. Only the filed system changes.
+    ("database/package_put_back.rs", 3),
     ("database/platform_corrections.rs", 3),
     ("database/preservation_fingerprint.rs", 4),
+    // Read only: present files of given sizes, to find what a set-aside copy is a copy of, and
+    // the collections one record is in, by its id.
+    ("database/quarantined_copies.rs", 2),
     ("database/reconciliation.rs", 1),
     ("database/restore.rs", 2),
     // Counts games that vanished at once to hold back removals; installed games excluded.
@@ -567,12 +586,18 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // neither can plan a change to an installed game.
     // 15th: read only, inside the transaction: whether another present file has the contents of
     // a game to combine; installed games excluded.
-    ("database/combine_records.rs", 15),
+    // 16th: when each record was made, read only. 17th and 18th: a loose file of a ScummVM game
+    // and that game, re-read by their ids in the transaction; installed games excluded.
+    ("database/combine_records.rs", 18),
+    // Read only: saved size, date and checksum of present files, so an unchanged file is not
+    // read again when files are compared.
+    ("database/compared_files.rs", 1),
     // Read-only by id: names the path of the record a kept result belonged to, as a line of
     // the history row written before a relink moves the result to another list; it selects no
     // set of library rows and plans no change to any game.
     // 2nd: the same line, by the same id, for a result kept because its entry is unchanged.
-    ("database/dat_relink.rs", 2),
+    // 3rd: the same path, by the same id, inside the history row kept before an update.
+    ("database/dat_relink.rs", 3),
     // `archive_kind = 'zip'` only, and only the system filed for them changes.
     ("database/disc_layout.rs", 1),
     // Read-only: the count of games per system for the Catalogues page, and the file names of
@@ -586,10 +611,14 @@ const REVIEWED_ROW_SELECTIONS: &[(&str, usize)] = &[
     // a batch can be listed and taken back; the undo itself clears by id after re-checking it.
     ("database/system_choices.rs", 1),
     ("database/tosec_disk_identity.rs", 1),
+    // `archive_kind = 'zip'` only: takes the "could not be read" mark off, by id, and no more.
+    ("database/unread_marks.rs", 1),
     ("lib.rs", 1),
     // Read only, inside the transaction that removes: which records still hold nothing.
     // Installed games excluded.
     ("library_cleanup/empty_records.rs", 1),
+    // Read only, on a read-only connection: where the listed games are, to mend playlists.
+    ("playlist_repair/library.rs", 1),
 ];
 
 fn count_row_selections(folder: &Path, root: &Path, found: &mut BTreeMap<String, usize>) {
