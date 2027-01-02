@@ -5967,6 +5967,111 @@ pub(crate) fn negatives_that_apply(
     Ok(applicability)
 }
 
+/// One saved identity row: what the library keeps beside the identity.
+struct SavedDatRow {
+    identity: crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+    source_id: String,
+    marked_stale: bool,
+}
+
+/// What is known now about one saved identity: live hashes of the file, the
+/// revision of its configured catalogue, and whether that is configured.
+pub(crate) type DatRowNow = (
+    Option<crate::dat::library_identity_summary::LibraryItemHashes>,
+    Option<String>,
+    bool,
+);
+
+pub(crate) type DatIdentityAndSummary = (
+    crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+    Option<crate::dat::library_identity_summary::LibraryDatIdentitySummary>,
+);
+
+fn has_file_proof(
+    persisted: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+) -> bool {
+    persisted.audit_file.is_some() || !persisted.disc_members.is_empty()
+}
+
+/// The summary of one saved identity; `item` is where the library has the
+/// game and its size there. See
+/// [`Database::library_dat_identity_summary_for_item`].
+fn summary_of_saved(
+    persisted: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+    item: Option<&(PathBuf, Option<i64>)>,
+    revision_marked_stale: bool,
+    current_hashes: Option<&crate::dat::library_identity_summary::LibraryItemHashes>,
+    current_source_revision: Option<&str>,
+    source_available: bool,
+) -> crate::dat::library_identity_summary::LibraryDatIdentitySummary {
+    let context = crate::dat::library_identity_summary::SourceFreshnessContext {
+        current_source_revision,
+        source_available,
+        revision_marked_stale,
+    };
+    use crate::dat::library_identity_summary::{DatProvenanceFreshness, DiscFileState};
+    let has_proof = has_file_proof(persisted);
+    let mut proof_state = None;
+    let mut proof_size = None;
+    if has_proof && let Some((path, size)) = item {
+        proof_state = Some(persisted.file_state_for_path(path));
+        proof_size = size
+            .and_then(|value| u64::try_from(value).ok())
+            .zip(persisted.audited_hashes.size_bytes)
+            .map(|(now, audited)| now == audited);
+    }
+    let supplied_hash = current_hashes.is_some_and(|hashes| {
+        hashes.sha256.is_some()
+            || hashes.sha1.is_some()
+            || hashes.md5.is_some()
+            || hashes.crc32.is_some()
+    });
+    let size_drift = current_hashes
+        .and_then(|hashes| hashes.size_bytes)
+        .zip(persisted.audited_hashes.size_bytes)
+        .is_some_and(|(now, audited)| now != audited);
+    // Reuse native audited bytes only after their exact path/object and
+    // cached size agree. Never replace caller-supplied hash evidence.
+    let effective_hashes = if !supplied_hash
+        && !size_drift
+        && proof_state == Some(DiscFileState::Unchanged)
+        && proof_size == Some(true)
+    {
+        Some(&persisted.audited_hashes)
+    } else {
+        current_hashes
+    };
+    let mut summary = persisted.reconstruct_summary(effective_hashes, context);
+    summary.person_choice = persisted.person_choice.clone();
+    if has_proof {
+        if matches!(
+            proof_state,
+            Some(DiscFileState::Changed(_) | DiscFileState::Missing(_))
+        ) || proof_size == Some(false)
+            || size_drift
+        {
+            summary.provenance_freshness = DatProvenanceFreshness::Stale;
+        } else if (proof_state != Some(DiscFileState::Unchanged) || proof_size.is_none())
+            && summary.provenance_freshness != DatProvenanceFreshness::Stale
+        {
+            summary.provenance_freshness = DatProvenanceFreshness::Unknown;
+        }
+    }
+    // A disc verified as a CUE sheet plus its files is only current while
+    // every one of those files is still the object that was hashed.
+    // A file that changed, vanished or was never recorded makes it stale.
+    // One that is merely uncertain (storage that cannot show a change:
+    // network, FUSE, ratarmount) stays Unknown, as for any single file
+    // above: its content is not known to differ, only unproven.
+    match persisted.disc_files_state() {
+        DiscFileState::Unchanged | DiscFileState::IdentityUncertain(_) => {}
+        DiscFileState::Changed(_) | DiscFileState::Missing(_) | DiscFileState::NotRecorded => {
+            summary.provenance_freshness = DatProvenanceFreshness::Stale;
+        }
+    }
+    summary
+}
+
 /// Shared read path behind [`Database::library_dat_identity_for_item`] -
 /// see [`persist_library_dat_identity_row`] for why this takes `&Connection`
 /// rather than `&Database`.
@@ -11025,40 +11130,57 @@ impl Database {
         &self,
         archive_id: i64,
     ) -> Result<Vec<crate::dat::library_identity_summary::PersistedLibraryDatIdentity>> {
+        Ok(self
+            .saved_dat_rows_for_item(archive_id)?
+            .into_iter()
+            .map(|row| row.identity)
+            .collect())
+    }
+
+    /// [`Self::library_dat_identities_for_item`] with what the library keeps
+    /// beside each identity, so its summary needs no second read of it.
+    fn saved_dat_rows_for_item(&self, archive_id: i64) -> Result<Vec<SavedDatRow>> {
         let mut statement = self
             .connection
             .prepare(
-                "SELECT facts_json FROM library_dat_identities \
+                "SELECT facts_json, dat_source_id, revision_marked_stale \
+                 FROM library_dat_identities \
                  WHERE archive_id = ?1 ORDER BY audited_at DESC, dat_source_id ASC",
             )
             .map_err(|error| db_error("failed to prepare library DAT identities query", error))?;
         let rows = statement
-            .query_map(params![archive_id], |row| row.get::<_, Vec<u8>>(0))
+            .query_map(params![archive_id], |row| {
+                Ok((row.get::<_, Vec<u8>>(0)?, row.get(1)?, row.get(2)?))
+            })
             .map_err(|error| db_error("failed to query library DAT identities", error))?;
         let mut identities = Vec::new();
         for row in rows {
-            let bytes =
+            let (bytes, source_id, marked_stale): (_, String, i64) =
                 row.map_err(|error| db_error("failed to read library DAT identity row", error))?;
-            identities.push(serde_json::from_slice(&bytes).map_err(|error| {
+            let identity = serde_json::from_slice(&bytes).map_err(|error| {
                 ArchiveFsError::Database(format!(
                     "stored library DAT identity is unreadable: {error}"
                 ))
-            })?);
+            })?;
+            identities.push(SavedDatRow {
+                identity,
+                source_id,
+                marked_stale: marked_stale == 1,
+            });
         }
         // A saved negative from a catalogue that is not this item's platform
         // (or for an item with no platform) is kept in the database as
         // history but is not evidence about the item, so it is not returned.
         let platform = self.current_platform_for_archive(archive_id)?;
-        identities.retain(
-            |identity: &crate::dat::library_identity_summary::PersistedLibraryDatIdentity| {
-                identity.carries_identity()
-                    || crate::dat::identity::negative_dat_result_applies(
-                        &identity.source.catalogue_names,
-                        identity.source.ecosystem,
-                        platform.as_deref(),
-                    )
-            },
-        );
+        identities.retain(|row: &SavedDatRow| {
+            let identity = &row.identity;
+            identity.carries_identity()
+                || crate::dat::identity::negative_dat_result_applies(
+                    &identity.source.catalogue_names,
+                    identity.source.ecosystem,
+                    platform.as_deref(),
+                )
+        });
         Ok(identities)
     }
 
@@ -11160,84 +11282,79 @@ impl Database {
         let Some(persisted) = self.library_dat_identity_for_item(archive_id, dat_source_id)? else {
             return Ok(None);
         };
-        let context = crate::dat::library_identity_summary::SourceFreshnessContext {
+        let item = if has_file_proof(&persisted) {
+            self.path_and_size_of(archive_id)?
+        } else {
+            None
+        };
+        Ok(Some(summary_of_saved(
+            &persisted,
+            item.as_ref(),
+            revision_marked_stale == Some(1),
+            current_hashes,
             current_source_revision,
             source_available,
-            revision_marked_stale: revision_marked_stale == Some(1),
-        };
-        use crate::dat::library_identity_summary::{DatProvenanceFreshness, DiscFileState};
-        let has_proof = persisted.audit_file.is_some() || !persisted.disc_members.is_empty();
-        let mut proof_state = None;
-        let mut proof_size = None;
-        if has_proof {
-            let item: Option<(Option<Vec<u8>>, Option<i64>)> = self
-                .connection
-                .query_row(
-                    "SELECT absolute_path_cached, size_bytes FROM archives WHERE id = ?1",
-                    [archive_id],
-                    |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-                .optional()
-                .map_err(|error| db_error("failed to read DAT file proof path", error))?;
-            if let Some((Some(path), size)) = item {
-                let path = PathBuf::from(OsString::from_vec(path));
-                proof_state = Some(persisted.file_state_for_path(&path));
-                proof_size = size
-                    .and_then(|value| u64::try_from(value).ok())
-                    .zip(persisted.audited_hashes.size_bytes)
-                    .map(|(now, audited)| now == audited);
-            }
-        }
-        let supplied_hash = current_hashes.is_some_and(|hashes| {
-            hashes.sha256.is_some()
-                || hashes.sha1.is_some()
-                || hashes.md5.is_some()
-                || hashes.crc32.is_some()
-        });
-        let size_drift = current_hashes
-            .and_then(|hashes| hashes.size_bytes)
-            .zip(persisted.audited_hashes.size_bytes)
-            .is_some_and(|(now, audited)| now != audited);
-        // Reuse native audited bytes only after their exact path/object and
-        // cached size agree. Never replace caller-supplied hash evidence.
-        let effective_hashes = if !supplied_hash
-            && !size_drift
-            && proof_state == Some(DiscFileState::Unchanged)
-            && proof_size == Some(true)
-        {
-            Some(&persisted.audited_hashes)
+        )))
+    }
+
+    /// Where the library has a game and how large it is there.
+    fn path_and_size_of(&self, archive_id: i64) -> Result<Option<(PathBuf, Option<i64>)>> {
+        let item: Option<(Option<Vec<u8>>, Option<i64>)> = self
+            .connection
+            .query_row(
+                "SELECT absolute_path_cached, size_bytes FROM archives WHERE id = ?1",
+                [archive_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| db_error("failed to read DAT file proof path", error))?;
+        Ok(item.and_then(|(path, size)| Some((PathBuf::from(OsString::from_vec(path?)), size))))
+    }
+
+    /// Every saved identity of one game with its summary as it stands now,
+    /// each row read and parsed once. The same as
+    /// [`Self::library_dat_identities_for_item`] and then, per row,
+    /// [`Self::library_dat_identity_summary_for_item`]; `now` gives what
+    /// that one is told about the row: the live hashes, the revision of the
+    /// configured catalogue, and whether it is configured.
+    pub(crate) fn library_dat_identities_and_summaries(
+        &self,
+        archive_id: i64,
+        now: &dyn Fn(
+            &crate::dat::library_identity_summary::PersistedLibraryDatIdentity,
+        ) -> DatRowNow,
+    ) -> Result<Vec<DatIdentityAndSummary>> {
+        let rows = self.saved_dat_rows_for_item(archive_id)?;
+        let item = if rows.iter().any(|row| has_file_proof(&row.identity)) {
+            self.path_and_size_of(archive_id)?
         } else {
-            current_hashes
+            None
         };
-        let mut summary = persisted.reconstruct_summary(effective_hashes, context);
-        summary.person_choice = persisted.person_choice.clone();
-        if has_proof {
-            if matches!(
-                proof_state,
-                Some(DiscFileState::Changed(_) | DiscFileState::Missing(_))
-            ) || proof_size == Some(false)
-                || size_drift
-            {
-                summary.provenance_freshness = DatProvenanceFreshness::Stale;
-            } else if (proof_state != Some(DiscFileState::Unchanged) || proof_size.is_none())
-                && summary.provenance_freshness != DatProvenanceFreshness::Stale
-            {
-                summary.provenance_freshness = DatProvenanceFreshness::Unknown;
-            }
+        let mut all = Vec::with_capacity(rows.len());
+        for row in rows {
+            let (hashes, revision, configured) = now(&row.identity);
+            let summary = if row.source_id == row.identity.source.source_id {
+                Some(summary_of_saved(
+                    &row.identity,
+                    item.as_ref(),
+                    row.marked_stale,
+                    hashes.as_ref(),
+                    revision.as_deref(),
+                    configured,
+                ))
+            } else {
+                // Saved under another source than it names: asked as named.
+                self.library_dat_identity_summary_for_item(
+                    archive_id,
+                    &row.identity.source.source_id,
+                    hashes.as_ref(),
+                    revision.as_deref(),
+                    configured,
+                )?
+            };
+            all.push((row.identity, summary));
         }
-        // A disc verified as a CUE sheet plus its files is only current while
-        // every one of those files is still the object that was hashed.
-        // A file that changed, vanished or was never recorded makes it stale.
-        // One that is merely uncertain (storage that cannot show a change:
-        // network, FUSE, ratarmount) stays Unknown, as for any single file
-        // above: its content is not known to differ, only unproven.
-        match persisted.disc_files_state() {
-            DiscFileState::Unchanged | DiscFileState::IdentityUncertain(_) => {}
-            DiscFileState::Changed(_) | DiscFileState::Missing(_) | DiscFileState::NotRecorded => {
-                summary.provenance_freshness = DatProvenanceFreshness::Stale;
-            }
-        }
-        Ok(Some(summary))
+        Ok(all)
     }
 
     // Expected DAT inventory (migration 0011).
