@@ -39,8 +39,12 @@ struct ArchiveMount {
     /// Every archive the mount serves is a file on local storage (not FUSE,
     /// not network). Decided from the mounting program's own command line,
     /// never from where the mount point sits; `false` when the archives
-    /// cannot be told.
+    /// cannot be told. A source shown by another archive mount is followed
+    /// to the archives behind that one.
     local_backing: bool,
+    /// The other archive mounts this one shows (places in the list of
+    /// mounts): reading it reads through them too.
+    through: Vec<usize>,
     /// The archives it serves, from the same command line; empty when they
     /// cannot be told.
     sources: Vec<PathBuf>,
@@ -112,26 +116,24 @@ impl ArchiveMounts {
         }
         let mounts = archive
             .into_iter()
-            .map(|point| {
-                let sources = archives_served(&point, processes);
-                let local_backing = !sources.is_empty()
-                    && sources.iter().all(|source| {
-                        // The filesystem holding the archive: the longest
-                        // mount point above it.
-                        all.iter()
-                            .filter(|(other, _)| source.starts_with(other))
-                            .max_by_key(|(other, _)| other.as_os_str().len())
-                            .is_some_and(|(_, ty)| !is_network_or_fuse(ty))
-                    });
-                ArchiveMount {
-                    local_backing,
-                    sources,
-                    point,
-                    responsive: None,
-                }
+            .map(|point| ArchiveMount {
+                local_backing: false,
+                through: Vec::new(),
+                sources: archives_served(&point, processes),
+                point,
+                responsive: None,
             })
             .collect();
-        Self { mounts, all }
+        let mut this = Self { mounts, all };
+        for index in 0..this.mounts.len() {
+            let mut through = Vec::new();
+            let local = this.ends_on_local_disk(index, 0, &mut through);
+            through.sort_unstable();
+            through.dedup();
+            this.mounts[index].local_backing = local;
+            this.mounts[index].through = through;
+        }
+        this
     }
 
     /// The archives behind `path`, when it is inside an archive mount that
@@ -258,6 +260,44 @@ impl ArchiveMounts {
         }
     }
 
+    /// Whether every archive behind the mount at `index` is on a local disk,
+    /// through as many archive mounts as [`Self::follow`] follows. A link
+    /// that is remote, unknown, a circle or deeper is not local. `through`
+    /// collects the mounts passed on the way.
+    fn ends_on_local_disk(&self, index: usize, deep: usize, through: &mut Vec<usize>) -> bool {
+        if deep >= MAX_MOUNTS_DEEP {
+            return false;
+        }
+        let sources = &self.mounts[index].sources;
+        !sources.is_empty()
+            && sources.iter().all(|source| {
+                let shown_by = self
+                    .mounts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, mount)| source.starts_with(&mount.point))
+                    .max_by_key(|(_, mount)| mount.point.as_os_str().len())
+                    .map(|(inner, _)| inner);
+                match shown_by {
+                    Some(inner) => {
+                        through.push(inner);
+                        self.ends_on_local_disk(inner, deep + 1, through)
+                    }
+                    None => self.on_local_disk(source),
+                }
+            })
+    }
+
+    /// Whether the mount, and every mount it reads through, answered its
+    /// quick look: one that answers over one that hangs would hang a reader.
+    fn answers_all_the_way(&self, mount: &ArchiveMount) -> bool {
+        mount.responsive == Some(true)
+            && mount
+                .through
+                .iter()
+                .all(|inner| self.mounts[*inner].responsive == Some(true))
+    }
+
     /// Whether the filesystem holding `path` is neither network nor FUSE.
     fn on_local_disk(&self, path: &Path) -> bool {
         self.all
@@ -299,7 +339,7 @@ impl ArchiveMounts {
     /// quick look. Call [`Self::probe`] first.
     pub fn readable(&self, path: &Path) -> bool {
         self.mounts.iter().any(|mount| {
-            path.starts_with(&mount.point) && mount.local_backing && mount.responsive == Some(true)
+            path.starts_with(&mount.point) && mount.local_backing && self.answers_all_the_way(mount)
         })
     }
 
@@ -307,7 +347,7 @@ impl ArchiveMounts {
     pub fn readable_points(&self) -> impl Iterator<Item = &Path> {
         self.mounts
             .iter()
-            .filter(|mount| mount.local_backing && mount.responsive == Some(true))
+            .filter(|mount| mount.local_backing && self.answers_all_the_way(mount))
             .map(|mount| mount.point.as_path())
     }
 
@@ -553,6 +593,99 @@ mod tests {
         assert_eq!(found("B.gba"), Some(two));
         assert_eq!(found("Both.gba"), None, "in both: not decided");
         assert_eq!(found("Neither.gba"), None);
+    }
+
+    /// Two mounts, the second showing the first: `inner` are the sources of
+    /// `/m/view`, `extra` more mount table lines.
+    fn stacked(inner: &[&Path], extra: &str) -> ArchiveMounts {
+        ArchiveMounts::parse_with(
+            &format!("{DISK}{extra}{}{}", fuse("/m/view"), fuse("/m/games")),
+            &[
+                command(inner, "/m/view"),
+                command(&[Path::new("/m/view")], "/m/games"),
+            ],
+        )
+    }
+    const SEEN: &str = "/m/games/Game.zip/A";
+
+    #[test]
+    fn a_mount_of_a_mount_is_local_when_it_ends_in_archives_on_a_local_disk() {
+        let mounts = stacked(&[Path::new("/data/archives")], "");
+        assert!(mounts.local(Path::new("/m/view/Game.zip/A")));
+        assert!(mounts.local(Path::new(SEEN)));
+    }
+
+    #[test]
+    fn a_mount_of_a_mount_over_remote_archives_is_not_local() {
+        let remote = "80 36 0:53 / /data/cloud rw - fuse rclone rw\n";
+        let mounts = stacked(
+            &[
+                Path::new("/data/archives"),
+                Path::new("/data/cloud/Set.zip"),
+            ],
+            remote,
+        );
+        assert!(
+            !mounts.local(Path::new(SEEN)),
+            "one remote source is enough"
+        );
+    }
+
+    #[test]
+    fn a_mount_of_a_mount_whose_archives_are_not_known_is_not_local() {
+        let mounts = ArchiveMounts::parse_with(
+            &format!("{DISK}{}{}", fuse("/m/view"), fuse("/m/games")),
+            &[command(&[Path::new("/m/view")], "/m/games")],
+        );
+        assert!(!mounts.local(Path::new(SEEN)));
+    }
+
+    #[test]
+    fn mounts_that_show_each_other_are_not_local() {
+        let mounts = stacked(&[Path::new("/m/games")], "");
+        assert!(!mounts.local(Path::new(SEEN)));
+        assert!(mounts.origins(Path::new(SEEN)).is_empty());
+    }
+
+    #[test]
+    fn more_mounts_deep_than_are_followed_is_not_local() {
+        let point = |n: usize| format!("/m/{n}");
+        let chain = |length: usize| {
+            let table: String = (0..length).map(|n| fuse(&point(n))).collect();
+            let commands: Vec<_> = (0..length)
+                .map(|n| {
+                    let source = match n {
+                        0 => "/data/archives".to_string(),
+                        _ => point(n - 1),
+                    };
+                    command(&[Path::new(&source)], &point(n))
+                })
+                .collect();
+            ArchiveMounts::parse_with(&format!("{DISK}{table}"), &commands)
+                .local(&Path::new(&point(length - 1)).join("Game.zip/A"))
+        };
+        assert!(chain(MAX_MOUNTS_DEEP));
+        assert!(!chain(MAX_MOUNTS_DEEP + 1));
+    }
+
+    #[test]
+    fn a_mount_over_one_that_does_not_answer_is_not_read() {
+        let mut mounts = stacked(&[Path::new("/data/archives")], "");
+        let seen = Path::new(SEEN);
+        let mut answers = |view: Option<bool>, games: Option<bool>| {
+            for mount in &mut mounts.mounts {
+                mount.responsive = if mount.point == Path::new("/m/view") {
+                    view
+                } else {
+                    games
+                };
+            }
+            (mounts.readable(seen), mounts.readable_points().count())
+        };
+        assert_eq!(answers(Some(true), Some(true)), (true, 2));
+        assert_eq!(answers(Some(false), Some(true)), (false, 0));
+        assert_eq!(answers(None, Some(true)), (false, 0));
+        assert_eq!(answers(Some(true), Some(false)), (false, 1));
     }
 
     /// Archives on network or other FUSE storage are never looked at.
