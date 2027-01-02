@@ -192,7 +192,7 @@ pub use dat_current::{
     CatalogueSet, CatalogueSetNoMatch, CurrentLibraryDatEvidence, DatNameDecision,
     DatRecheckAttempt, SOFTWARE_LIST_NAMES_NO_FILE, SavedDatEvidenceRow, SavedDatEvidenceStatus,
     VerifiedDatEvidence, VerifiedDatName, VerifiedSystem, WeakStorageMatch, WeakStorageOutcome,
-    names_games_by_short_code,
+    is_of_a_kept_list, names_games_by_short_code,
 };
 #[cfg(test)]
 pub(crate) use dat_current::{

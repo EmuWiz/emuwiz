@@ -12,6 +12,7 @@ use super::{
     library::Game,
     routes::{Route, Section},
 };
+use archivefs_core::dat::library_identity_summary::DatVerificationState;
 use eframe::egui;
 use std::path::Path;
 
@@ -188,11 +189,17 @@ pub(super) fn knowledge_with_catalogues(
     let database = archivefs_core::Database::open_read_only(database_path)
         .map_err(|error| error.to_string())?;
     let mut all = Vec::new();
+    let mut by_older = Vec::new();
     for persisted in database
         .library_dat_identities_for_item(archive_id)
         .map_err(|error| error.to_string())?
     {
-        let Some(source) = catalogues.get(&persisted.source.source_id) else {
+        let source = catalogues.get(&persisted.source.source_id);
+        if let Some(known) = known_by_older(&database, archive_id, &persisted, source)? {
+            by_older.push(known);
+            continue;
+        }
+        let Some(source) = source else {
             continue;
         };
         if let Some(mut summary) = database
@@ -217,7 +224,59 @@ pub(super) fn knowledge_with_catalogues(
             }
         }
     }
+    // An older revision speaks only where no list in use verifies the game.
+    if !(all.iter())
+        .any(|one| matches!(one.state, DatVerificationState::VerifiedSingleMatch { .. }))
+    {
+        all.append(&mut by_older);
+    }
     Ok(DatKnowledge::best(all))
+}
+
+/// What a match says that an earlier revision of its catalogue made: it stands
+/// until the game is checked again, and the page names that revision.
+fn known_by_older(
+    database: &archivefs_core::Database,
+    archive_id: i64,
+    saved: &archivefs_core::dat::library_identity_summary::PersistedLibraryDatIdentity,
+    source: Option<&archivefs_core::dat::configured_catalogues::ConfiguredCatalogue>,
+) -> Result<Option<DatKnowledge>, String> {
+    use archivefs_core::dat::library_identity_summary::DatProvenanceFreshness;
+    let older = match source {
+        Some(now) => {
+            let (then, now) = (&saved.source.catalogue_sha256, &now.sha256);
+            then.is_some() && now.is_some() && then != now
+        }
+        None => archivefs_core::is_of_a_kept_list(&saved.source.source_id),
+    };
+    if !older
+        || !matches!(
+            saved.verification_state,
+            DatVerificationState::VerifiedSingleMatch { .. }
+        )
+    {
+        return Ok(None);
+    }
+    let revision = saved.source.source_revision.as_deref();
+    let summary = database
+        .library_dat_identity_summary_for_item(
+            archive_id,
+            &saved.source.source_id,
+            None,
+            revision,
+            true,
+        )
+        .map_err(|error| error.to_string())?
+        .filter(|summary| summary.provenance_freshness == DatProvenanceFreshness::Current);
+    Ok(summary.map(|summary| {
+        let mut known = DatKnowledge::from_summary(&summary);
+        known.source_name = match revision {
+            Some(revision) => format!("{}, earlier revision {revision}", known.source_name),
+            None => format!("{}, an earlier revision", known.source_name),
+        };
+        known.saved = Some(Box::new(saved.clone()));
+        known
+    }))
 }
 
 /// A completed per-game lookup supersedes the library's older DAT flag.

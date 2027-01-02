@@ -560,6 +560,12 @@ fn plan_from_rows(
             });
             continue;
         }
+        // A chosen title is asked of its own list alone, whose answer ends
+        // nothing that stands by another list: a changed list, no more.
+        let status = match row.status {
+            S::OlderRevision | S::OlderRevisionUnconfirmed => S::CatalogueChanged,
+            status => status,
+        };
         groups
             .entry((row.dat_source_id, platform.unwrap_or_default().to_string()))
             .or_default()
@@ -568,7 +574,7 @@ fn plan_from_rows(
                 path: row.path,
                 size_bytes,
                 saved_verdict: row.saved_verdict,
-                status: Some(row.status),
+                status: Some(status),
                 remote,
             });
     }
@@ -5255,34 +5261,6 @@ fn run_locked(
                 });
                 let recorded = Database::open_existing(database_path).and_then(|mut db| {
                     db.record_dat_recheck_attempts(&group.source_id, digest.as_deref(), &all)
-                });
-                // A final answer without a result is an answer too: what an
-                // older revision said does not stand beside it.
-                let settled: Vec<i64> = (all.iter())
-                    .filter(|(id, _, reason)| {
-                        let older = Some(SavedDatEvidenceStatus::OlderRevision);
-                        reason_is_definitive(reason)
-                            && (set.iter())
-                                .any(|item| item.archive_id == *id && item.status == older)
-                    })
-                    .map(|(id, ..)| *id)
-                    .collect();
-                let recorded = recorded.and_then(|noted| {
-                    if settled.is_empty() || group.chosen_only {
-                        return Ok(noted);
-                    }
-                    let lists: Vec<(String, String)> = if group.pool.is_empty() {
-                        (outcome.catalogue_sha256.iter())
-                            .map(|sha256| (group.source_id.clone(), sha256.clone()))
-                            .collect()
-                    } else {
-                        (group.pool.iter())
-                            .map(|list| (list.source_id.clone(), list.sha256.clone()))
-                            .collect()
-                    };
-                    Database::open_existing(database_path)?
-                        .end_older_results_settled_by(&lists, &settled)?;
-                    Ok(noted)
                 });
                 if let Err(error) = recorded {
                     report.warnings.push(format!(

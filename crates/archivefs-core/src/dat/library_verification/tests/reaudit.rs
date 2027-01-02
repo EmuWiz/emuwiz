@@ -4936,25 +4936,6 @@ mod first_matching {
             )
         }
 
-        /// Two lists that now have the dump under two names each settle
-        /// nothing, but that is their final answer: the older one ends.
-        #[test]
-        fn a_final_answer_without_a_result_ends_an_older_verification() {
-            let mut c = c64_checked_against_one_list();
-            let (title, content) = c.dats[0].2[0].clone();
-            c.dats[0].2.push((format!("{title} (Alt)"), content));
-            add_list(&mut c, "c64-beside", "Arcade", ("Nobody", tape("Nobody")));
-            let before = counts_of(&c);
-            assert!(before.verified >= 1);
-            assert_eq!(before.verified_by_older, 1);
-            assert!(is_planned(&c.plan(), 1));
-            c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
-            let after = counts_of(&c);
-            assert_eq!(after.verified_by_older, 0);
-            assert_eq!(after.verified, before.verified - 1, "{after:?}");
-            assert!(rows_of(&c, 1).is_empty());
-        }
-
         /// A title the person chose among two entries of a list stays theirs
         /// when that list gets new contents, also when a better list has the
         /// dump once, under another name.

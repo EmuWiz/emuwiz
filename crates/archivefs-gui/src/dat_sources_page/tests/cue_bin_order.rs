@@ -891,13 +891,16 @@ fn disabled_removed_and_changed_catalogues_withhold_verified_order_and_recheck()
             assert!(loaded.media_topology.is_empty(), "{managed} {change}");
             let rows = catalogues(&fixture);
             let database = archivefs_core::Database::open_read_only(&database_path).unwrap();
+            // With other contents of its list a disc stays verified, by the
+            // earlier revision only.
+            let changed = matches!(change, "version" | "same-version");
+            let evidence = database.current_library_dat_evidence(&rows).unwrap();
+            assert_eq!(evidence.exact.is_empty(), !changed, "{managed} {change}");
+            let statuses = database.saved_dat_evidence_status(&rows).unwrap();
             assert!(
-                database
-                    .current_library_dat_evidence(&rows)
-                    .unwrap()
-                    .exact
-                    .is_empty(),
-                "{managed} {change}"
+                (statuses.iter())
+                    .all(|row| row.status != archivefs_core::SavedDatEvidenceStatus::Current),
+                "{managed} {change}: {statuses:?}"
             );
             let message = crate::multidisc_launch_view::run_disc_recheck_with_catalogues(
                 &database_path,

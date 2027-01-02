@@ -663,7 +663,11 @@ fn games_of_a_changed_catalogue_stay_counted_and_are_planned() {
     assert!(after.is_consistent(), "{after:?}");
     assert_eq!((after.verified, after.verified_by_older), (2, 2));
     assert_eq!(GameCounts::from_collection(&after).by_older_revision, 2);
-    assert_eq!(f.plan().games(), 0, "no list is asked alone");
+    // Only the third game, which the list never had, is asked of it alone.
+    let alone: Vec<i64> = (f.plan().groups.iter())
+        .flat_map(|group| group.items.iter().map(|item| item.archive_id))
+        .collect();
+    assert_eq!(alone, [3]);
     let registry = f.registry();
     let plan = super::first_matching::plan_with(&f.db, inputs_for(&registry, &f)).plan;
     assert_eq!(plan.by_status().get(&Status::OlderRevision), Some(&2));

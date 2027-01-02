@@ -189,6 +189,11 @@ impl SavedDatEvidenceStatus {
 /// from: an import replaced that list. Never the id of a list.
 pub(crate) const KEPT_LIST: &str = "kept-list:";
 
+/// Whether a saved result came from a list of which no revision is in use.
+pub fn is_of_a_kept_list(source_id: &str) -> bool {
+    source_id.starts_with(KEPT_LIST)
+}
+
 /// The column of a saved row `d` that says whether an older revision's match
 /// can still stand: no check of all the lists of its game's system has found
 /// the game in none of them since.
@@ -897,25 +902,6 @@ impl Database {
                 let matched = answer != "no_match";
                 end_older_results(&tx, *game, &[], matched, &now)?;
             }
-        }
-        tx.commit()
-            .map_err(|error| db_error("failed to end older results", error))
-    }
-
-    /// Ends what these games still had from older revisions of `lists`, which
-    /// all gave a final answer that leaves no result (it is noted).
-    pub(crate) fn end_older_results_settled_by(
-        &mut self,
-        lists: &[(String, String)],
-        games: &[i64],
-    ) -> Result<()> {
-        let now = now_utc_string();
-        let tx = self
-            .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|error| db_error("failed to start ending older results", error))?;
-        for game in games {
-            end_older_results(&tx, *game, lists, true, &now)?;
         }
         tx.commit()
             .map_err(|error| db_error("failed to end older results", error))
