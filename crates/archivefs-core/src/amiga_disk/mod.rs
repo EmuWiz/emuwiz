@@ -666,6 +666,7 @@ fn classify(raw: u32) -> FileSystem {
 
 mod filesystem;
 pub use filesystem::contents;
+pub(crate) use filesystem::read_slave_files;
 pub use filesystem::{
     AmigaDosFamily, AmigaFilesystem, DiscoveredSlave, FilesystemError, HdfSlaveDiscovery,
     PartitionTraversalLimits, discover_whdload_slaves, inspect_amiga_filesystem,

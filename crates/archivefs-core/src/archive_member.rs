@@ -280,7 +280,7 @@ fn list_tar(path: &Path) -> Result<(Vec<MemberInfo>, bool), ListError> {
     let mut members = Vec::new();
     let mut truncated = false;
     for (index, entry) in archive
-        .entries()
+        .entries_with_seek()
         .map_err(|error| ListError::Unreadable(error.to_string()))?
         .enumerate()
     {

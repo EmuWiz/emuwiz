@@ -513,7 +513,7 @@ impl<'a> TheGamesDb<'a> {
             title: game.game_title,
             platform: game
                 .platform
-                .and_then(|id| canonical_platform(id, query.evidence.platform.as_deref()))
+                .and_then(|id| canonical_platform(id, query.evidence.lookup_platform()))
                 .map(str::to_string),
             basis: Some(basis),
             fields,
@@ -610,7 +610,7 @@ impl ScrapeProvider for TheGamesDb<'_> {
                 MatchBasis::ProviderIdFromHash,
             )
         } else {
-            let Some(platforms) = evidence.platform.as_deref().and_then(platform_ids) else {
+            let Some(platforms) = evidence.lookup_platform().and_then(platform_ids) else {
                 return ScrapeOutcome::NotApplicable {
                     detail: "TheGamesDB has no platform EmuWiz can match this one to".to_string(),
                 };

@@ -606,3 +606,100 @@ fn a_library_read_again_ends_the_artwork_entry_of_the_rows_before() {
     assert_ne!(app.index_job, Some(under_way));
     assert!(!app.activity.jobs[&under_way].active(), "it has ended");
 }
+
+#[test]
+fn renewed_games_are_taken_over_in_place_and_never_over_a_newer_library() {
+    let context = egui::Context::default();
+    let temp = dat_fixture(&names(3));
+    let before = Arc::new(crate::gui_v2::dat_exact_tests::load_library(&temp.db).unwrap());
+    audit_and_save(&temp);
+    let after = Arc::new(crate::gui_v2::dat_exact_tests::load_library(&temp.db).unwrap());
+    let mut app = fixture(&context);
+    app.load_job = None;
+    app.loaded = true;
+    app.library = before.clone();
+    let number = app.library_number;
+    let open = app.library.games[1].archive.id;
+    app.router.current = Route::Game(open);
+
+    app.renewing = Some((before.clone(), number));
+    app.games_renewed(Some(after.clone()));
+    assert!(Arc::ptr_eq(&app.library, &after));
+    assert_eq!(app.library_number, number, "the list stays in place");
+    assert_eq!(app.router.current, Route::Game(open));
+    assert!(!app.library_reload_wanted, "nothing is read again");
+
+    // A whole read replaced the library meanwhile: the older answer is dropped.
+    app.renewing = Some((after.clone(), number));
+    app.library = Arc::new((*after).clone());
+    app.library_number += 1;
+    let newer = app.library.clone();
+    app.games_renewed(Some(before.clone()));
+    assert!(Arc::ptr_eq(&app.library, &newer) && !app.library_reload_wanted);
+
+    // The library on screen was changed by something else, or the worker
+    // found that more changed: it is read as a whole.
+    for answer in [Some(before), None] {
+        app.library_reload_wanted = false;
+        app.renewing = Some((after.clone(), app.library_number));
+        app.games_renewed(answer);
+        assert!(Arc::ptr_eq(&app.library, &newer) && app.library_reload_wanted);
+    }
+}
+
+/// The automatic pass checks one game and only that game is renewed: the
+/// library is not read as a whole, and the box of games to check again goes.
+#[test]
+fn the_box_of_games_to_check_again_follows_a_renewal_too() {
+    let context = egui::Context::default();
+    let temp = dat_fixture(&names(3));
+    let before = Arc::new(crate::gui_v2::dat_exact_tests::load_library(&temp.db).unwrap());
+    audit_and_save(&temp);
+    let after = Arc::new(crate::gui_v2::dat_exact_tests::load_library(&temp.db).unwrap());
+    let mut app = fixture(&context);
+    app.load_job = None;
+    app.loaded = true;
+    app.library = before.clone();
+    app.saved_recheck = crate::gui_v2::saved_recheck::tests::listed(1, 0, 0);
+    app.renewing = Some((before, app.library_number));
+    app.games_renewed(Some(after.clone()));
+    assert!(Arc::ptr_eq(&app.library, &after));
+    assert!(!app.library_reload_wanted, "nothing is read as a whole");
+    assert!(!app.saved_recheck.has_list(), "the old list is gone");
+}
+
+/// Results carried over while a renewal is under way: its answer was made
+/// without them, so the library is read as a whole all the same.
+#[test]
+fn results_carried_over_during_a_renewal_end_in_a_whole_read() {
+    let context = egui::Context::default();
+    let temp = dat_fixture(&names(3));
+    let before = Arc::new(crate::gui_v2::dat_exact_tests::load_library(&temp.db).unwrap());
+    let answer = Arc::new((*before).clone());
+    let mut app = fixture(&context);
+    app.loaded = true;
+    app.library = before.clone();
+    let carried = |app: &mut App| {
+        app.auto_identify
+            .results_moved_flag()
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let asked = app.take_results_carried_over();
+        app.library_reload_due(asked)
+    };
+
+    // The whole read starts at once: the renewal's answer is dropped.
+    app.load_job = None;
+    app.renewing = Some((before.clone(), app.library_number));
+    assert!(carried(&mut app));
+    app.load_job = Some(99);
+    app.games_renewed(Some(answer.clone()));
+    assert!(Arc::ptr_eq(&app.library, &before));
+
+    // It cannot start yet: it is still wanted after the answer came.
+    app.renewing = Some((before, app.library_number));
+    assert!(!carried(&mut app));
+    app.games_renewed(Some(answer));
+    assert!(app.library_reload_wanted);
+    app.load_job = None;
+    assert!(app.library_reload_due(false), "read as a whole");
+}

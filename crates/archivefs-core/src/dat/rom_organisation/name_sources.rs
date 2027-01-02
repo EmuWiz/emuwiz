@@ -1281,8 +1281,12 @@ impl Drop for SavedChecksReadAhead {
 ///
 /// [`current_choice_in`]: crate::dat::reaudit::current_choice_in
 type SystemChoice = Option<(String, String)>;
-/// Works a system's choice out; gives up when the flag is set.
-type ChoiceOf = dyn Fn(&str, &std::sync::atomic::AtomicBool) -> SystemChoice + Send + Sync;
+/// A system, and whether the choice is the one for its packages: those are
+/// compared with more lists than its discs.
+type ChoiceKey = (String, bool);
+/// Works the choice out for a system and a game of it; gives up when the flag
+/// is set.
+type ChoiceOf = dyn Fn(&str, &Path, &std::sync::atomic::AtomicBool) -> SystemChoice + Send + Sync;
 
 /// What each system's checks use now, each worked out once. Telling it reads
 /// every catalogue of the system, seconds for a large one: for a long list it
@@ -1290,7 +1294,7 @@ type ChoiceOf = dyn Fn(&str, &std::sync::atomic::AtomicBool) -> SystemChoice + S
 /// games do not stand still for it. Asked before it is ready, the preview
 /// waits for that one system only.
 struct SystemChoices {
-    of: std::sync::Arc<HashMap<String, std::sync::OnceLock<SystemChoice>>>,
+    of: std::sync::Arc<HashMap<ChoiceKey, std::sync::OnceLock<SystemChoice>>>,
     work_out: std::sync::Arc<ChoiceOf>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     beside: Option<std::thread::JoinHandle<()>>,
@@ -1307,9 +1311,13 @@ impl SystemChoices {
         let mut of = HashMap::new();
         let mut systems = Vec::new();
         for game in games {
-            if noted.contains(game.path.as_path()) && !of.contains_key(&game.platform) {
-                of.insert(game.platform.clone(), std::sync::OnceLock::new());
-                systems.push(game.platform.clone());
+            if !noted.contains(game.path.as_path()) {
+                continue;
+            }
+            let key = Self::key(&game.platform, &game.path);
+            if !of.contains_key(&key) {
+                of.insert(key.clone(), std::sync::OnceLock::new());
+                systems.push((key, game.path.clone()));
             }
         }
         let mut choices = Self {
@@ -1325,23 +1333,28 @@ impl SystemChoices {
                 choices.stop.clone(),
             );
             choices.beside = Some(std::thread::spawn(move || {
-                for system in systems {
+                for (key, path) in systems {
                     if stop.load(std::sync::atomic::Ordering::Relaxed) {
                         return;
                     }
-                    of[&system].get_or_init(|| work_out(&system, &stop));
+                    of[&key].get_or_init(|| work_out(&key.0, &path, &stop));
                 }
             }));
         }
         choices
     }
 
-    fn get(&self, system: &str) -> SystemChoice {
-        match self.of.get(system) {
+    fn key(system: &str, path: &Path) -> ChoiceKey {
+        let packages = crate::dat::reaudit::asks_package_lists(system, path);
+        (system.to_owned(), packages)
+    }
+
+    fn get(&self, system: &str, path: &Path) -> SystemChoice {
+        match self.of.get(&Self::key(system, path)) {
             Some(choice) => choice
-                .get_or_init(|| (self.work_out)(system, &self.stop))
+                .get_or_init(|| (self.work_out)(system, path, &self.stop))
                 .clone(),
-            None => (self.work_out)(system, &self.stop),
+            None => (self.work_out)(system, path, &self.stop),
         }
     }
 }
@@ -1417,21 +1430,24 @@ fn preview_by_rule_streaming_inner(
     };
     let noted = (checked.as_ref()).map_or_else(Default::default, |checked| checked.paths());
     let installed = catalogues.clone();
+    let built = std::sync::OnceLock::new();
     let choices = SystemChoices::start(
         games,
         &noted,
-        std::sync::Arc::new(move |system, stop| {
+        std::sync::Arc::new(move |system, path, stop| {
             let present = present.as_ref()?;
             // The caller's list of installed catalogues is the one this would
-            // build again (validating and digesting each): reused.
-            if installed.is_empty() {
-                crate::dat::reaudit::current_choice(present, system)
+            // build again (validating and digesting each): reused, or built
+            // once where the caller has none.
+            let configured = if installed.is_empty() {
+                built.get_or_init(|| present.configured())
             } else {
-                crate::dat::reaudit::current_choice_in(present, &installed, system, Some(stop))
-            }
+                &installed
+            };
+            crate::dat::reaudit::current_choice_in(present, configured, system, path, Some(stop))
         }),
     );
-    let mut choice_now = |system: &str| choices.get(system);
+    let choice_now = |system: &str, path: &Path| choices.get(system, path);
     let read_ahead = match wanted {
         None => SavedChecksReadAhead::start(database, games),
         Some(_) => None,
@@ -1516,7 +1532,9 @@ fn preview_by_rule_streaming_inner(
                 let noted = checked
                     .as_ref()
                     .and_then(|checked| {
-                        checked.get_now(id, &game.path, &game.platform, &mut choice_now)
+                        checked.get_now(id, &game.path, &game.platform, &mut |platform| {
+                            choice_now(platform, &game.path)
+                        })
                     })
                     .filter(|note| note.settled);
                 match noted {
@@ -2075,9 +2093,16 @@ mod tests {
     fn a_long_list_has_its_systems_catalogues_read_beside_it_and_once_each() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
+        // A PlayStation's packages have a choice of their own.
         let game = |n: usize| {
-            let path = std::path::PathBuf::from(format!("/g/{n}.bin"));
-            let platform = ["PSX", "NES", "Arcade"][n % 3].to_owned();
+            let (platform, kind) = [
+                ("PS3", "iso"),
+                ("PS3", "pkg"),
+                ("NES", "nes"),
+                ("Arcade", "zip"),
+            ][n % 4];
+            let path = std::path::PathBuf::from(format!("/g/{n}.{kind}"));
+            let platform = platform.to_owned();
             (path, platform)
         };
         let games: Vec<RuleGame> = (0..SavedChecksReadAhead::WORTH_IT)
@@ -2099,39 +2124,40 @@ mod tests {
         let choices = SystemChoices::start(
             &games,
             &noted,
-            Arc::new(move |system, _| {
+            Arc::new(move |system, path, _| {
                 let beside = std::thread::current().id() != here;
-                seen.lock().unwrap().push((system.to_owned(), beside));
+                let kind = path.extension().unwrap().to_str().unwrap().to_owned();
+                seen.lock().unwrap().push((kind.clone(), beside));
                 done.fetch_add(1, Ordering::SeqCst);
-                Some((system.to_owned(), "digest".to_owned()))
+                Some((system.to_owned(), kind))
             }),
         );
         let started = std::time::Instant::now();
-        while waits.load(Ordering::SeqCst) < 2 {
+        while waits.load(Ordering::SeqCst) < 3 {
             assert!(started.elapsed() < std::time::Duration::from_secs(20));
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
         for _ in 0..3 {
-            for system in ["PSX", "NES"] {
-                let choice = choices.get(system);
-                assert_eq!(choice, Some((system.to_owned(), "digest".to_owned())));
+            for (system, kind) in [("PS3", "iso"), ("PS3", "pkg"), ("NES", "nes")] {
+                let choice = choices.get(system, Path::new(&format!("/g/other.{kind}")));
+                assert_eq!(choice, Some((system.to_owned(), kind.to_owned())));
             }
         }
         drop(choices);
         assert_eq!(
             *worked_out.lock().unwrap(),
-            [("PSX".to_owned(), true), ("NES".to_owned(), true)]
+            ["iso", "pkg", "nes"].map(|kind| (kind.to_owned(), true))
         );
         // A short list asks when it needs to.
         let choices = SystemChoices::start(
             &games[..3],
             &noted,
-            Arc::new(move |_, _| {
+            Arc::new(move |_, _, _| {
                 assert_eq!(std::thread::current().id(), here);
                 None
             }),
         );
-        assert_eq!(choices.get("PSX"), None);
+        assert_eq!(choices.get("PS3", Path::new("/g/0.iso")), None);
     }
 
     /// Every reason the Rename page gives is grouped under its own kind, and

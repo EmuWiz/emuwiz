@@ -35,6 +35,10 @@ pub struct CurrentLibraryDatEvidence {
     /// is the system the game is already recorded under. Launch evidence
     /// only: never saved, and never a platform assignment.
     pub verified_systems: HashMap<i64, VerifiedSystem>,
+    /// The PlayStation the package behind an exact match was made for, where
+    /// it is not the one the game is recorded under. For artwork and cheat
+    /// lookups only: never a platform assignment.
+    pub made_for: HashMap<i64, &'static str>,
     /// What is known of each game whose storage cannot show a replaced file
     /// and that has no current result. Shown to the person only: never
     /// identity, launch, naming or duplicate evidence.
@@ -870,6 +874,26 @@ impl Database {
         catalogues: &HashMap<String, ConfiguredCatalogue>,
         gate: &crate::bounded_paths::PathGate,
     ) -> Result<CurrentLibraryDatEvidence> {
+        self.current_dat_evidence_of(None, catalogues, gate)
+    }
+
+    /// The same evidence, for these games only: what the whole read says about
+    /// each of them, without reading or looking at any other game.
+    pub fn current_dat_evidence_of_games(
+        &self,
+        archive_ids: &[i64],
+        catalogues: &HashMap<String, ConfiguredCatalogue>,
+        gate: &crate::bounded_paths::PathGate,
+    ) -> Result<CurrentLibraryDatEvidence> {
+        self.current_dat_evidence_of(Some(archive_ids), catalogues, gate)
+    }
+
+    fn current_dat_evidence_of(
+        &self,
+        only: Option<&[i64]>,
+        catalogues: &HashMap<String, ConfiguredCatalogue>,
+        gate: &crate::bounded_paths::PathGate,
+    ) -> Result<CurrentLibraryDatEvidence> {
         let mut result = CurrentLibraryDatEvidence::default();
         let mut conflicting_hashes = std::collections::HashSet::new();
         let mut conflicting_current = std::collections::HashSet::new();
@@ -877,14 +901,19 @@ impl Database {
         let mut conflicting_content_sha256 = std::collections::HashSet::new();
         let mut system_unsettled = std::collections::HashSet::new();
         let mut unconfirmed: HashMap<i64, (PathBuf, Vec<(String, _)>)> = HashMap::new();
-        let mut statement = self.connection.prepare(
+        let these = match only {
+            Some(_) => " AND d.archive_id IN (SELECT value FROM json_each(?1))",
+            None => "",
+        };
+        let asked: Vec<String> = only.map(|ids| format!("{ids:?}")).into_iter().collect();
+        let mut statement = self.connection.prepare(&format!(
             "SELECT d.archive_id, d.dat_source_id, d.facts_json, a.size_bytes, p.platform, d.dat_ecosystem, a.absolute_path_cached, d.audited_at \
              FROM library_dat_identities d JOIN archives a ON a.id = d.archive_id \
              LEFT JOIN platform_assignments p ON p.archive_id = a.id AND p.is_current = 1 \
-             WHERE d.revision_marked_stale = 0 AND a.last_verified_missing_at IS NULL",
-        ).map_err(|error| db_error("failed to prepare current DAT evidence", error))?;
+             WHERE d.revision_marked_stale = 0 AND a.last_verified_missing_at IS NULL{these}",
+        )).map_err(|error| db_error("failed to prepare current DAT evidence", error))?;
         let rows = statement
-            .query_map([], |row| {
+            .query_map(rusqlite::params_from_iter(&asked), |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
@@ -988,6 +1017,12 @@ impl Database {
                 result.verified_systems.insert(archive_id, system);
             }
             if state == LibraryDatState::Verified {
+                if let Some(made_for) = crate::dat::catalogue_recognition::package_made_for(
+                    platform.as_deref(),
+                    saved.source.catalogue_names.iter().map(String::as_str),
+                ) {
+                    result.made_for.insert(archive_id, made_for);
+                }
                 let label = ecosystem
                     .and_then(|text| {
                         serde_json::from_value::<crate::dat::model::DatEcosystem>(text.into()).ok()
@@ -2369,8 +2404,12 @@ impl Database {
         // An answer replaces what was noted about an earlier try with the set.
         let answered = |id: i64| {
             tx.execute(
-                "DELETE FROM dat_recheck_attempts WHERE archive_id = ?1 AND dat_source_id = ?2",
-                params![id, crate::dat::reaudit::catalogue_set_key(&set.platform)],
+                "DELETE FROM dat_recheck_attempts WHERE archive_id = ?1 AND dat_source_id IN (?2, ?3)",
+                params![
+                    id,
+                    crate::dat::reaudit::catalogue_set_key(&set.platform),
+                    crate::dat::reaudit::package_set_key(&set.platform)
+                ],
             )
             .map_err(|error| db_error("failed to clear a finished DAT re-check note", error))
         };
