@@ -3942,6 +3942,8 @@ pub(crate) struct DatSourcesPageState {
     /// The view above is being read again.
     tosec_managed_reading: Option<Receiver<TosecManagedLifecycleView>>,
     no_intro_selected_pack: Option<PathBuf>,
+    /// The file or folder the prepared pack was read from in this session.
+    no_intro_staged_from: Option<PathBuf>,
     /// The pack being read is used straight away when that is certain.
     no_intro_one_press: bool,
     no_intro_question: Option<String>,
@@ -4387,6 +4389,7 @@ impl DatSourcesPageState {
             tosec_managed_view: TosecManagedLifecycleView::empty(),
             tosec_managed_reading: None,
             no_intro_selected_pack: None,
+            no_intro_staged_from: None,
             no_intro_one_press: false,
             no_intro_question: None,
             no_intro_replaced: false,
@@ -6587,7 +6590,8 @@ impl DatSourcesPageState {
             self.no_intro_action_error = Some("Choose a No-Intro ZIP first.".to_string());
             return;
         };
-        self.start_tosec_worker(&self.no_intro_work("Preparing", &path), move || {
+        self.no_intro_staged_from = Some(path.clone());
+        self.start_tosec_worker(&no_intro_pack_work("Preparing", Some(&path)), move || {
             let staged = stage_no_intro_pack(&path).map_err(|error| error.to_string());
             let result = staged.map(|report| {
                 let root = archivefs_core::app_dirs::data_path("no_intro_pack").ok();
@@ -6621,20 +6625,11 @@ impl DatSourcesPageState {
                 self.no_intro_staged_comparison = comparison;
                 self.no_intro_delta = delta;
             }
-            Err(error) => self.no_intro_action_error = Some(error),
+            Err(error) => {
+                self.no_intro_staged_from = None;
+                self.no_intro_action_error = Some(error);
+            }
         }
-    }
-
-    /// Names the pack: the one in a registered folder and a newer one in
-    /// Downloads can follow each other.
-    fn no_intro_work(&self, doing: &str, pack: &Path) -> String {
-        let name = pack.file_name().unwrap_or_default().to_string_lossy();
-        let place = if self.saved.entries().iter().any(|entry| entry.path == pack) {
-            " in your registered folder"
-        } else {
-            ""
-        };
-        format!("{doing} the No-Intro pack \u{201c}{name}\u{201d}{place}. The window stays usable.")
     }
 
     fn activate_no_intro_pack(&mut self) {
@@ -6648,20 +6643,19 @@ impl DatSourcesPageState {
             }
         };
         let database_path = self.database_path.clone();
-        let detail = match &self.no_intro_selected_pack {
-            Some(path) => self.no_intro_work("Activating", path),
-            None => "Activating the No-Intro pack. The window stays usable.".to_string(),
-        };
-        self.start_tosec_worker(&detail, move || {
-            tosec_job::TosecJobResult::NoIntroActivated(Box::new(
-                activate_staged_no_intro_pack_at(&root)
-                    .map(|report| {
-                        let owned = update_all::owned_platforms(database_path.as_deref());
-                        (report, owned)
-                    })
-                    .map_err(|error| error.to_string()),
-            ))
-        });
+        self.start_tosec_worker(
+            &no_intro_pack_work("Activating", self.no_intro_staged_from.as_deref()),
+            move || {
+                tosec_job::TosecJobResult::NoIntroActivated(Box::new(
+                    activate_staged_no_intro_pack_at(&root)
+                        .map(|report| {
+                            let owned = update_all::owned_platforms(database_path.as_deref());
+                            (report, owned)
+                        })
+                        .map_err(|error| error.to_string()),
+                ))
+            },
+        );
     }
 
     fn finish_no_intro_activation(
@@ -12431,6 +12425,16 @@ fn no_intro_classification_label(classification: NoIntroPackClassification) -> &
         NoIntroPackClassification::Mixed => "Mixed No-Intro pack",
         NoIntroPackClassification::Unknown => "No-Intro pack with unknown variant",
     }
+}
+
+/// What is being done, with the pack's file or folder name: two may follow
+/// each other.
+fn no_intro_pack_work(doing: &str, source: Option<&Path>) -> String {
+    let name = source
+        .and_then(Path::file_name)
+        .map(|name| format!(" \"{}\"", name.to_string_lossy()))
+        .unwrap_or_default();
+    format!("{doing} the No-Intro pack{name}. The window stays usable.")
 }
 
 fn inspection_from_import_report(
