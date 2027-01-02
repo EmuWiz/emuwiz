@@ -806,6 +806,29 @@ fn a_row_added_later_inside_an_unchanged_archive_has_it_looked_at_again() {
     let _ = fs::remove_dir_all(&fx.root);
 }
 
+/// An older library put back beside a newer store (the store is in no backup),
+/// or one that lost a row in any other way: that archive is read again.
+#[test]
+fn games_that_an_older_library_does_not_have_are_found_again() {
+    let (mut fx, _) = several_archives("older-library");
+    fx.scan();
+    assert!(not_read_again(&fx.scan()));
+    fx.database
+        .connection
+        .execute_batch(
+            "PRAGMA foreign_keys = OFF; \
+             DELETE FROM archives \
+             WHERE relative_path = CAST('gba/ratarmount/B.zip/Bee.gba' AS BLOB); \
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+    assert!(fx.row("gba/ratarmount/B.zip/Bee.gba").is_none());
+    assert!(!not_read_again(&fx.scan()));
+    assert!(fx.row("gba/ratarmount/B.zip/Bee.gba").is_some());
+    assert!(not_read_again(&fx.scan()));
+    let _ = fs::remove_dir_all(&fx.root);
+}
+
 /// A mount that does not answer, or is not there, keeps its games; what was
 /// known about its archives still counts when it is back.
 #[test]
