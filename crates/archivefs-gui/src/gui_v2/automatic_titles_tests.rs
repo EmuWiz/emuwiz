@@ -314,6 +314,55 @@ fn nothing_is_set_while_a_record_of_earlier_changes_cannot_be_read() {
     assert_eq!(f.pass(&f.library(&[])).set.len(), 1);
 }
 
+/// A verified game that is still shown by its file's name gets the title its
+/// list gives it; its file, and that it is verified, stay as they are.
+#[test]
+fn a_verified_game_gets_the_title_its_list_gives() {
+    let f = fixture(&[
+        "Stunt Racer (Europe).lha",
+        "numbered.lha",
+        "stnt.lha",
+        "two names.lha",
+    ]);
+    let (before, files) = (f.titles(), f.files());
+    let library = |f: &Fixture| {
+        let mut library = f.library(&[]);
+        for game in &mut library.games {
+            let names: &[&str] = match game.archive.absolute_path.file_name().unwrap().to_str() {
+                Some("numbered.lha") => &["0894 - Puzzle Titans (USA)", "Puzzle Titans (USA)"],
+                Some("two names.lha") => &["One Name (Europe)", "Other Name (Europe)"],
+                _ => &["Stunt Racer (Europe)"],
+            };
+            game.mark_dat_exact(Some("No-Intro"));
+            game.verified_content = Some(Box::new(super::super::library::VerifiedContent {
+                names: names.iter().map(|name| (*name).to_owned()).collect(),
+                ..Default::default()
+            }));
+        }
+        library
+    };
+    let shown = library(&f);
+    let done = f.pass(&shown);
+    assert_eq!(done.set.values().sum::<usize>(), 2);
+    assert_eq!(done.for_review, 1, "two names");
+    let after = f.titles();
+    assert_eq!(after[1..3], ["Puzzle Titans (USA)", "Stunt Racer (Europe)"]);
+    assert_eq!((&after[0], &after[3]), (&before[0], &before[3]));
+    assert_eq!(f.files(), files);
+    let shown = library(&f);
+    let stnt = (shown.games.iter())
+        .find(|game| game.archive.absolute_path.ends_with("stnt.lha"))
+        .unwrap();
+    assert!(stnt.has_current_dat_verification());
+    let from = (shown.title_facts).source_of(stnt.archive.id, &stnt.title);
+    assert_eq!(from, Some("its verified match in No-Intro"));
+    // A proof that no longer holds gives nothing.
+    let f = fixture(&["stnt.lha"]);
+    let mut shown = library(&f);
+    shown.games[0].dat_proof_invalidated = true;
+    assert!(f.pass(&shown).set.is_empty());
+}
+
 /// An Undo that was cut off is finished before anything else, and said.
 #[test]
 fn a_cut_off_undo_is_finished_by_the_next_pass() {
@@ -349,9 +398,12 @@ fn one_plain_sentence_says_what_changed_and_where_undo_is() {
     };
     assert_eq!(
         said(&done(&[("Amiga", 2400), ("Arcade", 28897)])).unwrap(),
-        "2,400 Amiga and 28,897 Arcade games now show their real titles. File names were not \
+        "28,897 Arcade and 2,400 Amiga games now show their real titles. File names were not \
          changed. Undo is in History."
     );
+    let many = [("A", 50), ("B", 7), ("C", 900), ("D", 30), ("E", 1000)];
+    let many = said(&done(&many)).unwrap();
+    assert!(many.starts_with("1,000 E, 900 C, 50 A and 37 other games now"));
     assert!(
         said(&done(&[("Arcade", 1)]))
             .unwrap()

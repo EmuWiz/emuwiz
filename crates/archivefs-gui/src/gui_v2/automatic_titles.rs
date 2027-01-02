@@ -114,6 +114,14 @@ fn untitled(game: &Game) -> Untitled {
     }
 }
 
+/// Its title, which is its file's name, is already one of its listed names.
+fn named_as_listed(game: &Game, names: &[String]) -> bool {
+    let stem = game.archive.absolute_path.file_stem();
+    names
+        .iter()
+        .any(|name| *name == game.title || stem.is_some_and(|stem| stem == name.as_str()))
+}
+
 /// The set a check found in this file, when it is not the one it is named for.
 fn another_set(game: &Game, set: &str) -> bool {
     game.verified_content
@@ -168,6 +176,15 @@ pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left>
         .iter()
         .filter_map(|game| Some((*game, game.title_from_inside()?)))
         .collect();
+    // What a check proved, by the whole contents of the file. An arcade set's
+    // listed name is its file name, so its title comes from the list below.
+    let verified: Vec<(&Game, &[String])> = open
+        .iter()
+        .filter(|game| game.dat_exact.is_some() && !game.dat_proof_invalidated)
+        .filter(|game| !system_keeps_file_names(Some(&game.platform)))
+        .filter_map(|game| Some((*game, game.verified_content.as_ref()?.names.as_slice())))
+        .filter(|(game, names)| !names.is_empty() && !named_as_listed(game, names))
+        .collect();
     let mut arcade: Vec<&Game> = open
         .iter()
         .copied()
@@ -184,10 +201,11 @@ pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left>
     {
         arcade.clear();
     }
-    if inside.is_empty() && arcade.is_empty() {
+    if inside.is_empty() && verified.is_empty() && arcade.is_empty() {
         return Ok(Done::default());
     }
     let paths: HashSet<PathBuf> = (inside.iter().map(|(game, _)| *game))
+        .chain(verified.iter().map(|(game, _)| *game))
         .chain(arcade.iter().copied())
         .map(|game| game.archive.absolute_path.clone())
         .collect();
@@ -208,6 +226,21 @@ pub(super) fn pass(library: &Library, around: &Around<'_>) -> Result<Done, Left>
         });
         let decided = decided.contains(&game.archive.absolute_path);
         sorted.take(untitled(game), offer, game.title_doubt, &facts, decided);
+    }
+    for (game, names) in verified {
+        let title = rules::one_listed_title(names);
+        let doubt = title.is_none().then_some(TitleDoubt::Several);
+        // With several names there is still something to offer: the first.
+        let offer = title
+            .or(names.first().map(String::as_str))
+            .and_then(|title| clean_new_title(title).ok())
+            .map(|title| {
+                let list = game.dat_exact.flatten().unwrap_or("the lists in use");
+                let from = format!("its verified match in {list}");
+                (title, TitleOrigin::VerifiedCatalogue(from))
+            });
+        let decided = decided.contains(&game.archive.absolute_path);
+        sorted.take(untitled(game), offer, doubt, &facts, decided);
     }
     if !arcade.is_empty() {
         let systems = arcade.iter().map(|game| game.platform.clone()).collect();
@@ -311,11 +344,18 @@ pub(super) fn said(done: &Done) -> Option<String> {
     if total == 0 {
         return None;
     }
-    let systems: Vec<String> = done
-        .set
+    // The largest first; many systems are not all named.
+    let mut by_size: Vec<(&String, usize)> = done.set.iter().map(|(s, n)| (s, *n)).collect();
+    by_size.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    let named = if by_size.len() > 4 { 3 } else { by_size.len() };
+    let mut systems: Vec<String> = by_size[..named]
         .iter()
         .map(|(system, count)| format!("{} {system}", thousands(*count)))
         .collect();
+    if let rest @ [_, ..] = &by_size[named..] {
+        let count: usize = rest.iter().map(|(_, count)| count).sum();
+        systems.push(format!("{} other", thousands(count)));
+    }
     let systems = match systems.split_last() {
         Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
         _ => systems.join(""),

@@ -42,6 +42,8 @@ pub enum TitleDoubt {
     Undone,
     /// What was undone earlier cannot be read.
     Unread,
+    /// The lists that have this very game call it different things.
+    Several,
 }
 
 impl TitleDoubt {
@@ -54,6 +56,7 @@ impl TitleDoubt {
             Self::Written => "The title inside is not written as a normal title.",
             Self::OtherSet => "The last check found this file to be another arcade set.",
             Self::Undone => "You put the old title back.",
+            Self::Several => "The lists that have this game give it different names.",
             Self::Unread => "A record of earlier title changes could not be read.",
         }
     }
@@ -231,6 +234,32 @@ fn inside_title_doubt(name: &str, title: &str) -> Option<TitleDoubt> {
         return Some(TitleDoubt::Differs);
     }
     (file.numbers != inside.numbers).then_some(TitleDoubt::Numbers)
+}
+
+/// The one title the lists give a verified game of these names, `None` when
+/// they do not agree. A list that numbers its releases ("0123 - Name") agrees
+/// with one that does not, and the name without the number is the title.
+pub fn one_listed_title(names: &[String]) -> Option<&str> {
+    fn without_number(name: &str) -> &str {
+        match name.split_once(" - ") {
+            Some((number, rest))
+                if (3..=5).contains(&number.len())
+                    && number.bytes().all(|b| b.is_ascii_digit())
+                    && !rest.trim().is_empty() =>
+            {
+                rest
+            }
+            _ => name,
+        }
+    }
+    let first = names.first()?;
+    if names.iter().all(|name| name == first) {
+        return Some(first);
+    }
+    let title = without_number(first);
+    let agreed = names.iter().all(|name| without_number(name) == title)
+        && names.iter().any(|name| name == title);
+    agreed.then_some(title)
 }
 
 /// A title read from inside a file, to be judged.

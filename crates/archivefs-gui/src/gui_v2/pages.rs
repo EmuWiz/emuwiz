@@ -4185,8 +4185,13 @@ impl App {
         if let Some(note) = game.title_without_read_note() {
             ui.label(note);
         } else if let Some(from) = library.title_facts.source_of(id, &game.title) {
+            let proved = if game.dat_exact.is_some() {
+                ""
+            } else {
+                "Not verified. "
+            };
             ui.label(format!(
-                "{}. Title from {from}. Not verified; the file keeps its name.",
+                "{}. Title from {from}. {proved}The file keeps its name.",
                 game.title
             ));
         }
