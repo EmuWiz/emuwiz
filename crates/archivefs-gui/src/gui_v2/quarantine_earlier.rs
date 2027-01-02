@@ -195,6 +195,7 @@ fn show(
             egui::ScrollArea::vertical()
                 .id_salt("quarantine-earlier-games")
                 .max_height(260.0)
+                .min_scrolled_height(120.0)
                 .auto_shrink([false, true])
                 .show_rows(ui, height, found.len(), |ui, rows| {
                     for one in &found[rows] {
