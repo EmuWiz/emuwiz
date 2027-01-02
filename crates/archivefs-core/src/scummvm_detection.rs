@@ -2803,7 +2803,7 @@ queen:queen                    Flight of the Amazon Queen (CD/DOS/English)      
         // of it is found too, and a lone other edition stays a game.
         let lone = |folder: &Path| {
             let games = [game(folder, "qfg1vga")];
-            identical_new_copies(&games, |_| false, &[long.clone()], None).copies
+            identical_new_copies(&games, |_| false, std::slice::from_ref(&long), None).copies
         };
         assert_eq!(lone(&short), [(short.clone(), long.clone())]);
         assert!(lone(&edition).is_empty());
