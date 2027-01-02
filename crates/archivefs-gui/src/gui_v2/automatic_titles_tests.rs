@@ -314,12 +314,38 @@ fn nothing_is_set_while_a_record_of_earlier_changes_cannot_be_read() {
     assert_eq!(f.pass(&f.library(&[])).set.len(), 1);
 }
 
+/// An Undo that was cut off is finished before anything else, and said.
+#[test]
+fn a_cut_off_undo_is_finished_by_the_next_pass() {
+    let f = fixture(&["madeup.zip"]);
+    let before = f.titles();
+    f.pass(&f.library(&[]));
+    let id = title_receipts(&f.receipts())[0].id.clone();
+    let file = f.receipts().join(format!("{id}.json"));
+    let text = std::fs::read_to_string(&file).unwrap();
+    let noted = text.replace("\"Applied\"", "\"Undone\",\n  \"unfinished\": true");
+    assert_ne!(noted, text);
+    std::fs::write(&file, noted).unwrap();
+    let done = f.pass(&f.library(&[]));
+    assert_eq!((done.put_back, done.set.len()), (1, 0));
+    assert!(said(&done).unwrap().contains("interrupted"));
+    assert_eq!(f.titles(), before);
+    assert_eq!(
+        f.pass(&f.library(&[])),
+        Done {
+            for_review: 1,
+            ..Done::default()
+        }
+    );
+}
+
 #[test]
 fn one_plain_sentence_says_what_changed_and_where_undo_is() {
     assert_eq!(said(&Done::default()), None);
     let done = |set: &[(&str, usize)]| Done {
         set: (set.iter()).map(|(s, n)| ((*s).to_owned(), *n)).collect(),
         for_review: 3,
+        put_back: 0,
     };
     assert_eq!(
         said(&done(&[("Amiga", 2400), ("Arcade", 28897)])).unwrap(),
@@ -359,7 +385,13 @@ fn the_library_is_read_once_more_after_a_change_and_not_after_none() {
     assert!(app.automatic_titles.not_before.unwrap() > soon + Duration::from_secs(3600));
     let changed = job(&mut app);
     let set = BTreeMap::from([("Arcade".to_owned(), 5)]);
-    app.automatic_titles_ended(changed, Ok(Done { set, for_review: 0 }));
+    app.automatic_titles_ended(
+        changed,
+        Ok(Done {
+            set,
+            ..Done::default()
+        }),
+    );
     assert!(app.notice.as_ref().unwrap().message.contains("5 Arcade"));
     assert!(app.take_automatic_titles_reload());
     assert!(!app.take_automatic_titles_reload(), "once");

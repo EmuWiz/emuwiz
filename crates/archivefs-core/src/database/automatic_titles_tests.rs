@@ -261,6 +261,7 @@ fn a_person_s_title_an_answer_and_an_undone_title_are_never_replaced() {
         created_at_unix: at,
         state,
         automatic: None,
+        unfinished: false,
         changes,
     };
     // Newest first, as they are read.

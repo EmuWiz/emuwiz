@@ -1783,6 +1783,7 @@ fn the_newest_change_stands_on_top_whatever_its_kind() {
         created_at_unix: 1_700_000_500,
         state: TitleState::Applied,
         automatic: None,
+        unfinished: false,
         changes: Vec::new(),
     }];
     let runs = vec![
