@@ -564,8 +564,11 @@ fn a_stale_second_catalogue_makes_the_region_note_follow_the_panel() {
     );
 }
 
+/// Other contents of the list: what it verified stands in both places until
+/// the game is asked again, and the saved row says by what. Once a check, or
+/// the person, has ended it, neither place says Verified.
 #[test]
-fn a_changed_catalogue_is_never_current_in_either_place() {
+fn a_changed_catalogue_stands_as_an_earlier_revision_in_both_places() {
     let f = VerifiedGame::new();
     assert!(game(&f).has_current_dat_verification());
     // Same catalogue path, different bytes: its SHA-256 no longer matches the
@@ -574,6 +577,27 @@ fn a_changed_catalogue_is_never_current_in_either_place() {
     dat.push_str("\n<!-- edited -->\n");
     std::fs::write(&f.dat, dat).unwrap();
     let game = game(&f);
+    assert!(game.has_current_dat_verification());
+    assert_eq!(panel(&f, &game).reason, "Verified");
+    assert!(assert_agree(&f, &game));
+    let lists = archivefs_core::dat::configured_catalogues::load_configured_catalogues(
+        &f.profile.join("dat_sources.toml"),
+    );
+    let mut database = Database::open_or_create(&f.database).unwrap();
+    let rows = database
+        .saved_dat_evidence_status_for(&lists, game.archive.id)
+        .unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| row.status == archivefs_core::SavedDatEvidenceStatus::OlderRevision)
+    );
+    for row in &rows {
+        database
+            .mark_library_dat_identities_stale_for_source(&row.dat_source_id)
+            .unwrap();
+    }
+    drop(database);
+    let game = game_of(&f);
     assert!(!game.has_current_dat_verification());
     assert_ne!(panel(&f, &game).reason, "Verified");
     assert!(!assert_agree(&f, &game));
