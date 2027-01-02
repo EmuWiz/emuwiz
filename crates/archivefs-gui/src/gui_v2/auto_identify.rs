@@ -1299,6 +1299,25 @@ impl State {
         error.find(CHOICES_DAMAGED).map(|at| &error[at..])
     }
 
+    /// Whether the count reads the library, and is not stuck at a drive.
+    pub(super) fn count_goes_on(&self) -> bool {
+        self.counting_now() && !self.counts_stand_still
+    }
+
+    /// Whether the count is stuck: nothing may wait for its end.
+    pub(super) fn count_stands_still(&self) -> bool {
+        self.counts_receiver.is_some() && self.counts_stand_still
+    }
+
+    pub(super) fn a_game_runs(&self) -> bool {
+        self.gaming.is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn read_is_its_own(&self) -> bool {
+        self.own_reload
+    }
+
     /// The collection is being counted right now (the first count or a fresh one). The status bar
     /// and the Activity page say so: work is running even though no job is listed.
     pub(super) fn counting_now(&self) -> bool {

@@ -709,3 +709,26 @@ fn results_carried_over_during_a_renewal_end_in_a_whole_read() {
     app.load_job = None;
     assert!(app.library_reload_due(false), "read as a whole");
 }
+
+/// A read for titles alone is no new reason to check; one that was put off
+/// and then wanted for something else as well is.
+#[test]
+fn a_read_for_titles_hides_no_other_reason() {
+    use crate::gui_v2::automatic_titles::RELOAD_REASON;
+    let context = egui::Context::default();
+    let started = |before: &[&'static str], reasons: &[&'static str]| {
+        let mut app = fixture(&context);
+        if !before.is_empty() {
+            app.load_job = Some(99);
+            assert!(!app.reload_library_for(before), "put off");
+            assert!(!app.auto_identify.read_is_its_own());
+        }
+        app.load_job = None;
+        assert!(app.reload_library_for(reasons));
+        app.auto_identify.read_is_its_own()
+    };
+    assert!(started(&[], &[RELOAD_REASON]));
+    assert!(!started(&[], &[RELOAD_REASON, "new games were listed"]));
+    assert!(!started(&[RELOAD_REASON], &["new games were listed"]));
+    assert!(!started(&["new games were listed"], &[RELOAD_REASON]));
+}

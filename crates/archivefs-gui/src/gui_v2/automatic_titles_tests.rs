@@ -470,3 +470,36 @@ fn an_undo_during_a_look_stays_too() {
     assert!(done.set.is_empty());
     assert_eq!(f.titles(), before);
 }
+
+/// The count and the checks wait for titles that can be set now, and never
+/// for ones that cannot.
+#[test]
+fn nothing_waits_for_titles_that_cannot_be_set_now() {
+    let now = Now {
+        wanted: true,
+        other_work: false,
+        game_runs: false,
+        count_stands_still: false,
+    };
+    assert!(go_first(now));
+    for held in [
+        Now {
+            wanted: false,
+            ..now
+        },
+        Now {
+            other_work: true,
+            ..now
+        },
+        Now {
+            game_runs: true,
+            ..now
+        },
+        Now {
+            count_stands_still: true,
+            ..now
+        },
+    ] {
+        assert!(!go_first(held), "{held:?}");
+    }
+}

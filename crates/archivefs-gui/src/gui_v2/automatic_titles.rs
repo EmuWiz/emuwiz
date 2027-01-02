@@ -460,6 +460,20 @@ fn run(library: &Library, give_way: &AtomicBool) -> Result<Done, Left> {
     )
 }
 
+/// What decides whether the count and the checks wait for the titles.
+#[derive(Clone, Copy, Debug)]
+struct Now {
+    wanted: bool,
+    other_work: bool,
+    game_runs: bool,
+    /// It may never end, and the checks go on beside it.
+    count_stands_still: bool,
+}
+
+fn go_first(now: Now) -> bool {
+    now.wanted && !now.other_work && !now.game_runs && !now.count_stands_still
+}
+
 impl AutomaticTitles {
     /// Whether there is something to go through, with a background check
     /// running (`checking`) or not. A long check names games again and again:
@@ -504,13 +518,16 @@ impl super::App {
     /// library, and holds up all others while it does.
     pub(super) fn titles_go_first(&self) -> bool {
         !cfg!(test)
-            && self.automatic_titles.wanted(self.auto_identify.busy())
-            && self.automatic_titles.may_ask_now()
-            && !self.folder_names_running
             && self.library.settled()
             && !self.library.results_failed()
             && !self.library.games.is_empty()
-            && !self.titles_give_way()
+            && go_first(Now {
+                wanted: self.automatic_titles.wanted(self.auto_identify.busy())
+                    && self.automatic_titles.may_ask_now(),
+                other_work: self.folder_names_running || self.titles_give_way(),
+                game_runs: self.auto_identify.a_game_runs(),
+                count_stands_still: self.auto_identify.count_stands_still(),
+            })
     }
 
     fn titles_give_way(&self) -> bool {
@@ -551,7 +568,8 @@ impl super::App {
             || give_way
             || self.folder_names_running
             || self.other_library_work()
-            || self.auto_identify.counting_now()
+            || self.auto_identify.count_goes_on()
+            || self.auto_identify.a_game_runs()
             || !self.library.settled()
             || self.library.results_failed()
             || self.library.games.is_empty()

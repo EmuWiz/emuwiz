@@ -1819,6 +1819,23 @@ impl App {
             && std::mem::take(&mut self.library_reload_wanted)
     }
 
+    /// Reads the library again when it may be read now; true when it does.
+    /// A read for titles alone changes no plan of checks and asks for no new
+    /// pass. One that was put off, or that something else wanted too, is
+    /// never taken for that.
+    fn reload_library_for(&mut self, reasons: &[&'static str]) -> bool {
+        let only_titles =
+            reasons == [automatic_titles::RELOAD_REASON] && !self.library_reload_wanted;
+        if !self.library_reload_due(!reasons.is_empty()) {
+            return false;
+        }
+        self.load(false);
+        if only_titles && self.load_job.is_some() {
+            self.auto_identify.library_is_read_for_it();
+        }
+        true
+    }
+
     /// Results were carried over to the installed lists: the library is read
     /// again, as it may have read them before, and the list of games that need
     /// checking again is made again. No check is offered until the rows follow.
@@ -5461,10 +5478,6 @@ impl eframe::App for App {
         if !reasons.is_empty() {
             log::info!("gui_v2 library: reload asked by {}", reasons.join(", "));
         }
-        if reasons == [automatic_titles::RELOAD_REASON] {
-            // Shown titles are no part of any count or plan of checks.
-            self.auto_identify.library_is_read_for_it();
-        }
         let reload_library = !reasons.is_empty();
         // Rename Games follows whatever saved something, on its own.
         if self.auto_identify.take_set_saved() || reload_library {
@@ -5485,8 +5498,8 @@ impl eframe::App for App {
         if self.start_waiting_search() {
             // Kept: the search may be stopped before it reads the library.
             self.library_reload_wanted |= reload_library;
-        } else if self.library_reload_due(reload_library) {
-            self.load(false);
+        } else if self.reload_library_for(&reasons) {
+            // It has begun.
         } else if !self.library_reload_wanted {
             self.renew_checked_games();
             self.recover_marked_game();
