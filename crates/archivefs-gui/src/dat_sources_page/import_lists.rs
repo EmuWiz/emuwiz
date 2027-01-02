@@ -37,6 +37,11 @@ impl DatSourcesPageState {
         {
             return;
         }
+        if self.no_intro_question.is_none() {
+            for path in std::mem::take(&mut self.update_all.folders_waiting) {
+                self.update_all.folders_looked_at.remove(&path);
+            }
+        }
         let looked_at = &self.update_all.folders_looked_at;
         let Some(path) = self
             .saved
@@ -95,8 +100,17 @@ impl DatSourcesPageState {
                 return;
             }
         };
-        // One question at a time: this folder is taken in at the next start.
-        if read.no_intro > 0 && self.no_intro_question.is_some() {
+        // One question at a time: this folder's turn comes after the answer.
+        if read.no_intro > 0
+            && let Some(question) = self.no_intro_question.as_mut()
+        {
+            let waits = format!(
+                "{from} has No-Intro catalogues too. It waits for your answer here, and is added after it."
+            );
+            if !question.contains(&waits) {
+                question.insert_str(0, &format!("{waits}\n"));
+            }
+            self.update_all.folders_waiting.push(path);
             return;
         }
         if read.report == ImportReport::default() && read.no_intro == 0 {

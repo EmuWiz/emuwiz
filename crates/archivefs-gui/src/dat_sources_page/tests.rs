@@ -12184,4 +12184,36 @@ fn an_open_question_does_not_keep_a_folder_from_being_taken_in() {
     let import = import_with_its_use(&mut page);
     assert_eq!(import.report.imported.len(), 1, "{:?}", import.report);
     assert_eq!(page.no_intro_question.as_deref(), Some("It may be older."));
+
+    // One that has No-Intro lists itself waits for the answer, and says so.
+    let second = fixture.dir("more");
+    std::fs::write(
+        second.join("b.dat"),
+        "<?xml version=\"1.0\"?><datafile><header><name>Nintendo - Game Boy</name>\
+         <version>20261201-000000</version><author>No-Intro</author>\
+         <homepage>No-Intro</homepage><url>https://www.no-intro.org</url></header>\
+         <game name=\"One\"><rom name=\"one.gb\" size=\"4\" crc=\"0c7e7fd8\"/></game></datafile>",
+    )
+    .unwrap();
+    page.draft
+        .add(DatSourceEntry::new(
+            "more".into(),
+            "more".into(),
+            second.clone(),
+            DatSourceKind::Folder,
+        ))
+        .unwrap();
+    page.apply(DatSourcesPageAction::Save);
+    page.poll();
+    run_to_completion(&mut page);
+    let question = page.no_intro_question.clone().unwrap();
+    assert!(
+        question.contains("more has No-Intro catalogues too"),
+        "{question}"
+    );
+    assert_eq!(page.update_all.folders_waiting, [second]);
+    page.no_intro_question = None;
+    page.poll();
+    assert!(page.update_all.folders_waiting.is_empty());
+    assert!(page.is_busy());
 }
