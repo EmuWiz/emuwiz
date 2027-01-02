@@ -414,27 +414,34 @@ fn arcade_versions_now(library: &Library) -> ArcadeVersions {
         .map(|game| game.platform.as_str())
         .filter(|system| rename_policy::system_keeps_file_names(Some(system)))
         .collect();
-    let lists = arcade_titles::lists_key(&sources.catalogues);
-    if systems.is_empty() || !kept.is_older_than(&lists) {
+    if systems.is_empty() {
         return kept;
     }
     let Ok(catalogues) = ReauditCatalogues::load_default() else {
         return kept;
     };
+    let lists = arcade_titles::lists_key(&catalogues, &sources.catalogues);
+    if !kept.is_older_than(&lists) {
+        return kept;
+    }
+    let mut all_read = true;
     let by_system: std::collections::BTreeMap<_, _> = (systems.into_iter())
         .map(|system| {
             let list = arcade_titles::titles_for(system, &catalogues, &sources.catalogues);
+            all_read &= list.all_read();
             (system.to_owned(), list.original_of().clone())
         })
         .filter(|(_, sets)| !sets.is_empty())
         .collect();
-    // The list may only be out of reach now: what was known stays, and it is
+    // A list may only be out of reach now: what was known stays, and it is
     // asked again at the next start.
-    if by_system.is_empty() {
+    if by_system.is_empty() || (!all_read && !kept.is_empty()) {
         return kept;
     }
     let made = ArcadeVersions::new(lists, by_system);
-    made.keep();
+    if all_read {
+        made.keep();
+    }
     made
 }
 

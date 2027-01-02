@@ -143,11 +143,11 @@ impl BrokenLinkCause {
 }
 
 /// Why a link target may not be read at all, even for identification or
-/// launch: system and process filesystems, EmuWiz's own data, settings and
+/// launch: system settings, start-up and process folders, EmuWiz's own data, settings and
 /// cache folders, and hidden folders in the home folder (keys, settings and
 /// credentials live there). `None` when reading is allowed.
 pub fn read_refused(target: &Path) -> Option<&'static str> {
-    for system in ["/proc", "/sys", "/dev", "/run"] {
+    for system in ["/proc", "/sys", "/dev", "/run", "/etc", "/boot", "/root"] {
         if target.starts_with(system) {
             return Some("a system folder");
         }
@@ -1408,6 +1408,17 @@ mod tests {
         assert!(read_refused(Path::new("/proc/self/environ")).is_some());
         assert!(read_refused(Path::new("/dev/sda")).is_some());
         assert!(read_refused(Path::new("/run/user/1000/x")).is_some());
+        for system in ["/etc/shadow", "/boot/vmlinuz", "/root/game.gb"] {
+            assert!(read_refused(Path::new(system)).is_some(), "{system}");
+        }
+        for games in [
+            "/opt/games/g.gb",
+            "/srv/g.gb",
+            "/var/games/g.gb",
+            "/rootfs/g.gb",
+        ] {
+            assert!(read_refused(Path::new(games)).is_none(), "{games}");
+        }
         if let Some(home) = std::env::var_os("HOME") {
             let home = PathBuf::from(home);
             assert!(read_refused(&home.join(".ssh/id_ed25519")).is_some());

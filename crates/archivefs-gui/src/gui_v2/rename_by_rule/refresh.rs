@@ -356,9 +356,7 @@ impl RuleState {
                     .filter(|(path, _)| !wanted.contains(path))
                     .map(|(_, place)| place)
                     .collect();
-                let lists = (!cfg!(test))
-                    .then(archivefs_core::dat::reaudit::ReauditCatalogues::load_default)
-                    .and_then(Result::ok);
+                let lists = super::lists_in_use(&games);
                 let catalogues = lists
                     .as_ref()
                     .map(|loaded| loaded.configured())

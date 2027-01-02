@@ -75,6 +75,14 @@ impl Inspection {
             .unwrap_or(false)
     }
 
+    /// The same question as [`Self::is_current`], to be asked on another
+    /// thread while this inspection stays where it is.
+    pub fn still_current(&self) -> Option<impl FnOnce() -> bool + Send + use<>> {
+        let file = self.file.try_clone().ok()?;
+        let (source, path) = (self.source, self.disk.path.clone());
+        Some(move || source.unchanged(&file, &path).unwrap_or(false))
+    }
+
     fn ensure_current(&self) -> Result<(), String> {
         self.is_current().then_some(()).ok_or_else(||
             "Image changed or became unavailable. Inspect again; old contents are no longer current.".into())

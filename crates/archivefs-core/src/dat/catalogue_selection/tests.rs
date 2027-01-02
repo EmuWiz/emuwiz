@@ -1070,6 +1070,234 @@ fn explicitly_imported_fbneo_is_listed_with_pinned_provenance_and_rechecks_its_b
     assert!(resolve_catalogue(&row.reference, inventory).is_err());
 }
 
+/// An FBNeo list beside the MAME list: both are used. MAME's titles stay, and
+/// a set only FBNeo knows gets FBNeo's.
+#[test]
+fn arcade_sets_keep_their_titles_when_an_fbneo_list_is_added() {
+    use crate::dat::arcade_titles::read_titles;
+    use crate::dat::updates::{ManagedDatUpdateOptions, import_managed_fbneo_dat};
+    let temp = tempfile::tempdir().unwrap();
+    let mame = write_dat(
+        temp.path(),
+        "mame.xml",
+        r#"<mame build="0.1 (made up)"><machine name="madeup"><description>Made Up Machine (World)</description><rom name="a.bin" size="4" crc="abcd1234"/></machine></mame>"#,
+    );
+    let mine = registry(&[LocalEntrySpec {
+        id: "my-mame",
+        display_name: "My arcade list",
+        path: mame,
+        platform: Some("Arcade"),
+        enabled: true,
+        health_valid: true,
+        ..Default::default()
+    }]);
+    let managed_root = temp.path().join("managed");
+    let mut sources = ManagedDatSources::new();
+    let titles = |sources: &ManagedDatSources| {
+        let found = read_titles("Arcade", inputs(&mine, sources, &managed_root));
+        assert!(found.all_read());
+        let of = |set: &str| {
+            found
+                .said_of(set)
+                .map(|(title, list, _)| (title.to_owned(), list.to_owned()))
+        };
+        (of("madeup"), of("onlyfbneo"))
+    };
+    let from_mame = Some((
+        "Made Up Machine (World)".to_owned(),
+        "My arcade list".to_owned(),
+    ));
+    assert_eq!(titles(&sources), (from_mame.clone(), None));
+
+    let dat = write_dat(
+        temp.path(),
+        "fbneo.dat",
+        r#"<?xml version="1.0"?><datafile><header><name>FBNeo - Arcade Games</name><description>FBNeo - Arcade Games</description></header><game name="madeup"><description>Made Up, in other words</description><rom name="a.bin" size="4" crc="abcd1234"/></game><game name="onlyfbneo"><description>Only In FBNeo</description><rom name="b.bin" size="4" crc="abcd1235"/></game></datafile>"#,
+    );
+    import_managed_fbneo_dat(
+        &ManagedDatSourceDescriptor::fbneo().unwrap(),
+        &ManagedDatUpdateOptions::new(managed_root.clone(), 123),
+        &dat,
+    )
+    .unwrap();
+    sources.add_fbneo(ManagedDatUpdatePolicy::Manual).unwrap();
+    // This is what gave every set no title at all.
+    assert!(matches!(
+        resolve_catalogue_for_platform("Arcade", inputs(&mine, &sources, &managed_root)),
+        Err(CatalogueResolveError::MultipleCandidates { .. })
+    ));
+    let (known, added) = titles(&sources);
+    assert_eq!(known, from_mame);
+    assert_eq!(
+        added.map(|(title, _)| title).as_deref(),
+        Some("Only In FBNeo")
+    );
+    let order: Vec<_> = fitting_lists("Arcade", inputs(&mine, &sources, &managed_root))
+        .into_iter()
+        .map(|list| list.standing)
+        .collect();
+    assert_eq!(
+        order,
+        [ListStanding::MainSource, ListStanding::OtherSource],
+        "MAME first when the person set neither"
+    );
+
+    let nothing = registry(&[]);
+    let none = ManagedDatSources::new();
+    let found = read_titles("Arcade", inputs(&nothing, &none, &managed_root));
+    assert_eq!(found, Default::default());
+
+    // FBNeo set by the person: it goes first, and the sets only the MAME list
+    // has keep their titles. Neo Geo games are named by the same lists.
+    let lists = |fbneo: &Path| {
+        let list = |id: &'static str, path: PathBuf| LocalEntrySpec {
+            id,
+            display_name: id,
+            path,
+            platform: Some("Arcade"),
+            enabled: true,
+            health_valid: true,
+            ..Default::default()
+        };
+        let other = write_dat(
+            temp.path(),
+            "mame-2.xml",
+            r#"<mame build="0.2 (made up)"><machine name="madeup"><description>Made Up Machine (World)</description><rom name="a.bin" size="4" crc="abcd1234"/></machine><machine name="onlymame"><description>Only In MAME</description><rom name="c.bin" size="4" crc="abcd1236"/></machine></mame>"#,
+        );
+        let mut lists = registry(&[list("mame", other), list("fbneo", fbneo.to_owned())]);
+        let fbneo = lists.get_mut("fbneo").unwrap();
+        fbneo.set_platform_by_person(Some("Arcade".to_owned()));
+        lists
+    };
+    let said = |mine: &DatSourceRegistry, system: &str, set: &str| {
+        let found = read_titles(system, inputs(mine, &none, &managed_root));
+        found.title_of(set).map(str::to_owned)
+    };
+    let both = lists(&dat);
+    for system in ["Arcade", "NeoGeo"] {
+        assert_eq!(
+            said(&both, system, "madeup").as_deref(),
+            Some("Made Up, in other words")
+        );
+        assert_eq!(
+            said(&both, system, "onlymame").as_deref(),
+            Some("Only In MAME")
+        );
+        assert_eq!(
+            said(&both, system, "onlyfbneo").as_deref(),
+            Some("Only In FBNeo")
+        );
+    }
+    assert_eq!(said(&both, "Daphne", "onlymame"), None);
+
+    // The first list cannot be read, or is gone: the other still gives its
+    // titles.
+    for gone in [false, true] {
+        if gone {
+            fs::remove_file(&dat).unwrap();
+        } else {
+            fs::write(&dat, "no list at all").unwrap();
+        }
+        let found = read_titles("Arcade", inputs(&both, &none, &managed_root));
+        assert_eq!(found.title_of("onlymame"), Some("Only In MAME"));
+        assert!(!found.all_read(), "gone: {gone}");
+    }
+}
+
+/// Two versions of the MAME list, neither set by the person: the newer names
+/// the sets, and the older fills in those the newer no longer has.
+#[test]
+fn of_two_mame_lists_the_newer_names_and_the_older_fills_in() {
+    use crate::dat::arcade_titles::read_titles;
+    use crate::dat::sources::ArcadeCatalogueRevision;
+    let temp = tempfile::tempdir().unwrap();
+    let list = |id: &'static str, text: &str| LocalEntrySpec {
+        id,
+        display_name: id,
+        path: write_dat(temp.path(), id, text),
+        platform: Some("Arcade"),
+        enabled: true,
+        health_valid: true,
+        ..Default::default()
+    };
+    let mut mine = registry(&[
+        list(
+            "a-old.xml",
+            r#"<mame build="0.9"><machine name="madeup"><description>Old Words</description><rom name="a.bin" size="4" crc="abcd1234"/></machine><machine name="gone"><description>Gone Since</description><rom name="b.bin" size="4" crc="abcd1235"/></machine></mame>"#,
+        ),
+        list(
+            "b-new.xml",
+            r#"<mame build="0.10"><machine name="madeup"><description>New Words</description><rom name="a.bin" size="4" crc="abcd1234"/></machine></mame>"#,
+        ),
+    ]);
+    for (id, version) in [("a-old.xml", "0.9"), ("b-new.xml", "0.10")] {
+        let entry = mine.get_mut(id).unwrap();
+        entry.health.arcade_catalogue_revisions = vec![ArcadeCatalogueRevision {
+            ecosystem: DatEcosystem::MAMEArcade,
+            version: Some(version.to_owned()),
+        }];
+    }
+    let none = ManagedDatSources::new();
+    let found = read_titles("Arcade", inputs(&mine, &none, temp.path()));
+    assert_eq!(
+        found.said_of("madeup"),
+        Some(("New Words", "b-new.xml", false))
+    );
+    assert_eq!(
+        found.said_of("gone"),
+        Some(("Gone Since", "a-old.xml", false))
+    );
+}
+
+/// The same rule for every system: the person's own list first, then the
+/// system's normal sources; a list is passed over only by one trusted above it.
+#[test]
+fn several_lists_of_any_system_go_together_in_one_order() {
+    let temp = tempfile::tempdir().unwrap();
+    let dat = |file: &str, name: &str| write_dat(temp.path(), file, &logiqx_dat(name, "Game"));
+    let list = |id: &'static str, file: &str, header: &str| LocalEntrySpec {
+        id,
+        display_name: id,
+        path: dat(file, header),
+        platform: Some("Game Boy"),
+        enabled: true,
+        health_valid: true,
+        ..Default::default()
+    };
+    let lists = registry(&[
+        list("a other", "a.dat", "Somebody's own list"),
+        list("b main", "b.dat", "No-Intro: Nintendo - Game Boy"),
+    ]);
+    let none = ManagedDatSources::new();
+    let found = fitting_lists("Game Boy", inputs(&lists, &none, temp.path()));
+    assert_eq!(found.len(), 2, "both are used: {found:?}");
+    assert!(found[0].rank() <= found[1].rank());
+
+    // Of two versions of one list the newer goes first, whatever it is called.
+    let of = |version: Option<&str>| FittingList {
+        version: version.and_then(version_numbers),
+        ..found[0].clone()
+    };
+    let (old, new, unknown) = (of(Some("0.174")), of(Some("0.262 (made up)")), of(None));
+    assert!(new.rank() < old.rank() && old.rank() < unknown.rank());
+
+    let said = |answers: &[(u8, &'static str)]| {
+        by_standing(answers.iter().copied(), |a: &&str, b: &&str| a == b)
+    };
+    assert_eq!(said(&[]), TogetherSaid::Nothing);
+    assert_eq!(said(&[(2, "x"), (1, "y")]), TogetherSaid::One("y"));
+    assert_eq!(
+        said(&[(1, "y"), (1, "y"), (2, "x")]),
+        TogetherSaid::One("y")
+    );
+    assert_eq!(said(&[(1, "y"), (1, "z")]), TogetherSaid::Contradict("y"));
+    // A contradiction further down is settled by the list above it.
+    assert_eq!(
+        said(&[(1, "y"), (1, "z"), (0, "w")]),
+        TogetherSaid::One("w")
+    );
+}
+
 #[test]
 fn disabled_installed_managed_sources_stay_visible_but_cannot_resolve_or_make_setup_ready() {
     use crate::dat::updates::{ManagedDatUpdateOptions, import_managed_fbneo_dat};

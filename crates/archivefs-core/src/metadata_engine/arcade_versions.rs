@@ -41,6 +41,10 @@ impl ArcadeVersions {
         }
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.original_of.is_empty()
+    }
+
     /// Whether this was made from other lists than those in use now.
     pub fn is_older_than(&self, lists: &str) -> bool {
         self.lists != lists

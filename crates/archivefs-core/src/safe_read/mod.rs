@@ -372,6 +372,8 @@ pub fn open_bounded_read(path: &Path, trusted: &TrustedRoots) -> Result<SafeFile
 
     let target = if link_metadata.file_type().is_symlink() {
         resolve_trusted_symlink(path, trusted)?
+    } else if trusted.library_links && crate::scan_links::parent_runs_through_link(path) {
+        return open_below_linked_folder(path, trusted);
     } else {
         // Unchanged behaviour: every component must be a real directory, so
         // nothing was reached through a link the caller did not see.
@@ -383,6 +385,26 @@ pub fn open_bounded_read(path: &Path, trusted: &TrustedRoots) -> Result<SafeFile
     };
 
     open_validated(&target, link_metadata.file_type().is_symlink())
+}
+
+/// A game below a linked library folder: its own folder must be trusted, and
+/// the file is found and opened by [`crate::scan_links::game_file_target`]
+/// (refused places stay closed), which opens the real path by the strict rules
+/// above. The mount a trusted root lies on counts as checked there, so this can
+/// wait on storage that stopped answering: worker threads only.
+fn open_below_linked_folder(
+    path: &Path,
+    trusted: &TrustedRoots,
+) -> Result<SafeFile, SafeReadRefusal> {
+    let parent = path.parent().ok_or(SafeReadRefusal::NotAbsolute)?;
+    let folder = std::fs::canonicalize(parent)
+        .map_err(|error| SafeReadRefusal::Unreadable(format!("{}: {error}", parent.display())))?;
+    if !trusted.contains_canonical(&folder) {
+        return Err(SafeReadRefusal::SymlinkOutsideTrustedRoots);
+    }
+    let mut file = crate::scan_links::game_file_target(path, trusted)?.file;
+    file.resolved_via_symlink = true;
+    Ok(file)
 }
 
 /// Resolves a symlink under the trusted-root rules and returns the canonical

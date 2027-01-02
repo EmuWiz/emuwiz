@@ -733,6 +733,8 @@ pub(super) enum PreviewMsg {
     /// The names saved for games their catalogues name differently, with
     /// what the person decided, read on the worker in one query.
     Names(name_choice::Saved),
+    /// The games whose title EmuWiz set by itself, read on the worker.
+    SetByItself(std::collections::HashSet<std::path::PathBuf>),
     Done,
 }
 
@@ -798,6 +800,9 @@ pub(super) enum RowFilter {
     /// A game that is read in place (a collection archive, a 7z or RAR) with a
     /// new library title ready: the file keeps its name.
     Titles,
+    /// A better title is on offer or ready for it; its file name is another
+    /// matter.
+    BetterTitles,
     /// Also has a title on offer that EmuWiz does not use by itself.
     TitlesToCheck,
     /// Already named as the rule would name them.
@@ -1493,10 +1498,9 @@ impl RuleState {
             match archivefs_core::Database::open_read_only(&database) {
                 Ok(db) => {
                     let _ = sender.send(PreviewMsg::Names(name_choice::read(&db, &games)));
+                    let _ = sender.send(PreviewMsg::SetByItself(titles::set_by_itself(&games)));
                     // Read from the person's settings, on the worker.
-                    let lists = (!cfg!(test))
-                        .then(archivefs_core::dat::reaudit::ReauditCatalogues::load_default)
-                        .and_then(Result::ok);
+                    let lists = lists_in_use(&games);
                     let catalogues = lists
                         .as_ref()
                         .map(|loaded| loaded.configured())
@@ -1652,6 +1656,7 @@ impl RuleState {
                         self.rows.extend(chunk);
                     }
                     Ok(PreviewMsg::Names(names)) => self.saved_names = names,
+                    Ok(PreviewMsg::SetByItself(games)) => self.titles.set_by_itself = games,
                     Ok(PreviewMsg::Needs(needs)) => {
                         self.no_catalogue_for = needs.none_for;
                         self.no_list_known = needs.unknown;
@@ -2273,6 +2278,7 @@ impl RuleState {
                         RowFilter::Suggested => !row.candidates.is_empty(),
                         RowFilter::Guessed => self.suggestions.any(&row.source),
                         RowFilter::Titles => self.title_ready(row),
+                        RowFilter::BetterTitles => titles::better_title(self, row),
                         RowFilter::TitlesToCheck => titles::open_offer(self, row).is_some(),
                         part => unchanged_rows
                             .as_ref()
@@ -2467,6 +2473,18 @@ impl App {
             self.rename_rule.titles.detected_unread = false;
             titles::set_detected(self.rule_games_detected());
             titles::set_doubts(self.rule_games_doubts());
+        }
+        // Titles EmuWiz set by itself while this list stood: shown once the
+        // library has them, without making the whole list again.
+        if self.rename_rule.titles.behind
+            && self.load_job.is_none()
+            && !self.rename_rule.busy_with_other_work()
+        {
+            self.rename_rule.titles.behind = false;
+            if self.rename_rule.has_preview() {
+                let games = self.rule_games();
+                self.rename_rule.titles_set_by_itself(&games);
+            }
         }
         let finished = self.rename_rule.poll();
         self.note_games_out_of_reach();
@@ -3072,6 +3090,25 @@ fn slow_game_words(path: &std::path::Path, waited: std::time::Duration) -> Strin
 }
 
 /// The arcade games of a list, each with its system.
+/// The lists in use, read from the person's settings on a worker. When they
+/// cannot be read the page says so; it never just shows no names.
+fn lists_in_use(
+    games: &[archivefs_core::dat::rom_organisation::name_sources::RuleGame],
+) -> Option<archivefs_core::dat::reaudit::ReauditCatalogues> {
+    // Not under test: these would be the person's own.
+    if cfg!(test) {
+        return None;
+    }
+    archivefs_core::dat::reaudit::ReauditCatalogues::load_default()
+        .map_err(|why| {
+            log::warn!("rename preview: the lists in use could not be read: {why}");
+            let systems: std::collections::BTreeSet<String> =
+                arcade_systems_of(games).into_values().collect();
+            archivefs_core::dat::arcade_titles::lists_not_read(&systems);
+        })
+        .ok()
+}
+
 fn arcade_systems_of(
     games: &[archivefs_core::dat::rom_organisation::name_sources::RuleGame],
 ) -> std::collections::HashMap<std::path::PathBuf, String> {
@@ -3127,7 +3164,14 @@ pub(super) fn progress_words(done: usize, total: usize, listed: usize) -> String
 
 /// What the page and Mr Wizzy say about arcade sets: how many keep their
 /// file names, and apart from that how many shown titles can be improved.
-pub(super) fn arcade_sets_words(sets: usize, titles: usize) -> Option<String> {
+/// `titled` of them show their list's full title already; `why_none` is why no
+/// list gives any.
+pub(super) fn arcade_sets_words(
+    sets: usize,
+    titles: usize,
+    titled: usize,
+    why_none: Option<&str>,
+) -> Option<String> {
     let kept = match sets {
         0 => return None,
         1 => "This arcade set keeps its file name: the arcade set decides the name, so nothing \
@@ -3138,8 +3182,16 @@ pub(super) fn arcade_sets_words(sets: usize, titles: usize) -> Option<String> {
              so nothing needs renaming on disk."
         ),
     };
-    Some(match titles {
+    let kept = match titled {
         0 => kept,
+        1 => format!("{kept} 1 already shows its full title."),
+        many => format!("{kept} {many} already show their full title."),
+    };
+    Some(match titles {
+        0 => match why_none.filter(|_| titled == 0) {
+            Some(why) => format!("{kept} No full titles can be shown: {why}"),
+            None => kept,
+        },
         1 => format!("{kept} 1 display title can be improved without touching the file."),
         many => {
             format!("{kept} {many} display titles can be improved without touching the files.")

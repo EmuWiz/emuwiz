@@ -20,6 +20,18 @@ fn wait(panel: &mut Panel) {
     panic!("analysis did not finish");
 }
 
+/// Draws on until the look at the file, on its worker, found the change.
+fn until_found_changed(panel: &mut Panel) {
+    for _ in 0..1000 {
+        panel.recheck();
+        if panel.report.is_none() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the change was not found");
+}
+
 fn started(panel: &mut Panel, path: &std::path::Path) {
     panel.select((1, path.to_path_buf()));
     panel.start(&egui::Context::default());
@@ -125,8 +137,7 @@ fn changed_iso_invalidates_the_report_and_requires_new_analysis() {
     let mut longer = fixture::psp_iso();
     longer.extend(vec![0u8; 2048]);
     std::fs::write(&path, longer).unwrap();
-    panel.checked = None;
-    panel.recheck();
+    until_found_changed(&mut panel);
     assert!(panel.report.is_none());
     assert!(panel.error.as_deref().unwrap().contains("Analyse again"));
 }
@@ -150,6 +161,7 @@ fn change_during_analysis_is_rejected_on_arrival() {
     .unwrap();
     std::fs::write(&path, vec![0u8; 4096]).unwrap();
     panel.poll();
+    until_found_changed(&mut panel);
     assert!(panel.report.is_none());
     assert!(panel.error.as_deref().unwrap().contains("changed"));
 }

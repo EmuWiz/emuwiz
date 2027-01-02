@@ -32,7 +32,6 @@ use crate::dat::archive::limits::ArchiveLimits;
 use crate::identity_source::whdload::{
     ParsedWHDLoadSlave, SlaveArtifact, SlaveHashes, parse_whdload_slave,
 };
-use crate::safe_read::TrustedRoots;
 
 /// How long the optional 7-Zip backend is given to list and extract members
 /// from one archive. Mirrors `ingestion::container`'s own
@@ -193,13 +192,7 @@ fn opened(path: &Path) -> Result<LhaArchiveSource, WhdloadArchiveError> {
             detail: other.to_string(),
         },
     })?;
-    let parent = path
-        .parent()
-        .and_then(|parent| parent.canonicalize().ok())
-        .ok_or_else(|| WhdloadArchiveError::Open {
-            detail: "archive path has no readable parent directory".to_string(),
-        })?;
-    let trusted = TrustedRoots::from_paths([parent]);
+    let trusted = crate::scan_links::library_link_roots(path);
     provider
         .open(
             path,

@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use archivefs_core::dat::archive_mounts::ArchiveMounts;
 use archivefs_core::dat::rom_organisation::name_sources::{
-    CandidateName, CandidateStatus, IN_COLLECTION_ARCHIVE, NAME_OPEN, NO_VERIFIED_NAME, RuleRow,
+    CandidateName, CandidateStatus, IN_COLLECTION_ARCHIVE, NAME_OPEN, NO_VERIFIED_NAME, RuleGame,
+    RuleRow,
 };
 use archivefs_core::library_titles::{
     TitleApplied, TitleOrigin, TitleReceipt, TitleRequest, TitleState, clean_new_title,
@@ -589,6 +590,53 @@ pub(super) fn suggestion(row: &RuleRow) -> Option<&CandidateName> {
     row.agreed.as_ref().filter(|c| c.stem != row.title)
 }
 
+/// The games whose title is one EmuWiz set by itself and nobody changed
+/// since. Reads the title records: call it on a worker.
+pub(super) fn set_by_itself(games: &[RuleGame]) -> HashSet<PathBuf> {
+    // Not under test: these would be the person's own.
+    if cfg!(test) {
+        return HashSet::new();
+    }
+    archivefs_core::library_titles::default_title_receipt_dir()
+        .map(|dir| still_set(&title_receipts(&dir), games))
+        .unwrap_or_default()
+}
+
+fn still_set(receipts: &[TitleReceipt], games: &[RuleGame]) -> HashSet<PathBuf> {
+    let set: HashSet<(&Path, &str)> = receipts
+        .iter()
+        .filter(|receipt| receipt.automatic.is_some() && receipt.state == TitleState::Applied)
+        .flat_map(|receipt| &receipt.changes)
+        .map(|change| (change.path.as_path(), change.new_title.as_str()))
+        .collect();
+    games
+        .iter()
+        .filter(|game| set.contains(&(game.path.as_path(), game.title.as_str())))
+        .map(|game| game.path.clone())
+        .collect()
+}
+
+/// What the page says of the titles EmuWiz set by itself.
+pub(super) fn set_by_itself_words(count: usize) -> Option<String> {
+    let number = crate::gui_v2::collection_reconcile::thousands(count as u64);
+    match count {
+        0 => None,
+        1 => Some("1 title was set by EmuWiz itself. Undo is in History.".to_owned()),
+        _ => Some(format!(
+            "{number} titles were set by EmuWiz itself. Undo is in History."
+        )),
+    }
+}
+
+/// Whether the page has a better title for this game, on offer or ready.
+pub(super) fn better_title(state: &RuleState, row: &RuleRow) -> bool {
+    !state.excluded.contains(&row.source)
+        && (new_title(row, state.effective_kind(), &state.titles).is_some()
+            || (may_suggest(row) && suggestion(row).is_some())
+            || (may_use_detected(row)
+                && detected_title(row).is_some_and(|title| title != row.title)))
+}
+
 /// What would change for one row, if anything. A typed title wins, then the
 /// person's rule, then a verified name, then a suggestion they accepted.
 pub(super) fn new_title(row: &RuleRow, kind: RuleKind, titles: &Titles) -> Option<NewTitle> {
@@ -643,6 +691,10 @@ pub(in crate::gui_v2) struct Titles {
     pub confirming: bool,
     /// The preview began before the library had read all its titles.
     pub detected_unread: bool,
+    /// Games whose title EmuWiz set by itself, so nothing is on offer.
+    pub set_by_itself: HashSet<PathBuf>,
+    /// Such titles were saved after this list was made.
+    pub behind: bool,
     running: Option<Receiver<Outcome>>,
     /// What the page said of the last title change: with it stands the way to
     /// its Undo.
@@ -777,6 +829,29 @@ impl RuleState {
         row_title_only(row)
             && !self.excluded.contains(&row.source)
             && new_title(row, self.effective_kind(), &self.titles).is_some()
+    }
+
+    /// Titles EmuWiz set by itself are in the library now: the list shows
+    /// them, and offers them no longer.
+    pub(super) fn titles_set_by_itself(&mut self, library: &[RuleGame]) {
+        let titles: HashMap<&Path, &str> = library
+            .iter()
+            .map(|game| (game.path.as_path(), game.title.as_str()))
+            .collect();
+        for row in &mut self.rows {
+            if let Some(title) = titles.get(row.source.as_path())
+                && row.title != *title
+            {
+                row.title = (*title).to_owned();
+                self.titles.set_by_itself.insert(row.source.clone());
+            }
+        }
+        for game in &mut self.last_games {
+            if let Some(title) = titles.get(game.path.as_path()) {
+                game.title = (*title).to_owned();
+            }
+        }
+        self.rows_made_again();
     }
 
     pub(super) fn start_title_changes(&mut self) {
@@ -1337,6 +1412,73 @@ impl TitleHistory {
 
 #[cfg(test)]
 mod own_title_tests {
+    use super::*;
+
+    #[test]
+    fn titles_set_by_itself_are_told_and_offered_no_longer() {
+        use archivefs_core::dat::rom_organisation::name_sources::ARCADE_SET_NAMED_ROW;
+        let path = PathBuf::from("/g/arcade/madeup.zip");
+        let game = |title: &str| RuleGame {
+            path: path.clone(),
+            title: title.into(),
+            platform: "Arcade".into(),
+        };
+        let full = "Made Up Machine (World)";
+        let receipt = |state, automatic: Option<&str>| TitleReceipt {
+            id: "1".into(),
+            created_at_unix: 1,
+            state,
+            automatic: automatic.map(str::to_owned),
+            unfinished: false,
+            changes: vec![archivefs_core::library_titles::TitleChange {
+                archive_id: 1,
+                path: path.clone(),
+                old_title: "madeup".into(),
+                old_search: "madeup".into(),
+                new_title: full.into(),
+                origin: TitleOrigin::SuggestedCatalogue("a list".into()),
+            }],
+        };
+        let set = |receipt: TitleReceipt, title: &str| still_set(&[receipt], &[game(title)]).len();
+        assert_eq!(set(receipt(TitleState::Applied, Some("Arcade")), full), 1);
+        // Changed by the person since, put back, or asked for by the person.
+        assert_eq!(set(receipt(TitleState::Applied, Some("Arcade")), "Mine"), 0);
+        assert_eq!(set(receipt(TitleState::Undone, Some("Arcade")), full), 0);
+        assert_eq!(set(receipt(TitleState::Applied, None), full), 0);
+
+        // The list stood while the title was set: it offers it no longer.
+        let mut state = RuleState {
+            kind: RuleKind::Catalogue,
+            ..Default::default()
+        };
+        state.rows = vec![RuleRow {
+            source: path.clone(),
+            title: "madeup".into(),
+            current: "madeup.zip".into(),
+            proposed: None,
+            candidates: Vec::new(),
+            agreed: Some(CandidateName {
+                stem: full.into(),
+                label: "catalogue a list, by the set's name".into(),
+                status: CandidateStatus::SuggestionOnly,
+                audited: None,
+                disc_tracks: Vec::new(),
+            }),
+            refusal: None,
+            preview: Err(ARCADE_SET_NAMED_ROW.into()),
+        }];
+        assert!(better_title(&state, &state.rows[0]));
+        state.titles_set_by_itself(&[game(full)]);
+        assert_eq!(state.rows[0].title, full);
+        assert!(!better_title(&state, &state.rows[0]));
+        assert!(state.titles.set_by_itself.contains(&path));
+        assert_eq!(set_by_itself_words(0), None);
+        assert_eq!(
+            set_by_itself_words(28_897).as_deref(),
+            Some("28,897 titles were set by EmuWiz itself. Undo is in History.")
+        );
+    }
+
     #[test]
     fn a_receipt_still_applying_is_not_listed() {
         let receipt = |id: &str, state| TitleReceipt {
@@ -1374,8 +1516,6 @@ mod own_title_tests {
         assert_eq!(shown, (0..20).chain(50..70).collect::<Vec<_>>());
         assert_eq!(rows_shown(&all, true).len(), 75);
     }
-
-    use super::*;
 
     #[test]
     fn the_words_say_the_file_keeps_its_name() {

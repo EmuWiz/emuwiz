@@ -31,6 +31,11 @@ impl UnpackedSaturnZip {
         let parent = zip
             .parent()
             .ok_or_else(|| refuse("the ZIP has no folder"))?;
+        // The review binds the ZIP by its library path and Undo looks for that
+        // path, neither through a link: said before anything is unpacked.
+        if crate::scan_links::runs_through_link(zip) {
+            return Err(refuse(LINKED));
+        }
         let content = file_content(zip, MAX_SOURCE_BYTES).map_err(|error| {
             if error.raw_os_error().is_some() {
                 refuse(UNREADABLE)
@@ -103,6 +108,9 @@ impl UnpackedSaturnZip {
     }
 }
 
+const LINKED: &str = "This game is a link to a ZIP kept somewhere else, and EmuWiz cannot patch \
+     a linked disc yet. The ZIP is not damaged";
+
 const UNREADABLE: &str =
     "This ZIP could not be read. Check that its drive is connected, then try again";
 
@@ -163,6 +171,23 @@ mod tests {
         assert!(!work.exists());
         assert_eq!(fs::read(&path).unwrap(), before);
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_linked_zip_is_refused_before_it_is_unpacked_and_not_called_damaged() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        for folder in ["elsewhere", "library", "work"] {
+            fs::create_dir(root.join(folder)).unwrap();
+        }
+        let (real, link) = (root.join("elsewhere/g.zip"), root.join("library/g.zip"));
+        zip(&real, &[("game.cue", b"cue"), ("game.bin", b"data")]);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let work = root.join("work");
+        let error = UnpackedSaturnZip::unpack(&link, &work, &GO).unwrap_err();
+        assert_eq!(error.to_string(), LINKED);
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
+        assert!(UnpackedSaturnZip::unpack(&real, &work, &GO).is_ok());
     }
 
     #[test]
