@@ -487,10 +487,13 @@ pub(super) fn last_read(game: &Game, database: &Database) -> Option<String> {
         .collect();
     let read = verified.iter().map(|row| row.audited_at.as_str()).max()?;
     let day = read.get(..10)?;
+    // A read after a result was saved without one makes up for it, whichever
+    // catalogue the read was for.
     let reused = verified
         .iter()
-        .any(|row| row.saved_without_read_at.is_some());
-    Some(if reused {
+        .filter_map(|row| row.saved_without_read_at.as_deref())
+        .max();
+    Some(if reused.is_some_and(|saved| saved > read) {
         format!(
             "EmuWiz last read this file on {day}. It was not read again for the newest result, because its size and dates show no change since. To read it again, use Re-check this game."
         )

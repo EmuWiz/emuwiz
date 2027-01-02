@@ -666,6 +666,18 @@ fn a_verified_game_says_when_its_file_was_read_and_when_it_was_not_read_again() 
         true,
     );
     assert!(shown.iter().any(|line| line.contains("not read again")));
+    // Checked again against one of two lists: the file was read, whatever the
+    // other list's result was saved from.
+    saved.source.source_id = "another-list".into();
+    saved.saved_without_read_at = None;
+    saved.audited_at = "2027-01-03T10:00:00Z".into();
+    database
+        .persist_library_dat_identity(game.archive.id, &saved)
+        .unwrap();
+    assert_eq!(
+        last_read(game, &database).unwrap(),
+        "EmuWiz read this file on 2027-01-03."
+    );
 }
 
 #[test]
