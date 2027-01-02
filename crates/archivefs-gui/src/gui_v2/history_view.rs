@@ -1566,6 +1566,8 @@ impl std::fmt::Debug for LibrarySnapshot {
 pub(super) struct HistoryViewState {
     pub status: StatusFilter,
     pub family: Option<Family>,
+    /// The kind of change the whole page shows.
+    pub kind: super::history_kinds::Kind,
     /// Only what was done to games of this system.
     pub system: Option<String>,
     /// Only what was done in the last so many days.
@@ -1619,7 +1621,7 @@ pub(super) struct HeldAfterUndo {
 impl HistoryViewState {
     fn clear_filters(&mut self) {
         self.status = StatusFilter::All;
-        self.family = None;
+        self.family = self.kind.family();
         self.system = None;
         self.days = None;
         self.search.clear();
@@ -1801,7 +1803,7 @@ pub(super) fn filter_entries<'a>(
         })
         .collect();
     if narrowed.is_empty() {
-        let others = state.family.is_some()
+        let others = (state.family.is_some() && state.family != state.kind.family())
             || state.system.is_some()
             || state.days.is_some()
             || !needle.is_empty();
@@ -2220,12 +2222,23 @@ pub(super) fn fingerprint(sources: &HistorySources<'_>, library_games: usize) ->
 
 impl super::App {
     pub(super) fn history(&mut self, ui: &mut egui::Ui) {
-        let everything = self.router.current.game().is_none();
+        let whole_page = self.router.current.game().is_none();
         super::frame_watch::timed("history: list", || self.refresh_history_model());
         self.history_follow
             .poll(ui.ctx(), &mut self.history_view.entries);
         use super::history_still::mark;
-        if everything {
+        if whole_page {
+            self.history_kind_choice(ui);
+            if self.history_of_kind(ui) {
+                return;
+            }
+        } else if self.history_view.kind != Default::default() {
+            self.history_view.kind = Default::default();
+            self.history_view.family = None;
+        }
+        // One kind was chosen: only the operations list follows.
+        let every_kind = self.history_view.kind == Default::default();
+        if whole_page && every_kind {
             mark(ui, "put back");
             super::history_system_choices::show_put_back(ui, self);
             mark(ui, "picture repairs");
@@ -2233,12 +2246,14 @@ impl super::App {
             mark(ui, "newest");
             self.newest_changes(ui);
         }
-        mark(ui, "clean-ups");
-        super::library_cleanup_ui::history_section(ui);
-        mark(ui, "protection");
-        self.organisation
-            .r2
-            .show(ui, self.canonical_organisation.r2_selection(), true);
+        if every_kind {
+            mark(ui, "clean-ups");
+            super::library_cleanup_ui::history_section(ui);
+            mark(ui, "protection");
+            self.organisation
+                .r2
+                .show(ui, self.canonical_organisation.r2_selection(), true);
+        }
         if std::mem::take(&mut self.organisation.r2.refresh_list) {
             // Read again by the next Preview, on its worker: never here.
             self.canonical_organisation.mark_sources_not_scanned();
@@ -2250,9 +2265,10 @@ impl super::App {
             .and_then(|id| self.library.game(id))
             .map(|g| g.archive.absolute_path.clone());
         mark(ui, "imports");
-        if self
-            .discovery_import_history
-            .show(ui, None, false, game_path.as_deref())
+        if every_kind
+            && self
+                .discovery_import_history
+                .show(ui, None, false, game_path.as_deref())
         {
             self.load(false);
             if let Some(w) = &mut self.native_workflows {
@@ -2280,7 +2296,7 @@ impl super::App {
             || self.tools.homebrew_browser.changing_library()
             || self.activity.running() > 0;
         mark(ui, "database");
-        if self.database_recovery.show(ui, database_busy) {
+        if every_kind && self.database_recovery.show(ui, database_busy) {
             // The live database file was replaced; the library in memory is
             // stale.
             self.load(false);
@@ -2288,7 +2304,7 @@ impl super::App {
         let has_database_recovery = self.database_recovery.has_records();
         mark(ui, "conversions");
         let has_conversion_records =
-            super::wiiu_disc::show_conversion_history(ui, game_path.as_deref());
+            every_kind && super::wiiu_disc::show_conversion_history(ui, game_path.as_deref());
         let scoped_game = match &self.router.current {
             Route::Task {
                 section: Section::History,
@@ -2333,12 +2349,8 @@ impl super::App {
 
         // Above the operations list, which can be many screens long.
         mark(ui, "titles");
-        if scoped_game.is_none() && self.title_history.show(ui, None) {
-            self.game_rename.reload_pending = true;
-            // Rename Games no longer says that they are changed.
-            if self.rename_rule.titles.said.take() == self.rename_rule.message {
-                self.rename_rule.message = None;
-            }
+        if scoped_game.is_none() && every_kind {
+            self.title_changes_section(ui);
         }
         mark(ui, "operations");
         ui.label("This is a record of what EmuWiz did earlier. It is history, not the current state of your files. Browsing it changes nothing.");
@@ -2517,13 +2529,15 @@ impl super::App {
         // DuckStation cheat operations: one row each, deep-linked to the
         // Cheats workflow that owns the single Undo.
         let mut refresh = false;
-        if let Some(route) = super::history_duckstation::show(
-            ui,
-            self.duckstation_history.operations(),
-            &self.library,
-            self.duckstation_history.is_loading(),
-            &mut refresh,
-        ) {
+        if every_kind
+            && let Some(route) = super::history_duckstation::show(
+                ui,
+                self.duckstation_history.operations(),
+                &self.library,
+                self.duckstation_history.is_loading(),
+                &mut refresh,
+            )
+        {
             go = Some(self.open_duckstation_undo(route));
         }
         if refresh {
@@ -2532,7 +2546,7 @@ impl super::App {
 
         // RetroArch cheat files (Cheat Finder): Undo runs here, through the
         // existing exact-match rollback.
-        if scoped_game.is_none() {
+        if scoped_game.is_none() && every_kind {
             self.retroarch_cheat_history.show(ui);
             // Link repairs: the same receipts and Undo as the Repair links
             // screen.
@@ -2554,7 +2568,7 @@ impl super::App {
             super::history_removed_catalogues::show(ui, self);
         }
 
-        if scoped_game.is_none() {
+        if scoped_game.is_none() && every_kind {
             let open_cheats = self
                 .native_workflows
                 .as_ref()
@@ -2575,7 +2589,7 @@ impl super::App {
         // instead of each getting its own prominent section. It starts open so
         // these records are never hidden; the player can fold it away.
         mark(ui, "specialised");
-        if let Some(workflows) = self.native_workflows.as_mut() {
+        if every_kind && let Some(workflows) = self.native_workflows.as_mut() {
             egui::CollapsingHeader::new("Specialised records (ScummVM trainers, bezels)")
                 .default_open(true)
                 .show(ui, |ui| {
@@ -3180,7 +3194,7 @@ fn show_filters(ui: &mut egui::Ui, view: &mut HistoryViewState) {
         families.dedup();
         families
     };
-    if present.len() > 1 {
+    if present.len() > 1 && view.kind == Default::default() {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .selectable_label(view.family.is_none(), "Every kind")

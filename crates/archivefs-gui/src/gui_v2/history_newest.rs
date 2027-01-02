@@ -86,6 +86,7 @@ impl super::App {
     /// Opens History with the newest changes in view.
     pub(super) fn open_newest_history(&mut self) {
         self.title_history.bring_up();
+        self.history_view.kind = Default::default();
         self.go(super::routes::Route::Section(
             super::routes::Section::History,
         ));
