@@ -654,6 +654,62 @@ impl Titles {
     }
 }
 
+/// A title that is on offer for a row and waits for the person.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OpenOffer {
+    /// A catalogue's, not proved against the file.
+    Catalogue,
+    /// Read from the game's own file.
+    OwnFile,
+}
+
+pub(super) fn open_offer(state: &RuleState, row: &RuleRow) -> Option<OpenOffer> {
+    if state.excluded.contains(&row.source)
+        || new_title(row, state.effective_kind(), &state.titles).is_some()
+    {
+        return None;
+    }
+    if may_suggest(row) && !state.titles.accepted.contains(&row.source) && suggestion(row).is_some()
+    {
+        return Some(OpenOffer::Catalogue);
+    }
+    (may_use_detected(row)
+        && !state.titles.detected.is_accepted(&row.source)
+        && detected_title(row).is_some_and(|title| title != row.title))
+    .then_some(OpenOffer::OwnFile)
+}
+
+/// Why titles are not used by themselves, by file; and what was undone.
+type Doubts = (
+    HashMap<PathBuf, &'static str>,
+    std::sync::Arc<archivefs_core::automatic_titles::TitleFacts>,
+);
+static DOUBTS: std::sync::RwLock<Option<Doubts>> = std::sync::RwLock::new(None);
+
+pub(super) fn set_doubts(doubts: Doubts) {
+    *DOUBTS.write().unwrap_or_else(|e| e.into_inner()) = Some(doubts);
+}
+
+/// Why the title on offer waits for the person, in words.
+pub(super) fn why_it_waits(row: &RuleRow, offer: OpenOffer) -> &'static str {
+    use archivefs_core::automatic_titles::TitleDoubt;
+    let doubts = DOUBTS.read().unwrap_or_else(|e| e.into_inner());
+    let Some((doubts, facts)) = doubts.as_ref() else {
+        return "";
+    };
+    if let Some(why) = doubts.get(&row.source) {
+        return why;
+    }
+    match suggestion(row) {
+        Some(name)
+            if offer == OpenOffer::Catalogue && facts.was_undone(-1, &row.source, &name.stem) =>
+        {
+            TitleDoubt::Undone.words()
+        }
+        _ => "",
+    }
+}
+
 /// The rows a title change would touch now.
 pub(super) fn pending(
     rows: &[RuleRow],
@@ -888,7 +944,8 @@ pub(super) const OWN_TITLE_HOVER: &str =
 pub(super) fn controls(ui: &mut egui::Ui, state: &mut RuleState, busy: bool) {
     // Two passes over every game, each frame: kept while nothing they read changed.
     let state_name = format!(
-        "{:?}:{}:{}",
+        "{}:{:?}:{}:{}",
+        state.system,
         state.effective_kind(),
         state.titles.accepted.len() + state.titles.detected.len(),
         state.titles.typed.len()
@@ -914,10 +971,7 @@ pub(super) fn controls(ui: &mut egui::Ui, state: &mut RuleState, busy: bool) {
             .rows
             .iter()
             .filter(|row| {
-                may_suggest(row)
-                    && !state.titles.accepted.contains(&row.source)
-                    && new_title(row, state.effective_kind(), &state.titles).is_none()
-                    && suggestion(row).is_some()
+                state.in_chosen_system(row) && open_offer(state, row) == Some(OpenOffer::Catalogue)
             })
             .map(|row| row.source.clone())
             .collect()
@@ -938,11 +992,7 @@ pub(super) fn controls(ui: &mut egui::Ui, state: &mut RuleState, busy: bool) {
             .rows
             .iter()
             .filter(|row| {
-                may_use_detected(row)
-                    && !state.excluded.contains(&row.source)
-                    && !state.titles.detected.is_accepted(&row.source)
-                    && new_title(row, state.effective_kind(), &state.titles).is_none()
-                    && detected_title(row).is_some_and(|title| title != row.title)
+                state.in_chosen_system(row) && open_offer(state, row) == Some(OpenOffer::OwnFile)
             })
             .map(|row| row.source.clone())
             .collect()
@@ -1033,6 +1083,9 @@ fn listed_receipts(receipts: Vec<TitleReceipt>) -> Vec<TitleReceipt> {
 pub(in crate::gui_v2) struct TitleHistory {
     receipts: Vec<TitleReceipt>,
     read_at: Option<Instant>,
+    /// The files last read: a change of many titles is large, and is read
+    /// again only when one of them changed.
+    files: Vec<(std::ffi::OsString, Option<std::time::SystemTime>)>,
     confirm: Option<String>,
     /// The Undo at work: which change, and how it ended.
     undoing: Option<Receiver<(String, Result<String, String>)>>,
@@ -1053,7 +1106,20 @@ impl TitleHistory {
             // A receipt still Applying is never shown as done (its change may
             // not have reached the library; the next title change settles it
             // on the worker).
-            self.receipts = listed_receipts(title_receipts(dir));
+            let mut files: Vec<_> = std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| {
+                    let changed = entry.metadata().and_then(|about| about.modified()).ok();
+                    (entry.file_name(), changed)
+                })
+                .collect();
+            files.sort();
+            if files != self.files {
+                self.receipts = listed_receipts(title_receipts(dir));
+                self.files = files;
+            }
             self.read_at = Some(Instant::now());
         }
     }
@@ -1100,6 +1166,11 @@ impl TitleHistory {
         changed
     }
 
+    /// An Undo of titles is at work.
+    pub(in crate::gui_v2) fn undoing(&self) -> bool {
+        self.undoing.is_some()
+    }
+
     /// The receipts last read, newest first.
     pub(in crate::gui_v2) fn receipts(&self) -> &[TitleReceipt] {
         &self.receipts
@@ -1139,11 +1210,17 @@ impl TitleHistory {
         let id = receipt.id.clone();
         let count = receipt.changes.len();
         let undone = receipt.state == TitleState::Undone;
+        let by_itself = receipt
+            .automatic
+            .as_ref()
+            .map_or_else(String::new, |system| {
+                format!(" by EmuWiz itself ({system})")
+            });
         let first = receipt.changes.first().map_or_else(String::new, |c| {
             format!(": {} is now {}", c.old_title, c.new_title)
         });
         let words = format!(
-            "{}: {count} library title{} changed{first}{}{}",
+            "{}: {count} library title{} changed{by_itself}{first}{}{}",
             crate::gui_v2::history_view::format_time(receipt.created_at_unix),
             if count == 1 { "" } else { "s" },
             if count > 1 { " and more" } else { "" },
@@ -1218,6 +1295,7 @@ mod own_title_tests {
             id: id.to_owned(),
             created_at_unix: 1,
             state,
+            automatic: None,
             changes: Vec::new(),
         };
         let listed = listed_receipts(vec![

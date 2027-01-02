@@ -92,6 +92,7 @@ mod installed_games;
 mod unfinished_backups;
 pub use unfinished_backups::remove_unfinished_library_backups;
 mod arrivals;
+pub mod automatic_titles;
 mod cd32_installs;
 mod disc_layout;
 mod library_platforms;

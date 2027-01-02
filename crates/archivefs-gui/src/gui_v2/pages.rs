@@ -4184,6 +4184,11 @@ impl App {
         }
         if let Some(note) = game.title_without_read_note() {
             ui.label(note);
+        } else if let Some(from) = library.title_facts.source_of(id, &game.title) {
+            ui.label(format!(
+                "{}. Title from {from}. Not verified; the file keeps its name.",
+                game.title
+            ));
         }
         ui.monospace(format!("Source: {}", game.archive.relative_path.display()));
         ui.monospace(format!("Media kind: {}", game.archive.archive_kind));

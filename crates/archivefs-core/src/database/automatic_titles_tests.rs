@@ -1,0 +1,290 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use super::*;
+use crate::dat::rom_organisation::name_sources::{NameSource, RuleGame, preview_by_rule};
+use crate::{Config, scan_and_persist};
+
+fn doubt(name: &str, title: &str) -> Option<TitleDoubt> {
+    let path = PathBuf::from(format!("/games/{name}"));
+    let offer = InsideOffer {
+        id: 1,
+        path: &path,
+        title,
+    };
+    inside_title_doubts(&[offer], &TitleFacts::default())
+        .get(&1)
+        .copied()
+}
+
+#[test]
+fn a_title_that_agrees_with_the_file_name_is_used_and_a_different_one_is_not() {
+    for (name, title) in [
+        ("StuntTrackRacer_v1.0_1142.hdf", "Stunt Track Racer"),
+        ("StuntTrackRacer2_v1.0.hdf", "Stunt Track Racer II"),
+        ("StuntTrackRacerAGA_v1.0.hdf", "Stunt Track Racer"),
+        (
+            "StuntTrackRacerCD32_v1.hdf",
+            "Stunt Track Racer CD\u{b3}\u{b2}",
+        ),
+        ("MadeUpsPool_v1.lha", "Made Up's Pool"),
+        ("RacerOfTheHills_v1.hdf", "The Racer of the Hills"),
+        ("Racer&Pilot_v1.hdf", "Racer and Pilot (2Mb chip)"),
+        ("StuntRacer2_v1.hdf", "Stunt Racer 2: Son of Stunt"),
+        ("PuzzleTitans_v1.hdf", "Somebody's: THE PUZZLE TITANS"),
+        ("EmelynsSoccer_v1.hdf", "Emelyn's Socer"),
+    ] {
+        assert_eq!(doubt(name, title), None, "{name}: {title}");
+    }
+    for (name, title, why) in [
+        (
+            "StuntTrackRacer_v1.hdf",
+            "Puzzle Titans",
+            TitleDoubt::Differs,
+        ),
+        ("StuntRacer2_v1.hdf", "Stunt Racer 3", TitleDoubt::Numbers),
+        ("StuntRacer2_v1.hdf", "Stunt Racer", TitleDoubt::Numbers),
+        ("StuntRacerDemo_v1.hdf", "Stunt Racer", TitleDoubt::Demo),
+        (
+            "StuntRacer_v1.hdf",
+            "S T U N T R A C E R",
+            TitleDoubt::Written,
+        ),
+        (
+            "StuntRacer_v1.hdf",
+            "StuntRacer (DEBUG MODE)",
+            TitleDoubt::Written,
+        ),
+        ("StuntRacer_v1.hdf", "", TitleDoubt::Differs),
+    ] {
+        assert_eq!(doubt(name, title), Some(why), "{name}: {title}");
+    }
+}
+
+#[test]
+fn of_files_that_claim_one_title_only_the_one_named_so_keeps_it() {
+    let paths = [
+        "/g/StuntRacer_v1.hdf",
+        "/g/StuntRacerExtraCircuits_v1.hdf",
+        "/g/StuntRacerAGA_v2.hdf",
+    ]
+    .map(PathBuf::from);
+    let offers: Vec<InsideOffer<'_>> = paths
+        .iter()
+        .zip(1..)
+        .map(|(path, id)| InsideOffer {
+            id,
+            path,
+            title: "Stunt Racer",
+        })
+        .collect();
+    let doubts = inside_title_doubts(&offers, &TitleFacts::default());
+    assert_eq!(doubts, HashMap::from([(2, TitleDoubt::Shared)]));
+}
+
+struct Fixture {
+    root: tempfile::TempDir,
+    database: Database,
+    game: PathBuf,
+}
+
+fn fixture() -> Fixture {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("amiga");
+    fs::create_dir(&source).unwrap();
+    let game = source.join("StuntRacer_v1.hdf");
+    fs::write(&game, b"image").unwrap();
+    let config = Config {
+        source_folders: vec![source],
+        mount_root: root.path().join("mount"),
+        ratarmount_bin: "ratarmount".to_string(),
+        master_rom_root: None,
+        configured_source_roots: None,
+    };
+    let mut database = Database::open_or_create(root.path().join("library.sqlite3")).unwrap();
+    scan_and_persist(&mut database, &config, "test").unwrap();
+    Fixture {
+        root,
+        database,
+        game,
+    }
+}
+
+impl Fixture {
+    fn receipts(&self) -> PathBuf {
+        self.root.path().join("title-changes")
+    }
+    fn row(&self) -> (i64, String) {
+        let archive = self.database.load_archives().unwrap().remove(0);
+        (archive.id, archive.display_name)
+    }
+    fn set(&mut self) -> String {
+        let request = TitleRequest {
+            path: self.game.clone(),
+            seen_title: self.row().1,
+            new_title: "Stunt Racer".into(),
+            origin: TitleOrigin::DetectedFromFile("the game's own file".into()),
+        };
+        let receipts = self.receipts();
+        let done = self
+            .database
+            .apply_automatic_titles(&receipts, "Amiga", &[request])
+            .unwrap();
+        assert_eq!(done.changed, 1);
+        done.receipt_id.unwrap()
+    }
+}
+
+/// An earlier EmuWiz reads the receipt, undoes it, and writes it back without
+/// what it does not know: the title is still undone here.
+#[test]
+fn an_undone_title_stays_undone_also_after_a_rename_and_an_older_version() {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    struct OlderReceipt {
+        id: String,
+        created_at_unix: u64,
+        state: TitleState,
+        changes: Vec<super::super::library_titles::TitleChange>,
+    }
+    let mut f = fixture();
+    let id = f.set();
+    let (game, title) = f.row();
+    assert_eq!(title, "Stunt Racer");
+    let facts = TitleFacts::beside(f.database.path());
+    assert!(facts.any_automatic() && !facts.set_by_a_person(game));
+    assert_eq!(facts.source_of(game, &title), Some("the game's own file"));
+    assert!(!facts.was_undone(game, &f.game, &title));
+    assert!(
+        super::super::library_titles::titles_set_by_the_person(f.database.path()).is_empty(),
+        "nobody chose it"
+    );
+
+    let receipts = f.receipts();
+    f.database.undo_title_changes(&receipts, &id).unwrap();
+    assert_ne!(f.row().1, "Stunt Racer");
+    let file = receipts.join(format!("{id}.json"));
+    let older: OlderReceipt = serde_json::from_str(&fs::read_to_string(&file).unwrap()).unwrap();
+    fs::write(&file, serde_json::to_string(&older).unwrap()).unwrap();
+
+    let facts = TitleFacts::beside(f.database.path());
+    let renamed = Path::new("/elsewhere/Another Name.hdf");
+    let moved = Path::new("/elsewhere/StuntRacer_v1.hdf");
+    assert!(facts.was_undone(game, renamed, "Stunt Racer"), "renamed");
+    assert!(facts.was_undone(game + 7, moved, "Stunt Racer"), "moved");
+    assert!(!facts.was_undone(game, &f.game, "Another Title"));
+    assert!(!facts.any_automatic());
+}
+
+#[test]
+fn a_person_s_title_an_answer_and_an_undone_title_are_never_replaced() {
+    let game = |id| Untitled {
+        id,
+        path: format!("/g/game{id}.zip").into(),
+        title: format!("game{id}"),
+        system: "Arcade".into(),
+    };
+    let offer = |title: &str| {
+        Some((
+            title.to_owned(),
+            TitleOrigin::SuggestedCatalogue("a list".into()),
+        ))
+    };
+    let change = |id: i64, title: &str| super::super::library_titles::TitleChange {
+        archive_id: id,
+        path: format!("/g/game{id}.zip").into(),
+        old_title: format!("game{id}"),
+        old_search: String::new(),
+        new_title: title.into(),
+        origin: TitleOrigin::Manual,
+    };
+    let receipt = |at, state, changes| TitleReceipt {
+        id: format!("r{at}"),
+        created_at_unix: at,
+        state,
+        automatic: None,
+        changes,
+    };
+    // Newest first, as they are read.
+    let facts = TitleFacts::of(vec![
+        receipt(2, TitleState::Undone, vec![change(2, "Game Two")]),
+        receipt(1, TitleState::Applied, vec![change(1, "Mine")]),
+    ]);
+    let mut sorted = Sorted::default();
+    sorted.take(game(1), offer("Game One"), None, &facts, false);
+    sorted.take(game(2), offer("Game Two"), None, &facts, false);
+    sorted.take(game(3), offer("Game Three"), None, &facts, true);
+    sorted.take(
+        game(4),
+        offer("Game Four"),
+        Some(TitleDoubt::OtherSet),
+        &facts,
+        false,
+    );
+    sorted.take(game(5), None, None, &facts, false);
+    sorted.take(game(6), offer("Game Six"), None, &facts, false);
+    assert_eq!(sorted.own["Arcade"], 2);
+    assert_eq!(sorted.none["Arcade"], 1);
+    assert_eq!(
+        sorted
+            .for_review
+            .keys()
+            .map(|(_, why)| *why)
+            .collect::<Vec<_>>(),
+        [TitleDoubt::OtherSet, TitleDoubt::Undone]
+    );
+    assert_eq!(sorted.to_set(), 1);
+    assert_eq!(sorted.set["Arcade"][0].new_title, "Game Six");
+}
+
+/// A template may use the library title: one EmuWiz set by itself never gets
+/// into a file name that way; one the person chose does, as before.
+#[test]
+fn a_title_set_by_itself_never_becomes_a_file_name() {
+    let mut f = fixture();
+    f.set();
+    let proposed = |f: &Fixture| {
+        let game = RuleGame {
+            path: f.game.clone(),
+            title: f.row().1,
+            platform: "Amiga".into(),
+        };
+        let rows = preview_by_rule(
+            &f.database,
+            &[game],
+            &NameSource::Template("{title} x".into()),
+            &HashMap::new(),
+            &HashMap::new(),
+            1,
+            &Default::default(),
+            false,
+        );
+        rows[0].proposed.as_ref().map(|name| name.stem.clone())
+    };
+    assert_eq!(proposed(&f).as_deref(), Some("StuntRacer_v1 x"));
+    let chosen = TitleRequest {
+        path: f.game.clone(),
+        seen_title: "Stunt Racer".into(),
+        new_title: "My Racer".into(),
+        origin: TitleOrigin::Manual,
+    };
+    let receipts = f.receipts();
+    f.database
+        .apply_title_changes(&receipts, &[chosen])
+        .unwrap();
+    assert_eq!(proposed(&f).as_deref(), Some("My Racer x"));
+}
+
+#[test]
+fn the_same_question_is_noted_and_a_new_game_or_list_asks_again() {
+    let root = tempfile::tempdir().unwrap();
+    let receipts = root.path().join("title-changes");
+    let key = asked_key([3, 1].into_iter(), "lists");
+    assert!(!was_asked(&receipts, &key));
+    note_asked(&receipts, &key);
+    assert!(was_asked(
+        &receipts,
+        &asked_key([1, 3].into_iter(), "lists")
+    ));
+    assert!(!was_asked(&receipts, &asked_key([1].into_iter(), "lists")));
+    assert!(!was_asked(&receipts, &asked_key([1, 3].into_iter(), "new")));
+}
