@@ -160,6 +160,27 @@ pub fn duckstation_portable_roots(found: &[PathBuf], chosen: &[PathBuf]) -> Vec<
 }
 
 impl DuckStationProfileDiscoveryRoots {
+    /// The same with a chosen link as the program it leads to, and that
+    /// program's own portable folder. Looks at the disk: for a worker.
+    #[must_use]
+    pub(crate) fn with_chosen_followed(&self) -> Self {
+        let mut followed = self.clone();
+        followed.explicit_executables = crate::emulator_install_choice::with_chosen_followed(
+            "DuckStation",
+            &self.explicit_executables,
+        );
+        let led_to: Vec<PathBuf> = (followed.explicit_executables.iter())
+            .filter(|path| !self.explicit_executables.contains(path))
+            .cloned()
+            .collect();
+        for folder in duckstation_portable_roots(&[], &led_to) {
+            if !followed.portable_configuration_roots.contains(&folder) {
+                followed.portable_configuration_roots.push(folder);
+            }
+        }
+        followed
+    }
+
     pub fn from_environment() -> Result<Self, DuckStationDiscoveryError> {
         let home = env::var_os("HOME")
             .map(PathBuf::from)
@@ -179,7 +200,11 @@ impl DuckStationProfileDiscoveryRoots {
             .and_then(|path| path.parent().map(Path::to_path_buf));
         // The program chosen in Emulator Setup is found wherever it is (it
         // keeps the type its location and marker give it).
-        let chosen = crate::emulator_install_choice::chosen_programs("DuckStation");
+        // As chosen: the window gathers these, so a link is followed by the
+        // finder only ([`Self::with_chosen_followed`]).
+        let chosen: Vec<PathBuf> = crate::emulator_install_choice::chosen_program("DuckStation")
+            .into_iter()
+            .collect();
         // The data root of a portable AppImage is the directory it sits in;
         // only AppImages with a marker beside them qualify, the chosen one
         // too, wherever it is.
@@ -408,6 +433,7 @@ struct ProfileCandidate {
 pub fn discover_duckstation_profiles(
     roots: &DuckStationProfileDiscoveryRoots,
 ) -> DuckStationProfileDiscovery {
+    let roots = &roots.with_chosen_followed();
     let mut candidates = vec![
         ProfileCandidate {
             installation_type: DuckStationInstallationType::Native,
@@ -650,7 +676,7 @@ fn effective_memory_cards_path(profile_root: &Path) -> PathBuf {
 pub(crate) fn discover_duckstation_executables(
     roots: &DuckStationProfileDiscoveryRoots,
 ) -> Vec<DuckStationExecutable> {
-    discover_executables(roots)
+    discover_executables(&roots.with_chosen_followed())
 }
 
 fn discover_executables(roots: &DuckStationProfileDiscoveryRoots) -> Vec<DuckStationExecutable> {
@@ -2822,6 +2848,44 @@ mod tests {
             blocker.kind,
             DuckStationLaunchBlockerKind::ExecutableMissing
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The window's part keeps a chosen link as it is; the finder follows it
+    /// to the program and that program's own portable folder.
+    #[test]
+    fn a_chosen_link_binds_the_portable_program_it_leads_to() {
+        use crate::emulator_install_choice::{Choice, set_in_memory_for_test, test_guard};
+        let _guard = test_guard();
+        let root = binding_fixture_root("chosen-link");
+        let directory = root.join("home/Programs/DuckStation");
+        let executable = directory.join("DuckStation.AppImage");
+        make_native_executable(&executable);
+        fs::write(directory.join("portable.txt"), b"").unwrap();
+        fs::write(
+            directory.join("settings.ini"),
+            b"[Main]\nSetupWizardIncomplete = false\n",
+        )
+        .unwrap();
+        let link = root.join("home/DuckStation-old-name.AppImage");
+        std::os::unix::fs::symlink(&executable, &link).unwrap();
+        set_in_memory_for_test("DuckStation", Some(Choice::Path { path: link.clone() }));
+        let gathered = DuckStationProfileDiscoveryRoots::from_environment()
+            .unwrap()
+            .explicit_executables;
+        let mut roots = binding_roots(&root);
+        roots.explicit_executables.clone_from(&gathered);
+        let discovery = discover_duckstation_profiles(&roots);
+        let real = fs::canonicalize(&executable).unwrap();
+        let binding = discovery
+            .profiles
+            .iter()
+            .find(|profile| Some(profile.configuration_path.as_path()) == real.parent())
+            .map(|profile| resolve_duckstation_native_launch_binding(profile, &roots));
+        set_in_memory_for_test("DuckStation", None);
+        assert_eq!(gathered, [link]);
+        let binding = binding.expect("its portable profile").expect("it binds");
+        assert_eq!(binding.executable, real);
         fs::remove_dir_all(root).unwrap();
     }
 
