@@ -950,6 +950,38 @@ fn what_was_not_there_is_looked_for_again_after_the_set_time_and_not_before() {
 }
 
 #[test]
+fn a_later_answer_about_another_game_does_not_push_out_the_one_in_use() {
+    let fixture = Fixture::new(&["igdb"]);
+    let mut asked = 0;
+    let provider = Fake::new(Provider::Igdb, &[], COVER_LOGO, move |_| {
+        asked += 1;
+        let mut found = with_cover(
+            MatchBasis::Hash,
+            format!("https://example.invalid/{asked}.png"),
+        );
+        found.provider_game_id = Some(asked.to_string());
+        ScrapeOutcome::Found(vec![found])
+    });
+    let scraper = fixture.scraper(vec![&provider]);
+    let evidence = game("/games/smw.sfc");
+    let request = ScrapeRequest {
+        want_fields: Vec::new(),
+        want_assets: COVER_LOGO.to_vec(),
+    };
+    let start = fixture.policy.not_found_seconds();
+    for now in [start, 2 * start, 2 * start + 1] {
+        scraper
+            .scrape_game(&evidence, &KnownFacts::default(), &request, now, None)
+            .unwrap();
+    }
+    assert_eq!(provider.calls(), 2);
+    let record = fixture.store.load(&evidence.key).unwrap();
+    let held = &record.providers[&Provider::Igdb];
+    assert_eq!(held.provider_game_id.as_deref(), Some("1"));
+    assert_eq!(held.assets[0].url, "https://example.invalid/1.png");
+}
+
+#[test]
 fn only_the_named_providers_are_asked() {
     let fixture = Fixture::new(&["igdb", "steamgriddb"]);
     let first = Fake::new(Provider::Igdb, &[], COVER, |_| {

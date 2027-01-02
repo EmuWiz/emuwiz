@@ -45,7 +45,7 @@ const PARTLY_AGAIN: u64 = 24 * 3600;
 /// is then asked about once more.
 const SEARCH_VERSION: u32 = 1;
 /// Between two looks for games that have come to need a cover.
-const LOOK_AGAIN: u64 = 3600;
+pub(super) const LOOK_AGAIN: u64 = 3600;
 /// While it waits for a limit or a provider.
 const LIMIT_LOOK: u64 = 900;
 /// While it is switched off or paused.
@@ -57,6 +57,8 @@ const PASSED: &str = "artwork-fill-passed.txt";
 const WAITING: &str = "artwork-fill.json";
 const ADDED: &str = "artwork-fill-added.jsonl";
 const FROM_ROMM: &str = "artwork-fill-romm.txt";
+/// There while the person lets the automatic work go on without RomM's list.
+const WITHOUT_ROMM: &str = "artwork-fill-without-romm";
 /// Between two looks for a running game.
 const GAME_LOOK: Duration = Duration::from_secs(10);
 /// A provider's pause up to this long is waited for with the game in hand:
@@ -363,13 +365,16 @@ pub(super) struct Rules {
 
 impl Rules {
     pub(super) fn now(root: &Path, library: &Library, index: &MediaIndex) -> Result<Self, String> {
-        let mut settings = CatchUpSettings::load(root);
-        if index.romm_list == RommList::Read && settings.without_romm {
+        // Both automatic ways can start at the same moment.
+        static ONE: Mutex<()> = Mutex::new(());
+        let _one = ONE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let settings = CatchUpSettings::load(root);
+        let without = root.join(WITHOUT_ROMM);
+        if index.romm_list == RommList::Read && without.exists() {
             // It is back: the next time it cannot be read is a new question.
-            settings.without_romm = false;
-            settings.save(root)?;
+            std::fs::remove_file(&without).map_err(|error| error.to_string())?;
         }
-        let romm = Romm::now(root, index.romm_list, settings.without_romm, || {
+        let romm = Romm::now(root, index.romm_list, without.exists(), || {
             covered_by_romm(library, index)
         })?;
         Ok(Self {
@@ -981,7 +986,10 @@ pub(super) struct State {
     ask_remove: bool,
     /// Newly verified games the catch-up has still to look at, by id.
     pub(super) newly_verified: HashSet<i64>,
-    pub(super) catching_up: Option<std::thread::JoinHandle<()>>,
+    /// Gives back the games it could not look at now.
+    pub(super) catching_up: Option<std::thread::JoinHandle<HashSet<i64>>>,
+    /// Those games, and when they are looked at again (Unix seconds).
+    pub(super) left_over: (HashSet<i64>, u64),
 }
 
 /// When the last of the short pauses is over.
@@ -1349,14 +1357,17 @@ impl App {
             if let Some(providers) = providers.filter(|_| settings.may_run()) {
                 ui.label(providers);
             }
-            if numbers.held > 0 && !settings.without_romm {
+            if numbers.held > 0 {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(format!(
                         "{} of them wait for RomM's saved list, which cannot be read now.",
                         super::browse_play::thousands(numbers.held)
                     ));
                     if ui.button("Go on without it").clicked() {
-                        settings.without_romm = true;
+                        match std::fs::write(root.join(WITHOUT_ROMM), "") {
+                            Ok(()) => state.shared.next_at.store(0, Ordering::Release),
+                            Err(error) => say(format!("Not saved: {error}")),
+                        }
                     }
                 });
             }

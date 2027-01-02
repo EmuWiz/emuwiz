@@ -181,20 +181,21 @@ fn fetch(asked: Asked) -> Result<(ScrapeReport, Vec<String>), String> {
 /// they have since been verified: held matches are used, and their pictures
 /// fetched. No name is sent that was not already allowed, and a game never
 /// asked about is left alone. Runs on the caller's thread, which must not be
-/// the window's. Returns how many games were worked on.
+/// the window's. Returns how many games were worked on, and those to look at
+/// again later in this session.
 // The window calls this once the library and its picture index are in: what is
 // on hand comes first.
 pub(super) fn catch_up(
     library: Arc<Library>,
     index: Arc<MediaIndex>,
     newly_verified: &HashSet<i64>,
-) -> Result<usize, String> {
+) -> Result<(usize, HashSet<i64>), String> {
     let root = engine_root()?;
     let rules = Rules::now(&root, &library, &index)?;
     // Off or paused: nothing is read or sent. What is due is found again at
     // the next start, from the records themselves.
     if !rules.settings.may_run() {
-        return Ok(0);
+        return Ok((0, HashSet::new()));
     }
     let store = MetadataStore::new(&root);
     let pending_file = root.join(CATCH_UP_PENDING);
@@ -206,12 +207,15 @@ pub(super) fn catch_up(
     let mut pending = saved.games;
     let mut loaded = Catalogues::new();
     let mut due = Vec::new();
+    let mut left = HashSet::new();
+    let mut ids = HashMap::new();
     for game in &library.games {
         let archive = &game.archive;
-        if game.dat_exact_hashes.is_none()
-            || !newly_verified.contains(&archive.id)
-            || !rules.looked_here(archive)
-        {
+        if game.dat_exact_hashes.is_none() || !newly_verified.contains(&archive.id) {
+            continue;
+        }
+        if !rules.looked_here(archive) {
+            left.insert(archive.id);
             continue;
         }
         let Ok(Some(record)) = store.find(None, &archive.absolute_path) else {
@@ -219,6 +223,7 @@ pub(super) fn catch_up(
         };
         let unfinished = pending.contains(&archive.absolute_path);
         if unfinished && waiting {
+            left.insert(archive.id);
             continue;
         }
         // Looked at before anything else is read: only a record that holds a
@@ -236,12 +241,13 @@ pub(super) fn catch_up(
                 known.assets.insert(AssetKind::CoverFront);
             }
             due.push((archive.absolute_path.clone(), evidence, known, key_of(game)));
+            ids.insert(archive.absolute_path.clone(), archive.id);
         }
     }
     // Not held on to while the providers are asked.
     drop((rules, library, index));
     if due.is_empty() {
-        return Ok(0);
+        return Ok((0, left));
     }
     // Written down before the first request, so that a quit, a pause or a
     // failure leaves the game to be finished at the next start.
@@ -328,11 +334,9 @@ pub(super) fn catch_up(
     if state.games.is_empty() {
         state.failures = 0;
         state.not_before = 0;
-    } else if let Some(until) = used_up {
-        // Today's requests are used up: no failure, it goes on tomorrow.
-        state.not_before = until;
-    } else if !by_person {
-        // Stopping it is not a failure: no waiting when it is resumed.
+    } else if !by_person && used_up.is_none() {
+        // Stopping it, or using up today's requests, is not a failure: it
+        // goes on when it is resumed or the limit allows.
         state.failures = state.failures.saturating_add(1);
         state.not_before = now_unix() + back_off_seconds(state.failures);
     }
@@ -340,7 +344,12 @@ pub(super) fn catch_up(
     if let Some(error) = unrecorded.into_inner() {
         return Err(error);
     }
-    Ok(worked)
+    left.extend(
+        ids.into_iter()
+            .filter(|(path, _)| state.games.contains(path))
+            .map(|(_, id)| id),
+    );
+    Ok((worked, left))
 }
 
 /// How far the run in this window has got: games done and games due.

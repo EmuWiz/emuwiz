@@ -3,9 +3,11 @@
 //! `get_artwork::catch_up`; this is only the window's side of it: which games, on a worker, and a
 //! refresh of the artwork index when something was found.
 
+use super::artwork_fill::LOOK_AGAIN;
 use super::get_artwork::catch_up;
 use super::library::Game;
 use super::{App, library::Library};
+use archivefs_core::metadata_engine::now_unix;
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
@@ -46,15 +48,26 @@ impl App {
 
     fn start_catch_up(&mut self) {
         let fill = &mut self.artwork_fill;
+        if fill
+            .catching_up
+            .as_ref()
+            .is_some_and(|worker| worker.is_finished())
+            && let Some(worker) = fill.catching_up.take()
+        {
+            fill.left_over.0.extend(worker.join().unwrap_or_default());
+            fill.left_over.1 = now_unix() + LOOK_AGAIN;
+        }
+        // A drive that is back, a new day, a provider that answers again.
+        if !fill.left_over.0.is_empty() && now_unix() >= fill.left_over.1 {
+            let left = std::mem::take(&mut fill.left_over.0);
+            fill.newly_verified.extend(left);
+        }
         // Never from a test: it reads the real profile and asks providers.
         if cfg!(test)
             || fill.newly_verified.is_empty()
             || !self.loaded
             || !self.library.settled()
-            || fill
-                .catching_up
-                .as_ref()
-                .is_some_and(|worker| !worker.is_finished())
+            || fill.catching_up.is_some()
         {
             return;
         }
@@ -72,12 +85,17 @@ impl App {
         let wake = self.catch_up_context.clone();
         fill.catching_up = Some(std::thread::spawn(move || {
             match catch_up(library, index, &due) {
-                Ok(worked) if worked > 0 => {
-                    done.store(true, Ordering::Release);
-                    wake.request_repaint();
+                Ok((worked, left)) => {
+                    if worked > 0 {
+                        done.store(true, Ordering::Release);
+                        wake.request_repaint();
+                    }
+                    left
                 }
-                Ok(_) => {}
-                Err(error) => log::warn!("held artwork matches were not looked at again: {error}"),
+                Err(error) => {
+                    log::warn!("held artwork matches were not looked at again: {error}");
+                    due
+                }
             }
         }));
     }

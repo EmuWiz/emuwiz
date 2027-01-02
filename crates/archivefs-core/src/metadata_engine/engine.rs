@@ -520,6 +520,7 @@ impl<'a> Scraper<'a> {
                     );
                 }
                 let before = AnsweredBefore::of(&record, provider, unasked);
+                let in_use = record.providers.get(&provider).filter(|_| widens).cloned();
                 report.lookups += 1;
                 new_lookup = true;
                 let outcome = client.lookup(
@@ -564,6 +565,17 @@ impl<'a> Scraper<'a> {
                         Some(ProviderStep::Unavailable { detail })
                     }
                 };
+                // Asked only for more: another game's answer does not push out
+                // the one in use, nor its pictures.
+                let another = in_use.filter(|in_use| {
+                    record
+                        .providers
+                        .get(&provider)
+                        .is_some_and(|now| now.provider_game_id != in_use.provider_game_id)
+                });
+                if let Some(in_use) = another {
+                    record.providers.insert(provider, in_use);
+                }
                 if answered {
                     // Also when it had nothing new: the next look is due only
                     // after the same time again.
