@@ -1384,26 +1384,10 @@ impl MediaIndex {
                 artwork_candidates.extend(local_thumbnail_candidates(thumbnails_found));
             }
             if !beside_found.is_empty() {
+                // Added after every other source, see below.
                 external_match = true;
                 sources.push_str(" A folder beside the game has pictures named after it.");
                 index.stats.beside_games += 1;
-                artwork_candidates.extend(beside_found.into_iter().map(|picture| {
-                    (
-                        ArtworkCandidate {
-                            kind: picture.kind,
-                            path: picture.path.clone(),
-                            cached: true,
-                            provenance: Provenance {
-                                provider: Provider::Local,
-                                source_class: SourceClass::LocalEvidence,
-                                retrieved_at_unix_seconds: 0,
-                                detail: picture.detail,
-                                cache_path: Some(picture.path.clone()),
-                            },
-                        },
-                        Source::Local(picture.path),
-                    )
-                }));
             }
             if let Some(record) = matched_record {
                 index.stats.romm_matched_games += 1;
@@ -1446,12 +1430,6 @@ impl MediaIndex {
                     "RomM identity cache",
                 );
             }
-            let local_count = artwork_candidates
-                .iter()
-                .filter(|(candidate, source)| {
-                    candidate.kind == AssetKind::Screenshot && matches!(source, Source::Local(_))
-                })
-                .count();
             if let Some(record) = matched_record
                 && record.artwork.is_some()
             {
@@ -1577,6 +1555,13 @@ impl MediaIndex {
                 &mut artwork_candidates,
                 &mut status,
             );
+            add_beside(beside_found, &mut artwork_candidates);
+            let local_count = artwork_candidates
+                .iter()
+                .filter(|(candidate, source)| {
+                    candidate.kind == AssetKind::Screenshot && matches!(source, Source::Local(_))
+                })
+                .count();
             let input = AggregationInput {
                 metadata,
                 artwork: artwork_candidates
@@ -1891,6 +1876,36 @@ pub(super) fn wrapper_record_matches(
 /// environment discovery finds, indexed by file name. Read-only; a failed
 /// discovery simply means no such pictures.
 /// Pictures from RetroArch's thumbnail folders, shown where they are.
+/// A folder beside the game only fills what nothing else has, as
+/// [`late_beside_games`] does: a picture shown so far stays, and it is the
+/// same one at every start.
+fn add_beside(
+    found: Vec<archivefs_core::metadata_engine::beside_games::BesidePicture>,
+    candidates: &mut Vec<(ArtworkCandidate, Source)>,
+) {
+    let had: Vec<_> = candidates.iter().map(|(one, _)| one.kind).collect();
+    for picture in found {
+        if had.contains(&picture.kind) {
+            continue;
+        }
+        candidates.push((
+            ArtworkCandidate {
+                kind: picture.kind,
+                path: picture.path.clone(),
+                cached: true,
+                provenance: Provenance {
+                    provider: Provider::Local,
+                    source_class: SourceClass::LocalEvidence,
+                    retrieved_at_unix_seconds: 0,
+                    detail: picture.detail,
+                    cache_path: Some(picture.path.clone()),
+                },
+            },
+            Source::Local(picture.path),
+        ));
+    }
+}
+
 pub(super) fn local_thumbnail_candidates(
     found: Vec<archivefs_core::metadata_engine::local_thumbnails::LocalThumbnail>,
 ) -> Vec<(ArtworkCandidate, Source)> {
@@ -2914,6 +2929,30 @@ mod same_file_cover_tests {
         };
         assert_eq!(exact_file_key(Some(&short)), None);
         assert_eq!(exact_file_key(None), None);
+    }
+
+    #[test]
+    fn a_folder_beside_the_game_never_replaces_a_picture() {
+        use archivefs_core::metadata_aggregation::AssetKind;
+        use archivefs_core::metadata_engine::beside_games::BesidePicture;
+        let picture = |kind, path: &str| BesidePicture {
+            kind,
+            path: path.into(),
+            detail: String::new(),
+        };
+        let mut candidates = Vec::new();
+        let shown = picture(AssetKind::CoverFront, "/shown/cover.png");
+        add_beside(vec![shown], &mut candidates);
+        let found = vec![
+            picture(AssetKind::CoverFront, "/beside/cover.png"),
+            picture(AssetKind::Screenshot, "/beside/screenshot.png"),
+        ];
+        add_beside(found, &mut candidates);
+        let paths: Vec<_> = candidates.iter().map(|(one, _)| one.path.clone()).collect();
+        assert_eq!(
+            paths,
+            ["/shown/cover.png", "/beside/screenshot.png"].map(PathBuf::from)
+        );
     }
 
     #[test]
