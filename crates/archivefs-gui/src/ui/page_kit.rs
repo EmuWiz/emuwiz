@@ -626,7 +626,10 @@ pub(crate) fn place_chip(ui: &mut egui::Ui, needed: f32) -> Option<f32> {
     if !(ui.layout().main_wrap && ui.layout().is_horizontal()) {
         return None;
     }
-    let fit = fit_chip(needed, ui.available_width(), ui.max_rect().width());
+    // `available_width` is the whole row's in a wrapping layout, also when
+    // most of it is taken: with it no chip ever moved to the next line.
+    let left = ui.available_size_before_wrap().x;
+    let fit = fit_chip(needed, left, ui.max_rect().width());
     if fit.new_row {
         ui.end_row();
     }
@@ -799,6 +802,53 @@ mod tests {
                 _ => false,
             });
             assert!(whole, "the whole sentence is drawn at {width}");
+        }
+    }
+
+    /// Several chips in one card: what does not fit goes to the next line, and
+    /// none runs out of the card and pushes its neighbours off the page.
+    #[test]
+    fn many_chips_stay_inside_their_card() {
+        let context = egui::Context::default();
+        let width = 396.0;
+        let mut rects: Vec<egui::Rect> = Vec::new();
+        let mut left = 0.0;
+        let _ = context.run(egui::RawInput::default(), |context| {
+            rects.clear();
+            egui::CentralPanel::default().show(context, |ui| {
+                left = ui.max_rect().left();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(width, 2000.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            for words in [
+                                "1,234 content-verified",
+                                "123 awaiting first check",
+                                "567 to be checked again",
+                                "3 cannot be reached",
+                                "52 no catalogue match",
+                                "11 not confirmed",
+                            ] {
+                                rects.push(status_chip(ui, words, Chip::Neutral).rect);
+                            }
+                        });
+                    },
+                );
+            });
+        });
+        assert_eq!(rects.len(), 6);
+        for rect in &rects {
+            assert!(rect.right() <= left + width + 1.0, "{rect:?}");
+        }
+        assert!(
+            rects[5].top() >= rects[0].bottom(),
+            "more than one line: {rects:?}"
+        );
+        for (index, a) in rects.iter().enumerate() {
+            for b in &rects[index + 1..] {
+                assert!(!a.shrink(0.5).intersects(b.shrink(0.5)), "{a:?} on {b:?}");
+            }
         }
     }
 
