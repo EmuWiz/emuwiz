@@ -719,10 +719,13 @@ pub fn follow_folder_and_record(
         history_ids,
         kind,
         moves,
+        moves,
     )
 }
 
 /// [`follow_folder_and_record`] for one [`FollowStage`].
+/// `list_moves` is what the lists beside the games follow.
+#[allow(clippy::too_many_arguments)]
 fn follow_folder_stage(
     stage: FollowStage,
     es_de_running: bool,
@@ -731,6 +734,7 @@ fn follow_folder_stage(
     record_ids: &[&str],
     kind: FollowKind,
     moves: &BTreeMap<PathBuf, PathBuf>,
+    list_moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> Option<String> {
     use crate::es_de_media_follow as media;
     let plan = match kind {
@@ -751,7 +755,7 @@ fn follow_folder_stage(
             )
         }
     };
-    let lists = lists_beside(moves);
+    let lists = lists_beside(list_moves);
     let has_media = !plan.renames.is_empty() || !plan.refused.is_empty();
     if !has_media && lists.is_empty() {
         return None;
@@ -779,10 +783,10 @@ fn follow_folder_stage(
         );
     }
     let mut lines = Vec::new();
-    let mut pointed = moves.clone();
-    pointed.extend(crate::rom_folder_media::folder_moves(moves));
+    let mut pointed = list_moves.clone();
+    pointed.extend(crate::rom_folder_media::folder_moves(list_moves));
     // Media an interrupted earlier run renamed, so its lists still catch up.
-    pointed.extend(renamed_before(journal_dir, history_ids, kind, moves));
+    pointed.extend(renamed_before(journal_dir, history_ids, kind, list_moves));
     if has_media {
         if !plan.renames.is_empty()
             && let Some(why) = record_planned(
@@ -844,7 +848,7 @@ fn follow_folder_stage(
             journal_dir,
             record_ids,
             kind,
-            moves,
+            list_moves,
             &report,
         ));
     }
@@ -1335,7 +1339,7 @@ pub fn finish_follows(
     // Steps of a finished (or wholly put back) ring whose moves come from the
     // journals: their artwork is not worked out again from names when History
     // already records it followed (see [`artwork_already_followed`]).
-    let mut ring_steps: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut ring_steps = Rings::default();
     for id in &ids {
         let Some(transaction) = journals.iter().find(|j| &j.transaction_id == id) else {
             // Gone for good only when every journal could be read: one that
@@ -1374,7 +1378,14 @@ pub fn finish_follows(
         // that is finished (or wholly put back) the steps' own moves stand.
         let (forward, back, unsettled_here) = match ring_moves(transaction, &journals) {
             Some((forward, back)) => {
-                ring_steps.insert(id.as_str());
+                ring_steps.steps.insert(id.as_str());
+                if !back.is_empty() {
+                    for target in [Target::RetroArch, Target::EsDe, Target::RomGamelist] {
+                        if !trade_is_in_lists(target, journal_dir, transaction, &journals) {
+                            ring_steps.lists_right.push((target, id.as_str()));
+                        }
+                    }
+                }
                 (forward, back, None)
             }
             None => (forward, back, unsettled_here),
@@ -1542,6 +1553,81 @@ fn artwork_already_followed(
     moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> bool {
     followed_artwork(journal_dir, id, kind, Some(moves)).is_some()
+}
+
+/// Steps of games that traded names, whose moves come from the journals.
+#[derive(Default)]
+struct Rings<'a> {
+    steps: BTreeSet<&'a str>,
+    /// The steps whose trade never reached the lists of this kind (the app
+    /// was open, a drive was away), or was taken back there already: an Undo
+    /// leaves those lists alone. Both names are in them either way, so they
+    /// would be turned round wrongly.
+    lists_right: Vec<(Target, &'a str)>,
+}
+
+impl Rings<'_> {
+    fn contains(&self, id: &str) -> bool {
+        self.steps.contains(id)
+    }
+
+    /// The part of `moves` the lists of this kind are to follow.
+    fn for_lists<'m>(
+        &self,
+        target: Target,
+        kind: FollowKind,
+        history_ids: &[&str],
+        own: &[(&str, &BTreeMap<PathBuf, PathBuf>)],
+        moves: &'m BTreeMap<PathBuf, PathBuf>,
+    ) -> std::borrow::Cow<'m, BTreeMap<PathBuf, PathBuf>> {
+        use std::borrow::Cow;
+        let right = |id: &str| self.lists_right.iter().any(|one| *one == (target, id));
+        if kind != FollowKind::Undo || !history_ids.iter().any(|id| right(id)) {
+            Cow::Borrowed(moves)
+        } else if own.is_empty() {
+            // One step alone.
+            Cow::Owned(BTreeMap::new())
+        } else {
+            Cow::Owned(compose_moves(
+                (own.iter())
+                    .filter(|(id, _)| !right(id))
+                    .map(|(_, moves)| (*moves).clone()),
+            ))
+        }
+    }
+}
+
+/// Whether the lists of this kind followed the trade `step` is part of and
+/// were not put back since. Looked for in the records of every step of the
+/// same rename: lists that follow together are recorded under one of them.
+fn trade_is_in_lists(
+    target: Target,
+    journal_dir: &Path,
+    step: &RenameTransaction,
+    journals: &[RenameTransaction],
+) -> bool {
+    let operation = |journal: &RenameTransaction| {
+        super::game_rename::rename_group_of(journal).map(|group| group.operation().to_string())
+    };
+    let wanted = operation(step);
+    let names: BTreeSet<&PathBuf> = (step.entries.iter())
+        .flat_map(|entry| [&entry.source_path, &entry.destination_path])
+        .collect();
+    let (mut followed, mut put_back) = (false, false);
+    for journal in journals.iter().filter(|other| operation(other) == wanted) {
+        for event in events_of(journal_dir, &journal.transaction_id) {
+            let done = event.target == target && !event.planned && !event.retroarch_running;
+            if done
+                && (event.moves.iter()).any(|(from, to)| names.contains(from) || names.contains(to))
+            {
+                match event.kind {
+                    FollowKind::Follow => followed = true,
+                    FollowKind::Undo => put_back = true,
+                }
+            }
+        }
+    }
+    followed && !put_back
 }
 
 /// The moves of one step of a ring of games that trade names, when the whole
@@ -1932,7 +2018,7 @@ pub(super) fn still_waits(
         history_ids,
         kind,
         moves,
-        &std::collections::BTreeSet::new(),
+        &Rings::default(),
     )
 }
 
@@ -1944,7 +2030,7 @@ fn what_still_waits(
     history_ids: &[&str],
     kind: FollowKind,
     moves: &BTreeMap<PathBuf, PathBuf>,
-    rings: &std::collections::BTreeSet<&str>,
+    rings: &Rings<'_>,
 ) -> Option<Waiting> {
     use crate::es_de_gamelist_relink as es_de;
     if let Some(home) = home
@@ -2202,7 +2288,7 @@ pub fn follow_in_home(
         &[],
         kind,
         moves,
-        &std::collections::BTreeSet::new(),
+        &Rings::default(),
         &[],
     )
 }
@@ -2228,7 +2314,7 @@ pub fn follow_in_home_stage(
         &[],
         kind,
         moves,
-        &std::collections::BTreeSet::new(),
+        &Rings::default(),
         &[],
     )
 }
@@ -2322,7 +2408,7 @@ fn follow_in_home_locked(
     keep: &[(&str, Waiting)],
     kind: FollowKind,
     moves: &BTreeMap<PathBuf, PathBuf>,
-    rings: &std::collections::BTreeSet<&str>,
+    rings: &Rings<'_>,
     own: &[(&str, &BTreeMap<PathBuf, PathBuf>)],
 ) -> Option<String> {
     if moves.is_empty() {
@@ -2390,7 +2476,8 @@ fn follow_in_home_locked(
             history_ids,
             recorded_under,
             kind,
-            moves,
+            &rings.for_lists(Target::RetroArch, kind, history_ids, own, moves),
+            &rings.for_lists(Target::EsDe, kind, history_ids, own, moves),
         ));
     }
     if let Some(home) = home
@@ -2427,6 +2514,7 @@ fn follow_in_home_locked(
         recorded_under,
         kind,
         moves,
+        &rings.for_lists(Target::RomGamelist, kind, history_ids, own, moves),
     ));
     if stage != FollowStage::Artwork {
         lines.extend(home.and_then(|_| {
@@ -2594,7 +2682,8 @@ fn follow_home_lists(
     history_ids: &[&str],
     record_ids: &[&str],
     kind: FollowKind,
-    moves: &BTreeMap<PathBuf, PathBuf>,
+    playlist_moves: &BTreeMap<PathBuf, PathBuf>,
+    gamelist_moves: &BTreeMap<PathBuf, PathBuf>,
 ) -> Option<String> {
     use crate::es_de_gamelist_relink as es_de;
     let es_de_root = es_de::es_de_root(home);
@@ -2604,7 +2693,7 @@ fn follow_home_lists(
         journal_dir,
         record_ids,
         kind,
-        moves,
+        playlist_moves,
     )
     .into_iter()
     .chain(
@@ -2620,7 +2709,7 @@ fn follow_home_lists(
                     history_ids,
                     record_ids,
                     kind,
-                    moves,
+                    gamelist_moves,
                 )
             })
             .flatten(),

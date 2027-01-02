@@ -1890,6 +1890,75 @@ fn a_run_put_back_after_a_stop_part_way_still_says_which_pictures_go_back() {
     assert!(none_moved.1.is_empty() && none_moved.0.is_empty());
 }
 
+/// Both names of a trade are in every list before and after it, so an Undo
+/// has to know whether a list followed: one that did goes back, one that did
+/// not (RetroArch was open, or the follow never ran) still names both games
+/// rightly and stays as it is.
+#[test]
+fn undoing_a_trade_turns_round_only_the_lists_that_followed_it() {
+    use crate::dat::rom_organisation::playlist_follow as follow;
+    use crate::retroarch_playlist_relink::PRETEND_RUNNING;
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Lists {
+        Followed,
+        PlaylistHeld,
+        Never,
+    }
+    for lists in [Lists::Followed, Lists::PlaylistHeld, Lists::Never] {
+        let names = ["A [a].nes", "A [b].nes"];
+        let lib = Ring::new(&names);
+        let home = lib.temp.path().join("home");
+        let playlists = home.join(".config/retroarch/playlists");
+        std::fs::create_dir_all(&playlists).unwrap();
+        let playlist = playlists.join("NES.lpl");
+        let items: Vec<_> = (names.iter())
+            .map(|name| serde_json::json!({"path": lib.path(name), "label": name}))
+            .collect();
+        let text = serde_json::json!({"version": "1.5", "items": items}).to_string();
+        std::fs::write(&playlist, text).unwrap();
+        let gamelist = lib.folder.join("gamelist.xml");
+        std::fs::write(
+            &gamelist,
+            "<gameList><game><path>./A [a].nes</path><name>First</name></game>\
+             <game><path>./A [b].nes</path><name>Second</name></game></gameList>",
+        )
+        .unwrap();
+        let read = || {
+            let items: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&playlist).unwrap()).unwrap();
+            (items, std::fs::read_to_string(&gamelist).unwrap())
+        };
+        let before = read();
+        let ids = lib.apply(&lib.previews(&names)).unwrap();
+        let steps: Vec<&str> = ids.iter().map(String::as_str).collect();
+        if lists != Lists::Never {
+            let [a, b] = names.map(|name| lib.path(name));
+            PRETEND_RUNNING.with(|open| open.set(lists == Lists::PlaylistHeld));
+            follow::follow_in_home_stage(
+                follow::FollowStage::Lists,
+                Some(&home),
+                &lib.journal(),
+                &steps,
+                follow::FollowKind::Follow,
+                &BTreeMap::from([(a.clone(), b.clone()), (b, a)]),
+            );
+            PRETEND_RUNNING.with(|open| open.set(false));
+        }
+        let now = read();
+        assert_eq!(now.0 != before.0, lists == Lists::Followed, "{lists:?}");
+        assert_eq!(now.1 != before.1, lists != Lists::Never, "{lists:?}");
+        let journals = || crate::dat::rename_apply::journal::list_journals(&lib.journal()).0;
+        let was = journals();
+        undo_rename_group(&lib.journal(), &ids[0], &AtomicBool::new(false)).unwrap();
+        follow::follow_undone_steps(Some(&home), &lib.journal(), &was, &journals());
+        assert_eq!(read(), before, "{lists:?}");
+        // Asked again, as Rename Games does: nothing is turned round twice.
+        let all: Vec<String> = was.iter().map(|one| one.transaction_id.clone()).collect();
+        follow::finish_follows(Some(&home), &lib.journal(), Some(&all));
+        assert_eq!(read(), before, "{lists:?}, asked again");
+    }
+}
+
 /// Two games traded names in one rename with a third game, and the Undo could
 /// not put the third back: the pair is back all the same, and its pictures
 /// are told so.
