@@ -168,7 +168,7 @@ fn each_piece(
         return bad("its disc header is damaged or of another version");
     }
     let size = be64(head, 0x24);
-    if size < SECTOR || size > LARGEST_DISC {
+    if !(SECTOR..=LARGEST_DISC).contains(&size) {
         return bad("its disc is not the size of a GameCube disc");
     }
     if be64(head, 0x2c) != length {
