@@ -2973,6 +2973,11 @@ cat "$self.rows"
 
         // A detector version change invalidates.
         fs::write(dir.path().join("scummvm.ver"), "2.9.0").unwrap();
+        // An update replaces the program file, which is what makes its
+        // remembered version be asked again.
+        let mut updated = fs::read(&exe).unwrap();
+        updated.extend_from_slice(b"# 2.9.0\n");
+        fs::write(&exe, updated).unwrap();
         let (_, upgraded) = find(Some(&changed));
         assert_eq!(runs(&exe), 3);
         let upgraded = upgraded.unwrap();
