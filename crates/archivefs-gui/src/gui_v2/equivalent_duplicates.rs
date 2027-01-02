@@ -6,6 +6,7 @@ use super::{
     App, Route, Section,
     backend::{Command, DuplicateRepairRecord},
 };
+use crate::exact_duplicate_review_page::{DISC_MOVES_NOT_YET, DISC_MOVES_OFFERED};
 use crate::ui::theme;
 use archivefs_core::optical_fingerprint::{OpticalExclusionKind, OpticalRepresentation};
 use archivefs_core::repair::{
@@ -80,7 +81,12 @@ pub(super) struct GroupView {
     /// Nothing proves the copy that stays better than the other, so it is
     /// not called recommended and the person may keep the other instead.
     pub either: bool,
+    /// Shown as likely the same and no more: nothing is recommended or moved.
+    pub likely: bool,
 }
+
+/// What a match of two discs rests on.
+const DISCS_COMPARED: &str = "Compares every track's contents and layout. Notes in the CUE sheet, such as catalogue numbers and copy flags, are not compared.";
 
 fn name(path: &Path) -> String {
     path.file_name().map_or_else(
@@ -138,13 +144,14 @@ pub(super) fn optical_view(group: &OpticalEquivalentGroup) -> GroupView {
             ),
             format!(
                 "{}: {} file(s), {}",
-                if two_chds { "CHD that stays" } else { "CHD" },
+                if two_chds { "This CHD" } else { "CHD" },
                 group.chd.files.len(),
                 bytes(chd_bytes)
             ),
             format!("Matching disc fingerprint: {}", group.canonical_sha256),
         ],
         either: two_chds,
+        likely: !DISC_MOVES_OFFERED,
     }
 }
 
@@ -177,6 +184,7 @@ pub(super) fn n64_view(group: &N64EquivalentGroup) -> GroupView {
             )])
             .collect(),
         either: false,
+        likely: false,
     }
 }
 
@@ -205,6 +213,10 @@ enum GroupAction {
 
 /// Rendering emits an intent only on a click; the existing controller handles it.
 fn show_group(ui: &mut egui::Ui, view: &GroupView, selected: bool) -> Option<GroupAction> {
+    if view.likely {
+        show_likely(ui, view);
+        return None;
+    }
     let mut action = None;
     egui::Frame::group(ui.style()).show(ui, |ui| {
                     ui.label(RichText::new(&view.title).strong());
@@ -245,6 +257,28 @@ fn show_group(ui: &mut egui::Ui, view: &GroupView, selected: bool) -> Option<Gro
                     }
                 });
     action
+}
+
+/// Two copies that are likely the same disc: shown, with nothing to press.
+fn show_likely(ui: &mut egui::Ui, view: &GroupView) {
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.label(RichText::new(&view.title).strong());
+        ui.label("Likely the same disc.");
+        for line in view.keep.iter().chain(&view.quarantine) {
+            ui.label(line.trim_end_matches(" (recommended)"));
+        }
+        ui.label(DISCS_COMPARED);
+        ui.label(DISC_MOVES_NOT_YET);
+        ui.collapsing("Details", |ui| {
+            for line in view
+                .detail
+                .iter()
+                .take(super::library_reconciliation::PAGE_SIZE)
+            {
+                ui.small(line);
+            }
+        });
+    });
 }
 
 // ---- worker side ---------------------------------------------------------
@@ -329,6 +363,10 @@ fn scan_in(
 }
 
 pub(super) fn apply(group: &EquivalentGroup) -> Result<DuplicateRepairRecord, String> {
+    // Whatever asked for it: nothing of a disc is moved yet.
+    if matches!(group, EquivalentGroup::Optical(_)) && !DISC_MOVES_OFFERED {
+        return Err(DISC_MOVES_NOT_YET.into());
+    }
     let journal_dir = archivefs_core::dat::rename_apply::journal::default_rename_transaction_dir()
         .map_err(|error| error.to_string())?;
     apply_in(source_roots()?, journal_dir, group)
@@ -581,6 +619,11 @@ impl App {
         if views.is_empty() {
             ui.label(format!(
                 "No equivalent copies found ({examined} file(s) examined)."
+            ));
+        } else if views.iter().all(|view| view.likely) {
+            ui.label(format!(
+                "{examined} file(s) examined · {} pair(s) that are likely the same disc.",
+                views.len()
             ));
         } else {
             let total: u64 = views.iter().map(|v| v.saves_bytes).sum();
@@ -1132,12 +1175,10 @@ mod tests {
                 .any(|l| l.contains("CUE/BIN set: 2 file(s)"))
         );
         let journal = temp.path().join("journal");
-        let record = apply_in(
-            vec![root.clone()],
-            journal.clone(),
-            &EquivalentGroup::Optical(Box::new(group.clone())),
-        )
-        .unwrap();
+        let reviewed = EquivalentGroup::Optical(Box::new(group.clone()));
+        // The page itself moves no disc yet.
+        assert_eq!(apply(&reviewed).unwrap_err(), DISC_MOVES_NOT_YET);
+        let record = apply_in(vec![root.clone()], journal.clone(), &reviewed).unwrap();
         // CUE+BIN of the match moved together; keeper and the control untouched.
         for gone in ["Synthetic Match.cue", "Synthetic Match.bin"] {
             assert!(!root.join(gone).exists(), "{gone} should be quarantined");
@@ -1265,6 +1306,7 @@ mod organisation_usability {
             saves_bytes: 1234,
             detail: vec!["fingerprint evidence".into()],
             either: false,
+            likely: false,
         }
     }
 
@@ -1277,6 +1319,30 @@ mod organisation_usability {
         assert!(text.contains("Preview"));
         assert!(!text.contains("Move 1 file(s) to quarantine"));
         assert!(action.is_none());
+    }
+    /// Until the disc comparison is reviewed: shown, and nothing to press.
+    #[test]
+    fn a_disc_that_is_likely_the_same_offers_no_move() {
+        let mut disc = view();
+        disc.likely = true;
+        disc.keep = vec!["Disc.chd (recommended)".into()];
+        disc.quarantine = vec!["Disc.cue".into(), "Disc.bin".into()];
+        for selected in [false, true] {
+            let (text, action) = render_group(&disc, selected);
+            assert!(action.is_none());
+            for said in [
+                "Likely the same disc.",
+                "Disc.chd",
+                "Disc.cue",
+                "are not compared.",
+                DISC_MOVES_NOT_YET,
+            ] {
+                assert!(text.contains(said), "{said} is not in {text}");
+            }
+            for never in ["Preview", "recommended", "Preferred", "Move ", "Verified"] {
+                assert!(!text.contains(never), "{never} is in {text}");
+            }
+        }
     }
     #[test]
     fn quarantine_bytes_are_not_claimed_as_freed_disk_space() {
