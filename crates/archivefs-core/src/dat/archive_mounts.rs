@@ -519,15 +519,62 @@ fn running_command_lines() -> Vec<Vec<String>> {
         .collect()
 }
 
-/// Where `ratarmount` stands in a command line that runs it: the program
-/// itself, its script, or a module of a Python with switches of its own
-/// (`python -I -m ratarmount`). What follows it are its own arguments.
+/// The options of `ratarmount` whose value may be a path, which is none of the
+/// archives it shows.
+const TAKES_A_VALUE: [&str; 12] = [
+    "-o",
+    "--fuse",
+    "--index-file",
+    "--index-folders",
+    "-w",
+    "--write-overlay",
+    "--log-file",
+    "--password-file",
+    "--transform",
+    "--transform-recursive-mount-point",
+    "-p",
+    "--prefix",
+];
+
+/// Where `ratarmount` stands in a command line that runs it: as the program
+/// itself, or as what a Python runs, its script or its module. That is told
+/// by how a Python reads its own command line, never by counting words.
 fn program_at(args: &[String]) -> Option<usize> {
-    let at = args
-        .iter()
-        .position(|arg| arg.rsplit('/').next() == Some("ratarmount"))?;
-    let only_switches = || args[1..at].iter().all(|arg| arg.starts_with('-'));
-    (at < 3 || only_switches()).then_some(at)
+    let name = |at: usize| args.get(at).and_then(|arg: &String| arg.rsplit('/').next());
+    let program = name(0)?;
+    if program == "ratarmount" {
+        return Some(0);
+    }
+    if !program.starts_with("python") && !program.starts_with("pypy") {
+        return None;
+    }
+    let mut at = 1;
+    while let Some(switch) = args.get(at).filter(|arg| arg.starts_with('-')) {
+        if switch == "--check-hash-based-pycs" {
+            at += 2;
+            continue;
+        }
+        at += 1;
+        let Some(letters) = switch.strip_prefix('-').filter(|l| !l.starts_with('-')) else {
+            continue;
+        };
+        // Letters may stand together ("-Im"). The first of these four takes
+        // the rest of the word, or the next word when nothing is left.
+        let Some(takes) = letters.find(['m', 'c', 'W', 'X']) else {
+            continue;
+        };
+        let rest = &letters[takes + 1..];
+        match letters.as_bytes()[takes] {
+            b'm' if rest.is_empty() => {
+                return (args.get(at)? == "ratarmount").then_some(at);
+            }
+            b'm' => return (rest == "ratarmount").then_some(at - 1),
+            b'c' => return None,
+            _ if rest.is_empty() => at += 1,
+            _ => {}
+        }
+    }
+    (name(at) == Some("ratarmount")).then_some(at)
 }
 
 /// The archives `point` serves, from the command line of the program that
@@ -547,7 +594,7 @@ fn archives_served(point: &Path, processes: &[Vec<String>]) -> Vec<PathBuf> {
         for arg in &args[at + 1..args.len() - 1] {
             if skip_value {
                 skip_value = false;
-            } else if arg == "-o" || arg == "--fuse" {
+            } else if TAKES_A_VALUE.contains(&arg.as_str()) {
                 skip_value = true;
             } else if arg.starts_with('/') {
                 sources.push(PathBuf::from(arg));
@@ -650,9 +697,6 @@ mod tests {
         format!("77 36 0:50 / {point} rw - fuse FuseMount rw\n")
     }
 
-    /// The shape of a real collection: a folder of archives shown by one
-    /// mount, and that view shown again, with a folder of loose files, by
-    /// another.
     /// However its Python is started, the archives behind a mount are known;
     /// a command that only has the name among its arguments is none.
     #[test]
@@ -665,9 +709,13 @@ mod tests {
             "/usr/bin/python3 /usr/local/bin/ratarmount",
             "/opt/py/bin/python -I -m ratarmount",
             "/opt/py/bin/python -I -E -s -m ratarmount",
+            "/opt/py/bin/python -I /opt/py/bin/ratarmount",
+            "/opt/py/bin/python3.14 -X utf8 -W ignore -B -I -m ratarmount",
+            "/opt/py/bin/python -Xutf8 -Wignore -Im ratarmount",
+            "python3 -mratarmount",
         ] {
             let line = format!(
-                "{program} -o allow_other /games/a.zip /games/b.zip {}",
+                "{program} -o allow_other --index-folders /var/index /games/a.zip /games/b.zip {}",
                 point.display()
             );
             assert_eq!(
@@ -676,10 +724,24 @@ mod tests {
                 "{program}"
             );
         }
-        let other = words("/bin/cp -v /games/a.zip /opt/x /opt/ratarmount /games/psx/mounted");
-        assert!(archives_served(point, &[other]).is_empty());
+        for other in [
+            "/bin/cp -v /games/a.zip /opt/x /opt/ratarmount /games/psx/mounted",
+            "/bin/cp /opt/ratarmount /games/a.zip /games/psx/mounted",
+            "/usr/bin/python3 /opt/tool.py /opt/ratarmount /games/a.zip /games/psx/mounted",
+            "/usr/bin/python3 -m tool ratarmount /games/a.zip /games/psx/mounted",
+            "/usr/bin/python3 -W ratarmount /opt/tool.py /games/a.zip /games/psx/mounted",
+            "/usr/bin/python3 -c pass ratarmount /games/a.zip /games/psx/mounted",
+        ] {
+            assert!(
+                archives_served(point, &[words(other)]).is_empty(),
+                "{other}"
+            );
+        }
     }
 
+    /// The shape of a real collection: a folder of archives shown by one
+    /// mount, and that view shown again, with a folder of loose files, by
+    /// another.
     #[test]
     fn a_file_in_a_mount_of_a_mount_is_found_in_its_archive() {
         let dir = tempfile::tempdir().unwrap();
