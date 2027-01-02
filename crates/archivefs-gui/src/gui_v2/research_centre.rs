@@ -65,6 +65,8 @@ pub(super) struct Form {
     pub manual: Vec<PathBuf>,
     /// Set by "Try again" for the next start only: repeat an investigation that already ended.
     again: bool,
+    /// The investigation started from its card (its key, and the job that was current before), so the answer is shown there.
+    started_record: Option<(String, Option<String>)>,
     /// Plain files waiting for the archived games to be prepared.
     pending_plain: Vec<String>,
     /// Archived games are being prepared on a worker thread: its answer, and the flag that cancels it.
@@ -98,6 +100,7 @@ impl Default for Form {
             turns: String::new(),
             manual: Vec::new(),
             again: false,
+            started_record: None,
             pending_plain: Vec::new(),
             staging: None,
             prepared: Vec::new(),
@@ -880,6 +883,9 @@ impl App {
             let (text, tone) = match r.status.state.as_str() {
                 "running" => ("Running", Chip::Good),
                 "paused" => ("Paused", Chip::Attention),
+                "finished" if ended_without_work(&r.status) => {
+                    ("Ended without doing anything", Chip::Attention)
+                }
                 "finished" => ("Finished", Chip::Neutral),
                 _ => ("Not running", Chip::Neutral),
             };
@@ -1006,6 +1012,14 @@ pub(super) fn objective_of(form: &Form) -> Result<Option<JobObjective>, String> 
     }
 }
 
+/// The job is over but no game was worked on: it could not start, or it had nothing to do. Never shown as plain "Finished".
+pub(super) fn ended_without_work(status: &archivefs_core::rosetta_bridge::JobStatus) -> bool {
+    status.state == "finished"
+        && status.job_id.is_some()
+        && status.progress.is_none()
+        && status.results.is_empty()
+}
+
 /// Plain words for a job state.
 fn job_state_text(state: &str) -> &'static str {
     match state {
@@ -1120,6 +1134,8 @@ impl App {
         form.minutes = words(retry_minutes(rec).or(q.minutes));
         form.turns = words(q.max_turns);
         form.again = rec.end_state().is_some();
+        form.started_record = Some((rec.job_key.clone(), self.rosetta.status.job_id.clone()));
+        self.rosetta.note("Starting this investigation…");
         self.start_research(ctx);
         // A start that was refused must not leave the wish behind for a later, different start.
         if self.rosetta.research.staging.is_none() {
@@ -1147,7 +1163,7 @@ impl App {
             });
         }
         ui.add_space(kit::GAP);
-        kit::section_title(ui, "8 · Your investigations");
+        kit::section_title(ui, "7 · Your investigations");
         wrapped(
             ui,
             "Each investigation is kept for good. One that did not finish can be continued and keeps what it found; a finished one is shown, not repeated.",
@@ -1244,6 +1260,30 @@ impl App {
                                 wrapped(ui, &f.title, kit::BODY);
                             });
                         }
+                        if let Some((_, before)) = self
+                            .rosetta
+                            .research
+                            .started_record
+                            .as_ref()
+                            .filter(|(key, _)| *key == rec.job_key)
+                        {
+                            let status = &self.rosetta.status;
+                            let text = if status.job_id == *before {
+                                // No new job yet: the page's own last answer (starting, started, or why it was refused).
+                                self.rosetta.notes.back().cloned().unwrap_or_default()
+                            } else {
+                                match status.state.as_str() {
+                                    "running" => "Started. Follow it under Live activity above.",
+                                    "paused" => "Started, and paused now.",
+                                    _ if ended_without_work(status) => {
+                                        "It ended without doing anything. The reason is under Live activity above."
+                                    }
+                                    _ => "It has ended.",
+                                }
+                                .into()
+                            };
+                            wrapped(ui, text, kit::BODY);
+                        }
                         let label = match rec.end_state() {
                             Some(_) if !rec.retry_offered() => {
                                 wrapped(
@@ -1334,7 +1374,7 @@ impl App {
             });
         }
         ui.add_space(kit::GAP);
-        kit::section_title(ui, "7 · Earlier results");
+        kit::section_title(ui, "8 · Earlier results");
         wrapped(
             ui,
             format!(
@@ -1515,6 +1555,18 @@ mod bridge_text_tests {
         let q = objective_of(&form).unwrap().unwrap();
         assert_eq!(q.kind, "question");
         assert_eq!(q.text.as_deref(), Some("Is there a level select?"));
+    }
+
+    #[test]
+    fn what_to_look_for_a_job_that_did_nothing_is_not_called_finished() {
+        let read = |t: &str| serde_json::from_str(t).unwrap();
+        assert!(super::ended_without_work(&read(
+            r#"{"job_id":"J","state":"finished","lines":["Traceback"]}"#
+        )));
+        assert!(!super::ended_without_work(&read(
+            r#"{"job_id":"J","state":"finished","progress":{"i":1},"results":[{"findings":0}]}"#
+        )));
+        assert!(!super::ended_without_work(&read(r#"{"state":"idle"}"#)));
     }
 
     #[test]

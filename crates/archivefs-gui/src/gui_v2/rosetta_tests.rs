@@ -551,6 +551,13 @@ fn try_again_sends_the_library_file_the_goal_more_time_and_the_wish_to_repeat() 
         assert!(job.contains(want), "{want} missing in {job}");
     }
     assert!(!job.contains("Other (USA)"), "{job}");
+    // The press is always answered on the page.
+    assert!(
+        app.rosetta
+            .notes
+            .iter()
+            .any(|n| n.contains("Starting this investigation"))
+    );
 }
 
 #[test]
