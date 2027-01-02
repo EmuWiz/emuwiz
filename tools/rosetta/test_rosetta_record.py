@@ -178,7 +178,7 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(self.ran, 2)
         self.assertEqual(self.record({'kind': 'goal', 'goal_id': 'lives'})['request']['objective']['goal_id'], 'lives')
 
-    def test_a_cheat_whose_value_falls_without_it_and_holds_with_it_twice_is_verified_with_its_evidence(self):
+    def test_a_cheat_whose_value_falls_without_it_and_holds_with_it_keeps_its_evidence_but_is_not_called_verified(self):
         def ram(name, side, values):
             for i, v in enumerate(values):
                 with open(f'{self.root}/research/{name}-{side}{i}.ram', 'wb') as f: f.write(bytes(0xFF10) + bytes([v]) + bytes(0xEF))
@@ -192,17 +192,26 @@ class RunnerTest(unittest.TestCase):
                       {'title': 'A debug menu', 'status': 'unverified lead', 'recipe': {'verify_kind': 'screen_reached'}, 'verify_runs': ['research/e1', 'research/e1-again']},
                       {'title': 'Tried once', 'status': 'unverified lead', 'recipe': watch, 'verify_runs': ['research/e1']},
                       {'title': 'A screen change', 'status': 'screen change reproduced (meaning needs a human look at the picture)', 'recipe': {}}]
-        self.seconds = 12 * 60   # the whole budget was used, and a verified result still ends as done
         self.run_job(objective={'kind': 'goal', 'goal_id': 'lives'})
         d = self.record({'kind': 'goal', 'goal_id': 'lives'})
-        self.assertEqual([f['proof'] for f in d['findings']], ['verified'] + ['experimental'] * 6)
-        self.assertEqual((d['state'], d['reason']), ('done', '1 verified, 6 experimental'))
+        self.assertEqual([f['proof'] for f in d['findings']], ['experimental'] * 7)
+        self.assertEqual((d['state'], d['reason']), ('done', 'finished within the budget: 7 experimental finding(s), nothing verified'))
+        self.assertIn('does not show that the game uses this value', d['findings'][0]['verification'])
         kept = json.load(open(f"{self.root}/research/jobs/{d['job_key']}/{d['findings'][0]['evidence']}"))
         self.assertEqual((kept['passed'], kept['runs'][0]), (True, {'control': [3, 2], 'test': [3, 3]}))
         self.assertIn('still fell', d['findings'][1]['verification'])
         self.assertIn('writes somewhere other', d['findings'][2]['verification'])
         self.assertEqual((d['findings'][0]['kind'], d['findings'][4]['kind']), ('value_holds', 'screen_reached'))
         self.assertIn('cannot be verified automatically yet', d['findings'][4]['verification'])
+
+    def test_a_verified_from_the_older_check_is_read_as_experimental_and_looked_at_again(self):
+        self.run_job()
+        path = f"{self.root}/research/jobs/{JR.job_key(self.sha, None)}/job.json"
+        d = self.record(); d.update(state='done', reason='1 verified, 0 experimental', findings=[{'id': 'old#1', 'title': 'Old', 'proof': 'verified'}])
+        with open(path, 'w') as f: json.dump(d, f)
+        self.run_job()
+        self.assertEqual(self.ran, 2)
+        self.assertEqual([(f['id'], f['proof']) for f in self.record()['findings'] if f['id'] == 'old#1'], [('old#1', 'experimental')])
 
     def test_a_used_up_budget_stops_the_look_for_good(self):
         self.seconds = 5 * 60

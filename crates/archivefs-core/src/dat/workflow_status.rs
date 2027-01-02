@@ -168,7 +168,8 @@ impl HoldReason {
     pub fn sentence(&self) -> String {
         match self {
             Self::GameRunning { game } => format!(
-                "Identification is paused while {game} is running, so nothing slows your game. It carries on by itself when it stops."
+                "Identification is paused {}",
+                super::gaming_guard::paused_because(game)
             ),
             Self::PausedByYou => {
                 "Identification is paused because you paused it. Finished results are kept.".into()
@@ -191,6 +192,8 @@ impl HoldReason {
     /// What the person can do about it now, where there is something.
     pub fn step(&self) -> Option<Step> {
         match self {
+            // Gaming mode is the person's own word: ended by its switch.
+            Self::GameRunning { game } if super::gaming_guard::is_gaming_mode(game) => None,
             Self::GameRunning { .. } => Some(Step::IdentifyAnyway),
             Self::PausedByYou => Some(Step::ResumeIdentification),
             Self::SwitchedOff => Some(Step::SwitchIdentificationOn),

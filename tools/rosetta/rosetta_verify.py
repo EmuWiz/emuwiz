@@ -1,11 +1,19 @@
 #!/usr/bin/env python3
-"""Targeted verification of one cheat for a goal such as lives, health or money: the only way a research finding becomes 'verified'.
+"""Targeted check of one cheat for a goal such as lives, health or money.
 
 The question is narrow on purpose: on the same game file and the same button presses, does the watched value FALL without the
 code and HOLD with it, every time it is tried? The emulator experiment already saves the game's memory at each checkpoint for the
 untouched run ('control') and the run with the code ('test'); this file only reads those and decides. It starts no emulator and
-no model, and it never says 'verified' for a screen that merely looks different."""
+no model, and it never says 'verified' for a screen that merely looks different. Today even a passed check is only evidence
+(see HOLDING_PROVES)."""
 import json, os
+
+# A value that holds is evidence, never proof. Seen with a real game (Sonic, 14 candidate addresses): a code that writes the byte every
+# frame makes it hold whether or not the game uses it, so 10 of 11 passes were not the lives at all (sprite data, unused bytes).
+# So a passed check() alone leaves the finding experimental. Verified needs check_counts() as well: the game itself goes on from a number
+# written a single time (rosetta_value_job.py does both).
+HOLDING_PROVES = False
+ONLY_HELD = 'the value holds with the code on, but that does not show that the game uses this value; it stays experimental until a person confirms it'
 
 MIN_RUNS = 2   # a single run proves nothing: the same result is needed at least twice
 
@@ -63,6 +71,33 @@ def judge(runs, alive=None, same_start=None):
     c, t = runs[0]['control'], runs[0]['test']
     return {'passed': True, 'runs': runs,
             'why': f'without the code the value fell from {c[0]} to {c[-1]}; with the code it stayed at {t[0]} or above; the same in {len(runs)} tries'}
+
+def judge_counts(runs, written, alive=None, same_start=None):
+    """Does the game itself use this memory? runs: one {'control', 'test'} per repetition; in repetition i the number written[i] was put
+    there ONCE, right after the first checkpoint, and never again. Passes only when the game went on from that number: at every later
+    checkpoint the value is exactly as much higher (or lower) as the written number was, for at least two different numbers. Memory the
+    game merely copies something into goes back to the game's own number, which is what a held value can never show."""
+    no = lambda why: {'passed': False, 'why': why, 'runs': runs, 'written': list(written)}
+    if len(runs) < MIN_RUNS or len(runs) != len(written) or len(set(written)) != len(written): return no('it needs at least two tries with different numbers')
+    for r, n in zip(runs, written):
+        c, t = r.get('control') or [], r.get('test') or []
+        if len(c) < 2 or len(t) != len(c): return no('the value was not read at two or more checkpoints on both sides')
+        if any(v is None for v in c + t): return no('the watched address is outside the saved memory')
+        if t[0] != c[0] or n == c[0]: return no('the two games did not start from the same value, or nothing was changed')
+        if not c[-1] < c[0]: return no('without a change the value did not fall, so these button presses do not test it')
+        if any(t[i] - c[i] != n - c[0] for i in range(1, len(c))): return no('the game did not go on from the number that was written, so it does not keep the value here')
+    if any(r['control'] != runs[0]['control'] for r in runs[1:]): return no('the repetitions gave different numbers')
+    if alive is not None and not (len(alive) == len(runs) and all(a is True for a in alive)): return no('the game did not keep running after the change')
+    if same_start is not None and not (len(same_start) == len(runs) and all(a is True for a in same_start)): return no('the game already looked different before the change, so it was not the same test')
+    show = lambda v: ', '.join(map(str, v))
+    return {'passed': True, 'runs': runs, 'written': list(written),
+            'why': f"the game counts {show(runs[0]['control'])} on its own; " + ' and '.join(f"changed once to {n} it went on with {show(r['test'][1:])}" for r, n in zip(runs, written))}
+
+def check_counts(prefixes, written, addr, size=1, mask=0xffff, alive=None, same_start=None):
+    """judge_counts for the experiments whose files start with each of `prefixes`."""
+    verdict = judge_counts([read_run(p, addr, size, mask) for p in prefixes], written, alive, same_start)
+    verdict.update(address=addr, size=size, experiments=[os.path.basename(p) for p in prefixes])
+    return verdict
 
 def check(prefixes, addr, size=1, mask=0xffff, alive=None, same_start=None, save_to=None):
     """Judges the experiments whose files start with each of `prefixes`. The verdict, with every number it rests on, is written to

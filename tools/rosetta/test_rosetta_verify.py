@@ -49,6 +49,17 @@ class JudgeTest(unittest.TestCase):
         self.assertIn('unlocks and level selection', V.not_yet('state_reached'))
         self.assertIn('no check', V.not_yet('the screen changed'))
 
+class CountsTest(unittest.TestCase):
+    def test_only_a_game_that_goes_on_from_the_written_number_passes(self):
+        game = [3, 2, 1, 1]; good = [run(game, [3, 4, 3, 3]), run(game, [3, 5, 4, 4])]
+        v = V.judge_counts(good, [5, 6], [True, True], [True, True])
+        self.assertTrue(v['passed']); self.assertIn('changed once to 5 it went on with 4, 3, 3', v['why'])
+        bad = lambda runs, written=(5, 6), *more: self.assertFalse(V.judge_counts(runs, list(written), *more)['passed'])
+        bad([run(game, game), run(game, game)])                    # the game put its own number back
+        bad([run(game, [3, 5, 5, 5]), run(game, [3, 6, 6, 6])])     # nobody counts there after the change
+        bad([good[0], good[0]], (5, 5)); bad(good[:1], (5,)); bad(good, (5, 6), [True, False]); bad(good, (5, 6), None, [False, True])
+        bad([run([3, 3], [3, 5]), run([3, 3], [3, 6])])             # without a change it never fell
+
 class FilesTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.dir = self.tmp.name

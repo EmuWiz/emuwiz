@@ -10,10 +10,12 @@ Steps, each written to the job record (research/jobs/<key>/job.json) before the 
 is paused goes on where it stopped and repeats nothing that finished:
   1. play the script once on the untouched game and keep the memory at every 'shot';
   2. narrow every memory address to those that fell at every loss (rosetta_scan.py, the Cheat Finder's comparisons);
-  3. for each candidate: hold it at its starting value, play the same script in two separately started sessions, and let
-     rosetta_verify.py judge (falls without, holds with, same start picture, game still running, both sessions agree).
+  3. for each candidate, in separately started sessions: write another number there ONCE (two different numbers, two sessions) and see
+     that the game itself goes on counting from it; only then hold it at its starting value (two sessions) and see that it stays.
+     rosetta_verify.py judges both. A held value alone proves nothing: it also 'holds' in memory the game does not use.
+An emulator run that fails is tried again by itself, a few times with growing pauses, inside the budget, and counted (`retries`).
 Only the emulator sandbox of the research engine is used (mdsb.sh + local_experiment.py beside this file). No model, no network."""
-import hashlib, json, os, shutil, subprocess, sys, time
+import fcntl, hashlib, json, os, shutil, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE)
 import rosetta_record as JR
 import rosetta_scan as S
@@ -21,13 +23,34 @@ import rosetta_verify as V
 import rosetta_systems as RS
 
 ROOT = os.path.dirname(HERE); RESEARCH = ROOT + '/research'
+STOP, PAUSE, LOCK = RESEARCH + '/STOP', RESEARCH + '/PAUSE', RESEARCH + '/lock'   # the same three the bridge and the model job use
+RETRY_WAITS = (2, 10)   # seconds before the second and the third try of a failed emulator run
+KEPT = 4   # checkpoints the engine keeps, the last ones of a script (it adds one at the end)
+class Ended(Exception): pass   # the person paused or stopped the job
 MAX_CANDIDATES = 40   # more than this after narrowing means the script does not single the value out: stop and say so
 def event(**k): print('EVENT ' + json.dumps(k), flush=True)
 
-def experiment(work, name, script, system, writes=()):
+def writes_once():
+    """Can the engine beside this file write a value a single time? An older one ignores the request, which would look like a refusal."""
+    try:
+        with open(HERE + '/local_experiment.py') as f: return 'ram_once' in f.read()
+    except OSError: return False
+
+def first_kept(script):
+    """Number of the first checkpoint the engine keeps, counted from the start of the script."""
+    return max(0, script.lower().split().count('shot') + 1 - KEPT)
+
+def same_picture(prefix):
+    """Is the first checkpoint's picture the same file with and without the change? (The engine's percentage is rounded: a changed digit reads 0.0.)"""
+    try:
+        with open(prefix + '-control0.png', 'rb') as a, open(prefix + '-test0.png', 'rb') as b: return a.read() == b.read()
+    except OSError: return False
+
+def experiment(work, name, script, system, writes=(), once=()):
     """One run of the engine's sandboxed experiment (untouched game and game with the writes). Returns its result or {'error': text}."""
     spec = {'system': system, 'script': script, 'out': f'{work}/shots/{name}', 'rom_patches': [], 'cheats': [], 'read_ram': [],
-            'ram_writes': [{'addr': a, 'value': v} for a, v in writes]}
+            'ram_writes': [{'addr': a, 'value': v} for a, v in writes],
+            'ram_once': [{'addr': a, 'value': v, 'after_shot': first_kept(script)} for a, v in once]}
     with open(spec['out'] + '.json', 'w') as f: json.dump(spec, f)
     try: r = subprocess.run([HERE + '/mdsb.sh', work, 'python3', HERE + '/local_experiment.py', spec['out'] + '.json'], capture_output=True, text=True, timeout=900)
     except subprocess.TimeoutExpired: return {'error': 'the emulator did not finish in 15 minutes'}
@@ -35,6 +58,13 @@ def experiment(work, name, script, system, writes=()):
     except Exception: return {'error': (r.stderr or r.stdout)[-300:] or 'the emulator gave no result'}
 
 def main(jobfile):
+    os.makedirs(RESEARCH, exist_ok=True)
+    with open(LOCK, 'a') as lock:   # one research job at a time, whichever kind
+        try: fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError: sys.exit('research is already running')
+        work(jobfile)
+
+def work(jobfile):
     with open(jobfile) as f: job = json.load(f)
     system = job['system']; prof = RS.profile(system); base, mask = (0x7E0000, 0x1ffff) if system == 'snes' else (0xFF0000, 0xffff)
     if not os.path.isabs(job['game']) and not prof['games_dir']: sys.exit(f"no games folder is set for {prof['name']}; give the game's full path")
@@ -55,11 +85,24 @@ def main(jobfile):
     rom_path = f"{keep}/rom/{prof['rom_name']}"
     if not os.path.isfile(rom_path): shutil.copyfile(game, rom_path)
     out_of_time = lambda: time.time() - began >= minutes * 60
+    def checkpoint():
+        if os.path.exists(STOP): raise Ended('stopped')
+        if os.path.exists(PAUSE): raise Ended('paused')
+    def run(name, **changes):
+        """One emulator run, tried again after a failure while the budget lasts."""
+        for wait in (*RETRY_WAITS, None):
+            checkpoint(); res = experiment(keep, name, job['script'], system, **changes)
+            if 'error' not in res or wait is None or time.time() - began + wait >= minutes * 60: return res
+            rec.doc['retries'] = rec.doc.get('retries', 0) + 1
+            rec.progress(f'The emulator run failed; trying again in {wait} seconds.'); event(ev='retry', count=rec.doc['retries'], text=res['error'][:200]); time.sleep(wait)
+    if before and before.get('retries'): rec.doc['retries'] = before['retries']
     try:
+        if not writes_once(): rec.set('failed', 'the research engine is too old for this check: it cannot write a value a single time', failure_kind='other'); return
+        event(ev='item', i=1, total=1, game=os.path.basename(game), profile='no model')
         rec.set('running'); setfile = rec.dir + '/candidates-set.json'
         if not rec.doc['candidates']:   # steps 1 and 2 are done once; a restart finds the candidates in the record
             rec.progress('Playing the game once without any change and saving its memory at each checkpoint.')
-            res = experiment(keep, 'plain', job['script'], system)
+            res = run('plain')
             if 'error' in res: rec.set('failed', 'the emulator run failed: ' + res['error'][:200], failure_kind='emulator'); return
             rams = []
             while os.path.isfile(f'{keep}/shots/plain-control{len(rams)}.ram'):
@@ -86,18 +129,29 @@ def main(jobfile):
             if out_of_time(): break
             addr = int(c['address'], 16); rec.progress(f"Testing address {c['address']} ({n} of {len(todo)} left to test).", candidates_left=len(todo) - n + 1)
             with open(f'{keep}/shots/plain-control0.ram', 'rb') as f: hold = f.read()[addr & mask]
-            names, results = [f"hold-{c['address']}-{os.getpid()}{s}" for s in 'ab'], []   # own names: an emulator left over from a killed job cannot write into this test
-            for name in names: results.append(experiment(keep, name, job['script'], system, [(addr, hold)]))   # two separately started sessions
-            if any('error' in r for r in results):
-                rec.set('failed', 'the emulator run failed: ' + next(r['error'] for r in results if 'error' in r)[:200], failure_kind='emulator'); return
+            alive = lambda rs: [r['checkpoints'][-1].get('test_screen_colours', 0) > 2 for r in rs]
+            same = lambda ns: [same_picture(f'{keep}/shots/{x}') for x in ns]
+            other = [hold + d if hold + d < 256 else hold - d for d in (2, 3)]   # two numbers the game did not have
+            # own names: an emulator left over from a killed job cannot write into this test
+            names = [f"{kind}-{c['address']}-{os.getpid()}{s}" for kind in ('once', 'hold') for s in 'ab']; results = []; counts = v = None
+            for i, name in enumerate(names):   # four separately started sessions; the second pair only when the game counts from the written number
+                results.append(run(name, once=[(addr, other[i])]) if i < 2 else run(name, writes=[(addr, hold)]))
+                if 'error' in results[-1]: rec.set('failed', 'the emulator run failed: ' + results[-1]['error'][:200], failure_kind='emulator'); return
+                if i == 1:
+                    counts = v = V.check_counts([f'{keep}/shots/{x}' for x in names[:2]], other, addr, 1, mask, alive=alive(results), same_start=same(names[:2]))
+                    if not v['passed']: break
             kept = f"verification-{c['address']}.json"
-            v = V.check([f'{keep}/shots/{name}' for name in names], addr, 1, mask, alive=[r['checkpoints'][-1].get('test_screen_colours', 0) > 2 for r in results],
-                        same_start=[r['checkpoints'][0].get('screen_percent_different') == 0 for r in results], save_to=f'{rec.dir}/{kept}')
+            if counts['passed']:
+                v = V.check([f'{keep}/shots/{x}' for x in names[2:]], addr, 1, mask, alive=alive(results[2:]), same_start=same(names[2:]))
+                v['why'] = counts['why'] + '. Held: ' + v['why']
+            with open(f'{rec.dir}/{kept}.tmp', 'w') as f: json.dump({'passed': v['passed'], 'why': v['why'], 'counts': counts, 'held': v if v is not counts else None}, f, indent=1)
+            os.replace(f'{rec.dir}/{kept}.tmp', f'{rec.dir}/{kept}')
+            rec.doc['findings'] = [f for f in rec.doc['findings'] if f['id'] != f"value#{c['address']}"]   # what an older check said about it is replaced; a refused one is no finding
             if v['passed']:
                 code = f'{addr:06X}:{hold:02X}'
-                rec.doc['findings'].append({'id': f"value#{c['address']}", 'title': f"Keeps the value at {c['address']} ({(job.get('objective') or {}).get('goal_id') or 'value'})", 'proof': 'verified',
+                rec.doc['findings'].append({'id': f"value#{c['address']}", 'title': f"Keeps the value at {c['address']} ({(job.get('objective') or {}).get('goal_id') or 'value'})", 'proof': 'verified', 'check_version': JR.CHECK_VERSION,
                                             'reproduced': True, 'kind': V.VALUE_HOLDS, 'verification': v['why'], 'evidence': kept, 'code': code,
-                                            'picture': f"work/shots/{names[0]}.png"})
+                                            'picture': f'work/shots/{names[2]}-test{len(results[2]["checkpoints"]) - 1}.png'})
             rec.candidate(c['address'], c['description'] + ('' if v['passed'] else '; ' + v['why']), 'tested_yes' if v['passed'] else 'tested_no')
             event(ev='candidate', address=c['address'], passed=v['passed'], text=v['why'])
         verified = sum(f['proof'] == 'verified' for f in rec.doc['findings'])
@@ -105,6 +159,7 @@ def main(jobfile):
         if untested and not verified: rec.set('stopped', JR.BUDGET_USED, outcome='budget_used')
         elif verified: rec.set('done', f"{verified} verified" + (f', {untested} addresses not tested (budget used)' if untested else ''), outcome='found_verified')
         else: rec.set('done', 'every candidate was tested and none keeps the value; nothing found', outcome='nothing_found')
+    except Ended as e: rec.set(str(e), 'paused by you' if str(e) == 'paused' else 'stopped by you')
     except OSError as e:
         rec.set('failed', f'a file could not be written or read: {e.strerror}', failure_kind='storage')
     finally:

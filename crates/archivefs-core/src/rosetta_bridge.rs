@@ -19,13 +19,13 @@ use serde_json::{Value, json};
 /// this repository, so a stale copy would otherwise be used silently. Version 2 made `job-status --from N` follow the latest job;
 /// version 3 builds the supported-systems list from `rosetta_systems.py` (SNES added); version 4 lets a job carry an objective (`objective.instruction` is added to what the model is asked). Version 5 holds a lease from Big Brain's resource controller while a job uses Big Brain's model (`rosetta_lease.py`). and keeps one permanent record per investigation (`rosetta_record.py`). Raise it with `BRIDGE_VERSION` whenever a
 /// platform is added or a command changes, and sync `tools/rosetta/` with the working helper in the same change.
-pub const REQUIRED_HELPER_VERSION: u64 = 5;
+pub const REQUIRED_HELPER_VERSION: u64 = 7;
 
 /// The research helper scripts shipped inside this build (source: `tools/rosetta/`): the generic JSON bridge, the job runner, the
 /// provider layer and the per-system profile table. No game data, no findings, no keys, no personal paths (a test guards that). The
 /// research engine and the collection stay in the person's own ROSETTA folder. Every non-test `.py` file in `tools/rosetta/` must be
 /// listed here (a test fails otherwise), so a new dependency cannot be forgotten and later platforms need only a table entry.
-pub const HELPER_FILES: [(&str, &str); 7] = [
+pub const HELPER_FILES: [(&str, &str); 9] = [
     (
         "rosetta_bridge.py",
         include_str!("../../../tools/rosetta/rosetta_bridge.py"),
@@ -47,8 +47,16 @@ pub const HELPER_FILES: [(&str, &str); 7] = [
         include_str!("../../../tools/rosetta/rosetta_record.py"),
     ),
     (
+        "rosetta_scan.py",
+        include_str!("../../../tools/rosetta/rosetta_scan.py"),
+    ),
+    (
         "rosetta_systems.py",
         include_str!("../../../tools/rosetta/rosetta_systems.py"),
+    ),
+    (
+        "rosetta_value_job.py",
+        include_str!("../../../tools/rosetta/rosetta_value_job.py"),
     ),
     (
         "rosetta_verify.py",

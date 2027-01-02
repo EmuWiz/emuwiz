@@ -153,7 +153,18 @@ pub struct RecordFinding {
     /// `experimental` or `verified`; anything else reads as experimental.
     #[serde(default)]
     pub proof: String,
+    /// The version of the check that said `verified`; 0 when the record does not say.
+    #[serde(default)]
+    pub check_version: u32,
 }
+
+/// The oldest check whose `verified` is believed. Version 1 (no number in the record) only saw that a value written by the code
+/// itself stayed as written, which is also true for memory the game does not use.
+pub const TRUSTED_CHECK_VERSION: u32 = 2;
+
+/// What a job says whose results came from a check that is no longer believed.
+pub const OLD_CHECK_REASON: &str =
+    "checked with an older test that could be wrong: nothing here counts as verified";
 
 /// What the runner wrote about one job.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -199,6 +210,21 @@ pub struct RecordRequest {
 }
 
 impl JobRecord {
+    /// A `verified` from an older check reads as experimental, and that job may be started again. The file is not changed.
+    fn distrust_old_checks(&mut self) {
+        let mut found = false;
+        for finding in &mut self.findings {
+            if finding.proof == "verified" && finding.check_version < TRUSTED_CHECK_VERSION {
+                finding.proof = "experimental".into();
+                found = true;
+            }
+        }
+        if found {
+            self.state = "stopped".into();
+            self.reason = OLD_CHECK_REASON.into();
+        }
+    }
+
     /// The same rule as the research runner: a finished investigation (`done`), or one that used its whole budget
     /// without a verified result, is not started again; the page shows its earlier result instead. A failed job, one the
     /// person stopped, or one left "running" by a crash may be started again and keeps its findings.
@@ -252,7 +278,10 @@ pub fn find_record(collection: &Path, key: &str) -> RecordLookup {
         return RecordLookup::Unreadable(format!("{}", e.kind()));
     }
     match serde_json::from_str::<JobRecord>(&text) {
-        Ok(r) if r.job_key == key => RecordLookup::Found(Box::new(r)),
+        Ok(mut r) if r.job_key == key => {
+            r.distrust_old_checks();
+            RecordLookup::Found(Box::new(r))
+        }
         Ok(_) => RecordLookup::Unreadable("the record belongs to another job".into()),
         Err(_) => RecordLookup::Unreadable("the record cannot be understood".into()),
     }
@@ -418,6 +447,33 @@ mod tests {
             find_record(dir.path(), "../x"),
             RecordLookup::Unreadable(_)
         ));
+    }
+
+    #[test]
+    fn a_verified_from_the_older_check_is_shown_as_experimental_and_may_be_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = job_key(SHA, &JobObjective::hidden_content(), "3");
+        let folder = dir.path().join("research/jobs").join(&key);
+        fs::create_dir_all(&folder).unwrap();
+        let read = |version: &str| {
+            let text = format!(
+                r#"{{"job_key":"{key}","state":"done","reason":"1 verified, 0 experimental","findings":[{{"id":"run#1","title":"t","proof":"verified"{version}}}]}}"#
+            );
+            fs::write(folder.join("job.json"), text).unwrap();
+            let RecordLookup::Found(r) = find_record(dir.path(), &key) else {
+                panic!("not found");
+            };
+            r
+        };
+        for old in ["", r#","check_version":1"#] {
+            let r = read(old);
+            assert_eq!(r.findings[0].proof, "experimental");
+            assert_eq!(r.reason, OLD_CHECK_REASON);
+            assert!(!r.blocks_a_new_start());
+        }
+        let r = read(r#","check_version":2"#);
+        assert_eq!(r.findings[0].proof, "verified");
+        assert!(r.blocks_a_new_start());
     }
 
     #[test]
