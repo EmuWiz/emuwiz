@@ -13505,6 +13505,10 @@ fn scan_and_persist_folders_transaction(
                 scummvm_report.errors.push((folder.path.clone(), note));
                 scummvm_incomplete = true;
             }
+            // What all folders gave, for what has to be decided over the whole
+            // source: copies, the same game in two folders, markers.
+            let mut whole: Vec<crate::scummvm_detection::ScummVmDiscovery> = Vec::new();
+            let mut not_searched: Vec<PathBuf> = Vec::new();
             for (searched, detection_root) in roots.iter().cloned().enumerate() {
                 // Stopped before the end: the remaining folders are not
                 // searched, so only ScummVM rows are withheld from missing
@@ -13519,6 +13523,7 @@ fn scan_and_persist_folders_transaction(
                         ),
                     ));
                     scummvm_incomplete = true;
+                    not_searched.extend_from_slice(&roots[searched..]);
                     break;
                 }
                 (control.progress)(
@@ -13533,7 +13538,7 @@ fn scan_and_persist_folders_transaction(
                     &executable,
                     cache.get(&cache_key),
                 ) {
-                    Ok((mut found, entry)) => {
+                    Ok((found, entry)) => {
                         let hit = entry
                             .as_ref()
                             .is_some_and(|e| cache.get(&cache_key) == Some(e));
@@ -13557,227 +13562,7 @@ fn scan_and_persist_folders_transaction(
                             }
                         }
                         save_scummvm_discovery_cache(&cache_path, &cache);
-                        {
-                            let mut covered: Vec<PathBuf> = found
-                                .games
-                                .iter()
-                                .map(|game| game.path.clone())
-                                .chain(found.unknown_variants.iter().map(|game| game.path.clone()))
-                                .chain(found.unrecognised.iter().cloned())
-                                .chain(found.ambiguous.iter().cloned())
-                                .chain(found.rejected.iter().cloned())
-                                .chain(found.outside_root.iter().cloned())
-                                .collect();
-                            covered.sort();
-                            scummvm_report.marker_without_game.extend(
-                                crate::scummvm_detection::marker_folders_without_detection(
-                                    &folder.path,
-                                    &covered,
-                                ),
-                            );
-                        }
-                        scummvm_report.ambiguous.extend(found.ambiguous);
-                        scummvm_report.rejected.extend(found.rejected);
-                        scummvm_report.rejected.extend(found.outside_root);
-                        // One game, one entry: a new byte-identical copy of a
-                        // folder with the same verified identity is reported,
-                        // not catalogued twice (owner decision 2026-11-19).
-                        // Folders that already have rows keep them.
-                        // The comparison stays inside this source's time budget;
-                        // a folder it could not finish is left undecided (not
-                        // catalogued, not called a copy) and the search is
-                        // incomplete, so no ScummVM row is called missing.
-                        let with_rows = scummvm_folders_with_rows(database, &folder.path);
-                        let verdicts = crate::scummvm_detection::identical_new_copies(
-                            &found.games,
-                            |path| with_rows.iter().any(|row| row == path),
-                            search_deadline,
-                        );
-                        if !verdicts.undecided.is_empty() {
-                            scummvm_incomplete = true;
-                            scummvm_report.errors.push((
-                                detection_root.clone(),
-                                format!(
-                                    "the ScummVM search was stopped while comparing {} possible duplicate folder(s); they were not added and are checked again next scan",
-                                    verdicts.undecided.len()
-                                ),
-                            ));
-                        }
-                        let copies = verdicts.copies;
-                        let is_copy = |path: &Path| {
-                            copies.iter().any(|(copy, _)| copy == path)
-                                || verdicts.undecided.iter().any(|held| held == path)
-                        };
-                        // A copy is part of its game: recognised files inside
-                        // it do not become new loose rows. Files that already
-                        // have rows keep them exactly as they are (nothing
-                        // replaces them, so dropping them would call files on
-                        // disk missing).
-                        for (copy, _) in &copies {
-                            let recorded = rows_under(database, &folder.path, copy);
-                            let absorbed = |candidate: &Archive| {
-                                candidate.path.starts_with(copy)
-                                    && !recorded.iter().any(|row| row == &candidate.path)
-                            };
-                            scummvm_report.contained_media.extend(
-                                archives
-                                    .iter()
-                                    .filter(|candidate| absorbed(candidate))
-                                    .filter(|candidate| {
-                                        crate::ingestion::support_material_kind(
-                                            &candidate.path,
-                                            &folder.path,
-                                            folder.role,
-                                        )
-                                        .is_none()
-                                    })
-                                    .map(|candidate| candidate.path.clone()),
-                            );
-                            archives.retain(|candidate| !absorbed(candidate));
-                        }
-                        scummvm_report.same_game.extend(
-                            found
-                                .same_game
-                                .into_iter()
-                                .map(|(id, paths)| {
-                                    (
-                                        id,
-                                        paths
-                                            .into_iter()
-                                            .filter(|p| !is_copy(p))
-                                            .collect::<Vec<_>>(),
-                                    )
-                                })
-                                .filter(|(_, paths)| paths.len() > 1),
-                        );
-                        let mut damaged = crate::text_damage::damaged_games(
-                            found
-                                .unknown_variants
-                                .iter()
-                                .map(|game| game.path.clone())
-                                .chain(found.unrecognised)
-                                .collect(),
-                            &executable,
-                            &stop_asked,
-                        );
-                        // A folder no game was confirmed in keeps the media the
-                        // file scanner found there as their own rows.
-                        // So does one that holds other games.
-                        damaged.games.retain(|(path, title)| {
-                            let holds = |other: &Path| other.starts_with(path);
-                            !found.games.iter().any(|game| holds(&game.path))
-                                && (title.is_some()
-                                    || !archives.iter().any(|candidate| holds(&candidate.path)))
-                        });
-                        if !damaged.undecided.is_empty() {
-                            // Not looked at is not gone.
-                            scummvm_incomplete = true;
-                        }
-                        found.unknown_variants.retain(|game| {
-                            !damaged.games.iter().any(|(path, _)| *path == game.path)
-                        });
-                        scummvm_report
-                            .damaged_games
-                            .extend(damaged.games.iter().map(|(path, _)| path.clone()));
-                        // A fallback match the folder's own marker agrees with
-                        // is listed as a game ScummVM recognised by file names
-                        // (never Verified); every other one stays reported only.
-                        let (confirmed_fallbacks, other_fallbacks): (Vec<_>, Vec<_>) =
-                            found.unknown_variants.into_iter().partition(|game| {
-                                !is_copy(&game.path)
-                                    && crate::scummvm_detection::fallback_confirmed_by_marker(
-                                        &game.path, &game.game,
-                                    )
-                            });
-                        found.unknown_variants = other_fallbacks;
-                        let found_games: Vec<(PathBuf, Option<String>, String, bool)> = found
-                            .games
-                            .into_iter()
-                            .filter(|game| !is_copy(&game.path))
-                            .map(|game| {
-                                (
-                                    game.path,
-                                    game.game.description,
-                                    format!("{}:{}", game.game.engine_id, game.game.game_id),
-                                    false,
-                                )
-                            })
-                            .chain(confirmed_fallbacks.into_iter().map(|game| {
-                                (
-                                    game.path,
-                                    game.game.description,
-                                    format!("{}:{}", game.game.engine_id, game.game.game_id),
-                                    true,
-                                )
-                            }))
-                            .chain(
-                                damaged
-                                    .games
-                                    .into_iter()
-                                    .map(|(path, title)| (path, title, String::new(), false)),
-                            )
-                            .collect();
-                        // The same game held in more than one folder: those rows
-                        // keep the variant note in their title.
-                        let mut game_counts: std::collections::HashMap<String, usize> =
-                            std::collections::HashMap::new();
-                        for (_, _, id, _) in &found_games {
-                            if !id.is_empty() {
-                                *game_counts.entry(id.clone()).or_default() += 1;
-                            }
-                        }
-                        scummvm_report.identical_copies.extend(copies);
-                        // A row EmuWiz cannot read may be a game: said so, and
-                        // ScummVM rows of this source are kept from Missing.
-                        if !found.unreadable.is_empty() {
-                            scummvm_incomplete = true;
-                            for line in found.unreadable {
-                                scummvm_report.errors.push((
-                                    detection_root.clone(),
-                                    format!(
-                                        "ScummVM printed a result EmuWiz could not read: {line}"
-                                    ),
-                                ));
-                            }
-                        }
-                        scummvm_report
-                            .unknown_variants
-                            .extend(found.unknown_variants.into_iter().map(|game| game.path));
-                        for (game_path, title, game_id, fallback) in found_games {
-                            let keep_variant = !game_id.is_empty()
-                                && game_counts.get(&game_id).is_some_and(|n| *n > 1);
-                            if let Some(archive) = Archive::from_scummvm_directory(
-                                &game_path,
-                                &folder.path,
-                                title.as_deref(),
-                                crate::ScummVmRowKind {
-                                    fallback,
-                                    keep_variant,
-                                },
-                            ) {
-                                scummvm_report.games_found += 1;
-                                // The folder is one game; media the file scanner
-                                // recognised inside it is part of that game, not
-                                // separate rows - said so, never silently dropped.
-                                scummvm_report.contained_media.extend(
-                                    archives
-                                        .iter()
-                                        .filter(|candidate| candidate.path.starts_with(&game_path))
-                                        .filter(|candidate| {
-                                            crate::ingestion::support_material_kind(
-                                                &candidate.path,
-                                                &folder.path,
-                                                folder.role,
-                                            )
-                                            .is_none()
-                                        })
-                                        .map(|candidate| candidate.path.clone()),
-                                );
-                                archives
-                                    .retain(|candidate| !candidate.path.starts_with(&game_path));
-                                archives.push(archive);
-                            }
-                        }
+                        whole.push(found);
                     }
                     Err(error) => {
                         info!(
@@ -13788,10 +13573,253 @@ fn scan_and_persist_folders_transaction(
                             .errors
                             .push((detection_root.clone(), error.to_string()));
                         scummvm_incomplete = true;
+                        not_searched.push(detection_root.clone());
                         // A cached entry that was rejected (or any entry for a run
                         // that failed) must not be consumed again: the next scan
                         // asks ScummVM afresh. Other sources' entries are kept.
                         evict_scummvm_discovery_entry(&cache_path, &mut cache, &cache_key);
+                    }
+                }
+            }
+            if !whole.is_empty() {
+                let mut found = crate::scummvm_detection::ScummVmDiscovery::joined(whole);
+                {
+                    let mut covered: Vec<PathBuf> = found
+                        .games
+                        .iter()
+                        .map(|game| game.path.clone())
+                        .chain(found.unknown_variants.iter().map(|game| game.path.clone()))
+                        .chain(found.unrecognised.iter().cloned())
+                        .chain(found.ambiguous.iter().cloned())
+                        .chain(found.rejected.iter().cloned())
+                        .chain(found.outside_root.iter().cloned())
+                        // Not searched is not "no game found".
+                        .chain(not_searched.iter().cloned())
+                        .collect();
+                    covered.sort();
+                    if !not_searched.contains(&folder.path) {
+                        scummvm_report.marker_without_game.extend(
+                            crate::scummvm_detection::marker_folders_without_detection(
+                                &folder.path,
+                                &covered,
+                            ),
+                        );
+                    }
+                }
+                scummvm_report.ambiguous.extend(found.ambiguous);
+                scummvm_report.rejected.extend(found.rejected);
+                scummvm_report.rejected.extend(found.outside_root);
+                // One game, one entry: a new byte-identical copy of a
+                // folder with the same verified identity is reported,
+                // not catalogued twice (owner decision 2026-11-19).
+                // Folders that already have rows keep them.
+                // The comparison is bounded in time;
+                // a folder it could not finish is left undecided (not
+                // catalogued, not called a copy) and the search is
+                // incomplete, so no ScummVM row is called missing.
+                let with_rows = scummvm_folders_with_rows(database, &folder.path);
+                // Games listed earlier in folders this scan did not get
+                // to: a new folder may be a copy of one of them.
+                let listed_not_searched: Vec<PathBuf> = with_rows
+                    .iter()
+                    .filter(|row| not_searched.iter().any(|root| row.starts_with(root)))
+                    .filter(|row| !found.games.iter().any(|game| game.path == **row))
+                    .cloned()
+                    .collect();
+                // A search that used up its time leaves a minute for
+                // this, or no new edition of a game would be added
+                // before the last scan. Asked to stop: none.
+                let compare_until = if control.cancel.load(Ordering::Relaxed) {
+                    Some(Instant::now())
+                } else {
+                    search_deadline.map(|end| end.max(Instant::now() + Duration::from_secs(60)))
+                };
+                let verdicts = crate::scummvm_detection::identical_new_copies(
+                    &found.games,
+                    |path| with_rows.iter().any(|row| row == path),
+                    &listed_not_searched,
+                    compare_until,
+                );
+                if !verdicts.undecided.is_empty() {
+                    scummvm_incomplete = true;
+                    scummvm_report.errors.push((
+                                folder.path.clone(),
+                                format!(
+                                    "the ScummVM search was stopped while comparing {} possible duplicate folder(s); they were not added and are checked again next scan",
+                                    verdicts.undecided.len()
+                                ),
+                            ));
+                }
+                let copies = verdicts.copies;
+                let is_copy = |path: &Path| {
+                    copies.iter().any(|(copy, _)| copy == path)
+                        || verdicts.undecided.iter().any(|held| held == path)
+                };
+                // A copy is part of its game: recognised files inside
+                // it do not become new loose rows. Files that already
+                // have rows keep them exactly as they are (nothing
+                // replaces them, so dropping them would call files on
+                // disk missing).
+                for (copy, _) in &copies {
+                    let recorded = rows_under(database, &folder.path, copy);
+                    let absorbed = |candidate: &Archive| {
+                        candidate.path.starts_with(copy)
+                            && !recorded.iter().any(|row| row == &candidate.path)
+                    };
+                    scummvm_report.contained_media.extend(
+                        archives
+                            .iter()
+                            .filter(|candidate| absorbed(candidate))
+                            .filter(|candidate| {
+                                crate::ingestion::support_material_kind(
+                                    &candidate.path,
+                                    &folder.path,
+                                    folder.role,
+                                )
+                                .is_none()
+                            })
+                            .map(|candidate| candidate.path.clone()),
+                    );
+                    archives.retain(|candidate| !absorbed(candidate));
+                }
+                scummvm_report.same_game.extend(
+                    found
+                        .same_game
+                        .into_iter()
+                        .map(|(id, paths)| {
+                            (
+                                id,
+                                paths
+                                    .into_iter()
+                                    .filter(|p| !is_copy(p))
+                                    .collect::<Vec<_>>(),
+                            )
+                        })
+                        .filter(|(_, paths)| paths.len() > 1),
+                );
+                let mut damaged = crate::text_damage::damaged_games(
+                    found
+                        .unknown_variants
+                        .iter()
+                        .map(|game| game.path.clone())
+                        .chain(found.unrecognised)
+                        .collect(),
+                    &executable,
+                    &stop_asked,
+                );
+                // A folder no game was confirmed in keeps the media the
+                // file scanner found there as their own rows.
+                // So does one that holds other games.
+                damaged.games.retain(|(path, title)| {
+                    let holds = |other: &Path| other.starts_with(path);
+                    !found.games.iter().any(|game| holds(&game.path))
+                        && (title.is_some()
+                            || !archives.iter().any(|candidate| holds(&candidate.path)))
+                });
+                if !damaged.undecided.is_empty() {
+                    // Not looked at is not gone.
+                    scummvm_incomplete = true;
+                }
+                found
+                    .unknown_variants
+                    .retain(|game| !damaged.games.iter().any(|(path, _)| *path == game.path));
+                scummvm_report
+                    .damaged_games
+                    .extend(damaged.games.iter().map(|(path, _)| path.clone()));
+                // A fallback match the folder's own marker agrees with
+                // is listed as a game ScummVM recognised by file names
+                // (never Verified); every other one stays reported only.
+                let (confirmed_fallbacks, other_fallbacks): (Vec<_>, Vec<_>) =
+                    found.unknown_variants.into_iter().partition(|game| {
+                        !is_copy(&game.path)
+                            && crate::scummvm_detection::fallback_confirmed_by_marker(
+                                &game.path, &game.game,
+                            )
+                    });
+                found.unknown_variants = other_fallbacks;
+                let found_games: Vec<(PathBuf, Option<String>, String, bool)> = found
+                    .games
+                    .into_iter()
+                    .filter(|game| !is_copy(&game.path))
+                    .map(|game| {
+                        (
+                            game.path,
+                            game.game.description,
+                            format!("{}:{}", game.game.engine_id, game.game.game_id),
+                            false,
+                        )
+                    })
+                    .chain(confirmed_fallbacks.into_iter().map(|game| {
+                        (
+                            game.path,
+                            game.game.description,
+                            format!("{}:{}", game.game.engine_id, game.game.game_id),
+                            true,
+                        )
+                    }))
+                    .chain(
+                        damaged
+                            .games
+                            .into_iter()
+                            .map(|(path, title)| (path, title, String::new(), false)),
+                    )
+                    .collect();
+                // The same game held in more than one folder: those rows
+                // keep the variant note in their title.
+                let mut game_counts: std::collections::HashMap<String, usize> =
+                    std::collections::HashMap::new();
+                for (_, _, id, _) in &found_games {
+                    if !id.is_empty() {
+                        *game_counts.entry(id.clone()).or_default() += 1;
+                    }
+                }
+                scummvm_report.identical_copies.extend(copies);
+                // A row EmuWiz cannot read may be a game: said so, and
+                // ScummVM rows of this source are kept from Missing.
+                if !found.unreadable.is_empty() {
+                    scummvm_incomplete = true;
+                    for line in found.unreadable {
+                        scummvm_report.errors.push((
+                            folder.path.clone(),
+                            format!("ScummVM printed a result EmuWiz could not read: {line}"),
+                        ));
+                    }
+                }
+                scummvm_report
+                    .unknown_variants
+                    .extend(found.unknown_variants.into_iter().map(|game| game.path));
+                for (game_path, title, game_id, fallback) in found_games {
+                    let keep_variant =
+                        !game_id.is_empty() && game_counts.get(&game_id).is_some_and(|n| *n > 1);
+                    if let Some(archive) = Archive::from_scummvm_directory(
+                        &game_path,
+                        &folder.path,
+                        title.as_deref(),
+                        crate::ScummVmRowKind {
+                            fallback,
+                            keep_variant,
+                        },
+                    ) {
+                        scummvm_report.games_found += 1;
+                        // The folder is one game; media the file scanner
+                        // recognised inside it is part of that game, not
+                        // separate rows - said so, never silently dropped.
+                        scummvm_report.contained_media.extend(
+                            archives
+                                .iter()
+                                .filter(|candidate| candidate.path.starts_with(&game_path))
+                                .filter(|candidate| {
+                                    crate::ingestion::support_material_kind(
+                                        &candidate.path,
+                                        &folder.path,
+                                        folder.role,
+                                    )
+                                    .is_none()
+                                })
+                                .map(|candidate| candidate.path.clone()),
+                        );
+                        archives.retain(|candidate| !candidate.path.starts_with(&game_path));
+                        archives.push(archive);
                     }
                 }
             }
@@ -13803,8 +13831,16 @@ fn scan_and_persist_folders_transaction(
             archives.retain(|archive| {
                 // By kind, not platform: a file under a ScummVM folder is
                 // given that platform by its folder's name.
-                archive.kind == ArchiveKind::ScummVmDirectory
-                    || !crate::scummvm_detection::is_inside_mounted_pack_on_disk(&archive.path)
+                let left_out = archive.kind != ArchiveKind::ScummVmDirectory
+                    && crate::scummvm_detection::is_inside_mounted_pack_on_disk(
+                        &archive.path,
+                        &folder.path,
+                    );
+                if left_out {
+                    // Said so, never silently dropped.
+                    scummvm_report.contained_media.push(archive.path.clone());
+                }
+                !left_out
             });
         }
         let before_support_filter = archives.len();
@@ -21532,6 +21568,97 @@ echo "$out"
                 .join("scummvm/queen-copy/queen-copy.scummvm")
                 .is_file()
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The same in a folder of more games than are searched in one go, where
+    /// each game folder is searched by itself: two new identical copies are
+    /// still one game, whether one scan finds both or the search is stopped
+    /// between them, and every other folder keeps its own entry.
+    #[cfg(unix)]
+    #[test]
+    fn identical_scummvm_copies_are_one_game_in_a_large_folder_also_after_a_stop() {
+        for stop_after in [None, Some(3)] {
+            let root = temp_dir("scummvm-copies-large-folder");
+            let source = root.join("games");
+            let mut folders: Vec<(String, String)> = (0..26)
+                .map(|n| (format!("game {n:02}"), format!("edition {n}")))
+                .collect();
+            // First and last, so a stop falls between them.
+            folders.push(("a copy".into(), "same game data".into()));
+            folders.push(("the same".into(), "same game data".into()));
+            for (folder, data) in &folders {
+                let folder = source.join("scummvm").join(folder);
+                fs::create_dir_all(&folder).unwrap();
+                fs::write(folder.join("queen.1c"), data).unwrap();
+            }
+            let config = config_for(&source, &root.join("mount"));
+            let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+            crate::scummvm_detection::TEST_EXECUTABLE
+                .with(|c| *c.borrow_mut() = Some(fake_scummvm(&root)));
+            if let Some(after) = stop_after {
+                let registered = database
+                    .register_source_folders(&config.source_folders)
+                    .unwrap();
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                let mut stop = |progress: crate::job_progress::JobProgress| {
+                    if progress.phase.contains("ScummVM") && progress.completed >= after {
+                        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                };
+                let mut control = crate::ScanControl::new(&cancel, &mut stop);
+                let stopped = scan_and_persist_folders_controlled(
+                    &mut database,
+                    &registered,
+                    "test-scan",
+                    &[],
+                    &config.mount_root,
+                    &mut control,
+                )
+                .unwrap();
+                assert!(stopped.scummvm.games_found < 27, "{:?}", stopped.scummvm);
+                assert!(stopped.scummvm.identical_copies.is_empty());
+            }
+            for pass in ["first", "repeat"] {
+                let report = scan_and_persist(&mut database, &config, "test")
+                    .unwrap()
+                    .scummvm;
+                assert_eq!(report.games_found, 27, "{stop_after:?} {pass}: {report:?}");
+                assert_eq!(report.identical_copies.len(), 1, "{pass}: {report:?}");
+                assert_eq!(report.same_game.len(), 1, "{pass}: {report:?}");
+                assert_eq!(report.same_game[0].1.len(), 27, "{pass}");
+                assert_eq!(database.load_archives().unwrap().len(), 27, "{pass}");
+            }
+            crate::scummvm_detection::TEST_EXECUTABLE.with(|c| *c.borrow_mut() = None);
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    /// In a large ScummVM folder, each marked folder without a game is said
+    /// once, and no folder with a game is.
+    #[cfg(unix)]
+    #[test]
+    fn markers_without_a_game_are_said_once_in_a_large_folder() {
+        let root = temp_dir("scummvm-markers-large-folder");
+        let source = root.join("scummvm");
+        for n in 0..26 {
+            let folder = source.join(format!("game {n:02}"));
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("queen.1c"), format!("edition {n}")).unwrap();
+            fs::write(folder.join("game.scummvm"), b"queen").unwrap();
+        }
+        let unknown = source.join("unknown");
+        fs::create_dir_all(&unknown).unwrap();
+        fs::write(unknown.join("unknown.scummvm"), b"kyra1").unwrap();
+        let config = config_for(&source, &root.join("mount"));
+        let mut database = Database::open_or_create(root.join("library.sqlite3")).unwrap();
+        crate::scummvm_detection::TEST_EXECUTABLE
+            .with(|c| *c.borrow_mut() = Some(fake_scummvm(&root)));
+        let summary = scan_and_persist(&mut database, &config, "test").unwrap();
+        crate::scummvm_detection::TEST_EXECUTABLE.with(|c| *c.borrow_mut() = None);
+        let said = summary.scummvm.marker_without_game;
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].0.ends_with("unknown"));
         let _ = fs::remove_dir_all(&root);
     }
 

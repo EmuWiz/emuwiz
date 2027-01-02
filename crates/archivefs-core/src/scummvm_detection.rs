@@ -1213,6 +1213,25 @@ pub struct ScummVmDiscovery {
     pub same_game: Vec<(String, Vec<PathBuf>)>,
 }
 
+impl ScummVmDiscovery {
+    /// What searches of several folders of one source found, as one answer:
+    /// the same game in two of them is said here, not in either part.
+    pub fn joined(parts: Vec<Self>) -> Self {
+        let mut all = Self::default();
+        for part in parts {
+            all.games.extend(part.games);
+            all.ambiguous.extend(part.ambiguous);
+            all.unknown_variants.extend(part.unknown_variants);
+            all.unrecognised.extend(part.unrecognised);
+            all.rejected.extend(part.rejected);
+            all.outside_root.extend(part.outside_root);
+            all.unreadable.extend(part.unreadable);
+        }
+        all.same_game = same_game_folders(&all.games);
+        all
+    }
+}
+
 /// True only when both folders hold exactly the same files: the same relative
 /// names, sizes and bytes, ignoring ScummVM's per-folder `.scummvm` marker
 /// files (they name the folder, not the game). A symlink, special file or
@@ -1307,10 +1326,13 @@ pub struct NewCopies {
 /// already have a row are never in the result (their identities stay as
 /// recorded); among new copies the first path in sort order is kept, so repeat
 /// scans choose the same one. Different editions are not identical, so they
-/// stay separate games.
+/// stay separate games. `listed_elsewhere` are folders with a row that were
+/// not searched this time, so their game is not known here: a new folder is
+/// compared with each of them too.
 pub fn identical_new_copies(
     games: &[DiscoveredScummVmGame],
     has_row: impl Fn(&Path) -> bool,
+    listed_elsewhere: &[PathBuf],
     deadline: Option<std::time::Instant>,
 ) -> NewCopies {
     let mut by_id: std::collections::BTreeMap<(&str, &str), Vec<&Path>> = Default::default();
@@ -1322,12 +1344,13 @@ pub fn identical_new_copies(
     }
     let mut result = NewCopies::default();
     for (_, mut paths) in by_id {
-        if paths.len() < 2 {
+        if paths.len() < 2 && listed_elsewhere.is_empty() {
             continue;
         }
         paths.sort();
         let (mut kept, new): (Vec<&Path>, Vec<&Path>) =
             paths.into_iter().partition(|path| has_row(path));
+        kept.extend(listed_elsewhere.iter().map(PathBuf::as_path));
         'candidates: for candidate in new {
             for reference in &kept {
                 match compare_game_folders(reference, candidate, deadline) {
@@ -1599,12 +1622,19 @@ pub fn disconnected_pack_folders(source: &Path, catalogued: &[PathBuf]) -> Vec<P
     found
 }
 
-/// True when `path` lies inside a mounted pack under a ScummVM folder: some
-/// folder between it and the nearest ScummVM-named folder is on another
-/// filesystem (a Ratarmount mount of zips, say). Games inside such a mount are
-/// found by ScummVM itself; any other file in it is part of a pack, never a
-/// game of its own. `device_of` gives a folder's filesystem id.
-pub fn is_inside_mounted_pack(path: &Path, device_of: &dyn Fn(&Path) -> Option<u64>) -> bool {
+/// True when `path` lies inside a mounted pack under a ScummVM folder of
+/// `source`: some folder between it and the nearest ScummVM-named folder is a
+/// mounted archive (`is_mount`: FUSE, as Ratarmount is) on another filesystem
+/// than that folder. Games inside such a mount are found by ScummVM itself;
+/// any other file in it is part of a pack, never a game of its own. Folders
+/// above `source` say nothing, and neither does another disk linked or mounted
+/// there. `device_of` gives a folder's filesystem id.
+pub fn is_inside_mounted_pack(
+    path: &Path,
+    source: &Path,
+    device_of: &dyn Fn(&Path) -> Option<u64>,
+    is_mount: &dyn Fn(&Path) -> bool,
+) -> bool {
     let named = |dir: &Path| {
         dir.file_name()
             .and_then(|name| name.to_str())
@@ -1612,14 +1642,18 @@ pub fn is_inside_mounted_pack(path: &Path, device_of: &dyn Fn(&Path) -> Option<u
             == Some("ScummVM")
     };
     let mut between: Vec<&Path> = Vec::new();
-    for dir in path.ancestors().skip(1) {
+    for dir in path
+        .ancestors()
+        .skip(1)
+        .take_while(|dir| dir.starts_with(source))
+    {
         if named(dir) {
             let Some(home) = device_of(dir) else {
                 return false;
             };
-            return between
-                .iter()
-                .any(|inner| device_of(inner).is_some_and(|device| device != home));
+            return between.iter().any(|inner| {
+                device_of(inner).is_some_and(|device| device != home) && is_mount(inner)
+            });
         }
         between.push(dir);
     }
@@ -1627,9 +1661,14 @@ pub fn is_inside_mounted_pack(path: &Path, device_of: &dyn Fn(&Path) -> Option<u
 }
 
 /// [`is_inside_mounted_pack`] on the real filesystem.
-pub fn is_inside_mounted_pack_on_disk(path: &Path) -> bool {
+pub fn is_inside_mounted_pack_on_disk(path: &Path, source: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    is_inside_mounted_pack(path, &|dir| fs::metadata(dir).ok().map(|m| m.dev()))
+    is_inside_mounted_pack(
+        path,
+        source,
+        &|dir| fs::metadata(dir).ok().map(|m| m.dev()),
+        &crate::catalogue_health::directory_is_fuse,
+    )
 }
 
 /// As [`discovery_roots`], plus a note when the PC/DOS nomination stopped at
@@ -2133,16 +2172,49 @@ mod tests {
                 1
             })
         };
+        let fuse = |_: &Path| true;
         let inside = Path::new("/lib/scummvm/ratarmount/pack.zip/MORT.IMG");
-        assert!(is_inside_mounted_pack(inside, &device));
+        assert!(is_inside_mounted_pack(
+            inside,
+            Path::new("/lib"),
+            &device,
+            &fuse
+        ));
         let deeper = Path::new("/lib/scummvm/ratarmount/pack.zip/data/a.dsk");
-        assert!(is_inside_mounted_pack(deeper, &device));
+        assert!(is_inside_mounted_pack(
+            deeper,
+            Path::new("/lib"),
+            &device,
+            &fuse
+        ));
         let ordinary = Path::new("/lib/scummvm/kyra1/extras/a.zip");
-        assert!(!is_inside_mounted_pack(ordinary, &device));
+        assert!(!is_inside_mounted_pack(
+            ordinary,
+            Path::new("/lib"),
+            &device,
+            &fuse
+        ));
         let elsewhere = Path::new("/lib/dos/x/a.zip");
-        assert!(!is_inside_mounted_pack(elsewhere, &device));
+        assert!(!is_inside_mounted_pack(
+            elsewhere,
+            Path::new("/lib"),
+            &device,
+            &fuse
+        ));
         let unknown = |_: &Path| -> Option<u64> { None };
-        assert!(!is_inside_mounted_pack(inside, &unknown));
+        assert!(!is_inside_mounted_pack(
+            inside,
+            Path::new("/lib"),
+            &unknown,
+            &fuse
+        ));
+        // Another disk linked or mounted there is no pack.
+        let lib = Path::new("/lib");
+        assert!(!is_inside_mounted_pack(inside, lib, &device, &|_| false));
+        // A folder above the source that happens to be called scummvm says
+        // nothing about the source's games.
+        let own = Path::new("/lib/scummvm/ratarmount");
+        assert!(!is_inside_mounted_pack(inside, own, &device, &fuse));
     }
 
     #[test]
@@ -2711,7 +2783,7 @@ queen:queen                    Flight of the Amazon Queen (CD/DOS/English)      
             game(&edition, "qfg1vga"),
         ];
         let copies = |games: &[DiscoveredScummVmGame], has_row: &dyn Fn(&Path) -> bool| {
-            let found = identical_new_copies(games, has_row, None);
+            let found = identical_new_copies(games, has_row, &[], None);
             assert!(found.undecided.is_empty());
             found.copies
         };
@@ -2727,9 +2799,17 @@ queen:queen                    Flight of the Amazon Queen (CD/DOS/English)      
         // A different game id is never compared.
         let other = [game(&short, "qfg1vga"), game(&long, "qfg2")];
         assert!(copies(&other, &|_| false).is_empty());
+        // Listed earlier in a folder this search did not get to: the new copy
+        // of it is found too, and a lone other edition stays a game.
+        let lone = |folder: &Path| {
+            let games = [game(folder, "qfg1vga")];
+            identical_new_copies(&games, |_| false, &[long.clone()], None).copies
+        };
+        assert_eq!(lone(&short), [(short.clone(), long.clone())]);
+        assert!(lone(&edition).is_empty());
         // Out of time: the candidates are undecided, never called copies or
         // added; a lone first member needs no comparison and stays.
-        let late = identical_new_copies(&games, |_| false, Some(std::time::Instant::now()));
+        let late = identical_new_copies(&games, |_| false, &[], Some(std::time::Instant::now()));
         assert!(late.copies.is_empty());
         assert_eq!(late.undecided, [short.clone(), edition.clone()]);
     }
