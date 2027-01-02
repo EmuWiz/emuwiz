@@ -1659,6 +1659,7 @@ impl App {
         }
         self.look_at_folder_names_if_due();
         self.titles_are_due();
+        self.rename_systems_follow_library();
     }
 
     /// The same reading went well after it had failed: its message goes by

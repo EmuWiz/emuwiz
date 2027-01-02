@@ -68,6 +68,49 @@ pub(super) fn other_system_hint(state: &RuleState, row: &RuleRow) -> Option<Othe
     })
 }
 
+impl RuleState {
+    /// The library was read again: each listed game has the system the library
+    /// gives it now, so the row, its system's count and the next look at its
+    /// name follow a move (or its Undo), wherever it was made. Cheap where
+    /// nothing changed; reads no disk.
+    fn systems_follow(&mut self, library: &crate::gui_v2::library::Library) -> bool {
+        let changed: std::collections::HashMap<std::path::PathBuf, String> = self
+            .art_ids
+            .iter()
+            .filter_map(|(path, id)| {
+                let game = library.game(*id)?;
+                let known = self.platforms.get(path)?;
+                (game.archive.absolute_path == *path && game.platform != *known)
+                    .then(|| (path.clone(), game.platform.clone()))
+            })
+            .collect();
+        if changed.is_empty() {
+            return false;
+        }
+        for game in &mut self.last_games {
+            if let Some(system) = changed.get(&game.path) {
+                game.platform.clone_from(system);
+            }
+        }
+        self.platforms.extend(changed);
+        if !self.platforms.values().any(|name| *name == self.system) {
+            self.system.clear();
+        }
+        // The counts of each system are made from these.
+        self.rows_made_again();
+        true
+    }
+}
+
+impl crate::gui_v2::App {
+    /// See [`RuleState::systems_follow`].
+    pub(in crate::gui_v2) fn rename_systems_follow_library(&mut self) {
+        if self.rename_rule.systems_follow(&self.library) {
+            self.rename_rule.system_from_the_game = self.rule_games_known_by_themselves();
+        }
+    }
+}
+
 /// Whether the game's system rests on more than where the game lies.
 pub(in crate::gui_v2) fn from_the_game(game: &crate::gui_v2::library::Game) -> bool {
     game.dat_exact.is_some()
@@ -200,6 +243,66 @@ mod tests {
             let hint = other_system_hint(&state, &row(path));
             assert_eq!(hint.is_some(), offered, "{source}: {hint:?}");
         }
+    }
+
+    /// After a move the row names the new system as soon as the library is
+    /// read again, without "Check names"; after Undo the old one, and the
+    /// question is back.
+    #[test]
+    fn a_moved_games_row_follows_the_library_and_its_undo() {
+        let path = "/games/xbox/microsoft_xbox360_f_part1/Made Up Quest (USA).zip";
+        let library = |system: &str, source: &str| {
+            std::sync::Arc::new(crate::gui_v2::library::Library::new(vec![
+                archivefs_core::PersistedArchive {
+                    id: 1,
+                    source_folder_id: 1,
+                    relative_path: "xbox/microsoft_xbox360_f_part1/Made Up Quest (USA).zip".into(),
+                    absolute_path: path.into(),
+                    archive_kind: "zip".into(),
+                    display_name: "Made Up Quest (USA)".into(),
+                    normalized_name: "made up quest".into(),
+                    size_bytes: Some(1),
+                    modified_time_unix_seconds: Some(1),
+                    platform: Some(system.into()),
+                    platform_source: Some(source.into()),
+                    last_known_health: "pending".into(),
+                    last_seen_at: "now".into(),
+                    last_verified_missing_at: None,
+                    identity_report: None,
+                },
+            ]))
+        };
+        let context = eframe::egui::Context::default();
+        let mut app = crate::gui_v2::tests::fixture(&context);
+        app.library = library("Xbox", "folder_alias");
+        let game = app.library.game(1).expect("the game");
+        let filed = game.platform.clone();
+        app.rename_rule.last_games = vec![super::super::RuleGame {
+            path: PathBuf::from(path),
+            title: String::new(),
+            platform: filed.clone(),
+        }];
+        app.rename_rule.platforms.insert(path.into(), filed.clone());
+        app.rename_rule.art_ids.insert(path.into(), 1);
+        app.rename_rule.system = filed.clone();
+        assert!(other_system_hint(&app.rename_rule, &row(path)).is_some());
+
+        app.library = library("Xbox360", archivefs_core::MANUAL_PLATFORM_SOURCE);
+        app.complete_library_is_in();
+        let moved = app.library.game(1).expect("the game").platform.clone();
+        assert_ne!(moved, filed);
+        assert_eq!(app.rename_rule.platform_of(path.as_ref()), moved);
+        assert_eq!(app.rename_rule.last_games[0].platform, moved);
+        assert!(app.rename_rule.system.is_empty(), "no game of it is left");
+        assert_eq!(other_system_hint(&app.rename_rule, &row(path)), None);
+        let times = app.rename_rule.times_made_again();
+        app.complete_library_is_in();
+        assert_eq!(app.rename_rule.times_made_again(), times, "nothing changed");
+
+        app.library = library("Xbox", "folder_alias");
+        app.complete_library_is_in();
+        assert_eq!(app.rename_rule.platform_of(path.as_ref()), filed);
+        assert!(other_system_hint(&app.rename_rule, &row(path)).is_some());
     }
 
     #[test]
