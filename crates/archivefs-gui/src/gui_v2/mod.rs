@@ -1581,6 +1581,7 @@ impl App {
             || self.load_job.is_some()
             || self.catalogue_being_changed()
             || self.library_upgrade.running()
+            || self.library_repair.holds_automatic_changes()
             || self.library_repair.working()
         {
             return;

@@ -8,6 +8,7 @@
 //! it ends, and the library is then read again as before.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -34,6 +35,8 @@ enum Begun {
     Running(Receiver<Looked>),
     /// It ended before the complete read, which holds what it changed.
     InTheRead(Looked),
+    /// The window waits for it: the mark stays until it has ended.
+    WaitedFor,
 }
 
 #[derive(Default)]
@@ -69,8 +72,10 @@ impl Shared {
         }
         match receiver.recv_timeout(patience) {
             Ok(looked) => {
+                // One that set nothing (nothing due, or the library was busy
+                // with another save) leaves the window's own look to come.
                 let changed = looked.changed();
-                *begun = Some(Begun::InTheRead(looked));
+                *begun = changed.then_some(Begun::InTheRead(looked));
                 changed
             }
             Err(_) => {
@@ -83,15 +88,31 @@ impl Shared {
     /// The look for the window, and whether the library must be read again to
     /// show what it changed: the one the load began, or else a new one.
     fn for_window(&self, look: impl FnOnce() -> Looked) -> (Looked, bool) {
-        let begun = self.lock().take();
-        let looked = match begun {
+        let mut begun = self.lock();
+        let looked = match begun.take() {
             Some(Begun::InTheRead(looked)) => return (looked, false),
             // Waited for, never doubled: two looks would write the same games.
-            Some(Begun::Running(receiver)) => receiver.recv().unwrap_or(Looked {
-                note: None,
-                packages: 0,
-            }),
-            None => look(),
+            Some(Begun::Running(receiver)) => {
+                *begun = Some(Begun::WaitedFor);
+                drop(begun);
+                let ended = receiver.recv().ok().filter(Looked::changed);
+                *self.lock() = None;
+                ended.unwrap_or_else(look)
+            }
+            Some(Begun::WaitedFor) => {
+                *begun = Some(Begun::WaitedFor);
+                return (
+                    Looked {
+                        note: None,
+                        packages: 0,
+                    },
+                    false,
+                );
+            }
+            None => {
+                drop(begun);
+                look()
+            }
         };
         let changed = looked.changed();
         (looked, changed)
@@ -105,8 +126,17 @@ fn look(path: &Path) -> Looked {
     }
 }
 
-/// For the library load, on its worker, before the complete read.
+/// For the library load, on its worker, before the complete read. Only the
+/// first load of a start: no repair, upgrade or scan has begun then (the load
+/// itself is refused during one). Every later look is the window's, under its
+/// own conditions. Never while a repair can still be undone: its Undo is
+/// refused once the library has changed.
 pub(super) fn before_read(path: &Path) -> bool {
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::SeqCst) || super::library_repair::holds_automatic_changes_to(path)
+    {
+        return false;
+    }
     let path = path.to_path_buf();
     SHARED.before_read(PATIENCE, move || look(&path))
 }
@@ -164,5 +194,30 @@ mod tests {
         let shared = Shared::default();
         assert!(!shared.before_read(Duration::from_secs(20), nothing));
         assert!(!shared.for_window(nothing).1);
+        // A look the busy library refused is made again by the window.
+        assert!(!shared.before_read(Duration::from_secs(20), nothing));
+        assert_eq!(shared.for_window(|| said("now")), (said("now"), true));
+    }
+
+    #[test]
+    fn no_second_look_begins_while_the_window_waits_for_the_first() {
+        let shared = std::sync::Arc::new(Shared::default());
+        let (go, wait) = sync_channel::<()>(1);
+        assert!(!shared.before_read(Duration::from_millis(20), move || {
+            let _ = wait.recv();
+            said("late")
+        }));
+        let window = {
+            let shared = shared.clone();
+            std::thread::spawn(move || shared.for_window(|| panic!("doubled")))
+        };
+        while !matches!(*shared.lock(), Some(Begun::WaitedFor)) {
+            std::thread::yield_now();
+        }
+        assert!(!shared.before_read(Duration::from_secs(20), || panic!("doubled")));
+        assert!(!shared.for_window(|| panic!("doubled")).1);
+        go.send(()).expect("still looking");
+        assert_eq!(window.join().expect("window"), (said("late"), true));
+        assert!(shared.lock().is_none());
     }
 }
