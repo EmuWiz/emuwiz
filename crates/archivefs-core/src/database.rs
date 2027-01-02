@@ -21902,6 +21902,7 @@ echo "$out"
                 fs::write(game.join("queen.1c"), game.display().to_string()).unwrap();
             }
             let library = root.join("library.sqlite3");
+            let journal = root.join("library.sqlite3-journal");
             let log = root.join("asked.log");
             let exe = root.join("scummvm");
             fs::write(
@@ -21919,7 +21920,7 @@ printf '%-30s %-58s %s\n' GameID Description 'Full Path'
 printf '%-30s %-58s %s\n' '------------------------------' '----------------------------------------------------------' '---------'
 echo "$out"
 "#,
-                    journal = format!("{}-journal", library.display()),
+                    journal = journal.display(),
                     log = log.display(),
                 ),
             )
