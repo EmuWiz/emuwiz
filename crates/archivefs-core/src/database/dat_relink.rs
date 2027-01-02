@@ -317,8 +317,8 @@ impl Database {
     ///
     /// Saved facts are looked into only where a cheap sign says the list
     /// changed: the result is marked stale, its revision is not the list's
-    /// (`revision_of`), or the list's newest verified result names another
-    /// digest. A result none of these point at stays as it is.
+    /// (`revision_of`), or the list's verified result changed longest ago names
+    /// another digest (one carried over is the newest: the rest may be left). A result none of these point at stays as it is.
     pub fn verified_results_of_updated_lists(
         &self,
         installed: &[InstalledList],
@@ -328,23 +328,23 @@ impl Database {
         let failed = |error| db_error("failed to read results of an updated list", error);
         let mut out = Vec::new();
         for list in installed {
-            let newest: Option<Option<String>> = self
+            let oldest: Option<Option<String>> = self
                 .connection
                 .query_row(
                     &format!(
                         "SELECT {SHA} FROM library_dat_identities \
                          WHERE dat_source_id = ?1 \
                            AND verification_state = 'verified_single_match' \
-                         ORDER BY updated_at DESC LIMIT 1"
+                         ORDER BY updated_at LIMIT 1"
                     ),
                     params![list.source_id],
                     |row| row.get(0),
                 )
                 .optional()
                 .map_err(failed)?;
-            let Some(newest) = newest else { continue };
+            let Some(oldest) = oldest else { continue };
             let revision = revision_of(&list.source_id);
-            let pointed_at = if newest.as_deref() == Some(list.sha256.as_str()) {
+            let pointed_at = if oldest.as_deref() == Some(list.sha256.as_str()) {
                 "AND (revision_marked_stale = 1 \
                       OR (?3 IS NOT NULL AND source_revision IS NOT NULL AND source_revision <> ?3))"
             } else {

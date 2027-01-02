@@ -2161,7 +2161,9 @@ fn carry_results_over(
         tries += 1;
         match archivefs_core::dat::reaudit::relink_saved_results(database, &configured, &systems) {
             Ok(report) => {
-                if let Ok(mut done) = CARRIED_FOR.lock() {
+                if !report.incomplete
+                    && let Ok(mut done) = CARRIED_FOR.lock()
+                {
                     *done = Some(key);
                 }
                 if report.relinked > 0 || report.left() > 0 {
