@@ -49,6 +49,8 @@ pub(super) fn region_and_revision(candidate: &CandidateName) -> (String, String)
     let shared = archivefs_core::dat::name_preference::NameCandidate {
         source_id: String::new(),
         catalogue: candidate.label.clone(),
+        // Only the region and the revision are asked here.
+        member: None,
         entry_name: candidate.stem.clone(),
         size: None,
         sha1: None,
