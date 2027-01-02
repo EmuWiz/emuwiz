@@ -380,6 +380,20 @@ fn a_copy_quarantined_by_an_older_emuwiz_passes_its_favourite_on_when_asked_and_
     assert_eq!(found[0].record, Some(b));
     assert_eq!(found[0].collections, ["Favourites", "Finished"]);
     assert_eq!(found[0].passed_to, None);
+    // Two copies with the same contents: both are named, the person chooses.
+    let other = bench.c.1;
+    bench
+        .db
+        .connection_for_tests()
+        .execute(
+            "UPDATE archives SET content_hash =
+             (SELECT content_hash FROM archives WHERE id = ?1) WHERE id = ?2",
+            [a, other],
+        )
+        .unwrap();
+    let mut both = vec![bench.a.0.clone(), bench.c.0.clone()];
+    both.sort();
+    assert_eq!(list()[0].kept, both);
     // Only looked at.
     catch_up(&bench.journals());
     assert_eq!(bench.saved(), before);
@@ -431,6 +445,27 @@ fn only_the_chosen_copy_passes_on_and_never_to_a_copy_that_changed() {
     assert_eq!((refused.done, refused.refused.len()), (0, 1));
     assert_eq!(bench.saved(), before);
     std::fs::write(&bench.a.0, whole).unwrap();
+
+    // A library that cannot be changed just now: said, and not done later
+    // behind the person's back.
+    let choice = Choice {
+        receipt: receipt.transaction_id.clone(),
+        was_at: at_b.clone(),
+        kept: bench.a.0.clone(),
+    };
+    let failed = pass_on(
+        &bench.journals(),
+        &bench.root().join("away.sqlite3"),
+        &[choice],
+        &TrustedRoots::from_paths([bench.root().as_path()]),
+        &AtomicBool::new(false),
+        &mut |_| {},
+    );
+    assert_eq!((failed.done, failed.refused.len()), (0, 1));
+    let note = record_path(&bench.journals(), &receipt.transaction_id).unwrap();
+    assert_eq!(load(&note).unwrap().unwrap().earlier, Some(Vec::new()));
+    catch_up(&bench.journals());
+    assert_eq!(bench.saved(), before);
 
     assert_eq!(choose(&bench, &receipt, &[&at_b]).done, 1);
     let mut left = [a, c];
