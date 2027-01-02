@@ -312,6 +312,39 @@ pub(super) fn system_source_note(source: Option<&str>) -> &'static str {
     }
 }
 
+/// Said before a choice that goes against what EmuWiz read from the game
+/// itself or found in a catalogue. The choice stays the person's.
+fn against_the_game_itself(current: &str, source: Option<&str>, chosen: &str) -> Option<String> {
+    let source = source?;
+    let id = |name| archivefs_core::canonical_platform_for_alias(name).unwrap_or(name);
+    if source == archivefs_core::MANUAL_PLATFORM_SOURCE
+        || archivefs_core::system_is_only_from_a_folder(source)
+        || id(current) == id(chosen)
+    {
+        return None;
+    }
+    Some(format!(
+        "EmuWiz has better evidence than a folder name that this is a {} game. You can still choose {}.",
+        archivefs_core::platform::display_name_for(id(current)),
+        archivefs_core::platform::display_name_for(id(chosen)),
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn a_choice_against_the_game_itself_is_said_and_never_refused() {
+    let said = |source, chosen| against_the_game_itself("Xbox360", source, chosen);
+    let words = said(Some("disc_image_layout"), "Xbox").expect("said");
+    assert!(words.contains("You can still choose"), "{words}");
+    assert_eq!(said(Some("disc_image_layout"), "Xbox360"), None);
+    assert_eq!(said(Some("confirmed_folder"), "Xbox"), None);
+    assert_eq!(
+        said(Some(archivefs_core::MANUAL_PLATFORM_SOURCE), "Xbox"),
+        None
+    );
+    assert_eq!(said(None, "Xbox"), None);
+}
+
 /// Removes the person's own system choice; the canonical clear restores the
 /// automatic assignment that was recorded before it, if any.
 pub(super) fn clear_system_at(database_path: &Path, archive_path: &Path) -> Result<(), String> {
@@ -633,6 +666,11 @@ impl App {
                         .max_height(details_height)
                         .show(ui, |ui| {
                     ui.label("This is a lasting change for this one game: it outranks later automatic detection until you choose \"Use the detected system again\". No game file is changed. To try a launch once without saving anything, use Try anyway on the Launch page.");
+                    if let Some(words) =
+                        against_the_game_itself(&current_system, source_code.as_deref(), selected)
+                    {
+                        ui.colored_label(ui.visuals().warn_fg_color, words);
+                    }
                     for line in super::folder_check::system_change_preview(
                         &current_system,
                         source_note,

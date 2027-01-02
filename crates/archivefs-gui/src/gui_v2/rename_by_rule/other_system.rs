@@ -37,9 +37,16 @@ pub(super) struct OtherSystem {
 /// that names a system names a different one than the game is filed under
 /// (a "microsoft_xbox360" folder inside an "xbox" folder). A folder that names
 /// the game's own system, or an equivalent name of it, means nothing is offered.
+///
+/// A folder's name only ever corrects another folder's: a game whose system
+/// was read from the game itself, found in a catalogue or chosen by the person
+/// is offered nothing ([`from_the_game`]).
 pub(super) fn other_system_hint(state: &RuleState, row: &RuleRow) -> Option<OtherSystem> {
     let filed = state.platform_of(&row.source);
     if filed.is_empty() || filed == crate::gui_v2::library::UNKNOWN_PLATFORM {
+        return None;
+    }
+    if state.system_from_the_game.contains(&row.source) {
         return None;
     }
     let (named, folder) =
@@ -59,6 +66,16 @@ pub(super) fn other_system_hint(state: &RuleState, row: &RuleRow) -> Option<Othe
             "It is filed under {filed_display}, but the folder it is in, \u{201c}{folder}\u{201d}, names {display}."
         ),
     })
+}
+
+/// Whether the game's system rests on more than where the game lies.
+pub(in crate::gui_v2) fn from_the_game(game: &crate::gui_v2::library::Game) -> bool {
+    game.dat_exact.is_some()
+        || game
+            .archive
+            .platform_source
+            .as_deref()
+            .is_some_and(|source| !archivefs_core::system_is_only_from_a_folder(source))
 }
 
 /// A PlayStation system, by the name the library shows for it.
@@ -137,6 +154,52 @@ mod tests {
             None
         );
         assert!(playstation("PS2") && playstation("PSP") && !playstation("Xbox"));
+    }
+
+    /// An Xbox 360 game, known from its disc image, in a folder named "xbox":
+    /// the folder's name is no reason to offer the Xbox.
+    #[test]
+    fn a_folder_name_never_speaks_against_what_the_game_itself_says() {
+        let path = "/games/xbox/Made Up Quest III (USA, Europe).zip";
+        for (source, offered) in [
+            ("confirmed_folder", true),
+            ("folder_alias", true),
+            ("folder_name_auto", true),
+            ("disc_image_layout", false),
+            ("header_identity", false),
+            ("registry_detector", false),
+            ("archive_member_structure", false),
+            ("verified_dat", false),
+            (archivefs_core::MANUAL_PLATFORM_SOURCE, false),
+        ] {
+            let library =
+                crate::gui_v2::library::Library::new(vec![archivefs_core::PersistedArchive {
+                    id: 1,
+                    source_folder_id: 1,
+                    relative_path: "xbox/Made Up Quest III (USA, Europe).zip".into(),
+                    absolute_path: path.into(),
+                    archive_kind: "zip".into(),
+                    display_name: "Made Up Quest III (USA, Europe)".into(),
+                    normalized_name: "made up quest iii".into(),
+                    size_bytes: Some(1),
+                    modified_time_unix_seconds: Some(1),
+                    platform: Some("Xbox360".into()),
+                    platform_source: Some(source.into()),
+                    last_known_health: "pending".into(),
+                    last_seen_at: "now".into(),
+                    last_verified_missing_at: None,
+                    identity_report: None,
+                }]);
+            let game = library.game(1).expect("the game");
+            let mut state = state_with(path, "Xbox360");
+            state.system_from_the_game = [game]
+                .into_iter()
+                .filter(|game| from_the_game(game))
+                .map(|game| game.archive.absolute_path.clone())
+                .collect();
+            let hint = other_system_hint(&state, &row(path));
+            assert_eq!(hint.is_some(), offered, "{source}: {hint:?}");
+        }
     }
 
     #[test]
