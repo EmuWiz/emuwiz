@@ -1190,8 +1190,15 @@ pub fn plan_first_matching_in(
         if saved_here.is_some() {
             first.checked_elsewhere += 1;
         }
-        // Only a check against several lists looks a saved checksum up.
-        if !pool.is_empty() {
+        // Only a check against several lists looks a saved checksum up. What is
+        // compared of a CHD or an RVZ is the disc inside, not the file, so the
+        // file's own checksum does not answer for them.
+        let disc_inside = archive.absolute_path.extension().is_some_and(|ext| {
+            ["chd", "rvz"]
+                .iter()
+                .any(|packed| ext.eq_ignore_ascii_case(packed))
+        });
+        if !pool.is_empty() && !disc_inside {
             let usable = |saved: &PersistedLibraryDatIdentity| {
                 super::saved_checksum::reason_to_read(&archive.absolute_path, saved).is_none()
             };
