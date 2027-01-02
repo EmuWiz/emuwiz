@@ -76,7 +76,10 @@ use super::model::IdentityProvider;
 use super::net_policy::EndpointRefusal;
 use super::romm::client::{REQUEST_TIMEOUT, RommRequestError, RommTransport};
 use super::romm::config::ValidatedRommSource;
-use super::romm::media_mapping::{ValidatedRommMediaMapping, resolve_romm_media_reference};
+use super::romm::media_mapping::{
+    RommMediaMapping, ValidatedRommMediaMapping, resolve_romm_media_reference,
+    validate_romm_media_mapping,
+};
 
 /// The box a thumbnail must fit inside. Matches the GUI's cover aspect closely
 /// enough that nothing is stretched: an image is scaled to fit, never to fill.
@@ -112,6 +115,13 @@ pub const ARTWORK_FORMAT_VERSION: u32 = 1;
 pub const ARTWORK_DIRECTORY_NAME: &str = "artwork";
 pub const THUMBNAIL_DIRECTORY_NAME: &str = "thumbnails";
 pub const INDEX_FILE_NAME: &str = "index.json";
+
+/// RomM serves its pictures from addresses with this folder in them.
+const MEDIA_FOLDER: &str = "/resources/";
+/// Fetched pictures compared with a folder, and how many must be the same.
+/// Some may have been replaced since.
+const SAMPLES: usize = 24;
+const PROOFS: usize = 4;
 
 /// How stale a recorded "last used" may get before a hit rewrites the index.
 ///
@@ -817,6 +827,69 @@ impl ArtworkCache {
         Ok(None)
     }
 
+    /// Finds the folder where a RomM on this computer keeps its pictures, so
+    /// that they can be read from there with nothing set up. A folder counts
+    /// only with proof that it is this server's: [`PROOFS`] pictures that were
+    /// fetched from the server earlier are the same as the files in it. With
+    /// too few fetched so far there is no proof, and no folder. Only reads.
+    pub fn find_media_folder(
+        &self,
+        server_id: &str,
+        records: &[&super::model::ExternalIdentityRecord],
+        folders: &[PathBuf],
+    ) -> Option<RommMediaMapping> {
+        let folders: Vec<&PathBuf> = folders.iter().filter(|folder| folder.is_dir()).collect();
+        if folders.is_empty() {
+            return None;
+        }
+        let kept: std::collections::HashSet<String> = self.keys(server_id).into_iter().collect();
+        // A kept picture, and the reference it was fetched from.
+        let mut samples = Vec::new();
+        for record in records {
+            let whole = ArtworkRequest::from_record(record);
+            for request in [whole, whole.without_large()] {
+                let key = Self::key_for(server_id, &request);
+                if let Some(reference) = request.large_reference.or(request.small_reference)
+                    && kept.contains(&key)
+                {
+                    samples.push((key, reference.split(['?', '#']).next().unwrap_or(reference)));
+                    break;
+                }
+            }
+            if samples.len() == SAMPLES {
+                break;
+            }
+        }
+        let (_, first) = samples.first()?;
+        let prefix = &first[..first.find(MEDIA_FOLDER)? + MEDIA_FOLDER.len() - 1];
+        folders.into_iter().find_map(|folder| {
+            let mapping = RommMediaMapping {
+                provider_prefix: prefix.to_string(),
+                local_root: folder.clone(),
+            };
+            let checked = validate_romm_media_mapping(&mapping).ok()?;
+            let same = samples
+                .iter()
+                .filter(|(key, reference)| {
+                    checked
+                        .resolve(reference)
+                        .ok()
+                        .flatten()
+                        .filter(|path| {
+                            fs::metadata(path)
+                                .is_ok_and(|it| it.len() <= MAX_ARTWORK_RESPONSE_BYTES as u64)
+                        })
+                        .and_then(|path| fs::read(path).ok())
+                        .and_then(|bytes| render_thumbnail(&bytes).ok())
+                        .zip(fs::read(self.thumbnail_path(key)).ok())
+                        .is_some_and(|(made, kept)| same_picture(&made.png, &kept))
+                })
+                .take(PROOFS)
+                .count();
+            (same == PROOFS).then_some(mapping)
+        })
+    }
+
     fn fetch_one<T: RommTransport>(
         &self,
         source: &ValidatedRommSource,
@@ -1405,6 +1478,28 @@ struct RenderedThumbnail {
     png: Vec<u8>,
     width: u32,
     height: u32,
+}
+
+/// Equal picture for picture; how the file was packed does not matter.
+fn same_picture(one: &[u8], other: &[u8]) -> bool {
+    let open = |bytes| {
+        image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+            .ok()
+            .map(|picture| picture.to_rgba8())
+    };
+    let (Some(one), Some(other)) = (open(one), open(other)) else {
+        return false;
+    };
+    if one.dimensions() != other.dimensions() {
+        return false;
+    }
+    let apart: u64 = one
+        .as_raw()
+        .iter()
+        .zip(other.as_raw())
+        .map(|(a, b)| u64::from(a.abs_diff(*b)))
+        .sum();
+    apart <= 2 * one.as_raw().len() as u64
 }
 
 /// Decodes a cover and renders a bounded thumbnail.

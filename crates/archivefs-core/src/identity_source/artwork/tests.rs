@@ -2080,3 +2080,54 @@ fn a_locally_resolved_cover_is_then_served_from_cache_offline() {
     assert_eq!(first.key, looked_up.key);
     assert_eq!(server.request_count(), 0);
 }
+
+/// RomM's own folder is found by itself, but only with proof that it belongs
+/// to this server: another RomM has other pictures under the same numbers.
+#[test]
+fn romms_folder_is_found_only_when_its_pictures_are_this_servers() {
+    use crate::identity_source::model::ExternalIdentityRecord;
+    let tree = Tree::new("find-folder");
+    let media = Tree::new("find-folder-media");
+    let other = Tree::new("find-folder-other");
+    let cache = tree.cache();
+    let records: Vec<ExternalIdentityRecord> = (1..=PROOFS as u32)
+        .map(|id| {
+            let file = format!("roms/149/{id}/cover/small.png");
+            let picture = synthetic_png(40 + id, 60);
+            write_media(&media.root, &file, &picture);
+            write_media(&other.root, &file, &synthetic_png(60, 40 + id));
+            let reference = format!("/assets/romm/resources/{file}?ts=2026-07-30 21:52:52");
+            cache
+                .fetch(
+                    &source(),
+                    &FakeArtworkServer::serving(picture),
+                    &request(&id.to_string(), Some(&reference), None),
+                    1_000,
+                    None,
+                )
+                .unwrap();
+            serde_json::from_value(serde_json::json!({
+                "provider": "romm", "server_id": SERVER, "provider_game_id": id.to_string(),
+                "provider_path": "", "regions": [], "hashes": [], "metadata_provider_ids": [],
+                "related_files": [], "sibling_game_ids": [], "imported_at_unix_seconds": 0,
+                "verification": "unmatched", "conflicts": [], "evidence": [],
+                "artwork": {"reference": reference, "small_reference": reference}
+            }))
+            .unwrap()
+        })
+        .collect();
+    let records: Vec<&ExternalIdentityRecord> = records.iter().collect();
+    let server = source().server_id().to_string();
+    let found = cache
+        .find_media_folder(&server, &records, &[other.root.clone(), media.root.clone()])
+        .expect("the folder with the same pictures");
+    assert_eq!(found.local_root, media.root);
+    assert_eq!(found.provider_prefix, "/assets/romm/resources");
+    let none = |records: &[&ExternalIdentityRecord], folder: &Path| {
+        cache
+            .find_media_folder(&server, records, &[folder.to_path_buf()])
+            .is_none()
+    };
+    assert!(none(&records, &other.root), "another server's pictures");
+    assert!(none(&records[1..], &media.root), "too few to be sure");
+}

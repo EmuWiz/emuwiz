@@ -387,6 +387,16 @@ pub(super) fn late_beside_games(
     late
 }
 
+/// Where a RomM on this computer usually keeps its pictures.
+fn romm_folders(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = ["/opt", "/srv", "/mnt/user/appdata"]
+        .iter()
+        .map(|parent| Path::new(parent).join("romm/resources"))
+        .collect();
+    folders.extend(home.map(|home| home.join("romm/resources")));
+    folders
+}
+
 /// Ends the detail of a picture that only the title speaks for.
 const BY_TITLE: &str = "; matched by title";
 
@@ -596,7 +606,8 @@ impl MediaIndex {
 
     /// Developer report: one line per game with a cover, to set two versions
     /// side by side: id, platform, verified or not, where the picture is
-    /// ("local", "romm-kept" for a copy on this computer, "romm-server"), its
+    /// ("local", "romm-folder" in RomM's own folder here, "romm-kept" for a
+    /// small copy on this computer, "romm-server"), its
     /// path or reference, and the game.
     pub fn cover_lines(&self, library: &Library, more: &HashMap<i64, Source>) -> String {
         use archivefs_core::identity_source::artwork::{ArtworkCache, ArtworkRequest};
@@ -604,6 +615,17 @@ impl MediaIndex {
             .keys(&self.server)
             .into_iter()
             .collect();
+        let folder = self
+            .settings
+            .source
+            .media_mapping
+            .as_ref()
+            .and_then(|mapping| {
+                archivefs_core::identity_source::romm::media_mapping::validate_romm_media_mapping(
+                    mapping,
+                )
+                .ok()
+            });
         let mut out = String::new();
         for game in &library.games {
             let id = game.archive.id;
@@ -623,7 +645,16 @@ impl MediaIndex {
                         .or(request.public_reference)
                         .unwrap_or_default();
                     (
-                        if here { "romm-kept" } else { "romm-server" },
+                        if folder.as_ref().is_some_and(|folder| {
+                            let file = reference.split(['?', '#']).next().unwrap_or_default();
+                            matches!(folder.resolve(file), Ok(Some(_)))
+                        }) {
+                            "romm-folder"
+                        } else if here {
+                            "romm-kept"
+                        } else {
+                            "romm-server"
+                        },
                         reference.to_string(),
                     )
                 }
@@ -1023,6 +1054,31 @@ impl MediaIndex {
                     }
                     for path in &ambiguous {
                         records.remove(path);
+                    }
+                    if index.settings.source.media_mapping.is_none() {
+                        let folders: Vec<PathBuf> = romm_folders(home.as_deref())
+                            .into_iter()
+                            .filter(|folder| take(folder))
+                            .collect();
+                        let some: Vec<&ExternalIdentityRecord> =
+                            records.values().map(Arc::as_ref).collect();
+                        // For this index only; the settings file stays as it is.
+                        index.settings.source.media_mapping =
+                            archivefs_core::identity_source::artwork::ArtworkCache::new(
+                                &root,
+                                IdentityProvider::Romm,
+                            )
+                            .find_media_folder(
+                                &index.server,
+                                &some,
+                                &folders,
+                            );
+                        if let Some(found) = &index.settings.source.media_mapping {
+                            index.fallback_sources.push_str(&format!(
+                                " RomM: its pictures are read from {}.",
+                                found.local_root.display()
+                            ));
+                        }
                     }
                 }
                 Err(error) => {
