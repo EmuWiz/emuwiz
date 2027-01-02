@@ -1290,7 +1290,11 @@ pub fn plan_first_matching_in(
         } else if saved_here.is_some() {
             first.checked_elsewhere += 1;
         }
-        if saved_here.is_some()
+        // A game that stands by an older revision goes last whatever is saved
+        // for it: after an update of many lists that is most of the library,
+        // so nothing is asked for those.
+        if !stands
+            && saved_here.is_some()
             && db
                 .saved_dat_evidence_status_for(catalogues, archive.id)
                 .is_ok_and(|rows| rows.iter().any(answered_for_its_system))
@@ -1306,7 +1310,7 @@ pub fn plan_first_matching_in(
             super::carried_answers::own_checksum_answers(platform, &archive.absolute_path);
         let zip = is_zip(&archive.absolute_path);
         let small = size_bytes.is_some_and(|size| size <= SMALL_ZIP);
-        if !pool.is_empty() && by_checksum && (!zip || small) {
+        if !stands && !pool.is_empty() && by_checksum && (!zip || small) {
             let usable = |saved: &PersistedLibraryDatIdentity| {
                 super::saved_checksum::reason_to_read(&archive.absolute_path, saved).is_none()
             };
