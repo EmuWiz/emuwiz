@@ -1084,7 +1084,10 @@ fn guarded(
     // and is not held. One the engine itself ended says why: nothing else
     // was running.
     let held = match run.as_ref().map(|r| r.stopped.as_ref()) {
-        Ok(Some(super::reaudit::ReauditStop::Interrupted(reason))) => {
+        // Another program holds the library for a moment: that is other work.
+        Ok(Some(super::reaudit::ReauditStop::Interrupted(reason)))
+            if !reason.contains("database is locked") =>
+        {
             Some(why.unwrap_or_else(|| AutoPassHeld::Failed(reason.clone())))
         }
         Ok(Some(_)) => Some(why.unwrap_or(AutoPassHeld::Busy)),

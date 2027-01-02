@@ -4971,6 +4971,12 @@ fn run_locked(
                 .is_some_and(|t| t.saved == 0 && !notes.is_empty())
                 .then(|| library_takes_nothing(database_path))
                 .flatten();
+            if unsaved.is_some() {
+                // Nothing of it is in the library: it stays planned.
+                let mine: HashSet<i64> = set.iter().map(|item| item.archive_id).collect();
+                report.finished.retain(|(_, id)| !mine.contains(id));
+                report.saved_games.retain(|id| !mine.contains(id));
+            }
             let mut block_failure = None;
             let stop = match (&outcome.totals, outcome.failure) {
                 _ if unsaved.is_some() => unsaved.map(ReauditStop::Interrupted),
@@ -4994,6 +5000,8 @@ fn run_locked(
             if let Some(reason) = &block_failure
                 && set.len() > 1
                 && !passes_by_itself(reason)
+                // Never a second network read the person did not confirm.
+                && !set.iter().any(|item| item.remote)
                 && set.iter().all(|item| its_folder_is_there(&item.path))
             {
                 crate::phase_log::mark(&format!(
