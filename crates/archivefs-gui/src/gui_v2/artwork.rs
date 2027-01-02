@@ -384,27 +384,31 @@ impl Artwork {
                     // still have to be listed are read after it, so a slow
                     // drive never holds the index back.
                     let add_late = |index: &MediaIndex| {
-                        let late = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            crate::gui_v2::media_sources::late_beside_games(
-                                index,
-                                &request.library,
-                                &request.stop,
-                            )
-                        }))
-                        .unwrap_or_default();
+                        let Ok(late) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                crate::gui_v2::media_sources::late_beside_games(
+                                    index,
+                                    &request.library,
+                                    &request.stop,
+                                )
+                            }))
+                        else {
+                            return false;
+                        };
                         if !request.stop.load(Ordering::Relaxed)
                             && !late.is_empty()
                             && index.late.set(late).is_ok()
                         {
                             context.request_repaint();
                         }
+                        true
                     };
-                    add_late(&index);
+                    let looked_through = add_late(&index);
                     if request.stop.load(Ordering::Relaxed) {
                         continue;
                     }
                     if !index.left_for_later {
-                        index.complete.store(true, Ordering::Release);
+                        index.complete.store(looked_through, Ordering::Release);
                         context.request_repaint();
                         continue;
                     }
@@ -430,9 +434,9 @@ impl Artwork {
                         break;
                     }
                     context.request_repaint();
-                    add_late(&full);
+                    let looked_through = add_late(&full);
                     if !request.stop.load(Ordering::Relaxed) {
-                        full.complete.store(true, Ordering::Release);
+                        full.complete.store(looked_through, Ordering::Release);
                         context.request_repaint();
                     }
                 }

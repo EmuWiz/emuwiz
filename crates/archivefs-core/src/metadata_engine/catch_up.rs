@@ -3,7 +3,7 @@
 //! limits are on top of each provider's own, and apply only to the automatic
 //! work, never to "Get artwork" pressed by the person.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -31,6 +31,10 @@ pub struct CatchUpSettings {
     /// it. Over as soon as it can be read again.
     #[serde(default)]
     pub without_romm: bool,
+    /// Providers not known to be free that the person lets the search for
+    /// missing covers ask all the same.
+    #[serde(default)]
+    pub cost_agreed: BTreeSet<Provider>,
 }
 
 /// What [`CatchUpSettings::daily_total`] is until the person changes it.
@@ -52,6 +56,7 @@ impl Default for CatchUpSettings {
             daily_limits: BTreeMap::new(),
             daily_total: daily_total(),
             without_romm: false,
+            cost_agreed: BTreeSet::new(),
         }
     }
 }

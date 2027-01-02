@@ -6,10 +6,10 @@
 
 use super::App;
 use super::get_artwork::{Catalogues, Refusals, back_off_seconds, evidence_with, finished};
-use super::library::Library;
+use super::library::{Game, Library};
 use super::media_sources::{Kind, MediaIndex, RommList, Source};
 use archivefs_core::PersistedArchive;
-use archivefs_core::metadata_aggregation::{AggregationInput, AssetKind, Provider};
+use archivefs_core::metadata_aggregation::{AggregationInput, AssetKind, MetadataField, Provider};
 use archivefs_core::metadata_engine::{
     EngineLock,
     assets::AssetCache,
@@ -19,6 +19,7 @@ use archivefs_core::metadata_engine::{
     limiter::{Priority, RequestLimiter},
     now_unix,
     policy::{ProviderPolicy, load_policy},
+    provider_registry::is_free,
     room_left,
     runner::{RunSettings, engine_root, with_engine},
     store::{MetadataStore, RecordState, add_candidates},
@@ -37,6 +38,11 @@ const GROUP: usize = 20;
 const NOBODY: usize = 5;
 /// Free space below which no picture is fetched.
 const KEEP_FREE: u64 = 20 * 1024 * 1024 * 1024;
+/// A game somebody did not answer for is asked about again after this.
+const PARTLY_AGAIN: u64 = 24 * 3600;
+/// Raised when EmuWiz itself can find more with the same providers: every game
+/// is then asked about once more.
+const SEARCH_VERSION: u32 = 1;
 /// Between two looks for games that have come to need a cover.
 const LOOK_AGAIN: u64 = 3600;
 /// While it waits for a limit or a provider.
@@ -71,21 +77,47 @@ pub(super) fn line() -> String {
         .clone()
 }
 
-/// The same for a path in every version of EmuWiz (FNV-1a).
+/// A game to ask about, by its content: a copy, a move or a new name does not
+/// make it another game.
+struct Wanted {
+    archive: PersistedArchive,
+    key: String,
+}
+
+/// The engine's own key for a game: its content, or its place while that is
+/// not known.
+fn key_of(game: &Game) -> String {
+    game.dat_exact_hashes
+        .as_ref()
+        .and_then(|hashes| hashes.sha1.as_deref())
+        .and_then(GameKey::from_sha1)
+        .unwrap_or_else(|| GameKey::from_path(&game.archive.absolute_path))
+        .as_str()
+        .to_string()
+}
+
 fn mark(path: &Path) -> u64 {
     use std::os::unix::ffi::OsStrExt;
-    path.as_os_str()
-        .as_bytes()
-        .iter()
-        .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-            (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
-        })
+    hash_of(path.as_os_str().as_bytes())
+}
+
+/// The system decides what is asked for, so another one is another question.
+fn mark_game(game: &Wanted) -> u64 {
+    let platform = game.archive.platform.as_deref().unwrap_or_default();
+    hash_of(format!("{}|{platform}", game.key).as_bytes())
+}
+
+/// The same in every version of EmuWiz (FNV-1a).
+fn hash_of(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+    })
 }
 
 #[derive(Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 struct Head {
     asked_with: Vec<Provider>,
-    since: u64,
+    version: u32,
 }
 
 #[derive(Default, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
@@ -94,35 +126,48 @@ struct Put {
     not_before: u64,
 }
 
-/// Which games were asked about already, with which providers. Asking starts
-/// over when the person allows other providers, and after `valid` seconds.
+/// Which games were asked about already and when, with which providers. A
+/// game is not asked about again unless the person allows other providers or
+/// the search itself changes.
 struct Kept {
     log: std::fs::File,
     waiting: PathBuf,
     passed: HashSet<u64>,
-    again: HashSet<u64>,
+    /// Not answered for in full, with the day it was asked.
+    again: HashMap<u64, u64>,
     put: Put,
 }
 
 impl Kept {
-    fn open(root: &Path, asked_with: &[Provider], now: u64, valid: u64) -> Result<Self, String> {
+    fn open(root: &Path, asked_with: &[Provider]) -> Result<Self, String> {
         let file = root.join(PASSED);
         let waiting = root.join(WAITING);
         let text = std::fs::read_to_string(&file).unwrap_or_default();
         let mut lines = text.lines();
         let head: Option<Head> = lines.next().and_then(|l| serde_json::from_str(l).ok());
-        let holds = head
-            .is_some_and(|head| head.asked_with == asked_with && now < head.since + valid.max(1));
-        let (mut passed, mut again) = (HashSet::new(), HashSet::new());
+        let wanted = Head {
+            asked_with: asked_with.to_vec(),
+            version: SEARCH_VERSION,
+        };
+        let holds = head.is_some_and(|head| head == wanted);
+        let (mut passed, mut again) = (HashSet::new(), HashMap::new());
         let mut put = Put::default();
         if holds {
             for line in lines {
-                let (set, hash) = match line.strip_prefix('~') {
-                    Some(hash) => (&mut again, hash),
-                    None => (&mut passed, line),
+                let (partly, line) = match line.strip_prefix('~') {
+                    Some(line) => (true, line),
+                    None => (false, line),
                 };
-                if let Ok(hash) = u64::from_str_radix(hash, 16) {
-                    set.insert(hash);
+                let Some((hash, at)) = line.split_once(' ') else {
+                    continue;
+                };
+                let (Ok(hash), Ok(at)) = (u64::from_str_radix(hash, 16), at.parse()) else {
+                    continue;
+                };
+                if partly {
+                    again.insert(hash, at);
+                } else {
+                    passed.insert(hash);
                 }
             }
             put = std::fs::read(&waiting)
@@ -130,11 +175,7 @@ impl Kept {
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                 .unwrap_or_default();
         } else {
-            let head = Head {
-                asked_with: asked_with.to_vec(),
-                since: now,
-            };
-            let head = serde_json::to_string(&head).map_err(|error| error.to_string())?;
+            let head = serde_json::to_string(&wanted).map_err(|error| error.to_string())?;
             std::fs::create_dir_all(root)
                 .and_then(|()| std::fs::write(&file, format!("{head}\n")))
                 .and_then(|()| std::fs::write(&waiting, "{\"failures\":0,\"not_before\":0}"))
@@ -153,26 +194,31 @@ impl Kept {
         })
     }
 
-    fn is_due(&self, path: &Path) -> bool {
-        !self.passed.contains(&mark(path))
+    fn is_due(&self, game: &Wanted, now: u64) -> bool {
+        let hash = mark_game(game);
+        !self.passed.contains(&hash)
+            && self
+                .again
+                .get(&hash)
+                .is_none_or(|at| now >= at.saturating_add(PARTLY_AGAIN))
     }
 
     /// Games never asked about come before those somebody did not answer for.
-    fn in_order(&self, mut games: Vec<PersistedArchive>) -> Vec<PersistedArchive> {
-        games.sort_by_key(|game| self.again.contains(&mark(&game.absolute_path)));
+    fn in_order(&self, mut games: Vec<Wanted>) -> Vec<Wanted> {
+        games.sort_by_key(|game| self.again.contains_key(&mark_game(game)));
         games
     }
 
-    fn note(&mut self, path: &Path, done: bool) -> Result<(), String> {
-        let hash = mark(path);
+    fn note(&mut self, game: &Wanted, done: bool, now: u64) -> Result<(), String> {
+        let hash = mark_game(game);
         let new = if done {
             self.passed.insert(hash)
         } else {
-            self.again.insert(hash)
+            self.again.insert(hash, now) != Some(now)
         };
         if new {
             let sign = if done { "" } else { "~" };
-            writeln!(self.log, "{sign}{hash:016x}").map_err(|error| error.to_string())?;
+            writeln!(self.log, "{sign}{hash:016x} {now}").map_err(|error| error.to_string())?;
         }
         Ok(())
     }
@@ -204,10 +250,10 @@ fn answer_of(report: &ScrapeReport) -> Answer {
     if finished(report) {
         return Answer::Finished;
     }
-    // Libretro's lookup makes no request, so only a picture that came says
-    // that it could be reached.
+    // Libretro's and RomM's lookups make no request, so only a picture that
+    // came says that somebody could be reached.
     let answered = report.steps.iter().any(|(provider, step)| {
-        *provider != Provider::LibretroThumbnails
+        !matches!(provider, Provider::LibretroThumbnails | Provider::Romm)
             && matches!(
                 step,
                 ProviderStep::Used {
@@ -241,15 +287,15 @@ enum Went {
     Until(u64),
 }
 
-type Tell<'a> = dyn FnMut(&PersistedArchive, Answer) -> bool + 'a;
+type Tell<'a> = dyn FnMut(&Wanted, Answer) -> bool + 'a;
 
 /// Works through `games`. `ask` is given the games still to do, a group at a
 /// time, tells each answer, and ends the group when told `false`.
 fn pass(
     kept: &mut Kept,
-    games: Vec<PersistedArchive>,
+    games: Vec<Wanted>,
     now: &dyn Fn() -> u64,
-    ask: &mut dyn FnMut(&[PersistedArchive], &mut Tell<'_>) -> Result<Went, String>,
+    ask: &mut dyn FnMut(&[Wanted], &mut Tell<'_>) -> Result<Went, String>,
 ) -> Result<Ended, String> {
     let games = kept.in_order(games);
     let (mut at, mut nobody) = (0, 0);
@@ -266,7 +312,7 @@ fn pass(
             } else {
                 0
             };
-            if let Err(error) = kept.note(&game.absolute_path, answer == Answer::Finished) {
+            if let Err(error) = kept.note(game, answer == Answer::Finished, now()) {
                 failed = Some(error);
             }
             give_up = answer == Answer::Refused || nobody >= NOBODY;
@@ -303,7 +349,7 @@ fn wanted(
     kept: &Kept,
     added: &Added,
     romm: &Romm,
-) -> Vec<PersistedArchive> {
+) -> Vec<Wanted> {
     let away = index.late.get().map(|late| &late.not_looked);
     library
         .games
@@ -313,12 +359,14 @@ fn wanted(
                 && index.source(game.archive.id, Kind::Cover).is_none()
                 && !away.is_some_and(|away| away.contains(&game.archive.id))
                 && !romm.holds(&game.archive.absolute_path)
-                && !added
-                    .get(&game.archive.absolute_path)
-                    .is_some_and(|entry| entry.undone)
-                && kept.is_due(&game.archive.absolute_path)
         })
-        .map(|game| game.archive.clone())
+        .map(|game| Wanted {
+            archive: game.archive.clone(),
+            key: key_of(game),
+        })
+        .filter(|game| {
+            !added.get(&game.key).is_some_and(|entry| entry.undone) && kept.is_due(game, now_unix())
+        })
         .collect()
 }
 
@@ -432,7 +480,8 @@ struct Entry {
     undone: bool,
 }
 
-type Added = BTreeMap<PathBuf, Entry>;
+/// By the engine's key: identical copies share one record and one cover.
+type Added = BTreeMap<String, Entry>;
 
 fn read_added(root: &Path) -> Added {
     std::fs::read_to_string(root.join(ADDED))
@@ -442,7 +491,7 @@ fn read_added(root: &Path) -> Added {
         .fold(Added::new(), |mut added, mut entry| {
             // A cover that came at a later look adds to the first one.
             if !entry.undone
-                && let Some(first) = added.get(&entry.game)
+                && let Some(first) = added.get(&entry.key)
                 && !first.undone
             {
                 for provider in &first.answers {
@@ -453,7 +502,7 @@ fn read_added(root: &Path) -> Added {
                 entry.cover = entry.cover.or_else(|| first.cover.clone());
                 entry.from = entry.from.or(first.from);
             }
-            added.insert(entry.game.clone(), entry);
+            added.insert(entry.key.clone(), entry);
             added
         })
 }
@@ -472,13 +521,39 @@ fn write_added(root: &Path, entry: &Entry) -> Result<(), String> {
 /// file in the picture store and the answers stored with it. What the person
 /// confirmed or chose since stays. These games are not looked up again.
 /// Returns the number of covers removed.
-fn undo(root: &Path, only: Option<&Path>) -> Result<usize, String> {
+/// What was stored for a game before the search came to it.
+#[derive(Debug, Default, PartialEq)]
+struct Before {
+    /// The person chose its cover.
+    chosen: bool,
+    /// Providers that had answered already; not this search's to take back.
+    answers: Vec<Provider>,
+}
+
+impl Before {
+    /// Under its place and under its content: a renamed game or a copy is
+    /// known only by the second.
+    fn of(store: &MetadataStore, key: &GameKey, place: &Path) -> Result<Self, String> {
+        let mut before = Self::default();
+        for record in store
+            .find(None, place)?
+            .into_iter()
+            .chain([store.load(key)?])
+        {
+            before.chosen |= record.manual_assets.contains_key(&AssetKind::CoverFront);
+            before.answers.extend(record.providers.keys());
+        }
+        Ok(before)
+    }
+}
+
+fn undo(root: &Path, only: Option<&str>) -> Result<usize, String> {
     let _wanted = EngineLock::wait_for_job(root, Duration::from_secs(60));
     let _job = EngineLock::try_job(root)?;
     let (store, assets) = (MetadataStore::new(root), AssetCache::new(root));
     let mut removed = 0;
     for entry in read_added(root).into_values() {
-        if entry.undone || only.is_some_and(|only| only != entry.game) {
+        if entry.undone || only.is_some_and(|only| only != entry.key) {
             continue;
         }
         let Some(key) = GameKey::parse(&entry.key) else {
@@ -504,6 +579,20 @@ fn undo(root: &Path, only: Option<&Path>) -> Result<usize, String> {
         }
         store.update(&key, |record| {
             for provider in &entry.answers {
+                // The person has used the answer since: for its details, or
+                // for another picture that is here.
+                let used_since = record.providers.get(provider).is_some_and(|held| {
+                    held.fields
+                        .keys()
+                        .any(|field| *field != MetadataField::Title)
+                        || held.assets.iter().any(|picture| {
+                            picture.kind != AssetKind::CoverFront
+                                && assets.cached(&key, *provider, picture).is_some()
+                        })
+                });
+                if used_since {
+                    continue;
+                }
                 if record.providers.get(provider).is_some_and(|held| {
                     matches!(
                         held.state,
@@ -527,12 +616,12 @@ fn undo(root: &Path, only: Option<&Path>) -> Result<usize, String> {
 }
 
 /// The covers added and not removed, by game file, for the pages.
-static SHOWN: Mutex<BTreeMap<PathBuf, Provider>> = Mutex::new(BTreeMap::new());
+static SHOWN: Mutex<BTreeMap<String, Provider>> = Mutex::new(BTreeMap::new());
 /// Covers were removed: the index in use still names them.
 static REMOVED: AtomicBool = AtomicBool::new(false);
 static REMOVING: AtomicBool = AtomicBool::new(false);
 
-fn shown() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Provider>> {
+fn shown() -> std::sync::MutexGuard<'static, BTreeMap<String, Provider>> {
     SHOWN
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -542,11 +631,11 @@ fn show_all(added: &Added) {
     *shown() = added
         .values()
         .filter(|entry| !entry.undone && entry.cover.is_some())
-        .filter_map(|entry| Some((entry.game.clone(), entry.from?)))
+        .filter_map(|entry| Some((entry.key.clone(), entry.from?)))
         .collect();
 }
 
-fn remove_in_background(only: Option<PathBuf>, wake: egui::Context) {
+fn remove_in_background(only: Option<String>, wake: egui::Context) {
     if REMOVING.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -567,8 +656,9 @@ fn remove_in_background(only: Option<PathBuf>, wake: egui::Context) {
 }
 
 /// On a game's page: where its automatic cover came from, and its Undo.
-pub(super) fn show_added(ui: &mut egui::Ui, game: &Path) {
-    let Some(from) = shown().get(game).copied() else {
+pub(super) fn show_added(ui: &mut egui::Ui, game: &Game) {
+    let key = key_of(game);
+    let Some(from) = shown().get(&key).copied() else {
         return;
     };
     ui.horizontal_wrapped(|ui| {
@@ -579,10 +669,12 @@ pub(super) fn show_added(ui: &mut egui::Ui, game: &Path) {
         let idle = !REMOVING.load(Ordering::Acquire);
         if ui
             .add_enabled(idle, egui::Button::new("Remove this cover"))
-            .on_hover_text("It is not looked up again automatically.")
+            .on_hover_text(
+                "Also removed from identical copies of this game. It is not looked up again automatically.",
+            )
             .clicked()
         {
-            remove_in_background(Some(game.to_path_buf()), ui.ctx().clone());
+            remove_in_background(Some(key), ui.ctx().clone());
         }
     });
 }
@@ -711,16 +803,20 @@ pub(super) struct State {
     ask_remove: bool,
 }
 
-/// RomM answers from its copy on this computer, already in the index.
-fn askable(policy: &ProviderPolicy) -> Vec<Provider> {
+/// RomM answers from its copy on this computer, already in the index. One that
+/// may charge waits for the person's yes.
+fn askable(policy: &ProviderPolicy, settings: &CatchUpSettings) -> Vec<Provider> {
     let mut providers = policy.askable_order();
-    providers.retain(|provider| *provider != Provider::Romm);
+    providers.retain(|provider| {
+        *provider != Provider::Romm
+            && (is_free(*provider) || settings.cost_agreed.contains(provider))
+    });
     providers
 }
 
-/// When the last of these pauses is over, if all of them are short.
+/// When the last of the short pauses is over.
 fn short_pause(ends: impl Iterator<Item = u64>, now: u64) -> Option<u64> {
-    ends.max().filter(|end| *end <= now + SHORT_PAUSE)
+    ends.filter(|end| *end <= now + SHORT_PAUSE).max()
 }
 
 fn run(
@@ -757,14 +853,14 @@ fn run(
         return Err("one of your picture folders is not available".into());
     }
     let policy = load_policy(&root)?;
-    let asked_with = askable(&policy);
+    let asked_with = askable(&policy, &settings);
     if asked_with.is_empty() {
         say("No provider may be asked for missing covers.".into());
         return Ok(Ended::Done);
     }
     asked().0.clone_from(&asked_with);
     let started = now_unix();
-    let mut kept = Kept::open(&root, &asked_with, started, policy.not_found_seconds())?;
+    let mut kept = Kept::open(&root, &asked_with)?;
     if kept.put.not_before > started {
         return Ok(Ended::NotBefore(kept.put.not_before));
     }
@@ -834,7 +930,7 @@ fn run(
             return Ok(Went::On(0));
         }
         // The person changed who may be asked: started again with those.
-        if askable(&load_policy(&root)?) != asked_with {
+        if askable(&load_policy(&root)?, &CatchUpSettings::load(&root)) != asked_with {
             return Ok(Went::Stopped);
         }
         let (mut went, mut stopped) = (0, false);
@@ -848,7 +944,12 @@ fn run(
             },
             &mut |_| {},
             |scraper, store, policy| {
-                for game in group {
+                // RomM's copy costs no request and may hold the picture.
+                let mut may_ask = asked_with.clone();
+                may_ask.push(Provider::Romm);
+                scraper.ask_only(may_ask);
+                for wanted in group {
+                    let game = &wanted.archive;
                     archivefs_core::dat::auto_identify::pace_for_a_person(&mut since, &never);
                     if EngineLock::job_is_wanted() || others_first() {
                         break;
@@ -868,13 +969,18 @@ fn run(
                     if settings.daily_total.is_some_and(|total| used >= total) {
                         break;
                     }
-                    let had: Vec<Provider> = store
-                        .find(None, &game.absolute_path)
-                        .ok()
-                        .flatten()
-                        .map(|record| record.providers.keys().copied().collect())
-                        .unwrap_or_default();
-                    let answer = match evidence_with(game, &mut catalogues) {
+                    let evidence = evidence_with(game, &mut catalogues);
+                    let before = evidence
+                        .as_ref()
+                        .map_err(Clone::clone)
+                        .and_then(|evidence| Before::of(store, &evidence.key, &game.absolute_path));
+                    let answer = match evidence {
+                        // Not known what is there already: left alone.
+                        _ if before.is_err() => Answer::Partly,
+                        // The person chose this cover.
+                        Ok(_) if before.as_ref().is_ok_and(|before| before.chosen) => {
+                            Answer::Skipped
+                        }
                         // No longer verified: nothing is asked on a guess.
                         Ok(evidence) if evidence.verified.is_none() => Answer::Skipped,
                         Ok(evidence) => match scraper.scrape_game(
@@ -893,7 +999,11 @@ fn run(
                                     answers = record
                                         .providers
                                         .keys()
-                                        .filter(|provider| !had.contains(provider))
+                                        .filter(|provider| {
+                                            !before.as_ref().is_ok_and(|before| {
+                                                before.answers.contains(provider)
+                                            })
+                                        })
                                         .copied()
                                         .collect();
                                 }
@@ -922,7 +1032,7 @@ fn run(
                                 }
                                 if let Some(cover) = fetched {
                                     shown().insert(
-                                        game.absolute_path.clone(),
+                                        report.key.as_str().to_string(),
                                         cover.provenance.provider,
                                     );
                                 }
@@ -968,7 +1078,7 @@ fn run(
                     say(format!(
                         "Looking for missing covers: {looked} of {total} games, {covers} found."
                     ));
-                    if !tell(game, answer) || unrecorded.is_some() {
+                    if !tell(wanted, answer) || unrecorded.is_some() {
                         break;
                     }
                 }
@@ -1173,7 +1283,14 @@ mod tests {
 
     const WITH: [Provider; 1] = [Provider::LibretroThumbnails];
 
-    fn game(id: i64) -> PersistedArchive {
+    fn game(id: i64) -> Wanted {
+        Wanted {
+            key: id.to_string(),
+            archive: archive(id),
+        }
+    }
+
+    fn archive(id: i64) -> PersistedArchive {
         PersistedArchive {
             id,
             source_folder_id: 1,
@@ -1199,18 +1316,27 @@ mod tests {
         ids: std::ops::Range<i64>,
         answer: impl Fn(i64) -> Answer,
     ) -> (Vec<i64>, Ended) {
-        let mut kept = Kept::open(root, &WITH, 1000, 100).unwrap();
+        one_pass_at(1000, root, ids, answer)
+    }
+
+    fn one_pass_at(
+        now: u64,
+        root: &Path,
+        ids: std::ops::Range<i64>,
+        answer: impl Fn(i64) -> Answer,
+    ) -> (Vec<i64>, Ended) {
+        let mut kept = Kept::open(root, &WITH).unwrap();
         let due = ids
             .map(game)
-            .filter(|game| kept.is_due(&game.absolute_path))
+            .filter(|game| kept.is_due(game, now))
             .collect();
         let mut asked = Vec::new();
-        let ended = pass(&mut kept, due, &|| 1000, &mut |group, tell| {
+        let ended = pass(&mut kept, due, &|| now, &mut |group, tell| {
             let mut went = 0;
             for game in group {
-                asked.push(game.id);
+                asked.push(game.archive.id);
                 went += 1;
-                if !tell(game, answer(game.id)) {
+                if !tell(game, answer(game.archive.id)) {
                     break;
                 }
             }
@@ -1233,13 +1359,23 @@ mod tests {
         });
         assert_eq!(asked, (0..120).collect::<Vec<_>>());
         assert_eq!(ended, Ended::Done);
-        // A new game comes before the one left over.
-        let (asked, _) = one_pass(root.path(), 0..121, |_| Answer::Finished);
-        assert_eq!(asked, [120, 3]);
+        // The one left over waits a day, and a new game comes before it.
         assert!(
-            one_pass(root.path(), 0..121, |_| Answer::Finished)
+            one_pass(root.path(), 0..120, |_| Answer::Finished)
                 .0
                 .is_empty()
+        );
+        let (asked, _) = one_pass_at(1000 + PARTLY_AGAIN, root.path(), 0..121, |_| {
+            Answer::Finished
+        });
+        assert_eq!(asked, [120, 3]);
+        // Never again, however long it is, while nothing changed.
+        assert!(
+            one_pass_at(1000 + 1000 * PARTLY_AGAIN, root.path(), 0..121, |_| {
+                Answer::Finished
+            })
+            .0
+            .is_empty()
         );
     }
 
@@ -1264,18 +1400,19 @@ mod tests {
     }
 
     #[test]
-    fn other_providers_or_enough_time_start_it_over() {
+    fn only_other_providers_or_another_system_start_it_over() {
         let root = tempfile::tempdir().unwrap();
         one_pass(root.path(), 0..3, |_| Answer::Finished);
-        let due = |with: &[Provider], now| {
-            Kept::open(root.path(), with, now, 100)
-                .unwrap()
-                .is_due(Path::new("/fixture/1.gba"))
+        let due = |with: &[Provider], game: &Wanted| {
+            Kept::open(root.path(), with).unwrap().is_due(game, 1001)
         };
-        assert!(!due(&WITH, 1099));
-        assert!(due(&WITH, 1100));
-        one_pass(root.path(), 0..3, |_| Answer::Finished);
-        assert!(due(&[Provider::Igdb], 1001));
+        // A new name or place is the same game.
+        let mut moved = game(1);
+        moved.archive.absolute_path = "/fixture/elsewhere/one.gba".into();
+        assert!(!due(&WITH, &moved));
+        moved.archive.platform = Some("Game Boy".into());
+        assert!(due(&WITH, &moved));
+        assert!(due(&[Provider::Igdb], &game(1)));
     }
 
     #[test]
@@ -1315,13 +1452,13 @@ mod tests {
     #[test]
     fn the_daily_limit_waits_without_counting_as_a_failure() {
         let root = tempfile::tempdir().unwrap();
-        let mut kept = Kept::open(root.path(), &WITH, 1000, 100).unwrap();
+        let mut kept = Kept::open(root.path(), &WITH).unwrap();
         let ended = pass(&mut kept, vec![game(1)], &|| 1000, &mut |_, _| {
             Ok(Went::Until(86_400))
         });
         assert_eq!(ended, Ok(Ended::NotBefore(86_400)));
         assert_eq!(kept.put, Put::default());
-        assert!(kept.is_due(Path::new("/fixture/1.gba")));
+        assert!(kept.is_due(&game(1), 1000));
     }
 
     /// A stored cover with its record, as the search leaves it.
@@ -1376,7 +1513,7 @@ mod tests {
         let two = added(root, "two", RecordState::Accepted);
         let own = added(root, "own", RecordState::Confirmed { at_unix_seconds: 2 });
         let there = |entry: &Entry| entry.cover.as_ref().unwrap().is_file();
-        assert_eq!(undo(root, Some(&one.game)), Ok(1));
+        assert_eq!(undo(root, Some(&one.key)), Ok(1));
         assert!(!there(&one) && there(&two) && there(&own));
         assert_eq!(undo(root, None), Ok(1));
         assert!(!there(&two) && there(&own));
@@ -1429,7 +1566,9 @@ mod tests {
     fn only_a_short_pause_is_waited_for() {
         assert_eq!(short_pause([].into_iter(), 100), None);
         assert_eq!(short_pause([130, 160].into_iter(), 100), Some(160));
-        assert_eq!(short_pause([130, 100 + 3600].into_iter(), 100), None);
+        // One that is away for an hour does not keep the others from answering.
+        assert_eq!(short_pause([130, 3700].into_iter(), 100), Some(130));
+        assert_eq!(short_pause([3700].into_iter(), 100), None);
     }
 
     #[test]
@@ -1489,5 +1628,69 @@ mod tests {
         let said = asked_words(&may, &may[..1]).unwrap();
         assert!(!said.contains(may[1].label()), "{said}");
         assert!(said.contains(may[0].label()), "{said}");
+    }
+
+    #[test]
+    fn an_answer_the_person_used_since_survives_undo() {
+        use archivefs_core::metadata_engine::provider::AssetReference;
+        let folder = tempfile::tempdir().unwrap();
+        let root = folder.path();
+        let entry = added(root, "one", RecordState::Accepted);
+        let key = GameKey::parse(&entry.key).unwrap();
+        let store = MetadataStore::new(root);
+        let assets = AssetCache::new(root);
+        let screenshot = AssetReference {
+            kind: AssetKind::Screenshot,
+            url: "https://example.invalid/shot.png".into(),
+            region: None,
+        };
+        // "Get artwork" fetched a screenshot from the same answer.
+        let file = assets.stem_for_test(&key, Provider::LibretroThumbnails, &screenshot);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file.with_extension("png"), "shot").unwrap();
+        store
+            .update(&key, |record| {
+                let held = record
+                    .providers
+                    .get_mut(&Provider::LibretroThumbnails)
+                    .unwrap();
+                held.assets.push(screenshot);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(undo(root, None), Ok(1));
+        assert!(!entry.cover.unwrap().exists(), "the cover itself goes");
+        assert_eq!(store.load(&key).unwrap().providers.len(), 1);
+    }
+
+    #[test]
+    fn a_provider_that_may_charge_is_asked_only_after_a_yes() {
+        let mut policy = ProviderPolicy::default();
+        policy.set_consent(Provider::SteamGridDb, true);
+        let mut settings = CatchUpSettings::default();
+        let asked = askable(&policy, &settings);
+        assert!(asked.contains(&Provider::LibretroThumbnails));
+        assert!(!asked.contains(&Provider::SteamGridDb));
+        assert!(!asked.contains(&Provider::TheGamesDb));
+        settings.cost_agreed.insert(Provider::SteamGridDb);
+        assert!(askable(&policy, &settings).contains(&Provider::SteamGridDb));
+    }
+
+    #[test]
+    fn an_answer_from_before_a_rename_is_not_the_searchs_own() {
+        let folder = tempfile::tempdir().unwrap();
+        let entry = added(folder.path(), "one", RecordState::Accepted);
+        let before = Before::of(
+            &MetadataStore::new(folder.path()),
+            &GameKey::parse(&entry.key).unwrap(),
+            Path::new("/fixture/new name.gba"),
+        );
+        assert_eq!(
+            before,
+            Ok(Before {
+                chosen: false,
+                answers: vec![Provider::LibretroThumbnails],
+            })
+        );
     }
 }

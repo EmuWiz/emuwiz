@@ -587,7 +587,7 @@ impl State {
         {
             ui.add(egui::Label::new(note).wrap());
         }
-        super::artwork_fill::show_added(ui, &game.archive.absolute_path);
+        super::artwork_fill::show_added(ui, game);
         changed
     }
 }

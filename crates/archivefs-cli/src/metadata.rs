@@ -517,7 +517,9 @@ fn scrape_with(
     let done = |archive: &archivefs_core::PersistedArchive| {
         matches!(
             store.find(None, &archive.absolute_path),
-            Ok(Some(record)) if record.has_provider_answers() && {
+            Ok(Some(record)) if record.has_provider_answers()
+                && !record.asked_for_pictures_only()
+                && {
                 let mut evidence = evidence_of(&database, archive);
                 evidence.send_unverified_name = options.search_by_file_name;
                 !needs_another_look(&record, &evidence)

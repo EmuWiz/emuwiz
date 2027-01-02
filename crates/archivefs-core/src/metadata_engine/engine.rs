@@ -31,9 +31,13 @@ use super::evidence::{
     HELD_TITLE_ONLY, MatchBasis, MatchDecision, decide, same_title, title_key,
 };
 use super::policy::{ProviderPolicy, ScrapeMode};
-use super::provider::{ProviderCandidate, ScrapeOutcome, ScrapeProvider, ScrapeQuery};
+use super::provider::{
+    Capabilities, ProviderCandidate, ScrapeOutcome, ScrapeProvider, ScrapeQuery,
+};
 use super::providers::libretro_thumbnails::thumbnail_name;
-use super::store::{GameRecord, IDENTITY_FIELDS, MetadataStore, ProviderRecord, RecordState};
+use super::store::{
+    AskedFor, GameRecord, IDENTITY_FIELDS, MetadataStore, ProviderRecord, RecordState,
+};
 use crate::metadata_aggregation::{AssetKind, MetadataField, Provider};
 
 pub const BULK_JOB_FILE_NAME: &str = "bulk-job.json";
@@ -158,6 +162,8 @@ pub struct Scraper<'a> {
     paused_until: RefCell<BTreeMap<Provider, u64>>,
     /// Where pauses are saved, so the next batch or run keeps them.
     pauses_file: Option<PathBuf>,
+    /// Nobody else is asked, whatever the policy allows.
+    only: RefCell<Option<Vec<Provider>>>,
 }
 
 impl<'a> Scraper<'a> {
@@ -176,7 +182,13 @@ impl<'a> Scraper<'a> {
             queue: None,
             paused_until: RefCell::new(BTreeMap::new()),
             pauses_file: None,
+            only: RefCell::new(None),
         }
+    }
+
+    /// Asks only these providers, of those the policy allows.
+    pub fn ask_only(&self, providers: Vec<Provider>) {
+        *self.only.borrow_mut() = Some(providers);
     }
 
     /// Keeps rate-limit pauses in the engine folder: pauses saved by an
@@ -378,6 +390,14 @@ impl<'a> Scraper<'a> {
                 report.cancelled = true;
                 break;
             }
+            if self
+                .only
+                .borrow()
+                .as_ref()
+                .is_some_and(|only| !only.contains(&provider))
+            {
+                continue;
+            }
             if provider != Provider::Romm
                 && let Some(reason) = &not_online
             {
@@ -424,8 +444,23 @@ impl<'a> Scraper<'a> {
                 .get(&provider)
                 .map(|stored| stored.state.clone());
             let mut new_lookup = false;
+            // The stored answer came from a search for less than is wanted
+            // now: what it has is used, and the rest is asked for.
+            let unasked = record.was_not_asked(
+                provider,
+                missing_fields
+                    .iter()
+                    .copied()
+                    .filter(|field| capabilities.fields.contains(field)),
+                missing_assets
+                    .iter()
+                    .copied()
+                    .filter(|kind| capabilities.assets.contains(kind)),
+            );
+            let widens =
+                unasked && !refresh && stored_state.as_ref().is_some_and(RecordState::is_used);
             let needs_lookup = match &stored_state {
-                Some(state) if state.is_used() => refresh,
+                Some(state) if state.is_used() => refresh || unasked,
                 Some(RecordState::Suggested { reason }) if held_is_outdated(reason, evidence) => {
                     true
                 }
@@ -440,7 +475,7 @@ impl<'a> Scraper<'a> {
                     let recently_not_found = record.not_found.get(&provider).is_some_and(|at| {
                         now_unix_seconds < at.saturating_add(self.policy.not_found_seconds())
                     });
-                    if recently_not_found && !refresh {
+                    if recently_not_found && !refresh && !unasked {
                         report
                             .steps
                             .push((provider, ProviderStep::NotFoundRecently));
@@ -449,22 +484,38 @@ impl<'a> Scraper<'a> {
                     true
                 }
             };
-            if needs_lookup {
-                if self.paused_until(provider, now_unix_seconds).is_some() {
-                    report.steps.push((provider, ProviderStep::Paused));
+            let paused = needs_lookup && self.paused_until(provider, now_unix_seconds).is_some();
+            if paused {
+                report.steps.push((provider, ProviderStep::Paused));
+                if !widens {
                     continue;
                 }
+            }
+            if needs_lookup && !paused {
+                // An answer replaces the details held from this provider, so
+                // those are asked for again along with the new ones.
+                let mut want_fields = missing_fields.clone();
+                if widens && let Some(stored) = record.providers.get(&provider) {
+                    want_fields.extend(
+                        stored
+                            .fields
+                            .keys()
+                            .filter(|field| !missing_fields.contains(field)),
+                    );
+                }
+                let before = AnsweredBefore::of(&record, provider, unasked);
                 report.lookups += 1;
                 new_lookup = true;
                 let outcome = client.lookup(
                     &ScrapeQuery {
                         evidence,
                         provider_ids: &record.provider_ids,
-                        want_fields: &missing_fields,
+                        want_fields: &want_fields,
                         want_assets: &missing_assets,
                     },
                     now_unix_seconds,
                 );
+                let answered = matches!(outcome, ScrapeOutcome::Found(_) | ScrapeOutcome::NotFound);
                 let step = match outcome {
                     ScrapeOutcome::Found(candidates) => self.keep_best(
                         &mut record,
@@ -497,13 +548,26 @@ impl<'a> Scraper<'a> {
                         Some(ProviderStep::Unavailable { detail })
                     }
                 };
+                if answered {
+                    before.note(
+                        &mut record,
+                        provider,
+                        &capabilities,
+                        &want_fields,
+                        &missing_assets,
+                    );
+                }
                 self.store.save_merged(&mut record)?;
+                // Nothing more was found: what was held is still used.
+                let step = step.filter(|step| !(widens && *step == ProviderStep::NotFound));
                 if let Some(step) = step {
                     if matches!(step, ProviderStep::Suggested { .. }) {
                         report.suggestions += 1;
                     }
                     report.steps.push((provider, step));
-                    continue;
+                    if !widens {
+                        continue;
+                    }
                 }
             }
             // The provider's record is used: fetch the artwork still missing.
@@ -872,6 +936,68 @@ impl<'a> Scraper<'a> {
             }
         }
         (downloaded, queued, false)
+    }
+}
+
+/// What was known of a provider before it was asked again.
+struct AnsweredBefore {
+    answered: bool,
+    game: Option<Option<String>>,
+}
+
+impl AnsweredBefore {
+    /// An old "not found" asked again as a whole says nothing any more.
+    fn of(record: &GameRecord, provider: Provider, unasked: bool) -> Self {
+        let stored = record.providers.get(&provider);
+        Self {
+            answered: stored.is_some() || unasked,
+            game: stored.map(|stored| stored.provider_game_id.clone()),
+        }
+    }
+
+    /// Notes what the answer now held was asked for, unless that is all the
+    /// provider offers. Whatever it gave unasked counts as asked for.
+    fn note(
+        self,
+        record: &mut GameRecord,
+        provider: Provider,
+        offers: &Capabilities,
+        fields: &[MetadataField],
+        assets: &[AssetKind],
+    ) {
+        let stored = record.providers.get(&provider);
+        let same_answer = match (&self.game, stored) {
+            (Some(before), Some(now)) => *before == now.provider_game_id,
+            _ => true,
+        };
+        let mut asked = AskedFor::default();
+        if self.answered && same_answer {
+            match record.asked_for.get(&provider) {
+                Some(note) => asked = note.clone(),
+                // Asked for everything already.
+                None => return,
+            }
+        }
+        asked.fields.extend(fields);
+        asked.assets.extend(assets);
+        if let Some(stored) = stored {
+            asked.fields.extend(stored.fields.keys());
+            asked
+                .assets
+                .extend(stored.assets.iter().map(|asset| asset.kind));
+        }
+        asked.fields.retain(|field| offers.fields.contains(field));
+        asked.assets.retain(|kind| offers.assets.contains(kind));
+        let everything = offers
+            .fields
+            .iter()
+            .all(|field| asked.fields.contains(field))
+            && offers.assets.iter().all(|kind| asked.assets.contains(kind));
+        if everything {
+            record.asked_for.remove(&provider);
+        } else {
+            record.asked_for.insert(provider, asked);
+        }
     }
 }
 

@@ -168,6 +168,17 @@ impl AssetCache {
         self.root.join(provider.slug()).join(&name[..2]).join(name)
     }
 
+    /// Where a download of this asset is kept, without its extension.
+    #[doc(hidden)]
+    pub fn stem_for_test(
+        &self,
+        key: &GameKey,
+        provider: Provider,
+        reference: &AssetReference,
+    ) -> PathBuf {
+        self.stem(key, provider, reference)
+    }
+
     /// The finished file for this asset, if it was downloaded.
     pub fn cached(
         &self,

@@ -72,6 +72,23 @@ impl Sends {
     }
 }
 
+/// Whether asking can cost the person money.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Cost {
+    /// The provider's own pages say it is free for personal use (IGDB,
+    /// Hasheous), there is no account or key to charge (libretro), or it is
+    /// the person's own server (read January 2027).
+    Free,
+    /// Not stated where it could be read, or known to have a price: work
+    /// nobody asked for waits for the person's yes.
+    NeedsYes,
+}
+
+/// A provider that is not listed counts as one that may charge.
+pub fn is_free(provider: Provider) -> bool {
+    descriptor(provider).is_some_and(|descriptor| descriptor.cost == Cost::Free)
+}
+
 /// A button's work: ask the provider something small with the saved key.
 /// `Ok` says what worked in plain words; `Err` is a plain-English reason that
 /// never contains the key. Providers that cannot test leave it `None`.
@@ -87,6 +104,7 @@ pub struct ProviderDescriptor {
     /// Public page where the person gets a key; empty when none is needed.
     pub get_key_url: &'static str,
     pub sends: Sends,
+    pub cost: Cost,
     pub assets: &'static [AssetKind],
     pub metadata: &'static [MetadataField],
     pub test_connection: Option<ConnectionTest>,
@@ -187,6 +205,7 @@ pub const REGISTRY: &[ProviderDescriptor] = &[
         fields: OPTIONAL_API_KEY,
         get_key_url: "",
         sends: Sends::Hashes,
+        cost: Cost::Free,
         assets: &[],
         metadata: &[MetadataField::Publisher],
         test_connection: None,
@@ -198,6 +217,7 @@ pub const REGISTRY: &[ProviderDescriptor] = &[
         fields: &[],
         get_key_url: "",
         sends: Sends::Nothing,
+        cost: Cost::Free,
         assets: ALL_PICTURES,
         metadata: DESCRIPTIVE,
         test_connection: None,
@@ -209,6 +229,7 @@ pub const REGISTRY: &[ProviderDescriptor] = &[
         fields: &[],
         get_key_url: "",
         sends: Sends::Titles,
+        cost: Cost::Free,
         assets: &[
             AssetKind::CoverFront,
             AssetKind::TitleScreen,
@@ -224,6 +245,7 @@ pub const REGISTRY: &[ProviderDescriptor] = &[
         fields: &[],
         get_key_url: "https://screenscraper.fr/",
         sends: Sends::HashesAndTitles,
+        cost: Cost::NeedsYes,
         assets: &[],
         metadata: DESCRIPTIVE,
         test_connection: None,
@@ -235,6 +257,7 @@ pub const REGISTRY: &[ProviderDescriptor] = &[
         fields: API_KEY,
         get_key_url: "https://www.steamgriddb.com/profile/preferences/api",
         sends: Sends::Titles,
+        cost: Cost::NeedsYes,
         assets: &[
             AssetKind::CoverFront,
             AssetKind::HeroBackground,
@@ -251,6 +274,7 @@ pub const REGISTRY: &[ProviderDescriptor] = &[
         fields: CLIENT_ID_AND_SECRET,
         get_key_url: "https://api-docs.igdb.com/#account-creation",
         sends: Sends::Titles,
+        cost: Cost::Free,
         assets: &[AssetKind::CoverFront, AssetKind::Screenshot],
         metadata: DESCRIPTIVE,
         test_connection: Some(test_igdb),
@@ -262,6 +286,7 @@ pub const REGISTRY: &[ProviderDescriptor] = &[
         fields: API_KEY,
         get_key_url: "https://thegamesdb.net/",
         sends: Sends::Titles,
+        cost: Cost::NeedsYes,
         assets: ALL_PICTURES,
         metadata: DESCRIPTIVE,
         test_connection: None,
@@ -273,6 +298,7 @@ pub const REGISTRY: &[ProviderDescriptor] = &[
         fields: API_KEY,
         get_key_url: "https://www.mobygames.com/info/api/",
         sends: Sends::Titles,
+        cost: Cost::NeedsYes,
         assets: COVERS,
         metadata: DESCRIPTIVE,
         test_connection: None,
@@ -284,6 +310,7 @@ pub const REGISTRY: &[ProviderDescriptor] = &[
         fields: &[],
         get_key_url: "",
         sends: Sends::Titles,
+        cost: Cost::NeedsYes,
         assets: COVERS,
         metadata: &[],
         test_connection: None,

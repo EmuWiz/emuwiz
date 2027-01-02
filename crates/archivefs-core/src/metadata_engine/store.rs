@@ -66,6 +66,15 @@ pub struct ProviderRecord {
     pub assets: Vec<AssetReference>,
 }
 
+/// What a provider was asked for.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskedFor {
+    #[serde(default)]
+    pub fields: BTreeSet<MetadataField>,
+    #[serde(default)]
+    pub assets: BTreeSet<AssetKind>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManualField {
     pub value: String,
@@ -89,6 +98,11 @@ pub struct GameRecord {
     /// When each provider last answered "not found".
     #[serde(default)]
     pub not_found: BTreeMap<Provider, u64>,
+    /// What a provider was asked for when its answer (or "not found") came
+    /// from a search for less than it offers. An answer without an entry was
+    /// asked for everything.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub asked_for: BTreeMap<Provider, AskedFor>,
     /// The verified identity the providers were last asked about. When it
     /// changes, what was held or not found is looked at again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -173,6 +187,7 @@ impl GameRecord {
             key,
             providers: BTreeMap::new(),
             not_found: BTreeMap::new(),
+            asked_for: BTreeMap::new(),
             looked_up_as: None,
             provider_ids: BTreeMap::new(),
             dismissed_provider_ids: BTreeMap::new(),
@@ -205,6 +220,7 @@ impl GameRecord {
         let GameRecord {
             providers,
             not_found,
+            mut asked_for,
             provider_ids,
             dismissed_provider_ids,
             manual_fields,
@@ -255,35 +271,37 @@ impl GameRecord {
                     list.into_iter().map(move |record| (provider, record))
                 }))
         {
-            match self.providers.get_mut(&provider) {
-                None => {
-                    self.not_found.remove(&provider);
-                    self.providers.insert(provider, theirs);
+            let Some(mine) = self.providers.get_mut(&provider) else {
+                self.not_found.remove(&provider);
+                self.take_note(provider, &mut asked_for);
+                self.providers.insert(provider, theirs);
+                continue;
+            };
+            match (is_reviewed(&mine.state), is_reviewed(&theirs.state)) {
+                // The user's review outranks an automatic answer.
+                (false, true) => {
+                    if mine.provider_game_id.is_some()
+                        && mine.provider_game_id == theirs.provider_game_id
+                    {
+                        mine.state = theirs.state;
+                    } else {
+                        *mine = theirs;
+                        self.take_note(provider, &mut asked_for);
+                    }
                 }
-                Some(mine) => match (is_reviewed(&mine.state), is_reviewed(&theirs.state)) {
-                    // The user's review outranks an automatic answer.
-                    (false, true) => {
-                        if mine.provider_game_id.is_some()
-                            && mine.provider_game_id == theirs.provider_game_id
-                        {
-                            mine.state = theirs.state;
-                        } else {
-                            *mine = theirs;
-                        }
+                (true, true) if !same_review(mine, &theirs) => {
+                    let list = self.review_conflicts.entry(provider).or_default();
+                    if !list.iter().any(|kept| same_review(kept, &theirs)) {
+                        list.push(theirs);
                     }
-                    (true, true) if !same_review(mine, &theirs) => {
-                        let list = self.review_conflicts.entry(provider).or_default();
-                        if !list.iter().any(|kept| same_review(kept, &theirs)) {
-                            list.push(theirs);
-                        }
-                    }
-                    _ => {}
-                },
+                }
+                _ => {}
             }
         }
         for (provider, at) in not_found {
-            if !self.providers.contains_key(&provider) {
-                self.not_found.entry(provider).or_insert(at);
+            if !self.providers.contains_key(&provider) && !self.not_found.contains_key(&provider) {
+                self.not_found.insert(provider, at);
+                self.take_note(provider, &mut asked_for);
             }
         }
         for (provider, id) in provider_ids {
@@ -368,7 +386,7 @@ impl GameRecord {
     /// disk now): corrections and chosen pictures as they are, and each
     /// confirmed or dismissed provider result. See
     /// [`MetadataStore::save_merged`].
-    pub fn keep_user_state_of(&mut self, newer: GameRecord) {
+    pub fn keep_user_state_of(&mut self, mut newer: GameRecord) {
         self.manual_fields = newer.manual_fields;
         self.manual_assets = newer.manual_assets;
         self.manual_field_conflicts = newer.manual_field_conflicts;
@@ -393,10 +411,51 @@ impl GameRecord {
                     mine.state = reviewed.state;
                 }
                 _ => {
+                    self.take_note(provider, &mut newer.asked_for);
                     self.providers.insert(provider, reviewed);
                 }
             }
         }
+    }
+
+    /// Takes over the note that belongs to an answer taken from another
+    /// record.
+    fn take_note(&mut self, provider: Provider, notes: &mut BTreeMap<Provider, AskedFor>) {
+        match notes.remove(&provider) {
+            Some(note) => self.asked_for.insert(provider, note),
+            None => self.asked_for.remove(&provider),
+        };
+    }
+
+    /// Whether any of these was not asked for when the provider answered.
+    pub fn was_not_asked(
+        &self,
+        provider: Provider,
+        mut fields: impl Iterator<Item = MetadataField>,
+        mut assets: impl Iterator<Item = AssetKind>,
+    ) -> bool {
+        self.asked_for.get(&provider).is_some_and(|asked| {
+            fields.any(|field| !asked.fields.contains(&field))
+                || assets.any(|kind| !asked.assets.contains(&kind))
+        })
+    }
+
+    /// Every answer here came from a search for pictures alone, so a run that
+    /// wants details too is not done with this game.
+    pub fn asked_for_pictures_only(&self) -> bool {
+        self.has_provider_answers()
+            && self
+                .providers
+                .keys()
+                .chain(self.not_found.keys())
+                .all(|provider| {
+                    self.asked_for.get(provider).is_some_and(|asked| {
+                        asked
+                            .fields
+                            .iter()
+                            .all(|field| *field == MetadataField::Title)
+                    })
+                })
     }
 
     /// Records "not found", unless a used or reviewed record exists: a

@@ -6,6 +6,7 @@ use archivefs_core::metadata_aggregation::Provider;
 use archivefs_core::metadata_engine::{
     catch_up::{CatchUpSettings, DAILY_TOTAL},
     now_unix,
+    provider_registry::is_free,
     runner::engine_root,
 };
 use eframe::egui;
@@ -134,6 +135,28 @@ impl State {
                     ui.add(egui::DragValue::new(limit).range(0..=100_000));
                 }
             });
+        }
+        ui.add_space(4.0);
+        ui.strong("Providers that may not be free");
+        ui.label(
+            "EmuWiz could not confirm that these cost nothing, so the search for \
+             missing covers asks them only when you tick them.",
+        );
+        for (provider, name) in PROVIDERS {
+            if is_free(provider) {
+                continue;
+            }
+            let mut agreed = loaded.settings.cost_agreed.contains(&provider);
+            if ui
+                .checkbox(&mut agreed, format!("Ask {name} for missing covers"))
+                .changed()
+            {
+                if agreed {
+                    loaded.settings.cost_agreed.insert(provider);
+                } else {
+                    loaded.settings.cost_agreed.remove(&provider);
+                }
+            }
         }
         if loaded.settings != before {
             self.error = loaded.settings.save(&loaded.root).err();

@@ -812,6 +812,114 @@ fn a_temporary_download_failure_is_queued_and_finishes_on_a_later_queue_run() {
     );
 }
 
+/// Answers as the real providers do: only with what was asked for.
+fn answers_what_is_wanted(query: &ScrapeQuery<'_>) -> ScrapeOutcome {
+    let mut found = candidate(MatchBasis::Hash, "Super Mario World", &[]);
+    for field in query.want_fields {
+        found.fields.insert(*field, format!("{field:?}"));
+    }
+    for kind in query.want_assets {
+        found.assets.push(AssetReference {
+            kind: *kind,
+            url: format!("https://example.invalid/{kind:?}.png"),
+            region: None,
+        });
+    }
+    ScrapeOutcome::Found(vec![found])
+}
+
+#[test]
+fn a_search_for_a_cover_alone_leaves_nothing_out_of_a_later_full_one() {
+    let fixture = Fixture::new(&["igdb"]);
+    let provider = Fake::new(
+        Provider::Igdb,
+        GENRE_DESC,
+        COVER_LOGO,
+        answers_what_is_wanted,
+    );
+    let scraper = fixture.scraper(vec![&provider]);
+    let evidence = game("/games/smw.sfc");
+    let cover = ScrapeRequest {
+        want_fields: Vec::new(),
+        want_assets: COVER.to_vec(),
+    };
+    let look = |request: &ScrapeRequest| {
+        scraper
+            .scrape_game(&evidence, &KnownFacts::default(), request, 100, None)
+            .unwrap();
+        fixture.store.load(&evidence.key).unwrap()
+    };
+    let record = look(&cover);
+    assert!(record.asked_for_pictures_only());
+    look(&cover);
+    assert_eq!(provider.calls(), 1, "the same question is not repeated");
+    look(&fields_only(GENRE));
+    let record = look(&ScrapeRequest::default());
+    let held = &record.providers[&Provider::Igdb];
+    for field in GENRE_DESC {
+        assert!(held.fields.contains_key(field), "{field:?}");
+    }
+    for kind in COVER_LOGO {
+        assert!(held.assets.iter().any(|asset| asset.kind == *kind));
+    }
+    assert!(record.asked_for.is_empty(), "asked for all it offers");
+    let calls = provider.calls();
+    look(&ScrapeRequest::default());
+    assert_eq!(provider.calls(), calls);
+}
+
+#[test]
+fn no_cover_there_does_not_answer_for_the_logo() {
+    let fixture = Fixture::new(&["steamgriddb"]);
+    let provider = Fake::new(Provider::SteamGridDb, &[], COVER_LOGO, |query| {
+        if query.want_assets.contains(&AssetKind::Logo) {
+            answers_what_is_wanted(query)
+        } else {
+            ScrapeOutcome::NotFound
+        }
+    });
+    let scraper = fixture.scraper(vec![&provider]);
+    let evidence = game("/games/smw.sfc");
+    let look = |want: &[AssetKind]| {
+        let request = ScrapeRequest {
+            want_fields: Vec::new(),
+            want_assets: want.to_vec(),
+        };
+        scraper
+            .scrape_game(&evidence, &KnownFacts::default(), &request, 100, None)
+            .unwrap();
+        provider.calls()
+    };
+    assert_eq!(look(COVER), 1);
+    assert_eq!(look(COVER), 1, "not found is remembered");
+    assert_eq!(look(COVER_LOGO), 2);
+}
+
+#[test]
+fn only_the_named_providers_are_asked() {
+    let fixture = Fixture::new(&["igdb", "steamgriddb"]);
+    let first = Fake::new(Provider::Igdb, &[], COVER, |_| {
+        panic!("not among those that may be asked")
+    });
+    let second = Fake::new(Provider::SteamGridDb, &[], COVER, answers_what_is_wanted);
+    let scraper = fixture.scraper(vec![&first, &second]);
+    scraper.ask_only(vec![Provider::SteamGridDb]);
+    let request = ScrapeRequest {
+        want_fields: Vec::new(),
+        want_assets: COVER.to_vec(),
+    };
+    scraper
+        .scrape_game(
+            &game("/games/smw.sfc"),
+            &KnownFacts::default(),
+            &request,
+            100,
+            None,
+        )
+        .unwrap();
+    assert_eq!(second.calls(), 1);
+}
+
 #[test]
 fn a_cover_that_could_not_be_fetched_is_fetched_at_the_next_look() {
     let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
