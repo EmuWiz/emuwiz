@@ -2,7 +2,7 @@
 //! the page has it open (see [`ListChange`]).
 use super::DatSourcesPageState;
 use super::status::undo_dropped;
-use archivefs_core::dat::sources::ListChange;
+use archivefs_core::dat::sources::{DatSourcesRevision, ListChange};
 
 impl DatSourcesPageState {
     /// A worker saved this change to the catalogue list. Taken up now, or once
@@ -28,10 +28,20 @@ impl DatSourcesPageState {
         self.identity_enrichment_generation != asked || !self.list_changes.is_empty()
     }
 
-    /// The file was read again, so the changes still waiting are in it.
-    pub(super) fn list_changes_read(&mut self) {
-        self.list_changed |= !self.list_changes.is_empty();
-        self.list_changes.clear();
+    /// The changes still waiting, each by the list it saved.
+    pub(super) fn waiting_changes(&self) -> Vec<DatSourcesRevision> {
+        (self.list_changes.iter())
+            .map(|change| change.after.clone())
+            .collect()
+    }
+
+    /// The file was read again, and the changes `waiting` before that are in
+    /// it. One that was handed over during the reading may not be.
+    pub(super) fn list_changes_read(&mut self, waiting: &[DatSourcesRevision]) {
+        let all = self.list_changes.len();
+        self.list_changes
+            .retain(|change| !waiting.contains(&change.after));
+        self.list_changed |= self.list_changes.len() != all;
         self.signal_list_changes();
     }
 
