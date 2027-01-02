@@ -881,9 +881,11 @@ struct Numbers {
 }
 
 /// The providers that may be asked, and those that were.
-static ASKED: Mutex<(Vec<Provider>, Vec<Provider>)> = Mutex::new((Vec::new(), Vec::new()));
+type Asked = (Vec<Provider>, Vec<Provider>);
 
-fn asked() -> std::sync::MutexGuard<'static, (Vec<Provider>, Vec<Provider>)> {
+static ASKED: Mutex<Asked> = Mutex::new((Vec::new(), Vec::new()));
+
+fn asked() -> std::sync::MutexGuard<'static, Asked> {
     ASKED
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())

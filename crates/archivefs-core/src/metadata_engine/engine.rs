@@ -142,11 +142,11 @@ pub struct ScrapeReport {
 
 /// What a picture waiting to be downloaded counts as.
 #[derive(Clone, Copy)]
-enum Waiting {
+enum Waiting<'q> {
     /// On its way: not missing.
-    Counts,
+    Counts(&'q DownloadQueueState),
     /// Missing once its time has come.
-    UntilDue(u64),
+    UntilDue(&'q DownloadQueueState, u64),
     IsMissing,
 }
 
@@ -261,9 +261,8 @@ impl<'a> Scraper<'a> {
         evidence: &GameEvidence,
         known: &KnownFacts,
         request: &ScrapeRequest,
-        queue_state: &DownloadQueueState,
         ask_again: bool,
-        waiting: Waiting,
+        waiting: Waiting<'_>,
     ) -> (Vec<MetadataField>, Vec<AssetKind>) {
         // A disabled provider's stored record is not shown, so what it
         // supplied still counts as missing and the next provider is asked.
@@ -316,12 +315,12 @@ impl<'a> Scraper<'a> {
                             .filter(|reference| reference.kind == *kind)
                             .any(|reference| {
                                 (match waiting {
-                                    Waiting::Counts => queue_state.is_pending(
+                                    Waiting::Counts(queue) => queue.is_pending(
                                         &record.key,
                                         *provider,
                                         reference,
                                     ),
-                                    Waiting::UntilDue(now) => queue_state.is_held_back(
+                                    Waiting::UntilDue(queue, now) => queue.is_held_back(
                                         &record.key,
                                         *provider,
                                         reference,
@@ -422,19 +421,12 @@ impl<'a> Scraper<'a> {
             // A picture that failed before for a passing reason is tried
             // again here; without a downloader it goes on waiting.
             let waiting = if self.downloader.is_some() {
-                Waiting::UntilDue(now_unix_seconds)
+                Waiting::UntilDue(&queue_state, now_unix_seconds)
             } else {
-                Waiting::Counts
+                Waiting::Counts(&queue_state)
             };
-            let (missing_fields, mut missing_assets) = self.missing(
-                &record,
-                evidence,
-                known,
-                request,
-                &queue_state,
-                refresh,
-                waiting,
-            );
+            let (missing_fields, mut missing_assets) =
+                self.missing(&record, evidence, known, request, refresh, waiting);
             missing_assets.retain(|kind| !put_off.contains(kind));
             if missing_fields.is_empty() && missing_assets.is_empty() {
                 break;
@@ -658,22 +650,14 @@ impl<'a> Scraper<'a> {
             evidence,
             known,
             request,
-            &queue_state,
             false,
-            Waiting::Counts,
+            Waiting::Counts(&queue_state),
         );
         // A picture still waiting from an earlier run was put off as well:
         // without this the game would count as finished.
         if report.deferred == 0 && self.downloader.is_some() {
-            let (_, with_waiting) = self.missing(
-                &record,
-                evidence,
-                known,
-                request,
-                &queue_state,
-                false,
-                Waiting::IsMissing,
-            );
+            let (_, with_waiting) =
+                self.missing(&record, evidence, known, request, false, Waiting::IsMissing);
             report.deferred = with_waiting.len() - missing_assets.len();
         }
         // Stopped with nothing left to do is finished, not interrupted.
