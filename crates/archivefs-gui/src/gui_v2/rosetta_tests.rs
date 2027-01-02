@@ -29,7 +29,7 @@ providers) echo '{{"profiles":[{{"name":"home","base_url":"http://127.0.0.1:8080
 systems) echo '{{"systems":{{"megadrive":{{"supported":true,"reason":""}},"snes":{{"supported":true,"reason":""}},"nes":{{"supported":false,"reason":"not yet"}}}}}}';;
 job-start) echo "$in" > "{job}"; echo '{{"job_id":"J1","pid":1}}';;
 compare) echo '{{"runs":[{{"job":"centre:home:independent:x","model":"m","file":"G.md","reproduced":1,"findings":2,"seconds":90,"tokens_in":1000,"tokens_out":200}}]}}';;
-version) echo '{{"bridge_version":6}}';;
+version) echo '{{"bridge_version":7}}';;
 job-status) echo '{status}';;
 *) echo '{{"ok":true}}';;
 esac
@@ -176,7 +176,7 @@ fn a_stale_research_helper_is_refused_with_an_explanation_and_nothing_starts() {
     let script = dir.path().join("tools/rosetta_bridge.py");
     let text = std::fs::read_to_string(&script)
         .unwrap()
-        .replace(r#""bridge_version":6"#, r#""bridge_version":1"#);
+        .replace(r#""bridge_version":7"#, r#""bridge_version":1"#);
     std::fs::write(&script, text).unwrap();
     let context = egui::Context::default();
     let mut app = fixture(&context);

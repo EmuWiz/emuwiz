@@ -19,16 +19,20 @@ use serde_json::{Value, json};
 /// this repository, so a stale copy would otherwise be used silently. Version 2 made `job-status --from N` follow the latest job;
 /// version 3 builds the supported-systems list from `rosetta_systems.py` (SNES added); version 4 lets a job carry an objective (`objective.instruction` is added to what the model is asked). Version 5 holds a lease from Big Brain's resource controller while a job uses Big Brain's model (`rosetta_lease.py`). and keeps one permanent record per investigation (`rosetta_record.py`). Raise it with `BRIDGE_VERSION` whenever a
 /// platform is added or a command changes, and sync `tools/rosetta/` with the working helper in the same change.
-pub const REQUIRED_HELPER_VERSION: u64 = 6;
+pub const REQUIRED_HELPER_VERSION: u64 = 7;
 
 /// The research helper scripts shipped inside this build (source: `tools/rosetta/`): the generic JSON bridge, the job runner, the
 /// provider layer and the per-system profile table. No game data, no findings, no keys, no personal paths (a test guards that). The
 /// research engine and the collection stay in the person's own ROSETTA folder. Every non-test `.py` file in `tools/rosetta/` must be
 /// listed here (a test fails otherwise), so a new dependency cannot be forgotten and later platforms need only a table entry.
-pub const HELPER_FILES: [(&str, &str); 7] = [
+pub const HELPER_FILES: [(&str, &str); 10] = [
     (
         "rosetta_bridge.py",
         include_str!("../../../tools/rosetta/rosetta_bridge.py"),
+    ),
+    (
+        "rosetta_context.py",
+        include_str!("../../../tools/rosetta/rosetta_context.py"),
     ),
     (
         "rosetta_job.py",
@@ -47,8 +51,16 @@ pub const HELPER_FILES: [(&str, &str); 7] = [
         include_str!("../../../tools/rosetta/rosetta_record.py"),
     ),
     (
+        "rosetta_scan.py",
+        include_str!("../../../tools/rosetta/rosetta_scan.py"),
+    ),
+    (
         "rosetta_systems.py",
         include_str!("../../../tools/rosetta/rosetta_systems.py"),
+    ),
+    (
+        "rosetta_value_job.py",
+        include_str!("../../../tools/rosetta/rosetta_value_job.py"),
     ),
     (
         "rosetta_verify.py",
@@ -1033,6 +1045,43 @@ mod tests {
                     "old helper"
                 );
             }
+        }
+    }
+
+    /// The helper's own tests, among them the ten addresses of a real game that an older check called verified wrongly.
+    #[test]
+    fn the_research_helpers_own_tests_pass_with_python() {
+        let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/rosetta");
+        for (name, needs) in [
+            (
+                "test_rosetta_verify.py",
+                "test_the_ten_bytes_that_fooled_the_held_value_check",
+            ),
+            (
+                "test_rosetta_value_job.py",
+                "test_a_proven_finding_is_not_verified_while_one_requirement_is_missing",
+            ),
+            (
+                "test_rosetta_record.py",
+                "test_a_verified_from_the_older_check",
+            ),
+            ("test_rosetta_context.py", "test_a_model_that_comes_back"),
+        ] {
+            let out = match std::process::Command::new("python3")
+                .args(["-I", "-B", "-W", "ignore", name, "-v"])
+                .current_dir(&tools)
+                .output()
+            {
+                Ok(out) => out,
+                Err(e) if std::env::var_os("CI").is_none() => {
+                    eprintln!("NOT RUN, no Python here: {e}");
+                    return;
+                }
+                Err(e) => panic!("the helper's tests must run in CI: {e}"),
+            };
+            let said = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success(), "{name}: {said}");
+            assert!(said.contains(needs), "{name} did not run {needs}: {said}");
         }
     }
 

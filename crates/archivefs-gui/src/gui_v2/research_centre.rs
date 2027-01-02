@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 
 use archivefs_core::cheat_finder::assistant_goals::Goal;
-use archivefs_core::research_job::{JobObjective, MAX_QUESTION};
+use archivefs_core::research_job::{JobObjective, MAX_QUESTION, Standing};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1058,6 +1058,15 @@ fn retry_minutes(rec: &archivefs_core::research_job::JobRecord) -> Option<u32> {
     (rec.end_state() == Some(Outcome::BudgetUsed) && used < 120).then(|| (used * 2).min(120))
 }
 
+/// The label of one finding. The three are never mixed: proven says what the emulator showed, verified needs all four criteria.
+fn standing_words(standing: Standing) -> (&'static str, Chip) {
+    match standing {
+        Standing::Experimental => ("Experimental (not verified)", Chip::Attention),
+        Standing::ProvenInEmulator => ("Proven in the emulator", Chip::Neutral),
+        Standing::Verified => ("Verified", Chip::Good),
+    }
+}
+
 /// The chip for where a job stands, in the person's words.
 fn end_words(rec: &archivefs_core::research_job::JobRecord) -> (&'static str, Chip) {
     use archivefs_core::research_job::Outcome;
@@ -1069,6 +1078,7 @@ fn end_words(rec: &archivefs_core::research_job::JobRecord) -> (&'static str, Ch
         }
         Some(Outcome::NothingFound) => ("Finished: nothing found", Chip::Neutral),
         Some(Outcome::Failed) => ("Did not finish: something went wrong", Chip::Attention),
+        Some(Outcome::FoundProven) => ("Found: proven in the emulator", Chip::Neutral),
         Some(Outcome::FoundVerified) => ("Found and verified", Chip::Good),
         None => (job_state_text(&rec.state), Chip::Neutral),
     }
@@ -1097,6 +1107,7 @@ fn end_explanation(rec: &archivefs_core::research_job::JobRecord) -> Option<Stri
             let cause = if rec.reason.is_empty() { "did not work" } else { rec.reason.as_str() };
             format!("{kind} failed: {cause}. What it had already tried is kept.")
         }
+        Outcome::FoundProven => "The emulator proved something below, but not yet everything a verified result needs. What is still missing is kept with it.".into(),
         Outcome::FoundVerified => "A result was found and checked in the emulator. Look at the evidence, then add it to your cheats if you want it.".into(),
     })
 }
@@ -1252,17 +1263,15 @@ impl App {
                         }
                         for f in &rec.findings {
                             ui.horizontal_wrapped(|ui| {
-                                if f.proof == "verified" {
-                                    kit::status_chip(ui, "Verified", Chip::Good);
-                                } else {
-                                    kit::status_chip(
-                                        ui,
-                                        "Experimental (not verified)",
-                                        Chip::Attention,
-                                    );
-                                }
+                                let (label, tone) = standing_words(rec.standing(f));
+                                kit::status_chip(ui, label, tone);
                                 wrapped(ui, &f.title, kit::BODY);
                             });
+                            if rec.standing(f) != Standing::Experimental
+                                && !f.verification.is_empty()
+                            {
+                                wrapped(ui, &f.verification, kit::SMALL);
+                            }
                         }
                         if let Some((_, before)) = self
                             .rosetta
@@ -1592,6 +1601,24 @@ mod bridge_text_tests {
                 .unwrap()
                 .contains("found nothing")
         );
+    }
+
+    #[test]
+    fn the_three_standings_of_a_finding_have_their_own_words() {
+        use super::{Chip, Standing, standing_words};
+        let words = |s| standing_words(s).0;
+        assert_eq!(words(Standing::Experimental), "Experimental (not verified)");
+        assert_eq!(words(Standing::ProvenInEmulator), "Proven in the emulator");
+        assert_eq!(words(Standing::Verified), "Verified");
+        assert!(matches!(
+            standing_words(Standing::ProvenInEmulator).1,
+            Chip::Neutral
+        ));
+        let rec = serde_json::from_str::<archivefs_core::research_job::JobRecord>(
+            r#"{"job_key":"k","state":"done","outcome":"found_proven","findings":[{"id":"r1","title":"t","proof":"proven_in_emulator","verification":"seen","evidence":"v.json","check_version":3}]}"#,
+        )
+        .unwrap();
+        assert_eq!(super::end_words(&rec).0, "Found: proven in the emulator");
     }
 
     #[test]

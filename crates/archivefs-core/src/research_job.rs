@@ -150,17 +150,71 @@ pub struct RecordFinding {
     pub id: String,
     #[serde(default)]
     pub title: String,
-    /// `experimental` or `verified`; anything else reads as experimental.
+    /// The runner's word: `experimental`, [`PROVEN_IN_EMULATOR`] or `verified`. Never shown as it is: [`JobRecord::standing`] decides.
     #[serde(default)]
     pub proof: String,
     #[serde(default)]
     pub reproduced: bool,
-    /// File name beside `job.json` holding every number behind a verified finding.
+    /// File name beside `job.json` holding every number behind a proof.
     #[serde(default)]
     pub evidence: Option<String>,
-    /// The version of the check that said `verified`; 0 when the record does not say.
+    /// The version of the check that proved it; 0 when the record does not say.
     #[serde(default)]
     pub check_version: u32,
+    /// What was seen in the emulator, in one or two plain sentences.
+    #[serde(default)]
+    pub verification: String,
+    /// What the person asked for when this was found (a goal id or their question). Not a statement about the finding.
+    #[serde(default)]
+    pub looked_for: String,
+    /// Name of the method that promoted it, so it can always be told apart from the verified cheats EmuWiz came with.
+    #[serde(default)]
+    pub method: String,
+    /// The four things a promotion to verified rests on.
+    #[serde(default)]
+    pub criteria: Criteria,
+    /// The date the person confirmed it while playing. Kept apart from every automatic proof, and never changes one.
+    #[serde(default)]
+    pub confirmed_by_owner: Option<String>,
+}
+
+/// One requirement for a verified finding, with what was done and seen.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct Criterion {
+    #[serde(default)]
+    pub met: bool,
+    #[serde(default)]
+    pub text: String,
+    /// Only for the game version: the SHA-1 of the exact file the proof ran on.
+    #[serde(default)]
+    pub sha1: Option<String>,
+}
+
+impl Criterion {
+    fn holds(&self) -> bool {
+        self.met && !self.text.trim().is_empty()
+    }
+}
+
+/// All four are needed. One that is not in the record counts as not met.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
+pub struct Criteria {
+    #[serde(default)]
+    pub game_version: Criterion,
+    #[serde(default)]
+    pub intended_effect: Criterion,
+    #[serde(default)]
+    pub repeatability: Criterion,
+    #[serde(default)]
+    pub negative_controls: Criterion,
+}
+
+/// How far a finding may be trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    Experimental,
+    ProvenInEmulator,
+    Verified,
 }
 
 /// How far a running job has got.
@@ -196,16 +250,26 @@ pub enum Outcome {
     BudgetUsed,
     NothingFound,
     Failed,
+    /// Proven in the emulator, not verified.
+    FoundProven,
     FoundVerified,
 }
 
-/// The oldest check whose `verified` is believed. Version 1 (no number in the record) only saw that a value written by the code
-/// itself stayed as written, which is also true for memory the game does not use.
-pub const TRUSTED_CHECK_VERSION: u32 = 2;
+/// The word a job writes for a finding its emulator check proved: the game itself went on counting from a number written there once.
+/// That does not say what the game counts there, so it is not the same as verified.
+pub const PROVEN_IN_EMULATOR: &str = "proven_in_emulator";
+
+/// The oldest check whose proof is believed. Earlier ones only saw that a value written by the code itself stayed as written, which is
+/// also true for memory the game does not use.
+pub const TRUSTED_CHECK_VERSION: u32 = 3;
+
+/// The oldest check whose promotion to verified is believed. Raise it when the criteria change: older promotions then read as proven in
+/// the emulator until the job is run again.
+pub const VERIFIED_CHECK_VERSION: u32 = 3;
 
 /// What a job says whose results came from a check that is no longer believed.
 pub const OLD_CHECK_REASON: &str =
-    "checked with an older test that could be wrong: nothing here counts as verified";
+    "checked with an older test that could be wrong: these results count as experimental";
 
 /// What the runner wrote about one job.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -264,14 +328,21 @@ impl JobRecord {
     /// The outcome the runner wrote, or, for a record written before `outcome` existed, the one its state and reason mean.
     /// `None` while the job is still going or was stopped by the person.
     pub fn end_state(&self) -> Option<Outcome> {
-        let verified = self.findings.iter().any(|f| f.proof == "verified");
+        let best = self.best_standing();
+        let (verified, proven) = (
+            best == Some(Standing::Verified),
+            best == Some(Standing::ProvenInEmulator),
+        );
         match self.outcome.as_deref() {
             Some("paused_for_game") => return Some(Outcome::PausedForGame),
             Some("budget_used") => return Some(Outcome::BudgetUsed),
             Some("nothing_found") => return Some(Outcome::NothingFound),
             Some("failed") => return Some(Outcome::Failed),
             // Only with a finding whose proof is believed; the word alone is not proof.
-            Some("found_verified") if verified => return Some(Outcome::FoundVerified),
+            Some("found_verified" | "found_proven") if verified => {
+                return Some(Outcome::FoundVerified);
+            }
+            Some("found_verified" | "found_proven") if proven => return Some(Outcome::FoundProven),
             _ => {}
         }
         match self.state.as_str() {
@@ -281,6 +352,7 @@ impl JobRecord {
                 Some(Outcome::BudgetUsed)
             }
             "done" if verified => Some(Outcome::FoundVerified),
+            "done" if proven => Some(Outcome::FoundProven),
             "done" => Some(Outcome::NothingFound),
             _ => None,
         }
@@ -290,17 +362,61 @@ impl JobRecord {
     /// person stopped.
     pub fn retry_offered(&self) -> bool {
         self.can_retry.unwrap_or(match self.end_state() {
-            Some(Outcome::FoundVerified) => false,
+            Some(Outcome::FoundVerified | Outcome::FoundProven) => false,
             Some(_) => true,
             None => self.state == "stopped",
         })
     }
 
-    /// A `verified` from an older check reads as experimental, and that job may be started again. The file is not changed.
+    /// The one rule for how far a finding may be trusted; the stored word alone is never enough.
+    /// Proven: the current check proved it and its evidence is named. Verified: that, and all four criteria are met with what was seen, the numbers are
+    /// kept, and the proof ran on this exact game file.
+    pub fn standing(&self, finding: &RecordFinding) -> Standing {
+        let known = finding.proof == "verified" || finding.proof == PROVEN_IN_EMULATOR;
+        let evidence = finding.evidence.as_deref().is_some_and(|e| !e.is_empty());
+        let seen = evidence && !finding.verification.trim().is_empty();
+        if !known || !seen || finding.check_version < TRUSTED_CHECK_VERSION {
+            return Standing::Experimental;
+        }
+        let c = &finding.criteria;
+        let same_file = match (&c.game_version.sha1, &self.game_sha1) {
+            (Some(a), Some(b)) => !a.is_empty() && a.eq_ignore_ascii_case(b),
+            _ => false,
+        };
+        let all = [
+            &c.game_version,
+            &c.intended_effect,
+            &c.repeatability,
+            &c.negative_controls,
+        ]
+        .iter()
+        .all(|x| x.holds());
+        let by_method =
+            !finding.method.is_empty() && finding.check_version >= VERIFIED_CHECK_VERSION;
+        if finding.proof == "verified" && all && same_file && by_method {
+            Standing::Verified
+        } else {
+            Standing::ProvenInEmulator
+        }
+    }
+
+    fn best_standing(&self) -> Option<Standing> {
+        let all: Vec<Standing> = self.findings.iter().map(|f| self.standing(f)).collect();
+        [
+            Standing::Verified,
+            Standing::ProvenInEmulator,
+            Standing::Experimental,
+        ]
+        .into_iter()
+        .find(|s| all.contains(s))
+    }
+
+    /// A job whose stored proof is no longer believed may be started again. The file is not changed.
     fn distrust_old_checks(&mut self) {
+        let standings: Vec<Standing> = self.findings.iter().map(|f| self.standing(f)).collect();
         let mut found = false;
-        for finding in &mut self.findings {
-            if finding.proof == "verified" && finding.check_version < TRUSTED_CHECK_VERSION {
+        for (finding, standing) in self.findings.iter_mut().zip(standings) {
+            if standing == Standing::Experimental && finding.proof != "experimental" {
                 finding.proof = "experimental".into();
                 found = true;
             }
@@ -308,8 +424,6 @@ impl JobRecord {
         if found {
             self.state = "stopped".into();
             self.reason = OLD_CHECK_REASON.into();
-            self.outcome = None;
-            self.can_retry = None;
         }
     }
 
@@ -537,31 +651,120 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_verified_from_the_older_check_is_shown_as_experimental_and_may_be_tried_again() {
+    /// A record with one finding, read back from disk as the page reads it.
+    fn read_back(finding: &str) -> Box<JobRecord> {
         let dir = tempfile::tempdir().unwrap();
         let key = job_key(SHA, &JobObjective::hidden_content(), "3");
         let folder = dir.path().join("research/jobs").join(&key);
         fs::create_dir_all(&folder).unwrap();
-        let read = |version: &str| {
-            let text = format!(
-                r#"{{"job_key":"{key}","state":"done","reason":"1 verified, 0 experimental","findings":[{{"id":"run#1","title":"t","proof":"verified"{version}}}]}}"#
-            );
-            fs::write(folder.join("job.json"), text).unwrap();
-            let RecordLookup::Found(r) = find_record(dir.path(), &key) else {
-                panic!("not found");
-            };
-            r
+        let text = format!(
+            r#"{{"job_key":"{key}","state":"done","reason":"1 found","game_sha1":"{SHA}","findings":[{finding}]}}"#
+        );
+        fs::write(folder.join("job.json"), text).unwrap();
+        let RecordLookup::Found(r) = find_record(dir.path(), &key) else {
+            panic!("not found");
         };
-        for old in ["", r#","check_version":1"#] {
-            let r = read(old);
-            assert_eq!(r.findings[0].proof, "experimental");
+        r
+    }
+
+    fn finding(proof: &str, more: &str) -> String {
+        format!(
+            r#"{{"id":"run#1","title":"t","verification":"set to 5 once, it went on with 4, 3","evidence":"v.json","proof":"{proof}"{more}}}"#
+        )
+    }
+
+    #[test]
+    fn a_proof_from_an_older_check_or_an_unknown_word_is_experimental_and_may_be_tried_again() {
+        for (proof, more) in [
+            ("verified", ""),
+            ("verified", r#","check_version":2"#),
+            ("something_new", r#","check_version":99"#),
+            (PROVEN_IN_EMULATOR, ""),
+            (PROVEN_IN_EMULATOR, r#","check_version":2"#),
+        ] {
+            let r = read_back(&finding(proof, more));
+            assert_eq!(
+                r.standing(&r.findings[0]),
+                Standing::Experimental,
+                "{proof}{more}"
+            );
             assert_eq!(r.reason, OLD_CHECK_REASON);
             assert!(!r.blocks_a_new_start());
         }
-        let r = read(r#","check_version":2"#);
-        assert_eq!(r.findings[0].proof, "verified");
+        // No evidence named: the word alone proves nothing.
+        let r = read_back(&format!(
+            r#"{{"id":"a","proof":"{PROVEN_IN_EMULATOR}","check_version":3}}"#
+        ));
+        assert_eq!(r.standing(&r.findings[0]), Standing::Experimental);
+        let r = read_back(&finding(PROVEN_IN_EMULATOR, r#","check_version":3"#));
+        assert_eq!(r.standing(&r.findings[0]), Standing::ProvenInEmulator);
         assert!(r.blocks_a_new_start());
+        assert_eq!(r.end_state(), Some(Outcome::FoundProven));
+    }
+
+    #[test]
+    fn verified_needs_all_four_criteria_this_exact_game_file_and_a_named_method() {
+        let criteria = |skip: &str, sha: &str| {
+            let all: Vec<String> = [
+                "game_version",
+                "intended_effect",
+                "repeatability",
+                "negative_controls",
+            ]
+            .iter()
+            .filter(|n| **n != skip)
+            .map(|n| format!(r#""{n}":{{"met":true,"text":"seen","sha1":"{sha}"}}"#))
+            .collect();
+            format!(
+                r#","check_version":3,"method":"write_once","criteria":{{{}}}"#,
+                all.join(",")
+            )
+        };
+        let standing = |more: &str| {
+            let r = read_back(&finding("verified", more));
+            r.standing(&r.findings[0])
+        };
+        let full = criteria("", SHA);
+        assert_eq!(standing(&full), Standing::Verified);
+        for missing in [
+            "game_version",
+            "intended_effect",
+            "repeatability",
+            "negative_controls",
+        ] {
+            assert_eq!(
+                standing(&criteria(missing, SHA)),
+                Standing::ProvenInEmulator,
+                "{missing}"
+            );
+        }
+        for weaker in [
+            criteria("", "0000000000000000000000000000000000000000"),
+            full.replace(r#""text":"seen""#, r#""text":" ""#),
+            full.replace("true", "false"),
+            full.replace(r#""method":"write_once","#, ""),
+            r#","check_version":99"#.to_string(),
+        ] {
+            assert_eq!(standing(&weaker), Standing::ProvenInEmulator, "{weaker}");
+        }
+        // All four, but the runner itself only says proven, or an older check: never more than it says.
+        let r = read_back(&finding(PROVEN_IN_EMULATOR, &full));
+        assert_eq!(r.standing(&r.findings[0]), Standing::ProvenInEmulator);
+        let old = full.replace(r#""check_version":3"#, r#""check_version":2"#);
+        assert_eq!(standing(&old), Standing::Experimental);
+    }
+
+    #[test]
+    fn the_persons_own_confirmation_is_kept_apart_and_changes_no_proof() {
+        let r = read_back(&finding(
+            PROVEN_IN_EMULATOR,
+            r#","check_version":3,"confirmed_by_owner":"2027-01-02""#,
+        ));
+        assert_eq!(
+            r.findings[0].confirmed_by_owner.as_deref(),
+            Some("2027-01-02")
+        );
+        assert_eq!(r.standing(&r.findings[0]), Standing::ProvenInEmulator);
     }
 
     #[test]
@@ -637,14 +840,13 @@ mod tests {
             findings: if proof.is_empty() {
                 vec![]
             } else {
-                vec![RecordFinding {
-                    id: "a#1".into(),
-                    title: "t".into(),
-                    proof: proof.into(),
-                    reproduced: true,
-                    check_version: TRUSTED_CHECK_VERSION,
-                    evidence: None,
-                }]
+                vec![
+                    serde_json::from_value(serde_json::json!({
+                        "id": "a#1", "title": "t", "proof": proof, "reproduced": true, "evidence": "v.json",
+                        "verification": "seen", "check_version": TRUSTED_CHECK_VERSION,
+                    }))
+                    .unwrap(),
+                ]
             },
             progress: None,
             outcome: outcome.map(String::from),
@@ -679,8 +881,8 @@ mod tests {
             Some(Outcome::NothingFound)
         );
         assert_eq!(
-            rec("done", "1 verified", None, "verified").end_state(),
-            Some(Outcome::FoundVerified)
+            rec("done", "1 found", None, PROVEN_IN_EMULATOR).end_state(),
+            Some(Outcome::FoundProven)
         );
         assert_eq!(
             rec("failed", "model stopped", None, "").end_state(),
@@ -694,7 +896,12 @@ mod tests {
             Some(Outcome::BudgetUsed)
         );
         assert!(rec("stopped", "stopped by you", None, "").retry_offered());
-        assert!(!rec("done", "", Some("found_verified"), "verified").retry_offered());
+        assert!(!rec("done", "", Some("found_proven"), PROVEN_IN_EMULATOR).retry_offered());
+        // "found_verified" with a finding that lacks the criteria is only proven.
+        assert_eq!(
+            rec("done", "", Some("found_verified"), "verified").end_state(),
+            Some(Outcome::FoundProven)
+        );
         // The runner's word without a believed finding is not a verified find.
         assert_eq!(
             rec(
