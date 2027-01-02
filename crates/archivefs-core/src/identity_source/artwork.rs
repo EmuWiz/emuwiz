@@ -1504,20 +1504,21 @@ fn same_picture(one: &[u8], other: &[u8]) -> bool {
 
 /// Decodes a cover and renders a bounded thumbnail.
 ///
-/// PNG only, which is what RomM serves for `path_cover_small` - 29,473 of the
-/// 29,759 covers on the instance this was measured against, with the remainder
-/// carrying no extension and resolved by magic bytes. Another format is named in
-/// the refusal rather than silently skipped, so the reason is actionable instead of
-/// looking like a missing cover.
+/// PNG, JPEG and WebP by their first bytes: RomM calls its large covers `.png`
+/// whatever they are, and many are JPEG. Another format is named in the refusal
+/// rather than silently skipped, so the reason is actionable instead of looking
+/// like a missing cover. What is kept is always a PNG.
 fn render_thumbnail(bytes: &[u8]) -> Result<RenderedThumbnail, ArtworkRefusal> {
     use image::{ImageDecoder as _, ImageEncoder as _};
 
-    match detect_format(bytes) {
-        Some(ImageFormat::Png) => {}
+    let format = match detect_format(bytes) {
+        Some(ImageFormat::Png) => image::ImageFormat::Png,
+        Some(ImageFormat::Jpeg) => image::ImageFormat::Jpeg,
+        Some(ImageFormat::WebP) => image::ImageFormat::WebP,
         Some(other) => {
             return Err(ArtworkRefusal::NotAnImage {
                 detail: format!(
-                    "RomM sent a {} cover; this build reads PNG thumbnails only",
+                    "RomM sent a {} cover; this build reads PNG, JPEG and WebP covers only",
                     other.label()
                 ),
             });
@@ -1528,9 +1529,13 @@ fn render_thumbnail(bytes: &[u8]) -> Result<RenderedThumbnail, ArtworkRefusal> {
                     .to_string(),
             });
         }
-    }
+    };
 
-    let mut decoder = image::codecs::png::PngDecoder::new(std::io::Cursor::new(bytes))
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    // Only the header is read here; the limits follow before any pixel is.
+    reader.no_limits();
+    let mut decoder = reader
+        .into_decoder()
         .map_err(|_| ArtworkRefusal::DecodeFailed)?;
     // The allocation ceiling is what actually stops a decompression bomb: a few
     // hundred bytes of PNG can describe an image with billions of pixels.
@@ -1561,7 +1566,8 @@ fn render_thumbnail(bytes: &[u8]) -> Result<RenderedThumbnail, ArtworkRefusal> {
         .into_rgba8();
 
     let (target_width, target_height) = thumbnail_size(width, height);
-    if target_width == width && target_height == height {
+    let fits = target_width == width && target_height == height;
+    if fits && format == image::ImageFormat::Png {
         // Already inside the box, so there is nothing to scale - and re-encoding it
         // would only make it bigger. RomM's own small covers arrive at 162x216 in
         // about 55 KB; a naive RGBA8 re-encode of the same pixels came out at 76 KB,

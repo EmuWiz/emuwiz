@@ -547,10 +547,10 @@ fn a_declared_content_type_cannot_override_the_magic_bytes() {
 
 #[test]
 fn a_format_this_build_does_not_decode_is_named_in_the_refusal() {
-    let tree = Tree::new("jpeg-named");
+    let tree = Tree::new("gif-named");
     let cache = tree.cache();
-    // A JPEG signature with nothing behind it: enough to be identified.
-    let server = FakeArtworkServer::serving(vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+    // A GIF signature with nothing behind it: enough to be identified.
+    let server = FakeArtworkServer::serving(b"GIF89a....".to_vec());
     let refusal = cache
         .fetch(
             &source(),
@@ -559,13 +559,54 @@ fn a_format_this_build_does_not_decode_is_named_in_the_refusal() {
             1_000,
             None,
         )
-        .expect_err("this build reads PNG only");
+        .expect_err("this build reads no GIF");
     assert_eq!(refusal.code(), "not_an_image");
     assert!(
-        refusal.detail().contains("JPEG"),
+        refusal.detail().contains("GIF"),
         "the refusal should say what it was: {}",
         refusal.detail()
     );
+}
+
+#[test]
+fn a_large_cover_that_is_really_a_jpeg_is_used_and_kept_as_a_png() {
+    let media = Tree::new("jpeg-media");
+    let server = FakeArtworkServer::serving(synthetic_png(10, 10));
+    for (width, height) in [(150, 200), (600, 800)] {
+        let tree = Tree::new(&format!("jpeg-{width}"));
+        let picture = image::load_from_memory(&synthetic_png(width, height))
+            .unwrap()
+            .to_rgb8();
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        picture
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        // RomM gives it the ending `.png` all the same.
+        write_media(&media.root, "large.png", jpeg.get_ref());
+        write_media(&media.root, "small.png", &synthetic_png(40, 60));
+        let kept = tree
+            .cache()
+            .fetch(
+                &source_with_local_media(&media.root),
+                &server,
+                &request_with_large(
+                    "1",
+                    Some("/assets/romm/resources/large.png"),
+                    Some("/assets/romm/resources/small.png"),
+                ),
+                1_000,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            (kept.width, kept.height),
+            thumbnail_size(width, height),
+            "the large one, not the small one"
+        );
+        let bytes = fs::read(&kept.path).unwrap();
+        assert_eq!(detect_format(&bytes), Some(ImageFormat::Png));
+    }
+    assert_eq!(server.request_count(), 0);
 }
 
 #[test]
