@@ -8,6 +8,7 @@ use super::*;
 use crate::dat_coverage_panel::thousands;
 use crate::gui_v2::{Tally, UNKNOWN_PLATFORM};
 use crate::ui::layout::NestedScroll;
+use archivefs_core::SetLacks;
 use archivefs_core::dat::catalogue_recognition::same_platform;
 use archivefs_core::dat::catalogue_selection::managed_dat_audit_source_id;
 use archivefs_core::dat::catalogue_support::{CatalogueSupport, arcade_machine};
@@ -25,7 +26,7 @@ pub(super) struct SystemRow {
     /// Its files in the library, and how many each provider's lists verified.
     pub(super) files: usize,
     pub(super) matched: BTreeMap<ListProvider, usize>,
-    pub(super) incomplete: BTreeMap<ListProvider, usize>,
+    pub(super) unmatched: BTreeMap<ListProvider, BTreeMap<SetLacks, usize>>,
     pub(super) catalogue: String,
     /// What to do about it, in a sentence; shown on hover.
     pub(super) explanation: String,
@@ -188,13 +189,23 @@ fn updates(lists: &[&InstalledList], view: &DatSourcesPageView) -> String {
     words.into_iter().collect::<Vec<_>>().join("; ")
 }
 
+/// What the person would do something different about: find the other set,
+/// find the missing file, or find a better copy.
+fn lacks_words(lacks: SetLacks) -> &'static str {
+    match lacks {
+        SetLacks::AnotherSet => "need another set that is missing",
+        SetLacks::OwnFile => "lack a file of their own",
+        SetLacks::Doubtful => "recognised, a bad or doubtful copy",
+    }
+}
+
 fn provider_lines(row: &SystemRow, view: &DatSourcesPageView) -> Vec<ProviderLine> {
     let mut by: BTreeMap<ListProvider, Vec<&InstalledList>> = BTreeMap::new();
     for list in &row.lists.installed {
         by.entry(list.provider).or_default().push(list);
     }
     // What a list no longer installed verified is still a fact.
-    for provider in row.matched.keys().chain(row.incomplete.keys()) {
+    for provider in row.matched.keys().chain(row.unmatched.keys()) {
         by.entry(*provider).or_default();
     }
     by.into_iter()
@@ -225,13 +236,12 @@ fn provider_lines(row: &SystemRow, view: &DatSourcesPageView) -> Vec<ProviderLin
             let entries: u64 = different.iter().filter_map(|(_, entries)| *entries).sum();
             let matched = row.matched.get(&provider).copied().unwrap_or(0);
             let files = thousands(row.files);
-            let lacking = row.incomplete.get(&provider).copied().unwrap_or(0);
-            let coverage = if lacking > 0 {
-                format!(
-                    "{} of your {files} files matched; {} more recognised, something missing",
-                    thousands(matched),
-                    thousands(lacking)
-                )
+            let coverage = if let Some(lacking) = row.unmatched.get(&provider) {
+                let mut line = format!("{} of your {files} files matched", thousands(matched));
+                for (lacks, sets) in lacking {
+                    line.push_str(&format!("; {} {}", thousands(*sets), lacks_words(*lacks)));
+                }
+                line
             } else if matched > 0 {
                 format!("{} of your {files} files matched", thousands(matched))
             } else if let (true, Some(why)) = (
@@ -334,7 +344,7 @@ pub(super) fn rows(
             lists: system.lists.clone(),
             files: system.games,
             matched: system.matched.clone(),
-            incomplete: system.incomplete.clone(),
+            unmatched: system.unmatched.clone(),
         });
     }
     // Counted games the coverage has no system for are shown too, so the rows
@@ -355,7 +365,7 @@ pub(super) fn rows(
             lists: SystemLists::default(),
             files: tally.games,
             matched: BTreeMap::new(),
-            incomplete: BTreeMap::new(),
+            unmatched: BTreeMap::new(),
         });
     }
     rows.sort_by_key(|row| row.title().to_lowercase());
@@ -580,7 +590,7 @@ mod tests {
             needed: None,
             lists: Default::default(),
             matched: Default::default(),
-            incomplete: Default::default(),
+            unmatched: Default::default(),
         }
     }
 
@@ -764,16 +774,22 @@ mod tests {
         assert_eq!(tosec.entries, "2,074 entries");
         assert_eq!(tosec.coverage, "None of your 2,545 files matched so far");
 
-        // Arcade sets that lack something are named, never called matched.
+        // Sets that lack something are named, never called matched.
         let mut arcade = rows[0].clone();
-        arcade.incomplete = BTreeMap::from([(ListProvider::Tosec, 1_064)]);
+        let lacks = BTreeMap::from([
+            (SetLacks::AnotherSet, 1_064),
+            (SetLacks::OwnFile, 64),
+            (SetLacks::Doubtful, 9),
+        ]);
+        arcade.unmatched = BTreeMap::from([(ListProvider::Tosec, lacks)]);
         let lacking = provider_lines(&arcade, &view);
         let tosec = lacking
             .iter()
             .find(|line| line.provider == ListProvider::Tosec);
         assert_eq!(
             tosec.unwrap().coverage,
-            "0 of your 2,545 files matched; 1,064 more recognised, something missing"
+            "0 of your 2,545 files matched; 1,064 need another set that is missing; \
+             64 lack a file of their own; 9 recognised, a bad or doubtful copy"
         );
 
         let mame = of(ListProvider::Mame);
