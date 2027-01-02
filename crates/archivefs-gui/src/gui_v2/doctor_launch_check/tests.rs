@@ -93,6 +93,16 @@ fn missing_bios_needs_attention_with_check_bios_routed_to_firmware() {
 }
 
 #[test]
+fn a_disc_in_an_archive_is_not_called_unsupported() {
+    let mut in_archive = summary(S::InArchive, vec![Cause::FormatUnsupported]);
+    in_archive.primary_action = Some(ReadinessAction::PlayFromZip);
+    let d = diagnose(Some(&in_archive));
+    assert_eq!(d.verdict, Verdict::NotChecked);
+    assert_eq!(d.action, Some(ReadinessAction::PlayFromZip));
+    assert_eq!(route(ReadinessAction::PlayFromZip, 7), Some(Route::Game(7)));
+}
+
+#[test]
 fn missing_emulator_offers_set_up_emulator() {
     let d = diagnose(Some(&summary(
         S::NeedsEmulator,

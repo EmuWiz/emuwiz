@@ -246,6 +246,9 @@ pub(crate) fn apply(summary: &mut GameReadinessSummary, kind: KnownUnplayable) {
         | KnownUnplayable::DiscInArchive => Some(super::ReadinessAction::PlayFromZip),
         _ => None,
     };
+    if summary.primary_action == Some(ReadinessAction::PlayFromZip) {
+        summary.status = State::InArchive;
+    }
     summary.warnings.clear();
     summary.findings = vec![Finding {
         cause,
@@ -565,6 +568,48 @@ pub(crate) mod tests {
         );
     }
 
+    /// Seen in the window: a red "Needs attention" beside a working
+    /// "Play from archive".
+    #[test]
+    fn a_disc_that_plays_from_its_archive_is_no_problem_and_not_called_ready() {
+        use crate::gui_v2::library::CheckedReadiness;
+        for kind in [
+            KnownUnplayable::XboxDiscInZip,
+            KnownUnplayable::Xbox360DiscInZipFiled,
+            KnownUnplayable::DiscSetInZip,
+            KnownUnplayable::IsoInZip,
+            KnownUnplayable::DolphinDiscInZip,
+            KnownUnplayable::DiscInArchive,
+        ] {
+            let mut summary = super::super::not_started_summary();
+            apply(&mut summary, kind);
+            assert_eq!(summary.primary_action, Some(ReadinessAction::PlayFromZip));
+            let card = super::super::compact(&summary, false);
+            assert_eq!(card.badge, "In an archive", "{kind:?}");
+            assert_eq!(
+                super::super::blue_status_tone(card.tone),
+                crate::ui::components::StatusTone::Info
+            );
+            assert!(!card.play_enabled, "{kind:?}");
+            assert_eq!(CheckedReadiness::from_compact(&card), None, "{kind:?}");
+        }
+        // One that cannot be played from there still is a problem.
+        for kind in [
+            KnownUnplayable::ZipNotLookedAt,
+            KnownUnplayable::NintendoDsInArchive,
+            KnownUnplayable::Xbox360DiscInZip,
+        ] {
+            let mut summary = super::super::not_started_summary();
+            apply(&mut summary, kind);
+            let card = super::super::compact(&summary, false);
+            assert_eq!(card.badge, "Needs attention", "{kind:?}");
+            assert_eq!(
+                CheckedReadiness::from_compact(&card),
+                Some(CheckedReadiness::NotReady("Needs attention"))
+            );
+        }
+    }
+
     #[test]
     fn a_nintendo_ds_game_in_an_archive_says_why_its_save_is_the_reason() {
         for name in ["Made Up.zip", "Made Up.7z", "Made Up.rar"] {
@@ -620,7 +665,11 @@ pub(crate) mod tests {
             summary.status = State::NeedsIdentityReview;
             summary.primary_action = Some(super::super::ReadinessAction::CheckGamesFolder);
             apply(&mut summary, kind);
-            assert_eq!(summary.status, State::Blocked);
+            let status = match kind {
+                KnownUnplayable::XboxDiscInZip => State::InArchive,
+                _ => State::Blocked,
+            };
+            assert_eq!(summary.status, status, "{kind:?}");
             let fix = match kind {
                 KnownUnplayable::XboxDiscInZip => Some(super::super::ReadinessAction::PlayFromZip),
                 KnownUnplayable::Xbox360DiscInZip => {

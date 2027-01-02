@@ -2175,7 +2175,9 @@ impl CheckedReadiness {
     /// card is still checking, stale or partial (unknown is never a result).
     pub fn from_compact(view: &super::launch_readiness_summary::CompactReadiness) -> Option<Self> {
         use super::launch_readiness_summary::ReadinessPresentationState as State;
-        if view.pending || view.spinner {
+        // A disc in an archive is asked when "Play from archive" is pressed:
+        // neither ready nor a problem until then.
+        if view.pending || view.spinner || view.tone == State::InArchive {
             return None;
         }
         Some(match view.tone {
