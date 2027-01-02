@@ -3497,6 +3497,10 @@ impl App {
                         .iter()
                         .find(|item| item.transaction_id == id)
                 })
+                // A step of a bulk rename is not one game's rename, and where
+                // games trade names its old name is only a parking place.
+                && archivefs_core::dat::rom_organisation::game_rename::rename_group_of(undone)
+                    .is_none_or(|group| group.games <= 1)
                 // The one library game (saves renamed with it have no row).
                 && let [entry] = undone
                     .entries

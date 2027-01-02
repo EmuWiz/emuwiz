@@ -5827,6 +5827,12 @@ mod tests {
         for name in ["alpha", "beta", "gamma", "delta"] {
             assert_eq!(holds(&format!("{name}.nes")), name);
         }
+        // A step's parking name is no game to check again.
+        let jobs: Vec<_> = app.activity.jobs.values().map(|job| &job.title).collect();
+        assert!(
+            !jobs.iter().any(|title| title.contains("Re-checking")),
+            "{jobs:?}"
+        );
         let (_, app) = restarted();
         assert_eq!(app.history_view.entries.len(), 1);
         assert_eq!(app.history_view.entries[0].outcome, Outcome::Undone);
