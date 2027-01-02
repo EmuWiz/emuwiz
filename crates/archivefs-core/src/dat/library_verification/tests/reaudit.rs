@@ -2538,6 +2538,79 @@ mod first_matching {
         assert!(g.first_plan().retry.is_empty());
     }
 
+    /// A game noted under a rule that holds no more did not fail: it takes its
+    /// turn in the order of the games never tried, not behind all of them. One
+    /// whose check failed still goes last, and once the earlier answer is
+    /// asked again its new note settles it.
+    #[test]
+    fn a_game_answered_under_an_earlier_rule_is_not_put_behind_the_never_tried() {
+        for wording in [
+            "The catalogues disagree: A says x; B says y",
+            "The catalogues name it differently: A says x; B says y",
+            "Catalogues of the system name it differently: A says x; B says y",
+        ] {
+            let f = library();
+            let sha = f.spectrum_sha();
+            f.tried_before_because(1, &sha, wording);
+            f.tried_before(2, &sha);
+            // Two days later, when both are due again.
+            crate::dat::reaudit::PLANNED_LATER_BY.set(2 * 24 * 3600);
+            let mut plan = f.first_plan();
+            assert_eq!(
+                plan.retry.iter().copied().collect::<Vec<_>>(),
+                vec![2],
+                "{wording}: only the one that failed"
+            );
+            plan.for_automatic_run();
+            assert_eq!(
+                ids(group(&plan, "synthetic"))[0],
+                1,
+                "{wording}: its own turn, by the usual order"
+            );
+            assert_eq!(
+                plan.plan.groups.last().unwrap().items[0].archive_id,
+                2,
+                "{wording}: the failed one last"
+            );
+            crate::dat::reaudit::PLANNED_LATER_BY.set(0);
+        }
+    }
+
+    /// A change EmuWiz met for the first time after a game was checked brings
+    /// that game up again at once, in the usual order; one it does not affect
+    /// stays settled, and so does an answer given after the change.
+    #[test]
+    fn a_new_rule_brings_up_the_games_it_affects_once() {
+        let doubt = "Synthetic (Aftermarket) lists it more than once, or only in part";
+        let f = library();
+        let sha = f.spectrum_sha();
+        f.tried_before_because(1, &sha, doubt);
+        f.tried_before_because(2, &sha, "Only a CRC match; not verified");
+        let dates = f.db.with_extension("rule-dates.json");
+        let first_run = |at: &str| {
+            let known = format!(r#"{{"official-match-before-unofficial-doubts":"{at}"}}"#);
+            std::fs::write(&dates, known).unwrap();
+        };
+        first_run("2999-01-01T00:00:00Z");
+        let mut plan = f.first_plan();
+        assert!(plan.checked_before_catalogues_changed.contains(&1));
+        assert_eq!(
+            plan.settled_before.iter().copied().collect::<Vec<_>>(),
+            vec![2],
+            "not affected"
+        );
+        plan.for_automatic_run();
+        assert_eq!(ids(group(&plan, "synthetic"))[0], 1, "asked again");
+        assert!(!ids(group(&plan, "synthetic")).contains(&2));
+        // The change came before the check: its answer stands.
+        first_run("2020-01-01T00:00:00Z");
+        let plan = f.first_plan();
+        assert_eq!(
+            plan.settled_before.iter().copied().collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+    }
+
     /// A PlayStation package is matched with the lists of packages of every
     /// PlayStation: the list gives its title, its folder keeps the system.
     mod playstation_packages {
@@ -5079,6 +5152,39 @@ mod first_matching {
                     "Puzzle",
                     ("Nobody Lists Me", tape("Nobody lists me")),
                 );
+                // Its checksum is saved, so it is asked before every game
+                // that has to be read; without the date it has to be read too.
+                let mut ordered = c.plan();
+                let asked = |plan: &FirstMatchPlan| -> Vec<i64> {
+                    let groups = plan.plan.groups.iter();
+                    groups
+                        .flat_map(|group| group.items.iter().map(|item| item.archive_id))
+                        .collect()
+                };
+                let before = asked(&ordered);
+                assert!(before.len() > 1 && before[0] != 5, "{before:?}");
+                let saved = ordered.checksum_saved.clone();
+                assert_eq!(saved.contains(&5), dated);
+                // Other games here can have one too: all of those come first.
+                let mut all = ordered.clone();
+                all.saved_checksums_first();
+                let looked_up = asked(&all);
+                assert_eq!(looked_up.len(), before.len(), "no game is lost");
+                assert!(
+                    looked_up
+                        .iter()
+                        .take(saved.len())
+                        .all(|id| saved.contains(id)),
+                    "{looked_up:?}, saved {saved:?}"
+                );
+                if dated {
+                    // With this one alone, it goes before the rest.
+                    ordered.checksum_saved = BTreeSet::from([5]);
+                    ordered.saved_checksums_first();
+                    assert_eq!(asked(&ordered)[0], 5);
+                    let one = asked(&ordered.truncated(1));
+                    assert_eq!(one, vec![5], "the first of a limited run");
+                }
                 FILES_HASHED.with_borrow_mut(Vec::clear);
                 c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
                 // (Counted for this file: loose files are not in `full_reads`.)
