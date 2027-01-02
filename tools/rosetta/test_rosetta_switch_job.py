@@ -1,20 +1,37 @@
 #!/usr/bin/env python3
 """Tests for the check of an existing code that switches something on. The emulator is a stand-in; no game file, no network:
 python3 -I tools/rosetta/test_rosetta_switch_job.py"""
-import json, os, sys, tempfile, unittest
+import json, os, struct, sys, tempfile, unittest, zlib
 from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rosetta_record as JR
 import rosetta_switch_job as S
 import rosetta_value_job as J
 
+def png(fill, lit=0, how=0):
+    """A 20 by 20 picture with `lit` white dots, written with one of the five row filters."""
+    rows = [bytearray(b for x in range(20) for b in ((255,) * 3 if y * 20 + x < lit else (fill, fill, x))) for y in range(20)]; out = b''
+    for y, row in enumerate(rows):
+        up = rows[y - 1] if y else bytearray(60); out += bytes([how])
+        for x in range(60):
+            a, b, c = row[x - 3] if x > 2 else 0, up[x], up[x - 3] if x > 2 else 0; q = a + b - c
+            near = a if abs(q - a) <= abs(q - b) and abs(q - a) <= abs(q - c) else b if abs(q - b) <= abs(q - c) else c
+            out += bytes([(row[x] - (0, a, b, (a + b) // 2, near)[how]) & 255])
+    part = lambda n, d: struct.pack('>I', len(d)) + n + d + struct.pack('>I', zlib.crc32(n + d))
+    return b'\x89PNG\r\n\x1a\n' + part(b'IHDR', struct.pack('>IIBBBBB', 20, 20, 8, 2, 0, 0, 0)) + part(b'IDAT', zlib.compress(out)) + part(b'IEND', b'')
+MENU = (png(9), png(9), png(9, 80), png(9)); STILL = (png(9),) * 4
+
 class SwitchJobTest(unittest.TestCase):
     def setUp(self):
         t = tempfile.TemporaryDirectory(); self.addCleanup(t.cleanup); self.root = t.name; self.rom = self.root + '/Game.md'; self.played = []
         with open(self.rom, 'wb') as f: f.write(b'not a game')
-        self.opens = lambda code, n: code == 'FF7E26:0001'; self.percent = 40.0; self.needs = ''; R = self.root + '/research'
+        self.opens = lambda code, n: code == 'FF7E26:0001'; self.percent = 40.0; self.needs = ''; self.menu = {'down': MENU, 'right': STILL}; R = self.root + '/research'
         def experiment(work, name, script, system, cheats=(), **k):
             self.played.append((name, script, cheats[0])); menu = self.opens(cheats[0], len(self.played)) and self.needs in script
+            if name.startswith('menu'):
+                for i, seen in enumerate(self.menu[name.rsplit('-', 1)[1]]):
+                    with open(f'{work}/shots/{name}-test{i}.png', 'wb') as f: f.write(seen)
+                return {'checkpoints': []}
             for side in ('control', 'test'):
                 for i in range(2):
                     with open(f'{work}/shots/{name}-{side}{i}.png', 'wb') as f: f.write(b'menu' if menu and side == 'test' and i == 1 else b'title')
@@ -35,6 +52,24 @@ class SwitchJobTest(unittest.TestCase):
         for p, seen in (('picture', b'menu'), ('picture_without', b'title')):
             self.assertEqual(os.path.basename(f[p]), f[p])   # a plain name beside the record
             with open(f"{self.root}/research/jobs/{d['job_key']}/{f[p]}", 'rb') as shot: self.assertEqual(shot.read(), seen)
+
+    def test_a_logo_or_a_story_scene_is_not_a_menu_and_not_proven(self):
+        scrambled = (png(9), png(9), png(9, 30), png(9))   # a few dots, less than a letter
+        for seen in (STILL, tuple(png(n) for n in range(4)), (png(9), png(9), png(9, 80), png(9, 80)), scrambled):
+            self.menu = {'down': seen, 'right': seen}; d = self.start(again=True); f = d['findings'][0]
+            self.assertEqual((f['proof'], d['outcome']), ('experimental', 'nothing_found')); self.assertIn('upset', f['verification']); self.assertTrue(f['picture'])
+
+    def test_a_menu_that_goes_sideways_is_a_menu_too(self):
+        self.menu = {'down': STILL, 'right': MENU}; self.assertEqual(self.start()['outcome'], 'found_proven')
+
+    def test_pictures_are_read_right_with_every_row_filter(self):
+        for how in range(5):
+            for n, lit in enumerate((0, 77)):
+                with open(f'{self.root}/{n}.png', 'wb') as f: f.write(png(9, lit, how))
+            self.assertEqual(S.changed(self.root + '/0.png', self.root + '/1.png'), 77)
+
+    def test_the_presses_stop_where_the_screen_was_seen(self):
+        self.assertEqual([S.up_to('w9 shot a w5 shot start w3', k) for k in (0, 1, 2)], ['w9', 'w9 shot a w5', 'w9 shot a w5 shot start w3'])
 
     def test_a_small_difference_or_none_proves_nothing(self):
         self.percent = 1.5; d = self.start(); self.assertEqual((d['outcome'], d['findings'], len(self.played)), ('nothing_found', [], len(S.SCRIPTS)))
@@ -60,7 +95,7 @@ class SwitchJobTest(unittest.TestCase):
         with open(copy, 'rb') as f: self.assertEqual(f.read(), b'not a game')
 
     def test_wrong_addresses_stay_inside_the_memory_and_other_codes_are_refused(self):
-        self.assertEqual((S.moved('FF0001:0018', -0x10), S.moved('FF0001:0018', 0x10), S.moved('FFFFFB:01', 0x10)), (None, 'FF0011:0018', None))
+        self.assertEqual((S.moved('FF0001:0018', -0x10), S.moved('FF0001:0018', 0x10), S.moved('FFFFFB:01', 0x10)), (None, 'FF0011:0018', None)); self.assertEqual(S.moved('7E00A204', 0x10), '7E00B204')
         with self.assertRaises(SystemExit): self.start(entry={'id': '../x', 'title': '', 'code': 'FF7E26:0001'})
         for code in ('ABCD-EFGH', 'FF0001:1+FF0002:1', '00FF12:01'):
             with self.assertRaises(SystemExit): self.start(entry={'id': 'x', 'title': '', 'code': code})
