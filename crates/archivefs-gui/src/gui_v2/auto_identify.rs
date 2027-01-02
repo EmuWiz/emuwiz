@@ -1491,7 +1491,7 @@ impl State {
             return NOTHING_SCANNED_SUMMARY.into();
         }
         if self.waiting_for_other_work {
-            if let Some(game) = self.gaming.as_deref().filter(|_| !self.allowed_beside()) {
+            if let Some(game) = self.held_by_game() {
                 return format!(
                     "Paused {}",
                     archivefs_core::dat::gaming_guard::paused_because(game)
