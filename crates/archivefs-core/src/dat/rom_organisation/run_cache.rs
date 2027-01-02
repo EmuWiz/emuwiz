@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use super::game_rename::SaveSearchIndex;
+use super::game_rename::{FolderEntries, HistoryHolds, RecordHolds, SaveSearchIndex};
 
 type Sidecars = Rc<Vec<(PathBuf, String)>>;
 type Journals = Rc<(
@@ -39,6 +39,7 @@ struct RunCache {
     folders: Option<Rc<Vec<crate::SourceFolderRecord>>>,
     sidecars: HashMap<PathBuf, Result<Sidecars, String>>,
     journals: HashMap<PathBuf, Journals>,
+    holds: HashMap<PathBuf, Rc<HistoryHolds>>,
     saves: SaveSearchIndex,
     /// The run only makes a list of proposals (see [`proposing`]).
     proposes: bool,
@@ -135,7 +136,7 @@ pub(crate) fn source_folders(
     counted(0);
     let folders = Rc::new(
         database
-            .list_source_folders()
+            .source_folders_uncounted()
             .map_err(|error| format!("could not read the library folders: {error}"))?,
     );
     RUN.with(|run| {
@@ -144,6 +145,26 @@ pub(crate) fn source_folders(
         }
     });
     Ok(folders)
+}
+
+/// Up to this many games of one batch, the library is asked for each path
+/// (the path column has an index) instead of reading every path it holds.
+pub(crate) const ASK_EACH_PATH: usize = 2_000;
+
+/// Runs the checks of a batch of `games` games in one scope. What it asks the
+/// library grows with the batch, not with the library.
+pub(crate) fn scoped_for<T>(
+    database: &crate::Database,
+    games: usize,
+    mut work: impl FnMut() -> T,
+) -> T {
+    if games <= ASK_EACH_PATH {
+        return scoped(&mut work);
+    }
+    match database.with_path_lookup(|| scoped(&mut work)) {
+        Ok(done) => done,
+        Err(_) => scoped(&mut work),
+    }
 }
 
 /// [`super::game_rename::folder_sidecars`], read once per folder per scope.
@@ -158,7 +179,11 @@ pub(crate) fn sidecars(folder: &Path) -> Result<Sidecars, String> {
         return found;
     }
     counted(2);
-    let read = super::game_rename::read_folder_sidecars(folder).map(Rc::new);
+    let read = match with_listing(folder, super::game_rename::sidecars_listed) {
+        Some(read) => read,
+        None => super::game_rename::read_folder_sidecars(folder),
+    }
+    .map(Rc::new);
     RUN.with(|run| {
         if let Some(run) = run.borrow_mut().as_mut() {
             run.sidecars.insert(folder.to_path_buf(), read.clone());
@@ -178,17 +203,26 @@ pub(crate) fn folder_names(folder: &Path) -> FolderListing {
         return found;
     }
     counted(1);
-    let listed = std::fs::read_dir(folder).ok().map(|entries| {
+    let by_lower = |all: &mut dyn Iterator<Item = String>| {
         let mut names: HashMap<String, Vec<String>> = HashMap::new();
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
+        for name in all {
             names
                 .entry(name.to_ascii_lowercase())
                 .or_default()
                 .push(name);
         }
         Rc::new(names)
-    });
+    };
+    let listed = match with_listing(folder, |listing| by_lower(&mut listing.file_names())) {
+        Some(names) => Some(names),
+        None => std::fs::read_dir(folder).ok().map(|entries| {
+            by_lower(
+                &mut entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned()),
+            )
+        }),
+    };
     RUN.with(|run| {
         if let Some(run) = run.borrow_mut().as_mut() {
             run.names.insert(folder.to_path_buf(), listed.clone());
@@ -216,6 +250,67 @@ pub(crate) fn journals(dir: &Path) -> Journals {
     read
 }
 
+/// What the History records of `dir` hold back, worked out once per scope.
+/// Inside an operation a settled record whose file has not changed since this
+/// operation read it is not read again; every other one is.
+pub(super) fn history_holds(dir: &Path) -> Rc<HistoryHolds> {
+    use crate::dat::rename_apply::journal;
+    if let Some(found) = RUN.with(|run| {
+        run.borrow()
+            .as_ref()
+            .and_then(|run| run.holds.get(dir).cloned())
+    }) {
+        return found;
+    }
+    counted(3);
+    let (files, mut problems) = journal::journal_files(dir);
+    let mut records: Vec<(String, RecordHolds)> = Vec::new();
+    for path in files {
+        let now = std::time::SystemTime::now();
+        let stamp = FolderStamp::of_file(&path);
+        let settled = SETTLED_RECORDS.with(|held| {
+            held.borrow()
+                .as_ref()
+                .is_some_and(|all| stamp.is_some() && all.get(&path) == stamp.as_ref())
+        });
+        if settled {
+            continue;
+        }
+        let transaction = match journal::read_journal(&path) {
+            Ok(transaction) => transaction,
+            Err(error) => {
+                problems.push(format!("{}: {error}", path.display()));
+                continue;
+            }
+        };
+        let holds = RecordHolds::of(&transaction);
+        SETTLED_RECORDS.with(|held| {
+            if let Some(all) = held.borrow_mut().as_mut()
+                && let Some(stamp) = stamp
+                && holds.is_settled()
+                && stamp.settled_before(now)
+                && journal::is_one_file(dir, &transaction.transaction_id)
+                && crate::identity_source::hashing::storage_shows_every_change(&path)
+                && FolderStamp::of_file(&path) == Some(stamp)
+            {
+                all.insert(path.clone(), stamp);
+            }
+        });
+        records.push((transaction.transaction_id, holds));
+    }
+    records.sort_by(|a, b| a.0.cmp(&b.0));
+    let holds = Rc::new(HistoryHolds::of(
+        records.into_iter().map(|(_, holds)| holds).collect(),
+        problems,
+    ));
+    RUN.with(|run| {
+        if let Some(run) = run.borrow_mut().as_mut() {
+            run.holds.insert(dir.to_path_buf(), holds.clone());
+        }
+    });
+    holds
+}
+
 /// Runs `work` with the scope's save-folder index (a fresh private one
 /// outside a scope, as every check used to build).
 pub(crate) fn with_save_index<T>(work: impl FnOnce(&mut SaveSearchIndex) -> T) -> T {
@@ -236,6 +331,157 @@ pub(crate) fn with_save_index<T>(work: impl FnOnce(&mut SaveSearchIndex) -> T) -
         }
         None => work(&mut SaveSearchIndex::default()),
     }
+}
+
+/// Asks the scope's own listing of `folder`, the one its save search uses, so
+/// a folder is listed once for all the checks of a scope. `None` outside a
+/// scope and for a folder that could not be listed whole: the caller then
+/// reads it itself and words its own refusal.
+fn with_listing<T>(folder: &Path, ask: impl FnOnce(&FolderEntries) -> T) -> Option<T> {
+    if !active() {
+        return None;
+    }
+    with_save_index(|index| index.entries_of(folder)).map(|listing| ask(&listing))
+}
+
+/// What tells that a folder's entries are still the same: any file added,
+/// removed or renamed in it changes its times.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FolderStamp {
+    device: u64,
+    inode: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl FolderStamp {
+    fn of(folder: &Path) -> Option<Self> {
+        std::fs::metadata(folder).ok().map(|meta| Self::from(&meta))
+    }
+
+    /// Of a file, never following a link.
+    fn of_file(path: &Path) -> Option<Self> {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .map(|meta| Self::from(&meta))
+    }
+
+    fn from(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            device: meta.dev(),
+            inode: meta.ino(),
+            modified: (meta.mtime(), meta.mtime_nsec()),
+            changed: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+
+    /// Whether the last change lies well before `now`. A folder's times move
+    /// in small steps, so a change straight after another may not show.
+    fn settled_before(&self, now: std::time::SystemTime) -> bool {
+        let Ok(now) = now.duration_since(std::time::UNIX_EPOCH) else {
+            return false;
+        };
+        let latest = self.modified.max(self.changed).0;
+        i64::try_from(now.as_secs()).is_ok_and(|now| latest.saturating_add(2) <= now)
+    }
+}
+
+type KeptListings = HashMap<PathBuf, (FolderStamp, Rc<FolderEntries>)>;
+
+thread_local! {
+    /// The folder listings of one whole operation, each with the folder's
+    /// stamp from just before and after it was read; `None` outside one.
+    static OPERATION_FOLDERS: RefCell<Option<KeptListings>> = const { RefCell::new(None) };
+    /// The History records of this operation that hold nothing back, each as
+    /// it was when read; `None` outside an operation.
+    static SETTLED_RECORDS: RefCell<Option<HashMap<PathBuf, FolderStamp>>> =
+        const { RefCell::new(None) };
+}
+
+/// Runs `work` (a whole Apply) keeping each folder's listing for as long as the
+/// folder itself has not changed. Before every use the folder is asked again
+/// whether it changed, so a file that came, went or got another name since is
+/// always noticed, and a folder this operation renamed in is listed afresh.
+/// Only on drives of this computer that keep a real change time; any other
+/// folder is listed each time, as before.
+pub(crate) fn with_operation_folders<T>(work: impl FnOnce() -> T) -> T {
+    let _kept = keep_operation_folders();
+    work()
+}
+
+/// Ends what [`keep_operation_folders`] began, on the thread that began it.
+#[must_use = "the listings are kept only while this lives"]
+pub struct KeptFolders {
+    began: bool,
+    _this_thread: std::marker::PhantomData<*const ()>,
+}
+
+impl Drop for KeptFolders {
+    fn drop(&mut self) {
+        if self.began {
+            SETTLED_RECORDS.with(|held| *held.borrow_mut() = None);
+            OPERATION_FOLDERS.with(|held| *held.borrow_mut() = None);
+        }
+    }
+}
+
+/// [`with_operation_folders`] until the answer is dropped. Inside an operation
+/// already begun it changes nothing.
+pub fn keep_operation_folders() -> KeptFolders {
+    let began = OPERATION_FOLDERS.with(|held| {
+        let mut held = held.borrow_mut();
+        if held.is_some() {
+            false
+        } else {
+            *held = Some(HashMap::new());
+            SETTLED_RECORDS.with(|held| *held.borrow_mut() = Some(HashMap::new()));
+            true
+        }
+    });
+    KeptFolders {
+        began,
+        _this_thread: std::marker::PhantomData,
+    }
+}
+
+/// The entries of `folder` by `read`, or the operation's own listing of it
+/// when the folder has not changed since that was read.
+pub(super) fn folder_entries(
+    folder: &Path,
+    read: impl FnOnce() -> Result<Option<FolderEntries>, String>,
+) -> Result<Option<Rc<FolderEntries>>, String> {
+    let keeping = OPERATION_FOLDERS.with(|held| held.borrow().is_some());
+    if !keeping {
+        return Ok(read()?.map(Rc::new));
+    }
+    let now = std::time::SystemTime::now();
+    let before = FolderStamp::of(folder);
+    let kept = OPERATION_FOLDERS.with(|held| {
+        held.borrow()
+            .as_ref()
+            .and_then(|all| all.get(folder))
+            .filter(|(stamp, _)| Some(*stamp) == before)
+            .map(|(_, listing)| listing.clone())
+    });
+    if kept.is_some() {
+        return Ok(kept);
+    }
+    let listing = read()?.map(Rc::new);
+    OPERATION_FOLDERS.with(|held| {
+        if let Some(all) = held.borrow_mut().as_mut() {
+            all.remove(folder);
+            if let (Some(stamp), Some(listing)) = (before, &listing)
+                && stamp.settled_before(now)
+                && crate::identity_source::hashing::storage_shows_every_change(folder)
+                && FolderStamp::of(folder) == Some(stamp)
+            {
+                all.insert(folder.to_path_buf(), (stamp, listing.clone()));
+            }
+        }
+    });
+    Ok(listing)
 }
 
 thread_local! {
@@ -266,7 +512,7 @@ pub(crate) fn with_operation_names<T>(work: impl FnOnce() -> T) -> T {
         }
     }
     let _end = End(started);
-    work()
+    with_operation_folders(work)
 }
 
 /// The names of the present library files, read in one pass.

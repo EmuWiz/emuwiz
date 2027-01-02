@@ -2147,3 +2147,129 @@ fn a_repair_keeps_the_mark_of_a_rename_with_a_failed_file() {
     assert!(report.failed.is_empty(), "{report:?}");
     assert_eq!(note_of(&journal, &id).unwrap().why, before);
 }
+
+/// A folder's times settle two seconds after its last change; only then is a
+/// listing kept.
+fn let_times_settle() {
+    std::thread::sleep(std::time::Duration::from_millis(3_100));
+}
+
+#[test]
+fn a_kept_folder_listing_never_hides_a_file_that_came_or_went() {
+    use crate::dat::rom_organisation::run_cache::{folder_names, scoped, with_operation_folders};
+    let lib = Ring::new(&["A [a].nes", "A [b].nes"]);
+    let names = || {
+        scoped(|| {
+            let mut all: Vec<String> = (folder_names(&lib.folder).unwrap().values())
+                .flatten()
+                .cloned()
+                .collect();
+            all.sort();
+            all
+        })
+    };
+    let_times_settle();
+    with_operation_folders(|| {
+        assert_eq!(names(), ["A [a].nes", "A [b].nes"]);
+        assert_eq!(
+            names(),
+            ["A [a].nes", "A [b].nes"],
+            "kept or read, the same"
+        );
+        // Another program adds a save, renames a game and removes one.
+        std::fs::write(lib.path("A [a].srm"), "save").unwrap();
+        assert_eq!(names(), ["A [a].nes", "A [a].srm", "A [b].nes"]);
+        std::fs::rename(lib.path("A [b].nes"), lib.path("Z.nes")).unwrap();
+        assert_eq!(names(), ["A [a].nes", "A [a].srm", "Z.nes"]);
+        std::fs::remove_file(lib.path("A [a].srm")).unwrap();
+        assert_eq!(names(), ["A [a].nes", "Z.nes"]);
+    });
+}
+
+#[test]
+fn a_record_that_becomes_unfinished_during_the_run_still_refuses() {
+    use crate::dat::rename_apply::{journal::list_journals, model::TransactionState};
+    use crate::dat::rom_organisation::game_rename::{
+        preview_game_rename, refuse_if_unfinished_rename,
+    };
+    use crate::dat::rom_organisation::run_cache::{scoped, with_operation_folders};
+    let lib = Ring::new(&["A.nes"]);
+    let none = RetroArchSaveLocations::default();
+    let plan =
+        |from: &str, to: &str| preview_game_rename(&lib.db, &lib.path(from), to, 1, &none).unwrap();
+    let first = plan("A.nes", "B");
+    let refs = [&first];
+    apply_game_rename_batch(
+        &refs,
+        &approve_preview(&refs, ApprovalSurface::RenamePageButton),
+        &lib.db,
+        &lib.journal(),
+        &AtomicBool::new(false),
+        &none,
+    )
+    .unwrap();
+    let next = plan("B.nes", "C");
+    let check = || scoped(|| refuse_if_unfinished_rename(&next, &lib.journal()));
+    let_times_settle();
+    with_operation_folders(|| {
+        check().unwrap();
+        check().unwrap();
+        let mut record = list_journals(&lib.journal()).0.remove(0);
+        record.state = TransactionState::Applying;
+        let file = lib
+            .journal()
+            .join(format!("{}.json", record.transaction_id));
+        std::fs::write(&file, serde_json::to_string(&record).unwrap()).unwrap();
+        let why = check().unwrap_err();
+        assert!(why.contains("did not finish"), "{why}");
+    });
+}
+
+#[test]
+fn the_progress_says_what_is_checked_and_counts_both_games_of_a_pair() {
+    let names = ["A [a].nes", "A [b].nes", "B [a].nes", "B [b].nes"];
+    let lib = Ring::new(&names);
+    let mut previews = lib.previews_of(&names[..2], "ring-0");
+    previews.extend(lib.previews_of(&names[2..], "ring-1"));
+    let refs: Vec<&GameRenamePreview> = previews.iter().collect();
+    let mut seen = Vec::new();
+    let applied = apply_rings(
+        &refs,
+        &lib.db,
+        &lib.journal(),
+        &RetroArchSaveLocations::default(),
+        1000,
+        &AtomicBool::new(false),
+        Hooks {
+            parent: "apply-test",
+            after_batch: &mut |_| {},
+            progress: &mut |now| {
+                let moved = now.moved.load(std::sync::atomic::Ordering::Relaxed);
+                seen.push((now.step, now.stage, now.checked, now.games_done, moved));
+                assert_eq!(now.moves, 2);
+            },
+        },
+    );
+    assert!(applied.results.iter().all(|(_, result)| result.is_ok()));
+    for step in 1..=3 {
+        assert!(seen.contains(&(
+            step,
+            Stage::Preparing,
+            1,
+            (step - 1).saturating_sub(1) * 2,
+            0
+        )));
+    }
+    let after: Vec<_> = (seen.iter())
+        .filter(|(_, stage, ..)| *stage == Stage::Updating)
+        .map(|(step, _, _, done, moved)| (*step, *done, *moved))
+        .collect();
+    assert_eq!(after, [(1, 0, 2), (2, 2, 2), (3, 4, 2)]);
+    // The times of each step are kept, without a name in them.
+    let kept = std::fs::read_to_string(crate::dat::rom_organisation::rename_timings::file_for(
+        &lib.journal(),
+    ))
+    .unwrap();
+    assert!(kept.contains("rename part 3 of 3: 2 games"), "{kept}");
+    assert!(!kept.contains(".nes") && !kept.contains("games/"), "{kept}");
+}

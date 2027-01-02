@@ -482,6 +482,12 @@ pub struct Progress<'a> {
     pub games_total: usize,
     /// The games this step works on, by the names they had before the run.
     pub games: &'a [PathBuf],
+    /// Files this step renames, and how many of them were checked so far
+    /// (while [`Stage::Preparing`]).
+    pub moves: usize,
+    pub checked: usize,
+    /// Files this step has renamed, counted on while it goes.
+    pub moved: &'a std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// What a run tells its caller as it goes.
@@ -715,7 +721,8 @@ fn apply_rings_in_operation(
             .iter()
             .flat_map(|ring| rings[*ring].iter().map(|(from, _)| from.clone()))
             .collect();
-        let mut say = |stage, games_done| {
+        let moved = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut say = |stage, games_done, checked| {
             progress(&Progress {
                 stage,
                 step: number + 1,
@@ -724,10 +731,13 @@ fn apply_rings_in_operation(
                 games_done,
                 games_total,
                 games: &games,
+                moves: batch.len(),
+                checked,
+                moved: &moved,
             });
         };
         let before = games_done;
-        say(Stage::Preparing, before);
+        say(Stage::Preparing, before, 0);
         let made = if cancel.load(std::sync::atomic::Ordering::Relaxed) && number == 0 {
             Err("It was stopped.".to_string())
         } else {
@@ -743,13 +753,11 @@ fn apply_rings_in_operation(
                     games: games_total,
                     parent: Some(parent.to_string()),
                 },
-                &mut |applying| {
-                    let stage = match (applying, parking) {
-                        (false, _) => Stage::Preparing,
-                        (true, true) => Stage::Parking,
-                        (true, false) => Stage::Renaming,
-                    };
-                    say(stage, before);
+                &moved,
+                &mut |checked| match checked {
+                    Some(checked) => say(Stage::Preparing, before, checked),
+                    None if parking => say(Stage::Parking, before, batch.len()),
+                    None => say(Stage::Renaming, before, batch.len()),
                 },
             )
         };
@@ -759,12 +767,14 @@ fn apply_rings_in_operation(
                     last_of_ring.insert(hop.ring, id.clone());
                     if let Some(left) = needs.get_mut(&hop.ring) {
                         *left -= 1;
-                        if *left == 0 {
-                            games_done += rings[hop.ring].len();
-                        }
                     }
                 }
-                say(Stage::Updating, games_done);
+                // Every move but the one to a free name gives one game the name
+                // it is to have: a pair is two games, not one at its very end.
+                if !parking {
+                    games_done += batch.len();
+                }
+                say(Stage::Updating, games_done, batch.len());
                 after_batch(&id);
                 out.ids.push(id);
             }
@@ -857,7 +867,9 @@ fn one_batch(
     save_locations: &RetroArchSaveLocations,
     hops: &[Hop],
     group: &RenameGroup,
-    stage: &mut dyn FnMut(bool),
+    moved: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    // Told how many files are checked; `None` when the checks are over.
+    stage: &mut dyn FnMut(Option<usize>),
 ) -> Result<String, String> {
     let began = std::time::Instant::now();
     let _ = (
@@ -884,9 +896,10 @@ fn one_batch(
     // folder's listing and sidecar texts, the History journals and the save
     // folders are read once for the batch, not once per move. Nothing is
     // renamed inside it; the batch is applied after it ends.
-    let make = || -> Result<Vec<GameRenamePreview>, String> {
+    let mut make = || -> Result<Vec<GameRenamePreview>, String> {
         let mut previews = Vec::with_capacity(hops.len());
-        for hop in hops {
+        for (checked, hop) in hops.iter().enumerate() {
+            stage(Some(checked));
             let name = hop
                 .to
                 .file_name()
@@ -902,32 +915,45 @@ fn one_batch(
         }
         Ok(previews)
     };
-    let previews = match database.with_path_lookup(|| super::run_cache::scoped(make)) {
-        Ok(done) => done?,
-        Err(_) => super::run_cache::scoped(make)?,
-    };
+    let previews = super::run_cache::scoped_for(database, hops.len(), &mut make)?;
     let previewed = began.elapsed();
     let times = super::game_rename::take_preview_times();
     let reads = super::run_cache::take_reads();
     let refs: Vec<&GameRenamePreview> = previews.iter().collect();
     let approval = approve_preview(&refs, ApprovalSurface::RenamePageButton);
-    stage(true);
+    stage(None);
     let read_before = process_bytes_read();
-    let made = apply_game_rename_batch_in_group(
-        &refs,
-        &approval,
-        database,
-        journal_dir,
-        &AtomicBool::new(false),
-        save_locations,
-        Some(group),
-    )
+    let sources: std::collections::HashSet<PathBuf> =
+        hops.iter().map(|hop| hop.from.clone()).collect();
+    let counted = moved.clone();
+    let watch: crate::dat::rename_apply::gate_pause::RecordTold =
+        std::sync::Arc::new(move |record| {
+            let now = (record.entries.iter())
+                .filter(|entry| {
+                    entry.state == crate::dat::rename_apply::EntryState::Applied
+                        && sources.contains(&entry.source_path)
+                })
+                .count();
+            counted.store(now, std::sync::atomic::Ordering::Relaxed);
+        });
+    let made = crate::dat::rename_apply::gate_pause::watching_records(watch, || {
+        apply_game_rename_batch_in_group(
+            &refs,
+            &approval,
+            database,
+            journal_dir,
+            &AtomicBool::new(false),
+            save_locations,
+            Some(group),
+        )
+    })
     .map(|outcome| outcome.transaction.transaction_id);
     // Made, failed or half made: the index follows what the library holds now.
     super::run_cache::names_changed(database, &listed);
     let (writes, write_seconds, write_bytes) =
         crate::dat::rename_apply::journal::take_checkpoint_stats();
-    log::info!(
+    let say = |line: String| super::rename_timings::note(journal_dir, &line);
+    say(format!(
         "swap rename step {} of {}: applying wrote the journal {} times in {:.1} s, {} entries rewritten in all, and this program read {} MB meanwhile (all its threads)",
         group.step,
         group.of,
@@ -935,33 +961,26 @@ fn one_batch(
         write_seconds,
         write_bytes,
         process_bytes_read().saturating_sub(read_before) / 1_000_000
-    );
-    log::info!(
+    ));
+    say(format!(
         "swap rename step {} of {}: seconds by part of the apply ({})",
         group.step,
         group.of,
         crate::dat::rename_apply::journal::take_phase_report()
-    );
-    log::info!(
+    ));
+    say(format!(
         "swap rename step {} of {}: {} moves, {:.1} s making each move's preview, {:.1} s applying",
         group.step,
         group.of,
         hops.len(),
         previewed.as_secs_f64(),
         (began.elapsed() - previewed).as_secs_f64()
-    );
-    log::info!(
+    ));
+    say(format!(
         "swap rename step {} of {}: preview seconds by part (library lookups {:.1}, sidecars {:.1}, save search {:.1}, save owners {:.1}, plan {:.1}, catalogue {:.1})",
-        group.step,
-        group.of,
-        times[0],
-        times[1],
-        times[2],
-        times[3],
-        times[4],
-        times[5]
-    );
-    log::info!(
+        group.step, group.of, times[0], times[1], times[2], times[3], times[4], times[5]
+    ));
+    say(format!(
         "swap rename step {} of {}: disk and library reads for {} moves' previews (library folder lists {}, folder listings {}, sidecar folders {}, journal folders {})",
         group.step,
         group.of,
@@ -970,7 +989,7 @@ fn one_batch(
         reads[1],
         reads[2],
         reads[3]
-    );
+    ));
     made
 }
 

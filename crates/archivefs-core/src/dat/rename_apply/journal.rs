@@ -1085,6 +1085,17 @@ pub fn list_journals(dir: &Path) -> (Vec<RenameTransaction>, Vec<String>) {
     (transactions, problems)
 }
 
+/// Whether the record `transaction_id` of `dir` is this one file, so that an
+/// unchanged file is an unchanged record (a compact record lies elsewhere too).
+pub(crate) fn is_one_file(dir: &Path, transaction_id: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    if super::compact_recovery::is_enrolled(dir, transaction_id) {
+        return false;
+    }
+    let _ = (dir, transaction_id);
+    true
+}
+
 /// The journal files of `dir`, sorted, and what stopped the listing.
 pub(crate) fn journal_files(dir: &Path) -> (Vec<PathBuf>, Vec<String>) {
     let mut problems = Vec::new();
