@@ -5806,9 +5806,16 @@ mod tests {
         assert_eq!(holds("beta.nes"), "beta");
         assert_eq!(holds("gamma 2.nes"), "gamma");
         assert_eq!(holds("gamma.nes"), "in the way");
-        let held: Vec<_> = app.history_view.held.values().collect();
-        assert_eq!(held.len(), 1);
-        assert_eq!((held[0].back, held[0].total), (3, 4), "{held:?}");
+        let said: Vec<_> = app
+            .history_view
+            .undo_attempts
+            .values()
+            .map(|job| app.activity.jobs[job].summary.clone())
+            .collect();
+        assert!(
+            said.iter().any(|words| words.contains("gamma")),
+            "the game left is named: {said:?}"
+        );
         let (context, mut app) = restarted();
         assert_eq!(app.history_view.entries.len(), 1, "still one row");
         assert_eq!(

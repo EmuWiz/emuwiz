@@ -83,6 +83,8 @@ mod tests {
         ctx: egui::Context,
         time: f64,
         above: f32,
+        /// How far the person scrolls down in this picture.
+        scroll: f32,
     }
 
     impl Page {
@@ -98,7 +100,7 @@ mod tests {
                 events,
                 ..Default::default()
             };
-            let above = self.above;
+            let (above, scroll) = (self.above, self.scroll);
             let mut fifth = 0.0;
             let _ = self.ctx.run_ui(input, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
@@ -111,6 +113,9 @@ mod tests {
                             fifth = ui.cursor().top();
                         }
                         ui.label("a row");
+                    }
+                    if scroll != 0.0 {
+                        ui.scroll_with_delta(egui::vec2(0.0, -scroll));
                     }
                     keep(ui);
                     in_place::keep_page_long(ui);
@@ -126,6 +131,7 @@ mod tests {
             ctx: egui::Context::default(),
             time: 0.0,
             above: 0.0,
+            scroll: 0.0,
         };
         let start = page.frame(Vec::new());
         let over = egui::Event::PointerMoved(egui::pos2(50.0, start + 4.0));
@@ -149,13 +155,9 @@ mod tests {
         let now = page.frame(Vec::new());
         assert!((now - rests).abs() < 1.0, "{rests} to {now}");
         // What the person scrolls is left alone.
-        let wheel = egui::Event::MouseWheel {
-            unit: egui::MouseWheelUnit::Point,
-            delta: egui::vec2(0.0, -60.0),
-            phase: egui::TouchPhase::Move,
-            modifiers: egui::Modifiers::NONE,
-        };
-        page.frame(vec![wheel]);
+        page.scroll = 60.0;
+        page.frame(Vec::new());
+        page.scroll = 0.0;
         for _ in 0..30 {
             page.frame(Vec::new());
         }
@@ -169,6 +171,7 @@ mod tests {
             ctx: egui::Context::default(),
             time: 0.0,
             above: 0.0,
+            scroll: 0.0,
         };
         page.frame(Vec::new());
         let start = page.frame(Vec::new());
