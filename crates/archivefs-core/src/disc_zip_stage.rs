@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::disc_archive_stage::{HEAD_BYTES, HeadCheck, nintendo_disc_head_ok};
 use crate::disc_keep::{DiscPlayMode, DiscPlaySettings, KEPT_PREFIX, KeptSource};
 use crate::game_identity::{StableFileMetadata, open_read_only_regular, still_same_file};
-use crate::safe_read::TrustedRoots;
+use crate::scan_links::library_link_roots;
 use crate::zip_cartridge_stage::StagedCartridge;
 
 /// Prefix of the unpacked copies' folders, `<prefix><owner pid>-<random>`.
@@ -82,7 +82,7 @@ fn is_nintendo(platform_id: &str) -> bool {
 /// The one disc image inside `zip`, in a form this system's emulator is
 /// started with. Reads only the ZIP's directory.
 pub fn disc_in_zip(zip: &Path, platform_id: &str) -> Result<DiscInZip, String> {
-    let file = open_read_only_regular(zip, &TrustedRoots::none())?;
+    let file = open_read_only_regular(zip, &library_link_roots(zip))?;
     disc_in(file, platform_id)
 }
 
@@ -170,7 +170,7 @@ pub fn stage_disc_for_play(
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<StagedCartridge, String> {
-    let file = open_read_only_regular(zip, &TrustedRoots::none())?;
+    let file = open_read_only_regular(zip, &library_link_roots(zip))?;
     let before = StableFileMetadata::from_file(&file).map_err(|error| error.to_string())?;
     let disc = disc_in(file, platform_id)?;
     if cancel.load(Ordering::Relaxed) {
@@ -315,7 +315,7 @@ fn unpack(
         .create_new(true)
         .open(path)
         .map_err(|error| format!("the copy could not be created: {error}"))?;
-    let file = open_read_only_regular(zip, &TrustedRoots::none())?;
+    let file = open_read_only_regular(zip, &library_link_roots(zip))?;
     let mut archive = crate::zip_open::open_zip_for_use(file)
         .map_err(|error| format!("the ZIP could not be read: {error}"))?;
     let mut member = archive
@@ -356,7 +356,7 @@ fn unpack(
     if read_total != disc.size {
         return Err("the disc image is shorter than the ZIP says".into());
     }
-    if !still_same_file(zip, &TrustedRoots::none(), before) {
+    if !still_same_file(zip, &library_link_roots(zip), before) {
         return Err("the ZIP changed while it was unpacked".into());
     }
     Ok(())
@@ -560,6 +560,35 @@ mod tests {
             &AtomicBool::new(false),
             &mut |_, _| {},
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_zip_that_is_a_link_is_unpacked_from_its_real_file() {
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["store", "library", "play"] {
+            std::fs::create_dir(temp.path().join(name)).unwrap();
+        }
+        let body = vec![5_u8; 4096];
+        let real = zip_with(&temp.path().join("store"), &["Game.iso"], &body);
+        let original = std::fs::read(&real).unwrap();
+        let link = temp.path().join("library/Game.zip");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(disc_in_zip(&link, "Xbox360").unwrap().size, 4096);
+        for mode in [DiscPlayMode::Temporary, DiscPlayMode::Keep] {
+            let play = temp.path().join("play");
+            let staged = stage(&link, &play, &settings(temp.path(), mode)).unwrap();
+            assert_eq!(std::fs::read(staged.path()).unwrap(), body);
+        }
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(std::fs::read(&real).unwrap(), original);
+        std::fs::remove_file(&real).unwrap();
+        assert!(disc_in_zip(&link, "Xbox360").is_err(), "its target is gone");
     }
 
     #[test]
