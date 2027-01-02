@@ -215,6 +215,7 @@ pub(super) fn show(ui: &mut egui::Ui, state: &RuleState) {
         egui::ScrollArea::vertical()
             .id_salt("rename-by-system")
             .max_height(200.0)
+            .min_scrolled_height(200.0)
             .show(ui, |ui| {
                 egui::Grid::new("rename-by-system-grid")
                     .num_columns(2)

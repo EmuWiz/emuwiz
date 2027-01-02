@@ -119,6 +119,10 @@ struct Failure {
 struct Inflight {
     cancel: Arc<AtomicBool>,
     foreground: bool,
+    /// Tests share one process: a test standing in for the window stops only
+    /// the checks its own thread asked for.
+    #[cfg(test)]
+    asked_by: std::thread::ThreadId,
 }
 
 #[derive(Default)]
@@ -538,6 +542,8 @@ fn lookup_inner(
             Inflight {
                 cancel: cancel.clone(),
                 foreground: blocking.is_none(),
+                #[cfg(test)]
+                asked_by: std::thread::current().id(),
             },
         );
         drop(state);
@@ -966,10 +972,20 @@ pub(crate) fn still_holds(executable: &Path, set_dir: &Path) -> Result<(), Strin
     Err(changed.into())
 }
 
-/// Stops foreground probes for any folder other than `keep`.
+/// Stops foreground probes for any folder other than `keep`: the window has
+/// moved on to another game. A background worker looking at some other game
+/// says nothing about what is open, so it stops nothing (the library's
+/// readiness pass otherwise stopped the open game's check at every game).
 pub(crate) fn cancel_foreground_except(keep: Option<&Path>) {
+    if BLOCKING.with(Cell::get).is_some() {
+        return;
+    }
     if let Ok(state) = manager().state.lock() {
         for (id, flight) in state.inflight.iter() {
+            #[cfg(test)]
+            if flight.asked_by != std::thread::current().id() {
+                continue;
+            }
             if flight.foreground && Some(id.1.as_path()) != keep {
                 flight.cancel.store(true, Ordering::Relaxed);
             }

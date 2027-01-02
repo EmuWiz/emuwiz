@@ -244,6 +244,9 @@ pub(super) struct HistoryEntry {
     /// RetroArch playlist changes made for this entry (read-only), from the
     /// record kept beside the journals. `Err` when that record is unreadable.
     pub playlists: Option<Result<PlaylistRecord, String>>,
+    /// What became of RetroArch's cheat files and play-time logs of these
+    /// games, in words (`None`: there were none).
+    pub by_name: Option<String>,
     /// For a RetroDECK export: its combined operation's phase, read from its
     /// own receipt (`None` when that receipt is missing or unreadable).
     pub retrodeck_phase: Option<archivefs_core::launch::es_de_publish::operation::Phase>,
@@ -1072,6 +1075,12 @@ impl HistoryEntry {
                     &transaction.transaction_id,
                 )
                 .transpose()
+            }),
+            by_name: journal_dir.and_then(|dir| {
+                archivefs_core::dat::rom_organisation::by_name_follow::account(
+                    dir,
+                    &[transaction.transaction_id.as_str()],
+                )
             }),
             retrodeck_phase: combined_phase,
         }
@@ -2498,6 +2507,8 @@ impl super::App {
             // System choices: the library's own assignment history, undone
             // by the Review identity page's own actions.
             super::history_system_choices::show(ui, self);
+            // Playlist repairs: one entry for each, with its own Undo.
+            super::playlist_repair_card::history_section(ui);
             if let Some(route) = super::history_emulator_versions::show(ui, self) {
                 go = Some(route);
             }
@@ -3034,7 +3045,8 @@ impl super::App {
             mame: &self.organisation.mame_reconstruction.history,
             evidence: &self.journal_evidence,
         };
-        let key = fingerprint(&sources, self.library.games.len());
+        let key = fingerprint(&sources, self.library.games.len())
+            .wrapping_add(archivefs_core::dat::rom_organisation::by_name_follow::changes());
         if self.history_view.built_for == Some(key)
             && self
                 .history_view
@@ -3341,6 +3353,9 @@ fn show_row(
                 );
             }
 
+            if let Some(line) = &entry.by_name {
+                ui.label(line);
+            }
             if let Some(record) = &entry.playlists {
                 ui.collapsing("Artwork, game lists, playlists and RomM", |ui| {
                     let lines = playlist_lines(record);

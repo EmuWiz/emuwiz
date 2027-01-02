@@ -434,7 +434,14 @@ fn followed_account(
                 .iter()
                 .flat_map(|id| follow::events_of(journal, id))
                 .collect();
-            follow::summarise(&events, lines)
+            let ids: Vec<&str> = ids.into_iter().map(String::as_str).collect();
+            let said: Vec<String> = follow::summarise(&events, lines)
+                .into_iter()
+                .chain(
+                    archivefs_core::dat::rom_organisation::by_name_follow::account(journal, &ids),
+                )
+                .collect();
+            (!said.is_empty()).then(|| said.join(" "))
         }
     };
     let said: Vec<String> = earlier.held.clone().into_iter().chain(account).collect();

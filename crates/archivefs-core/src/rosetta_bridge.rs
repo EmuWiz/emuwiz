@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 /// this repository, so a stale copy would otherwise be used silently. Version 2 made `job-status --from N` follow the latest job;
 /// version 3 builds the supported-systems list from `rosetta_systems.py` (SNES added); version 4 lets a job carry an objective (`objective.instruction` is added to what the model is asked). Version 5 holds a lease from Big Brain's resource controller while a job uses Big Brain's model (`rosetta_lease.py`). and keeps one permanent record per investigation (`rosetta_record.py`). Raise it with `BRIDGE_VERSION` whenever a
 /// platform is added or a command changes, and sync `tools/rosetta/` with the working helper in the same change.
-pub const REQUIRED_HELPER_VERSION: u64 = 5;
+pub const REQUIRED_HELPER_VERSION: u64 = 6;
 
 /// The research helper scripts shipped inside this build (source: `tools/rosetta/`): the generic JSON bridge, the job runner, the
 /// provider layer and the per-system profile table. No game data, no findings, no keys, no personal paths (a test guards that). The
@@ -368,6 +368,10 @@ pub struct JobRequest {
     /// What to look for; `None` is the tools' usual search for hidden menus and debug modes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub objective: Option<crate::research_job::JobObjective>,
+    /// The person asked for an investigation that already ended to be done again. Without it the runner refuses a
+    /// repeat and shows the earlier result.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -739,6 +743,7 @@ mod tests {
             minutes: None,
             max_turns: None,
             objective: None,
+            again: false,
         };
         assert_eq!(
             bridge.job_start(&request),

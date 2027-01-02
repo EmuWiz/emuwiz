@@ -327,7 +327,7 @@ fn list_sevenz(path: &Path, cancel: &AtomicBool) -> Result<(Vec<MemberInfo>, boo
             index,
             name: name.to_string(),
             size: Some(size),
-            crc32: None,
+            crc32: source.member_stored_crc32(index),
             is_dir: name.ends_with('/'),
             encrypted: false,
             is_link: source.member_is_link(index),
@@ -1030,6 +1030,50 @@ mod tests {
         assert!(found.members.iter().any(|member| member.is_dir));
         let chosen = resolve_member(&found, &ask("SNES", None)).unwrap();
         assert_eq!(chosen.member.name, "Game.sfc");
+    }
+
+    /// The checksum is the one the 7z header states: with the contents
+    /// damaged the listing is the same, which also shows they are not read.
+    #[test]
+    fn a_7z_is_listed_with_the_checksums_it_stores() {
+        use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("set.7z");
+        let mut writer = ArchiveWriter::new(File::create(&path).unwrap()).unwrap();
+        let files: [(&str, &[u8]); 2] = [("Game.32x", b"hello world"), ("notes.txt", b"hi")];
+        for (name, bytes) in files {
+            let mut entry = ArchiveEntry::new_file(name);
+            entry.size = bytes.len() as u64;
+            writer
+                .push_archive_entry(entry, Some(std::io::Cursor::new(bytes)))
+                .unwrap();
+        }
+        writer.finish().unwrap();
+        let listed = || {
+            list_members(&path, &AtomicBool::new(false))
+                .unwrap()
+                .members
+                .into_iter()
+                .map(|member| (member.name, member.size, member.crc32))
+                .collect::<Vec<_>>()
+        };
+        let crc = crc::Crc::<u32>::new(&crc::CRC_32_ISO_HDLC);
+        let expected: Vec<_> = files
+            .iter()
+            .map(|(name, bytes)| {
+                (
+                    name.to_string(),
+                    Some(bytes.len() as u64),
+                    Some(crc.checksum(bytes)),
+                )
+            })
+            .collect();
+        assert_eq!(listed(), expected);
+        // The packed contents start right after the 32-byte signature header.
+        let mut raw = std::fs::read(&path).unwrap();
+        raw[33] ^= 0xFF;
+        std::fs::write(&path, raw).unwrap();
+        assert_eq!(listed(), expected);
     }
 
     #[test]

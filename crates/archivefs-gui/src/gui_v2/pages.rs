@@ -2425,9 +2425,10 @@ impl App {
     /// `Library` and artwork worker as Games and Game Details; it must never
     /// open the legacy `ArchiveFsApp` or maintain a second catalogue.
     pub(super) fn museum(&mut self, ui: &mut egui::Ui) {
-        if self.artwork.index.is_none() && !self.artwork.index_loading {
-            self.refresh_artwork_index();
-        }
+        // Like every other page: built once, from the complete library. Built
+        // earlier, it lacked the results still being read and was thrown away
+        // and made a second time when they arrived.
+        self.ensure_artwork_index();
 
         let library = self.library.clone();
         // The titles below and every number follow the same choice as Games.
@@ -4887,9 +4888,10 @@ impl App {
     }
 
     fn artwork_metadata(&mut self, ui: &mut egui::Ui, selected: Option<i64>) {
-        if self.artwork.index.is_none() && !self.artwork.index_loading {
-            self.refresh_artwork_index();
-        }
+        // Like every other page: built once, from the complete library. Built
+        // earlier, it lacked the results still being read and was thrown away
+        // and made a second time when they arrived.
+        self.ensure_artwork_index();
         let library = self.library.clone();
         let mut metadata_changed = false;
         ui.vertical(|ui| {

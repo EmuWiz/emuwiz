@@ -29,7 +29,7 @@ providers) echo '{{"profiles":[{{"name":"home","base_url":"http://127.0.0.1:8080
 systems) echo '{{"systems":{{"megadrive":{{"supported":true,"reason":""}},"snes":{{"supported":true,"reason":""}},"nes":{{"supported":false,"reason":"not yet"}}}}}}';;
 job-start) echo "$in" > "{job}"; echo '{{"job_id":"J1","pid":1}}';;
 compare) echo '{{"runs":[{{"job":"centre:home:independent:x","model":"m","file":"G.md","reproduced":1,"findings":2,"seconds":90,"tokens_in":1000,"tokens_out":200}}]}}';;
-version) echo '{{"bridge_version":5}}';;
+version) echo '{{"bridge_version":6}}';;
 job-status) echo '{status}';;
 *) echo '{{"ok":true}}';;
 esac
@@ -176,7 +176,7 @@ fn a_stale_research_helper_is_refused_with_an_explanation_and_nothing_starts() {
     let script = dir.path().join("tools/rosetta_bridge.py");
     let text = std::fs::read_to_string(&script)
         .unwrap()
-        .replace(r#""bridge_version":5"#, r#""bridge_version":1"#);
+        .replace(r#""bridge_version":6"#, r#""bridge_version":1"#);
     std::fs::write(&script, text).unwrap();
     let context = egui::Context::default();
     let mut app = fixture(&context);
@@ -510,6 +510,53 @@ fn start_sends_the_chosen_system_and_only_its_plain_game_files() {
     assert!(
         !job.contains("Mega Game") && !job.contains("Packed.zip"),
         "{job}"
+    );
+}
+
+#[test]
+fn try_again_sends_the_library_file_the_goal_more_time_and_the_wish_to_repeat() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = fake_bridge(dir.path());
+    let context = egui::Context::default();
+    let mut app = fixture(&context);
+    app.library = std::sync::Arc::new(super::library::Library::new(vec![
+        library_archive(1, MD, "megadrive_rom", "/library/Mega Game (USA).md"),
+        library_archive(2, MD, "megadrive_rom", "/library/Other (USA).md"),
+    ]));
+    app.rosetta.bridge = Ok(bridge);
+    app.router.current = Route::Tool(ToolPage::ResearchCentre);
+    for _ in 0..6 {
+        frame(&context, &mut app, [1024.0, 768.0]);
+        settle();
+    }
+    // As the runner writes it: the game is a file name, not a path.
+    let rec = serde_json::from_str(
+        r#"{"job_key":"k","state":"stopped","reason":"stopped: budget used, nothing verified",
+            "request":{"system":"megadrive","mode":"independent","profiles":["my ai"],"minutes":15,
+            "objective":{"kind":"goal","goal_id":"health"},"game":"Mega Game (USA).md"}}"#,
+    )
+    .unwrap();
+    app.repeat_investigation(&context, 1, &rec);
+    for _ in 0..6 {
+        frame(&context, &mut app, [1024.0, 768.0]);
+        settle();
+    }
+    let job = std::fs::read_to_string(dir.path().join("job.json")).unwrap();
+    for want in [
+        "/library/Mega Game (USA).md",
+        "\"goal_id\":\"health\"",
+        "\"minutes\":30",
+        "\"again\":true",
+    ] {
+        assert!(job.contains(want), "{want} missing in {job}");
+    }
+    assert!(!job.contains("Other (USA)"), "{job}");
+    // The press is always answered on the page.
+    assert!(
+        app.rosetta
+            .notes
+            .iter()
+            .any(|n| n.contains("Starting this investigation"))
     );
 }
 

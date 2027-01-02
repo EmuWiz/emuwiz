@@ -153,10 +153,62 @@ pub struct RecordFinding {
     /// `experimental` or `verified`; anything else reads as experimental.
     #[serde(default)]
     pub proof: String,
+    #[serde(default)]
+    pub reproduced: bool,
+    /// File name beside `job.json` holding every number behind a verified finding.
+    #[serde(default)]
+    pub evidence: Option<String>,
+    /// The version of the check that said `verified`; 0 when the record does not say.
+    #[serde(default)]
+    pub check_version: u32,
 }
 
-/// What the runner wrote about one job.
+/// How far a running job has got.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+pub struct Progress {
+    #[serde(default)]
+    pub step: String,
+    #[serde(default)]
+    pub candidates_left: Option<u32>,
+    #[serde(default)]
+    pub minutes_used: f64,
+    #[serde(default)]
+    pub minutes_budget: f64,
+}
+
+/// One address or idea the job is testing; kept so a restart does not repeat finished experiments.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Candidate {
+    #[serde(default)]
+    pub address: String,
+    #[serde(default)]
+    pub description: String,
+    /// `untested`, `tested_no` or `tested_yes`.
+    #[serde(default)]
+    pub state: String,
+}
+
+/// The five ways a job ends (or waits), in the person's terms. A pause for a game, a used budget and an unsuccessful
+/// search are not failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    PausedForGame,
+    BudgetUsed,
+    NothingFound,
+    Failed,
+    FoundVerified,
+}
+
+/// The oldest check whose `verified` is believed. Version 1 (no number in the record) only saw that a value written by the code
+/// itself stayed as written, which is also true for memory the game does not use.
+pub const TRUSTED_CHECK_VERSION: u32 = 2;
+
+/// What a job says whose results came from a check that is no longer believed.
+pub const OLD_CHECK_REASON: &str =
+    "checked with an older test that could be wrong: nothing here counts as verified";
+
+/// What the runner wrote about one job.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct JobRecord {
     pub job_key: String,
     /// `queued`, `waiting_for_resources`, `running`, `verifying`, `paused`, `done`, `stopped` or `failed`.
@@ -171,6 +223,16 @@ pub struct JobRecord {
     pub ended_at: Option<String>,
     #[serde(default)]
     pub findings: Vec<RecordFinding>,
+    #[serde(default)]
+    pub progress: Option<Progress>,
+    #[serde(default)]
+    pub outcome: Option<String>,
+    #[serde(default)]
+    pub failure_kind: Option<String>,
+    #[serde(default)]
+    pub candidates: Vec<Candidate>,
+    #[serde(default)]
+    pub can_retry: Option<bool>,
     #[serde(default)]
     pub game_sha1: Option<String>,
     /// What was asked, as the runner recorded it.
@@ -199,6 +261,58 @@ pub struct RecordRequest {
 }
 
 impl JobRecord {
+    /// The outcome the runner wrote, or, for a record written before `outcome` existed, the one its state and reason mean.
+    /// `None` while the job is still going or was stopped by the person.
+    pub fn end_state(&self) -> Option<Outcome> {
+        let verified = self.findings.iter().any(|f| f.proof == "verified");
+        match self.outcome.as_deref() {
+            Some("paused_for_game") => return Some(Outcome::PausedForGame),
+            Some("budget_used") => return Some(Outcome::BudgetUsed),
+            Some("nothing_found") => return Some(Outcome::NothingFound),
+            Some("failed") => return Some(Outcome::Failed),
+            // Only with a finding whose proof is believed; the word alone is not proof.
+            Some("found_verified") if verified => return Some(Outcome::FoundVerified),
+            _ => {}
+        }
+        match self.state.as_str() {
+            "waiting_for_resources" => Some(Outcome::PausedForGame),
+            "failed" => Some(Outcome::Failed),
+            "stopped" if self.reason.starts_with("stopped: budget used") => {
+                Some(Outcome::BudgetUsed)
+            }
+            "done" if verified => Some(Outcome::FoundVerified),
+            "done" => Some(Outcome::NothingFound),
+            _ => None,
+        }
+    }
+
+    /// Whether the page offers to do it again: the runner's word, else any end that is not a verified find, and a job the
+    /// person stopped.
+    pub fn retry_offered(&self) -> bool {
+        self.can_retry.unwrap_or(match self.end_state() {
+            Some(Outcome::FoundVerified) => false,
+            Some(_) => true,
+            None => self.state == "stopped",
+        })
+    }
+
+    /// A `verified` from an older check reads as experimental, and that job may be started again. The file is not changed.
+    fn distrust_old_checks(&mut self) {
+        let mut found = false;
+        for finding in &mut self.findings {
+            if finding.proof == "verified" && finding.check_version < TRUSTED_CHECK_VERSION {
+                finding.proof = "experimental".into();
+                found = true;
+            }
+        }
+        if found {
+            self.state = "stopped".into();
+            self.reason = OLD_CHECK_REASON.into();
+            self.outcome = None;
+            self.can_retry = None;
+        }
+    }
+
     /// The same rule as the research runner: a finished investigation (`done`), or one that used its whole budget
     /// without a verified result, is not started again; the page shows its earlier result instead. A failed job, one the
     /// person stopped, or one left "running" by a crash may be started again and keeps its findings.
@@ -213,7 +327,7 @@ impl JobRecord {
 }
 
 /// What looking for a job record found.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RecordLookup {
     None,
     Found(Box<JobRecord>),
@@ -252,7 +366,10 @@ pub fn find_record(collection: &Path, key: &str) -> RecordLookup {
         return RecordLookup::Unreadable(format!("{}", e.kind()));
     }
     match serde_json::from_str::<JobRecord>(&text) {
-        Ok(r) if r.job_key == key => RecordLookup::Found(Box::new(r)),
+        Ok(mut r) if r.job_key == key => {
+            r.distrust_old_checks();
+            RecordLookup::Found(Box::new(r))
+        }
         Ok(_) => RecordLookup::Unreadable("the record belongs to another job".into()),
         Err(_) => RecordLookup::Unreadable("the record cannot be understood".into()),
     }
@@ -262,7 +379,7 @@ pub fn find_record(collection: &Path, key: &str) -> RecordLookup {
 pub const MAX_RECORDS: usize = 100;
 
 /// What looking at all the records of one system found.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RecordsScan {
     /// The records cannot be looked at (plain reason); never shown as "no investigations".
     Unavailable(String),
@@ -421,6 +538,33 @@ mod tests {
     }
 
     #[test]
+    fn a_verified_from_the_older_check_is_shown_as_experimental_and_may_be_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = job_key(SHA, &JobObjective::hidden_content(), "3");
+        let folder = dir.path().join("research/jobs").join(&key);
+        fs::create_dir_all(&folder).unwrap();
+        let read = |version: &str| {
+            let text = format!(
+                r#"{{"job_key":"{key}","state":"done","reason":"1 verified, 0 experimental","findings":[{{"id":"run#1","title":"t","proof":"verified"{version}}}]}}"#
+            );
+            fs::write(folder.join("job.json"), text).unwrap();
+            let RecordLookup::Found(r) = find_record(dir.path(), &key) else {
+                panic!("not found");
+            };
+            r
+        };
+        for old in ["", r#","check_version":1"#] {
+            let r = read(old);
+            assert_eq!(r.findings[0].proof, "experimental");
+            assert_eq!(r.reason, OLD_CHECK_REASON);
+            assert!(!r.blocks_a_new_start());
+        }
+        let r = read(r#","check_version":2"#);
+        assert_eq!(r.findings[0].proof, "verified");
+        assert!(r.blocks_a_new_start());
+    }
+
+    #[test]
     fn the_records_of_one_system_are_listed_newest_first() {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(
@@ -479,5 +623,91 @@ mod tests {
             list_records(only_bad.path(), "megadrive"),
             RecordsScan::Unavailable(_)
         ));
+    }
+
+    #[test]
+    fn the_end_of_a_job_is_told_apart_and_only_a_real_failure_is_a_failure() {
+        let rec = |state: &str, reason: &str, outcome: Option<&str>, proof: &str| JobRecord {
+            job_key: "k".into(),
+            state: state.into(),
+            reason: reason.into(),
+            lease: None,
+            started_at: None,
+            ended_at: None,
+            findings: if proof.is_empty() {
+                vec![]
+            } else {
+                vec![RecordFinding {
+                    id: "a#1".into(),
+                    title: "t".into(),
+                    proof: proof.into(),
+                    reproduced: true,
+                    check_version: TRUSTED_CHECK_VERSION,
+                    evidence: None,
+                }]
+            },
+            progress: None,
+            outcome: outcome.map(String::from),
+            failure_kind: None,
+            candidates: vec![],
+            can_retry: None,
+            game_sha1: None,
+            request: None,
+        };
+        assert_eq!(
+            rec(
+                "stopped",
+                "stopped: budget used, nothing verified",
+                None,
+                "experimental"
+            )
+            .end_state(),
+            Some(Outcome::BudgetUsed)
+        );
+        assert_eq!(
+            rec("waiting_for_resources", "", None, "").end_state(),
+            Some(Outcome::PausedForGame)
+        );
+        assert_eq!(
+            rec(
+                "done",
+                "finished within the budget: nothing found",
+                None,
+                ""
+            )
+            .end_state(),
+            Some(Outcome::NothingFound)
+        );
+        assert_eq!(
+            rec("done", "1 verified", None, "verified").end_state(),
+            Some(Outcome::FoundVerified)
+        );
+        assert_eq!(
+            rec("failed", "model stopped", None, "").end_state(),
+            Some(Outcome::Failed)
+        );
+        assert_eq!(rec("stopped", "stopped by you", None, "").end_state(), None);
+        assert_eq!(rec("running", "", None, "").end_state(), None);
+        // The runner's own word wins.
+        assert_eq!(
+            rec("done", "", Some("budget_used"), "").end_state(),
+            Some(Outcome::BudgetUsed)
+        );
+        assert!(rec("stopped", "stopped by you", None, "").retry_offered());
+        assert!(!rec("done", "", Some("found_verified"), "verified").retry_offered());
+        // The runner's word without a believed finding is not a verified find.
+        assert_eq!(
+            rec(
+                "stopped",
+                OLD_CHECK_REASON,
+                Some("found_verified"),
+                "experimental"
+            )
+            .end_state(),
+            None
+        );
+        let mut r = rec("failed", "x", None, "");
+        r.can_retry = Some(false);
+        assert!(!r.retry_offered());
     }
 }

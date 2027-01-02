@@ -654,3 +654,32 @@ fn wizzy_never_offers_the_ordinary_check_for_arcade_sets() {
         only.words
     );
 }
+
+/// Two folders without a system must not hide that games still wait for a
+/// check or for a list: the figures follow, and the button stays the folders'.
+#[test]
+fn a_decision_does_not_hide_the_games_that_wait_for_something_else() {
+    let mut psx = card("PSX", 5);
+    psx.tally.check_again = 1;
+    psx.tally.no_catalogue = 3;
+    let cards = [psx, card("Arcade", 9)];
+    let asked = advice(&cards, Some((0, 2, 6))).unwrap();
+    assert_eq!(asked.opens, Some(Opens::List(Listed::Folders)));
+    assert!(
+        asked.words.ends_with(
+            "Nothing else needs a decision from you. 4 games are awaiting their first check. \
+             1 game needs checking again because a file or a list changed. No suitable \
+             catalogue is available for 3 games; add a list under DAT Catalogues."
+        ),
+        "{}",
+        asked.words
+    );
+    let settled = advice(&[card("PSX", 0), card("Arcade", 9)], Some((0, 2, 6))).unwrap();
+    assert!(
+        settled
+            .words
+            .ends_with("Nothing else needs a decision from you."),
+        "{}",
+        settled.words
+    );
+}

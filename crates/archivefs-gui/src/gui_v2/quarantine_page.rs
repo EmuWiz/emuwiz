@@ -485,6 +485,7 @@ fn show(ui: &mut egui::Ui, state: &mut State, all: &[Aside], busy: bool) -> Opti
     egui::ScrollArea::vertical()
         .id_salt("quarantine-files")
         .max_height(520.0)
+        .min_scrolled_height(200.0)
         .auto_shrink([false, true])
         .show_rows(ui, height, shown.len(), |ui, rows| {
             for one in &shown[rows] {
