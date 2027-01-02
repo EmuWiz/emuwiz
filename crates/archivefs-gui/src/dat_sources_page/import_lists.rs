@@ -16,9 +16,9 @@ pub(crate) struct ListsImport {
     /// No-Intro lists that are still being read, or wait for an answer.
     pub(crate) no_intro_open: usize,
     /// The entries of the lists, but for No-Intro's.
-    ids: BTreeSet<String>,
+    pub(super) ids: BTreeSet<String>,
     /// No-Intro's lists were among them, and are entries now.
-    no_intro: bool,
+    pub(super) no_intro: bool,
     /// Which of them identification asks; `None` until that is known.
     pub(crate) used: Option<Use>,
 }
@@ -271,7 +271,13 @@ impl DatSourcesPageState {
     /// Adds the No-Intro lists to what the import says, once it is settled what
     /// becomes of them.
     pub(super) fn report_no_intro_lists(&mut self, verdict: &PackVerdict) {
-        let Some(import) = self.update_all.lists_import.last_mut() else {
+        // Another folder may have been taken in while the question was open.
+        let Some(import) = self
+            .update_all
+            .lists_import
+            .iter_mut()
+            .rfind(|import| import.no_intro_open > 0)
+        else {
             return;
         };
         let import = Arc::make_mut(import);
@@ -340,6 +346,8 @@ pub(super) fn sentence(import: &ListsImport) -> String {
         text = format!("Catalogues in {}.", import.from);
     }
     match &import.used {
+        // Nothing but No-Intro lists, and those are not in use yet.
+        Some(found) if *found == Use::default() && import.no_intro_open > 0 => {}
         Some(found) => {
             text.push_str(&format!(
                 " {} are used to identify your games now, {} are not.",

@@ -12185,6 +12185,34 @@ fn an_open_question_does_not_keep_a_folder_from_being_taken_in() {
     assert_eq!(import.report.imported.len(), 1, "{:?}", import.report);
     assert_eq!(page.no_intro_question.as_deref(), Some("It may be older."));
 
+    // The answer belongs to the folder that asked, not to the last one.
+    let pack = super::import_lists::ListsImport {
+        from: "Love Pack".into(),
+        no_intro_open: 1,
+        ..Default::default()
+    };
+    page.update_all.lists_import.insert(0, Arc::new(pack));
+    page.no_intro_staged = Some(NoIntroPackInspection {
+        pack_sha256: "a".repeat(64),
+        accepted: Vec::new(),
+        rejected: vec![
+            archivefs_core::identity_source::no_intro::RejectedNoIntroPackMember {
+                member: "broken.dat".into(),
+                reason: "cut off".into(),
+                damaged: true,
+            },
+        ],
+        classification:
+            archivefs_core::identity_source::no_intro::NoIntroPackClassification::Unknown,
+    });
+    page.report_no_intro_lists(&super::add_any::PackVerdict::Use);
+    page.no_intro_staged = None;
+    let reports = page.view().lists_import;
+    assert_eq!(reports[0].report.invalid.len(), 1);
+    assert_eq!(reports[0].no_intro_open, 0);
+    assert!(reports[1].report.invalid.is_empty());
+    assert!(reports[1].used.is_some(), "Redump's count stays");
+
     // One that has No-Intro lists itself waits for the answer, and says so.
     let second = fixture.dir("more");
     std::fs::write(
