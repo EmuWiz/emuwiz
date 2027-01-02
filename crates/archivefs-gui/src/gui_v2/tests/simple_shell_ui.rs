@@ -2608,7 +2608,10 @@ fn the_clean_up_window_fits_every_screen_and_lets_nothing_through() {
                 break;
             }
             wheel_down(&context, &mut app, screen, window.center());
-            layout = frame(&context, &mut app, size);
+            // A wheel step runs on for some frames: press only what stands still.
+            for _ in 0..16 {
+                layout = frame(&context, &mut app, size);
+            }
         }
         let advanced = button_in(&layout, window, title);
         click_at(&context, &mut app, size, advanced);
@@ -2622,14 +2625,19 @@ fn the_clean_up_window_fits_every_screen_and_lets_nothing_through() {
             button_in(&layout, window, always);
         }
         // The wheel reaches the end of it.
-        let mut end_seen = false;
+        let (mut opened, mut end_seen) = (false, false);
         for _ in 0..80 {
             wheel_down(&context, &mut app, screen, window.center());
             let layout = frame(&context, &mut app, size);
+            opened |= !text_bounds(&layout, "Folder by folder").is_empty();
             end_seen |= text_bounds(&layout, "Look through every folder too")
                 .iter()
                 .any(|rect| window.contains_rect(*rect));
         }
+        assert!(
+            opened,
+            "{size:?}: Advanced did not open when it was pressed"
+        );
         assert!(end_seen, "{size:?}: the end is not reached with the wheel");
         // A click outside reaches nothing and closes nothing.
         let before = app.router.current.clone();
