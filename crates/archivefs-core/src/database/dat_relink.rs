@@ -223,7 +223,7 @@ impl Database {
                     .map_err(|error| db_error("failed to read a system before a relink", error))?;
                 let qualified = platform
                     .as_deref()
-                    .map(|platform| crate::dat::dim_contents::answer_digest(platform, &digest));
+                    .map(|platform| crate::dat::dim_contents::answer_digest(platform, digest));
                 report.notes_moved += transaction
                     .execute(
                         "UPDATE OR IGNORE dat_recheck_attempts SET dat_source_id = ?3 \

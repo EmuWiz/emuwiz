@@ -599,12 +599,10 @@ fn what_a_newer_list_dropped_stays_beside_it() {
     };
     bench.owned.insert("PlayStation".into());
     import(&mut bench, "1", text("2026-12-01", &["a", "b", "c"]));
-    for entry in ["PlayStation"] {
-        let id = bench.registry.entries()[0].id.clone();
-        let first = bench.registry.get_mut(&id).unwrap();
-        first.enabled = true;
-        first.set_platform_by_person(Some(entry.into()));
-    }
+    let id = bench.registry.entries()[0].id.clone();
+    let entry = bench.registry.get_mut(&id).unwrap();
+    entry.enabled = true;
+    entry.set_platform_by_person(Some("PlayStation".into()));
     let first = in_use(&bench);
 
     let read = import(&mut bench, "2", text("2026-12-02", &["a", "c"]));
