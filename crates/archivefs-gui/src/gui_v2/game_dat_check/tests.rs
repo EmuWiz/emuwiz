@@ -302,6 +302,45 @@ fn legacy_rows_need_a_recheck_and_a_one_game_check_restores_verified() {
     assert!(assert_agree(&f, &fresh));
 }
 
+/// A game kept as a link in the library folder, its file elsewhere: what the
+/// check verified, the game's own page calls verified too.
+#[cfg(unix)]
+#[test]
+fn a_verified_game_kept_as_a_link_is_verified_on_its_own_page() {
+    use super::super::game_verification_guidance::cannot_be_checked;
+    let f = VerifiedGame::new();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let file = elsewhere.path().join("the file itself.sfc");
+    std::fs::copy(&f.rom, &file).unwrap();
+    let scanned = std::fs::metadata(&f.rom).unwrap().modified().unwrap();
+    let keep_time = |path: &std::path::Path| {
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(scanned).unwrap();
+    };
+    keep_time(&file);
+    std::fs::remove_file(&f.rom).unwrap();
+    std::os::unix::fs::symlink(&file, &f.rom).unwrap();
+    let (_, finding) = check(&f, &game(&f));
+    assert_eq!(finding, Finding::Verified);
+
+    let linked = game(&f);
+    let (metadata, unchanged) = file_state(&linked);
+    assert!(metadata.as_ref().is_some_and(|m| m.is_file()) && unchanged);
+    let path = &linked.archive.absolute_path;
+    assert_eq!(cannot_be_checked(path, metadata.as_ref()), None);
+    assert_eq!(panel(&f, &linked).reason, "Verified");
+
+    // Another file behind the link is a change; none is not there.
+    std::fs::write(&file, b"another game").unwrap();
+    assert!(!file_state(&linked).1);
+    std::fs::remove_file(&file).unwrap();
+    assert!(file_state(&linked).0.is_none());
+    // A folder is still refused.
+    std::fs::create_dir(&file).unwrap();
+    let folder = file_state(&linked).0;
+    assert!(cannot_be_checked(path, folder.as_ref()).is_some());
+}
+
 #[test]
 fn a_rechecked_file_newer_than_its_scan_row_is_verified_not_changed() {
     let f = VerifiedGame::new();

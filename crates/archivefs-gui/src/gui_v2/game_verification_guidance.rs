@@ -338,11 +338,23 @@ pub(super) fn file_state(game: &Game) -> (Option<std::fs::Metadata>, bool) {
 }
 
 /// `look`: false when the game's storage is not answering, and the file is
-/// then not looked at (it reads as not there now, never as changed).
+/// then not looked at (it reads as not there now, never as changed). A game
+/// kept as a link is the file it leads to, as for the scan and the check; the
+/// drive that file is on is asked, and not waited on when it does not answer.
 fn file_state_if(game: &Game, look: bool) -> (Option<std::fs::Metadata>, bool) {
+    let path = &game.archive.absolute_path;
     let metadata = look
-        .then(|| std::fs::symlink_metadata(&game.archive.absolute_path).ok())
-        .flatten();
+        .then(|| std::fs::symlink_metadata(path).ok())
+        .flatten()
+        .and_then(|own| {
+            if !own.is_symlink() {
+                return Some(own);
+            }
+            let leads_to = path.parent()?.join(std::fs::read_link(path).ok()?);
+            let asked = path.clone();
+            archivefs_core::look_through_a_gate(&leads_to, move || std::fs::metadata(asked).ok())
+                .flatten()
+        });
     let unchanged = metadata.as_ref().is_some_and(|m| {
         Some(m.len()) == game.archive.size_bytes
             && m.modified()
@@ -365,6 +377,21 @@ fn read_other_version(game: &Game) -> Option<OtherVersion> {
         .flatten()
 }
 
+/// Structural refusals already documented by the bounded verifier;
+/// catalogue-specific format exclusions remain with the preview owner.
+pub(super) fn cannot_be_checked(
+    path: &std::path::Path,
+    metadata: Option<&std::fs::Metadata>,
+) -> Option<&'static str> {
+    if metadata.is_some_and(|m| !m.is_file()) {
+        Some("the bounded verifier requires a regular file, not a directory or special file")
+    } else if path.to_str().is_none() {
+        Some("the current audit engine cannot represent this non-Unicode path")
+    } else {
+        None
+    }
+}
+
 fn read_game(game: &Game, look: bool) -> Guidance {
     let result = (|| -> Result<_, String> {
         let (metadata, unchanged) = file_state_if(game, look);
@@ -372,17 +399,7 @@ fn read_game(game: &Game, look: bool) -> Guidance {
             &archivefs_core::default_database_path().map_err(|e| e.to_string())?,
         )
         .map_err(|e| e.to_string())?;
-        // Structural refusals already documented by the bounded verifier;
-        // catalogue-specific format exclusions remain with the preview owner.
-        let unsupported = if metadata.as_ref().is_some_and(|m| !m.is_file()) {
-            Some(
-                "the bounded verifier requires a regular file, not a directory, symlink or special file",
-            )
-        } else if game.archive.absolute_path.to_str().is_none() {
-            Some("the current audit engine cannot represent this non-Unicode path")
-        } else {
-            None
-        };
+        let unsupported = cannot_be_checked(&game.archive.absolute_path, metadata.as_ref());
         Ok(load(
             game,
             &database,
