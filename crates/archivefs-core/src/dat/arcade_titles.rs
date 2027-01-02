@@ -5,6 +5,7 @@
 //! by the set's name alone it is a suggestion: it proves nothing about the
 //! file's contents. Reads the installed list; changes nothing.
 
+use crate::emulator_environment::es_de_title_match::title_parts;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, btree_map::Entry};
 use std::path::Path;
@@ -32,7 +33,8 @@ pub struct ArcadeTitles {
     by_set: HashMap<String, (String, usize, bool)>,
     /// Lists that fit but could not be read now, by name.
     not_read: Vec<String>,
-    /// Each set the lists call a version of another, and that other.
+    /// Each set the lists call a version of another of the same name, and that
+    /// other.
     original_of: BTreeMap<String, String>,
 }
 
@@ -88,7 +90,7 @@ impl ArcadeTitles {
                 .flat_map(char::to_lowercase)
                 .collect()
         };
-        let by_set = said
+        let by_set: HashMap<String, (String, usize, bool)> = said
             .into_iter()
             .filter_map(|(set, answers)| {
                 let together = by_standing(answers, |(a, _), (b, _)| letters(a) == letters(b));
@@ -102,6 +104,11 @@ impl ArcadeTitles {
         let original_of = versions
             .into_iter()
             .filter_map(|(set, (_, original))| Some((set, original?)))
+            .filter(|(set, original)| {
+                // A copy sold under another name has that name on its cover.
+                let name = |set: &String| by_set.get(set).map(|(title, ..)| title_parts(title));
+                matches!((name(set), name(original)), (Some(a), Some(b)) if a.title == b.title)
+            })
             .collect();
         Self {
             lists: names,
@@ -111,7 +118,8 @@ impl ArcadeTitles {
         }
     }
 
-    /// The lists' own word on which sets are versions of which other. For
+    /// The lists' own word on which sets are versions of which other, where
+    /// they also give both the same name before any brackets. For
     /// each set the best list that has it is believed, and nothing where
     /// another one trusted alike says otherwise.
     pub fn original_of(&self) -> &BTreeMap<String, String> {
@@ -465,12 +473,23 @@ mod tests {
                 .map(|(name, original)| DatGameEntry {
                     name: (*name).into(),
                     clone_of: original.map(str::to_owned),
+                    description: Some(match *name {
+                        "renamed" => "Another Name (set 1)".into(),
+                        set => format!("Made Up Machine (set {set})"),
+                    }),
                     ..Default::default()
                 })
                 .collect()
         };
         let best = || games(&[("a", None), ("a2", Some("a")), ("own", None)]);
-        let other = || games(&[("a2", Some("x")), ("own", Some("a")), ("new", Some("a"))]);
+        let other = || {
+            games(&[
+                ("a2", Some("x")),
+                ("own", Some("a")),
+                ("new", Some("a")),
+                ("renamed", Some("a")),
+            ])
+        };
         let of = |list: &ArcadeTitles, set: &str| list.original_of().get(set).cloned();
         for lists in [
             vec![
@@ -490,6 +509,7 @@ mod tests {
                 "the best list knows it as its own game"
             );
             assert_eq!(of(&joined, "new").as_deref(), Some("a"), "filled in");
+            assert_eq!(of(&joined, "renamed"), None, "sold under another name");
         }
         let equals = ArcadeTitles::from_lists(vec![
             (0, "one".to_owned(), best()),
