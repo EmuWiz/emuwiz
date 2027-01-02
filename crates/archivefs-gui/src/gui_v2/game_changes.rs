@@ -92,7 +92,7 @@ fn version_card(ui: &mut egui::Ui, game: &Game) -> Option<Route> {
             ui.label(format!("Game ID: {id}"));
         }
         ui.label(version.line());
-        if !version.in_catalogue && ui.button("Check this game now").clicked() {
+        if !version.in_catalogue && ui.button("Review identity").clicked() {
             go = Some(Route::ReviewIdentity(game.archive.id));
         }
     });

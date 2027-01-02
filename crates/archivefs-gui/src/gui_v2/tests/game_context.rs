@@ -123,7 +123,7 @@ fn a_picked_games_page_holds_its_version_enhancements_and_cheats_together() {
     let strings = text(&frame(&context, &mut app, [1400.0, 4000.0]));
     for wanted in [
         "Your version of the game",
-        "Check this game now",
+        "Review identity",
         "Graphics and enhancements",
         "EmuWiz has no widescreen or frame-rate switch for this system's emulators yet.",
         "Cheats and trainers",

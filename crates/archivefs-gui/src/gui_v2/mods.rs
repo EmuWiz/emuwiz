@@ -1193,7 +1193,7 @@ fn glance_card(ui: &mut egui::Ui, glance: &Glance) {
                 ui.label("Choose a game to see which changes EmuWiz has recorded for it.");
             }
             Glance::NeedIdentity => {
-                ui.label("This game's identity is unavailable, so recorded changes cannot be matched to it. No counts are shown.");
+                ui.label("EmuWiz does not know exactly which game this is yet, so it cannot say which changes were made to it.");
             }
             Glance::CheckingFile => {
                 ui.label("Checking this game's file once, so its recorded changes can be matched to exactly this game. No counts are shown yet.");
@@ -1341,7 +1341,7 @@ fn empty_reason(scope: &GameScope) -> &'static str {
         | GameScope::FileHashNeeded { .. }
         | GameScope::InsideArchive { .. }
         | GameScope::FileUnavailable { .. } => {
-            "No matching installation records are available in this view."
+            "EmuWiz cannot tell yet whether mods were added to this game."
         }
         _ => {
             "No recorded change was made for this game. Records made for other games are not shown here."
@@ -1563,8 +1563,8 @@ fn add_package(
     };
     let Some(identity) = game.archive.identity_report.as_ref() else {
         widgets::card(ui, |ui| {
-            ui.heading("This game needs a verified identity");
-            ui.label("EmuWiz will not guess which game a mod belongs to. Verify the game before installing a package.");
+            ui.heading("EmuWiz must know this game first");
+            ui.label("A mod made for another game can break this one, so EmuWiz does not guess. Once it has identified this game, mods can be added here.");
         });
         return;
     };
