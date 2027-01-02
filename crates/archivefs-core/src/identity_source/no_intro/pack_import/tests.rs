@@ -899,3 +899,23 @@ fn a_list_in_use_twice_stays_twice() {
         Some(NoIntroPackComparison::SameSnapshot)
     );
 }
+
+/// A newer list that names a file by its CRC only still has it.
+#[test]
+fn a_file_the_newer_list_names_by_its_crc_only_is_not_lost() {
+    let dir = tempdir().unwrap();
+    let storage = dir.path().join("store");
+    let games = [("Alpha", "0000000A"), ("Beta", "0000000B")];
+    let with_sha1 = gb("20260101", &games).replace(
+        "crc=\"0000000A\"",
+        "crc=\"0000000A\" sha1=\"1111111111111111111111111111111111111111\"",
+    );
+    for (name, list) in [("1.zip", with_sha1), ("2.zip", gb("20260201", &games))] {
+        let pack = write_zip(&dir.path().join(name), &[("1.dat", list.as_bytes())]);
+        stage_no_intro_pack_at(&pack, &storage).unwrap();
+        activate_staged_no_intro_pack_at(&storage).unwrap();
+    }
+    let lists = in_use(&storage);
+    assert_eq!(lists.len(), 1, "{lists:?}");
+    assert_eq!(lists[0].0, "20260201");
+}

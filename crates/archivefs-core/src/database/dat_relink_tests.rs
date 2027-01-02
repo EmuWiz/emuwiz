@@ -325,7 +325,7 @@ fn verified_results_of_a_replaced_list_carry_their_entry_and_move_with_history()
     );
     let list = installed(NEW, OTHER);
     let report = database
-        .relink_results_by_entry(&[(result.id, result.archive_id, &list)])
+        .relink_results_by_entry(&[(result.id, result.archive_id, &list, None)])
         .unwrap();
     assert_eq!(report.relinked, 1);
     assert_eq!(

@@ -569,6 +569,7 @@ fn settle_list_by_list(
         all.iter()
             .enumerate()
             .filter(|(_, one)| one.system_name == name && one.variant == variant)
+            .filter(|(_, one)| !one.member.starts_with(OLDER_ENTRIES))
             .min_by_key(|(_, one)| {
                 let version = one.upstream_version.as_deref();
                 version.is_none_or(|version| version.starts_with('#'))

@@ -415,11 +415,12 @@ impl Database {
     /// Moves each result in `moves` to its list, in one transaction, keeping
     /// the replaced row in the history (`replaced_by_state =
     /// 'relinked_by_entry'`). The result's facts then name the new list and
-    /// its digest: the entry it matched is in that list unchanged. A game
-    /// that already has a result from the new list keeps that one.
+    /// its digest and revision, and it is no longer marked stale: the entry it
+    /// matched is in that list unchanged. A game that already has a result
+    /// from the new list keeps that one.
     pub fn relink_results_by_entry(
         &mut self,
-        moves: &[(i64, i64, &InstalledList)],
+        moves: &[(i64, i64, &InstalledList, Option<String>)],
     ) -> Result<RelinkReport> {
         let mut report = RelinkReport::default();
         if moves.is_empty() {
@@ -430,22 +431,28 @@ impl Database {
             .connection
             .transaction()
             .map_err(|error| db_error("failed to start a relink of saved results", error))?;
-        for (id, archive_id, list) in moves {
-            let taken: bool = transaction
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM library_dat_identities \
+        // A result may stand where another one goes, and go elsewhere itself.
+        let mut waiting: Vec<_> = moves.iter().collect();
+        loop {
+            let before = waiting.len();
+            let mut blocked = Vec::new();
+            for one in waiting {
+                let (id, archive_id, list, revision) = one;
+                let taken: bool = transaction
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM library_dat_identities \
                      WHERE archive_id = ?1 AND dat_source_id = ?2)",
-                    params![archive_id, list.source_id],
-                    |row| row.get(0),
-                )
-                .map_err(|error| db_error("failed to check a result before a relink", error))?;
-            if taken {
-                report.already_there += 1;
-                continue;
-            }
-            transaction
-                .execute(
-                    "INSERT INTO library_dat_identity_history \
+                        params![archive_id, list.source_id],
+                        |row| row.get(0),
+                    )
+                    .map_err(|error| db_error("failed to check a result before a relink", error))?;
+                if taken {
+                    blocked.push(one);
+                    continue;
+                }
+                transaction
+                    .execute(
+                        "INSERT INTO library_dat_identity_history \
                      (archive_id, archive_path, dat_source_id, verification_state, completeness, \
                       audited_at, revision_marked_stale, facts_json, row_created_at, \
                       row_updated_at, replaced_at, replaced_by_state) \
@@ -455,28 +462,40 @@ impl Database {
                             d.revision_marked_stale, d.facts_json, d.created_at, d.updated_at, \
                             ?2, 'relinked_by_entry' \
                      FROM library_dat_identities d WHERE d.id = ?1",
-                    params![id, now],
-                )
-                .map_err(|error| db_error("failed to keep a result before a relink", error))?;
-            transaction
-                .execute(
-                    "UPDATE library_dat_identities SET dat_source_id = ?2, updated_at = ?3, \
+                        params![id, now],
+                    )
+                    .map_err(|error| db_error("failed to keep a result before a relink", error))?;
+                transaction
+                    .execute(
+                        "UPDATE library_dat_identities SET dat_source_id = ?2, updated_at = ?3, \
+                     revision_marked_stale = 0, \
+                     source_revision = COALESCE(?6, source_revision), \
                      facts_json = CAST(json_set(CAST(facts_json AS TEXT), \
                          '$.source.source_id', ?2, '$.source.dat_path', ?4, \
                          '$.source.catalogue_sha256', ?5, \
-                         '$.matched_entries[0].source_id', ?2) AS BLOB) \
+                         '$.matched_entries[0].source_id', ?2, \
+                         '$.source.source_revision', \
+                         COALESCE(?6, json_extract(CAST(facts_json AS TEXT), \
+                             '$.source.source_revision'))) AS BLOB) \
                      WHERE id = ?1",
-                    params![
-                        id,
-                        list.source_id,
-                        now,
-                        list.path.to_string_lossy(),
-                        list.sha256
-                    ],
-                )
-                .map_err(|error| db_error("failed to move a result to its list", error))?;
-            report.relinked += 1;
+                        params![
+                            id,
+                            list.source_id,
+                            now,
+                            list.path.to_string_lossy(),
+                            list.sha256,
+                            revision
+                        ],
+                    )
+                    .map_err(|error| db_error("failed to move a result to its list", error))?;
+                report.relinked += 1;
+            }
+            waiting = blocked;
+            if waiting.is_empty() || waiting.len() == before {
+                break;
+            }
         }
+        report.already_there += waiting.len();
         transaction
             .commit()
             .map_err(|error| db_error("failed to save a relink of saved results", error))?;

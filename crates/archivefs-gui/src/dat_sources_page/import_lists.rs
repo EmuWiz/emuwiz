@@ -99,13 +99,37 @@ impl DatSourcesPageState {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        let read = match read {
+        let found = self.update_all.found_pack.as_ref();
+        let by_itself = found.is_some_and(|(found, _)| *found == path);
+        let mut read = match read {
             Ok(read) => read,
             Err(why) => {
+                if by_itself {
+                    self.leave_found_pack();
+                }
                 self.action_error = Some(format!("Nothing was added from {from}: {why}."));
                 return;
             }
         };
+        if by_itself {
+            if read.no_intro == 0 {
+                self.leave_found_pack();
+                self.update_all.pack_notice = Some(format!(
+                    "{from} in Downloads has no No-Intro catalogues, so nothing was added from it. Add it yourself to use what is in it."
+                ));
+                return;
+            }
+            // Only what is No-Intro's own is added without a click.
+            read.report = ImportReport {
+                invalid: read.report.invalid,
+                ..Default::default()
+            };
+            read.there.clear();
+            for list in read.lists.drain(..) {
+                let why = "it is not one of No-Intro's. Add the file yourself to use it";
+                read.report.kept.push((list.name, why.to_string()));
+            }
+        }
         // One question at a time: this folder's turn comes after the answer.
         if read.no_intro > 0
             && let Some(question) = self.no_intro_question.as_mut()
@@ -291,6 +315,14 @@ impl DatSourcesPageState {
         let clean = !self.is_dirty();
         if catalogue_import::folder_taken_in(&mut self.draft, &path) > 0 && clean && save {
             self.save_registry(self.draft.clone(), &[]);
+        }
+    }
+
+    /// A file in Downloads that is no use, or not ours to add without a click,
+    /// is not looked at again until it changes.
+    fn leave_found_pack(&mut self) {
+        if let Some((_, key)) = self.update_all.found_pack.take() {
+            self.remember_downloads(vec![key]);
         }
     }
 

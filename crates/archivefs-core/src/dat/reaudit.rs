@@ -1676,19 +1676,26 @@ pub fn relink_saved_results(
     // verified result is kept when the entry it matched is in the new list
     // unchanged. Results without a match are not carried: the new list may
     // list the game now.
-    match relink_by_matched_entry(&mut database, configured, &installed) {
+    // A list that kept its id first. What it no longer has may be in another
+    // one: the ids of a No-Intro pack begin anew with each pack, so the same id
+    // can be another list now.
+    let mut left = Vec::new();
+    match keep_results_of_updated_lists(&mut database, configured, &installed) {
+        Ok((kept, others)) => {
+            report.relinked += kept.relinked;
+            left = others;
+        }
+        Err(error) => {
+            log::warn!("results of updated lists were not kept by their entries: {error}")
+        }
+    }
+    match relink_by_matched_entry(&mut database, configured, &installed, left) {
         Ok(by_entry) => {
             report.relinked += by_entry.relinked;
             report.already_there += by_entry.already_there;
             report.no_equal_list = report.no_equal_list.saturating_sub(by_entry.relinked);
         }
         Err(error) => log::warn!("results were not carried over by their entries: {error}"),
-    }
-    match keep_results_of_updated_lists(&mut database, configured, &installed) {
-        Ok(kept) => report.relinked += kept.relinked,
-        Err(error) => {
-            log::warn!("results of updated lists were not kept by their entries: {error}")
-        }
     }
     Ok(report)
 }
@@ -1707,14 +1714,16 @@ fn relink_by_matched_entry(
     database: &mut Database,
     configured: &HashMap<String, ConfiguredCatalogue>,
     installed: &[crate::database::InstalledList],
+    left: Vec<crate::database::GoneResult>,
 ) -> Result<crate::database::RelinkReport, String> {
     let known: std::collections::HashSet<&str> = installed
         .iter()
         .map(|list| list.source_id.as_str())
         .collect();
-    let gone = database
+    let mut gone = database
         .verified_results_of_gone_lists(&known)
         .map_err(|e| e.to_string())?;
+    gone.extend(left);
     if gone.is_empty() {
         return Ok(Default::default());
     }
@@ -1726,7 +1735,11 @@ fn relink_by_matched_entry(
             .or_default()
             .push(result);
     }
-    let mut moves: Vec<(i64, i64, &crate::database::InstalledList)> = Vec::new();
+    let revision = |list: &crate::database::InstalledList| {
+        let row = configured.get(&list.source_id);
+        row.and_then(|row| row.revision.clone())
+    };
+    let mut moves: Vec<(i64, i64, &crate::database::InstalledList, Option<String>)> = Vec::new();
     for ((ecosystem, name), results) in by_list {
         let lower = name.to_ascii_lowercase();
         // Only lists whose name or file says they are this list are read.
@@ -1761,15 +1774,26 @@ fn relink_by_matched_entry(
             same.push((list, entries));
         }
         for result in results {
-            // Exactly one form of the list has the dump, or none is chosen. An
-            // older revision kept for what the newer list lacks is one, too.
+            // Every form of the list that has the dump gives the very same
+            // entry, or none is chosen. An older revision kept for what the
+            // newer list lacks is one, too. The newest counts.
             let key = dump_key(result);
-            let mut having = same.iter().filter(|(_, all)| all.contains_key(&key));
-            let (Some((list, entries)), None) = (having.next(), having.next()) else {
+            let having: Vec<_> = same
+                .iter()
+                .filter(|(_, all)| all.contains_key(&key))
+                .collect();
+            if !having
+                .iter()
+                .all(|(_, entries)| still_the_only_entry(entries, result))
+            {
                 continue;
-            };
-            if still_the_only_entry(entries, result) {
-                moves.push((result.id, result.archive_id, *list));
+            }
+            let newest = having
+                .into_iter()
+                .map(|(list, _)| (*list, revision(list)))
+                .reduce(|best, one| if is_newer(&one, &best) { one } else { best });
+            if let Some((list, revision)) = newest {
+                moves.push((result.id, result.archive_id, list, revision));
             }
         }
     }
@@ -1783,6 +1807,26 @@ fn relink_by_matched_entry(
         report.already_there
     );
     Ok(report)
+}
+
+/// Whether `one` is the newer form of a list; when that cannot be said, a dated
+/// one before a numbered one, and then always the same one.
+fn is_newer(
+    one: &(&crate::database::InstalledList, Option<String>),
+    than: &(&crate::database::InstalledList, Option<String>),
+) -> bool {
+    use std::cmp::Ordering;
+    let (a, b) = (one.1.as_deref(), than.1.as_deref());
+    let dated = |text: Option<&str>| text.is_some_and(|text| !text.starts_with('#'));
+    match a
+        .zip(b)
+        .and_then(|(a, b)| super::catalogue_import::compare_revisions(a, b))
+    {
+        Some(Ordering::Greater) => true,
+        Some(Ordering::Less) => false,
+        _ if dated(a) != dated(b) => dated(a),
+        _ => one.0.source_id < than.0.source_id,
+    }
 }
 
 /// Per (size, algorithm, value): every (game, file) a list gives it.
@@ -1834,13 +1878,18 @@ fn still_the_only_entry(entries: &Dumps, result: &crate::database::GoneResult) -
 /// A list that kept its id and got new content (a managed list updated in
 /// place): a verified result is kept, with no game read, when the very entry
 /// it matched is in the new content unchanged. It then names the new digest.
-/// Every other result of the list stays as it was and is checked again;
-/// nothing is promoted.
+/// Every other result of the list is returned; nothing is promoted.
 fn keep_results_of_updated_lists(
     database: &mut Database,
     configured: &HashMap<String, ConfiguredCatalogue>,
     installed: &[crate::database::InstalledList],
-) -> Result<crate::database::RelinkReport, String> {
+) -> Result<
+    (
+        crate::database::RelinkReport,
+        Vec<crate::database::GoneResult>,
+    ),
+    String,
+> {
     let outdated = database
         .verified_results_of_updated_lists(installed, &|id| {
             configured.get(id).and_then(|list| list.revision.clone())
@@ -1890,7 +1939,12 @@ fn keep_results_of_updated_lists(
         report.relinked,
         outdated.len()
     );
-    Ok(report)
+    let kept: std::collections::HashSet<i64> = keeps.iter().map(|(id, ..)| *id).collect();
+    let left = outdated
+        .into_iter()
+        .filter(|result| !kept.contains(&result.id))
+        .collect();
+    Ok((report, left))
 }
 
 /// The configured catalogue stores, loaded once for a plan and its run.

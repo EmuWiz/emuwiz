@@ -26,9 +26,8 @@ fn sums(rom: &DatRomEntry) -> Vec<String> {
         .flatten()
         .map(|sum| sum.to_ascii_lowercase())
         .collect();
-    if all.is_empty()
-        && let (Some(crc), Some(size)) = (&rom.crc32, rom.size_bytes)
-    {
+    // One list may name a file by its CRC only where the other has more.
+    if let (Some(crc), Some(size)) = (&rom.crc32, rom.size_bytes) {
         all.push(format!("{}/{size}", crc.to_ascii_lowercase()));
     }
     all
@@ -51,12 +50,6 @@ impl Names {
         each_game(path, &mut |game| {
             for rom in &game.roms {
                 self.sums.extend(sums(rom));
-                // A list with strong checksums still has a file another names
-                // by its CRC only.
-                if let (Some(crc), Some(size)) = (&rom.crc32, rom.size_bytes) {
-                    self.sums
-                        .insert(format!("{}/{size}", crc.to_ascii_lowercase()));
-                }
             }
             self.games.insert(game.name);
         })

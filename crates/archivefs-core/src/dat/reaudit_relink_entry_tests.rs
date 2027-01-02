@@ -272,3 +272,82 @@ fn a_list_updated_in_place_keeps_the_verified_results_whose_entries_did_not_chan
         .unwrap();
     assert_eq!(history, 1, "the earlier row is kept in the history");
 }
+
+/// The ids of a No-Intro pack begin anew with each pack, so the id a result
+/// names is soon another list's. Nothing is read from a game, and Undo brings
+/// the earlier list and its results back.
+#[test]
+fn results_find_their_list_when_its_id_is_another_lists_now() {
+    let run = run_installed_as(dat(BETA_THEN), "1");
+    let root = run.db.parent().unwrap();
+    let put = |file: &str, text: String| {
+        let path = root.join(format!("{file}.dat"));
+        fs::write(&path, &text).unwrap();
+        (path, crate::save_continuity::sha256_hex(text.as_bytes()))
+    };
+    let list = |id: &str, name: &str, revision: &str, (path, sha256): &(PathBuf, String)| {
+        (
+            id.to_string(),
+            ConfiguredCatalogue {
+                reference: CatalogueRef::local(id),
+                source_id: id.into(),
+                display_name: name.into(),
+                path: path.clone(),
+                kind: DatSourceKind::File,
+                sha256: Some(sha256.clone()),
+                revision: Some(revision.into()),
+                needs_system: false,
+                naming: Default::default(),
+            },
+        )
+    };
+    let first = put("first", dat(BETA_THEN));
+    let other = put("other", dat(BETA_NOW).replace(NAME, "Another System"));
+    let newer = put("newer", dat(BETA_NOW));
+    let older: String = dat(BETA_THEN)
+        .lines()
+        .filter(|line| !line.contains("Alpha"))
+        .collect();
+    let older = put("older", older);
+
+    let before: HashMap<_, _> = [
+        list("0", "Another System", "2026-01-01", &other),
+        list("1", NAME, "2026-01-01", &first),
+    ]
+    .into();
+    relink_saved_results(&run.db, &before).unwrap();
+    let is = |game: usize, id: &str, list: &(PathBuf, String)| {
+        assert_eq!(source_of(&run.db, run.ids[game]), id);
+        let (digest, stale) = list_digest_of(&run.db, run.ids[game]);
+        assert_eq!(digest, list.1);
+        assert!(!stale);
+    };
+    is(0, "1", &first);
+    is(1, "1", &first);
+
+    // The lists in another order, and Beta's dump only in the older revision.
+    let after: HashMap<_, _> = [
+        list("0", NAME, "2026-12-29", &newer),
+        list("1", "Another System", "2026-01-01", &other),
+        list("2", NAME, "2026-01-01", &older),
+    ]
+    .into();
+    relink_saved_results(&run.db, &after).unwrap();
+    is(0, "0", &newer);
+    is(1, "2", &older);
+    let revision: String = rusqlite::Connection::open(&run.db)
+        .unwrap()
+        .query_row(
+            "SELECT source_revision FROM library_dat_identities WHERE archive_id = ?1",
+            [run.ids[1]],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(revision, "2026-01-01");
+    let again = relink_saved_results(&run.db, &after).unwrap();
+    assert_eq!(again.relinked, 0, "{again:?}");
+
+    relink_saved_results(&run.db, &before).unwrap();
+    is(0, "1", &first);
+    is(1, "1", &first);
+}
