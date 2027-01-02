@@ -4482,9 +4482,8 @@ mod first_matching {
         /// the game is read once, and that read saves the date.
         #[test]
         fn a_new_list_names_a_game_listed_in_none_without_reading_it_again() {
-            use crate::dat::rename_apply::identity::full_reads;
             use crate::dat::sources::archive_reads::let_files_settle;
-            use crate::identity_source::hashing::FILESYSTEM_TYPE;
+            use crate::identity_source::hashing::{FILES_HASHED, FILESYSTEM_TYPE};
             const EXT4: u32 = 0xef53;
             for dated in [true, false] {
                 FILESYSTEM_TYPE.set(Some(EXT4));
@@ -4506,7 +4505,14 @@ mod first_matching {
                      DELETE FROM dat_catalogue_set_no_matches WHERE archive_id = 5;",
                 )
                 .unwrap();
+                FILES_HASHED.with_borrow_mut(Vec::clear);
                 c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
+                assert!(
+                    FILES_HASHED.with_borrow(|files| files
+                        .iter()
+                        .any(|path| path.ends_with("unlisted.tap"))),
+                    "the first check reads it, and that is seen here"
+                );
                 let first_read: String = conn
                     .query_row(
                         "SELECT json_extract(CAST(facts_json AS TEXT), '$.audited_at') \
@@ -4542,9 +4548,15 @@ mod first_matching {
                     "Puzzle",
                     ("Nobody Lists Me", tape("Nobody lists me")),
                 );
-                let reads = full_reads();
+                FILES_HASHED.with_borrow_mut(Vec::clear);
                 c.run(&c.plan().plan, &AtomicBool::new(false), &|_| {});
-                let read_now = full_reads() - reads;
+                // (Counted for this file: loose files are not in `full_reads`.)
+                let read_now = FILES_HASHED.with_borrow(|files| {
+                    files
+                        .iter()
+                        .filter(|path| path.ends_with("unlisted.tap"))
+                        .count()
+                });
                 let (state, read, marked): (String, String, Option<String>) = conn
                     .query_row(
                         "SELECT verification_state, audited_at, \
