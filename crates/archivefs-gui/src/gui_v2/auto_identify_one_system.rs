@@ -29,6 +29,7 @@ impl State {
         }
         self.wanted = Some(platform.to_string());
         self.wanted_from = None;
+        self.count_once = self.stopped_for_session;
         self.system_read = Totals::default();
         self.system_result = None;
     }
@@ -42,6 +43,7 @@ impl State {
             self.person_stop.store(true, Ordering::Relaxed);
             self.request_stop();
         } else {
+            self.count_once &= self.system_read.read > 0;
             self.system_result = Some((platform, self.system_words(true, 0)));
         }
     }
@@ -114,6 +116,8 @@ impl State {
         if self.enabled {
             self.ask(now + AFTER_OTHER_WORK);
         }
+        // What a worker that ended unexpectedly saved is not known.
+        let some_saved = named || self.saved == Saved::Anything;
         let stopped = self.wanted.is_none();
         let replaced = self.wanted.as_ref().is_some_and(|wanted| *wanted != system);
         let words = match result {
@@ -155,21 +159,48 @@ impl State {
                         self.wanted_from = Some(now + AFTER_OTHER_WORK);
                         return;
                     }
-                    Some(AutoPassHeld::Backup(why)) => format!(
-                        "Nothing was checked: a library backup is needed before results are saved, and it could not be made ({why})."
+                    Some(AutoPassHeld::Backup(why)) => self.cut_short_words(
+                        some_saved,
+                        "Nothing was checked",
+                        &format!("a library backup is needed before results are saved, and it could not be made ({why})"),
                     ),
-                    Some(AutoPassHeld::Gate(why)) => format!(
-                        "Nothing was checked: {}",
-                        gate_plain_text(&why).unwrap_or(why)
+                    Some(AutoPassHeld::Gate(why)) => self.cut_short_words(
+                        some_saved,
+                        "Nothing was checked",
+                        &gate_plain_text(&why).unwrap_or(why),
                     ),
                 }
             }
             Err(error) if is_never_scanned(&error) => NOTHING_SCANNED_SUMMARY.into(),
-            Err(error) => format!("The check could not be made: {error}"),
+            Err(error) => {
+                if some_saved {
+                    self.make_stale();
+                    self.forget_plans();
+                }
+                self.cut_short_words(some_saved, "The check could not be made", &error)
+            }
         };
         if !replaced {
             self.wanted = None;
             self.system_result = Some((system, words));
+            self.count_once &= self.counts_stale;
+        }
+    }
+
+    /// Why a check ended early. Games it had checked by then are never denied.
+    fn cut_short_words(&self, some_saved: bool, nothing: &str, why: &str) -> String {
+        let why = why.trim_end_matches('.');
+        if self.system_read.read == 0 && !some_saved {
+            return format!("{nothing}: {why}.");
+        }
+        // The gate's own sentence speaks of itself, not of the games before it.
+        let why = why
+            .trim_end_matches(" Nothing was changed")
+            .trim_end_matches('.');
+        if self.system_read.read > 0 {
+            format!("{} Then it stopped: {why}.", self.system_words(false, 0))
+        } else {
+            format!("It stopped early: {why}. Games checked before that keep their result.")
         }
     }
 

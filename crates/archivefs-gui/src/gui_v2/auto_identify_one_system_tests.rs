@@ -173,3 +173,138 @@ fn a_check_that_cannot_run_says_why_and_is_not_tried_again_by_itself() {
     assert!(ended(&state, "SNES").contains("library backup is needed"));
     assert!(!state.tick(now + Duration::from_secs(3600), ready()));
 }
+
+/// One count from start to end; `false` when none is wanted.
+fn count_now(state: &mut State) -> bool {
+    if !state.counts_wanted(ready()) {
+        return false;
+    }
+    state.start_counts(|_| Ok(CollectionCounts::default()));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.counts_receiver.is_some() {
+        assert!(Instant::now() < deadline, "the count never finished");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll_counts();
+    }
+    true
+}
+
+/// A worker that saved a game and then failed.
+fn run_saved_then(state: &mut State, now: Instant, panics: bool) {
+    state.start_with(move |_, _, progress| {
+        progress(AutoPassProgress::GamesSaved(Some(vec![1])));
+        if panics {
+            std::panic::resume_unwind(Box::new("the worker ended"));
+        }
+        Err("the list could not be read".into())
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.busy() {
+        assert!(Instant::now() < deadline, "the pass never finished");
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll(now);
+    }
+}
+
+#[test]
+fn the_first_count_gives_way_while_the_check_runs_and_is_made_afterwards() {
+    let mut state = switched_off();
+    let now = Instant::now();
+    state.start_counts(|stop| {
+        while !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Err("given up".into())
+    });
+    let given_up = |state: &State| {
+        let cancel = state.counts_cancel.as_ref().unwrap();
+        cancel.load(Ordering::Relaxed)
+    };
+    state.check_system("SNES");
+    state.count_gives_way(false);
+    assert!(!given_up(&state), "not for a check that still waits");
+    assert!(state.tick(now, ready()));
+    state.begin_system();
+    state.count_gives_way(false);
+    assert!(given_up(&state));
+    while state.counts_receiver.is_some() {
+        std::thread::sleep(Duration::from_millis(5));
+        state.poll_counts();
+    }
+    assert!(state.counts.is_none());
+    assert!(
+        !state.counts_wanted(ready()),
+        "not started and given up over and over"
+    );
+    run(&mut state, now, Ok(report(1, 1, None)));
+    assert!(count_now(&mut state), "made once the check has ended");
+}
+
+#[test]
+fn paused_for_the_session_the_numbers_follow_a_check_once() {
+    let mut state = State::default();
+    let now = Instant::now();
+    assert!(count_now(&mut state));
+    state.stop_for_session();
+    state.make_stale();
+    assert!(!count_now(&mut state), "paused: nothing is read");
+    state.check_system("SNES");
+    assert!(!state.counts_wanted(ready()), "not before the check");
+    run(&mut state, now, Ok(report(2, 2, None)));
+    assert!(state.counting_again() && !state.pausing());
+    assert!(count_now(&mut state), "without Resume");
+    assert!(state.stopped_for_session, "still paused");
+    state.make_stale();
+    assert!(!count_now(&mut state), "that one count only");
+    // Paused again in the middle of a check: nothing is read any more.
+    state.check_system("SNES");
+    state.stop_for_session();
+    assert!(!count_now(&mut state));
+}
+
+#[test]
+fn games_saved_before_an_error_are_counted_and_not_denied() {
+    for panics in [false, true] {
+        for system in [true, false] {
+            let mut state = State::default();
+            let now = Instant::now();
+            assert!(count_now(&mut state));
+            if system {
+                state.check_system("SNES");
+                state.begin_system();
+            }
+            run_saved_then(&mut state, now, panics);
+            assert!(
+                state.counts_stale,
+                "panics {panics}, one system {system}: the old numbers stay"
+            );
+            if system {
+                let words = ended(&state, "SNES");
+                assert!(words.contains("keep their result"), "{words}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_check_cut_short_says_what_was_checked_and_why_it_stopped() {
+    let mut state = switched_off();
+    let now = Instant::now();
+    let gate = || {
+        Some(AutoPassHeld::Gate(
+            "cannot inspect running process 1".into(),
+        ))
+    };
+    state.check_system("SNES");
+    run(&mut state, now, Ok(report(0, 0, gate())));
+    let words = ended(&state, "SNES");
+    assert!(words.starts_with("Nothing was checked: "), "{words}");
+    state.check_system("SNES");
+    run(&mut state, now, Ok(report(2, 1, gate())));
+    let words = ended(&state, "SNES");
+    assert!(
+        words.starts_with("Checked 2 games: 1 verified") && words.contains("Then it stopped: "),
+        "{words}"
+    );
+    assert!(!words.contains("Nothing was"), "{words}");
+}

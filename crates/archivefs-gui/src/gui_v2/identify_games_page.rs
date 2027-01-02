@@ -234,6 +234,12 @@ fn can_be_checked(platform: &str, tally: &Tally) -> bool {
         && (!tally.counted || tally.not_checked > tally.out_of_reach)
 }
 
+/// Whether setting up a catalogue helps this system. Arcade sets always start
+/// from there.
+fn needs_a_list(platform: &str, tally: &Tally) -> bool {
+    tally.no_catalogue > 0 || (platform.eq_ignore_ascii_case("Arcade") && tally.not_checked > 0)
+}
+
 /// The plain-words result for one system, in a sentence a player can read
 /// without knowing what a catalogue is.
 pub(super) fn plain_result(tally: &Tally) -> String {
@@ -709,6 +715,10 @@ impl App {
         if !words.is_empty() {
             ui.label(words);
         }
+        let away = out_of_reach_words(tally.out_of_reach);
+        if !away.is_empty() {
+            ui.weak(away.trim_start());
+        }
         let on_network = self.on_network_storage(platform);
         if on_network > 0 && !self.auto_identify.include_remote {
             ui.weak(format!(
@@ -740,7 +750,7 @@ impl App {
             if page_kit::primary_button(ui, IDENTIFY).clicked() {
                 self.auto_identify.check_system(platform);
             }
-        } else if tally.not_checked + tally.no_catalogue > 0
+        } else if needs_a_list(platform, tally)
             && page_kit::primary_button(ui, SET_UP_LIST).clicked()
         {
             self.go(super::Route::PlatformCheck(platform.to_string()));

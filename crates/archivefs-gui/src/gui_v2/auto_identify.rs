@@ -197,6 +197,9 @@ pub(super) struct State {
     pub include_local_archives: bool,
     /// The person stopped it until EmuWiz is opened again.
     pub stopped_for_session: bool,
+    /// Paused, but a check the person asked for since then changed the
+    /// numbers: they are counted once all the same.
+    count_once: bool,
     /// The last pass found a drive too slow to answer (games not read):
     /// the next one waits longer each time, and says why.
     slow_storage: Option<usize>,
@@ -361,6 +364,7 @@ impl Default for State {
             include_remote: false,
             include_local_archives: true,
             stopped_for_session: false,
+            count_once: false,
             slow_storage: None,
             slow_backoff: Default::default(),
             due: None,
@@ -821,10 +825,19 @@ impl State {
     pub(super) fn stop_for_session(&mut self) {
         self.stopped_for_session = true;
         self.stop_system_check();
+        self.count_once = false;
         self.person_stop.store(true, Ordering::Relaxed);
         self.request_stop();
         if let Some(cancel) = &self.counts_cancel {
             cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Gives a count up while a person's check saves: one of the other pages',
+    /// or the check of one system once it runs (not while it still waits).
+    pub(super) fn count_gives_way(&mut self, person_is_saving: bool) {
+        if person_is_saving || self.system_now.is_some() {
+            self.give_up_the_count_for_a_check();
         }
     }
 
@@ -838,12 +851,18 @@ impl State {
         }
     }
 
+    /// Whether nothing is counted now because of the Pause.
+    fn counting_paused(&self) -> bool {
+        self.stopped_for_session
+            && !(self.count_once && self.wanted.is_none() && self.system_now.is_none())
+    }
+
     /// Paused, but the work under way has not ended yet (it stops at its next
     /// check, within a few seconds).
     pub(super) fn pausing(&self) -> bool {
         self.stopped_for_session
             && self.system_now.is_none()
-            && (self.busy() || self.counts_receiver.is_some())
+            && (self.busy() || (self.counts_receiver.is_some() && self.counting_paused()))
     }
 
     /// Looks for a running game now and then, on a worker: reading about a
@@ -1024,6 +1043,7 @@ impl State {
 
     pub(super) fn resume(&mut self, now: Instant) {
         self.stopped_for_session = false;
+        self.count_once = false;
         self.ask(now);
     }
 
@@ -1096,9 +1116,12 @@ impl State {
             // The first count of a run never waits for identification, which can
             // take hours; later ones do.
             && (!self.busy() || self.counts.is_none())
+            // A check the person asked for is not held up by a count, the
+            // first one included.
+            && self.system_now.is_none()
             && self.counts_receiver.is_none()
             // Paused means nothing is read: Resume counts again.
-            && !self.stopped_for_session
+            && !self.counting_paused()
             && self.counts_stale
     }
 
@@ -1185,6 +1208,7 @@ impl State {
                 self.counts = Some(counts);
                 self.counted_key = self.idle_key_now();
                 self.counts_made += 1;
+                self.count_once &= self.counts_stale;
                 self.counts_error = None;
                 self.counts_receiver = None;
             }
@@ -1202,6 +1226,7 @@ impl State {
                     log::warn!("the collection could not be counted: {error}");
                 }
                 self.counts_error = (!self.nothing_scanned).then_some(error);
+                self.count_once &= self.counts_stale;
                 self.counts_receiver = None;
             }
             Err(TryRecvError::Disconnected) => {
@@ -1215,7 +1240,7 @@ impl State {
     pub(super) fn counts_line(&self) -> Option<String> {
         if let Some(counts) = &self.counts {
             let mut text = counts_text(counts);
-            if self.stopped_for_session && self.counts_stale {
+            if self.counting_paused() && self.counts_stale {
                 text.push_str(" Counted before you paused; Resume counts again.");
             }
             if let Some(damaged) = self.choices_damaged() {
@@ -1223,7 +1248,7 @@ impl State {
             }
             return Some(text);
         }
-        if self.counts_receiver.is_some() && !self.stopped_for_session {
+        if self.counts_receiver.is_some() && !self.counting_paused() {
             return Some("Counting your collection…".into());
         }
         self.counts_error.as_ref()?;
@@ -1241,7 +1266,7 @@ impl State {
     /// The collection is being counted right now (the first count or a fresh one). The status bar
     /// and the Activity page say so: work is running even though no job is listed.
     pub(super) fn counting_now(&self) -> bool {
-        self.counts_receiver.is_some() && !self.stopped_for_session
+        self.counts_receiver.is_some() && !self.counting_paused()
     }
 
     /// A count that never finishes, for a page test that needs one running.
@@ -1257,7 +1282,7 @@ impl State {
     /// The numbers shown are being counted again.
     pub(super) fn counting_again(&self) -> bool {
         self.counts.is_some()
-            && !self.stopped_for_session
+            && !self.counting_paused()
             && (self.counts_stale || self.counts_receiver.is_some())
     }
 
@@ -1300,7 +1325,7 @@ impl State {
         };
         let last = self.status_counts.clone();
         // Nothing is counted while paused, so nothing is on its way.
-        let updating = !self.stopped_for_session
+        let updating = !self.counting_paused()
             && !self.nothing_scanned
             && (self.counts.is_none() || self.counts_stale || self.counts_receiver.is_some());
         let waits_for_game = updating
@@ -1494,6 +1519,7 @@ impl State {
             self.finish_system(now, system, named, result);
             return;
         }
+        let some_saved = named || self.saved == Saved::Anything;
         match result {
             Ok(report) => {
                 self.nothing_scanned = false;
@@ -1568,6 +1594,10 @@ impl State {
                 }
             }
             Err(error) => {
+                if some_saved {
+                    self.make_stale();
+                    self.forget_plans();
+                }
                 self.nothing_scanned = is_never_scanned(&error);
                 self.problem = (!self.nothing_scanned).then_some(error);
                 self.problem_details = None;
@@ -2590,9 +2620,8 @@ impl super::App {
         // A person's own check of games is not made to wait for a count of the
         // whole library: the count is given up (it starts again afterwards) so
         // it no longer holds the library while the check saves.
-        if self.person_is_saving() {
-            self.auto_identify.give_up_the_count_for_a_check();
-        }
+        let person_is_saving = self.person_is_saving();
+        self.auto_identify.count_gives_way(person_is_saving);
         self.sync_activity();
         self.auto_identify.poll_counts();
         if self.auto_identify.last_count.is_none() && !cfg!(test) {

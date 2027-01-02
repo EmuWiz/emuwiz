@@ -844,3 +844,24 @@ fn identify_is_offered_only_where_a_check_can_start() {
     assert!(!can_be_checked("Arcade", &counted(5, 0, 0)), "whole sets");
     assert!(can_be_checked("SNES", &Tally::default()), "not counted yet");
 }
+
+/// A catalogue does not bring back a drive that is away.
+#[test]
+fn games_out_of_reach_are_not_answered_with_a_catalogue() {
+    let away = Tally {
+        games: 2,
+        not_checked: 2,
+        out_of_reach: 2,
+        counted: true,
+        ..Default::default()
+    };
+    assert!(!can_be_checked("SNES", &away) && !needs_a_list("SNES", &away));
+    assert!(needs_a_list("Arcade", &away), "Arcade as before");
+    let no_list = Tally {
+        games: 2,
+        no_catalogue: 2,
+        counted: true,
+        ..Default::default()
+    };
+    assert!(needs_a_list("SNES", &no_list));
+}
