@@ -2259,6 +2259,10 @@ impl super::App {
         // Above the operations list, which can be many screens long.
         if scoped_game.is_none() && self.title_history.show(ui, None) {
             self.game_rename.reload_pending = true;
+            // Rename Games no longer says that they are changed.
+            if self.rename_rule.titles.said.take() == self.rename_rule.message {
+                self.rename_rule.message = None;
+            }
         }
         ui.label("This is a record of what EmuWiz did earlier. It is history, not the current state of your files. Browsing it changes nothing.");
         if let Some(error) = self.repair_history_failed.clone() {

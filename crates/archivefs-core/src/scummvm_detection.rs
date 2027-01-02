@@ -1230,9 +1230,22 @@ impl ScummVmDiscovery {
             all.outside_root.extend(part.outside_root);
             all.unreadable.extend(part.unreadable);
         }
+        let games = &all.games;
+        all.unknown_variants
+            .retain(|inner| !games.iter().any(|game| takes_over(game, inner)));
         all.same_game = same_game_folders(&all.games);
         all
     }
+}
+
+/// Whether `inner`, which ScummVM only calls an unknown variant, is a folder of
+/// the recognised `game`. One whose own marker names it is a game by itself.
+fn takes_over(game: &DiscoveredScummVmGame, inner: &DiscoveredScummVmGame) -> bool {
+    inner.path != game.path
+        && inner.path.starts_with(&game.path)
+        && inner.game.engine_id == game.game.engine_id
+        && inner.game.game_id == game.game.game_id
+        && !fallback_confirmed_by_marker(&inner.path, &inner.game)
 }
 
 /// True only when both folders hold exactly the same files: the same relative
@@ -1737,6 +1750,28 @@ pub fn discovery_roots_reporting(
     catalogued: &[PathBuf],
     deadline: Option<Instant>,
 ) -> (Vec<PathBuf>, Option<String>) {
+    let found = discovery_searches(source, catalogued, deadline);
+    (found.roots, found.truncated)
+}
+
+/// Where one source is searched.
+pub(crate) struct DiscoverySearches {
+    /// Folders searched with everything in them.
+    pub(crate) roots: Vec<PathBuf>,
+    /// Folders searched folder by folder because they hold many
+    /// ([`split_large_root`]), innermost first. Where no folder inside holds a
+    /// game, the folder is asked about itself: it may be the game.
+    pub(crate) parents: Vec<PathBuf>,
+    pub(crate) truncated: Option<String>,
+}
+
+/// See [`discovery_roots_reporting`].
+pub(crate) fn discovery_searches(
+    source: &Path,
+    catalogued: &[PathBuf],
+    deadline: Option<Instant>,
+) -> DiscoverySearches {
+    let mut parents = Vec::new();
     let mut truncated: Option<String> = None;
     let is_scummvm_folder = |path: &Path| {
         path.file_name()
@@ -1745,7 +1780,11 @@ pub fn discovery_roots_reporting(
             == Some("ScummVM")
     };
     if is_scummvm_folder(source) {
-        return (split_large_root(source, 0), None);
+        return DiscoverySearches {
+            roots: split_large_root(source, 0, &mut parents),
+            parents,
+            truncated: None,
+        };
     }
     let child_directories = |dir: &Path| -> Vec<PathBuf> {
         let entries = match fs::read_dir(dir) {
@@ -1767,7 +1806,11 @@ pub fn discovery_roots_reporting(
         found
     };
     if fs::read_dir(source).is_err() {
-        return (vec![source.to_path_buf()], None);
+        return DiscoverySearches {
+            roots: vec![source.to_path_buf()],
+            parents,
+            truncated: None,
+        };
     }
     let is_pc_family_folder = |path: &Path| {
         path.file_name()
@@ -1794,7 +1837,11 @@ pub fn discovery_roots_reporting(
         }
     }
     if roots.is_empty() && pc_folders.is_empty() {
-        return (vec![source.to_path_buf()], None);
+        return DiscoverySearches {
+            roots: vec![source.to_path_buf()],
+            parents,
+            truncated: None,
+        };
     }
     // Game folders inside PC/DOS collections that carry a ScummVM data-file
     // signature (the folder itself or one level down), bounded per source.
@@ -1870,9 +1917,13 @@ pub fn discovery_roots_reporting(
     // folder or one change no longer costs the whole search.
     let roots = roots
         .into_iter()
-        .flat_map(|root| split_large_root(&root, 0))
+        .flat_map(|root| split_large_root(&root, 0, &mut parents))
         .collect();
-    (roots, truncated)
+    DiscoverySearches {
+        roots,
+        parents,
+        truncated,
+    }
 }
 
 /// A folder with more game folders than this is searched one game folder at a
@@ -1887,7 +1938,8 @@ const MAX_SPLIT_DEPTH: usize = 3;
 /// split the same way. Links are never roots: a linked folder is the same
 /// games as the folder it points to, which is searched where it really is
 /// (so a game reached through a link is read once). Unreadable: `root` as is.
-fn split_large_root(root: &Path, depth: usize) -> Vec<PathBuf> {
+/// A folder that was split is added to `parents`, after those inside it.
+fn split_large_root(root: &Path, depth: usize, parents: &mut Vec<PathBuf>) -> Vec<PathBuf> {
     if depth >= MAX_SPLIT_DEPTH || has_scummvm_signature(root) {
         return vec![root.to_path_buf()];
     }
@@ -1903,10 +1955,12 @@ fn split_large_root(root: &Path, depth: usize) -> Vec<PathBuf> {
         return vec![root.to_path_buf()];
     }
     folders.sort();
-    folders
+    let roots = folders
         .into_iter()
-        .flat_map(|folder| split_large_root(&folder, depth + 1))
-        .collect()
+        .flat_map(|folder| split_large_root(&folder, depth + 1, parents))
+        .collect();
+    parents.push(root.to_path_buf());
+    roots
 }
 
 /// As [`discover_scummvm_game_directories`], but reuses the recursive detector
@@ -1919,17 +1973,19 @@ pub fn discover_scummvm_game_directories_cached(
     executable: &Path,
     cached: Option<&DiscoveryCacheEntry>,
 ) -> Result<(ScummVmDiscovery, Option<DiscoveryCacheEntry>), ScummVmDetectionError> {
-    discover_scummvm_game_directories_kept(root, executable, cached, &Default::default())
+    discover_scummvm_game_directories_kept(root, executable, cached, &Default::default(), false)
 }
 
 /// [`discover_scummvm_game_directories_cached`] that also takes the saved
 /// answer, without listing the folder, for a folder in an archive mount whose
-/// archives are as they were.
+/// archives are as they were. `itself`: only the folder is asked about, not
+/// those inside it.
 pub(crate) fn discover_scummvm_game_directories_kept(
     root: &Path,
     executable: &Path,
     cached: Option<&DiscoveryCacheEntry>,
     mounts: &crate::dat::archive_mounts::ArchiveMounts,
+    itself: bool,
 ) -> Result<(ScummVmDiscovery, Option<DiscoveryCacheEntry>), ScummVmDetectionError> {
     let root = root
         .canonicalize()
@@ -1946,6 +2002,7 @@ pub(crate) fn discover_scummvm_game_directories_kept(
         }
         _ => discovery_cache_key(&root, executable),
     };
+    let mut asked: Vec<(PathBuf, ScummVmDetectedGame)> = Vec::new();
     // A cached run is reused only while all of this holds: the key (tree
     // signature, ScummVM version and executable, root) matches, the entry is
     // young enough, and every fresh per-folder check still agrees with it. Any
@@ -1959,29 +2016,37 @@ pub(crate) fn discover_scummvm_game_directories_kept(
             .find(|(known, _)| known == path)
         {
             Some((_, game)) => Ok(game.clone()),
-            None => detect_scummvm_directory_with_executable(path, executable),
+            None => {
+                let game = detect_scummvm_directory_with_executable(path, executable)?;
+                asked.push((path.to_path_buf(), game.clone()));
+                Ok(game)
+            }
         })
         && found.rejected.is_empty()
         && found.unreadable.is_empty()
         && entry_is_young_enough(entry, !found.games.is_empty(), unix_now())
     {
-        let entry = DiscoveryCacheEntry {
+        let mut entry = DiscoveryCacheEntry {
             behind,
             ..entry.clone()
         };
+        entry.confirmed.extend(asked);
         return Ok((found, Some(entry)));
     }
     let text = {
         let _progress = ProgressGuard::start(&root);
         let config = isolated_config_path();
+        let mut arguments = vec![
+            OsString::from("--config=").tap_append(config.as_os_str()),
+            OsString::from("--path=").tap_append(root.as_os_str()),
+            OsString::from("--detect"),
+        ];
+        if !itself {
+            arguments.push(OsString::from("--recursive"));
+        }
         let output = run_detector_bounded(
             executable,
-            &[
-                OsString::from("--config=").tap_append(config.as_os_str()),
-                OsString::from("--path=").tap_append(root.as_os_str()),
-                OsString::from("--detect"),
-                OsString::from("--recursive"),
-            ],
+            &arguments,
             DISCOVERY_TIMEOUT,
             MAX_DISCOVERY_OUTPUT,
         );
@@ -2052,7 +2117,8 @@ fn analyse_detection_output(
         }
     }
     let candidates = unique.clone();
-    for (path, game) in unique {
+    // Innermost first: a folder inside is settled before the one around it.
+    for (path, game) in unique.into_iter().rev() {
         let contains_deeper_same_game = candidates.iter().any(|(other, other_game)| {
             other != &path
                 && other.starts_with(&path)
@@ -2060,6 +2126,37 @@ fn analyse_detection_output(
                 && other_game.game_id == game.game_id
         });
         if contains_deeper_same_game {
+            // The game is the folder inside, unless ScummVM does not really
+            // know that one and does know this.
+            let inside_is_the_game = discovery
+                .games
+                .iter()
+                .chain(
+                    discovery
+                        .unknown_variants
+                        .iter()
+                        .filter(|inner| fallback_confirmed_by_marker(&inner.path, &inner.game)),
+                )
+                .any(|inner| {
+                    inner.path.starts_with(&path)
+                        && inner.game.engine_id == game.engine_id
+                        && inner.game.game_id == game.game_id
+                });
+            if !inside_is_the_game
+                && let Ok(checked) = confirm(&path)
+                && checked.engine_id == game.engine_id
+                && checked.game_id == game.game_id
+                && !checked.unknown_variant
+            {
+                let found = DiscoveredScummVmGame {
+                    path,
+                    game: checked,
+                };
+                discovery
+                    .unknown_variants
+                    .retain(|inner| !takes_over(&found, inner));
+                discovery.games.push(found);
+            }
             continue;
         }
         match confirm(&path) {
@@ -2080,6 +2177,9 @@ fn analyse_detection_output(
             _ => discovery.rejected.push(path),
         }
     }
+    discovery.games.reverse();
+    discovery.unknown_variants.reverse();
+    discovery.rejected.reverse();
     discovery.same_game = same_game_folders(&discovery.games);
     discovery.unrecognised = unrecognised_folders(root, text);
     Ok(discovery)
@@ -2739,6 +2839,7 @@ queen:queen                    Flight of the Amazon Queen (CD/DOS/English)      
                 &exe,
                 cached,
                 &ArchiveMounts::for_scan(),
+                false,
             )
             .unwrap();
             assert_eq!(found.games.len(), 1);

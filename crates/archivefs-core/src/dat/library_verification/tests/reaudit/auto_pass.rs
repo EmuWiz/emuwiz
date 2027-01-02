@@ -165,6 +165,64 @@ fn a_pass_rechecks_legacy_rows_matches_new_games_and_promotes_nothing_uncertain(
     assert!(!again.more_to_do());
 }
 
+/// "Identify these games" on one system reads that system's games and no
+/// others; the next ordinary pass finds the rest still to do.
+#[test]
+fn a_plan_for_one_system_reads_only_that_systems_games() {
+    let f = world();
+    f.sized();
+    let run = |system: &str| {
+        let registry = f.registry();
+        let inputs = inputs_for(&registry, &f);
+        let configured = crate::dat::configured_catalogues::configured_catalogues(inputs);
+        let cancel = AtomicBool::new(false);
+        let inputs = AutoPassInputs {
+            configured: &configured,
+            for_platform: &|platform| {
+                crate::dat::catalogue_selection::resolve_catalogue_for_platform(platform, inputs)
+            },
+            resolve: &|id| {
+                crate::dat::configured_catalogues::resolve_configured_catalogue(id, inputs)
+            },
+            trusted: &TrustedRoots::none(),
+            gate: &|| Ok(()),
+            make_backup: &real_backup,
+            busy: &|| false,
+            include_remote: false,
+            include_local_archives: true,
+            planning_stop: None,
+        };
+        let mut plan = Some(AutoPassPlans::for_system(&f.db, &inputs, system, &cancel)?);
+        let report = run_background_pass_reusing(
+            &f.db,
+            &inputs,
+            limits(usize::MAX, 2),
+            &cancel,
+            &|_| {},
+            &mut plan,
+        )?;
+        assert!(plan.is_none(), "nothing of this system is left");
+        Ok::<_, String>(report)
+    };
+    // The Game Boy game only: every Spectrum result is as old as before.
+    let game_boy = run("Game Boy").unwrap();
+    assert_eq!((game_boy.held.clone(), game_boy.read()), (None, 1));
+    assert!(
+        f.statuses()
+            .values()
+            .filter(|s| **s == Status::MissingProof)
+            .count()
+            >= 3
+    );
+    assert!(!rows(&f).contains_key(&10));
+    // The Spectrum: its three old results and its two new games.
+    let spectrum = run("ZX Spectrum").unwrap();
+    assert_eq!((spectrum.read(), spectrum.verified()), (5, 4));
+    // Both systems are done: an ordinary pass has nothing left.
+    assert_eq!(pass(&f, limits(100, 2)).read(), 0);
+    assert!(run("no such system").is_err());
+}
+
 #[test]
 fn the_pass_limit_leaves_the_rest_for_the_next_pass() {
     let f = world();

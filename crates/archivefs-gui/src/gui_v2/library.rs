@@ -380,6 +380,8 @@ pub(super) struct Game {
     /// A title known for this game by a checksum saved without its date. To
     /// be read only: never a verification, a file name or a comparison.
     pub title_without_read: Option<Box<archivefs_core::dat::title_without_read::TitleWithoutRead>>,
+    /// Why the title its own file gives is not used by itself, if so.
+    pub title_doubt: Option<archivefs_core::automatic_titles::TitleDoubt>,
     /// Hashes from this game's current saved catalogue checks, whatever they
     /// found. Used only for optional online lookups; never proof.
     pub saved_hashes: Option<archivefs_core::dat::library_identity_summary::LibraryItemHashes>,
@@ -565,7 +567,7 @@ impl Game {
     /// as [`Self::shown_title`].
     pub fn title_to_read(&self) -> &str {
         match self.counted_title() {
-            Some(known) if self.titled_by_its_file() => &known.title,
+            Some(known) if self.titled_by_its_file() && self.title_doubt.is_none() => &known.title,
             _ => &self.title,
         }
     }
@@ -601,7 +603,7 @@ impl Game {
             .map(|known| known.title.as_str())
     }
 
-    fn titled_by_its_file(&self) -> bool {
+    pub(super) fn titled_by_its_file(&self) -> bool {
         let path = &self.archive.absolute_path;
         [path.file_stem(), path.file_name()]
             .into_iter()
@@ -739,6 +741,7 @@ impl Game {
             verified_content: None,
             made_for: None,
             title_without_read: None,
+            title_doubt: None,
             saved_hashes: None,
             dat_state: None,
             dat_proof_invalidated: false,
@@ -1148,6 +1151,8 @@ pub(super) struct Library {
     /// The library file and its format when it waits for an upgrade the
     /// person has not yet agreed to.
     pub upgrade: Option<(std::path::PathBuf, i64)>,
+    /// Where titles EmuWiz set by itself came from.
+    pub title_facts: std::sync::Arc<archivefs_core::automatic_titles::TitleFacts>,
     /// Says which thread freed this library.
     #[cfg(test)]
     pub _freed_on: Option<super::free_later::DropProbe>,

@@ -114,6 +114,10 @@ pub(super) fn renewed(
         .collect();
     let known = backend::known_titles(&database, catalogues, &gate, Some(&unnamed));
     backend::show_known_titles(&mut library, known);
+    super::automatic_titles::judge(
+        &mut library,
+        archivefs_core::automatic_titles::TitleFacts::beside(path),
+    );
     backend::read_disc_sets(&mut library, &database, path, catalogues, &gate);
     library.verification = super::library::VerificationCounts::of(&library.games);
     if !unchanged() {

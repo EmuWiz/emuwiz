@@ -2727,18 +2727,22 @@ impl App {
                     .size(theme::BODY_SIZE)
                     .strong(),
             );
-            // One big action. Whether the games still need checking or the
-            // identification data must be set up first, the next page walks
-            // through it; the person never has to pick a catalogue here.
-            if (!tally.counted || tally.not_checked > 0 || tally.no_catalogue > 0)
-                && primary(ui, super::identify_games_page::IDENTIFY)
-            {
-                self.go(Route::PlatformCheck(platform.clone()));
-            }
+            // One big action: it checks these games here, or sets up first
+            // what the check needs.
+            self.identify_action(ui, &platform, &tally);
             crate::ui::page_kit::advanced_section(ui, ("identify-counts", &platform), |ui| {
                 ui.label(
                     "Identified means an exact content fingerprint matched trusted catalogue data.",
                 );
+                if ui
+                    .button("Check step by step, with a preview")
+                    .on_hover_text(
+                        "Choose the catalogue and the folders yourself before anything is read.",
+                    )
+                    .clicked()
+                {
+                    self.go(Route::PlatformCheck(platform.clone()));
+                }
             });
         });
         let rows = self.system_rows(&platform);
@@ -4180,6 +4184,11 @@ impl App {
         }
         if let Some(note) = game.title_without_read_note() {
             ui.label(note);
+        } else if let Some(from) = library.title_facts.source_of(id, &game.title) {
+            ui.label(format!(
+                "{}. Title from {from}. Not verified; the file keeps its name.",
+                game.title
+            ));
         }
         ui.monospace(format!("Source: {}", game.archive.relative_path.display()));
         ui.monospace(format!("Media kind: {}", game.archive.archive_kind));

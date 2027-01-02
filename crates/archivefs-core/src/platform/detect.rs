@@ -1081,6 +1081,7 @@ fn optical_boot_evidence(
         }]
     }
 
+    let raw = head.len() >= 2 * 2352 && looks_like_raw_cd(&head);
     match open_cooked_cd_file_logical_media(path) {
         Ok(media) => {
             let evidence = system_cnf_evidence(&media, problems);
@@ -1088,9 +1089,11 @@ fn optical_boot_evidence(
                 return evidence;
             }
         }
+        // A raw image has sectors of another size: its length is not a fault.
+        Err(error) if raw && error.kind() == std::io::ErrorKind::InvalidData => {}
         Err(error) => problems.push(format!("disc image open: {error}")),
     }
-    if head.len() >= 2 * 2352 && looks_like_raw_cd(&head) {
+    if raw {
         return match open_raw_cd_file_logical_media(path) {
             Ok(media) => system_cnf_evidence(&media, problems),
             Err(error) => {
